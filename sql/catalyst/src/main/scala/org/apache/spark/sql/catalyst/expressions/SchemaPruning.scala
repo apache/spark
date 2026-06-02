@@ -163,6 +163,10 @@ object SchemaPruning extends SQLConfHelper {
     expr match {
       case ArrayTransform(argument, lambda: LambdaFunction) =>
         getArrayHigherOrderFunctionRootFields(expr, argument, lambda)
+      case ArrayExists(argument, lambda: LambdaFunction, _) =>
+        getArrayHigherOrderFunctionRootFields(expr, argument, lambda)
+      case ArrayForAll(argument, lambda: LambdaFunction) =>
+        getArrayHigherOrderFunctionRootFields(expr, argument, lambda)
       case att: Attribute =>
         RootField(StructField(att.name, att.dataType, att.nullable, att.metadata),
           derivedFromAtt = true) :: Nil
