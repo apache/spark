@@ -161,6 +161,8 @@ case class InSubqueryExec(
   // LEGACY_IN_SUBQUERY_NULLABILITY suppresses only RHS-derived nullability; LHS field nullability
   // is preserved in both modes so a nullable LHS field can contribute UNKNOWN when no field
   // differs.
+  // SPARK-58442: an uncorrelated single-column IN/NOT IN left in place by RewritePredicateSubquery
+  // relies on this RHS-derived nullability so the three-valued NULL result is not read as FALSE.
   override def nullable: Boolean = {
     val lhsNullable = if (isMultiColumn) {
       child match {
