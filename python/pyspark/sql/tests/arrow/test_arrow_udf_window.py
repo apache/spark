@@ -389,6 +389,30 @@ class WindowArrowUDFTestsMixin:
 
         self.assertEqual(expected1.collect(), result1.collect())
 
+    def test_groups_frame(self):
+        with self.temp_view("v"), self.temp_func("udf_count", "udf_mean"):
+            # Each peer group has up to three rows, so GROUPS differs from ROWS.
+            self.data.selectExpr("id", "v", "floor(v / 3) AS k").createOrReplaceTempView("v")
+            self.spark.udf.register("udf_count", self.arrow_agg_count_udf)
+            self.spark.udf.register("udf_mean", self.arrow_agg_mean_udf)
+
+            for frame in [
+                "1 PRECEDING AND 1 FOLLOWING",
+                "CURRENT ROW AND CURRENT ROW",
+                "UNBOUNDED PRECEDING AND CURRENT ROW",
+                "CURRENT ROW AND UNBOUNDED FOLLOWING",
+            ]:
+                query = (
+                    "SELECT id, v, {count}(v) OVER w AS c, {mean}(v) OVER w AS m FROM v "
+                    f"WINDOW w AS (PARTITION BY id ORDER BY k GROUPS BETWEEN {frame}) "
+                    "ORDER BY id, v"
+                )
+                with self.subTest(frame=frame):
+                    self.assertEqual(
+                        self.spark.sql(query.format(count="udf_count", mean="udf_mean")).collect(),
+                        self.spark.sql(query.format(count="count", mean="mean")).collect(),
+                    )
+
     @unittest.skipIf(not have_numpy, numpy_requirement_message)
     def test_named_arguments(self):
         df = self.data
