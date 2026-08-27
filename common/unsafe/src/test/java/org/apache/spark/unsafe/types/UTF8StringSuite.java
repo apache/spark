@@ -244,6 +244,37 @@ public class UTF8StringSuite {
     UTF8String view = fromBytes("xxhello world__".getBytes(StandardCharsets.UTF_8), 2, 11);
     assertTrue(view.contains(fromBytes("___hello".getBytes(StandardCharsets.UTF_8), 3, 5)));
     assertFalse(view.contains(fromBytes("___xxh".getBytes(StandardCharsets.UTF_8), 3, 3)));
+    // Single-byte needle: exercises the word-at-a-time (SWAR) fast path in `contains`.
+    assertFalse(EMPTY_UTF8.contains(fromString("a")));
+    assertTrue(fromString("abcdefghijklmnop").contains(fromString("a")));  // first byte
+    assertTrue(fromString("abcdefghijklmnop").contains(fromString("i")));  // past first word
+    assertTrue(fromString("abcdefghijklmnop").contains(fromString("p")));  // last byte
+    assertFalse(fromString("abcdefghijklmnop").contains(fromString("z"))); // absent
+    assertTrue(fromString("a").contains(fromString("a")));                 // length below one word
+
+    // Word-boundary lengths: the match sits in the last byte, so the scan must reach the tail.
+    for (String s : new String[] {"abcdefg", "abcdefgh", "abcdefghi", "abcdefghijklmno",
+        "abcdefghijklmnop", "abcdefghijklmnopq"}) {
+      assertTrue(fromString(s).contains(fromString(s.substring(s.length() - 1))));
+      assertFalse(fromString(s).contains(fromString("z")));
+    }
+
+    // Needle bytes at the SWAR edges: 0x00, 0x80 and 0xff, including a repeated first byte.
+    byte[] raw = new byte[] {0x00, 0x61, (byte) 0x80, 0x62, (byte) 0xff, 0x63, 0x00, 0x64};
+    UTF8String rawStr = fromBytes(raw, 0, raw.length);
+    assertTrue(rawStr.contains(fromBytes(new byte[] {0})));
+    assertTrue(rawStr.contains(fromBytes(new byte[] {(byte) 0x80})));
+    assertTrue(rawStr.contains(fromBytes(new byte[] {(byte) 0xff})));
+    assertFalse(rawStr.contains(fromBytes(new byte[] {0x7f})));
+
+    // A view must not see a single-byte match that lies just outside it.
+    byte[] viewBytes = "xxAxxAxx".getBytes(StandardCharsets.UTF_8);
+    assertTrue(fromBytes(viewBytes, 2, 4).contains(fromBytes(new byte[] {'A'})));  // inside
+    assertFalse(fromBytes(viewBytes, 3, 2).contains(fromBytes(new byte[] {'A'}))); // both outside
+
+    // A single raw byte can match inside a UTF-8 character.
+    assertTrue(fromString("€").contains(fromBytes(new byte[] {(byte) 0x82})));
+    assertFalse(fromString("€").contains(fromBytes(new byte[] {(byte) 0x83})));
   }
 
   @Test
