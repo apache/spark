@@ -156,6 +156,7 @@ license: |
 ## Upgrading from Spark SQL 4.3.0 to 4.3.1
 
 - Since Spark 4.3.1, `spark.sql.execution.arrow.pythonUDF.columnarInput.enabled` is `false` by default: Arrow-based Python UDFs read rows from an Arrow-backed upstream operator, such as a Data Source V2 scan or the Arrow cache, as in Spark 4.1. With columnar input, they kept the columns that they pass through until the results of their batch came back from Python, and failed or returned wrong results when the operator reused or released the vectors of the batch in the meantime. To enable columnar input again, set `spark.sql.execution.arrow.pythonUDF.columnarInput.enabled` to `true`.
+- Since Spark 4.4, a stored procedure invoked by a `CALL` statement runs when the statement is executed rather than during analysis, so analyzing a `CALL` no longer invokes the procedure as a side effect. Executing the statement is unaffected: `spark.sql("CALL ...")`, in both classic and Spark Connect mode, runs the procedure and reports its real result schema as before. The change is observable only to an analysis-only request that inspects a `CALL` plan without executing it (for example a Spark Connect `schema` or `explain` analyze request built from an unexecuted `CALL`), which now reports an empty schema (a procedure's result columns are known only after it runs) and renders the plan without invoking the procedure until the `CALL` is executed. In Spark 4.3 and earlier such an analysis executed the procedure and reported its result columns.
 
 ## Upgrading from Spark SQL 4.2 to 4.3
 
