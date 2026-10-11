@@ -3912,6 +3912,14 @@ Command types in proto.</td>
   <td>When true, the Spark Connect JVM client resolves eligible Maven dependencies on the server when it advertises support. Dependencies that specify repositories are always resolved on the client. When false, the JVM client resolves all Maven dependencies locally. This is a client routing preference, not a server-side enforcement setting.</td>
   <td>4.4.0</td>
 </tr>
+<tr>
+  <td><code>spark.connect.session.allowReconnectAfterClose</code></td>
+  <td>
+    false
+  </td>
+  <td>When true, the session id can be reused after this session is closed, for example on inactivity expiry. The id stays reserved, and requests fail with <code>INVALID_HANDLE.SESSION_CLOSED</code>, until the close finishes; then a new, empty session can be created with the same session id. A client that used the closed session gets <code>INVALID_HANDLE.SESSION_CHANGED</code> and must create a new SparkSession with the same session id, which starts with default configurations and must set this again to keep the behavior. Only set this when the client does not depend on server-side session state, such as temporary views, temporary functions, cached data or the current catalog, surviving a close. This is a session configuration, set by the client on its session.</td>
+  <td>4.4.0</td>
+</tr>
 </table>
 
 ### Security
