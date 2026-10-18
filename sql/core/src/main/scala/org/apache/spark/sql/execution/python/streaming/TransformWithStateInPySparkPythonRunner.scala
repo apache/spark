@@ -89,7 +89,9 @@ class TransformWithStateInPySparkPythonRunner(
       currentDataIterator = dataIter
     }
 
-    val startData = dataOut.size()
+    // The batches go through `writer`, which stays bound to the stream of the first call, while
+    // `dataOut` can be a new stream on every call. So count the bytes that `writer` writes.
+    val startData = writer.bytesWritten()
     val hasInput = if (currentDataIterator != null) {
       var isCurrentBatchFull = false
       // Stop writing when the current arrowBatch is finalized/full. If we have rows left
@@ -108,7 +110,7 @@ class TransformWithStateInPySparkPythonRunner(
       super[PythonArrowInput].close()
       false
     }
-    val deltaData = dataOut.size() - startData
+    val deltaData = writer.bytesWritten() - startData
     pythonMetrics("pythonDataSent") += deltaData
     hasInput
   }
@@ -158,8 +160,10 @@ class TransformWithStateInPySparkPythonInitialStateRunner(
       )
     }
 
-    if (inputIterator.hasNext) {
-      val startData = dataOut.size()
+    // The batches go through `writer`, which stays bound to the stream of the first call, while
+    // `dataOut` can be a new stream on every call. So count the bytes that `writer` writes.
+    val startData = writer.bytesWritten()
+    val hasInput = if (inputIterator.hasNext) {
       // a new grouping key with data & init state iter
       val next = inputIterator.next()
       val dataIter = next._2
@@ -175,13 +179,14 @@ class TransformWithStateInPySparkPythonInitialStateRunner(
         pandasWriter.writeRow(InternalRow(dataRow, initRow))
       }
       pandasWriter.finalizeCurrentArrowBatch()
-      val deltaData = dataOut.size() - startData
-      pythonMetrics("pythonDataSent") += deltaData
       true
     } else {
       super[PythonArrowInput].close()
       false
     }
+    val deltaData = writer.bytesWritten() - startData
+    pythonMetrics("pythonDataSent") += deltaData
+    hasInput
   }
 }
 
