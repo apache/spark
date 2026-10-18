@@ -72,8 +72,10 @@ class TransformWithStateInPandasPythonRunner(
       pandasWriter = new BaseStreamingArrowWriter(root, writer, arrowMaxRecordsPerBatch)
     }
 
-    if (inputIterator.hasNext) {
-      val startData = dataOut.size()
+    // The batches go through `writer`, which stays bound to the stream of the first call, while
+    // `dataOut` can be a new stream on every call. So count the bytes that `writer` writes.
+    val startData = writer.bytesWritten()
+    val hasInput = if (inputIterator.hasNext) {
       val next = inputIterator.next()
       val dataIter = next._2
 
@@ -82,13 +84,14 @@ class TransformWithStateInPandasPythonRunner(
         pandasWriter.writeRow(dataRow)
       }
       pandasWriter.finalizeCurrentArrowBatch()
-      val deltaData = dataOut.size() - startData
-      pythonMetrics("pythonDataSent") += deltaData
       true
     } else {
       super[PythonArrowInput].close()
       false
     }
+    val deltaData = writer.bytesWritten() - startData
+    pythonMetrics("pythonDataSent") += deltaData
+    hasInput
   }
 }
 
@@ -131,8 +134,10 @@ class TransformWithStateInPandasPythonInitialStateRunner(
       pandasWriter = new BaseStreamingArrowWriter(root, writer, arrowMaxRecordsPerBatch)
     }
 
-    if (inputIterator.hasNext) {
-      val startData = dataOut.size()
+    // The batches go through `writer`, which stays bound to the stream of the first call, while
+    // `dataOut` can be a new stream on every call. So count the bytes that `writer` writes.
+    val startData = writer.bytesWritten()
+    val hasInput = if (inputIterator.hasNext) {
       // a new grouping key with data & init state iter
       val next = inputIterator.next()
       val dataIter = next._2
@@ -148,13 +153,14 @@ class TransformWithStateInPandasPythonInitialStateRunner(
         pandasWriter.writeRow(InternalRow(dataRow, initRow))
       }
       pandasWriter.finalizeCurrentArrowBatch()
-      val deltaData = dataOut.size() - startData
-      pythonMetrics("pythonDataSent") += deltaData
       true
     } else {
       super[PythonArrowInput].close()
       false
     }
+    val deltaData = writer.bytesWritten() - startData
+    pythonMetrics("pythonDataSent") += deltaData
+    hasInput
   }
 }
 
