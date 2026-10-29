@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, MetadataAttributeWithLogicalName}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -54,11 +54,33 @@ object ResolveMergeIntoSchemaEvolution extends Rule[LogicalPlan] {
             val newTargetOutput = newTarget.output
             val attributeMapping = oldTargetOutput.zip(newTargetOutput)
             finalAttrMapping ++= attributeMapping
+            // Added after the output mapping so that it wins for a metadata column that is also
+            // in the old output.
+            finalAttrMapping ++= metadataAttrMapping(r, newTarget)
             newTarget
         }
         val res = m.copy(targetTable = newTarget)
         res.rewriteAttrs(AttributeMap(finalAttrMapping.toSeq))
       }
+  }
+
+  /**
+   * Maps the metadata columns of the old relation, which the MERGE may reference (e.g. in its
+   * conditions), to the metadata columns of the new relation, which exposes them with new
+   * expression IDs. Metadata columns are matched by their logical name, which stays the same even
+   * if a data column of the new table renames a conflicting metadata column. References to
+   * metadata columns that the new relation does not expose are left unchanged.
+   */
+  private def metadataAttrMapping(
+      oldRelation: DataSourceV2Relation,
+      newRelation: DataSourceV2Relation): Seq[(Attribute, Attribute)] = {
+    val newMetadataAttrs: Map[String, Attribute] = newRelation.metadataOutput.collect {
+      case MetadataAttributeWithLogicalName(attr, name) => name -> attr
+    }.toMap
+    oldRelation.metadataOutput.collect {
+      case MetadataAttributeWithLogicalName(attr, name) if newMetadataAttrs.contains(name) =>
+        attr -> newMetadataAttrs(name)
+    }
   }
 
   private def performSchemaEvolution(
