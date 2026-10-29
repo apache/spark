@@ -99,7 +99,10 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
         // this rule assigns runtime filters to both scan relations (will be shared at runtime)
         // and must transform the runtime filter condition to use correct expr IDs for each relation
         // see RewriteUpdateTable for more details
-        val attrMap = buildTableToScanAttrMap(tableAttrs, relation.output)
+        // the condition may also reference metadata columns resolved from the metadata output
+        // of the target relation, which are not in the table output and must be mapped too
+        val metadataAttrs = (cond.references -- tableAttrs).toSeq
+        val attrMap = buildTableToScanAttrMap(tableAttrs ++ metadataAttrs, relation.output)
         val transformedCond = cond transform {
           case attr: AttributeReference if attrMap.contains(attr) => attrMap(attr)
         }
