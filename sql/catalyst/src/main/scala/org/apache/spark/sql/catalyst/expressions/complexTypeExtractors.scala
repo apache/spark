@@ -668,10 +668,10 @@ trait GetMapValueUtil extends BinaryExpression with ImplicitCastInputTypes {
         // inputs), so a null key can never be the one being looked up. The guard is required
         // rather than cosmetic: `ordering` is the key type's natural ordering, and for a
         // primitive key type it unboxes its arguments, turning a null key into the type's
-        // zero value -- which would make a lookup of 0 match it. `get` is already null-aware,
-        // so null-check what it returned rather than asking `isNullAt` separately.
-        val key = keys.get(i, keyType)
-        if (key != null && ordering.equiv(key, ordinal)) {
+        // zero value -- which would make a lookup of 0 match it. Test `isNullAt` rather than
+        // the value `get` returns: `ColumnarArray.get` does not return null for a null slot,
+        // and a null slot of a dictionary-encoded vector may not hold a valid dictionary id.
+        if (!keys.isNullAt(i) && ordering.equiv(keys.get(i, keyType), ordinal)) {
           found = true
         } else {
           i += 1
