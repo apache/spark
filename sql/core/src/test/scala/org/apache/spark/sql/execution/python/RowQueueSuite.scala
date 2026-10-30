@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.execution.python
 
-import java.io.File
+import java.io.{File, FilterOutputStream, IOException, OutputStream}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.internal.config._
@@ -254,6 +255,58 @@ class RowQueueSuite extends SparkFunSuite with EncryptionFunSuite {
         s"$bytesAfterSpill to $bytesAfterFirstRead on the first read")
 
     i = 1
+    while (i < n) {
+      val returned = queue.remove()
+      assert(returned != null, "fail to poll")
+      assert(returned.getLong(0) == i, "does not match")
+      i += 1
+    }
+    queue.close()
+  }
+
+  encryptionTest("SPARK-59601: a failed stream release during a spill drops no queue") {
+    conf =>
+    // The first close of a spill file's stream fails after the stream has been flushed and
+    // closed, as a close that reports an error late would. The spill must report it without
+    // losing track of any queue.
+    val failNextClose = new AtomicBoolean(true)
+    val ioEncryptionKey = if (conf.get(IO_ENCRYPTION_ENABLED)) {
+      Some(CryptoStreamUtils.createKey(conf))
+    } else {
+      None
+    }
+    val serManager = new SerializerManager(new JavaSerializer(conf), conf, ioEncryptionKey) {
+      override def wrapForEncryption(s: OutputStream): OutputStream = {
+        new FilterOutputStream(super.wrapForEncryption(s)) {
+          override def write(b: Array[Byte], off: Int, len: Int): Unit = out.write(b, off, len)
+          override def close(): Unit = {
+            super.close()
+            if (failNextClose.getAndSet(false)) {
+              throw new IOException("injected close failure")
+            }
+          }
+        }
+      }
+    }
+    val mem = new TestMemoryManager(conf)
+    mem.limit(4<<10)
+    val taskM = new TaskMemoryManager(mem, 0)
+    val queue = HybridRowQueue(taskM, Utils.createTempDir().getCanonicalFile, 1, serManager)
+    val row = new UnsafeRow(1)
+    row.pointTo(new Array[Byte](16), 16)
+    val n = (4<<10) / 16 * 3
+    var i = 0
+    while (i < n) {
+      row.setLong(0, i)
+      queue.add(row)
+      i += 1
+    }
+    assert(queue.numQueues() > 1, "should have more than one queue")
+    val e = intercept[IOException](queue.spill(1<<20, null))
+    assert(e.getMessage === "injected close failure")
+
+    // Every queue is still in place, so every row comes back, in order.
+    i = 0
     while (i < n) {
       val returned = queue.remove()
       assert(returned != null, "fail to poll")

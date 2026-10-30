@@ -40,10 +40,11 @@ trait Queue[T] {
   def close(): Unit
 
   /**
-   * Releases any resources the queue only needs while it is being written to, after which the
-   * queue accepts no further items but can still be read. Called once a queue is known to be
-   * complete, so that a disk-backed queue does not hold an output stream and its buffer open
-   * until its first read. The default is a no-op, for queues that hold nothing write-only.
+   * Signals that nothing more will be added to this queue, so it can release any resources it
+   * only needs while being written to. A disk-backed queue then closes its output stream and
+   * rejects further items, but can still be read. Called once a queue is known to be complete,
+   * so that a disk-backed queue does not hold an output stream and its buffer open until its
+   * first read. The default is a no-op, for queues that hold nothing write-only.
    */
   def closeOutputStream(): Unit = {}
 }
@@ -88,6 +89,7 @@ abstract class HybridQueue[T, Q <: Queue[T]](
       // poll out all the buffers and add them back in the same order to make sure that the elements
       // are in correct order.
       val newQueues = new java.util.LinkedList[Q]()
+      val diskQueues = new java.util.ArrayList[Q]()
       while (!queues.isEmpty) {
         val queue = queues.remove()
         val newQueue = if (!queues.isEmpty && isInMemoryQueue(queue)) {
@@ -99,11 +101,7 @@ abstract class HybridQueue[T, Q <: Queue[T]](
           }
           released += getPageSize(queue)
           queue.close()
-          // This queue is complete: nothing more will ever be written to it, since only the
-          // last queue is written to. Release its output stream now rather than holding it,
-          // and its buffer, until the first read -- with N spilled queues those would
-          // otherwise all be open at once, exactly when memory is scarce.
-          diskQueue.closeOutputStream()
+          diskQueues.add(diskQueue)
           diskQueue
         } else {
           queue
@@ -111,6 +109,12 @@ abstract class HybridQueue[T, Q <: Queue[T]](
         newQueues.add(newQueue)
       }
       queues = newQueues
+      // The converted queues are complete: only the last queue is ever written to. Release their
+      // output streams now rather than holding them, and their buffers, until the first read --
+      // with N spilled queues those would otherwise all be open at once, exactly when memory is
+      // scarce. This runs only after `queues` holds the new list: releasing a stream flushes it,
+      // which can throw, and a throw inside the loop above would drop the queues in `newQueues`.
+      diskQueues.forEach(_.closeOutputStream())
     }
     released
   }
