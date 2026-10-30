@@ -29,6 +29,7 @@ import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.ExecutePlanResponse
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
+import org.apache.spark.sql.connect.client.CloseableIterator
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
 import org.apache.spark.sql.connect.config.Connect.CONNECT_GRPC_ARROW_MAX_BATCH_SIZE
@@ -39,7 +40,7 @@ import org.apache.spark.sql.execution.{DoNotCleanup, LocalTableScanExec, RemoveS
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 /**
  * Handle ExecutePlanRequest where the operation to handle is of `Plan` type.
@@ -91,7 +92,7 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       maxBatchSize: Long,
       timeZoneId: String,
       errorOnDuplicatedFieldNames: Boolean,
-      largeVarTypes: Boolean): Iterator[InternalRow] => Iterator[Batch] = { rows =>
+      largeVarTypes: Boolean): Iterator[InternalRow] => CloseableIterator[Batch] = { rows =>
     val batches = ArrowConverters.toBatchWithSchemaIterator(
       rows,
       schema,
@@ -100,7 +101,11 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       timeZoneId,
       errorOnDuplicatedFieldNames,
       largeVarTypes)
-    batches.map(b => b -> batches.rowCountInLastBatch)
+    new CloseableIterator[Batch] {
+      override def hasNext: Boolean = batches.hasNext
+      override def next(): Batch = batches.next() -> batches.rowCountInLastBatch
+      override def close(): Unit = batches.close()
+    }
   }
 
   def processAsArrowBatches(
@@ -141,15 +146,25 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       responseObserver.onNext(response.build())
       numSent += 1
     }
+    // On the driver, no task completion listener closes the converter, so close it here in case
+    // the conversion or sending fails, e.g. when the execution is interrupted.
+    def sendLocalRows(rows: Iterator[InternalRow]): Unit = {
+      val batches = converter(rows)
+      Utils.tryWithSafeFinally {
+        var offset = 0L
+        batches.foreach { case (bytes, count) =>
+          sendBatch(bytes, count, offset)
+          offset += count
+        }
+      } {
+        batches.close()
+      }
+    }
 
     dataframe.queryExecution.executedPlan match {
       case LocalTableScanExec(_, rows, _) =>
         executePlan.eventsManager.postFinished(Some(rows.length))
-        var offset = 0L
-        converter(rows.iterator).foreach { case (bytes, count) =>
-          sendBatch(bytes, count, offset)
-          offset += count
-        }
+        sendLocalRows(rows.iterator)
       case _ =>
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectArrow")) {
           val rows = dataframe.queryExecution.executedPlan.execute()
