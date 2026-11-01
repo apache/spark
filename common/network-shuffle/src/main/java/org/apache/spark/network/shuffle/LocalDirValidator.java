@@ -104,10 +104,12 @@ class LocalDirValidator {
 
   private static boolean isStandaloneAppDir(Path root, Path path, String appId) {
     Path relative = root.relativize(path);
-    return relative.getNameCount() == 3 &&
+    int count = relative.getNameCount();
+    return (count == 3 || count == 4) &&
       relative.getName(0).toString().startsWith("spark-") &&
       relative.getName(1).toString().startsWith("executor-") &&
-      relative.getName(2).toString().equals(URLEncoder.encode(appId, StandardCharsets.UTF_8));
+      relative.getName(2).toString().equals(URLEncoder.encode(appId, StandardCharsets.UTF_8)) &&
+      (count == 3 || relative.getName(3).toString().startsWith("blockmgr-"));
   }
 
   private static List<Path> canonicalizeRoots(String[] allowedLocalDirs) {
