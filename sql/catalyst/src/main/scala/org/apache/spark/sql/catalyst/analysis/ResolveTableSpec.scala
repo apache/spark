@@ -61,6 +61,16 @@ object ResolveTableSpec extends Rule[LogicalPlan] {
       input: LogicalPlan,
       tableSpec: TableSpecBase,
       withNewSpec: TableSpecBase => LogicalPlan): LogicalPlan = tableSpec match {
+    // Check this before `childrenResolved`: `ResolveSubquery` skips these commands, so a subquery
+    // may never resolve. One that needs no resolution would be evaluated as an option value below.
+    case u: UnresolvedTableSpec
+        if u.optionExpression.options.exists(o => SubqueryExpression.hasSubquery(o._2)) =>
+      u.optionExpression.options.foreach {
+        case (key, value) if SubqueryExpression.hasSubquery(value) =>
+          throw QueryCompilationErrors.optionMustBeConstant(key)
+        case _ =>
+      }
+      input
     case u: UnresolvedTableSpec if u.childrenResolved =>
       val newOptions: Seq[(String, String)] = u.optionExpression.options.map {
         case (key: String, null) =>
