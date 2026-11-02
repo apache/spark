@@ -96,7 +96,8 @@ class LocalDirValidator {
     }
     if (requireAppScopedLocalDirs &&
         (appId == null || appId.isEmpty() || allowedLocalDirRoots.stream().noneMatch(
-          root -> isStandaloneAppDir(root, canonical, appId)))) {
+          root -> isStandaloneAppDir(root, canonical, appId) ||
+            isYarnAppDir(root, canonical, appId)))) {
       throw new IllegalArgumentException(
         "localDirs entry is not within application " + appId + "'s directory: " + localDir);
     }
@@ -110,6 +111,17 @@ class LocalDirValidator {
       relative.getName(1).toString().startsWith("executor-") &&
       relative.getName(2).toString().equals(URLEncoder.encode(appId, StandardCharsets.UTF_8)) &&
       (count == 3 || relative.getName(3).toString().startsWith("blockmgr-"));
+  }
+
+  private static boolean isYarnAppDir(Path root, Path path, String appId) {
+    Path relative = root.relativize(path);
+    for (int i = 0; i + 1 < relative.getNameCount(); i++) {
+      if (relative.getName(i).toString().equals("appcache") &&
+          relative.getName(i + 1).toString().equals(appId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static List<Path> canonicalizeRoots(String[] allowedLocalDirs) {
