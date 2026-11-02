@@ -677,6 +677,24 @@ def maybe_dispatch_ufunc_to_spark_func(
         if op_name in _integer_ufuncs:
             np_spark_map_func = np_spark_map_func(_integer_ufunc_dtype(ufunc, inputs))
 
+        if op_name == "floor" and isinstance(
+            ser_or_index.spark.data_type, (FloatType, DoubleType)
+        ):
+
+            def floating_floor(c: Column) -> Column:
+                # Preserve non-finite values, signed zero, and large floating-point
+                # values that are already integral at double precision.
+                return (
+                    F.when(c == 0.0, c.cast("double"))
+                    .when(
+                        F.isnan(c) | (F.abs(c) >= float(2**52)),
+                        c.cast("double"),
+                    )
+                    .otherwise(F.floor(c).cast("double"))
+                )
+
+            np_spark_map_func = floating_floor
+
         @no_type_check
         def convert_arguments(*args):
             args = [F.lit(inp) for inp in args]
