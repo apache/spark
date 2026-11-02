@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.ComputeCurrentTime
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -61,6 +61,17 @@ object ResolveTableSpec extends Rule[LogicalPlan] {
       input: LogicalPlan,
       tableSpec: TableSpecBase,
       withNewSpec: TableSpecBase => LogicalPlan): LogicalPlan = tableSpec match {
+    // Check this before `optionExpression.resolved`: `ResolveSubquery` skips these commands, so a
+    // subquery may never resolve. One that needs no resolution would be evaluated as an option
+    // value below.
+    case u: UnresolvedTableSpec
+        if u.optionExpression.options.exists(o => SubqueryExpression.hasSubquery(o._2)) =>
+      u.optionExpression.options.foreach {
+        case (key, value) if SubqueryExpression.hasSubquery(value) =>
+          throw QueryCompilationErrors.optionMustBeConstant(key)
+        case _ =>
+      }
+      input
     case u: UnresolvedTableSpec if u.optionExpression.resolved =>
       val newOptions: Seq[(String, String)] = u.optionExpression.options.map {
         case (key: String, null) =>
