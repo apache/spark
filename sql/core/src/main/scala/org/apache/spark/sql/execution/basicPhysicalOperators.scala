@@ -760,7 +760,24 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan {
     }
   }
 
+  // Whether the output of a child repeats an `ExprId`. Fixed for the given children, so it is
+  // derived once rather than on every read of the partitioning.
+  @transient private lazy val childOutputRepeatsExprId: Boolean = children.exists { child =>
+    val exprIds = child.output.map(_.exprId)
+    exprIds.distinct.size < exprIds.size
+  }
+
   override def outputPartitioning: Partitioning = {
+    // An attribute is read from the first position that carries its `ExprId` (see
+    // `AttributeSeq.indexOf`), so the positions of an output that repeats one cannot be told
+    // apart by attribute, and they hold different values when a union sits below. A child's
+    // partitioning then has no reliable counterpart among this union's output attributes, whether
+    // the repeat is in that child's output or, through the first child, in this union's own.
+    // The analyzer normally leaves no such child (`DeduplicateUnionChildOutput`).
+    if (childOutputRepeatsExprId) {
+      return super.outputPartitioning
+    }
+
     if (conf.getConf(SQLConf.UNION_OUTPUT_PARTITIONING)) {
       val partitionings = prepareOutputPartitioning()
       if (partitionings.forall(comparePartitioning(_, partitionings.head))) {
