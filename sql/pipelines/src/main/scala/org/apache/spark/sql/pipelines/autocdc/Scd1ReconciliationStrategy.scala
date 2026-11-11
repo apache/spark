@@ -428,9 +428,15 @@ private[pipelines] object Scd1LeafLevelReconciliation {
           Scd1BatchProcessor.constructCdcMetadataCol(
             deleteSequence = F.when(collapsedRowRepresentsDelete, aggregatedDeleteSequence),
             upsertSequence = F.when(!collapsedRowRepresentsDelete, aggregatedUpsertSequence),
+            // A microbatch event authors every leaf of a field at the same sequence.
             versionMap = F.when(
               !collapsedRowRepresentsDelete,
-              Scd1ReconciledField.versionMapFrom(collapsedFields, resolvedSequencingType)
+              Scd1VersionMap.fromEntries(
+                collapsedFields.flatMap { collapsedField =>
+                  collapsedField.fieldToReconcile.leafPaths
+                    .map(_ -> collapsedField.valueAuthoredAtSequence)
+                },
+                resolvedSequencingType)
             ),
             sequencingType = resolvedSequencingType
           ).as(field.name, field.metadata)
