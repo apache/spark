@@ -254,6 +254,61 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
     }
   }
 
+  test("reconcileMicrobatch fails when the target table or microbatch has an empty struct") {
+    val emptyType = new StructType()
+    val nameOnly = new StructType().add("name", StringType)
+    val auxiliarySchema = new StructType()
+      .add("id", IntegerType)
+      .add(metadataColName, metadataSchema)
+    def reconcile(
+        targetUserDataSchema: StructType,
+        microbatchUserDataSchema: StructType): DataFrame = {
+      val inputSchema = StructType(
+        StructField("id", IntegerType) +:
+          microbatchUserDataSchema.fields :+
+          StructField("seq", LongType))
+      val targetSchema = StructType(
+        StructField("id", IntegerType) +:
+          targetUserDataSchema.fields :+
+          StructField(metadataColName, metadataSchema))
+      Scd1LeafLevelReconciliation.reconcileMicrobatch(
+        changeArgs = changeArgs(
+          ignoreNullSelection =
+            Some(ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("name")))),
+          columnSelection =
+            Some(ColumnSelection.ExcludeColumns(Seq(UnqualifiedColumnName("seq"))))),
+        resolvedSequencingType = LongType,
+        validatedBatchDf = dataFrameOf(inputSchema)(),
+        targetTableIdentifier = targetTableIdentifier,
+        targetTableDf = dataFrameOf(targetSchema)(),
+        auxiliaryTableDf = dataFrameOf(auxiliarySchema)()
+      )
+    }
+    def checkEmptyStruct(fieldPath: String)(reconciliation: => DataFrame): Unit =
+      checkError(
+        exception = intercept[AnalysisException](reconciliation),
+        condition = "AUTOCDC_IGNORE_NULL_EMPTY_STRUCT",
+        parameters = Map("tableName" -> "`cat`.`db`.`target`", "fieldPath" -> fieldPath))
+
+    checkEmptyStruct("`empty`") {
+      reconcile(nameOnly.add("empty", emptyType), nameOnly)
+    }
+    checkEmptyStruct("`outer`.`inner`") {
+      reconcile(
+        nameOnly.add("outer", new StructType().add("a", IntegerType).add("inner", emptyType)),
+        nameOnly)
+    }
+    checkEmptyStruct("`sourceOnly`") {
+      reconcile(nameOnly, nameOnly.add("sourceOnly", emptyType))
+    }
+    // Arrays and maps are single leaves, so struct types nested in them are not checked.
+    reconcile(
+      nameOnly
+        .add("emptyElements", ArrayType(emptyType))
+        .add("emptyValues", MapType(StringType, emptyType)),
+      nameOnly)
+  }
+
   test("extendMicrobatchRowsWithVersionMap is a no-op when ignore-null is disabled") {
     val schema = new StructType()
       .add("id", IntegerType)

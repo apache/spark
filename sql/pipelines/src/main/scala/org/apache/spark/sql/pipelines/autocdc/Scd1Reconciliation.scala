@@ -18,7 +18,7 @@
 package org.apache.spark.sql.pipelines.autocdc
 
 import org.apache.spark.sql.{functions => F}
-import org.apache.spark.sql.Column
+import org.apache.spark.sql.{AnalysisException, Column}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.classic.DataFrame
@@ -332,6 +332,11 @@ private[pipelines] object Scd1LeafLevelReconciliation {
       alignedMicrobatchDf = aligned,
       unalignedMicrobatchSchema = projected.schema
     )
+    validateNoEmptyStructs(
+      changeArgs = changeArgs,
+      targetTableIdentifier = targetTableIdentifier,
+      alignedMicrobatchDf = aligned
+    )
     val withVersionMap = extendMicrobatchRowsWithVersionMap(
       changeArgs = changeArgs,
       resolvedSequencingType = resolvedSequencingType,
@@ -402,6 +407,49 @@ private[pipelines] object Scd1LeafLevelReconciliation {
       throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(
         tableName = targetTableIdentifier.quotedString,
         colName = QuotingUtils.quoteNameParts(alignedColumn.name +: missingPath))
+    }
+  }
+
+  /**
+   * Fails if a user-data column of the target table, or one the microbatch adds to it, is or
+   * contains an empty struct. The version map records authorship per leaf, and an empty struct
+   * has none, so it cannot record whether an upsert authored such a column or omitted it. Struct
+   * fields nested in arrays and maps are not checked, since an array or map is a single leaf.
+   *
+   * @param changeArgs The CDC configuration providing the key columns.
+   * @param targetTableIdentifier The identifier of the target table, used for error messages.
+   * @param alignedMicrobatchDf Microbatch rows already target-selected and target-schema-aligned.
+   *                            Its rows are ignored.
+   */
+  private[autocdc] def validateNoEmptyStructs(
+      changeArgs: ChangeArgs,
+      targetTableIdentifier: TableIdentifier,
+      alignedMicrobatchDf: DataFrame): Unit = {
+    def emptyStructPath(dataType: DataType): Option[Seq[String]] = dataType match {
+      case struct: StructType if struct.isEmpty => Some(Seq.empty)
+      case struct: StructType =>
+        struct.fields.iterator
+          .flatMap(field => emptyStructPath(field.dataType).map(field.name +: _))
+          .nextOption()
+      case _ => None
+    }
+
+    val resolver = alignedMicrobatchDf.sparkSession.sessionState.conf.resolver
+    val userDataSchema = AutoCdcSchemaUtils.excludeColumns(
+      schema = alignedMicrobatchDf.schema,
+      columnNamesToExclude =
+        changeArgs.keys.map(_.name) :+ AutoCdcReservedNames.cdcMetadataColName,
+      resolver = resolver
+    )
+    for {
+      column <- userDataSchema.fields
+      nestedPath <- emptyStructPath(column.dataType)
+    } {
+      throw new AnalysisException(
+        errorClass = "AUTOCDC_IGNORE_NULL_EMPTY_STRUCT",
+        messageParameters = Map(
+          "tableName" -> targetTableIdentifier.quotedString,
+          "fieldPath" -> QuotingUtils.quoteNameParts(column.name +: nestedPath)))
     }
   }
 
