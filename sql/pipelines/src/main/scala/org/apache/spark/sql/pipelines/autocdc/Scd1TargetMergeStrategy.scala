@@ -233,7 +233,17 @@ private[autocdc] final class Scd1LeafLevelTargetMerge(
       Scd1BatchProcessor.constructCdcMetadataCol(
         deleteSequence = F.lit(null),
         upsertSequence = F.greatest(incomingUpsertSequence, targetUpsertSequence),
-        versionMap = Scd1ReconciledField.versionMapFrom(mergedFields, resolvedSequencingType),
+        // A target row can hold different sequences for the leaves of a field reconciled whole,
+        // so a field it wins keeps each leaf's own entry.
+        versionMap = Scd1VersionMap.fromEntries(
+          mergedFields.flatMap { mergedField =>
+            val incomingWinsField = incomingWins(mergedField.fieldToReconcile)
+            mergedField.fieldToReconcile.leafPaths.map { leafPath =>
+              leafPath -> F.when(incomingWinsField, mergedField.valueAuthoredAtSequence)
+                .otherwise(Scd1BatchProcessor.lastAuthoredIn(targetCdcMetadata, Seq(leafPath)))
+            }
+          },
+          resolvedSequencingType),
         sequencingType = resolvedSequencingType))
     val columnsToUpdate = (userDataAssignments :+ cdcMetadataAssignment).toMap
 

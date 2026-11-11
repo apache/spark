@@ -921,4 +921,55 @@ class Scd1BatchProcessorMergeSuite
       Row(1, Row(null, null), "new-value",
         Row(null, 30L, versionMap(first -> 30L, second -> 30L, value -> 20L))))
   }
+
+  test("per-leaf target merge keeps each leaf's entry when the target wins a whole column") {
+    val detailsType = new StructType()
+      .add("first", StringType)
+      .add("second", StringType)
+      .add("third", StringType)
+    val nestedSchema = new StructType()
+      .add("id", IntegerType)
+      .add("details", detailsType)
+      .add("value", StringType)
+      .add(AutoCdcReservedNames.cdcMetadataColName, cdcMetadataColSchemaType())
+    val first = Seq("details", "first")
+    val second = Seq("details", "second")
+    val third = Seq("details", "third")
+    val value = Seq("value")
+    // Written while `details` was selected for ignore-null, before `third` was added to it, so
+    // its leaves hold different sequences and `third` has no entry.
+    val targetVersionMap = versionMap(first -> 30L, second -> 10L, value -> 10L)
+    createTable(
+      defaultTargetIdent,
+      defaultTargetTableIdentifier,
+      nestedSchema,
+      Row(1, Row("first-30", "second-10", null), "old-value", cdcMetadataRow(
+        deleteSeq = None, upsertSeq = Some(30L), versionMap = targetVersionMap)),
+      Row(2, Row("first-30", "second-10", null), "old-value", cdcMetadataRow(
+        deleteSeq = None, upsertSeq = Some(30L), versionMap = targetVersionMap))
+    )
+    // Only `value` is selected now, so `details` is reconciled whole, at the latest sequence among
+    // its leaves: an upsert at 20 loses it for key 1, and an upsert at 40 wins it for key 2.
+    val changeArgs = leafChangeArgs.copy(ignoreNullSelection =
+      Some(ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("value")))))
+    val microbatch = microbatchOf(nestedSchema)(
+      Row(1, Row("stale", "stale", "stale"), "new-value", cdcMetadataRow(
+        deleteSeq = None,
+        upsertSeq = Some(20L),
+        versionMap = versionMap(first -> 20L, second -> 20L, third -> 20L, value -> 20L))),
+      Row(2, Row("new", "new", "new"), "new-value", cdcMetadataRow(
+        deleteSeq = None,
+        upsertSeq = Some(40L),
+        versionMap = versionMap(first -> 40L, second -> 40L, third -> 40L, value -> 40L)))
+    )
+
+    mergeMicrobatchOntoTargetPerLeaf(microbatch, changeArgs)
+
+    checkAnswer(spark.read.table(defaultTargetTableIdentifier.quotedString), Seq(
+      Row(1, Row("first-30", "second-10", null), "new-value", Row(null, 30L,
+        versionMap(first -> 30L, second -> 10L, value -> 20L) ++ unauthoredVersionMap(third))),
+      Row(2, Row("new", "new", "new"), "new-value", Row(null, 40L,
+        versionMap(first -> 40L, second -> 40L, third -> 40L, value -> 40L)))
+    ))
+  }
 }
