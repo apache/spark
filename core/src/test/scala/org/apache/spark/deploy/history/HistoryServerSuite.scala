@@ -258,6 +258,31 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
     }
   }
 
+  gridTest("stage attempt can omit tasks while preserving other details")(Seq(
+    "applications/local-1422981780767/stages/1/0",
+    "applications/local-1422981780767/stages/1/0?taskStatus=failed",
+    "applications/local-1426533911241/1/stages/0/0",
+    "applications/application_1628109047826_1317105/stages/0/0",
+    "applications/app-20200706201101-0003/stages/2/0?withSummaries=true")) { path =>
+    def readStage(suffix: String): JObject = {
+      val separator = if (path.contains("?")) "&" else "?"
+      val (code, json, error) = getContentAndCode(path + separator + suffix)
+      assert(code === HttpServletResponse.SC_OK)
+      assert(error.isEmpty)
+      parse(json.get).asInstanceOf[JObject]
+    }
+
+    val original = readStage("")
+    assert((original \ "tasks").isInstanceOf[JObject])
+    assert((original \ "executorSummary").isInstanceOf[JObject])
+    assert(readStage("withTasks=true") === original)
+
+    val withoutTasks = readStage("withTasks=false")
+    assert((withoutTasks \ "tasks") === JNothing)
+    assert(withoutTasks === JObject(original.obj.filterNot(_._1 == "tasks")))
+    assert(readStage("details=false&withTasks=false") === readStage("details=false"))
+  }
+
   // SPARK-10873 added the lastUpdated field for each application's attempt,
   // the REST API returns the last modified time of EVENT LOG file for this field.
   // It is not applicable to hard-code this dynamic field in a static expected file,

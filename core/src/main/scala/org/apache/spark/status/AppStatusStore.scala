@@ -228,11 +228,12 @@ private[spark] class AppStatusStore(
       details: Boolean = false,
       taskStatus: JList[v1.TaskStatus] = List().asJava,
       withSummaries: Boolean = false,
-      unsortedQuantiles: Array[Double] = Array.empty[Double]): (v1.StageData, Seq[Int]) = {
+      unsortedQuantiles: Array[Double] = Array.empty[Double],
+      withTasks: Boolean = true): (v1.StageData, Seq[Int]) = {
     val stageKey = Array(stageId, stageAttemptId)
     val stageDataWrapper = store.read(classOf[StageDataWrapper], stageKey)
     val stage = newStageData(stageDataWrapper.info, withDetail = details, taskStatus = taskStatus,
-      withSummaries = withSummaries, unsortedQuantiles = unsortedQuantiles)
+      withSummaries = withSummaries, unsortedQuantiles = unsortedQuantiles, withTasks = withTasks)
     (stage, stageDataWrapper.jobIds.toSeq)
   }
 
@@ -632,12 +633,13 @@ private[spark] class AppStatusStore(
     withDetail: Boolean = false,
     taskStatus: JList[v1.TaskStatus] = List().asJava,
     withSummaries: Boolean = false,
-    unsortedQuantiles: Array[Double] = Array.empty[Double]): v1.StageData = {
+    unsortedQuantiles: Array[Double] = Array.empty[Double],
+    withTasks: Boolean = true): v1.StageData = {
     if (!withDetail && !withSummaries) {
       stage
     } else {
       val quantiles = unsortedQuantiles.sorted
-      val tasks: Option[Map[Long, v1.TaskData]] = if (withDetail) {
+      val tasks: Option[Map[Long, v1.TaskData]] = if (withDetail && withTasks) {
         val tasks =
           taskList(stage.stageId, stage.attemptId, 0, Int.MaxValue, None, false, taskStatus)
             .map { t => (t.taskId, t) }

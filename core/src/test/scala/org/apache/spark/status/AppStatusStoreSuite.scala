@@ -35,6 +35,36 @@ class AppStatusStoreSuite extends SparkFunSuite {
   private val stageId = 1
   private val attemptId = 1
 
+  test("stage details without tasks do not iterate task records") {
+    val store = new InMemoryStore() {
+      override def view[T](klass: Class[T]): KVStoreView[T] = {
+        assert(klass != classOf[TaskDataWrapper], "Stage details must not scan tasks")
+        super.view(klass)
+      }
+    }
+    val trackingStore = new ElementTrackingStore(store, new SparkConf(false))
+    val appStore = new AppStatusStore(trackingStore)
+    try {
+      val stage = new LiveStage(new StageInfo(stageId, attemptId, "stage", 1,
+        Seq.empty, Seq.empty, "details",
+        resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID))
+      stage.write(trackingStore, 1L)
+      stage.executorSummary("executor").write(trackingStore, 1L)
+      store.write(newTaskData(1))
+      store.write(newSpeculationSummaryData(stageId, attemptId))
+
+      val result = appStore.stageAttempt(stageId, attemptId,
+        details = true, withTasks = false)._1
+      assert(result.tasks.isEmpty)
+      assert(result.executorSummary.get.keySet === Set("executor"))
+      assert(result.speculationSummary.get.numTasks === 10)
+      assert(result.numTasks === 1)
+      assert(store.read(classOf[TaskDataWrapper], 1L).taskId === 1L)
+    } finally {
+      appStore.close()
+    }
+  }
+
   test("quantile calculation: 1 task") {
     compareQuantiles(1, uiQuantiles)
   }
