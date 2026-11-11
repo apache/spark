@@ -773,6 +773,55 @@ class Scd1ForeachBatchHandlerSuite
         Row(null, 40L, versionMap(a -> 40L, first -> 40L, second -> 40L))))
   }
 
+  test(
+    "Scd1ForeachBatchHandler keeps each leaf's authorship of a struct outside the ignore-null " +
+    "selection when another column updates the row"
+  ) {
+    val detailsType = new StructType().add("first", StringType).add("second", StringType)
+    val structSourceSchema = new StructType()
+      .add("id", IntegerType)
+      .add("a", StringType)
+      .add("details", detailsType)
+      .add("seq", LongType)
+    val sourceWithoutDetails = new StructType()
+      .add("id", IntegerType)
+      .add("a", StringType)
+      .add("seq", LongType)
+    val structTargetSchema = new StructType()
+      .add("id", IntegerType)
+      .add("a", StringType)
+      .add("details", detailsType)
+      .add(AutoCdcReservedNames.cdcMetadataColName, cdcMetadataColSchemaType())
+    val a = Seq("a")
+    val first = Seq("details", "first")
+    val second = Seq("details", "second")
+    createAuxTable()
+    createTable(defaultTargetIdent, defaultTargetTableIdentifier, structTargetSchema)
+
+    executeBatch(ignoreNullsIn("a", "details"), batchId = 0L, structSourceSchema)(
+      Row(1, "a1", Row("f1", "s1"), 10L))
+    // details is selected, so its null second is ignored, and second stays authored at 10.
+    executeBatch(ignoreNullsIn("a", "details"), batchId = 1L, structSourceSchema)(
+      Row(1, "a2", Row("f2", null), 30L))
+
+    // Once details leaves the selection, an upsert that omits it updates only a, and each leaf of
+    // details keeps its own authorship.
+    executeBatch(ignoreNullsIn("a"), batchId = 2L, sourceWithoutDetails)(Row(1, "a3", 40L))
+    checkAnswer(
+      spark.read.table(defaultTargetTableIdentifier.quotedString),
+      Row(1, "a3", Row("f2", "s1"),
+        Row(null, 40L, versionMap(a -> 40L, first -> 30L, second -> 10L))))
+
+    // Once details rejoins the selection, a late upsert at 20 overwrites second, which was
+    // authored at 10, and its nulls are ignored.
+    executeBatch(ignoreNullsIn("a", "details"), batchId = 3L, structSourceSchema)(
+      Row(1, null, Row(null, "late-s"), 20L))
+    checkAnswer(
+      spark.read.table(defaultTargetTableIdentifier.quotedString),
+      Row(1, "a3", Row("f2", "late-s"),
+        Row(null, 40L, versionMap(a -> 40L, first -> 30L, second -> 20L))))
+  }
+
   // ===========================================================================================
   // Retry correctness tests
   // ===========================================================================================
