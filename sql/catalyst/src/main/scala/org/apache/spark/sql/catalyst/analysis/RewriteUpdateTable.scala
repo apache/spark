@@ -43,7 +43,6 @@ object RewriteUpdateTable extends RewriteRowLevelCommand {
 
       EliminateSubqueryAliases(aliasedTable) match {
         case r @ ExtractV2Table(tbl: SupportsRowLevelOperations) =>
-          checkNoGeneratedColumns(r, UPDATE)
           val dataAssignments = removeMetadataAssignments(assignments, isSelfAssignment)
           val updatedAttrs = updatedDataAttrs(r, dataAssignments)
           val table = buildOperationTable(tbl, UPDATE, r.options, updatedAttrs)

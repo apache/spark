@@ -58,7 +58,6 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
       EliminateSubqueryAliases(aliasedTable) match {
         case r: DataSourceV2Relation =>
-          checkNoGeneratedColumns(r, MERGE)
           validateMergeIntoConditions(m)
 
           val dataNotMatchedActions = removeMetadataAssignments(notMatchedActions)
@@ -80,7 +79,6 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
         notMatchedBySourceActions, _, _) if m.resolved && m.rewritable && m.aligned =>
       EliminateSubqueryAliases(aliasedTable) match {
         case r @ ExtractV2Table(tbl: SupportsRowLevelOperations) =>
-          checkNoGeneratedColumns(r, MERGE)
           validateMergeIntoConditions(m)
           val dataMatchedActions = removeMetadataAssignments(matchedActions)
           val dataNotMatchedActions = removeMetadataAssignments(notMatchedActions)
