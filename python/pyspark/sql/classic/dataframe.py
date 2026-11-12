@@ -1646,6 +1646,7 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
                         "arg_type": type(p).__name__,
                     },
                 )
+        probabilities = [float(p) for p in probabilities]
         probabilities = _to_list(self._sc, cast(List["ColumnOrName"], probabilities))
 
         if not isinstance(relativeError, (float, int)):
