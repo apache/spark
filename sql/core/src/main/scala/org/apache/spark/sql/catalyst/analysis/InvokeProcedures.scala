@@ -34,7 +34,11 @@ import org.apache.spark.util.ArrayImplicits._
 
 class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
 
-  override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (InvokeProcedures.suppressed.get()) plan else invokeProcedures(plan)
+  }
+
+  private def invokeProcedures(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
     // A CALL with an IN or correlated EXISTS subquery in an argument is left for CheckAnalysis to
     // reject. The optimizer would rewrite the subquery into a join under the `Call`.
     case c: Call if c.resolved && c.bound && c.execute && c.checkArgTypes().isSuccess &&
@@ -107,5 +111,20 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
           procedure.name, param.name, param.dataType)
       }
     }
+  }
+}
+
+object InvokeProcedures {
+  private val suppressed: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
+
+  /**
+   * Run `f` with CALL left unexecuted by analysis on this thread, including
+   * CALL inside EXECUTE IMMEDIATE. For callers that analyze statements without
+   * running them.
+   */
+  private[sql] def withoutInvocation[T](f: => T): T = {
+    val previous = suppressed.get()
+    suppressed.set(true)
+    try f finally suppressed.set(previous)
   }
 }
