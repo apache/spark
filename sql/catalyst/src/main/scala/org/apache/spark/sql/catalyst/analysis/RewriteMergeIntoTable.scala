@@ -168,10 +168,11 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     val retainedCondition = if (preserveSourceFilter) None else remainingCondition
     if (retainedCondition.isEmpty && checkedValues.forall(_.isDefined)) {
-      val projectList = assignments.map(_.value).zip(relation.output).map { case (expr, attr) =>
-        Alias(expr, attr.name)()
+      val (projectedPlan, projectedAssignments) = projectAssignmentValues(joinPlan, assignments)
+      val projectList = projectedAssignments.map(_.value).zip(relation.output).map {
+        case (expr, attr) => Alias(expr, attr.name)()
       }
-      Project(projectList, joinPlan)
+      Project(projectList, projectedPlan)
     } else {
       val action = insertAction.copy(
         condition = retainedCondition,
