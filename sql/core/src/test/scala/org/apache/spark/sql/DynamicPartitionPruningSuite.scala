@@ -32,6 +32,7 @@ import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, Streaming
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.StructType
 
 /**
  * Test suite for the filtering ratio policy used to trigger dynamic partition pruning (DPP).
@@ -1694,6 +1695,36 @@ abstract class DynamicPartitionPruningDataSourceSuiteBase
 abstract class DynamicPartitionPruningV1Suite extends DynamicPartitionPruningDataSourceSuiteBase {
 
   import testImplicits._
+
+  test("SPARK-61824: no standalone DPP subquery for a filtering side with a Python UDF") {
+    import IntegratedUDFTestUtils._
+    assume(shouldTestPythonUDFs)
+    withUserDefinedFunction("pyudf" -> true, "dpp_udtf" -> true) {
+      registerTestUDF(TestPythonUDF("pyudf"), spark)
+      // DPP drops a non-deterministic filtering side, so the UDTF is deterministic.
+      spark.udtf.registerPython("dpp_udtf", createUserDefinedPythonTableFunction(
+        "DppUDTF",
+        """
+          |class DppUDTF:
+          |    def eval(self):
+          |        yield 1, 'NL'
+          |        yield 2, 'NL'
+          |        yield 3, 'DE'
+          |""".stripMargin,
+        Some(StructType.fromDDL("store_id int, country string")),
+        deterministic = true))
+      withSQLConf(SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false") {
+        Seq(
+          "dim_store s ON f.store_id = s.store_id AND pyudf(s.country) = 'NL'",
+          "dim_store s ON f.store_id = pyudf(s.store_id) AND s.country = 'NL'",
+          "dpp_udtf() s ON f.store_id = s.store_id AND s.country = 'NL'").foreach { join =>
+          val df = sql(s"SELECT f.date_id, f.store_id FROM fact_sk f JOIN $join")
+          checkPartitionPruningPredicate(df, false, false)
+          checkAnswer(df, Row(1000, 1) :: Row(1010, 2) :: Row(1020, 2) :: Nil)
+        }
+      }
+    }
+  }
 
   /**
    * Check the static scan metrics with and without DPP
