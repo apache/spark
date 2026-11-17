@@ -72,18 +72,21 @@ def check_pushdown_not_disabled(
     Raise `DATA_SOURCE_PUSHDOWN_DISABLED` if `reader` implements a pushdown method while the
     corresponding pushdown configuration is disabled, so that the method is not silently ignored.
 
-    This is shared by both planning workers: `plan_data_source_read` runs it for a plain read,
+    This is shared by the planning workers: `plan_data_source_read` runs it for a plain read,
     and `data_source_pushdown_filters` runs it too, because a filter- or limit-only scan caches
     the read info in that worker and `plan_data_source_read` never runs for such a scan.
+    `plan_data_source_lookup` runs it for a lookup reader, which has no `pushLimit`.
     """
     from pyspark.errors import PySparkAssertionError
-    from pyspark.sql.datasource import DataSourceReader
+    from pyspark.sql.datasource import DataSourceLookupReader, DataSourceReader
 
+    # A lookup reader's defaults are those of `DataSourceLookupReader`, which has no `pushLimit`.
+    base = DataSourceLookupReader if isinstance(reader, DataSourceLookupReader) else DataSourceReader
     for method, conf, enabled in (
         ("pushFilters", "spark.sql.python.filterPushdown.enabled", enable_filter_pushdown),
         ("pushLimit", "spark.sql.python.limitPushdown.enabled", enable_limit_pushdown),
     ):
-        if not enabled and is_method_overridden(reader, DataSourceReader, method):
+        if not enabled and hasattr(base, method) and is_method_overridden(reader, base, method):
             raise PySparkAssertionError(
                 errorClass="DATA_SOURCE_PUSHDOWN_DISABLED",
                 messageParameters={
