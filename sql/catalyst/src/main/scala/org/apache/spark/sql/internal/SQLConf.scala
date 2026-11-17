@@ -8361,7 +8361,18 @@ object SQLConf {
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.SESSION)
     .booleanConf
-    .createWithDefault(false)
+    .createWithDefault(true)
+
+  val PYTHON_EXTERNAL_LOOKUP_REAL_TIME_MODE_ENABLED =
+    buildConf("spark.sql.python.externalLookup.realTimeMode.enabled")
+      .internal()
+      .doc("When true, a streaming query in real-time mode can run lookup joins with Python " +
+        "data sources. When false, such a query fails when Spark plans the join. Micro-batch " +
+        "queries do not use it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val NATIVE_DATA_SOURCE_PATHS = buildConf("spark.sql.dataSource.native.paths")
     .doc("Comma-separated list of native data source packages (.sparkpkg files), and of " +
@@ -11647,6 +11658,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(PYTHON_WRITE_DISTRIBUTION_AND_ORDERING_ENABLED)
 
   def pythonExternalLookupEnabled: Boolean = getConf(PYTHON_EXTERNAL_LOOKUP_ENABLED)
+
+  def pythonExternalLookupRealTimeModeEnabled: Boolean =
+    getConf(PYTHON_EXTERNAL_LOOKUP_REAL_TIME_MODE_ENABLED)
 
   def nativeDataSourceFilterPushdownEnabled: Boolean =
     getConf(NATIVE_DATA_SOURCE_FILTER_PUSHDOWN_ENABLED)
