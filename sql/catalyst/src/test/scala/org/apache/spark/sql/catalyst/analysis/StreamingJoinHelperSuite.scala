@@ -178,6 +178,21 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       rightTime.cast(LongType) <= leftTime.cast(LongType) + 120L) === None)
   }
 
+  test("state value watermark column prefers the event time and takes only TIMESTAMP columns") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType, metadata = metadata)()
+    val expiry = AttributeReference("expiry", TimestampType)()
+    val leftNtz = AttributeReference("leftNtz", TimestampNTZType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    def column(condition: Expression): Option[Attribute] =
+      StreamingJoinHelper.getStateValueWatermarkColumn(Seq(expiry, leftTime, leftNtz),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(10000L)).map(_._1)
+    // expiry comes first in input order, but state format 4 probes by the event time.
+    assert(column(expiry > rightTime && leftTime > rightTime) === Some(leftTime))
+    assert(column(expiry > rightTime) === Some(expiry))
+    assert(column(Cast(leftNtz, TimestampType, Some("UTC")) > rightTime) === None)
+  }
+
   test("extract watermark from time condition") {
     val attributesToFindConstraintFor = Seq(
       AttributeReference("leftTime", TimestampType)(),
