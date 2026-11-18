@@ -459,6 +459,10 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
             refToExpr(ref.id)
         }
 
+      case i: MergeRows.Instruction =>
+        // Instructions may be skipped, so their definitions must not be projected below MERGE.
+        inlineWithsThatGainNothing(i)
+
       case c: ConditionalExpression =>
         val newAlwaysEvaluatedInputs = c.alwaysEvaluatedInputs.map(
           rewriteWithExprAndInputPlans(
