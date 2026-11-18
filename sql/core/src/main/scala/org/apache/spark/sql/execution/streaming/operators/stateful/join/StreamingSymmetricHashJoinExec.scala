@@ -406,22 +406,30 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   protected override def doExecute(): RDD[InternalRow] = {
-    // Older versions order the V4 state of an input by its event time, so their checkpoints
-    // cannot evict that state by another column.
-    if (stateFormatVersion == 4 &&
-        conf.getConf(SQLConf.STREAMING_JOIN_STATE_V4_INDEX_VERSION) == 0) {
-      Seq((LeftSide, stateWatermarkPredicates.left, left.output),
-          (RightSide, stateWatermarkPredicates.right, right.output)).foreach {
-        case (side, predicate, attributes) =>
+    // Older versions and the legacy mode order the V4 state of an input by its event time (index
+    // version 0), so their checkpoints cannot evict that state by another column. Index version 1
+    // orders it by the column that the default mode picks, which the legacy mode cannot evict.
+    val indexVersion = conf.getConf(SQLConf.STREAMING_JOIN_STATE_V4_INDEX_VERSION)
+    if (stateFormatVersion == 4 && (indexVersion == 0 || !allowMultipleStatefulOperators)) {
+      Seq((LeftSide, stateWatermarkPredicates.left, left.output, right.output),
+          (RightSide, stateWatermarkPredicates.right, right.output, left.output)).foreach {
+        case (side, predicate, attributes, otherAttributes) =>
           val eventTime = WatermarkSupport.findEventTimeColumnIndex(
             attributes, allowMultipleEventTimeColumns = false)
-          stateValueWatermarkColumnOrdinal(predicate, attributes)
-            .filterNot(eventTime.contains).foreach { column =>
-              throw new AnalysisException(
-                errorClass = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                messageParameters = Map(
-                  "side" -> side.toString, "column" -> toSQLId(attributes(column).name)))
-            }
+          val column = if (indexVersion == 0) {
+            stateValueWatermarkColumnOrdinal(predicate, attributes)
+          } else {
+            predicate.collect { case _: JoinStateValueWatermarkPredicate =>
+              StreamingJoinHelper.getStateValueWatermarkColumn(attributes,
+                AttributeSet(otherAttributes), condition.full, Some(0L))
+            }.flatten.map { case (c, _) => attributes.indexWhere(_.semanticEquals(c)) }
+          }
+          column.filterNot(eventTime.contains).foreach { i =>
+            throw new AnalysisException(
+              errorClass = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
+              messageParameters = Map(
+                "side" -> side.toString, "column" -> toSQLId(attributes(i).name)))
+          }
       }
     }
     val stateStoreCoord = session.sessionState.streamingQueryManager.stateStoreCoordinator
@@ -782,13 +790,6 @@ case class StreamingSymmetricHashJoinExec(
         Predicate.create(expr, Seq.empty).eval _
       case _ =>
         Predicate.create(Literal(false), Seq.empty).eval _ // false = do not remove if no predicate
-    }
-
-    private[this] val stateValueWatermarkPredicateFunc = stateWatermarkPredicate match {
-      case Some(JoinStateValueWatermarkPredicate(expr, _, _)) =>
-        Predicate.create(expr, inputAttributes).eval _
-      case _ =>
-        Predicate.create(Literal(false), Seq.empty).eval _  // false = do not remove if no predicate
     }
 
     private[this] var updatedStateRowsCount = 0

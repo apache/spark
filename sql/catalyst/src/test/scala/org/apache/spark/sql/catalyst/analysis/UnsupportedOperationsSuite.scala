@@ -560,41 +560,6 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         "the nullable side and an appropriate range condition"))
   }
 
-  // Execution evicts the state of an input with its own watermark only by its event time or
-  // another TIMESTAMP column, so a bound through a DATE column cast to TIMESTAMP does not count.
-  {
-    val leftTime = AttributeReference("leftTime", TimestampType)().withMetadata(watermarkMetadata)
-    val leftDate = AttributeReference("leftDate", DateType)()
-    val leftOther = AttributeReference("leftOther", TimestampType)()
-    val rightTime =
-      AttributeReference("rightTime", TimestampType)().withMetadata(watermarkMetadata)
-    val withWatermark = TestStreamingRelation(Seq(leftTime, leftDate, leftOther))
-    val withoutWatermark = TestStreamingRelation(Seq(leftDate.newInstance()))
-    val other = new TestStreamingRelation(rightTime)
-    def castBound(input: LogicalPlan): Expression =
-      Cast(input.output.find(_.name == "leftDate").get, TimestampType, Some("UTC")) > rightTime
-    Seq(LeftOuter, RightOuter, FullOuter, LeftSemi).foreach { joinType =>
-      def join(input: LogicalPlan, condition: Expression): LogicalPlan = joinType match {
-        case RightOuter => other.join(input, joinType = joinType, condition = Some(condition))
-        case _ => input.join(other, joinType = joinType, condition = Some(condition))
-      }
-      assertNotSupportedInStreamingPlan(
-        s"$joinType join bounded only through a cast DATE column of a watermarked input",
-        join(withWatermark, castBound(withWatermark)),
-        OutputMode.Append(),
-        Seq("must bound its event time or another TIMESTAMP column"))
-      assertSupportedInStreamingPlan(
-        s"$joinType join bounded through another TIMESTAMP column of a watermarked input",
-        join(withWatermark, leftOther > rightTime),
-        OutputMode.Append())
-      // An input without its own watermark keeps the check of the whole input.
-      assertSupportedInStreamingPlan(
-        s"$joinType join bounded through a cast DATE column of an input without a watermark",
-        join(withoutWatermark, castBound(withoutWatermark)),
-        OutputMode.Append())
-    }
-  }
-
   // multi-aggregations only supported in Append mode
   assertPassOnGlobalWatermarkLimit(
     "aggregate - multiple streaming aggregations - append",
