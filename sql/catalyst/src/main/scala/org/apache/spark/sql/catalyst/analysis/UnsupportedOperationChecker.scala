@@ -965,6 +965,17 @@ object UnsupportedOperationChecker extends Logging {
   private def checkForStreamStreamJoinWatermark(join: Join): Unit = {
     val watermarkInJoinKeys = StreamingJoinHelper.isWatermarkInJoinKeys(join)
 
+    // Execution evicts the state of an input with its own watermark only by the column that
+    // getStateValueWatermarkColumn picks, such as not by a DATE column cast to TIMESTAMP.
+    def hasValidRange(input: LogicalPlan, other: LogicalPlan): Boolean =
+      if (input.output.exists(_.metadata.contains(EventTimeWatermark.delayKey))) {
+        StreamingJoinHelper.getStateValueWatermarkColumn(
+          input.output, other.outputSet, join.condition, Some(1000000)).isDefined
+      } else {
+        StreamingJoinHelper.getStateValueWatermark(
+          input.outputSet, other.outputSet, join.condition, Some(1000000)).isDefined
+      }
+
     // Check if the nullable side has a watermark, and there's a range condition which
     // implies a state value watermark on the first side.
     // Only whether a cutoff exists matters here. It is the same whether or not inexact terms
@@ -989,7 +1000,9 @@ object UnsupportedOperationChecker extends Logging {
       throwError(
         s"Stream-stream ${join.joinType} join between two streaming DataFrame/Datasets " +
           "is not supported without a watermark in the join keys, or a watermark on " +
-          "the nullable side and an appropriate range condition")(join)
+          "the nullable side and an appropriate range condition. A range condition on an " +
+          "input with its own watermark must bound its event time or another TIMESTAMP " +
+          "column")(join)
     }
   }
 }
