@@ -568,7 +568,15 @@ object OrcUtils extends Logging {
     val readSchema = if (canPruneCols) {
       resultSchema
     } else {
-      StructType(dataSchema.fields ++ partitionSchema.fields)
+      // ORC maps the top-level fields to the file by position here, so every field of the data
+      // schema is read. Read a required field with its type in the result schema though, which
+      // can be pruned to the required nested fields: ORC resolves the nested fields of that type
+      // by name, while the readers convert a nested value to the required type by position. Like
+      // `requestedColumnIds`, this looks up the required fields by name in the data schema.
+      val requiredFields = resultSchema.fields.dropRight(partitionSchema.length)
+        .map(f => f.name -> f).toMap
+      StructType(dataSchema.fields.map(f => requiredFields.getOrElse(f.name, f)) ++
+        partitionSchema.fields)
     }
     // Spark CHAR/VARCHAR in the read schema are Catalyst constraints; ask ORC for STRING.
     val resultSchemaString =
