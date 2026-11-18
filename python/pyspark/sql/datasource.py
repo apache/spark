@@ -1563,7 +1563,9 @@ class DataSourceLookupReader(ABC):
         return 1000
 
     @abstractmethod
-    def lookup(self, parameters: List[Tuple]) -> Iterator[Tuple[int, Tuple]]:
+    def lookup(
+        self, parameters: List[Tuple]
+    ) -> Union[Iterator[Tuple[int, Tuple]], Iterator["RecordBatch"]]:
         """
         Looks up the stored rows that match each of the given parameter rows.
 
@@ -1596,7 +1598,7 @@ class DataSourceLookupReader(ABC):
 
         Returns
         -------
-        iterator of (int, tuple or :class:`Row`) pairs
+        iterator of (int, tuple or :class:`Row`) pairs, or of PyArrow's `RecordBatch`
             One `(ordinal, row)` pair per result row, in any order. `ordinal` is the position of
             the matched parameter row in `parameters`: an `int` in ``[0, len(parameters))``,
             not a `bool` or `None`. `row` is a tuple in the order of the read schema, or a
@@ -1605,13 +1607,20 @@ class DataSourceLookupReader(ABC):
             matches several parameter rows is returned once per ordinal, and equal stored rows
             are each returned.
 
+            It can also return an iterator of PyArrow's `RecordBatch`, as
+            :meth:`DataSourceReader.read` can: the first column of each batch is the ordinal of
+            each row, of any integer type and with no nulls, and the other columns are those of
+            the read schema, with their names and the Arrow types that a batch of
+            :meth:`DataSourceReader.read` has. The first value that the iterator yields decides
+            the form for the whole call.
+
         Notes
         -----
         Every returned row must carry the stored values of the columns that the selected
         predicates read. A value may be NULL only where both the table and the read schema
-        allow one. The Python worker rounds a DECIMAL to the scale of its column, half to even,
-        and it must then fit the column's precision. The results may omit a row
-        that fails a pushed filter. Do not keep `parameters` after the generator ends.
+        allow one. In the `(ordinal, row)` form, the Python worker rounds a DECIMAL to the scale
+        of its column, half to even, and it must then fit the column's precision. The results may
+        omit a row that fails a pushed filter. Do not keep `parameters` after the generator ends.
 
         Spark fails the task when this method raises an exception, and when its result breaks
         this contract, for example with an item that is not an `(ordinal, row)` pair, an
@@ -1631,10 +1640,26 @@ class DataSourceLookupReader(ABC):
 
         Examples
         --------
+        Yields `(ordinal, row)` pairs:
+
         >>> def lookup(self, parameters):
         ...     for ordinal, (user_id,) in enumerate(parameters):
         ...         for row in self.backend.get(user_id):
         ...             yield ordinal, row
+
+        Yields PyArrow RecordBatches, with the ordinal as the first column:
+
+        >>> def lookup(self, parameters):
+        ...     import pyarrow as pa
+        ...     ordinals, user_ids, names = [], [], []
+        ...     for ordinal, (user_id,) in enumerate(parameters):
+        ...         for row in self.backend.get(user_id):
+        ...             ordinals.append(ordinal)
+        ...             user_ids.append(row[0])
+        ...             names.append(row[1])
+        ...     yield pa.RecordBatch.from_pydict(
+        ...         {"ordinal": ordinals, "user_id": user_ids, "name": names}
+        ...     )
         """
         ...
 
