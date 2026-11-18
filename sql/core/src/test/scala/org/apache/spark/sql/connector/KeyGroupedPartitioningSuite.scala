@@ -113,6 +113,16 @@ abstract class KeyGroupedPartitioningSuiteBase extends DistributionAndOrderingSu
     collect(plan) { case s: BatchScanExec => s }
   }
 
+  /** The nodes of the whole-stage codegen stages of `plan`, down to their inputs. */
+  protected def codegenStageNodes(plan: SparkPlan): Seq[SparkPlan] = {
+    def inStage(plan: SparkPlan): Seq[SparkPlan] = plan match {
+      case _: InputAdapter => Nil
+      case _ => plan +: plan.children.flatMap(inStage)
+    }
+    collect(plan) { case stage: WholeStageCodegenExec => stage }
+      .flatMap(stage => inStage(stage.child))
+  }
+
 }
 
 /**
@@ -450,85 +460,6 @@ trait KeyGroupedPartitioningRuntimeFilterTests extends KeyGroupedPartitioningSui
     }
   }
 
-  /**
-   * Runs `f` over `items` and `purchases`, both partitioned by the ids 1 to 7, with `rowsPerKey`
-   * rows in each `purchases` key, under the confs of a DPP subquery that reuses no broadcast.
-   */
-  private def withDppSubqueryTables(rowsPerKey: Int)(f: => Unit): Unit = {
-    withSQLConf(
-        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
-        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
-        SQLConf.DYNAMIC_PARTITION_PRUNING_FALLBACK_FILTER_RATIO.key -> "10") {
-      createTable(items, itemsColumns, Array(identity("id")))
-      sql(s"INSERT INTO testcat.ns.$items VALUES " + (1 to 7).map(i =>
-        s"($i, 'x', 10.0, cast('2020-01-01' as timestamp))").mkString(", "))
-      createTable(purchases, purchasesColumns, Array(identity("item_id")))
-      sql(s"INSERT INTO testcat.ns.$purchases VALUES " + (1 to 7).flatMap(i =>
-        Seq.fill(rowsPerKey)(s"($i, $i.0, cast('2020-01-01' as timestamp))")).mkString(", "))
-      f
-    }
-  }
-
-  /**
-   * Checks the rows of `query`, and that its join plans no shuffle. With AQE off only. With AQE on,
-   * the copies of the join's scan plan their partitions when the result stage is created and asks
-   * `supportsColumnar`, before the DPP subquery prunes the shared `Scan`. That holds for a scan in
-   * the default `PARTITION_DEFINED` columnar support mode, as the fixtures' scans are.
-   * `KeyGroupedPartitioningSuite` runs AQE on over a scan that declares its mode.
-   */
-  private def checkStoragePartitionedJoin(query: String, expected: Seq[Row]): Unit = {
-    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-      val df = sql(query)
-      checkAnswer(df, expected)
-      val plan = df.queryExecution.executedPlan
-      assert(collectShuffles(plan).isEmpty,
-        s"The join should stay storage-partitioned:\n$plan")
-    }
-  }
-
-  test("SPARK-60752: a DPP subquery's build side does not change the layout of the scan it " +
-    "shares with the join") {
-    // A DPP subquery that does not reuse a broadcast plans its build side again, over the same
-    // `Scan` as the join's `purchases` scan. A scalar subquery filter on `item_id` is a runtime
-    // filter of both, and the subquery runs it first, which prunes the shared `Scan` if it filters
-    // itself in place. The join's scan is a copy made after planning, when the scalar subquery is
-    // replaced by a reused one. Had it planned its partitions again, it would report fewer of them
-    // than `items`, and the join would fail with "Can't zip RDDs". Of the suites that run this,
-    // only the V2 filter one prunes the shared `Scan` on this predicate.
-    withDppSubqueryTables(rowsPerKey = 1) {
-      checkStoragePartitionedJoin(
-        s"SELECT i.id, p.price FROM testcat.ns.$items i JOIN testcat.ns.$purchases p " +
-          s"ON i.id = p.item_id WHERE i.id = " +
-          s"(SELECT max(item_id) FROM testcat.ns.$purchases WHERE price > 4.0)",
-        Seq(Row(7L, 7.0f)))
-    }
-  }
-
-  test("SPARK-60752: a nested DPP filter on a DPP subquery's build side does not change the " +
-    "layout of the scan it shares with the join") {
-    // As above, with a DPP filter from a broadcast dimension as the build side's own runtime
-    // filter, on which every scan that filters itself in place prunes the shared `Scan`. Two rows
-    // per key give `purchases` two splits per key, so a GroupPartitionsExec groups that side and
-    // checks the layout of the copied scan. With `flag = 2` the build side's filter prunes every
-    // split.
-    val dim = "dim"
-    withDppSubqueryTables(rowsPerKey = 2) {
-      createTable(dim, Array(Column.create("k", LongType), Column.create("flag", IntegerType)),
-        Array.empty)
-      sql(s"INSERT INTO testcat.ns.$dim VALUES " +
-        (1 to 7).map(i => s"($i, ${if (i >= 5) 1 else 0})").mkString(", "))
-      Seq(1 -> (5 to 7), 2 -> Nil).foreach { case (flag, ids) =>
-        checkStoragePartitionedJoin(
-          s"SELECT i.id, p.price FROM testcat.ns.$items i JOIN " +
-            s"(SELECT /*+ BROADCAST(d) */ p.item_id, p.price FROM testcat.ns.$purchases p " +
-            s"JOIN testcat.ns.$dim d ON p.item_id = d.k WHERE d.flag = $flag) p " +
-            "ON i.id = p.item_id",
-          ids.flatMap(i => Seq.fill(2)(Row(i.toLong, i.toFloat))))
-      }
-    }
-  }
-
   test("SPARK-60260: a storage-partitioned join keeps the planned keyed layout when v2 bucketing " +
     "is disabled after planning") {
     // reportedKeyedPartitioning used to read spark.sql.sources.v2.bucketing.enabled at execution,
@@ -629,8 +560,8 @@ trait KeyGroupedPartitioningRuntimeFilterTests extends KeyGroupedPartitioningSui
 
       // Shape 4: a scalar subquery over the keyed column is a runtime filter of the keyed scan too.
       // Without this fix it returns 1 of 3 rows with AQE off, or fails to zip with the Catalyst
-      // runtime filters. DPP stays off here; with it on and AQE off the Catalyst runtime filters
-      // hit a separate, pre-existing failure (SPARK-60752).
+      // runtime filters. DPP stays off here, so the scalar subquery is the keyed scan's only
+      // runtime filter. The SPARK-60752 tests below cover a scalar subquery filter with DPP on.
       Seq(true, false).foreach { aqe =>
         withSQLConf(
             SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false",
@@ -647,6 +578,85 @@ trait KeyGroupedPartitioningRuntimeFilterTests extends KeyGroupedPartitioningSui
               groupPartitions = false, shuffle = false)
           }
         }
+      }
+    }
+  }
+
+  /**
+   * Runs `f` over `items` and `purchases`, both partitioned by the ids 1 to 7, with `rowsPerKey`
+   * rows in each `purchases` key, under the confs of a DPP subquery that reuses no broadcast.
+   */
+  private def withDppSubqueryTables(rowsPerKey: Int)(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_FALLBACK_FILTER_RATIO.key -> "10") {
+      createTable(items, itemsColumns, Array(identity("id")))
+      sql(s"INSERT INTO testcat.ns.$items VALUES " + (1 to 7).map(i =>
+        s"($i, 'x', 10.0, cast('2020-01-01' as timestamp))").mkString(", "))
+      createTable(purchases, purchasesColumns, Array(identity("item_id")))
+      sql(s"INSERT INTO testcat.ns.$purchases VALUES " + (1 to 7).flatMap(i =>
+        Seq.fill(rowsPerKey)(s"($i, $i.0, cast('2020-01-01' as timestamp))")).mkString(", "))
+      f
+    }
+  }
+
+  /**
+   * Checks the rows of `query`, and that its join plans no shuffle. With AQE off only. With AQE on,
+   * the copies of the join's scan plan their partitions when the result stage is created and asks
+   * `supportsColumnar`, before the DPP subquery prunes the shared `Scan`. That holds for a scan in
+   * the default `PARTITION_DEFINED` columnar support mode, as the fixtures' scans are.
+   * `KeyGroupedPartitioningSuite` runs AQE on over a scan that declares its mode.
+   */
+  private def checkStoragePartitionedJoin(query: String, expected: Seq[Row]): Unit = {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = sql(query)
+      checkAnswer(df, expected)
+      val plan = df.queryExecution.executedPlan
+      assert(collectShuffles(plan).isEmpty,
+        s"The join should stay storage-partitioned:\n$plan")
+    }
+  }
+
+  test("SPARK-60752: a DPP subquery's build side does not change the layout of the scan it " +
+    "shares with the join") {
+    // A DPP subquery that does not reuse a broadcast plans its build side again, over the same
+    // `Scan` as the join's `purchases` scan. A scalar subquery filter on `item_id` is a runtime
+    // filter of both, and the subquery runs it first, which prunes the shared `Scan` if it filters
+    // itself in place. The join's scan is a copy made after planning, when the scalar subquery is
+    // replaced by a reused one. Had it planned its partitions again, it would report fewer of them
+    // than `items`, and the join would fail with "Can't zip RDDs". Of the suites that run this,
+    // only the V2 filter one prunes the shared `Scan` on this predicate.
+    withDppSubqueryTables(rowsPerKey = 1) {
+      checkStoragePartitionedJoin(
+        s"SELECT i.id, p.price FROM testcat.ns.$items i JOIN testcat.ns.$purchases p " +
+          s"ON i.id = p.item_id WHERE i.id = " +
+          s"(SELECT max(item_id) FROM testcat.ns.$purchases WHERE price > 4.0)",
+        Seq(Row(7L, 7.0f)))
+    }
+  }
+
+  test("SPARK-60752: a nested DPP filter on a DPP subquery's build side does not change the " +
+    "layout of the scan it shares with the join") {
+    // As above, with a DPP filter from a broadcast dimension as the build side's own runtime
+    // filter, on which every scan that filters itself in place prunes the shared `Scan`. Two rows
+    // per key give `purchases` two splits per key, so a GroupPartitionsExec groups that side and
+    // checks the layout of the copied scan. With `flag = 2` the build side's filter prunes every
+    // split.
+    val dim = "dim"
+    withDppSubqueryTables(rowsPerKey = 2) {
+      createTable(dim, Array(Column.create("k", LongType), Column.create("flag", IntegerType)),
+        Array.empty)
+      sql(s"INSERT INTO testcat.ns.$dim VALUES " +
+        (1 to 7).map(i => s"($i, ${if (i >= 5) 1 else 0})").mkString(", "))
+      Seq(1 -> (5 to 7), 2 -> Nil).foreach { case (flag, ids) =>
+        checkStoragePartitionedJoin(
+          s"SELECT i.id, p.price FROM testcat.ns.$items i JOIN " +
+            s"(SELECT /*+ BROADCAST(d) */ p.item_id, p.price FROM testcat.ns.$purchases p " +
+            s"JOIN testcat.ns.$dim d ON p.item_id = d.k WHERE d.flag = $flag) p " +
+            "ON i.id = p.item_id",
+          ids.flatMap(i => Seq.fill(2)(Row(i.toLong, i.toFloat))))
       }
     }
   }
@@ -4726,6 +4736,27 @@ class KeyGroupedPartitioningSuite
         assert(allGroupPartitions.size === 1,
           "expected 1 GroupPartitionsExec above the checkpointed join for dedup")
       }
+    }
+  }
+
+  test("SPARK-60541: a checkpointed scan with a transform partitioning stays in whole-stage " +
+      "codegen") {
+    // The test catalog's `bucket` has only `produceResult`, so a node that evaluates it runs
+    // outside whole-stage codegen. The scan of the checkpoint only reports it in its partitioning.
+    createTable(items, Array(Column.create("id", LongType), Column.create("name", StringType)),
+      Array(bucket(4, "id")))
+    sql(s"INSERT INTO testcat.ns.$items VALUES (1, 'a'), (2, 'b'), (3, 'a'), (5, 'c')")
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = spark.table(s"testcat.ns.$items").localCheckpoint().groupBy("name").count()
+      checkAnswer(df, Seq(Row("a", 2), Row("b", 1), Row("c", 1)))
+      val plan = df.queryExecution.executedPlan
+      val scans = collect(plan) { case r: RDDScanExec => r }
+      assert(scans.size == 1 && (scans.head.outputPartitioning match {
+        case k: physical.KeyedPartitioning =>
+          k.expressions.exists(_.isInstanceOf[TransformExpression])
+        case _ => false
+      }), s"test setup:\n$plan")
+      assert(codegenStageNodes(plan).exists(_.isInstanceOf[RDDScanExec]), plan)
     }
   }
 
