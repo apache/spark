@@ -995,7 +995,11 @@ object UnsupportedOperationChecker extends Logging {
         join.condition, Some(1000000), inexactTermsAsExact = true,
         seesThroughUnixTimeFunctions).isDefined
     val hasValidWatermarkRange = join.joinType match {
-      case LeftOuter | LeftSemi => hasCutoff(join.left, join.right)
+      case LeftOuter => hasCutoff(join.left, join.right)
+      // A left semi join emits a left row when it matches, so a range condition that gives no
+      // cutoff, such as a constant-only one, only keeps its state from being evicted. Earlier
+      // versions accepted such joins, and they return correct results.
+      case LeftSemi => hasCutoff(join.left, join.right, risingCutoffsOnly = false)
       case RightOuter => hasCutoff(join.right, join.left)
       case FullOuter => hasCutoff(join.left, join.right) || hasCutoff(join.right, join.left)
       case _ =>
