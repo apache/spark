@@ -291,6 +291,16 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   /**
+   * The cast to TIMESTAMP whose value orders the state of an input, when the input is evicted by
+   * such a cast of one of its columns.
+   */
+  private def stateOrderCast(side: JoinSide): Option[Expression] =
+    stateEviction(side, evictionRules) match {
+      case JoinStateEviction.ByValue(_, _, cast) => cast
+      case _ => None
+    }
+
+  /**
    * What the state of each input is ordered by, from the plan, so that it does not depend on the
    * watermark of a batch. State format version 4 orders the state by it, and records it in the
    * operator metadata. [[stateWatermarkPredicates]] follows the same eviction.
@@ -882,7 +892,8 @@ case class StreamingSymmetricHashJoinExec(
       skippedNullValueCount = skippedNullValueCount,
       joinStoreGenerator = joinStateManagerStoreGenerator,
       joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark,
-      stateValueWatermarkColumnOrdinal = thisSideStateOrder.valueOrdinal)
+      stateValueWatermarkColumnOrdinal = thisSideStateOrder.valueOrdinal,
+      stateValueWatermarkCast = stateOrderCast(joinSide))
 
     private[this] val keyGenerator = UnsafeProjection.create(joinKeys, inputAttributes)
 

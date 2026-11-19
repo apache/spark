@@ -117,11 +117,18 @@ object JoinStateEviction {
   case class ByKey(keyOrdinal: Int) extends JoinStateEviction
 
   /**
-   * By the value of `column`. With `conditionBoundsColumn`, the condition bounds `column`, whose
-   * cutoff is solved on its own, and a row with a NULL in it can never match. Otherwise `column`
-   * is the event time, with the cutoff solved over the whole input.
+   * By the value of `column`, or of `cast` of it to TIMESTAMP when set. With
+   * `conditionBoundsColumn`, the condition bounds that value, whose cutoff is solved on its own,
+   * and a row with a NULL in it can never match. Otherwise `column` is the event time, with the
+   * cutoff solved over the whole input.
    */
-  case class ByValue(column: Attribute, conditionBoundsColumn: Boolean) extends JoinStateEviction
+  case class ByValue(
+      column: Attribute,
+      conditionBoundsColumn: Boolean,
+      cast: Option[Cast] = None) extends JoinStateEviction {
+    /** What eviction compares with the cutoff. */
+    def evicted: Expression = cast.getOrElse(column)
+  }
 
   /** The state is never evicted. */
   case object NotEvicted extends JoinStateEviction
@@ -352,9 +359,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
 
   /**
    * Get the column that evicts the state of an input with its own watermark, with its state value
-   * watermark. That is the event time if the condition bounds it, and otherwise the first other
-   * TIMESTAMP column in input order that the condition bounds. Each column is solved on its own,
-   * so the cutoff applies to the column that the condition bounds.
+   * watermark. That is the event time if the condition bounds it, then the first other TIMESTAMP
+   * column in input order that the condition bounds, and then the first cast of another column
+   * to TIMESTAMP, such as a DATE column, that the condition bounds. Each column is solved on its
+   * own, so the cutoff applies to the column that the condition bounds. A cast is returned as it
+   * is in the condition, so eviction evaluates it with the same time zone.
    */
   def getStateValueWatermarkColumn(
       inputAttributes: Seq[Attribute],
@@ -362,16 +371,20 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       joinCondition: Option[Expression],
       eventWatermark: Option[Long],
       inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): Option[(Attribute, Long)] = {
+      seesThroughUnixTimeFunctions: Boolean): Option[(Expression, Long)] = {
     val eventTime = inputAttributes.find(_.metadata.contains(delayKey))
     val references = joinCondition.map(_.references).getOrElse(AttributeSet.empty)
     val candidates = eventTime.toSeq ++ inputAttributes.filter { a =>
       a.dataType == TimestampType && !eventTime.exists(_.semanticEquals(a)) &&
         references.contains(a)
     }
-    candidates.iterator.flatMap { a =>
-      getStateValueWatermark(AttributeSet(a), attributesWithEventWatermark, joinCondition,
-        eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions).map(a -> _)
+    val casts = joinCondition.toSeq.flatMap(_.collect {
+      case c @ Cast(a: Attribute, TimestampType, _, _)
+          if inputAttributes.exists(_.semanticEquals(a)) => c
+    })
+    (candidates ++ casts).iterator.flatMap { e =>
+      getStateValueWatermark(e.references, attributesWithEventWatermark, joinCondition,
+        eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions).map(e -> _)
     }.nextOption()
   }
 
@@ -385,8 +398,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *  - the legacy mode keeps applying a cutoff on any column of the input to its event time;
    *  - without `evictByBoundedColumn`, which a restored checkpoint can keep, so does an input
    *    that the condition bounds only through another column, as earlier versions did.
-   * An input that the condition bounds through none of the columns that eviction accepts, such as
-   * only through a numeric column or a DATE column cast to TIMESTAMP, is not evicted, unless
+   * An input that the condition bounds through none of the columns or casts that eviction
+   * accepts, such as only through a bare LONG column, is not evicted, unless
    * `wholeInputFallback` keeps the earlier eviction by its event time for it.
    *
    * State format version 4 orders its state by the result and records that order, see
@@ -410,10 +423,15 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Any watermark value gives the same answer on whether a cutoff exists.
     val anyWatermark = Some(0L)
     val other = AttributeSet(otherInputAttributes)
-    def bounded: Option[Attribute] = if (rules.legacyMode) None else {
+    def bounded: Option[ByValue] = if (rules.legacyMode) None else {
       getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
         rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).map(_._1)
         .filter(c => rules.evictByBoundedColumn || eventTime.exists(_.semanticEquals(c)))
+        .map {
+          case c @ Cast(a: Attribute, _, _, _) =>
+            ByValue(a, conditionBoundsColumn = true, cast = Some(c))
+          case a: Attribute => ByValue(a, conditionBoundsColumn = true)
+        }
     }
     def wholeInput: Option[Attribute] = eventTime.filter { _ =>
       getStateValueWatermark(AttributeSet(inputAttributes), other, joinCondition,
@@ -421,7 +439,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     }
     joinKeyOrdinalForWatermark.map(ByKey).getOrElse {
       eventTime.flatMap { _ =>
-        bounded.map(ByValue(_, conditionBoundsColumn = true)).orElse {
+        bounded.orElse {
           if (rules.wholeInputFallback) wholeInput.map(ByValue(_, conditionBoundsColumn = false))
           else None
         }
@@ -440,7 +458,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       eventWatermark: Option[Long],
       rules: JoinEvictionRules): Option[Long] = {
     val solvedFor = if (eviction.conditionBoundsColumn) {
-      AttributeSet(eviction.column)
+      eviction.evicted.references
     } else {
       AttributeSet(inputAttributes)
     }
