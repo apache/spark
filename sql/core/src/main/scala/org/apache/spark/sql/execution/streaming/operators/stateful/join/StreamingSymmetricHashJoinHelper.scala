@@ -77,12 +77,15 @@ object StreamingSymmetricHashJoinHelper extends Logging {
   }
   /**
    * Predicate for watermark on state values. See [[JoinStateKeyWatermarkPredicate]] for
-   * the semantics of `stateWatermark` and `prevStateWatermark`.
+   * the semantics of `stateWatermark` and `prevStateWatermark`. `conditionBoundsColumn` is true
+   * when the join condition bounds the column that `expr` tests, so that a row with a NULL in it
+   * can never match.
    */
   case class JoinStateValueWatermarkPredicate(
       expr: Expression,
       stateWatermark: Long,
-      prevStateWatermark: Option[Long] = None)
+      prevStateWatermark: Option[Long] = None,
+      conditionBoundsColumn: Boolean = false)
     extends JoinStateWatermarkPredicate {
     def desc: String = "value predicate"
   }
