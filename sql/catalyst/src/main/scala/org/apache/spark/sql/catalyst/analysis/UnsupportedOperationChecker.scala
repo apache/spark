@@ -244,7 +244,7 @@ object UnsupportedOperationChecker extends Logging {
                 s"Its state is evicted by its join key ${keys(ordinal).sql}, not by its event " +
                   "time, as the join keys have a watermark, so join that input on its event " +
                   "time there"
-              case JoinStateEviction.ByValue(column, _) =>
+              case JoinStateEviction.ByValue(column, _, _) =>
                 val name = QueryCompilationErrors.toSQLId(Seq(column.name))
                 s"Its state is evicted by $name, which the join condition bounds, not by its " +
                   "event time, so add a range condition that bounds the event time of that " +
@@ -285,7 +285,7 @@ object UnsupportedOperationChecker extends Logging {
     eviction match {
       case JoinStateEviction.ByKey(ordinal) =>
         isEventTimeOrWindowEnd(keys(ordinal), input.output.filter(hasEventTimeCol))
-      case JoinStateEviction.ByValue(column, _) => hasEventTimeCol(column)
+      case JoinStateEviction.ByValue(column, _, _) => hasEventTimeCol(column)
       case JoinStateEviction.NotEvicted => false
     }
 

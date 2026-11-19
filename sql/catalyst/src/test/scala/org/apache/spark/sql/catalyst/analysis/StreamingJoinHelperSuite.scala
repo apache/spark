@@ -206,20 +206,22 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       _.getMessage.getFormattedMessage.contains("Error trying to extract state constraint")))
   }
 
-  test("state value watermark column prefers the event time and takes only TIMESTAMP columns") {
+  test("state value watermark column prefers the event time, then TIMESTAMP columns and casts") {
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = metadata)()
     val expiry = AttributeReference("expiry", TimestampType)()
     val leftNtz = AttributeReference("leftNtz", TimestampNTZType)()
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
-    def column(condition: Expression): Option[Attribute] =
+    def column(condition: Expression): Option[Expression] =
       StreamingJoinHelper.getStateValueWatermarkColumn(Seq(expiry, leftTime, leftNtz),
         AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact = false,
         seesThroughUnixTimeFunctions = true).map(_._1)
     // expiry comes first in input order, but state format 4 probes by the event time.
     assert(column(expiry > rightTime && leftTime > rightTime) === Some(leftTime))
     assert(column(expiry > rightTime) === Some(expiry))
-    assert(column(Cast(leftNtz, TimestampType, Some("UTC")) > rightTime) === None)
+    val ntzCast = Cast(leftNtz, TimestampType, Some("UTC"))
+    assert(column(ntzCast > rightTime) === Some(ntzCast))
+    assert(column(ntzCast > rightTime && expiry > rightTime) === Some(expiry))
 
     // Among other TIMESTAMP columns, the first in input order wins.
     val deadline = AttributeReference("deadline", TimestampType)()
@@ -270,12 +272,15 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       ByValue(leftTime, conditionBoundsColumn = true))
     assert(eviction(leftTime > rightTime, JoinEvictionRules.legacy) ===
       ByValue(leftTime, conditionBoundsColumn = false))
-    // A bound only through a DATE column cast to TIMESTAMP, or a number, gives no eviction. The
-    // earlier rules applied it to the event time.
+    // A bound only through a DATE column cast to TIMESTAMP evicts by that cast, and one only
+    // through a number gives no eviction. The earlier rules applied both to the event time.
     val leftNumber = AttributeReference("leftNumber", LongType)()
-    Seq(Cast(leftDate, TimestampType, Some("UTC")) >= rightTime,
-        rightTime.cast(LongType) <= leftNumber).foreach { condition =>
-      assert(eviction(condition, defaultRules, left :+ leftNumber) === NotEvicted)
+    val dateCast = Cast(leftDate, TimestampType, Some("UTC"))
+    assert(eviction(dateCast >= rightTime, defaultRules) ===
+      ByValue(leftDate, conditionBoundsColumn = true, cast = Some(dateCast)))
+    assert(eviction(rightTime.cast(LongType) <= leftNumber, defaultRules, left :+ leftNumber) ===
+      NotEvicted)
+    Seq(dateCast >= rightTime, rightTime.cast(LongType) <= leftNumber).foreach { condition =>
       assert(eviction(condition, withoutFix, left :+ leftNumber) ===
         ByValue(leftTime, conditionBoundsColumn = false))
     }

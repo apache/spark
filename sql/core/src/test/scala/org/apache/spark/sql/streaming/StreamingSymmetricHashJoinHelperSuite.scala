@@ -101,15 +101,19 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         .left.map(_.asInstanceOf[JoinStateValueWatermarkPredicate])
     assert(predicate(rightTime <= expiry, defaultRules).get.conditionBoundsColumn)
     assert(!predicate(rightTime <= expiry, JoinEvictionRules.legacy).get.conditionBoundsColumn)
-    // The condition bounds only leftDate, so the input is not evicted. A restored checkpoint
-    // keeps the earlier eviction by its event time, with the scan start solved over the whole
-    // input.
+    // The condition bounds only leftDate cast to TIMESTAMP, which evicts the input. Late-input
+    // filtering does not bound the cast, so the scan starts from the beginning. A restored
+    // checkpoint keeps the earlier eviction by its event time, with the scan start solved over
+    // the whole input.
     val castBounded = Cast(leftDate, TimestampType, Some("UTC")) >= rightTime
-    assert(predicate(castBounded, defaultRules).isEmpty)
-    val p = predicate(castBounded, restoredRules).get
-    assert(p.expr.references === AttributeSet(leftTime))
-    assert(!p.conditionBoundsColumn)
-    assert(p.prevStateWatermark === Some(99999L))
+    val p = predicate(castBounded, defaultRules).get
+    assert(p.expr.references === AttributeSet(leftDate))
+    assert(p.conditionBoundsColumn)
+    assert(p.prevStateWatermark === None)
+    val restored = predicate(castBounded, restoredRules).get
+    assert(restored.expr.references === AttributeSet(leftTime))
+    assert(!restored.conditionBoundsColumn)
+    assert(restored.prevStateWatermark === Some(99999L))
   }
 
   test("a checkpoint without the join output watermark check keeps only a pick of the event " +

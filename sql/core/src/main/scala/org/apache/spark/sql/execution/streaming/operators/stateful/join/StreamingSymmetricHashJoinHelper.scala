@@ -205,7 +205,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
         case JoinStateEviction.ByKey(_) => eventTimeWatermarkForEviction
         // case 2 in the StreamingSymmetricHashJoinExec docs
-        case eviction @ JoinStateEviction.ByValue(column, _)
+        case eviction @ JoinStateEviction.ByValue(column, _, _)
             if column.metadata.contains(delayKey) =>
           StreamingJoinHelper.stateValueCutoff(eviction, oneSideInputAttributes,
             otherSideInputAttributes, condition, eventTimeWatermarkForEviction, rules)
@@ -277,7 +277,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               prevStateKeyWatermark)
           }
         // case 2 in the StreamingSymmetricHashJoinExec docs
-        case eviction @ JoinStateEviction.ByValue(column, bounds) =>
+        case eviction @ JoinStateEviction.ByValue(column, bounds, cast) =>
           val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
           def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(
             eviction, oneSideInputAttributes, otherSideInputAttributes, condition, watermark, rules)
@@ -296,11 +296,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             //  cutoff and the smallest value of that column appended since the previous eviction
             //  needs bookkeeping of that value in each micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
-              eventTime.exists(_.semanticEquals(column))
+              cast.isEmpty && eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
               cutoff(Some(lateWatermark)).map(math.min(_, lateWatermark))
             }
-            watermarkExpression(Some(column), Some(stateValueWatermark)).map { e =>
+            watermarkExpression(Some(eviction.evicted), Some(stateValueWatermark)).map { e =>
               JoinStateValueWatermarkPredicate(
                 e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
             }
@@ -479,9 +479,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             case e: NamedExpression => e.name
             case e => e.sql
           })
-        case JoinStateEviction.ByValue(column, _) if column.metadata.contains(delayKey) =>
+        case JoinStateEviction.ByValue(column, _, _) if column.metadata.contains(delayKey) =>
           ByEventTime(eventTime)(column.name)
-        case JoinStateEviction.ByValue(column, _) =>
+        case JoinStateEviction.ByValue(column, _, _) =>
           ByColumn(inputAttributes.indexWhere(_.semanticEquals(column)))(column.name)
         case JoinStateEviction.NotEvicted if eventTime >= 0 =>
           ByEventTime(eventTime)(inputAttributes(eventTime).name)
