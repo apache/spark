@@ -78,8 +78,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
   /**
    * Predicate for watermark on state values. See [[JoinStateKeyWatermarkPredicate]] for
    * the semantics of `stateWatermark` and `prevStateWatermark`. `conditionBoundsColumn` is true
-   * when the join condition bounds the column that `expr` tests, so that a row with a NULL in it
-   * can never match.
+   * only when the default mode picked the column that `expr` tests because the join condition
+   * bounds it, so that a row with a NULL in it can never match. The legacy mode and the fallback
+   * for an input bounded only through a column cast to TIMESTAMP leave it false.
    */
   case class JoinStateValueWatermarkPredicate(
       expr: Expression,

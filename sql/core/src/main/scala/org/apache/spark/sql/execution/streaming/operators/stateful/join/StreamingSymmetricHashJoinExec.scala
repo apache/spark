@@ -1010,7 +1010,7 @@ case class StreamingSymmetricHashJoinExec(
 
           // if the input is not evicted in this batch (hence need to be persisted)
           val isNotEvictingInThisBatch =
-            !stateKeyWatermarkPredicateFunc(key) && !stateValueWatermarkPredicateFunc(thisRow)
+            !stateKeyWatermarkPredicateFunc(key) && !skipsEvictingRightRow(thisRow)
 
           isNotEvictingInThisBatch ||
             // if a left row of this batch, which probes after this side, can still match it
