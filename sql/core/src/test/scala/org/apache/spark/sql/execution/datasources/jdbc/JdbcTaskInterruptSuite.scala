@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.datasources.jdbc
 import java.sql.{Connection, DatabaseMetaData, PreparedStatement, ResultSet, SQLException}
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 import scala.util.control.NonFatal
 
@@ -55,6 +56,48 @@ class JdbcTaskInterruptSuite extends SharedSparkSession {
   private def registerDialect(dialect: JdbcDialect): Unit = {
     JdbcDialects.unregisterDialect(dialect)
     JdbcDialects.registerDialect(dialect)
+  }
+
+  /**
+   * A mocked connection that models the drivers the interrupt listener must cope with. A
+   * statement blocked on the server holds the connection lock (MySQL Connector/J), `close()`
+   * takes that lock and commits the open transaction (Oracle ojdbc), and `abort()` drops the
+   * session without either, which fails the blocked statement.
+   */
+  private class LockingConnection {
+    val conn: Connection = mock(classOf[Connection])
+    val enteredServerCall = new CountDownLatch(1)
+    @volatile var committedOnClose = false
+    @volatile private var closed = false
+    private val lock = new ReentrantLock()
+    private val aborted = new CountDownLatch(1)
+
+    when(conn.isClosed).thenAnswer { _ => closed }
+    doAnswer { _ => closed = true; aborted.countDown(); null }.when(conn).abort(any())
+    doAnswer { _ =>
+      lock.lock()
+      try {
+        if (!closed) {
+          committedOnClose = true
+          closed = true
+        }
+      } finally {
+        lock.unlock()
+      }
+      null
+    }.when(conn).close()
+
+    /** Blocks like a long server call until the connection is aborted. */
+    def serverCall(): Nothing = {
+      lock.lock()
+      try {
+        enteredServerCall.countDown()
+        aborted.await(20, TimeUnit.SECONDS)
+      } finally {
+        lock.unlock()
+      }
+      throw new SQLException("Connection aborted")
+    }
   }
 
   test("SPARK-56019: savePartition closes JDBC connection when task is interrupted") {
@@ -316,6 +359,138 @@ class JdbcTaskInterruptSuite extends SharedSparkSession {
         "interrupt listener should close the JDBC connection")
       blockInNext.countDown()
       computeThread.join(5000)
+    } finally {
+      JdbcDialects.unregisterDialect(dialect)
+    }
+  }
+
+  test("SPARK-56019: savePartition interrupt neither blocks on the driver lock nor commits") {
+    val driver = new LockingConnection
+    val conn = driver.conn
+    val metaData = mock(classOf[DatabaseMetaData])
+    when(metaData.supportsTransactions()).thenReturn(true)
+    when(metaData.getDefaultTransactionIsolation).thenReturn(Connection.TRANSACTION_READ_COMMITTED)
+    when(metaData.supportsTransactionIsolationLevel(anyInt())).thenReturn(true)
+    when(conn.getMetaData).thenReturn(metaData)
+    when(conn.getAutoCommit).thenReturn(true)
+    val stmt = mock(classOf[PreparedStatement])
+    when(conn.prepareStatement(anyString())).thenReturn(stmt)
+    when(stmt.executeBatch()).thenAnswer { _ => driver.serverCall() }
+
+    val dialect = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url == testJdbcUrl
+      override def createConnectionFactory(options: JDBCOptions): Int => Connection = _ => conn
+    }
+    registerDialect(dialect)
+    try {
+      val schema = StructType(Seq(
+        StructField("a", IntegerType),
+        StructField("b", StringType)))
+      val context = TaskContext.empty()
+      @volatile var thrown: Option[Throwable] = None
+      val saveThread = new Thread(() => {
+        TaskContext.setTaskContext(context)
+        try {
+          JdbcUtils.savePartition(
+            "t",
+            Iterator(Row(1, "x")),
+            schema,
+            "INSERT INTO t (a, b) VALUES (?, ?)",
+            batchSize = 1,
+            dialect,
+            Connection.TRANSACTION_READ_COMMITTED,
+            newWriteOptions())
+        } catch {
+          case e: Throwable => thrown = Some(e)
+        } finally {
+          TaskContext.unset()
+        }
+      })
+      saveThread.start()
+      assert(
+        driver.enteredServerCall.await(10, TimeUnit.SECONDS),
+        "savePartition should reach executeBatch")
+      val killer = new Thread(() => context.markInterrupted("test"))
+      killer.start()
+      killer.join(5000)
+      assert(!killer.isAlive, "task kill should not wait on the JDBC connection lock")
+      saveThread.join(10000)
+      assert(!saveThread.isAlive, "task kill should unblock executeBatch")
+      assert(thrown.map(_.getMessage).contains("Connection aborted"))
+      assert(!driver.committedOnClose, "task kill should not commit the open transaction")
+      verify(conn, never()).commit()
+    } finally {
+      JdbcDialects.unregisterDialect(dialect)
+    }
+  }
+
+  test("SPARK-56019: JDBCRDD.compute interrupt does not block on the driver lock") {
+    val metadataConn = mock(classOf[Connection])
+    val metadataMetaData = mock(classOf[DatabaseMetaData])
+    when(metadataConn.getMetaData).thenReturn(metadataMetaData)
+    when(metadataMetaData.getDatabaseProductName).thenReturn("Test")
+    when(metadataMetaData.getDriverName).thenReturn("Test Driver")
+
+    val driver = new LockingConnection
+    val partitionConn = driver.conn
+    val part = JDBCPartition(whereClause = "1=1", idx = 0)
+    val getConnection: Int => Connection = {
+      case -1 => metadataConn
+      case 0 => partitionConn
+      case i => throw new IllegalArgumentException(s"Unexpected partition index: $i")
+    }
+    when(partitionConn.getMetaData).thenReturn(mock(classOf[DatabaseMetaData]))
+    when(partitionConn.getAutoCommit).thenReturn(true)
+    val stmt = mock(classOf[PreparedStatement])
+    when(partitionConn.prepareStatement(anyString(), anyInt(), anyInt())).thenReturn(stmt)
+    when(stmt.executeQuery()).thenAnswer { _ => driver.serverCall() }
+
+    val options = new JDBCOptions(Map(
+      "url" -> testJdbcUrl,
+      "dbtable" -> "t",
+      "driver" -> "org.h2.Driver"))
+    val dialect = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url == testJdbcUrl
+    }
+    registerDialect(dialect)
+    try {
+      val rdd = new JDBCRDD(
+        sc = spark.sparkContext,
+        getConnection = getConnection,
+        schema = StructType(Seq(StructField("a", IntegerType))),
+        columns = Array("a"),
+        predicates = Array.empty,
+        partitions = Array(part),
+        url = testJdbcUrl,
+        options = options,
+        databaseMetadata = JDBCDatabaseMetadata.fromJDBCConnectionFactory(getConnection),
+        groupByColumns = None,
+        sampleClause = None,
+        limit = 0,
+        sortOrders = Array.empty,
+        offset = 0,
+        additionalMetrics = Map.empty)
+      val context = TaskContext.empty()
+      val computeThread = new Thread(() => {
+        TaskContext.setTaskContext(context)
+        try {
+          rdd.compute(part, context).hasNext
+        } catch {
+          case NonFatal(_) => // expected when connection is aborted
+        } finally {
+          TaskContext.unset()
+        }
+      })
+      computeThread.start()
+      assert(
+        driver.enteredServerCall.await(10, TimeUnit.SECONDS),
+        "compute should reach executeQuery")
+      val killer = new Thread(() => context.markInterrupted("test"))
+      killer.start()
+      killer.join(5000)
+      assert(!killer.isAlive, "task kill should not wait on the JDBC connection lock")
+      computeThread.join(10000)
+      assert(!computeThread.isAlive, "task kill should unblock executeQuery")
     } finally {
       JdbcDialects.unregisterDialect(dialect)
     }
