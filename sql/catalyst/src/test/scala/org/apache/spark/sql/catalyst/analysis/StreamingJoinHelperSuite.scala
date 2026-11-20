@@ -22,7 +22,7 @@ import java.time.Duration
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, EvalMode, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.expressions.{ToUnixTimestamp, UnixMicros, UnixMillis}
 import org.apache.spark.sql.catalyst.expressions.{UnixSeconds, UnixTimestamp}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, TimestampLTZNanosType, TimestampNTZType, TimestampType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, TimestampLTZNanosType, TimestampNTZType, TimestampType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 class StreamingJoinHelperSuite extends AnalysisTest {
@@ -222,6 +222,17 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val ntzCast = Cast(leftNtz, TimestampType, Some("UTC"))
     assert(column(ntzCast > rightTime) === Some(ntzCast))
     assert(column(ntzCast > rightTime && expiry > rightTime) === Some(expiry))
+    // A cast that can fail in ANSI mode is not picked.
+    val leftString = AttributeReference("leftString", StringType)()
+    def stringCast(mode: EvalMode.Value): Cast =
+      Cast(leftString, TimestampType, Some("UTC"), mode)
+    Seq(EvalMode.ANSI -> None, EvalMode.LEGACY -> Some(stringCast(EvalMode.LEGACY))).foreach {
+      case (mode, picked) =>
+        assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftString),
+          AttributeSet(Seq(rightTime)), Some(stringCast(mode) > rightTime), Some(10000L),
+          inexactTermsAsExact = false,
+          seesThroughUnixTimeFunctions = true).map(_._1) === picked)
+    }
 
     // Among other TIMESTAMP columns, the first in input order wins.
     val deadline = AttributeReference("deadline", TimestampType)()
