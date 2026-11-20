@@ -337,14 +337,27 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       if (stateWatermark.nonEmpty) {
         logInfo(log"Condition ${MDC(JOIN_CONDITION, joinCondition)} generated " +
           log"watermark constraint = ${MDC(WATERMARK_CONSTRAINT, stateWatermark.get)}")
-        truncatingCutoff ||= predicate.exists {
-          case Cast(c, _: IntegralType, _, _) => !c.dataType.isInstanceOf[IntegralType]
+        inexactCutoff ||= predicate.exists {
+          case c: Cast => isInexactCast(c)
           case _ => false
         }
       }
       stateWatermark
     }
     allStateWatermarks.reduceOption((x, y) => Math.min(x, y))
+  }
+
+  // Whether a cast can round or drop digits that the solver, which reads every cast as exact,
+  // keeps, so that a cutoff solved through it can evict rows that still match.
+  private def isInexactCast(cast: Cast): Boolean = (cast.child.dataType, cast.dataType) match {
+    case (_: IntegralType, _: IntegralType | _: DecimalType) => false
+    case (_, _: IntegralType) => true
+    case (from: DecimalType, to: DecimalType) => to.scale < from.scale
+    case (TimestampType | TimestampNTZType, to: DecimalType) => to.scale < 6
+    case (_, _: DecimalType) => true
+    case (ByteType | ShortType | FloatType, FloatType) => false
+    case (_, FloatType) => true
+    case _ => false
   }
 
   /**
