@@ -288,8 +288,8 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // The left input is bounded only through a DATE column cast to TIMESTAMP, which eviction does
-  // not accept, so the join keeps every left row.
+  // The left input is bounded only through a DATE column cast to TIMESTAMP, so the join evicts it
+  // by that cast, and its state keeps rows of any leftTime.
   test("reject a join bounded through a cast column before a window aggregation") {
     withJoinConf {
       val (leftInput, left) = input("left")
