@@ -277,6 +277,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               prevStateKeyWatermark)
           }
         // case 2 in the StreamingSymmetricHashJoinExec docs
+        // TODO: A cast of arithmetic over a column, such as CAST(expirySec + 3600 AS TIMESTAMP),
+        //  is not picked, so it keeps the fallback to the event time.
         case eviction @ JoinStateEviction.ByValue(column, bounds, cast) =>
           val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
           def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(

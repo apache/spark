@@ -378,9 +378,13 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       a.dataType == TimestampType && !eventTime.exists(_.semanticEquals(a)) &&
         references.contains(a)
     }
+    // A cast that can fail, from STRING, FLOAT or DOUBLE in ANSI mode, is not picked: eviction
+    // would evaluate it on every row, but the condition only against rows that can match.
+    def canFail(a: Attribute, mode: EvalMode.Value) = mode == EvalMode.ANSI &&
+      (a.dataType.isInstanceOf[StringType] || a.dataType == FloatType || a.dataType == DoubleType)
     val casts = joinCondition.toSeq.flatMap(_.collect {
-      case c @ Cast(a: Attribute, TimestampType, _, _)
-          if inputAttributes.exists(_.semanticEquals(a)) => c
+      case c @ Cast(a: Attribute, TimestampType, _, mode)
+          if inputAttributes.exists(_.semanticEquals(a)) && !canFail(a, mode) => c
     })
     (candidates ++ casts).iterator.flatMap { e =>
       getStateValueWatermark(e.references, attributesWithEventWatermark, joinCondition,
@@ -399,8 +403,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *  - without `evictByBoundedColumn`, which a restored checkpoint can keep, so does an input
    *    that the condition bounds only through another column, as earlier versions did.
    * An input that the condition bounds through none of the columns or casts that eviction
-   * accepts, such as only through a bare LONG column, is not evicted, unless
-   * `wholeInputFallback` keeps the earlier eviction by its event time for it.
+   * accepts, such as only through a bare LONG column or a cast that can fail, is not evicted,
+   * unless `wholeInputFallback` keeps the earlier eviction by its event time for it.
    *
    * State format version 4 orders its state by the result and records that order, see
    * `StreamingSymmetricHashJoinHelper.JoinStateOrder`. Any change to which column this picks must
