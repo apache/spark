@@ -337,6 +337,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       if (stateWatermark.nonEmpty) {
         logInfo(log"Condition ${MDC(JOIN_CONDITION, joinCondition)} generated " +
           log"watermark constraint = ${MDC(WATERMARK_CONSTRAINT, stateWatermark.get)}")
+        truncatingCutoff ||= predicate.exists {
+          case Cast(c, _: IntegralType, _, _) => !c.dataType.isInstanceOf[IntegralType]
+          case _ => false
+        }
       }
       stateWatermark
     }
