@@ -350,6 +350,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     allStateWatermarks.reduceOption((x, y) => Math.min(x, y))
   }
 
+  // A query restarted from a checkpoint written before the join output watermark check keeps the
+  // rule of earlier versions, so its eviction, output watermark and analysis do not change.
+  private def risingCutoffsByDefault: Boolean =
+    SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_CHECK_JOIN_OUTPUT_WATERMARK)
+
   // Whether a cast can round or drop digits that the solver, which reads every cast as exact,
   // keeps, so that a cutoff solved through it can evict rows that still match.
   private def isInexactCast(cast: Cast): Boolean = (cast.child.dataType, cast.dataType) match {
