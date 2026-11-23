@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, TimestampLTZNanosType, TimestampNTZType, TimestampType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{BooleanType, CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, TimestampLTZNanosType, TimestampNTZType, TimestampType, VariantType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
 class StreamingJoinHelperSuite extends AnalysisTest {
@@ -233,6 +233,27 @@ class StreamingJoinHelperSuite extends AnalysisTest {
           inexactTermsAsExact = false,
           seesThroughUnixTimeFunctions = true).map(_._1) === picked)
     }
+    // Nor is a cast from VARIANT, unless in TRY mode.
+    val leftVariant = AttributeReference("leftVariant", VariantType)()
+    def variantCast(mode: EvalMode.Value): Cast =
+      Cast(leftVariant, TimestampType, Some("UTC"), mode)
+    Seq(EvalMode.ANSI -> None, EvalMode.LEGACY -> None,
+        EvalMode.TRY -> Some(variantCast(EvalMode.TRY))).foreach { case (mode, picked) =>
+      assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftVariant),
+        AttributeSet(Seq(rightTime)), Some(variantCast(mode) > rightTime), Some(10000L),
+        inexactTermsAsExact = false,
+          seesThroughUnixTimeFunctions = true).map(_._1) === picked)
+    }
+    // A cast is bounded only by a comparison of the cast itself, not by another expression of
+    // its column, such as a cast of interval arithmetic or a cast to DOUBLE.
+    val ntzCastPlusTwoHours = Cast(TimestampAddInterval(leftNtz,
+      Literal(new CalendarInterval(0, 0, 7200000000L))), TimestampType, Some("UTC"))
+    assert(column(rightTime >= ntzCast && rightTime <= ntzCastPlusTwoHours) === None)
+    val flag = AttributeReference("flag", BooleanType)()
+    assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftString, flag),
+      AttributeSet(Seq(rightTime)), Some((rightTime <= stringCast(EvalMode.LEGACY) || flag) &&
+        Cast(rightTime, DoubleType) < Cast(leftString, DoubleType)), Some(10000L),
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true) === None)
 
     // Among other TIMESTAMP columns, the first in input order wins.
     val deadline = AttributeReference("deadline", TimestampType)()

@@ -378,18 +378,43 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       a.dataType == TimestampType && !eventTime.exists(_.semanticEquals(a)) &&
         references.contains(a)
     }
-    // A cast that can fail, from STRING, FLOAT or DOUBLE in ANSI mode, is not picked: eviction
-    // would evaluate it on every row, but the condition only against rows that can match.
-    def canFail(a: Attribute, mode: EvalMode.Value) = mode == EvalMode.ANSI &&
-      (a.dataType.isInstanceOf[StringType] || a.dataType == FloatType || a.dataType == DoubleType)
+    // A cast that can fail, from STRING, FLOAT or DOUBLE in ANSI mode, or from VARIANT unless in
+    // TRY mode, is not picked: eviction would evaluate it on every row, but the condition only
+    // against rows that can match.
+    def canFail(a: Attribute, mode: EvalMode.Value) = a.dataType match {
+      case _: StringType | FloatType | DoubleType => mode == EvalMode.ANSI
+      case _: VariantType => mode != EvalMode.TRY
+      case _ => false
+    }
     val casts = joinCondition.toSeq.flatMap(_.collect {
       case c @ Cast(a: Attribute, TimestampType, _, mode)
           if inputAttributes.exists(_.semanticEquals(a)) && !canFail(a, mode) => c
     })
     (candidates ++ casts).iterator.flatMap { e =>
-      getStateValueWatermark(e.references, attributesWithEventWatermark, joinCondition,
-        eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions).map(e -> _)
+      stateValueWatermarkOf(e, attributesWithEventWatermark, joinCondition, eventWatermark,
+        inexactTermsAsExact, seesThroughUnixTimeFunctions).map(e -> _)
     }.nextOption()
+  }
+
+  /**
+   * The state value watermark of a column, or of a cast of a column. A cast is solved as itself,
+   * so that only a comparison of the cast bounds it, not another expression of its column.
+   */
+  private def stateValueWatermarkOf(
+      evicted: Expression,
+      attributesWithEventWatermark: AttributeSet,
+      joinCondition: Option[Expression],
+      eventWatermark: Option[Long],
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): Option[Long] = evicted match {
+    case c: Cast =>
+      val cast = AttributeReference("cast", TimestampType)()
+      getStateValueWatermark(AttributeSet(cast), attributesWithEventWatermark,
+        joinCondition.map(_.transform { case e if e.semanticEquals(c) => cast }),
+        eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions)
+    case e =>
+      getStateValueWatermark(e.references, attributesWithEventWatermark, joinCondition,
+        eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions)
   }
 
   /**
@@ -461,13 +486,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       joinCondition: Option[Expression],
       eventWatermark: Option[Long],
       rules: JoinEvictionRules): Option[Long] = {
-    val solvedFor = if (eviction.conditionBoundsColumn) {
-      eviction.evicted.references
+    if (eviction.conditionBoundsColumn) {
+      stateValueWatermarkOf(eviction.evicted, AttributeSet(otherInputAttributes), joinCondition,
+        eventWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions)
     } else {
-      AttributeSet(inputAttributes)
+      getStateValueWatermark(AttributeSet(inputAttributes), AttributeSet(otherInputAttributes),
+        joinCondition, eventWatermark, rules.inexactTermsAsExact,
+        rules.seesThroughUnixTimeFunctions)
     }
-    getStateValueWatermark(solvedFor, AttributeSet(otherInputAttributes), joinCondition,
-      eventWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions)
   }
 
   /**
