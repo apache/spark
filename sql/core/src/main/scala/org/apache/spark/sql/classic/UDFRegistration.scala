@@ -26,7 +26,7 @@ import org.apache.spark.sql
 import org.apache.spark.sql.api.java._
 import org.apache.spark.sql.catalyst.JavaTypeInference
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{Expression, NamedArgumentExpression}
 import org.apache.spark.sql.classic.UserDefinedFunctionUtils.toScalaUDF
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.aggregate.{ScalaAggregator, ScalaUDAF}
@@ -79,7 +79,8 @@ class UDFRegistration private[sql] (session: SparkSession, functionRegistry: Fun
     " via the functions.udaf(agg) method.", "3.0.0")
   def register(name: String, udaf: UserDefinedAggregateFunction): UserDefinedAggregateFunction = {
     def builder(children: Seq[Expression]) = ScalaUDAF(children, udaf, udafName = Some(name))
-    functionRegistry.createOrReplaceTempFunction(name, builder, "scala_udf")
+    functionRegistry.createOrReplaceTempFunction(
+      name, rejectNamedArguments(name, builder), "scala_udf")
     udaf
   }
 
@@ -108,8 +109,22 @@ class UDFRegistration private[sql] (session: SparkSession, functionRegistry: Fun
       case udf: SparkUserDefinedFunction =>
         toScalaUDF(udf, _)
     }
-    functionRegistry.createOrReplaceTempFunction(name, builder, source)
+    functionRegistry.createOrReplaceTempFunction(
+      name, rejectNamedArguments(name, builder), source)
     named
+  }
+
+  /**
+   * Wraps the builder of a Scala or Java function, which takes its arguments by position only, so
+   * that a call with a named argument fails the analysis, instead of the execution.
+   */
+  private def rejectNamedArguments(
+      name: String,
+      builder: Seq[Expression] => Expression): Seq[Expression] => Expression = { children =>
+    if (children.exists(_.isInstanceOf[NamedArgumentExpression])) {
+      throw QueryCompilationErrors.namedArgumentsNotSupported(name)
+    }
+    builder(children)
   }
 
 
