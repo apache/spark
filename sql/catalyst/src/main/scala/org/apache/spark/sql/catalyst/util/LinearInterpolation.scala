@@ -1,0 +1,147 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.catalyst.util
+
+import java.math.{BigDecimal => JBigDecimal, BigInteger, RoundingMode}
+
+import org.apache.spark.sql.types._
+
+/**
+ * The math of INTERPOLATE_LINEAR: the value at time `b` on the line through (`t1`, `v1`) and
+ * (`t2`, `v2`), with `b` between `t1` and `t2`. The two rows may come in either order. When
+ * `t1` = `t2` the result is `v1`. The LINEAR fill method of GAP FILL must use it too.
+ *
+ * For integer and DECIMAL values the result is the exact value, rounded once, half away from
+ * zero. It is between `v1` and `v2`, so it fits the type of the values. For FLOAT and DOUBLE
+ * values it is `v1 + (v2 - v1) * ((double)(b - t1) / (double)(t2 - t1))` in DOUBLE, and a FLOAT
+ * rounds once back. At `t1` and `t2` the result is `v1` and `v2`.
+ */
+object LinearInterpolation {
+
+  /**
+   * The value at time `b` on the line through (`t1`, `v1`) and (`t2`, `v2`). The values are in
+   * the internal form of `dataType`. The times are days or microseconds. The time differences do
+   * not overflow, and each one rounds once to DOUBLE.
+   */
+  def interpolate(dataType: DataType, v1: Any, t1: Long, v2: Any, t2: Long, b: Long): Any = {
+    if (t2 < t1) {
+      // The earlier row first, so the math below has `t1` < `t2`.
+      interpolate(dataType, v2, t2, v1, t1, b)
+    } else if (t1 == t2) {
+      v1
+    } else {
+      dataType match {
+        case ByteType =>
+          integral(v1.asInstanceOf[Byte], t1, v2.asInstanceOf[Byte], t2, b).toByte
+        case ShortType =>
+          integral(v1.asInstanceOf[Short], t1, v2.asInstanceOf[Short], t2, b).toShort
+        case IntegerType =>
+          integral(v1.asInstanceOf[Int], t1, v2.asInstanceOf[Int], t2, b).toInt
+        case LongType =>
+          integral(v1.asInstanceOf[Long], t1, v2.asInstanceOf[Long], t2, b)
+        case d: DecimalType =>
+          decimal(v1.asInstanceOf[Decimal], t1, v2.asInstanceOf[Decimal], t2, b, d)
+        case FloatType =>
+          floating(v1.asInstanceOf[Float].toDouble, t1, v2.asInstanceOf[Float].toDouble, t2, b)
+            .toFloat
+        case DoubleType =>
+          floating(v1.asInstanceOf[Double], t1, v2.asInstanceOf[Double], t2, b)
+      }
+    }
+  }
+
+  /**
+   * `v1 + (v2 - v1) * (b - t1) / (t2 - t1)`, exact, rounded once, half away from zero. The whole
+   * value is rounded, not the step from `v1`. From -2 to 1 the middle is -0.5, so -1, while
+   * -2 + round(1.5) would give 0.
+   */
+  private def integral(v1: Long, t1: Long, v2: Long, t2: Long, b: Long): Long = {
+    try {
+      val product = Math.multiplyExact(Math.subtractExact(v2, v1), Math.subtractExact(b, t1))
+      val span = Math.subtractExact(t2, t1)
+      // The value is whole + remainder / span, with |remainder| < span.
+      val whole = Math.addExact(v1, product / span)
+      val remainder = product % span
+      if (remainder > 0) {
+        // The value is above `whole`. A half goes up only when the value is positive.
+        val up = if (whole >= 0) remainder >= span - remainder else remainder > span - remainder
+        if (up) whole + 1 else whole
+      } else if (remainder < 0) {
+        // The value is below `whole`. A half goes down only when the value is negative.
+        val down = if (whole <= 0) -remainder >= span + remainder else -remainder > span + remainder
+        if (down) whole - 1 else whole
+      } else {
+        whole
+      }
+    } catch {
+      case _: ArithmeticException =>
+        exact(BigInteger.valueOf(v1), t1, BigInteger.valueOf(v2), t2, b).longValueExact()
+    }
+  }
+
+  // The same value with no overflow, (v1 * (t2 - t1) + (v2 - v1) * (b - t1)) / (t2 - t1).
+  private def exact(v1: BigInteger, t1: Long, v2: BigInteger, t2: Long, b: Long): BigInteger = {
+    val span = BigInteger.valueOf(t2).subtract(BigInteger.valueOf(t1))
+    val step = BigInteger.valueOf(b).subtract(BigInteger.valueOf(t1))
+    val numerator = v1.multiply(span).add(v2.subtract(v1).multiply(step))
+    new JBigDecimal(numerator).divide(new JBigDecimal(span), 0, RoundingMode.HALF_UP)
+      .toBigIntegerExact
+  }
+
+  private def decimal(
+      v1: Decimal,
+      t1: Long,
+      v2: Decimal,
+      t2: Long,
+      b: Long,
+      dataType: DecimalType): Decimal = {
+    // On the unscaled values the exact rounding is the same as for integers.
+    if (dataType.precision <= Decimal.MAX_LONG_DIGITS) {
+      val unscaled = integral(v1.toUnscaledLong, t1, v2.toUnscaledLong, t2, b)
+      Decimal(unscaled, dataType.precision, dataType.scale)
+    } else {
+      def unscaledOf(d: Decimal): BigInteger =
+        d.toJavaBigDecimal.setScale(dataType.scale).unscaledValue()
+      val unscaled = exact(unscaledOf(v1), t1, unscaledOf(v2), t2, b)
+      Decimal(new JBigDecimal(unscaled, dataType.scale), dataType.precision, dataType.scale)
+    }
+  }
+
+  // The ends exactly. At `t2` the formula gives `v1 + (v2 - v1)`, which is 0, not 1, for the values
+  // 1e20 and 1. At `t1` it gives NaN when `v2` is infinite.
+  private def floating(v1: Double, t1: Long, v2: Double, t2: Long, b: Long): Double = {
+    if (b == t1) {
+      v1
+    } else if (b == t2) {
+      v2
+    } else {
+      v1 + (v2 - v1) * (diffAsDouble(b, t1) / diffAsDouble(t2, t1))
+    }
+  }
+
+  // The difference of two times is exact, then rounded once to DOUBLE, also when it does not fit
+  // in 64 bits.
+  private def diffAsDouble(x: Long, y: Long): Double = {
+    val d = x - y
+    if (((x ^ y) & (x ^ d)) < 0) {
+      new JBigDecimal(BigInteger.valueOf(x).subtract(BigInteger.valueOf(y))).doubleValue()
+    } else {
+      d.toDouble
+    }
+  }
+}

@@ -1,4 +1,4 @@
--- Tests for the INTERPOLATE_FFILL and INTERPOLATE_BFILL window functions.
+-- Tests for the INTERPOLATE_FFILL, INTERPOLATE_BFILL and INTERPOLATE_LINEAR window functions.
 
 SET spark.sql.interpolateFunctions.enabled = true;
 
@@ -10,10 +10,11 @@ CREATE OR REPLACE TEMPORARY VIEW readings AS SELECT * FROM VALUES
   ('p2', TIMESTAMP_NTZ '2026-01-01 00:15:00', 30)
   AS t(device_id, ts, v);
 
--- FFILL and BFILL on the same rows.
+-- FFILL, BFILL and LINEAR on the same rows.
 SELECT ts, v,
   INTERPOLATE_FFILL(v) OVER (ORDER BY ts) AS ffill,
-  INTERPOLATE_BFILL(v) OVER (ORDER BY ts) AS bfill
+  INTERPOLATE_BFILL(v) OVER (ORDER BY ts) AS bfill,
+  INTERPOLATE_LINEAR(v) OVER (ORDER BY ts) AS linear
 FROM VALUES
   (TIMESTAMP_NTZ '2026-01-01 00:00:00', NULL),
   (TIMESTAMP_NTZ '2026-01-01 00:15:00', 90),
@@ -32,15 +33,18 @@ SELECT device_id, ts, v,
 FROM readings
 ORDER BY device_id, ts;
 
--- With ORDER BY DESC, FFILL takes the value of the nearest later time.
+-- With ORDER BY DESC, FFILL takes the value of the nearest later time. LINEAR gives the same
+-- result in both directions.
 SELECT device_id, ts, v,
   INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS ffill,
-  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill
+  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill,
+  INTERPOLATE_LINEAR(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS linear
 FROM readings
 ORDER BY device_id, ts;
 
--- A named window, used by two functions, and a DATE ORDER BY.
-SELECT dt, v, INTERPOLATE_FFILL(v) OVER w AS ffill, INTERPOLATE_BFILL(v) OVER w AS bfill
+-- A named window, used by three functions, and a DATE ORDER BY.
+SELECT dt, v, INTERPOLATE_FFILL(v) OVER w AS ffill, INTERPOLATE_BFILL(v) OVER w AS bfill,
+  INTERPOLATE_LINEAR(v) OVER w AS linear
 FROM VALUES (DATE '2026-01-01', 90), (DATE '2026-01-02', NULL), (DATE '2026-01-03', 80) AS t(dt, v)
 WINDOW w AS (ORDER BY dt)
 ORDER BY dt;
@@ -68,6 +72,19 @@ FROM VALUES
   AS t(device_id, ts, v)
 GROUP BY device_id
 ORDER BY device_id;
+
+-- LINEAR rounds a DECIMAL value once, half away from zero, and keeps its type.
+SELECT ts, INTERPOLATE_LINEAR(v) OVER (ORDER BY ts) AS linear
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:00:00', 1.00BD),
+  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:15:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:30:00', 2.01BD)
+  AS t(ts, v)
+ORDER BY ts;
+
+-- LINEAR takes a numeric value only.
+SELECT INTERPOLATE_LINEAR(CAST(v AS STRING)) OVER (ORDER BY ts) FROM readings;
 
 -- A window frame is not allowed, also in a named window.
 SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
