@@ -161,7 +161,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   `rightTime BETWEEN leftTime AND expiry`, or by a column of it cast to TIMESTAMP that the
   condition bounds, for example by `CAST(leftDate AS TIMESTAMP)`. Earlier versions evicted by the
   event time with the cutoff of that column, and could emit outer join rows too early and lose
-  matches.
+  matches. A cast that can fail, from STRING, FLOAT or DOUBLE in ANSI mode or from VARIANT unless
+  in TRY mode, and a cast of an expression over a column, such as
+  `CAST(expirySec + 3600 AS TIMESTAMP)`, keep the earlier eviction by the event time.
   - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
     at its first micro-batch when it follows such a join and its event time can come from that
     input, as described above for an input whose state is never evicted. Bound the event time of
