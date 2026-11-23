@@ -314,6 +314,9 @@ class SubstituteParamsParser extends Logging {
    * ANTLR's CodePointCharStream reports token positions in Unicode code points, but
    * Java/Scala String indices are in UTF-16 code units. Supplementary characters
    * (e.g. emojis) occupy 1 code point but 2 code units, so we must convert.
+   *
+   * When a separator space is inserted, the returned [[Substitution]] list records the emitted
+   * replacement (including that space) so [[PositionMapper]] offsets match the substituted text.
    */
   private def applySubstitutions(
       sqlText: String,
@@ -343,7 +346,8 @@ class SubstituteParamsParser extends Logging {
       result = s"$prefix$emittedReplacement$suffix"
       substitution.copy(replacement = emittedReplacement)
     }
-    (result, appliedSubstitutions)
+    // Restore ascending order for the position mapper.
+    (result, appliedSubstitutions.sortBy(_.start))
   }
 }
 
