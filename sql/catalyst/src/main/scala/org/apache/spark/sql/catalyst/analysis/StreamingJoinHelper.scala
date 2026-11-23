@@ -307,10 +307,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
 
     // If condition or event time watermark is not provided, then cannot calculate state watermark
-    if (joinCondition.isEmpty || eventWatermark.isEmpty) return None
+    if (joinCondition.isEmpty || eventWatermark.isEmpty) return Nil
 
     // If there is not watermark attribute, then cannot define state watermark
-    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return None
+    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return Nil
 
     def getStateWatermarkSafely(l: Expression, r: Expression): Option[Long] = {
       try {
@@ -344,12 +344,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       if (stateWatermark.nonEmpty) {
         logInfo(log"Condition ${MDC(JOIN_CONDITION, joinCondition)} generated " +
           log"watermark constraint = ${MDC(WATERMARK_CONSTRAINT, stateWatermark.get)}")
-        inexactCutoff ||= predicate.exists {
-          case c: Cast => isInexactCast(c)
-          case _ => false
-        }
       }
-      stateWatermark
+      stateWatermark.map(_ -> isInexactConjunct(predicate))
     }
     allStateWatermarks.reduceOption((x, y) => Math.min(x, y))
   }
@@ -386,7 +382,18 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       a.dataType == TimestampType && !eventTime.exists(_.semanticEquals(a)) &&
         references.contains(a)
     }
-    candidates.iterator.flatMap { a =>
+    // When the rising-only rule leaves the event time without the cutoff that earlier versions
+    // gave it, an inexact cutoff on another column would evict without that cap, so such a column
+    // is skipped, and without another one the input takes the cutoff solved over the whole input.
+    lazy val eventTimeHeldBack = eventTime.exists { e =>
+      getStateValueWatermark(AttributeSet(e), attributesWithEventWatermark, joinCondition,
+        eventWatermark, risingCutoffsOnly = false).isDefined
+    }
+    candidates.iterator.filter { a =>
+      eventTime.exists(_.semanticEquals(a)) || !eventTimeHeldBack ||
+        !conjunctCutoffs(AttributeSet(a), attributesWithEventWatermark, joinCondition,
+          eventWatermark, risingCutoffsOnly = true).exists(_._2)
+    }.flatMap { a =>
       getStateValueWatermark(AttributeSet(a), attributesWithEventWatermark, joinCondition,
         eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions).map(a -> _)
     }.nextOption()
