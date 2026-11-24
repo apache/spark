@@ -344,7 +344,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   // A query restarted from a checkpoint written before the join output watermark check keeps the
-  // rule of earlier versions, so its eviction, output watermark and analysis do not change.
+  // cutoff rule of earlier versions, in which constant-only and negative-sign conjuncts give
+  // cutoffs, for its eviction, output watermark and analysis.
   private def risingCutoffsByDefault: Boolean =
     SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_CHECK_JOIN_OUTPUT_WATERMARK)
 
@@ -365,7 +366,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * Get the column that evicts the state of an input with its own watermark, with its state value
    * watermark. That is the event time if the condition bounds it, and otherwise the first other
    * TIMESTAMP column in input order that the condition bounds. Each column is solved on its own,
-   * so the cutoff applies to the column that the condition bounds.
+   * so the cutoff applies to the column that the condition bounds. While the rising-only rule
+   * leaves the event time without the cutoff of earlier versions, a column whose cutoff goes
+   * through an inexact conjunct is skipped, so the result can be None.
    */
   def getStateValueWatermarkColumn(
       inputAttributes: Seq[Attribute],
