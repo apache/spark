@@ -4266,9 +4266,14 @@ class DatetimeConverter:
             "org.apache.spark.sql.catalyst.util.DateTimeUtils",
             gateway_client,
         )
+        micros = int(seconds) * 1000000 + obj.microsecond
         # Rebases to the hybrid Julian calendar of java.sql.Timestamp, which Spark undoes when
         # it converts the Timestamp back to Proleptic Gregorian microseconds.
-        return DateTimeUtils.toJavaTimestamp(int(seconds) * 1000000 + obj.microsecond)
+        t = DateTimeUtils.toJavaTimestamp(micros)
+        # java.sql.Timestamp cannot represent the days skipped at the Gregorian cutover.
+        if DateTimeUtils.fromJavaTimestamp(t) != micros:
+            return DateTimeUtils.microsToInstant(micros)
+        return t
 
 
 class DatetimeNTZConverter:

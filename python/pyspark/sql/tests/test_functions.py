@@ -3506,7 +3506,11 @@ class FunctionsTestsMixin:
         self.assertEqual(actual, t)
 
     def test_lit_datetime_before_gregorian_cutover(self):
-        for ts in [datetime.datetime(1000, 1, 1), datetime.datetime(1582, 10, 4, 23, 0, 0, 123)]:
+        for ts in [
+            datetime.datetime(1000, 1, 1),
+            datetime.datetime(1582, 10, 4, 23, 0, 0, 123),
+            datetime.datetime(1582, 10, 10, 12, 0, 0, 123456),
+        ]:
             self.assertEqual(self.spark.range(1).select(F.lit(ts)).first()[0], ts)
             df = self.spark.createDataFrame([(ts,)], "t timestamp")
             self.assertEqual(df.filter(F.col("t") == ts).count(), 1)
