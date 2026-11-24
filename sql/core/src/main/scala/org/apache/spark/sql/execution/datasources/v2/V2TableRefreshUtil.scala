@@ -52,13 +52,16 @@ private[sql] object V2TableRefreshUtil extends Logging {
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
+   * @param useSharedRelationCache whether tables may be taken from the shared relation cache
    * @return plan with refreshed table metadata
    */
   def refresh(
       spark: SparkSession,
       plan: LogicalPlan,
-      versionedOnly: Boolean = false): LogicalPlan = {
-    refresh(spark, plan, versionedOnly, determineSchemaValidationMode(plan))
+      versionedOnly: Boolean = false,
+      useSharedRelationCache: Boolean = true): LogicalPlan = {
+    refresh(
+      spark, plan, versionedOnly, determineSchemaValidationMode(plan), useSharedRelationCache)
   }
 
   /**
@@ -77,13 +80,18 @@ private[sql] object V2TableRefreshUtil extends Logging {
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
    * @param schemaValidationMode schema validation mode to use
+   * @param useSharedRelationCache whether tables may be taken from the shared relation cache.
+   *                               Must be false inside a transaction: a shared cache match does
+   *                               not prove that the cached table is the snapshot the
+   *                               transaction catalog pinned.
    * @return plan with refreshed table metadata
    */
   def refresh(
       spark: SparkSession,
       plan: LogicalPlan,
       versionedOnly: Boolean,
-      schemaValidationMode: SchemaValidationMode): LogicalPlan = {
+      schemaValidationMode: SchemaValidationMode,
+      useSharedRelationCache: Boolean): LogicalPlan = {
     val currentTables = mutable.HashMap.empty[CurrentTableKey, Table]
     val currentChangelogs = mutable.HashMap.empty[ChangelogCacheKey, ChangelogTable]
     plan transformWithSubqueries {
@@ -103,7 +111,12 @@ private[sql] object V2TableRefreshUtil extends Logging {
             val stateOptions = CatalogV2Util.extractTableStateOptions(catalog, r.options)
             currentTables.getOrElseUpdate((catalog, ident, stateOptions), {
               val tableName = V2TableUtil.toQualifiedName(catalog, ident)
-              lookupCachedRelation(spark, catalog, ident, r.table, stateOptions) match {
+              val cachedRelation = if (useSharedRelationCache) {
+                lookupCachedRelation(spark, catalog, ident, r.table, stateOptions)
+              } else {
+                None
+              }
+              cachedRelation match {
                 case Some(cached) =>
                   logDebug(s"Refreshing table metadata for $tableName using shared relation cache")
                   cached.table

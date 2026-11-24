@@ -204,7 +204,8 @@ case class ReplaceTableAsSelectExec(
       session,
       query,
       versionedOnly = true,
-      schemaValidationMode = PROHIBIT_CHANGES)
+      schemaValidationMode = PROHIBIT_CHANGES,
+      useSharedRelationCache = transaction.isEmpty)
     if (catalog.tableExists(ident)) {
       invalidateCache(catalog, ident)
       catalog.dropTable(ident)
