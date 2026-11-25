@@ -1600,7 +1600,8 @@ class DataSourceLookupReader(ABC):
         -----
         Every returned row must carry the stored values of the columns that the selected
         predicates read. A value may be NULL only where both the table and the read schema
-        allow one, and a DECIMAL must fit its precision and scale. The results may omit a row
+        allow one. The Python worker rounds a DECIMAL to the scale of its column, half to even,
+        and it must then fit the column's precision. The results may omit a row
         that fails a pushed filter. Do not keep `parameters` after the generator ends.
 
         Examples
