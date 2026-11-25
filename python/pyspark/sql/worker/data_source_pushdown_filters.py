@@ -48,7 +48,7 @@ from pyspark.sql.types import StructType, VariantVal, _parse_datatype_json_strin
 from pyspark.sql.worker.plan_data_source_read import write_read_func_and_partitions
 from pyspark.sql.worker.utils import (
     check_pushdown_not_disabled,
-    is_method_overridden,
+    is_reader_method_overridden,
     worker_run,
 )
 from pyspark.worker_util import (
@@ -269,7 +269,7 @@ def _main(infile: IO, outfile: IO) -> None:
         # no-op that returns False, so calling it would needlessly drive the rejection path (and
         # an extra reader construction on the JVM) for readers that do not implement limit
         # pushdown.
-        if limit >= 0 and is_method_overridden(reader, DataSourceReader, "pushLimit"):
+        if limit >= 0 and is_reader_method_overridden(reader, "pushLimit"):
             is_limit_pushed = reader.pushLimit(limit)
             if not isinstance(is_limit_pushed, bool):
                 raise PySparkValueError(
