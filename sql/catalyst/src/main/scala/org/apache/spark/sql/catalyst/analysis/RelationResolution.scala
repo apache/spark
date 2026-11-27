@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.catalog.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
   CatalogManager,
   CatalogPlugin,
@@ -528,7 +529,11 @@ class RelationResolution(
       // A view is interpreted via v1: project it to a `CatalogTable` and run the v1 scan path,
       // which expands the view text.
       case v: View =>
-        createDataSourceV1Scan(V1Table.toCatalogTable(catalog, ident, v))
+        // The query engine does not support CHAR/VARCHAR yet, so expose such view columns as
+        // "annotated" strings, as `SessionCatalog.getTableMetadata` does for a v1 view.
+        val viewTable = V1Table.toCatalogTable(catalog, ident, v)
+        createDataSourceV1Scan(viewTable.copy(
+          schema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)))
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,
       // either it must be session catalog, or tracksPartitionsInCatalog

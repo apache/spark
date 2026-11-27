@@ -20,6 +20,9 @@ package org.apache.spark.sql.execution.command
 import java.util.Locale
 
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{CharType, VarcharType}
 
 /**
  * Unified tests for `CREATE VIEW` against V1 (session) and V2 view catalogs. Source data lives
@@ -98,6 +101,27 @@ trait CreateViewSuiteBase extends QueryTest with DDLCommandTestUtils {
         s"SELECT x AS xa, (x + 1) AS xb FROM spark_catalog.default.src")
       val cols = spark.table(view).schema.fieldNames.toSeq
       assert(cols == Seq("alpha", "beta"))
+    }
+  }
+
+  test("SPARK-62436: view over CHAR/VARCHAR columns keeps the type and can be queried") {
+    val view = s"$catalog.$namespace.v_create_char"
+    val src = "spark_catalog.default.src_char"
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
+        sql(s"CREATE VIEW $view AS SELECT c, v FROM $src")
+        val schema = spark.table(view).schema
+        assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+        assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+        checkAnswer(spark.table(view), Row("ab   ", "xy"))
+        checkAnswer(sql(s"SELECT c FROM $view WHERE c = 'ab'"), Row("ab   "))
+      }
     }
   }
 
