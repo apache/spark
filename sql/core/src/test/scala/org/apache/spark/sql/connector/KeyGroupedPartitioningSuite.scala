@@ -2972,12 +2972,29 @@ class KeyGroupedPartitioningSuite
           SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
           SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
-        val df = sql(
+        def asOf(on: String): DataFrame = sql(
           s"""SELECT i.id, i.name, p.price FROM testcat.ns.$items i
              |LEFT ASOF JOIN testcat.ns.$purchases p
              |  MATCH_CONDITION (i.arrive_time >= p.time)
-             |  ON i.id = 1""".stripMargin)
-        checkAnswer(df, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
+             |  ON $on""".stripMargin)
+        def shuffles(df: DataFrame): Int = {
+          df.collect()
+          collect(stripAQEPlan(df.queryExecution.executedPlan)) {
+            case s: ShuffleExchangeLike => s
+          }.size
+        }
+        val literal = asOf("i.id = 1")
+        checkAnswer(literal, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
+        assert(shuffles(literal) == 2, "both sides take a hash shuffle")
+        // A position that also has a key reading a column is rebuilt over that one, so only
+        // `purchases` is shuffled, onto the bucket layout.
+        val both = asOf("i.id = p.item_id AND i.id = 1")
+        checkAnswer(both, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
+        assert(shuffles(both) == 1, "purchases is shuffled onto the bucket layout")
+        // A key that reads no column without being a literal, a scalar subquery, is refused too.
+        val subquery = asOf(s"i.id = (SELECT min(item_id) FROM testcat.ns.$purchases)")
+        checkAnswer(subquery, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
+        assert(shuffles(subquery) == 2, "both sides take a hash shuffle")
       }
     }
   }

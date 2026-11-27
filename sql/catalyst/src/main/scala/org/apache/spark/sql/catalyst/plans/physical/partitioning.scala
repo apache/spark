@@ -2491,20 +2491,27 @@ case class KeyedShuffleSpec(
   }
 
   /**
-   * A transform position is rebuilt over the other child's key there, which has to read a column:
-   * a foldable key, e.g. the literal of an as-of join's `ON i.id = 1`, would read as one of the
-   * transform's literal parameters. Then this layout does not serve, and both sides take a hash
-   * shuffle, as with `spark.sql.sources.v2.bucketing.shuffle.enabled` off.
+   * A transform position is rebuilt over one of the other child's keys there, which has to read a
+   * column: a key that reads none, e.g. the literal of an as-of join's `ON i.id = 1` or a scalar
+   * subquery, would read as one of the transform's literal parameters, or leave the transform
+   * without a column. So the position is rebuilt over a key that reads a column
+   * ([[rebuildKey]]), and where it has none this layout does not serve, and both sides take a
+   * hash shuffle, as with `spark.sql.sources.v2.bucketing.shuffle.enabled` off.
    */
   override def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean =
     partitioning.expressions.zip(keyPositions).forall {
-      case (_: TransformExpression, positions) => positions.forall(p => !clustering(p).foldable)
+      case (_: TransformExpression, positions) => rebuildKey(clustering, positions).isDefined
       case _ => true
     }
 
+  /** The first of `clustering`'s keys at `positions` that reads a column, to rebuild over. */
+  private def rebuildKey(clustering: Seq[Expression], positions: mutable.BitSet)
+      : Option[Expression] =
+    positions.iterator.map(clustering).find(_.references.nonEmpty)
+
   /**
    * `transform`, whose arguments other than its literal parameters are bare columns, with each
-   * replaced by `key`, which may be any expression that is not foldable
+   * replaced by `key`, which may be any expression that reads a column
    * ([[canCreatePartitioningOver]]). Any other argument would lose what surrounds its column, e.g.
    * the `+ 1` of `bucket(4, b + 1)`.
    */
@@ -2681,7 +2688,9 @@ case class KeyedShuffleSpec(
         // another type than the column, which the check below requires to be stored as it is,
         // goes to the function by storage, see `storedKey`. A join's key has the column's type,
         // so its transform stays equal to the layout's, which e.g. `UnionExec` compares.
-        val key = clustering(positionSet.head)
+        // `canCreatePartitioningOver` admitted this clustering, so some key here reads a column.
+        val key = rebuildKey(clustering, positionSet).getOrElse(throw SparkException.internalError(
+          s"No key that reads a column to rebuild $te over in $clustering"))
         rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
           key.dataType, te.references.head.dataType, ignoreNullability = true))
       case (_, positionSet) => clustering(positionSet.head)
