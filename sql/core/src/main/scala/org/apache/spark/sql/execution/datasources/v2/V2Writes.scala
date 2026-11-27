@@ -104,7 +104,8 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
         r: DataSourceV2Relation, query, queryId, options, outputMode, Some(batchId)) =>
       val table = r.table
       val writeOptions = mergeOptions(options, r.options.asCaseSensitiveMap.asScala.toMap)
-      val writeBuilder = newWriteBuilder(table, writeOptions, query.schema, queryId = queryId)
+      val writeBuilder = newWriteBuilder(
+        table, writeOptions, query.schema, queryId = queryId, isStreaming = true)
       val write = buildWriteForMicroBatch(table, writeBuilder, outputMode)
       val microBatchWrite = new MicroBatchWrite(batchId, write.toStreaming)
       val customMetrics = write.supportedCustomMetrics.toImmutableArraySeq
@@ -245,7 +246,8 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       rowSchema: StructType,
       metadataSchema: Option[StructType] = None,
       columnUpdateSchema: Option[StructType] = None,
-      queryId: String = UUID.randomUUID().toString): WriteBuilder = {
+      queryId: String = UUID.randomUUID().toString,
+      isStreaming: Boolean = false): WriteBuilder = {
 
     val info = LogicalWriteInfoImpl(
       queryId,
@@ -253,7 +255,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       writeOptions.asOptions,
       rowIdSchema = None,
       metadataSchema,
-      columnUpdateSchema)
+      columnUpdateSchema).copy(isStreaming = isStreaming)
     table.asWritable.newWriteBuilder(info)
   }
 

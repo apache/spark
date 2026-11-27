@@ -213,7 +213,11 @@ abstract class FileTable(
       mergedOptions(writeInfo.options()),
       writeInfo.rowIdSchema(),
       writeInfo.metadataSchema(),
-      writeInfo.columnUpdateSchema())
+      writeInfo.columnUpdateSchema(),
+      isStreaming = writeInfo match {
+        case i: LogicalWriteInfoImpl => i.isStreaming
+        case _ => false
+      })
   }
 }
 
