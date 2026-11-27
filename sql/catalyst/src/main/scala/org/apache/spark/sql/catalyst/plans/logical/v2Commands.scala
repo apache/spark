@@ -19,7 +19,6 @@ package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.ProjectingInternalRow
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AssignmentUtils, EliminateSubqueryAliases, FieldName, NamedRelation, PartitionSpec, ProcedureReference, ResolvedBoundProcedure, ResolvedIdentifier, ResolveSchemaEvolution, TypeCheckResult, UnresolvedAttribute, UnresolvedException, UnresolvedProcedure, ViewSchemaMode}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.catalog.{FunctionResource, RoutineLanguage}
@@ -357,9 +356,7 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
   def operation: RowLevelOperation
   def condition: Expression
   def originalTable: NamedRelation
-
-  /** The projections that read query columns by ordinal. */
-  protected def queryProjections: Seq[ProjectingInternalRow]
+  def projections: RowLevelWriteProjections
 
   /**
    * The write reads the operation column at ordinal 0 and other query columns only through
@@ -368,11 +365,11 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
    * [[checkProjectionOrdinals]] rejects it.
    */
   override lazy val references: AttributeSet = {
-    val output = query.output.toIndexedSeq
-    AttributeSet(readOrdinals.filter(output.isDefinedAt).map(output))
+    val queryOutput = query.output.toIndexedSeq
+    AttributeSet(readOrdinals.filter(queryOutput.isDefinedAt).map(queryOutput))
   }
 
-  private def readOrdinals: Seq[Int] = 0 +: queryProjections.flatMap(_.colOrdinals)
+  private def readOrdinals: Seq[Int] = 0 +: projections.all.flatMap(_.colOrdinals)
 
   /** Fails if a projection reads an ordinal that the query does not have. */
   def checkProjectionOrdinals(): Unit = {
@@ -391,16 +388,17 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
    */
   final def withPrunedQuery(newQuery: LogicalPlan): RowLevelWrite = {
     checkProjectionOrdinals()
-    val output = query.output.toIndexedSeq
-    val newOutput = newQuery.output
-    if (newOutput.headOption.map(_.exprId) != output.headOption.map(_.exprId)) {
+    val queryOutput = query.output.toIndexedSeq
+    val newQueryOutput = newQuery.output
+    if (newQueryOutput.headOption.map(_.exprId) != queryOutput.headOption.map(_.exprId)) {
       throw SparkException.internalError(
         s"The pruned query of $nodeName must start with the operation column.")
     }
-    val newOrdinals = newOutput.map(_.exprId).zipWithIndex.toMap
+    val newOrdinals = newQueryOutput.map(_.exprId).zipWithIndex.toMap
     val ordinalMap = readOrdinals.distinct.map { ordinal =>
-      ordinal -> newOrdinals.getOrElse(output(ordinal).exprId, throw SparkException.internalError(
-        s"The pruned query of $nodeName drops ${output(ordinal)}, which a projection reads."))
+      val attr = queryOutput(ordinal)
+      ordinal -> newOrdinals.getOrElse(attr.exprId, throw SparkException.internalError(
+        s"The pruned query of $nodeName drops $attr, which a projection reads."))
     }.toMap
     withRemappedQuery(newQuery, ordinalMap)
   }
@@ -499,8 +497,6 @@ case class ReplaceData(
   private def isMetadataNullabilityPreserved(attr: Attribute): Boolean = {
     operation.command == DELETE || MetadataAttribute.isPreservedOnUpdate(attr)
   }
-
-  override protected def queryProjections: Seq[ProjectingInternalRow] = projections.all
 
   override def withNewQuery(newQuery: LogicalPlan): ReplaceData = copy(query = newQuery)
 
@@ -617,8 +613,6 @@ case class WriteDelta(
         MetadataAttribute.isPreservedOnDelete(attr) && MetadataAttribute.isPreservedOnUpdate(attr)
     }
   }
-
-  override protected def queryProjections: Seq[ProjectingInternalRow] = projections.all
 
   override def withNewQuery(newQuery: LogicalPlan): V2WriteCommand = copy(query = newQuery)
 

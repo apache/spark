@@ -123,11 +123,7 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
 
   // the query columns each projection of the write reads
   private def projectedColumns(write: RowLevelWrite): Seq[Seq[Attribute]] = {
-    val projections = write match {
-      case r: ReplaceData => r.projections.all
-      case d: WriteDelta => d.projections.all
-    }
-    projections.map(_.colOrdinals.map(write.query.output))
+    write.projections.all.map(_.colOrdinals.map(write.query.output))
   }
 
   private def checkPruned(optimized: RowLevelWrite, write: RowLevelWrite): Unit = {

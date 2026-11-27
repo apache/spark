@@ -22,95 +22,29 @@ import org.apache.spark.sql.connector.expressions.NamedReference;
 
 /**
  * A mix-in interface for {@link RowLevelOperation}. Data sources can implement this interface to
- * receive a narrow row containing only the columns declared via {@link #requiredDataAttributes()}
- * for updated, copied, and reinserted records, instead of the full table row.
+ * receive only the columns declared in {@link #requiredDataAttributes()} for updated, copied, and
+ * reinserted rows, instead of the full table row. Currently Spark narrows only UPDATE.
  * <p>
- * When {@link LogicalWriteInfo#columnUpdateSchema()} is present, updated, copied, and reinserted
- * rows follow it: group-based operations receive them through
- * {@link DataWriter#writeColumnUpdate(Object, Object)} or
- * {@link DataWriter#writeColumnUpdate(Object)}, and operations that mix in {@link SupportsDelta}
- * through {@link DeltaWriter#update} and {@link DeltaWriter#reinsert}. Rows the command inserts
- * always follow {@link LogicalWriteInfo#schema()} and arrive through
- * {@link DataWriter#write(Object)} and {@link DeltaWriter#insert}. When
- * {@link LogicalWriteInfo#columnUpdateSchema()} is absent, every row follows
- * {@link LogicalWriteInfo#schema()}, as for any other operation. Connectors must decide which
- * layout to expect by whether {@link LogicalWriteInfo#columnUpdateSchema()} is present, not by the
- * command. A builder that wants full-width rows for some command can check
- * {@link RowLevelOperationInfo#command()} and build an operation without this mix-in. An operation
- * that wraps another must also mix this in, or Spark sends it full-width rows. Currently Spark
- * narrows only UPDATE.
+ * When Spark narrows the write, it sets {@link LogicalWriteInfo#columnUpdateSchema()}. Updated,
+ * copied, and reinserted rows then follow that schema, while inserted rows carry the full table
+ * schema and still follow {@link LogicalWriteInfo#schema()}.
  * <p>
- * Scans built from {@link #newScanBuilder} should support schema pruning. Otherwise they read every
- * column. For operations that do not mix in {@link SupportsDelta}, only top-level columns are
- * pruned: a struct column the command references through a nested field is read in full.
+ * To avoid reading columns the operation does not need, scans should support column pruning.
  *
  * @since 4.4.0
  */
 @Experimental
 public interface SupportsColumnUpdates extends RowLevelOperation {
   /**
-   * Returns the data column references required to perform this row-level operation.
+   * Returns the data columns that updated, copied, and reinserted rows must carry.
    * <p>
-   * When Spark narrows the write, the returned columns become
-   * {@link LogicalWriteInfo#columnUpdateSchema()}, in declared order. Spark matches each declared
-   * name to the column with the same spelling, or else to the one column that the session's
-   * resolver matches, and {@link LogicalWriteInfo#columnUpdateSchema()} uses the table's spelling
-   * of each column, which can differ in case from the declared reference.
-   * Implementations must include every column they want to receive: every column reported by
-   * {@link RowLevelOperationInfo#updatedColumns()}, plus any columns needed for row lookup or
-   * routing. Columns that are not declared are absent from the rows the connector receives, so the
-   * connector must preserve their values itself. Spark may call this method more than once for the
-   * same operation, and every call must return the same columns.
+   * Include every column in {@link RowLevelOperationInfo#updatedColumns()} and any other data
+   * column the write needs, such as columns in the same column family as an updated column, source
+   * columns of partition transforms, and columns used for distribution or ordering. Only top-level
+   * data columns are allowed.
    * <p>
-   * If the returned array is empty, Spark does not narrow the write and the operation receives
-   * full-width rows. An UPDATE whose assignments are all identity assignments reports no
-   * {@link RowLevelOperationInfo#updatedColumns()}, so an operation that declares exactly those
-   * columns takes this path for such an UPDATE. An empty array is not an opt-out: an UPDATE that
-   * sets a column is still rejected, because the array misses that column.
-   * <p>
-   * An operation that does not mix in {@link SupportsDelta} should locate original rows through
-   * metadata columns returned by {@link #requiredMetadataAttributes()} that are preserved on
-   * update ({@link org.apache.spark.sql.connector.catalog.MetadataColumn#PRESERVE_ON_UPDATE}),
-   * such as a file and a row position. If it locates rows through a data column, its builder
-   * should build an operation without this mix-in when
-   * {@link RowLevelOperationInfo#updatedColumns()} contains that column.
-   * <p>
-   * Each entry must name a top-level data column of the table. For updates on nested fields such as
-   * {@code SET s.c1 = -1}, the connector must declare the root struct column {@code s}. For an
-   * UPDATE, Spark rejects with an analysis exception a name that no column has and that the
-   * resolver matches to no column or to several, a column declared more than once, a nested field,
-   * a metadata column (declare those through {@link #requiredMetadataAttributes()} instead), and an
-   * array that misses a column reported by {@link RowLevelOperationInfo#updatedColumns()}.
-   * <p>
-   * If the returned array is non-empty and this operation also mixes in {@link SupportsDelta} and
-   * represents updates as deletes and inserts
-   * ({@link SupportsDelta#representUpdateAsDeleteAndInsert()} returns {@code true}), the reinserted
-   * row carries only the columns declared here, and its metadata keeps only the values of the
-   * columns returned by {@link #requiredMetadataAttributes()} that are preserved on reinsert
-   * ({@link org.apache.spark.sql.connector.catalog.MetadataColumn#PRESERVE_ON_REINSERT}); the
-   * others are null. Spark does not relate a reinserted row to the deleted row. A declared column
-   * that {@link RowLevelOperationInfo#updatedColumns()} reports, such as an assigned row-ID column,
-   * carries its assigned value in the reinserted row, which can differ from the row ID passed to
-   * {@link DeltaWriter#delete}. A connector that relates the two rows through a data column can
-   * build an operation without this mix-in when {@link RowLevelOperationInfo#updatedColumns()}
-   * contains that column.
-   * <p>
-   * Data columns the write needs must be declared here too, even if the command does not
-   * reference them, such as the source columns of partition transforms and any columns used by
-   * {@link RequiresDistributionAndOrdering#requiredDistribution()} or
-   * {@link RequiresDistributionAndOrdering#requiredOrdering()}. Such columns appear in the rows
-   * the connector receives; a connector that does not want to persist them should project them
-   * away inside the connector before writing. A write whose distribution or ordering references
-   * any other column is rejected, except for metadata columns returned by
-   * {@link #requiredMetadataAttributes()} and, for operations that mix in {@link SupportsDelta},
-   * row-ID columns.
-   * <p>
-   * Apart from row-ID columns ({@link SupportsDelta#rowId()}), Spark does not read an undeclared
-   * data column that neither the command nor a table constraint references, so such a column is not
-   * available for runtime filtering. A scan that reports runtime filter attributes based on the
-   * columns it reads loses runtime group filtering on it, and a scan that still reports it as a
-   * runtime filter attribute fails with {@code DATA_SOURCE_INVALID_RUNTIME_FILTER_ATTRIBUTE}.
-   * Declare partition source columns used for runtime filtering to keep it.
+   * The connector must preserve the values of columns it does not return. If the returned array
+   * is empty, Spark does not narrow the write.
    */
   NamedReference[] requiredDataAttributes();
 }

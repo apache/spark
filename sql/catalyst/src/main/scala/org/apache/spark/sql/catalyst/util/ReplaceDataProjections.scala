@@ -21,9 +21,9 @@ import org.apache.spark.sql.catalyst.ProjectingInternalRow
 
 case class ReplaceDataProjections(
     rowProjection: ProjectingInternalRow,
-    metadataProjection: Option[ProjectingInternalRow]) {
+    metadataProjection: Option[ProjectingInternalRow]) extends RowLevelWriteProjections {
 
-  def all: Seq[ProjectingInternalRow] = rowProjection +: metadataProjection.toSeq
+  override def all: Seq[ProjectingInternalRow] = rowProjection +: metadataProjection.toSeq
 
   def remapOrdinals(ordinalMap: Int => Int): ReplaceDataProjections = {
     ReplaceDataProjections(
