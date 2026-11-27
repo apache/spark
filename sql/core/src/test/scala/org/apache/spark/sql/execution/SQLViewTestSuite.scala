@@ -479,6 +479,33 @@ abstract class SQLViewTestSuite extends QueryTest {
       assert(df.schema == dfFromView.schema)
     }
   }
+
+  test("SPARK-62512: view column with a comment keeps the CHAR/VARCHAR type") {
+    withSQLConf(
+        LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        CHAR_AS_VARCHAR.key -> "false",
+        PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t(c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql("INSERT INTO t VALUES ('ab', 'xy')")
+        val viewName = createView("v1", "SELECT c, v FROM t",
+          Seq("k COMMENT 'char column'", "w COMMENT 'varchar column'"))
+        withView(viewName) {
+          Seq("true", "false").foreach { readSidePadding =>
+            withSQLConf(READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+              checkAnswer(sql(s"SELECT k FROM $viewName WHERE k = 'ab'"), Row("ab   "))
+            }
+          }
+          val schema = spark.table(viewName).schema
+          assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+          assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+          assert(schema(0).getComment() === Some("char column"))
+          assert(schema(1).getComment() === Some("varchar column"))
+        }
+      }
+    }
+  }
 }
 
 abstract class TempViewTestSuite extends SQLViewTestSuite {
