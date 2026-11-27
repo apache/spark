@@ -2954,6 +2954,33 @@ class KeyGroupedPartitioningSuite
       mixedKeyGroupPartitions(a2, dt2, o2).canonicalized)
   }
 
+  test("SPARK-50593: a literal as-of join key does not shuffle a side onto a transform layout") {
+    // An as-of join keeps an `ON i.id = 1` as an equi-join key, so `purchases` would be shuffled
+    // onto `bucket(8, 1)`, and a literal in the column's place would read as a parameter. The
+    // bucket layout does not serve then, and both sides take a hash shuffle.
+    createTable(items, itemsColumns, Array(bucket(8, "id")))
+    sql(s"INSERT INTO testcat.ns.$items VALUES " +
+      "(1, 'aa', 40.0, cast('2020-01-02' as timestamp)), " +
+      "(1, 'ab', 41.0, cast('2020-01-15' as timestamp)), " +
+      "(2, 'bb', 10.0, cast('2020-01-02' as timestamp))")
+    createTable(purchases, purchasesColumns, Array.empty)
+    sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+      "(1, 42.0, cast('2020-01-01' as timestamp)), (3, 19.5, cast('2020-01-14' as timestamp))")
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+        val df = sql(
+          s"""SELECT i.id, i.name, p.price FROM testcat.ns.$items i
+             |LEFT ASOF JOIN testcat.ns.$purchases p
+             |  MATCH_CONDITION (i.arrive_time >= p.time)
+             |  ON i.id = 1""".stripMargin)
+        checkAnswer(df, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
+      }
+    }
+  }
+
   test("SPARK-50593: scans by transforms whose parameters differ only in the sign of zero") {
     // `sign_flip(id, 0.0)` and `sign_flip(id, -0.0)` would report the keys [-1, 1] for ids
     // {-1, 1}, each key holding the other one's id. `Literal` equates the two parameters, so Spark

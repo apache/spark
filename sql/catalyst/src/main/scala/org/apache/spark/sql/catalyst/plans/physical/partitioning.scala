@@ -1927,6 +1927,13 @@ trait LeafShuffleSpec extends ShuffleSpec {
    */
   def canEvaluatePartitioning: Boolean = true
 
+  /**
+   * Whether [[createPartitioning]] can build a partitioning over `clustering`, the keys of a child
+   * to be shuffled onto this layout. Only a [[KeyedShuffleSpec]] can answer false, for a key it
+   * cannot rebuild a transform over.
+   */
+  def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean = true
+
   override final def flatten: Seq[LeafShuffleSpec] = Seq(this)
 }
 
@@ -2484,9 +2491,22 @@ case class KeyedShuffleSpec(
   }
 
   /**
+   * A transform position is rebuilt over the other child's key there, which has to read a column:
+   * a foldable key, e.g. the literal of an as-of join's `ON i.id = 1`, would read as one of the
+   * transform's literal parameters. Then this layout does not serve, and both sides take a hash
+   * shuffle, as with `spark.sql.sources.v2.bucketing.shuffle.enabled` off.
+   */
+  override def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean =
+    partitioning.expressions.zip(keyPositions).forall {
+      case (_: TransformExpression, positions) => positions.forall(p => !clustering(p).foldable)
+      case _ => true
+    }
+
+  /**
    * `transform`, whose arguments other than its literal parameters are bare columns, with each
-   * replaced by `key`, which may be any expression. Any other argument would lose what surrounds
-   * its column, e.g. the `+ 1` of `bucket(4, b + 1)`.
+   * replaced by `key`, which may be any expression that is not foldable
+   * ([[canCreatePartitioningOver]]). Any other argument would lose what surrounds its column, e.g.
+   * the `+ 1` of `bucket(4, b + 1)`.
    */
   private def rebuiltOver(transform: TransformExpression, key: Expression)
       : TransformExpression = {

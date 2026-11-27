@@ -288,7 +288,7 @@ case class EnsureRequirements(
     val specs = children.zip(coPartitioned).map { case (child, required) =>
       required.map(child.outputPartitioning.createShuffleSpec)
     }
-    val target = pickCoPartitionTarget(children, specs)
+    val target = pickCoPartitionTarget(children, specs, coPartitioned)
     // Nothing pairs when no child can serve as the layout, and then each of them is shuffled below
     // on its own required distribution.
     val pairedMembers = target.map(_.pairedMembers).getOrElse(Seq.fill(children.length)(None))
@@ -354,7 +354,8 @@ case class EnsureRequirements(
    */
   private def pickCoPartitionTarget(
       children: Seq[SparkPlan],
-      specs: Seq[Option[ShuffleSpec]]): Option[CoPartitionTarget] = {
+      specs: Seq[Option[ShuffleSpec]],
+      coPartitioned: Seq[Option[ClusteredDistribution]]): Option[CoPartitionTarget] = {
     // A member of a child serves as the layout when it can create a partitioning, and either Spark
     // can evaluate that partitioning or no child has to be shuffled onto it: every other
     // co-partitioned child pairs with it as it stands, which evaluates nothing. One that cannot
@@ -375,11 +376,17 @@ case class EnsureRequirements(
       lazy val paired: Seq[Option[LeafShuffleSpec]] =
         childMembers.map(_.find(member.isCompatibleWith))
       // `canEvaluatePartitioning` first: it is kept by the spec, while the pairing compares keys.
+      // A child that does not pair is shuffled onto `member`, which has to be able to build a
+      // partitioning over that child's keys too.
       lazy val canServe: Boolean =
         member.canCreatePartitioning && (member.canEvaluatePartitioning ||
           paired.zip(specs).zipWithIndex.forall { case ((pairedMember, spec), j) =>
             j == index || spec.isEmpty || pairedMember.isDefined
-          })
+          }) &&
+          paired.zip(coPartitioned).zipWithIndex.forall { case ((pairedMember, required), j) =>
+            j == index || pairedMember.isDefined ||
+              required.forall(r => member.canCreatePartitioningOver(r.clustering))
+          }
     }
     val pairings: Seq[Seq[Pairing]] = childMembers.zipWithIndex.map { case (members, index) =>
       members.map(new Pairing(_, index))
