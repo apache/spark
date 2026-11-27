@@ -47,7 +47,7 @@ class GeographyTypeTestMixin:
     def test_geographytype_specified_invalid_srid(self):
         """Test that the correct error is returned when an invalid SRID value is specified."""
 
-        # A projected CRS, such as SRID 0 or Web Mercator, is not a geography either.
+        # SRID 0 (no defined CRS) and projected CRSs, such as Web Mercator, are not geographies.
         for srid in [-4612, -4326, -2, -1, 0, 1, 2, 3857, 32610, 9999, 999999]:
             with self.assertRaises(IllegalArgumentException) as error_context:
                 GeographyType(srid)
