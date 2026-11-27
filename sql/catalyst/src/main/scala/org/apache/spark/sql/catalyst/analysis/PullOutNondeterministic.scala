@@ -22,6 +22,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.ExprUtils.toSQLExpr
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 
@@ -39,9 +40,17 @@ object PullOutNondeterministic extends Rule[LogicalPlan] {
     // A CALL must keep its procedure as its child, which `Call.bound` and `checkArgTypes` read.
     case c: Call => c
 
+    // CheckAnalysis fails an aggregate function in a grouping expression with GROUP_BY_AGGREGATE.
+    // Leave such a plan to it: replacing a nondeterministic aggregate function with an attribute
+    // would break the AggregateExpression around it.
+    case a: Aggregate if a.groupingExpressions.exists(!_.deterministic) &&
+        a.groupingExpressions.exists(AggregateExpression.containsAggregate) => a
+
     case a: Aggregate if a.groupingExpressions.exists(!_.deterministic) =>
       val nondeterToAttr =
         NondeterministicExpressionCollection.getNondeterministicToAttributes(a.groupingExpressions)
+      nondeterToAttr.putAll(NondeterministicExpressionCollection
+        .getNondeterministicSubqueriesToAttributes(a.groupingExpressions))
       val newChild = Project(a.child.output ++ nondeterToAttr.values.asScala.toSeq, a.child)
       val deterministicAggregate = a.transformExpressions { case e =>
         Option(nondeterToAttr.get(e.canonicalized)).map(_.toAttribute).getOrElse(e)

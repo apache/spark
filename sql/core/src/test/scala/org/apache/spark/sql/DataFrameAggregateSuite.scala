@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.expressions.Window
+import org.apache.spark.sql.expressions.{Aggregator, Window}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1102,6 +1102,27 @@ class DataFrameAggregateSuite extends SharedSparkSession
       condition = "GROUP_BY_AGGREGATE",
       parameters = Map("sqlExpr" -> "sum(key)"),
       context = ExpectedContext(fragment = "sum", callSitePattern = getCurrentClassCallSitePattern)
+    )
+  }
+
+  test("SPARK-62351: nondeterministic aggregate function in GROUP BY") {
+    val intSum = new Aggregator[Int, Int, Int] {
+      override def zero: Int = 0
+      override def reduce(b: Int, a: Int): Int = b + a
+      override def merge(b1: Int, b2: Int): Int = b1 + b2
+      override def finish(r: Int): Int = r
+      override def bufferEncoder: Encoder[Int] = Encoders.scalaInt
+      override def outputEncoder: Encoder[Int] = Encoders.scalaInt
+    }
+    val ndSum = udaf(intSum).withName("nd_sum").asNondeterministic()
+    checkError(
+      exception = intercept[AnalysisException] {
+        testData.groupBy(ndSum($"key")).count()
+      },
+      condition = "GROUP_BY_AGGREGATE",
+      parameters = Map("sqlExpr" -> "nd_sum(key)"),
+      context =
+        ExpectedContext(fragment = "apply", callSitePattern = getCurrentClassCallSitePattern)
     )
   }
 

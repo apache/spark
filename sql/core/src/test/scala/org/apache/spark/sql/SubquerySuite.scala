@@ -3777,4 +3777,37 @@ class SubquerySuite extends SharedSparkSession
       }
     }
   }
+
+  test("SPARK-62351: nondeterministic subquery in GROUP BY") {
+    withTempView("u", "v") {
+      sql("CREATE TEMP VIEW u AS SELECT * FROM VALUES (1), (2), (50) AS u(a)")
+      sql("CREATE TEMP VIEW v AS SELECT * FROM VALUES (1), (2) AS v(c)")
+      // Nondeterministic subquery plans whose results do not depend on rand.
+      val values = "SELECT c FROM v WHERE rand(1) < 2"
+      checkAnswer(sql(s"SELECT count(*) FROM u GROUP BY (SELECT max(c) FROM ($values))"), Row(3))
+      Seq(s"a IN ($values)", s"EXISTS ($values)").foreach { subquery =>
+        checkAnswer(
+          sql(s"SELECT a, count(*) FROM u GROUP BY a, $subquery"),
+          Seq(Row(1, 1), Row(2, 1), Row(50, 1)))
+      }
+      // The same subquery in the select list reads the grouping value. Otherwise `a` in it is
+      // neither grouped nor aggregated.
+      checkAnswer(
+        sql(s"SELECT a IN ($values), count(*) FROM u GROUP BY a IN ($values)"),
+        Seq(Row(true, 2), Row(false, 1)))
+
+      // Correlated subqueries are decorrelated in the Project they are pulled out to.
+      val scalar = "(SELECT max(c) FROM v WHERE c = u.a AND rand(1) < 2)"
+      checkAnswer(
+        sql(s"SELECT $scalar, count(*) FROM u GROUP BY $scalar"),
+        Seq(Row(1, 1), Row(2, 1), Row(null, 1)))
+      Seq(
+        "EXISTS (SELECT 1 FROM v WHERE c = u.a AND rand(1) < 2)",
+        "a IN (SELECT c FROM v WHERE c > u.a - 10 AND rand(1) < 2)").foreach { subquery =>
+        checkAnswer(
+          sql(s"SELECT a, $subquery, count(*) FROM u GROUP BY a, $subquery"),
+          Seq(Row(1, true, 1), Row(2, true, 1), Row(50, false, 1)))
+      }
+    }
+  }
 }
