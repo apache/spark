@@ -1599,6 +1599,37 @@ class CTEReuseWithoutAQESuite
     }
   }
 
+  test("a forced CTE read in a recursive CTE's anchor and twice outside it is sealed") {
+    val text =
+      """WITH RECURSIVE g AS (SELECT id FROM range(5)), r(n) AS (
+        |  SELECT id FROM g WHERE id = 0
+        |  UNION ALL
+        |  SELECT n + 1 FROM r WHERE n < 4
+        |)
+        |SELECT r.n FROM r JOIN g g1 ON r.n = g1.id JOIN g g2 ON g1.id = g2.id
+        |""".stripMargin
+    withCTEReuseNoAQE {
+      val expected = withSQLConf(cteReuseConf -> "false") {
+        sqlWithForcedCTEs(text, Set("g")).collect().toSeq
+      }
+      assert(expected.map(_.getLong(0)).sorted == (0L to 4L), expected.mkString(", "))
+      val df = sqlWithForcedCTEs(text, Set("g"))
+      checkAnswer(df, expected)
+      // The anchor's copy is sealed together with the two copies outside the recursive CTE, but
+      // UnionLoopExec runs the anchor in QueryExecutions of its own, so only the outside copies
+      // take part in the query's exchange reuse.
+      val optimized = df.queryExecution.optimizedPlan
+      val loops = optimized.collectWithSubqueries { case u: UnionLoop => u }
+      assert(loops.size == 1, optimized.treeString)
+      val inAnchor = loops.head.anchor.collectWithSubqueries { case r: CTEReuseRelation => r }
+      val reuses = optimized.collectWithSubqueries { case r: CTEReuseRelation => r }
+      assert(inAnchor.size == 1 && reuses.size == 3 && reuses.map(_.cteId).distinct.size == 1,
+        s"Expected `g` to be sealed in the anchor and outside:\n${optimized.treeString}")
+      assertNotSealedInRecursiveTerm(df)
+      assertCTEReuseApplied(df)
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Streaming and Dataset.inputFiles.
   // ---------------------------------------------------------------------------

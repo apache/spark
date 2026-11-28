@@ -36,12 +36,12 @@ import org.apache.spark.sql.execution.joins.ShuffledJoin
  * regular execution. The shared environment gate excludes streaming, RDD and cache boundaries.
  *
  * The rule never crosses a guaranteed CTE reuse boundary: a `LOCAL_SHUFFLE_FOR_CTE` shuffle is the
- * root stage of an inner adaptive plan that every reference of the CTE reads, and an exchange
- * that reads a CTE reference stays regular. A CTE reference also counts as a regular prefix,
- * because its shuffle is materialized by the inner plan, which the prefix check cannot see
- * through, so a plan that reads one is left regular as a whole. Both checks cover both forms of
- * a reference: the [[CTEReuseExchange]] leaf of the initial adaptive plan and of every replan
- * before its stage is created, and the [[CTEReuseQueryStageExec]] that replaces it.
+ * root stage of an inner adaptive plan that every reference of the CTE reads. The regular-prefix
+ * check treats a CTE reference as a regular prefix, because its shuffle is materialized by the
+ * inner plan, which the check cannot see through. So every plan that reads a CTE reference is
+ * left regular as a whole, and no exchange that reads one is pipelined. The check covers both
+ * forms of a reference: the [[CTEReuseExchange]] leaf of the initial adaptive plan and of every
+ * replan before its stage is created, and the [[CTEReuseQueryStageExec]] that replaces it.
  */
 object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
 
@@ -107,14 +107,8 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
   }
 
   private def isCandidate(s: ShuffleExchangeExec, shared: Set[SparkPlan]): Boolean =
-    !s.pipelined && !s.isCreatedForSubplanReuse && !readsCTEReference(s) &&
+    !s.pipelined && !s.isCreatedForSubplanReuse &&
       (shared.isEmpty || !shared.contains(s.canonicalized))
-
-  // Whether `s` reads a CTE reference, unstaged or staged (see the class doc).
-  private def readsCTEReference(s: ShuffleExchangeExec): Boolean = s.child.exists {
-    case _: CTEReuseQueryStageExec | _: CTEReuseExchange => true
-    case _ => false
-  }
 
   /**
    * Top-down walk collecting exchanges to flip. `blocked` is true once the path from the

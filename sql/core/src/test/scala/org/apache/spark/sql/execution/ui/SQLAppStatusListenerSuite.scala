@@ -156,6 +156,21 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
     assert(actualFailed.sorted === failed)
   }
 
+  // Starts and ends an execution without jobs, using its id as both its start and end time.
+  private def startAndEndExecution(listener: SQLAppStatusListener, executionId: Long): Unit = {
+    val df = createTestDataFrame
+    listener.onOtherEvent(SparkListenerSQLExecutionStart(
+      executionId,
+      Some(executionId),
+      "test",
+      "test",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      executionId,
+      Map.empty))
+    listener.onOtherEvent(SparkListenerSQLExecutionEnd(executionId, executionId))
+  }
+
   protected def createStatusStore(): SQLAppStatusStore
 
   test("basic") {
@@ -590,6 +605,77 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
 
     assert(listener.noLiveData())
     assert(statusStore.execution(executionId).isEmpty)
+  }
+
+  test("late job of an ended execution whose record was evicted is not tracked") {
+    val conf = sparkContext.conf.clone().set(UI_RETAINED_EXECUTIONS.key, "2")
+    kvstore = new ElementTrackingStore(new InMemoryStore, conf)
+    val listener = new SQLAppStatusListener(conf, kvstore, live = true)
+    val statusStore = new SQLAppStatusStore(kvstore, Some(listener))
+
+    // Executions 1 to 3 end in order, so the retained-executions cleanup evicts execution 1.
+    (1L to 3L).foreach(startAndEndExecution(listener, _))
+    assert(listener.noLiveData())
+    assert(statusStore.execution(1).isEmpty)
+    assert(statusStore.executionsCount() === 2)
+
+    // A shared inner CTE plan that its query abandoned can run a job after that.
+    listener.onJobStart(SparkListenerJobStart(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      stageInfos = Seq(createStageInfo(0, 0)),
+      createProperties(1)))
+    listener.onStageSubmitted(SparkListenerStageSubmitted(createStageInfo(0, 0)))
+    listener.onJobEnd(SparkListenerJobEnd(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      JobSucceeded))
+
+    assert(listener.noLiveData())
+    assert(statusStore.execution(1).isEmpty)
+    assert(statusStore.executionsCount() === 2)
+
+    // A job that starts before its execution's start event is still tracked.
+    val df = createTestDataFrame
+    listener.onJobStart(SparkListenerJobStart(
+      jobId = 1,
+      time = System.currentTimeMillis(),
+      stageInfos = Seq(createStageInfo(1, 0)),
+      createProperties(4)))
+    assertJobs(statusStore.execution(4), running = Seq(1))
+    listener.onOtherEvent(SparkListenerSQLExecutionStart(
+      4,
+      Some(4),
+      "early job",
+      "early job",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      4,
+      Map.empty))
+    listener.onJobEnd(SparkListenerJobEnd(
+      jobId = 1,
+      time = System.currentTimeMillis(),
+      JobSucceeded))
+    listener.onOtherEvent(SparkListenerSQLExecutionEnd(4, 4))
+
+    assert(listener.noLiveData())
+    val stored = statusStore.execution(4).get
+    assert(stored.description == "early job")
+    assert(stored.completionTime.nonEmpty)
+    assertJobs(Some(stored), completed = Seq(1))
+  }
+
+  test("evicted execution ids are capped at the retained executions limit") {
+    val conf = sparkContext.conf.clone().set(UI_RETAINED_EXECUTIONS.key, "2")
+    kvstore = new ElementTrackingStore(new InMemoryStore, conf)
+    val listener = new SQLAppStatusListener(conf, kvstore, live = true)
+    val statusStore = new SQLAppStatusStore(kvstore, Some(listener))
+
+    // Executions 1 to 6 end in order, so the retained-executions cleanup evicts executions 1 to 4.
+    (1L to 6L).foreach(startAndEndExecution(listener, _))
+    assert(statusStore.executionsCount() === 2)
+    assert((1L to 4L).forall(statusStore.execution(_).isEmpty))
+    assert(listener.numEvictedExecutionIds() === 2)
   }
 
   test("adaptive metric update of a running execution adds its metrics") {

@@ -2491,9 +2491,13 @@ case class RepartitionByExpression(
 
   override def withRepartitionId(newId: Long): RepartitionByExpression = this.copy(id = newId)
 
-  // The plan-reuse `id` is an internal correlation field (consumed by
-  // ReplaceRepartitionWithCTEReuse); never render it, so plan output stays deterministic and
-  // stable across runs and unaffected by the new field (EXPLAIN, plan comparisons, golden files).
+  // The plan-reuse `id` is an internal correlation field consumed by
+  // ReplaceRepartitionWithCTEReuse. It is left out of the string arguments so that a repartition
+  // without a plan-reuse id, which is every repartition outside a sealed CTE, renders as before,
+  // and plan strings such as EXPLAIN output and golden files are unaffected by the new field. A
+  // sealed CTE's plans still print its plan-reuse id, as the cteId of CTEReuseRelation and
+  // CTEReuseExchange and in the LOCAL_SHUFFLE_FOR_CTE shuffle origin, so their plan strings vary
+  // across runs.
   override def stringArgs: Iterator[Any] = super.stringArgs.toArray.dropRight(1).iterator
 
   override protected def withNewChildInternal(newChild: LogicalPlan): RepartitionByExpression =

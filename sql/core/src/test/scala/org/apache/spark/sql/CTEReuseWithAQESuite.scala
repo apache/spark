@@ -26,7 +26,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{JobArtifactSet, JobArtifactState, SparkContext, SparkThrowable}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
+import org.apache.spark.scheduler.{JobFailed, SparkListener, SparkListenerEvent, SparkListenerJobEnd, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap}
@@ -1510,6 +1510,79 @@ class CTEReuseWithAQESuite
     }
   }
 
+  // The cancel direction of the test above: no other plan of the query reads the CTE body's
+  // waiting repartition, so when the body's other repartition fails while the waiting one's task
+  // still runs, the failing shared inner plan cancels the waiting stage and removes it from the
+  // stage cache. Latches order the events: the failing task throws only once the test has seen
+  // the waiting stage running and cached, and the waiting task finishes only once the test has
+  // seen the cleanup. Every shuffle's map side is one task, so the two tasks fit the two cores.
+  test("a failing shared CTE plan cancels and evicts a stage that no other plan reads") {
+    withCTEReuseEnabled {
+      DroppedCTEStageSync.reset()
+      spark.udf.register("unshared_cte_fail_after_check", udf { (id: Long) =>
+        DroppedCTEStageSync.await(DroppedCTEStageSync.stagesSeen, "the CTE stages")
+        if (id >= 0) throw new IllegalStateException("unshared CTE body failed")
+        true
+      }.asNondeterministic())
+      spark.udf.register("unshared_cte_wait_for_cleanup", udf { (id: Long) =>
+        DroppedCTEStageSync.taskStarted.countDown()
+        DroppedCTEStageSync.await(DroppedCTEStageSync.failureSeen, "the CTE failure cleanup")
+        true
+      }.asNondeterministic())
+      val reason = "The shared CTE plan that created this query stage has failed."
+      val cancelledJobs = new ConcurrentLinkedQueue[Int]()
+      val listener = new SparkListener {
+        override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = jobEnd.jobResult match {
+          case JobFailed(e) if Option(e.getMessage).exists(_.contains(reason)) =>
+            cancelledJobs.add(jobEnd.jobId)
+          case _ =>
+        }
+      }
+      val df = sqlWithForcedCTEReuse(
+        """WITH c AS (
+          |  SELECT /*+ REPARTITION(id) */ id FROM range(0, 4, 1, 1)
+          |  WHERE unshared_cte_fail_after_check(id)
+          |  UNION ALL
+          |  SELECT /*+ REPARTITION(id) */ id FROM range(0, 4, 1, 1)
+          |  WHERE unshared_cte_wait_for_cleanup(id)
+          |)
+          |SELECT c1.id FROM c c1 UNION ALL SELECT c2.id FROM c c2
+          |""".stripMargin)
+      val aqe = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      val sc = spark.sparkContext
+      sc.listenerBus.waitUntilEmpty()
+      sc.addSparkListener(listener)
+      val result = Future(df.collect())(ExecutionContext.global)
+      try {
+        DroppedCTEStageSync.await(DroppedCTEStageSync.taskStarted, "the waiting CTE task")
+        val inners = aqe.context.cteAQERegistry.values.toSeq
+        assert(inners.size == 1, inners.mkString("\n"))
+        val waiting = inners.head.executedPlan.collect {
+          case s: ShuffleQueryStageExec
+              if s.plan.treeString.contains("unshared_cte_wait_for_cleanup") => s
+        }
+        assert(waiting.size == 1, inners.head.executedPlan.treeString)
+        val stage = waiting.head
+        def isCached: Boolean = aqe.context.stageCache.values.exists(_ eq stage)
+        assert(isCached && !stage.isMaterialized && cancelledJobs.isEmpty)
+        DroppedCTEStageSync.stagesSeen.countDown()
+        DroppedCTEStageSync.waitUntil("the failing CTE plan cancels and evicts the waiting stage") {
+          !cancelledJobs.isEmpty && !isCached
+        }
+        assert(cancelledJobs.size == 1, cancelledJobs)
+        DroppedCTEStageSync.failureSeen.countDown()
+        val e = intercept[Exception](ThreadUtils.awaitResult(result, 2.minutes))
+        val chain = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
+        assert(chain.exists(t =>
+          Option(t.getMessage).exists(_.contains("unshared CTE body failed"))),
+          chain.mkString("\n"))
+      } finally {
+        DroppedCTEStageSync.releaseAll()
+        sc.removeSparkListener(listener)
+      }
+    }
+  }
+
   /**
    * Records the ids of the jobs that start under each SQL execution id, for the executions whose
    * start this listener receives. A test drains the listener bus before adding it, so a late job
@@ -1786,6 +1859,28 @@ class CTEReuseWithAQESuite
     assert(!hasEntry(runningId))
     drainScheduler()
     assert(!hasJobs(runningId))
+
+    // Two inner plans that are still pending when their execution ends keep its entry until both
+    // finish, and each releases the jobs registered under the id by the time it finishes.
+    val sharedId = SQLExecution.withNewExecutionId(spark.range(1).queryExecution) {
+      val id = currentExecutionId
+      SQLExecution.sharedCTEPlanStarted(id)
+      SQLExecution.sharedCTEPlanStarted(id)
+      id
+    }
+    assert(hasEntry(sharedId))
+    SQLExecution.withExecutionId(spark, sharedId.toString)(runJob())
+    assert(hasJobs(sharedId))
+    SQLExecution.sharedCTEPlanFinished(sc, sharedId)
+    drainScheduler()
+    assert(!hasJobs(sharedId), s"Expected the ended execution $sharedId to have no job entries")
+    assert(hasEntry(sharedId), s"Expected the entry of $sharedId to stay while a plan is pending")
+    SQLExecution.withExecutionId(spark, sharedId.toString)(runJob())
+    assert(hasJobs(sharedId))
+    SQLExecution.sharedCTEPlanFinished(sc, sharedId)
+    drainScheduler()
+    assert(!hasJobs(sharedId), s"Expected the ended execution $sharedId to have no job entries")
+    assert(!hasEntry(sharedId))
   }
 
   test("forced CTE bodies with subqueries share one inner AQE") {
@@ -1968,6 +2063,39 @@ class CTEReuseWithAQESuite
     }
   }
 
+  test("a forced CTE read in a recursive CTE's anchor and twice outside it is sealed") {
+    val text =
+      """WITH RECURSIVE g AS (SELECT id FROM range(5)), r(n) AS (
+        |  SELECT id FROM g WHERE id = 0
+        |  UNION ALL
+        |  SELECT n + 1 FROM r WHERE n < 4
+        |)
+        |SELECT r.n FROM r JOIN g g1 ON r.n = g1.id JOIN g g2 ON g1.id = g2.id
+        |""".stripMargin
+    withCTEReuseEnabled {
+      val expected = withSQLConf(cteReuseConf -> "false") {
+        sqlWithForcedCTEs(text, Set("g")).collect().toSeq
+      }
+      assert(expected.map(_.getLong(0)).sorted == (0L to 4L), expected.mkString(", "))
+      val df = sqlWithForcedCTEs(text, Set("g"))
+      checkAnswer(df, expected)
+      // The anchor's copy is sealed together with the two copies outside the recursive CTE, but
+      // UnionLoopExec runs the anchor in QueryExecutions of its own, so only the outside copies
+      // read the query's shared inner plan.
+      val optimized = df.queryExecution.optimizedPlan
+      val loops = optimized.collectWithSubqueries { case u: UnionLoop => u }
+      assert(loops.size == 1, optimized.treeString)
+      val inAnchor = loops.head.anchor.collectWithSubqueries { case r: CTEReuseRelation => r }
+      val reuses = collectCTEReuseRelations(df)
+      assert(inAnchor.size == 1 && reuses.size == 3 && reuses.map(_.cteId).distinct.size == 1,
+        s"Expected `g` to be sealed in the anchor and outside:\n${optimized.treeString}")
+      assertNotSealedInRecursiveTerm(df)
+      // The two outside references plan to canonically equal broadcasts, so exchange reuse can
+      // leave one CTE reuse stage for both.
+      assertInnerAQEShared(df)
+    }
+  }
+
   // -----------------------------------------------------------------
   // Row support of a CTE reuse stage
   // -----------------------------------------------------------------
@@ -2008,12 +2136,14 @@ object DroppedCTEStageSync {
   @volatile var stagesDropped = new CountDownLatch(1)
   @volatile var failureSeen = new CountDownLatch(1)
   @volatile var queryReturned = new CountDownLatch(1)
+  @volatile var taskStarted = new CountDownLatch(1)
 
   def reset(): Unit = {
     stagesSeen = new CountDownLatch(1)
     stagesDropped = new CountDownLatch(1)
     failureSeen = new CountDownLatch(1)
     queryReturned = new CountDownLatch(1)
+    taskStarted = new CountDownLatch(1)
   }
 
   def releaseAll(): Unit = {
@@ -2021,6 +2151,7 @@ object DroppedCTEStageSync {
     stagesDropped.countDown()
     failureSeen.countDown()
     queryReturned.countDown()
+    taskStarted.countDown()
   }
 
   def await(latch: CountDownLatch, what: String): Unit = {

@@ -53,10 +53,26 @@ class SQLAppStatusListener(
   private val liveExecutions = new ConcurrentHashMap[Long, LiveExecutionData]()
   private val stageMetrics = new ConcurrentHashMap[Int, LiveStageMetrics]()
 
+  // The ids of the ended executions whose records the retained-executions cleanup deleted, most
+  // recent last and capped at the same limit, so that a late job of such an execution is not
+  // taken for a job that precedes its execution's start event (see `getOrRestoreExecution`).
+  // The cleanup can run on another thread than the listener bus, so access is synchronized.
+  private val evictedExecutionIds: java.util.Set[Long] = {
+    val maxSize = conf.get(UI_RETAINED_EXECUTIONS)
+    java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(
+      new java.util.LinkedHashMap[Long, java.lang.Boolean]() {
+        override def removeEldestEntry(
+            eldest: java.util.Map.Entry[Long, java.lang.Boolean]): Boolean = size() > maxSize
+      }))
+  }
+
   // Returns true if this listener has no live data. Exposed for tests only.
   private[sql] def noLiveData(): Boolean = {
     liveExecutions.isEmpty && stageMetrics.isEmpty
   }
+
+  // Returns how many evicted execution ids this listener remembers. Exposed for tests only.
+  private[sql] def numEvictedExecutionIds(): Int = evictedExecutionIds.size()
 
   kvstore.addTrigger(classOf[SQLExecutionUIData], conf.get[Int](UI_RETAINED_EXECUTIONS)) { count =>
     cleanupExecutions(count)
@@ -84,7 +100,14 @@ class SQLAppStatusListener(
 
     val executionId = executionIdString.toLong
     val jobId = event.jobId
-    val exec = getOrRestoreExecution(executionId)
+    val exec = getOrRestoreExecution(executionId) match {
+      case Some(exec) => exec
+      case None =>
+        // A late job of an ended execution whose record was evicted, such as one that a shared
+        // inner CTE plan its query abandoned runs: leave it untracked instead of creating a blank
+        // running entry that nothing ends.
+        return
+    }
 
     // Record the accumulator IDs and metric types for the stages of this job, so that the code
     // that keeps track of the metrics knows which accumulators to look at.
@@ -432,10 +455,15 @@ class SQLAppStatusListener(
 
   /**
    * The live entry of `executionId`, or a new one when the listener has neither a live entry nor
-   * a stored record for it (see `liveOrRestoredExecution`).
+   * a stored record for it (see `liveOrRestoredExecution`), as for a job that starts before its
+   * execution's start event. None when the execution ended and the retained-executions cleanup
+   * deleted its record: execution ids are never reused, so an event for such an id is a late one.
    */
-  private def getOrRestoreExecution(executionId: Long): LiveExecutionData = {
-    liveOrRestoredExecution(executionId).getOrElse(getOrCreateExecution(executionId))
+  private def getOrRestoreExecution(executionId: Long): Option[LiveExecutionData] = {
+    liveOrRestoredExecution(executionId).orElse {
+      if (evictedExecutionIds.contains(executionId)) None
+      else Some(getOrCreateExecution(executionId))
+    }
   }
 
   /**
@@ -505,6 +533,9 @@ class SQLAppStatusListener(
     val view = kvstore.view(classOf[SQLExecutionUIData]).index("completionTime").first(0L)
     val toDelete = KVUtils.viewToSeq(view, countToDelete.toInt)(_.completionTime.isDefined)
     toDelete.foreach { e =>
+      // Remember the id before deleting the record, so that a concurrent job start that no longer
+      // finds the record finds the id.
+      evictedExecutionIds.add(e.executionId)
       kvstore.delete(e.getClass(), e.executionId)
       kvstore.delete(classOf[SparkPlanGraphWrapper], e.executionId)
     }
