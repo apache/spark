@@ -84,6 +84,22 @@ class SubstituteParamsParser extends Logging {
         parsedWithOptionalReferences = false)
     }
 
+    // The parse errors of `sqlText` must not be mapped through the position mapper of another
+    // statement, whose origin this call may run under.
+    AbstractParser.withOriginOfText(sqlText) {
+      substituteMarkers(sqlText, namedParams, positionalParams, expectationType,
+        allParametersAreNamed, originalArgs, originalParamNames)
+    }
+  }
+
+  private def substituteMarkers(
+      sqlText: String,
+      namedParams: Map[String, String],
+      positionalParams: List[String],
+      expectationType: ParameterExpectation.Value,
+      allParametersAreNamed: Boolean,
+      originalArgs: Seq[Any],
+      originalParamNames: Seq[String]): ParameterSubstitution = {
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
     lexer.removeErrorListeners()
     lexer.addErrorListener(ParseErrorListener)

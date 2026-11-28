@@ -186,11 +186,18 @@ trait SparkParserUtils {
   /** Convert a string node into a string. */
   def string(node: TerminalNode): String = unescapeSQLString(node.getText)
 
-  /** Get the origin (line and position) of the token. */
+  /**
+   * Get the origin (line and position) of the token.
+   *
+   * If the current origin carries a position mapper that replaced at least one parameter marker,
+   * the token's start index is read as an index into the mapper's substituted text, and the line
+   * and position are reported in the original SQL. The current origin must therefore carry the
+   * mapper of the text the token comes from, or none.
+   */
   def position(token: Token): Origin = {
     Option(token) match {
       case Some(value) =>
-        CurrentOrigin.get.positionMapper match {
+        CurrentOrigin.get.positionMapper.filter(_.hasSubstitutions) match {
           case Some(mapper) =>
             val mapped = mapper.mapToOriginalLineAndPosition(value.getStartIndex)
             Origin(Some(mapped._1), Some(mapped._2))
@@ -201,9 +208,17 @@ trait SparkParserUtils {
     }
   }
 
-  /** Get an origin from a one-based line and zero-based column. */
+  /**
+   * Get an origin from a one-based line and zero-based column.
+   *
+   * If the current origin carries a position mapper that replaced at least one parameter marker,
+   * the line and column are read as a position in the mapper's substituted text, and the origin
+   * is reported in the original SQL. The current origin must therefore carry the mapper of the
+   * text the position comes from, or none.
+   */
   def position(line: Int, startPosition: Int): Origin = {
     val mapped = CurrentOrigin.get.positionMapper
+      .filter(_.hasSubstitutions)
       .map(_.mapLineAndPositionToOriginal(line, startPosition))
       .getOrElse((line, startPosition))
     Origin(Some(mapped._1), Some(mapped._2))
@@ -215,8 +230,10 @@ trait SparkParserUtils {
    * closure.
    *
    * This method is parameter substitution-aware. If parameter substitution occurred before
-   * parsing, it will automatically adjust the positions and SQL text to refer to the original SQL
-   * (before substitution) instead of the substituted SQL.
+   * parsing, `startIndex`, `stopIndex` and `sqlText` of the origin stay in the parsed text, which
+   * is the substituted SQL. The position mapper is kept in the origin, so that readers such as
+   * `Origin.context` and `Origin.sqlTextSlice` can map them to the original SQL (before
+   * substitution). The line and position are reported in the original SQL.
    */
   def withOrigin[T](ctx: ParserRuleContext, sqlText: Option[String] = None)(f: => T): T = {
     val current = CurrentOrigin.get
@@ -255,17 +272,17 @@ trait SparkParserUtils {
     // Get the current origin to check for position mapper.
     val currentOrigin = CurrentOrigin.get
 
-    // Keep indexes in the substituted text and map them when creating query context for errors.
-    // Map line and column now because AnalysisException exposes them directly.
-    // Store the text that was actually parsed (sqlText), so startIndex/stopIndex from the
-    // parser tokens refer to this string. We use sqlText regardless of whether a position
-    // mapper is present so that indices always match the stored string; the mapper (when
-    // present) is used later in Origin.context for error reporting only. For parameterized
-    // SQL, sqlText is the substituted string.
+    // Store the text that was actually parsed (sqlText), so startIndex/stopIndex from the parser
+    // tokens refer to this string, whether or not a position mapper is present. For parameterized
+    // SQL, sqlText is the substituted string. The mapper is kept in the origin, so that readers
+    // such as Origin.context and Origin.sqlTextSlice can map the indexes and the text to the
+    // original SQL. The line and column are mapped now, because AnalysisException and
+    // ParseException copy them directly. Without a substitution, the line and column of the
+    // token are already those of the original SQL.
     val text = Some(sqlText)
     val mapper = currentOrigin.positionMapper
 
-    val (line, startPosition) = (startOpt, mapper) match {
+    val (line, startPosition) = (startOpt, mapper.filter(_.hasSubstitutions)) match {
       case (Some(token), Some(positionMapper)) =>
         val mapped = positionMapper.mapToOriginalLineAndPosition(token.getStartIndex)
         (Some(mapped._1), Some(mapped._2))

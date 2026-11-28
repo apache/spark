@@ -22,6 +22,7 @@ import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
+import org.apache.spark.util.Utils
 
 /**
  * Test suite for the new parameter substitution architecture.
@@ -339,6 +340,118 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     }
     val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
     assert(context.fragment === sql)
+  }
+
+  test("a nested parse maps its origin to the original SQL and drops the outer mapper") {
+    val original = "SELECT :p, * FROM IDENTIFIER(:t)"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map(
+          "p" -> Literal("a much longer value"),
+          "t" -> Literal("a b"))))
+    // The IDENTIFIER clause starts after a value that is longer than its marker, so its indexes
+    // in the substituted text are not the indexes of the clause in the original SQL.
+    assert(substituted.indexOf("IDENTIFIER") != original.indexOf("IDENTIFIER"))
+    val origin = Origin(
+      line = Some(1),
+      startPosition = Some(original.indexOf("IDENTIFIER")),
+      sqlText = Some(substituted),
+      startIndex = Some(substituted.indexOf("IDENTIFIER")),
+      stopIndex = Some(substituted.length - 1),
+      positionMapper = Some(mapper))
+
+    val exception = CurrentOrigin.withOrigin(origin) {
+      intercept[ParseException] {
+        CatalystSqlParser.parseMultipartIdentifier("a b")
+      }
+    }
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.sqlText === Some(original))
+    assert(context.fragment === "IDENTIFIER(:t)")
+  }
+
+  test("parameter substitution parse errors are not mapped through another statement's mapper") {
+    val callSql = "CALL cat.p(:a)"
+    val callSubstituted = "CALL cat.p(12345)"
+    val callMapper = PositionMapper(
+      callSql,
+      callSubstituted,
+      List(Substitution(ParameterLocation(11, 13), "12345")))
+    val callOrigin = Origin(
+      line = Some(1),
+      startPosition = Some(0),
+      sqlText = Some(callSubstituted),
+      startIndex = Some(0),
+      stopIndex = Some(callSubstituted.length - 1),
+      positionMapper = Some(callMapper))
+    val inner = "SELECT :x FRM t"
+
+    val exception = CurrentOrigin.withOrigin(callOrigin) {
+      intercept[ParseException] {
+        new SubstituteParamsParser().substitute(inner, Map("x" -> "1"))
+      }
+    }
+    // The error is at `t` of the inner statement. It must not move through the CALL mapper.
+    assert(exception.line === Some(1))
+    assert(exception.startPosition === Some(inner.length - 1))
+    // The context is the enclosing CALL statement as written, not the marker `:a`.
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.sqlText === Some(callSql))
+    assert(context.fragment === callSql)
+  }
+
+  test("Origin.sqlTextSlice returns the SQL as written for a parameterized statement") {
+    val marker = ":longParameter"
+    val original = s"SELECT $marker, 1"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map("longParameter" -> Literal("a much longer value"))))
+    val origin = Origin(
+      sqlText = Some(substituted),
+      startIndex = Some(0),
+      stopIndex = Some(substituted.length - 1),
+      positionMapper = Some(mapper))
+    assert(origin.sqlTextSlice === Some(original))
+
+    // A range that lies inside the replacement covers the whole marker.
+    val insideStart = substituted.indexOf("longer")
+    val inside = origin.copy(startIndex = Some(insideStart), stopIndex = Some(insideStart + 5))
+    assert(inside.sqlTextSlice === Some(marker))
+
+    // Without a mapper, the slice is the code-point range of the origin's own text.
+    val plain = origin.copy(positionMapper = None)
+    assert(plain.sqlTextSlice === Some(substituted))
+  }
+
+  test("PositionMapper keeps its lookup state out of the serialized form") {
+    val original = "SELECT :a,\n  :b,\n  missing"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map("a" -> Literal("x\ny"), "b" -> Literal(12345678))))
+    val beforeLookups = Utils.serialize(mapper)
+    val missingStart = substituted.indexOf("missing")
+    val missingStop = missingStart + "missing".length - 1
+    val substitutedLine = substituted.substring(0, missingStart).count(_ == '\n') + 1
+    val substitutedPosition = missingStart - (substituted.lastIndexOf('\n', missingStart) + 1)
+
+    def lookups(m: PositionMapper): Seq[Any] = Seq(
+      m.mapToOriginal(missingStart),
+      m.mapStopToOriginal(missingStop),
+      m.mapToOriginalLineAndPosition(missingStart),
+      m.mapLineAndPositionToOriginal(substitutedLine, substitutedPosition),
+      m.originalFragment(0, substituted.length - 1))
+    val expected = lookups(mapper)
+    assert(expected.last === original)
+    assert(expected(2) === ((3, 2)))
+
+    // The line index exists now, and must not travel with the mapper.
+    val afterLookups = Utils.serialize(mapper)
+    assert(afterLookups.length === beforeLookups.length)
+    val copy = Utils.deserialize[PositionMapper](afterLookups)
+    assert(lookups(copy) === expected)
   }
 
   test("parse error inside a replacement underlines the marker in the original SQL") {

@@ -68,18 +68,8 @@ abstract class AbstractParser extends DataTypeParserInterface with Logging {
    */
   protected def parse[T](command: String, withOptionalReferences: Boolean)(
       toResult: SqlBaseParser => T): T = {
-    val currentOrigin = CurrentOrigin.get
-    currentOrigin.positionMapper match {
-      case Some(mapper) if mapper.substitutedText != command =>
-        val originalOrigin = currentOrigin.copy(
-          startIndex = currentOrigin.startIndex.map(mapper.mapToOriginal),
-          stopIndex = currentOrigin.stopIndex.map(mapper.mapStopToOriginal),
-          sqlText = Some(mapper.originalText),
-          positionMapper = None)
-        CurrentOrigin.withOrigin(originalOrigin) {
-          parseCommand(command, withOptionalReferences)(toResult)
-        }
-      case _ => parseCommand(command, withOptionalReferences)(toResult)
+    AbstractParser.withOriginOfText(command) {
+      parseCommand(command, withOptionalReferences)(toResult)
     }
   }
 
@@ -229,7 +219,7 @@ case object ParseErrorListener extends BaseErrorListener {
    */
   private def originalTokenContext(token: Token, start: Origin): Option[Array[QueryContext]] = {
     val currentOrigin = CurrentOrigin.get
-    currentOrigin.positionMapper.filter(_.substitutions.nonEmpty).flatMap { mapper =>
+    currentOrigin.positionMapper.filter(_.hasSubstitutions).flatMap { mapper =>
       val originalStart = mapper.mapToOriginal(token.getStartIndex)
       val originalStop = math.max(originalStart, mapper.mapStopToOriginal(token.getStopIndex))
       val context = SQLQueryContext(
@@ -591,6 +581,34 @@ object AbstractParser extends Logging {
   final val BYTES_PER_DFA_STATE = 9700
 
   private val DRIVER_MEMORY = Runtime.getRuntime.maxMemory()
+
+  /**
+   * Runs `body`, which parses `text`, under an origin whose position mapper, if any, belongs to
+   * `text`.
+   *
+   * A parse that runs under the origin of another statement, such as the nested parse of an
+   * `IDENTIFIER` string or a `spark.sql` call made by code that runs while a parameterized
+   * statement is being processed, must not map its own positions through that statement's mapper.
+   * If the current origin carries a mapper whose substituted text is a different string, `body`
+   * runs under the current origin in original SQL coordinates, without the mapper: start through
+   * `mapToOriginal`, the inclusive stop through `mapStopToOriginal`, and the original text.
+   * Errors then refer to the enclosing node of the original SQL, as for any nested parse.
+   * Otherwise `body` runs unchanged, in particular the parse of the mapper's own substituted
+   * text.
+   */
+  private[sql] def withOriginOfText[T](text: String)(body: => T): T = {
+    val currentOrigin = CurrentOrigin.get
+    currentOrigin.positionMapper match {
+      case Some(mapper) if mapper.substitutedText != text =>
+        val originalOrigin = currentOrigin.copy(
+          startIndex = currentOrigin.startIndex.map(mapper.mapToOriginal),
+          stopIndex = currentOrigin.stopIndex.map(mapper.mapStopToOriginal),
+          sqlText = Some(mapper.originalText),
+          positionMapper = None)
+        CurrentOrigin.withOrigin(originalOrigin)(body)
+      case _ => body
+    }
+  }
 
   /**
    * Configures an ANTLR SqlBaseParser with the standard Spark SQL settings. This ensures all

@@ -48,13 +48,8 @@ case class SingleStatement(parsedPlan: LogicalPlan)
    *   SQL query text.
    */
   def getText: String = {
-    assert(origin.sqlText.isDefined && origin.startIndex.isDefined && origin.stopIndex.isDefined)
-    origin.positionMapper match {
-      case Some(mapper) =>
-        mapper.originalFragment(origin.startIndex.get, origin.stopIndex.get)
-      case None =>
+    assert(origin.sqlTextSlice.isDefined)
     origin.sqlTextSlice.get
-  }
   }
 
   override def output: Seq[Attribute] = parsedPlan.output
