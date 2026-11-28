@@ -78,13 +78,12 @@ GAP FILL (
   FILL (ffill_pct FFILL, linear_pct LINEAR))
 ORDER BY ts
 -- !query schema
-struct<>
+struct<ts:timestamp_ntz,ffill_pct:int,linear_pct:int>
 -- !query output
-org.apache.spark.SparkUnsupportedOperationException
-{
-  "errorClass" : "UNSUPPORTED_FEATURE.GAP_FILL",
-  "sqlState" : "0A000"
-}
+2026-01-01 00:00:00	NULL	NULL
+2026-01-01 00:15:00	60	60
+2026-01-01 00:30:00	55	55
+2026-01-01 00:45:00	55	NULL
 
 
 -- !query
@@ -149,13 +148,12 @@ FROM per_bucket GAP FILL (
   IS_GENERATED AS is_gen)
 ORDER BY device_id, ts
 -- !query schema
-struct<>
+struct<device_id:string,ts:timestamp_ntz,battery_pct:double,is_gen:boolean>
 -- !query output
-org.apache.spark.SparkUnsupportedOperationException
-{
-  "errorClass" : "UNSUPPORTED_FEATURE.GAP_FILL",
-  "sqlState" : "0A000"
-}
+p1	2026-01-01 00:00:00	90.0	false
+p1	2026-01-01 00:15:00	84.0	true
+p1	2026-01-01 00:30:00	78.0	true
+p1	2026-01-01 00:45:00	72.0	false
 
 
 -- !query
@@ -175,13 +173,14 @@ GAP FILL (
   IS_GENERATED AS is_gen)
 ORDER BY device_id, ts
 -- !query schema
-struct<>
+struct<device_id:string,ts:timestamp_ntz,bin_start:timestamp_ntz,battery_pct:int,status:string,note:string,is_gen:boolean>
 -- !query output
-org.apache.spark.SparkUnsupportedOperationException
-{
-  "errorClass" : "UNSUPPORTED_FEATURE.GAP_FILL",
-  "sqlState" : "0A000"
-}
+p1	2026-01-01 00:05:00	2026-01-01 00:05:00	90	charging	start	false
+p1	2026-01-01 00:20:00	2026-01-01 00:20:00	85	UNKNOWN	NULL	true
+p1	2026-01-01 00:35:00	2026-01-01 00:35:00	80	UNKNOWN	NULL	true
+p1	2026-01-01 00:50:00	2026-01-01 00:50:00	75	idle	end	false
+p2	2026-01-01 00:05:00	2026-01-01 00:05:00	NULL	UNKNOWN	NULL	true
+p2	2026-01-01 00:12:00	2026-01-01 00:05:00	60	idle	only	false
 
 
 -- !query
@@ -319,13 +318,37 @@ GAP FILL (
   IS_GENERATED)
 ORDER BY ts
 -- !query schema
-struct<>
+struct<ts:timestamp_ntz,v:int,is_generated:boolean>
 -- !query output
-org.apache.spark.SparkUnsupportedOperationException
-{
-  "errorClass" : "UNSUPPORTED_FEATURE.GAP_FILL",
-  "sqlState" : "0A000"
-}
+2026-01-01 00:00:00	1	false
+2026-01-01 00:15:00	3	true
+2026-01-01 00:30:00	NULL	false
+2026-01-01 00:45:00	3	true
+2026-01-01 01:00:00	3	false
+
+
+-- !query
+SELECT ts, i, d, f, is_generated
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:00:00', 0, 0.00BD, 0.0D),
+  (TIMESTAMP_NTZ '2026-01-01 00:20:00', NULL, NULL, NULL),
+  (TIMESTAMP_NTZ '2026-01-01 01:00:00', 1, 1.01BD, 1.0D)
+  AS T(ts, i, d, f)
+GAP FILL (
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  FILL (i LINEAR, d LINEAR, f LINEAR)
+  IS_GENERATED)
+ORDER BY ts
+-- !query schema
+struct<ts:timestamp_ntz,i:int,d:decimal(3,2),f:double,is_generated:boolean>
+-- !query output
+2026-01-01 00:00:00	0	0.00	0.0	false
+2026-01-01 00:15:00	0	0.25	0.25	true
+2026-01-01 00:20:00	NULL	NULL	NULL	false
+2026-01-01 00:30:00	1	0.51	0.5	true
+2026-01-01 00:45:00	1	0.76	0.75	true
+2026-01-01 01:00:00	1	1.01	1.0	false
 
 
 -- !query

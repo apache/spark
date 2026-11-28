@@ -327,6 +327,29 @@ Sort [ts#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT ts, i, d, f, is_generated
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:00:00', 0, 0.00BD, 0.0D),
+  (TIMESTAMP_NTZ '2026-01-01 00:20:00', NULL, NULL, NULL),
+  (TIMESTAMP_NTZ '2026-01-01 01:00:00', 1, 1.01BD, 1.0D)
+  AS T(ts, i, d, f)
+GAP FILL (
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  FILL (i LINEAR, d LINEAR, f LINEAR)
+  IS_GENERATED)
+ORDER BY ts
+-- !query analysis
+Sort [ts#x ASC NULLS FIRST], true
++- Project [ts#x, i#x, d#x, f#x, is_generated#x]
+   +- Project [ts#x, i#x, d#x, f#x, is_generated#x]
+      +- Generate gapfillrows(neighbors=neighbors#x, orderBy=ts#x, binWidth=INTERVAL '0 00:15:00' DAY TO SECOND, alignTo=1970-01-01 00:00:00, fill=[i#x LINEAR, d#x LINEAR, f#x LINEAR]), [0, 1, 2, 3, 4], false, [ts#x, i#x, d#x, f#x, is_generated#x]
+         +- Window [gapfillneighbors(orderBy=ts#x, binWidth=INTERVAL '0 00:15:00' DAY TO SECOND, alignTo=1970-01-01 00:00:00, fill=[i#x LINEAR, d#x LINEAR, f#x LINEAR]) windowspecdefinition(ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS neighbors#x], [ts#x ASC NULLS FIRST]
+            +- SubqueryAlias T
+               +- LocalRelation [ts#x, i#x, d#x, f#x]
+
+
+-- !query
 SELECT d, v, bin_start, is_generated
 FROM VALUES
   (DATE '2026-01-01', 1),

@@ -20,14 +20,15 @@ package org.apache.spark.sql.execution.window
 import java.io.Closeable
 import java.util
 
-import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate.NoOp
+import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
-import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.types.{DataType, DateType}
 import org.apache.spark.util.ArrayImplicits._
 
 
@@ -753,6 +754,93 @@ final class UnboundedFollowingWindowFunctionFrame(
 }
 
 /**
+ * A scan of a window partition for an INTERPOLATE function or a GAP FILL column that reads rows
+ * ahead. It finds the first source after a row, a row whose projected fields `isSource` accepts,
+ * and keeps the value and the time of that source. It only moves forward and keeps its own
+ * position, so its caller may skip rows, and it reads each row at most once, also when the buffer
+ * has spilled.
+ *
+ * @param projection gives the fields of a row that the scan reads.
+ * @param isSource whether the projected fields of a row make it a source. A source has a value.
+ * @param valueField the field of the value, of type `valueType`.
+ * @param timeField the field of the time, or -1 when the caller needs no time. A DATE time is a
+ *                  number of days.
+ */
+private[window] final class ForwardSourceScan(
+    projection: MutableProjection,
+    isSource: InternalRow => Boolean,
+    valueField: Int,
+    valueType: DataType,
+    timeField: Int,
+    timeIsDate: Boolean) {
+  private[this] var input: ExternalAppendOnlyUnsafeRowArray = _
+  private[this] var iterator: Iterator[UnsafeRow] = _
+  // The index of the row that the iterator reads next.
+  private[this] var position = 0L
+  // The index of the source found last, -1 before the first search, and Long.MaxValue when no
+  // source is left.
+  private[this] var sourceIndex = -1L
+  /** The value of the source found last, or null when there is none. */
+  var value: Any = _
+  /** The time of the source found last. */
+  var time = 0L
+
+  /** Starts the scan of a partition. */
+  def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    close()
+    input = rows
+    sourceIndex = -1L
+    value = null
+  }
+
+  /**
+   * Finds the first source after the row at `index`, unless the source found last is after it.
+   * Then `value` is null when there is no such source.
+   */
+  def findAfter(index: Long): Unit = {
+    if (sourceIndex <= index) {
+      if (iterator == null) {
+        // No row up to `index` can be the source, so the iterator starts after it.
+        val start = index + 1
+        if (start <= Int.MaxValue) {
+          iterator = input.generateIterator(startIndex = start.toInt)
+          position = start
+        } else {
+          iterator = input.generateIterator()
+          position = 0L
+        }
+      }
+      while (position <= index && iterator.hasNext) {
+        iterator.next()
+        position += 1
+      }
+      value = null
+      sourceIndex = Long.MaxValue
+      while (value == null && iterator.hasNext) {
+        val row = projection(iterator.next())
+        position += 1
+        if (isSource(row)) {
+          value = InternalRow.copyValue(row.get(valueField, valueType))
+          if (timeField >= 0) {
+            time = if (timeIsDate) row.getInt(timeField) else row.getLong(timeField)
+          }
+          sourceIndex = position - 1
+        }
+      }
+    }
+  }
+
+  /** Closes the iterator. When the partition has spilled, this releases its spill reader. */
+  def close(): Unit = {
+    iterator match {
+      case closeable: Closeable => closeable.close()
+      case _ =>
+    }
+    iterator = null
+  }
+}
+
+/**
  * The frame of the INTERPOLATE window functions. It fills the NULL values of every INTERPOLATE
  * function of a window, in the window order. The window operator reads each partition once and
  * calls the frame for each row, and each INTERPOLATE_BFILL or INTERPOLATE_LINEAR function reads
@@ -804,14 +892,6 @@ final class InterpolateWindowFunctionFrame(
   private[this] def projection(fs: Seq[InterpolateFunction]): MutableProjection =
     newMutableProjection(fs.flatMap(inputsOf), inputSchema)
   private[this] val rowInputs = projection(functions.toImmutableArraySeq)
-  // Only BFILL and LINEAR functions read rows ahead, so only they get an ahead projection.
-  private[this] val aheadInputs = functions.map { function =>
-    if (function.isInstanceOf[InterpolateBFill] || function.isInstanceOf[InterpolateLinear]) {
-      projection(Seq(function))
-    } else {
-      null
-    }
-  }
 
   /** Whether the row is a source of the function whose fields start at `start` in `row`. */
   private[this] def isSource(row: InternalRow, start: Int): Boolean =
@@ -831,71 +911,38 @@ final class InterpolateWindowFunctionFrame(
   private[this] val previous = new Array[Any](numFunctions)
   private[this] val previousTime = new Array[Long](numFunctions)
 
-  // For each BFILL or LINEAR function, the value and the time of the first source after the
-  // current row, the index of its row, and the iterator that found it.
-  private[this] val next = new Array[Any](numFunctions)
-  private[this] val nextTime = new Array[Long](numFunctions)
-  private[this] val nextSource = new Array[Int](numFunctions)
-  private[this] val aheadIterators = new Array[Iterator[UnsafeRow]](numFunctions)
-  private[this] val aheadIndex = new Array[Int](numFunctions)
+  // For each BFILL or LINEAR function, the scan that finds the first source after the current
+  // row. Its projection holds that one function, whose fields start at 0.
+  private[this] val scans = functions.indices.map { i =>
+    if (isBfill(i) || isLinear(i)) {
+      new ForwardSourceScan(projection(Seq(functions(i))), isSource(_, 0), valueField(0),
+        functions(i).dataType, if (isLinear(i)) timeField(0) else -1, timeIsDate(i))
+    } else {
+      null
+    }
+  }.toArray
 
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
     input = rows
     var i = 0
     while (i < numFunctions) {
       previous(i) = null
-      next(i) = null
-      nextSource(i) = -1
-      aheadIndex(i) = 0
+      // The last row of the previous partition closed the scans, unless the partition was left
+      // before its last row was written. Preparing a scan closes it first.
+      if (scans(i) != null) scans(i).prepare(rows)
       i += 1
     }
-    // The last row of the previous partition closed its ahead iterators, unless the partition was
-    // left before its last row was written.
-    closeAheadIterators()
   }
 
   /**
-   * Closes the ahead iterators. An ahead iterator often stops before the end of its partition.
-   * When the partition has spilled, closing it releases its spill readers.
+   * Closes the scans. A scan often stops before the end of its partition. When the partition has
+   * spilled, closing it releases its spill readers.
    */
-  private[this] def closeAheadIterators(): Unit = {
+  private[this] def closeScans(): Unit = {
     var i = 0
     while (i < numFunctions) {
-      aheadIterators(i) match {
-        case c: Closeable => c.close()
-        case _ =>
-      }
-      aheadIterators(i) = null
+      if (scans(i) != null) scans(i).close()
       i += 1
-    }
-  }
-
-  /** Finds the first source of function `i` after the row at `index`, if not found yet. */
-  private[this] def findNext(i: Int, index: Int): Unit = {
-    if (nextSource(i) <= index) {
-      if (aheadIterators(i) == null) {
-        // No row up to the current one can be the next source, so the iterator starts after it.
-        aheadIterators(i) = input.generateIterator(startIndex = index + 1)
-        aheadIndex(i) = index + 1
-      }
-      val iterator = aheadIterators(i)
-      while (aheadIndex(i) <= index && iterator.hasNext) {
-        iterator.next()
-        aheadIndex(i) += 1
-      }
-      next(i) = null
-      nextSource(i) = Int.MaxValue
-      while (next(i) == null && iterator.hasNext) {
-        val inputs = aheadInputs(i)(iterator.next())
-        aheadIndex(i) += 1
-        if (isSource(inputs, 0)) {
-          next(i) = InternalRow.copyValue(inputs.get(valueField(0), functions(i).dataType))
-          if (isLinear(i)) {
-            nextTime(i) = time(inputs, i, 0)
-          }
-          nextSource(i) = aheadIndex(i) - 1
-        }
-      }
     }
   }
 
@@ -904,13 +951,14 @@ final class InterpolateWindowFunctionFrame(
     if (previous(i) == null) {
       null
     } else {
-      findNext(i, index)
-      if (next(i) == null) {
+      val scan = scans(i)
+      scan.findAfter(index)
+      if (scan.value == null) {
         null
       } else {
         // The helper orders the two sources by time, so a DESC window gets the same line.
         LinearInterpolation.interpolate(functions(i).dataType, previous(i), previousTime(i),
-          next(i), nextTime(i), time)
+          scan.value, scan.time, time)
       }
     }
   }
@@ -932,8 +980,8 @@ final class InterpolateWindowFunctionFrame(
         }
         value
       } else if (isBfill(i)) {
-        findNext(i, index)
-        next(i)
+        scans(i).findAfter(index)
+        scans(i).value
       } else if (isLinear(i)) {
         line(i, index, time(inputs, i, start))
       } else {
@@ -942,10 +990,10 @@ final class InterpolateWindowFunctionFrame(
       target.update(ordinal + i, result)
       i += 1
     }
-    // After the last row of the partition, no ahead iterator is needed. Closing them here
-    // releases their spill readers before the window operator buffers the next partition.
+    // After the last row of the partition, no scan is needed. Closing them here releases their
+    // spill readers before the window operator buffers the next partition.
     if (index + 1L == input.length) {
-      closeAheadIterators()
+      closeScans()
     }
   }
 
@@ -957,13 +1005,13 @@ final class InterpolateWindowFunctionFrame(
 /**
  * The frame of [[GapFillNeighbors]], the window function of GAP FILL. It computes the struct of
  * each row of a partition in one pass in the window order, where the rows without a time come
- * first. It computes `next_time`, `first` and the `last_k` field of each FFILL column, which is
- * all that FFILL reads. It computes no other field, because the planner rejects BFILL and LINEAR.
- * An iterator one row ahead gives the time of the next row, so each row is read a fixed number of
- * times, also when the buffer has spilled. Only rows with a time give values. The value fields of
- * a row with a time hold the last non-NULL value of each column up to and including that row, and
- * those of a row without a time are NULL. [[GapFillRows]] decides which rows it adds, and reads
- * them only for the rows it adds after the row.
+ * first. It computes `next_time`, `first` and every value field of each FFILL, BFILL and LINEAR
+ * column, in the layout of [[GapFillNeighbors]]. An iterator one row ahead gives the time of the
+ * next row, and each BFILL or LINEAR column has an iterator that only moves forward and finds the
+ * next non-NULL value. So each row is read a fixed number of times, also when the buffer has
+ * spilled. Only rows with a time give values. The value fields of a row with a time hold the
+ * values around that row, and those of a row without a time are NULL. [[GapFillRows]] decides
+ * which rows it adds, and reads them only for the rows it adds next to the row.
  *
  * @param target to write results to.
  * @param ordinal the position in `target` of the result of the first function.
@@ -981,77 +1029,169 @@ final class GapFillNeighborsWindowFunctionFrame(
 
   private[this] val function = functions.head
   private[this] val timeType = function.timeColumn.dataType
-  private[this] val numColumns = function.valueColumns.length
+  private[this] val methods = function.fillMethods.toArray
+  private[this] val numColumns = methods.length
+  // A DATE time is a number of days.
+  private[this] val timeIsDate = timeType == DateType
   private[this] val types = function.valueColumns.map(_.dataType).toArray
   private[this] val result = new GenericInternalRow(function.dataType.length)
   // The first field of each value column in the result struct.
   private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)
 
-  // The time and the value of each column of this frame, with the time first: the time at
-  // GapFillRows.TIME_FIELD and value column `column` at GapFillRows.valueField(column). These are
-  // the positions of a row that GapFillRows makes, but this frame has only the columns that the
-  // struct reads, so a value is not at the position of its column in that row. The time of the
-  // row ahead is also at GapFillRows.TIME_FIELD.
+  // The projections of this frame put the time first. `rowInputs` gives the time and every value
+  // of a row, so value column `column` is at `inputValueField(column)`. `aheadTime` gives the time
+  // of the row ahead. An ahead projection of one column gives the time and that column's value, so
+  // the value is at `aheadValueField`.
+  private[this] val timeField = 0
+  private[this] def inputValueField(column: Int): Int = column + 1
+  private[this] val aheadValueField = 1
   private[this] val rowInputs =
     newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
   private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)
+  // Only BFILL and LINEAR columns read rows ahead, so only they get a scan, which finds the first
+  // non-NULL value after the current row and its time.
+  private[this] val scans = function.valueColumns.zip(methods).zipWithIndex.map {
+    case ((value, GapFillMethod.BackwardFill | GapFillMethod.Linear), column) =>
+      new ForwardSourceScan(newMutableProjection(Seq(function.timeColumn, value), inputSchema),
+        inputs => !inputs.isNullAt(timeField) && !inputs.isNullAt(aheadValueField),
+        aheadValueField, types(column), timeField, timeIsDate)
+    case ((_, GapFillMethod.ForwardFill), _) => null
+    // A NULL or CONSTANT column reads no value around its row, so it is not in the frame.
+    case ((_, method @ (GapFillMethod.Null | _: GapFillMethod.Constant)), _) =>
+      throw SparkException.internalError(s"The GAP FILL frame has no $method column.")
+  }.toArray
 
+  private[this] var input: ExternalAppendOnlyUnsafeRowArray = _
   private[this] var ahead: Iterator[UnsafeRow] = _
   private[this] var previousTimeIsNull = true
-  // The last non-NULL value of each column so far.
+  // The index of the row that `write` gets next. The frame counts the rows itself.
+  private[this] var rowIndex = 0L
+
+  // For each FFILL or LINEAR column, the last non-NULL value so far, and for LINEAR its time.
   private[this] val last = new Array[Any](numColumns)
+  private[this] val lastTime = new Array[Long](numColumns)
 
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
-    // After the last row of a partition, the iterator one row ahead has read every row, so it holds
-    // no spill reader. A partition left before its last row still has one, so it is closed here.
-    ahead match {
-      case closeable: Closeable => closeable.close()
-      case _ =>
-    }
+    // The last row of the previous partition closed the iterator one row ahead, unless the
+    // partition was left before its last row was written.
+    closeAhead()
+    input = rows
     ahead = rows.generateIterator()
     if (ahead.hasNext) {
       ahead.next()
     }
     previousTimeIsNull = true
+    rowIndex = 0L
     var column = 0
     while (column < numColumns) {
       last(column) = null
+      // The last row of the previous partition closed the scans, unless the partition was left
+      // before its last row was written. Preparing a scan closes it first.
+      if (scans(column) != null) scans(column).prepare(rows)
       column += 1
     }
   }
 
+  /** Closes the iterator one row ahead. When the partition has spilled, this releases a reader. */
+  private[this] def closeAhead(): Unit = {
+    ahead match {
+      case closeable: Closeable => closeable.close()
+      case _ =>
+    }
+    ahead = null
+  }
+
+  /**
+   * Closes the BFILL and LINEAR scans. When the partition has spilled, closing them releases their
+   * spill readers.
+   */
+  private[this] def closeScans(): Unit = {
+    var column = 0
+    while (column < numColumns) {
+      if (scans(column) != null) scans(column).close()
+      column += 1
+    }
+  }
+
+  private[this] def time(row: InternalRow, at: Int): Long =
+    if (timeIsDate) row.getInt(at) else row.getLong(at)
+
+  private[this] def setTime(field: Int, value: Long): Unit =
+    if (timeIsDate) result.setInt(field, value.toInt) else result.setLong(field, value)
+
   override def write(index: Int, current: InternalRow): Unit = {
     val inputs = rowInputs(current)
-    val nextTime = if (ahead.hasNext) aheadTime(ahead.next()) else null
-    val isLast = nextTime == null || nextTime.isNullAt(GapFillRows.TIME_FIELD)
+    val nextRow = if (ahead.hasNext) aheadTime(ahead.next()) else null
+    val isLast = nextRow == null || nextRow.isNullAt(timeField)
     if (isLast) {
       result.setNullAt(GapFillNeighbors.NEXT_TIME_FIELD)
     } else {
-      result.update(
-        GapFillNeighbors.NEXT_TIME_FIELD, nextTime.get(GapFillRows.TIME_FIELD, timeType))
+      setTime(GapFillNeighbors.NEXT_TIME_FIELD, time(nextRow, timeField))
     }
     result.setBoolean(GapFillNeighbors.FIRST_FIELD, previousTimeIsNull)
-    val hasTime = !inputs.isNullAt(GapFillRows.TIME_FIELD)
+    val hasTime = !inputs.isNullAt(timeField)
     previousTimeIsNull = !hasTime
-    // TODO(SPARK-62458): compute the fields of BFILL and LINEAR. This loop writes the last value
-    // into the first field of each column, which is right only for FFILL.
-    var column = 0
-    while (column < numColumns) {
-      if (hasTime) {
-        val field = GapFillRows.valueField(column)
-        if (!inputs.isNullAt(field)) {
-          last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
-        }
-        result.update(resultFields(column), last(column))
-      } else {
-        result.setNullAt(resultFields(column))
+    val rowTime = if (hasTime) time(inputs, timeField) else 0L
+    if (!hasTime) {
+      // A row without a time has no values around it, so every value field is NULL. A frame with
+      // no value column has no such field.
+      var ordinal = GapFillNeighbors.FIRST_VALUE_FIELD
+      while (ordinal < result.numFields) {
+        result.setNullAt(ordinal)
+        ordinal += 1
       }
-      column += 1
+    } else {
+      var column = 0
+      while (column < numColumns) {
+        val firstField = resultFields(column)
+        val field = inputValueField(column)
+        methods(column) match {
+          case GapFillMethod.ForwardFill =>
+            if (!inputs.isNullAt(field)) {
+              last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
+            }
+            result.update(firstField, last(column))
+          case GapFillMethod.BackwardFill =>
+            scans(column).findAfter(rowIndex)
+            result.update(firstField, scans(column).value)
+          case GapFillMethod.Linear =>
+            if (!inputs.isNullAt(field)) {
+              last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
+              lastTime(column) = rowTime
+            }
+            val scan = scans(column)
+            scan.findAfter(rowIndex)
+            result.update(firstField, last(column))
+            if (last(column) == null) {
+              result.setNullAt(firstField + GapFillNeighbors.LAST_TIME_OFFSET)
+            } else {
+              setTime(firstField + GapFillNeighbors.LAST_TIME_OFFSET, lastTime(column))
+            }
+            result.update(firstField + GapFillNeighbors.NEXT_OFFSET, scan.value)
+            if (scan.value == null) {
+              result.setNullAt(firstField + GapFillNeighbors.NEXT_TIME_OFFSET)
+            } else {
+              setTime(firstField + GapFillNeighbors.NEXT_TIME_OFFSET, scan.time)
+            }
+          // A NULL or CONSTANT column reads no value around its row, so it is not in the frame.
+          case GapFillMethod.Null | _: GapFillMethod.Constant =>
+            throw SparkException.internalError(
+              s"The GAP FILL frame has no ${methods(column)} column.")
+        }
+        column += 1
+      }
     }
     var i = 0
     while (i < functions.length) {
       target.update(ordinal + i, result)
       i += 1
+    }
+    rowIndex += 1
+    // After the last row of the partition, no iterator is needed. Closing them here releases their
+    // spill readers before the window operator buffers the next partition.
+    if (nextRow == null) {
+      closeScans()
+      closeAhead()
     }
   }
 

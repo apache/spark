@@ -40,7 +40,7 @@ GAP FILL (
 ORDER BY region, device_id, ts;
 
 -- Without PARTITION BY, all rows form one series. RANGE BETWEEN extends the range past the data.
--- TODO(SPARK-62458): LINEAR is not supported yet, so this query fails.
+-- FFILL carries the last value forward, and LINEAR gives NULL at both edges.
 SELECT ts, ffill_pct, linear_pct
 FROM VALUES
   (TIMESTAMP_NTZ '2026-01-01 00:15:00', 60, 60),
@@ -82,7 +82,6 @@ GAP FILL (
 ORDER BY ts;
 
 -- Aggregate the readings into bins first, then fill the empty bins.
--- TODO(SPARK-62458): LINEAR is not supported yet, so this query fails.
 WITH per_bucket AS (
   SELECT device_id, TIME_BUCKET(INTERVAL 15 MINUTES, ts) AS ts, avg(battery_pct) AS battery_pct
   FROM VALUES
@@ -101,7 +100,6 @@ FROM per_bucket GAP FILL (
 ORDER BY device_id, ts;
 
 -- ALIGN TO moves the grid by 5 minutes. The bin width, origin and constant are expressions.
--- TODO(SPARK-62458): LINEAR is not supported yet, so this query fails.
 SELECT device_id, ts, bin_start, battery_pct, status, note, is_gen
 FROM VALUES
   ('p1', TIMESTAMP_NTZ '2026-01-01 00:05:00', 90, 'charging', 'start'),
@@ -193,7 +191,7 @@ GAP FILL (
   IS_GENERATED)
 ORDER BY ts;
 
--- TODO(SPARK-62458): BFILL is not supported yet, so this query fails.
+-- BFILL takes the first non-NULL value after the gap.
 SELECT ts, v, is_generated
 FROM VALUES
   (TIMESTAMP_NTZ '2026-01-01 00:00:00', 1),
@@ -204,6 +202,21 @@ GAP FILL (
   ORDER BY ts
   BIN WIDTH INTERVAL 15 MINUTES
   FILL (v BFILL)
+  IS_GENERATED)
+ORDER BY ts;
+
+-- LINEAR skips NULL values. Integers and DECIMAL are exact and rounded once, half away from
+-- zero. DOUBLE is computed in DOUBLE.
+SELECT ts, i, d, f, is_generated
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:00:00', 0, 0.00BD, 0.0D),
+  (TIMESTAMP_NTZ '2026-01-01 00:20:00', NULL, NULL, NULL),
+  (TIMESTAMP_NTZ '2026-01-01 01:00:00', 1, 1.01BD, 1.0D)
+  AS T(ts, i, d, f)
+GAP FILL (
+  ORDER BY ts
+  BIN WIDTH INTERVAL 15 MINUTES
+  FILL (i LINEAR, d LINEAR, f LINEAR)
   IS_GENERATED)
 ORDER BY ts;
 
