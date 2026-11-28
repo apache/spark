@@ -40,13 +40,21 @@ private[sql] object SuppliedVariableRegistry
     if (entries.isEmpty) createHandle(None) else createHandle(Some(entries))
   }
 
+  /**
+   * The type of the supplied variable named `nameParts`. The arguments are by-name, so the name
+   * and the resolver are built only when a registry is installed, which is the common case
+   * outside parse_sql ANALYZE.
+   */
   def lookup(
-      nameParts: Seq[String],
-      resolver: (String, String) => Boolean): Option[DataType] = {
-    get().flatMap(_.collectFirst {
-      case (providedName, dataType) if sameName(providedName, nameParts, resolver) =>
-        dataType
-    })
+      nameParts: => Seq[String],
+      resolver: => ((String, String) => Boolean)): Option[DataType] = {
+    get().flatMap { variables =>
+      val name = nameParts
+      val sameAs = resolver
+      variables.collectFirst {
+        case (providedName, dataType) if sameName(providedName, name, sameAs) => dataType
+      }
+    }
   }
 
   /**

@@ -362,10 +362,16 @@ object AnalysisContext {
    * A stored view or SQL function body reads the objects it was defined over, so the relations
    * and variables a caller supplies for its statement do not apply inside it.
    */
-  private def withoutSuppliedObjects[A](f: => A): A =
-    SuppliedRelationRegistry.create(Nil).runWith {
-      SuppliedVariableRegistry.create(Nil).runWith(f)
+  private def withoutSuppliedObjects[A](f: => A): A = {
+    // With nothing supplied, the empty handles would install the state that is already in place.
+    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty) {
+      f
+    } else {
+      SuppliedRelationRegistry.create(Nil).runWith {
+        SuppliedVariableRegistry.create(Nil).runWith(f)
+      }
     }
+  }
 
   def withNewAnalysisContext[A](f: => A): A = {
     val originContext = value.get()

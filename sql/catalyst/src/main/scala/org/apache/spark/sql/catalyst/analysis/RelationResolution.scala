@@ -297,9 +297,8 @@ class RelationResolution(
     if (identifier.length == 2 &&
         identifier.head.equalsIgnoreCase(CatalogManager.SESSION_NAMESPACE)) {
       val viewNameOnly = Seq(identifier.last)
-      val sessionIdent = SuppliedRelationRegistry.sessionIdentity(identifier.last)
       val tempSession = () =>
-        lookupSuppliedRelation(sessionIdent).orElse(
+        lookupSuppliedRelation(SuppliedRelationRegistry.sessionIdentity(identifier.last)).orElse(
           resolveTempView(viewNameOnly, u.isStreaming, isTimeTravel))
       val persistentSessionDb = () =>
         tryResolvePersistent(u, identifier, finalTimeTravelSpec)
@@ -346,11 +345,17 @@ class RelationResolution(
    * Schema-only stand-in for a caller-supplied relation identity. Eclipses the
    * real object of that identity for this analysis.
    */
-  private def lookupSuppliedRelation(identity: Seq[String]): Option[LogicalPlan] = {
+  /**
+   * The stand-in for the supplied relation of `identity`, if one is supplied. Each lookup site
+   * passes its identity by name, and the registry is read before the identity is built, so a
+   * call with no supplied relations costs one thread-local read here.
+   */
+  private def lookupSuppliedRelation(identity: => Seq[String]): Option[LogicalPlan] = {
     SuppliedRelationRegistry.lookup(identity, conf.resolver).map { schema =>
+      val name = identity
       val local = LocalRelation(schema)
-      local.setTagValue(SuppliedRelationRegistry.IDENTITY_TAG, identity)
-      SubqueryAlias(identity, local)
+      local.setTagValue(SuppliedRelationRegistry.IDENTITY_TAG, name)
+      SubqueryAlias(name, local)
     }
   }
 

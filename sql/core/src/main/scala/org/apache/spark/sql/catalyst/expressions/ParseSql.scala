@@ -61,7 +61,9 @@ import org.apache.spark.unsafe.types.UTF8String
     character, including a BMP glyph or one supplementary emoji, counts as one),
     parse success, Table 39 statement identifier/code, target and source
     table references, select-list column names, and parameter markers. Every parameter
-    may be passed by name (`sqlStmt => ...`, `mode => ...`).
+    may be passed by name (`sqlStmt => ...`, `mode => ...`), except `current_schema` and
+    `current_path` when `spark.sql.ansi.enabled` and `spark.sql.ansi.enforceReservedKeywords`
+    are both true. They are reserved keywords then, so they must be passed by position.
     `mode` is `PARSE` (default) or `ANALYZE` (case-insensitive). `PARSE` is unresolved and
     does not need a catalog. `ANALYZE` needs an active session; it types selected columns,
     fully qualifies resolved relations and routines, and reports analysis failures as JSON

@@ -208,14 +208,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
 
   private def errorClass(statement: JObject): JValue = statement \ "error" \ "errorClass"
 
-  private def queryContext(statement: JObject): JObject =
-    statement \ "error" \ "queryContext" match {
-      case JArray(List(ctx: JObject)) => ctx
-      case other => fail(s"expected one query context, got: $other")
-    }
-
-  private val emoji = new String(Character.toChars(0x1F600))
-
   test("ANALYZE does not run CALL, directly or through EXECUTE IMMEDIATE") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       spark.conf.set("spark.sql.catalog.parse_sql_cat", classOf[InMemoryCatalog].getName)
@@ -2281,6 +2273,56 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         assert(analyzed \ "analyze_success" === JBool(true), analyzed)
         assert(spark.catalog.currentDatabase === "default")
         checkAnswer(sql("SELECT parse_sql_pf_db.parse_sql_pf(1)"), Row(2))
+      }
+    }
+  }
+
+
+  test("ANALYZE names a failing statement's supplied session relation as a session relation") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val overlay = "relations => array(named_struct('name', 'session.parse_sql_ss', " +
+        "'schema', 'a INT'))"
+      val failing = evalCall(
+        s"SELECT parse_sql('SELECT missing_col FROM parse_sql_ss', 'ANALYZE', $overlay)").head
+      assert(failing \ "analyze_success" === JBool(false), failing)
+      assert(failing \ "source_table_references" === JArray(List(JArray(List(
+        JString("system"), JString("session"), JString("parse_sql_ss"))))), failing)
+      val insert = evalCall(
+        s"SELECT parse_sql('INSERT INTO parse_sql_ss SELECT missing_col', 'ANALYZE', $overlay)")
+        .head
+      assert(insert \ "target_table_references" === JArray(List(JArray(List(
+        JString("system"), JString("session"), JString("parse_sql_ss"))))), insert)
+    }
+  }
+
+  test("ANALYZE reports a supplied relation name the catalog cannot hold per statement") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val results = evalCall(
+        "SELECT parse_sql('SELECT 1; SELECT 2', 'ANALYZE', " +
+          "relations => array(named_struct('name', 'spark_catalog.parse_sql_bad', " +
+          "'schema', 'a INT')))")
+      assert(results.size === 2, results)
+      results.foreach { statement =>
+        assert(errorClass(statement) === JString("INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT"),
+          statement)
+      }
+    }
+  }
+
+  test("ANALYZE types a supplied global temp relation under a v2 current catalog") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      spark.conf.set("spark.sql.catalog.parse_sql_gtcat", classOf[InMemoryCatalog].getName)
+      try {
+        val overlay = "relations => array(named_struct('name', " +
+          "'global_temp.parse_sql_ns.parse_sql_gt', 'schema', 'a INT'))"
+        val result = evalCall(
+          "SELECT parse_sql('SELECT a FROM global_temp.parse_sql_ns.parse_sql_gt', " +
+            s"'ANALYZE', current_catalog => 'parse_sql_gtcat', $overlay)").head
+        assert(result \ "analyze_success" === JBool(true), result)
+        assert(result \ "select_list" === typedColumns("a" -> jsonInt), result)
+      } finally {
+        spark.sessionState.catalogManager.reset()
+        spark.sessionState.conf.unsetConf("spark.sql.catalog.parse_sql_gtcat")
       }
     }
   }

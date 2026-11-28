@@ -26,11 +26,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UncacheTable
 }
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.connector.catalog.CatalogManager
+import org.apache.spark.sql.connector.catalog.{CatalogManager, LookupCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogManager.{
   SESSION_NAMESPACE,
   SYSTEM_CATALOG_NAME
 }
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.LexicalThreadLocal
@@ -53,12 +54,20 @@ private[sql] object SuppliedRelationRegistry
     if (relations.isEmpty) createHandle(None) else createHandle(Some(relations))
   }
 
+  /**
+   * The schema of the supplied relation named `nameParts`. The arguments are by-name, so the name
+   * and the resolver are built only when a registry is installed.
+   */
   def lookup(
-      nameParts: Seq[String],
-      resolver: (String, String) => Boolean): Option[StructType] = {
-    get().flatMap(_.collectFirst {
-      case (providedName, schema) if sameName(providedName, nameParts, resolver) => schema
-    })
+      nameParts: => Seq[String],
+      resolver: => ((String, String) => Boolean)): Option[StructType] = {
+    get().flatMap { relations =>
+      val name = nameParts
+      val sameAs = resolver
+      relations.collectFirst {
+        case (providedName, schema) if sameName(providedName, name, sameAs) => schema
+      }
+    }
   }
 
   /**
@@ -100,13 +109,20 @@ private[sql] object SuppliedRelationRegistry
     }
   }
 
+  /** Name resolution of `catalogManager`, the one relation resolution uses for a statement. */
+  private class StatementNames(override protected val catalogManager: CatalogManager)
+    extends LookupCatalog
+
   /**
    * The identity a supplied name is stored and matched under, spelled as the
    * catalog's own name and the global temp database's configured name, so that
-   * a lookup under any case spelling of the same object finds it: the name parts
-   * relation resolution qualifies a persistent name to (as `CatalogAndIdentifier`
-   * does), `system.session.v` for a session-qualified name, and the global temp
-   * database name for a global temp view. Idempotent.
+   * a lookup under any case spelling of the same object finds it: `system.session.v`
+   * for a session-qualified name, the global temp database name for a two-part global
+   * temp view, and otherwise the name parts that `CatalogAndIdentifier` qualifies the
+   * name to, which is the probe a lookup of the same name makes. Idempotent.
+   *
+   * Throws the analysis error of `CatalogAndIdentifier` for a name that the catalog
+   * cannot hold, such as `spark_catalog.t`.
    */
   def canonicalize(
       catalogManager: CatalogManager,
@@ -116,13 +132,12 @@ private[sql] object SuppliedRelationRegistry
     } else if (nameParts.length == 2 &&
         catalogManager.v1SessionCatalog.isGlobalTempViewDB(nameParts.head)) {
       Seq(SQLConf.get.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE), nameParts.last)
-    } else if (nameParts.length == 1) {
-      catalogManager.currentCatalog.name() +:
-        catalogManager.currentNamespace.toSeq :+ nameParts.head
-    } else if (catalogManager.isCatalogRegistered(nameParts.head)) {
-      catalogManager.catalog(nameParts.head).name() +: nameParts.tail
     } else {
-      catalogManager.currentCatalog.name() +: nameParts
+      val names = new StatementNames(catalogManager)
+      import names.CatalogAndIdentifier
+      nameParts match {
+        case CatalogAndIdentifier(catalog, ident) => ident.toQualifiedNameParts(catalog)
+      }
     }
   }
 }

@@ -213,20 +213,21 @@ class VariableResolution(
         allowUnqualifiedSessionTempVariableLookup(nameParts))) {
       None
     } else {
-      val sessionName = SuppliedVariableRegistry.sessionIdentity(namePartsCaseAdjusted.last)
-      val ident = Identifier.of(
-        Array(CatalogManager.SESSION_NAMESPACE),
-        namePartsCaseAdjusted.last)
-      val supplied = SuppliedVariableRegistry.lookup(sessionName, conf.resolver).map { dataType =>
+      // The identifier is built only for a hit. The supplied lookup reads the registry first.
+      def sessionIdent: Identifier =
+        Identifier.of(Array(CatalogManager.SESSION_NAMESPACE), namePartsCaseAdjusted.last)
+      val supplied = SuppliedVariableRegistry.lookup(
+        SuppliedVariableRegistry.sessionIdentity(namePartsCaseAdjusted.last),
+        conf.resolver).map { dataType =>
         VariableReference(
           nameParts,
           FakeSystemCatalog,
-          ident,
-          VariableDefinition(ident, "NULL", Literal.create(null, dataType)))
+          sessionIdent,
+          VariableDefinition(sessionIdent, "NULL", Literal.create(null, dataType)))
       }
       supplied.orElse {
         tempVariableManager.get(namePartsCaseAdjusted).map { varDef =>
-          VariableReference(nameParts, FakeSystemCatalog, ident, varDef)
+          VariableReference(nameParts, FakeSystemCatalog, sessionIdent, varDef)
         }
       }
     }
@@ -270,11 +271,6 @@ class VariableResolution(
     } else {
       nameParts.map(_.toLowerCase(Locale.ROOT))
     }
-  }
-
-  // The temp variables live in `SYSTEM.SESSION`, and the name can be qualified or not.
-  private def maybeTempVariableName(nameParts: Seq[String]): Boolean = {
-    nameParts.length == 1 || isSessionVariableQualifier(nameParts.init)
   }
 
   private def isSessionVariableQualifier(qualifier: Seq[String]): Boolean = qualifier match {

@@ -28,6 +28,7 @@ import org.json4s.jackson.JsonMethods.{compact, parse => parseJson, render}
 import org.apache.spark.{
   ErrorMessageFormat, SparkRuntimeException, SparkThrowable, SparkThrowableHelper
 }
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{HiveTableRelation, SessionCatalog}
@@ -190,19 +191,31 @@ object ParseSqlResult {
     // the batch analyzes with.
     val analysisMgr = analyzerOpt.map(_.catalogManager)
       .getOrElse(session.sessionState.catalogManager)
-    val scope = AnalysisScope(session, analysisMgr)
     // A bad overlay spec is reported on every statement, like an analysis error.
     val overlays = try {
       val variables = context.variables.map(parseKnownVariable)
       val relations = context.relations.map { spec =>
         val (name, schema) = parseKnownRelation(spec)
-        SuppliedRelationRegistry.canonicalize(analysisMgr, name) -> schema
+        val identity = try {
+          SuppliedRelationRegistry.canonicalize(analysisMgr, name)
+        } catch {
+          // A name the call's catalog cannot hold, such as spark_catalog.t, is a bad entry.
+          case _: AnalysisException =>
+            throw QueryExecutionErrors.invalidParseSqlContext("relations", spec._1)
+        }
+        identity -> schema
       }
       val markers = context.parameterMarkers.map(parseKnownParameterMarker)
       scala.Right((variables, relations, markers))
     } catch {
       case e: SparkRuntimeException => scala.Left(e)
     }
+    // The supplied relations are named in the scope, which qualifies the names of a statement
+    // that fails, after the registry scope has closed.
+    val scope = AnalysisScope(session, analysisMgr, overlays match {
+      case scala.Right((_, relations, _)) => relations.map(_._1)
+      case scala.Left(_) => Nil
+    })
     // The batch is analyzed on its own: a SQL script that calls parse_sql does
     // not lend it its locals, and CALL is not run.
     SqlScriptingContextManager.create(null).runWith {
@@ -568,9 +581,29 @@ object ParseSqlResult {
     }
   }
 
-  /** The session, and the catalog manager one ANALYZE call resolves names with. */
-  private case class AnalysisScope(session: ClassicSparkSession, catalogManager: CatalogManager) {
+  /**
+   * The session, the catalog manager one ANALYZE call resolves names with, and the canonical
+   * identities of the relations the call supplies.
+   */
+  private case class AnalysisScope(
+      session: ClassicSparkSession,
+      catalogManager: CatalogManager,
+      suppliedIdentities: Seq[Seq[String]]) {
     def catalog: SessionCatalog = catalogManager.v1SessionCatalog
+
+    /**
+     * Whether the bare name `name` is a supplied session relation, which a statement reads
+     * before any temp view of that name, as analysis does.
+     */
+    def isSuppliedSessionRelation(name: String): Boolean = {
+      val resolver = SQLConf.get.resolver
+      val identity = SuppliedRelationRegistry.sessionIdentity(name)
+      suppliedIdentities.exists { supplied =>
+        supplied.length == identity.length && supplied.zip(identity).forall {
+          case (a, b) => resolver(a, b)
+        }
+      }
+    }
   }
 
   /** Build success JSON from an already-parsed unresolved plan. */
@@ -1248,6 +1281,8 @@ object ParseSqlResult {
     if (CatalogManager.isSessionQualifiedViewName(parts)) {
       // `session.v` and `system.session.v` name a temp view even when it does not exist.
       sessionIdent(parts.last)
+    } else if (parts.length == 1 && scope.isSuppliedSessionRelation(parts.head)) {
+      sessionIdent(parts.head)
     } else if (scope.catalog.isTempView(parts)) {
       val globalTemp = SQLConf.get.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
       val last = parts.last
