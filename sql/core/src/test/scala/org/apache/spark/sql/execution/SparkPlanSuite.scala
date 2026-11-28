@@ -358,7 +358,7 @@ class SparkPlanSuite extends SharedSparkSession {
       perPartitionBloomFilter = Some(PerPartitionBloomFilter(
         BloomFilterMightContain(AttributeReference("bloomFilter", BinaryType)(),
           new XxHash64(Seq(Literal(1L)))),
-        PerPartitionSizing(numItems = 1L, numBits = None, minPartitionKeys = 1L))),
+        PerPartitionSizing(numItems = 1L, numBits = None, fpp = None, minPartitionKeys = 1L))),
       bloomFilterAggregate = Some(DummySparkPlan()))
     val otherAggregate = DummySparkPlan(outputPartitioning = SinglePartition)
     assert(sharesPlanning(withBloomFilter.withNewChildren(Seq(otherAggregate)), withBloomFilter))
