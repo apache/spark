@@ -2453,22 +2453,23 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // condition does not compute it on, e.g. ones that the conjuncts after it drop, so such a
     // column gets none (SPARK-61823), except `isnotnull` (SPARK-62394) over a column that `child`,
     // a `Project`, computes with an expensive expression, e.g. a UDF, by the test of
-    // `PushPredicateThroughNonJoin`. With it, the filter reads the column twice, so that
-    // `PhysicalOperation` and `ScanOperation` keep it above the `Project`, which then evaluates
-    // the expression only once. `PushPredicateThroughNonJoin` keeps the `isnotnull` above the
-    // `Project` too, with the conjunct that reads the column; over another column, a later rule
-    // could move it away from that conjunct, e.g. below a projection or into the input of an
-    // outer join. The `isnotnull` always goes just before the first conjunct at which the
-    // conjuncts so far imply it, whatever the configuration, which is never before the first
-    // conjunct that reads the column, as a constraint of `child` is not added. With whole-stage
-    // codegen, the filter above the `Project` then computes the column for every row that
-    // reaches that conjunct (without it, the `Project` computes it on every row it gets), while
-    // a filter in-lined below it computes the column only where that conjunct evaluates it, so
-    // the `isnotnull` is added only if that conjunct evaluates the column on every row it is
-    // evaluated on (see `evaluatesOnEveryRow`). As in 4.3.0, the `Project` kept below the filter
-    // still evaluates its common subexpressions on every row it gets, and the filter computes a
-    // column that a later conjunct reads before that conjunct, also one it reads only in a
-    // branch.
+    // `PushPredicateThroughNonJoin`, with `spark.sql.optimizer.avoidDoubleFilterEval` on. With it,
+    // the filter reads the column twice, so that `PhysicalOperation` and `ScanOperation` keep it
+    // above the `Project`, which then evaluates the expression only once.
+    // `PushPredicateThroughNonJoin` keeps the `isnotnull` above the `Project` too, with the
+    // conjunct that reads the column; over another column, a later rule could move it away from
+    // that conjunct, e.g. below a projection or into the input of an outer join. The `isnotnull`
+    // always goes just before the first conjunct at which the conjuncts so far imply it, whatever
+    // the configuration, which is never before the first conjunct that reads the column, as a
+    // constraint of `child` is not added. With whole-stage codegen, the filter above the `Project`
+    // then computes the column for every row that reaches that conjunct (without it, the `Project`
+    // computes it on every row it gets), while a filter in-lined below it computes the column only
+    // where that conjunct evaluates it, so the `isnotnull` is added only if that conjunct evaluates
+    // the column on every row it is evaluated on (see `evaluatesOnEveryRow`). As in 4.3.0, also
+    // with whole-stage codegen, the `Project` kept below the filter still evaluates its common
+    // subexpressions on every row it gets, and the filter computes a column that a later conjunct
+    // reads before that conjunct, also one it reads only in a branch, so a query that succeeds when
+    // the filter is in-lined may fail.
     case filter @ Filter(condition, child) =>
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter
@@ -2476,9 +2477,9 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       val conjuncts = splitConjunctivePredicates(condition)
       val (newFilters, overFailable) = (filter.constraints -- (child.constraints ++ conjuncts))
         .toSeq.filter(canAdd).partition(c => !c.references.exists(failable.contains))
-      // The columns that `PushPredicateThroughNonJoin` keeps a conjunct that reads them above
-      // `child` for, and so the `isnotnull` with it.
-      lazy val expensive = child match {
+      // The columns of `child` that make `PushPredicateThroughNonJoin` keep a conjunct that reads
+      // them, and so an `isnotnull` over them, above `child`.
+      lazy val expensiveAliases = child match {
         case Project(projectList, _) if conf.avoidDoubleFilterEval =>
           AttributeSet(projectList.collect {
             case a: Alias if PushPredicateThroughNonJoin.isExpensive(a.child) => a.toAttribute
@@ -2487,7 +2488,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       }
       val inOrder = overFailable.filter {
         case IsNotNull(e) => e.references.forall { a =>
-          expensive.contains(a) &&
+          expensiveAliases.contains(a) &&
             conjuncts.find(_.references.contains(a)).exists(evaluatesOnEveryRow(_, a))
         }
         case _ => false
@@ -2591,19 +2592,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
           place(after, mid + 1, hi)
         }
       }
-      // A predicate of `inOrder` that the first conjunct reading its column implies alone goes
-      // just before it, without the constraints of a prefix: the conjuncts before it do not read
-      // the column, and the constraints of `child` do not imply the predicate.
-      val (atReader, toSearch) = toPlace.map { p =>
-        val reader = conjuncts.indexWhere(c => p.references.subsetOf(c.references))
-        val alone = inOrder.contains(p) && reader >= 0 &&
-          Filter(conjuncts(reader), child).constraints.contains(p)
-        (p, if (alone) reader else -1)
-      }.partition(_._2 >= 0)
+      val atReader = placedAtReaders(toPlace.filter(inOrder.contains), conjuncts, child)
+      val toSearch = toPlace.filterNot(p => atReader.exists(_._1 eq p))
       // The whole condition implies every inferred predicate, since they come from the
       // constraints of the filter, so the last range ends at the last conjunct.
       val last = conjuncts.length - 1
-      var remaining = toSearch.map(_._1)
+      var remaining = toSearch
       var lo = 0
       var hi = 0
       while (remaining.nonEmpty) {
@@ -2618,6 +2612,26 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       buildBalancedPredicate(conjuncts.zip(placed).flatMap { case (c, ps) => ps :+ c }, And)
     }
     if (ahead.isEmpty) placedCondition else And(ahead.reduce(And), placedCondition)
+  }
+
+  /**
+   * The predicates of `preds` that the first conjunct of `conjuncts` that reads their column
+   * implies alone, with the constraints of `child`, each with the index of that conjunct. Such a
+   * predicate of `inOrder` in `withInferredPredicates` goes just before that conjunct without the
+   * constraints of a prefix: the conjuncts before it do not read the column, and the constraints
+   * of `child` do not imply the predicate, so no shorter prefix does. That does not hold for
+   * every inferred predicate, e.g. `b > 5` from `e > 5 AND b = d` over `b = e AND d > 5`.
+   */
+  private[optimizer] def placedAtReaders(
+      preds: Seq[Expression],
+      conjuncts: Seq[Expression],
+      child: LogicalPlan): Seq[(Expression, Int)] = preds.flatMap { p =>
+    val reader = conjuncts.indexWhere(c => p.references.subsetOf(c.references))
+    if (reader >= 0 && Filter(conjuncts(reader), child).constraints.contains(p)) {
+      Some((p, reader))
+    } else {
+      None
+    }
   }
 
   /**
@@ -3348,7 +3362,8 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
    * Whether `e` is expensive. Version 0 of the regex pattern cost estimate treats every LIKE and
    * RLIKE as expensive, and with `avoidDoubleFilterEvalForPythonUDF` off a Python UDF is only as
    * expensive as its arguments. Both are checked here rather than in `expensive`, because
-   * `hasExpensiveChild` caches the answer of a parent expression.
+   * `hasExpensiveChild` caches the answer of a parent expression. `InferFiltersFromConstraints`
+   * uses the same test to infer an `isnotnull` only where this rule keeps it above a projection.
    */
   private[optimizer] def isExpensive(e: Expression): Boolean = {
     // The stand-in below can only make `e` cheaper, so a cheap `e` needs no rewrite.

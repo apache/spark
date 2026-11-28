@@ -669,12 +669,30 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         assert(conjuncts(c > 1, inOrder) === Seq(c > 1).map(_.canonicalized))
         // Nor over `i` if the filter is not right above the projection that computes it, or with
         // `avoidDoubleFilterEval` off, which in-lines the filter anyway.
-        val sampled = projected.sample(0.0, 0.5, withReplacement = false, 1L)
-        assert(conjunctsOver(sampled, i > 1, inOrder) === Seq(i > 1).map(_.canonicalized))
+        Seq(projected.sample(0.0, 0.5, withReplacement = false, 1L), projected.orderBy(k.asc),
+            projected.limit(5), projected.where(k > 0)).foreach { plan =>
+          assert(!conjunctsOver(plan, i > 1, inOrder).contains(IsNotNull(i).canonicalized), plan)
+        }
         withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false") {
           assert(conjuncts(i > 1, inOrder) === Seq(i > 1).map(_.canonicalized))
         }
       }
+    }
+    // The first conjunct that reads `i` implies `isnotnull(i)` alone, so the check goes just
+    // before it without the constraints of a prefix.
+    val analyzedProject = projected.analyze
+    assert(InferFiltersFromConstraints.placedAtReaders(
+      Seq(IsNotNull(i)), Seq(k > 0, i > 1), analyzedProject) === Seq((IsNotNull(i), 1)))
+    assert(InferFiltersFromConstraints.placedAtReaders(
+      Seq(IsNotNull(i)), Seq(EqualNullSafe(i, k), k > 0, i > 1), analyzedProject).isEmpty)
+    // That does not hold for every inferred predicate: `b > 5` follows from `b = e` below and
+    // `e > 5`, before `b = d`, which implies it alone with `d > 5` below.
+    val Seq(b, d, e) = Seq("b", "d", "e").map(n => AttributeReference(n, IntegerType)())
+    val below = LocalRelation(b, d, e).where(b === e && d > 5)
+    withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "true") {
+      val Filter(optimized, _) = InferFiltersFromConstraints(below.where(e > 5 && b === d).analyze)
+      val placed = splitConjunctivePredicates(optimized).map(_.canonicalized)
+      assert(placed.indexOf((b > 5).canonicalized) < placed.indexOf((e > 5).canonicalized), placed)
     }
   }
 
