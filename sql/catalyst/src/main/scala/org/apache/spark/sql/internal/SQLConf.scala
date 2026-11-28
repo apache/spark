@@ -1295,7 +1295,10 @@ object SQLConf {
       .doc("When true, a batch DataFrame AS-OF join on column names keeps the key column of " +
         "both sides, as before Spark 4.4, instead of one column per name. It affects DataFrame " +
         "joins only, and is read when the DataFrame is built. A streaming query keeps the value " +
-        "of its checkpoint, and a checkpoint written before this config reads true.")
+        "it starts with in its checkpoint, and a checkpoint written before this config reads " +
+        "true. When that value is true, the query start gives a batch join built without the " +
+        "config both key columns back where a deduplication keeps them, but it never changes a " +
+        "DataFrame that is already built.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

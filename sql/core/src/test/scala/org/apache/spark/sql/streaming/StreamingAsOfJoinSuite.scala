@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.functions.{lit, timestamp_seconds}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
 
@@ -380,23 +380,27 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  // Two chained batch joins on column names: trades with quotes on sym, then with venues on ex.
+  // Its output is ex, sym, ts, qty, ts, bid, vts, fee, or ts, sym, ex, qty, ts, sym, bid, vts,
+  // ex, fee with both key columns.
+  private def chain(): DataFrame = {
+    val trades = Seq((5, "A", "X", 1)).toDF("ts", "sym", "ex", "qty")
+      .asInstanceOf[classic.DataFrame]
+    val quotes = Seq((2, "A", 100)).toDF("ts", "sym", "bid").asInstanceOf[classic.DataFrame]
+    val venues = Seq((1, "X", 7)).toDF("vts", "ex", "fee").asInstanceOf[classic.DataFrame]
+    val first = trades.joinAsOf(
+      quotes, trades.col("ts"), quotes.col("ts"), usingColumns = Seq("sym"),
+      joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
+    first.joinAsOf(
+      venues, first.col("qty"), venues.col("vts"), usingColumns = Seq("ex"),
+      joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
+  }
+
   // Two chained batch joins on column names. The last restart, with a DataFrame where both joins
   // have both key columns themselves, needs a state where both have them. Fails if the start
   // gives both key columns back to only one of the joins.
   test("chained batch DataFrame ASOF joins with using columns in a stream keep both key " +
       "columns when the query starts with the legacy config") {
-    def chain(): DataFrame = {
-      val trades = Seq((5, "A", "X", 1)).toDF("ts", "sym", "ex", "qty")
-        .asInstanceOf[classic.DataFrame]
-      val quotes = Seq((2, "A", 100)).toDF("ts", "sym", "bid").asInstanceOf[classic.DataFrame]
-      val venues = Seq((1, "X", 7)).toDF("vts", "ex", "fee").asInstanceOf[classic.DataFrame]
-      val first = trades.joinAsOf(
-        quotes, trades.col("ts"), quotes.col("ts"), usingColumns = Seq("sym"),
-        joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
-      first.joinAsOf(
-        venues, first.col("qty"), venues.col("vts"), usingColumns = Seq("ex"),
-        joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
-    }
     withTempDir { checkpoint =>
       val input = MemoryStream[Int]
       val df = dedupWithBatchJoin(input, chain())
@@ -513,6 +517,163 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
         assertKeepBothUsingColumnsInOffsetLog("true"),
         StopStream)
     }
+  }
+
+  // Checks before the query runs that `df` has a batch DataFrame join on column names that the
+  // query start can give both key columns back to, so a restart test reaches the restore.
+  private def assertHasJoinToRestore(df: DataFrame): Unit = {
+    val plan = df.queryExecution.analyzed
+    assert(plan.exists {
+      case j: AsOfJoin => j.fromDataFrameUsingColumns
+      case _ => false
+    }, plan)
+  }
+
+  // Runs `query` built with the legacy config, so that the state has the key columns of both
+  // sides, as Spark 4.3 writes it, and the offset log reads true. Then restarts `query` built
+  // without the config from that checkpoint.
+  private def checkRestartWithBothKeyColumns[T](
+      input: MemoryStream[T],
+      query: () => DataFrame)(
+      firstRun: (Seq[T], Seq[Row]),
+      restart: (Seq[T], Seq[Row])): Unit = {
+    withTempDir { checkpoint =>
+      withSQLConf(keepBothUsingColumns -> "true") {
+        testStream(query())(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(input, firstRun._1: _*),
+          CheckNewAnswer(firstRun._2: _*),
+          assertKeepBothUsingColumnsInOffsetLog("true"),
+          StopStream)
+      }
+      val df = query()
+      assertHasJoinToRestore(df)
+      testStream(df)(
+        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+        AddData(input, restart._1: _*),
+        CheckNewAnswer(restart._2: _*),
+        assertKeepBothUsingColumnsInOffsetLog("true"),
+        StopStream)
+    }
+  }
+
+  // A batch join of trades with the quote before each, on sym, with the DataFrame of its right
+  // side. Its output is sym, ts, qty, ts, bid, or ts, sym, qty, ts, sym, bid with both key
+  // columns.
+  private def tradesWithQuotesAndQuotes(): (classic.DataFrame, classic.DataFrame) = {
+    val trades = Seq((5, "A", 1), (5, "B", 2)).toDF("ts", "sym", "qty")
+      .asInstanceOf[classic.DataFrame]
+    val quotes = Seq((2, "A", 100), (3, "B", 200)).toDF("ts", "sym", "bid")
+      .asInstanceOf[classic.DataFrame]
+    (trades.joinAsOf(
+      quotes, trades.col("ts"), quotes.col("ts"), usingColumns = Seq("sym"),
+      joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward"),
+      quotes)
+  }
+
+  // A filter that names the key of the right side through the DataFrame of that side, as Spark
+  // 4.3 code wrote it, since sym alone was ambiguous there, does not stop the key columns. Fails
+  // with STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE if the restart keeps one key column.
+  test("batch DataFrame ASOF join with using columns in a stream, filtered on the right key " +
+      "through its DataFrame, then dropDuplicates(), restarts with both key columns") {
+    val input = MemoryStream[Int]
+    checkRestartWithBothKeyColumns(input, () => {
+      val (join, quotes) = tradesWithQuotesAndQuotes()
+      dedupWithBatchJoin(input, join.where(quotes("sym") === "A"))
+    })(
+      (Seq(1, 2), Seq(Row(1, 5, "A", 1, 2, "A", 100), Row(2, 5, "A", 1, 2, "A", 100))),
+      // The restored state drops 2, seen before the restart.
+      (Seq(2, 3), Seq(Row(3, "A", 5, 1, 2, 100))))
+  }
+
+  // So does the condition of a stream-static join that names it. Fails with
+  // STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE if the restart keeps one key column.
+  test("stream-static join on the right key of a batch DataFrame ASOF join with using columns, " +
+      "named through its DataFrame, then dropDuplicates(), restarts with both key columns") {
+    val input = MemoryStream[String]
+    checkRestartWithBothKeyColumns(input, () => {
+      val (join, quotes) = tradesWithQuotesAndQuotes()
+      val stream = input.toDF()
+      stream.join(join, stream("value") === quotes("sym")).dropDuplicates()
+    })(
+      (Seq("A"), Seq(Row("A", 5, "A", 1, 2, "A", 100))),
+      // The restored state drops A, seen before the restart.
+      (Seq("A", "B"), Seq(Row("B", "B", 5, 2, 3, 200))))
+  }
+
+  // dropDuplicatesWithinWatermark keys its state on the columns of its input, as dropDuplicates
+  // does. Fails with STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE if the restart keeps one key column.
+  test("batch DataFrame ASOF join with using columns in a stream, then " +
+      "dropDuplicatesWithinWatermark(), restarts with both key columns") {
+    val input = MemoryStream[Int]
+    checkRestartWithBothKeyColumns(input, () =>
+      input.toDF()
+        .withColumn("eventTime", timestamp_seconds($"value"))
+        .withWatermark("eventTime", "10 seconds")
+        .crossJoin(batchTradeWithQuote())
+        .dropDuplicatesWithinWatermark())(
+      (Seq(1, 2), Seq(
+        Row(1, new Timestamp(1000), 5, "A", 1, 2, "A", 100),
+        Row(2, new Timestamp(2000), 5, "A", 1, 2, "A", 100))),
+      // The restored state drops 2, seen before the restart.
+      (Seq(2, 3), Seq(Row(3, new Timestamp(3000), "A", 5, 1, 2, 100))))
+  }
+
+  // Only the join whose key columns the deduplication keeps gets them back. A select of the user
+  // keeps the key columns of the other join from it, so that join keeps its plan, and a cache of
+  // it is read. Fails if a batch of the restarted query reads the cached join without the cache,
+  // or with STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE if the state loses its schema.
+  test("cached batch DataFrame ASOF join with using columns in a stream that no deduplication " +
+      "needs reads its cache after a restart that restores another join") {
+    def other(): classic.DataFrame = {
+      val trades = Seq((6, "B", 2)).toDF("ts", "sym", "qty").asInstanceOf[classic.DataFrame]
+      val quotes = Seq((3, "B", 200)).toDF("ts", "sym", "bid").asInstanceOf[classic.DataFrame]
+      trades.joinAsOf(
+        quotes, trades.col("ts"), quotes.col("ts"), usingColumns = Seq("sym"),
+        joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
+    }
+    val input = MemoryStream[Int]
+    def query(b: DataFrame): DataFrame =
+      dedupWithBatchJoin(input, batchTradeWithQuote().crossJoin(b.select("qty", "bid")))
+    withTempDir { checkpoint =>
+      withSQLConf(keepBothUsingColumns -> "true") {
+        testStream(query(other()))(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(input, 1),
+          CheckNewAnswer(Row(1, 5, "A", 1, 2, "A", 100, 2, 200)),
+          assertKeepBothUsingColumnsInOffsetLog("true"),
+          StopStream)
+      }
+      val b = other().cache()
+      try {
+        assert(spark.sharedState.cacheManager.lookupCachedData(b).isDefined)
+        val df = query(b)
+        assertHasJoinToRestore(df)
+        testStream(df)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          // The restored state drops 1, seen before the restart.
+          AddData(input, 1, 3),
+          CheckNewAnswer(Row(3, "A", 5, 1, 2, 100, 2, 200)),
+          assertStaticSideReadsCache,
+          StopStream)
+      } finally {
+        b.unpersist()
+      }
+    }
+  }
+
+  // dropDuplicates("sym") keys on the sym columns, which are keys of the lower join only. The
+  // upper join lists the output of the lower one with one key column, so it gets both key
+  // columns back too. Fails with STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE if the restart keys on
+  // one sym column only.
+  test("chained batch DataFrame ASOF joins with using columns in a stream, then " +
+      "dropDuplicates(sym), restart with both key columns of the lower join") {
+    val input = MemoryStream[Int]
+    checkRestartWithBothKeyColumns(input, () =>
+      input.toDF().crossJoin(chain()).dropDuplicates("sym"))(
+      (Seq(1), Seq(Row(1, 5, "A", "X", 1, 2, "A", 100, 1, "X", 7))),
+      // The restored state has sym A, so the new row is a duplicate.
+      (Seq(2), Nil))
   }
 
   // The legacy config only gives the old output to a query whose checkpoint has it. A new

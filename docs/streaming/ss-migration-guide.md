@@ -79,13 +79,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   existing query whose state holds the key columns of the join fails to restart with a state
   schema error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, set
   `spark.sql.legacy.asOfJoin.keepBothUsingColumns` to `true` before building the query, or use a
-  new checkpoint location. The config is read when the DataFrame is built. It helps with a
+  new checkpoint location. The config is read when the DataFrame is built. A new query also
+  records the value it starts with in its checkpoint, and when that value is `true`, the query
+  start gives the key columns back where a deduplication keeps them. The config helps with a
   checkpoint of an earlier version, or one written with the config on. With a checkpoint that
-  Spark 4.4 wrote with the config off, it changes the schema of the state. A restarted query keeps
-  the value of the config from its checkpoint, also in the session of its `foreachBatch` function.
-  A positional rename with `toDF` that lists both key columns of a batch join fails with
-  `ASSIGNMENT_ARITY_MISMATCH` when the DataFrame is built, before the query starts. To fix it, set
-  the config before building the DataFrame, or list the columns of the new output.
+  Spark 4.4 wrote with the config off, a DataFrame built with the config keeps both key columns,
+  so a query whose state holds the key columns of the join fails to restart with a state schema
+  error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`, and any other query restarts with the
+  output of the DataFrame as built. A restarted query keeps the value of the config from its
+  checkpoint, also in the session of its `foreachBatch` function. A positional rename with `toDF`
+  that lists both key columns of a batch join fails with `ASSIGNMENT_ARITY_MISMATCH` when the
+  DataFrame is built, before the query starts. To fix it, set the config before building the
+  DataFrame, or list the columns of the new output.
 
 - Since Spark 4.4, a column derived from a typed Scala UDF with a primitive parameter is nullable
   when the input of the parameter can be null, as the UDF returns NULL for a NULL input.

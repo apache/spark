@@ -22,8 +22,8 @@ import java.time.Duration
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, MetadataAttribute}
-import org.apache.spark.sql.catalyst.plans.AsOfJoinDirection
-import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Filter, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Filter, Join, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions._
@@ -568,6 +568,118 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
     assert(plan.collect { case j: AsOfJoin if j.fromDataFrameUsingColumns => j }.length == 3)
     assert(AsOfJoin.keepBothUsingColumns(plan) == scala.util.Left(
       "a join is under a union, INTERSECT, EXCEPT or CTE, which match columns by position"))
+    // So does the restore of only the join that the deduplication reads.
+    val outerJoin = plan.collectFirst { case j: AsOfJoin if j.joinType == LeftOuter => j }.get
+    assert(AsOfJoin.keepBothUsingColumns(plan, rightKeysOf(outerJoin)).isLeft)
+  }
+
+  // The keys of the right side of a join on column names.
+  private def rightKeysOf(join: AsOfJoin): AttributeSet =
+    join.condition.get.references.intersect(join.right.outputSet)
+
+  // The joins on column names of `plan` that still return one column per name.
+  private def markedJoins(plan: LogicalPlan): Seq[AsOfJoin] =
+    plan.collect { case j: AsOfJoin if j.fromDataFrameUsingColumns => j }
+
+  // A filter or a join condition above a join on column names that names the hidden key of the
+  // right side through its DataFrame, as Spark 4.3 code wrote it, since the name alone was
+  // ambiguous there. The analyzer adds the key to the Project with one column per name and
+  // puts a Project above the step that drops it again. Fails if keepBothUsingColumns does not
+  // give that key back, or if a select of the user that lists the key, or that lies between the
+  // join and the step, starts getting it back.
+  gridTest("usingColumns, keepBothUsingColumns gives back a right key named through its " +
+      "DataFrame")(asOfConfs) { case (singlePass, sortMerge, ansi) =>
+    withAsOfConf(singlePass, sortMerge, ansi) {
+      val (trades, quotes) = prepareTradesQuotes()
+      val join = usingJoin(trades, quotes, Seq("sym"), "left")
+      val legacy = withSQLConf(
+          SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true") {
+        usingJoin(trades, quotes, Seq("sym"), "left")
+      }
+      val filtered = join.where(quotes.col("sym") > "A")
+      val plan = filtered.queryExecution.analyzed
+      val rightKey = rightKeysOf(markedJoins(plan).head)
+      assert(rightKey.map(_.name).toSet == Set("sym"))
+      assert(AsOfJoin.keyColumnsGivenBack(plan) == rightKey)
+      // The Project with one column per name lists the key, and the Project above the filter
+      // drops it.
+      val restored = checkKeepBothUsingColumns(filtered, hasOneKeyProject = false)
+      val filter = restored.collectFirst { case f: Filter => f }.get
+      assert(DataTypeUtils.fromAttributes(filter.output) == legacy.schema)
+      // The single-pass analyzer does not accept the other references to the hidden key yet.
+      if (!singlePass) {
+        // A join condition, as a stream-static join on a condition has it.
+        val symbols = Seq("A", "B").toDF("s").asInstanceOf[classic.DataFrame]
+        val joined = symbols.join(join, symbols.col("s") === quotes.col("sym"))
+        assert(AsOfJoin.keyColumnsGivenBack(joined.queryExecution.analyzed) == rightKey)
+        val restoredJoin = checkKeepBothUsingColumns(joined, hasOneKeyProject = false)
+        val regularJoin = restoredJoin.collectFirst { case j: Join => j }.get
+        assert(DataTypeUtils.fromAttributes(regularJoin.right.output) == legacy.schema)
+
+        // A select of the user that lists the key, or that lies between the join and the
+        // step, keeps the key from the operators above, as at Spark 4.3 for the second one.
+        Seq(
+          join.select(quotes.col("sym"), trades.col("qty")),
+          join.select(trades.col("sym"), $"qty", $"bid").where(quotes.col("sym") > "A")
+        ).foreach { df =>
+          val p = df.queryExecution.analyzed
+          assert(markedJoins(p).nonEmpty, p)
+          assert(AsOfJoin.keyColumnsGivenBack(p).isEmpty, p)
+        }
+        // A select above the step keeps its own column list.
+        val selectAbove = filtered.select(trades.col("sym"), $"qty", $"bid")
+        val selectPlan = selectAbove.queryExecution.analyzed
+        assert(restore(selectPlan).output == selectPlan.output)
+        assert(restore(selectPlan).collectFirst { case f: Filter => f }.get.output.length ==
+          legacy.columns.length)
+      }
+    }
+  }
+
+  // keepBothUsingColumns with key columns restores only the joins that give one of them back,
+  // and the joins above those. Fails if another join loses its Project with one column per name
+  // or its mark, so that a cache of it no longer matches, or if a join above a restored one
+  // keeps them, so that the key columns given back below it do not reach the operators above.
+  test("keepBothUsingColumns with key columns restores only the joins that give them back") {
+    val (trades, quotes) = prepareTradesQuotes()
+    val venues = Seq((1, "X", 7), (3, "Y", 8)).toDF("vts", "ex", "fee")
+      .asInstanceOf[classic.DataFrame]
+    def joinOn(plan: LogicalPlan, key: String): AsOfJoin =
+      markedJoins(plan).find(j => rightKeysOf(j).map(_.name).toSet == Set(key)).get
+    // Two joins side by side.
+    val sideBySide = usingJoin(trades, quotes, Seq("sym"), "left")
+      .crossJoin(usingJoin(trades, quotes, Seq("ex"), "inner").select("qty", "bid"))
+    val plan = sideBySide.queryExecution.analyzed
+    val bySym = joinOn(plan, "sym")
+    val byEx = joinOn(plan, "ex")
+    assert(AsOfJoin.keyColumnsGivenBack(plan) == rightKeysOf(bySym) ++ rightKeysOf(byEx))
+    val onlySym = AsOfJoin.keepBothUsingColumns(plan, rightKeysOf(bySym))
+      .fold(reason => fail(reason), identity)
+    assert(markedJoins(onlySym) == Seq(byEx))
+    assert(onlySym.exists(_ eq byEx))
+    assert(onlySym.exists(isOneKeyProject))
+    assert(onlySym.output == plan.output)
+    assert(sortedRows(classic.Dataset.ofRows(spark, onlySym)) == sortedRows(sideBySide))
+    // No key column restores no join.
+    assert(AsOfJoin.keepBothUsingColumns(plan, AttributeSet.empty).exists(_ eq plan))
+    // Two chained joins. The upper one lists the output of the lower one with one key column.
+    val first = usingJoin(trades, quotes, Seq("sym"), "left")
+    val chain = first.joinAsOf(
+      venues, first.col("qty"), venues.col("vts"), usingColumns = Seq("ex"),
+      joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
+    val chainPlan = chain.queryExecution.analyzed
+    val lower = joinOn(chainPlan, "sym")
+    val upper = joinOn(chainPlan, "ex")
+    val lowerRestored = AsOfJoin.keepBothUsingColumns(chainPlan, rightKeysOf(lower))
+      .fold(reason => fail(reason), identity)
+    assert(markedJoins(lowerRestored).isEmpty)
+    assert(lowerRestored.output == chainPlan.output)
+    assert(lowerRestored.collectFirst { case j: AsOfJoin => j }.get.outputSet
+      .contains(rightKeysOf(lower).head))
+    val upperRestored = AsOfJoin.keepBothUsingColumns(chainPlan, rightKeysOf(upper))
+      .fold(reason => fail(reason), identity)
+    assert(markedJoins(upperRestored) == Seq(lower))
+    assert(sortedRows(classic.Dataset.ofRows(spark, upperRestored)) == sortedRows(chain))
   }
 
   // A positional rename written for the old output lists both key columns, so it does not fit

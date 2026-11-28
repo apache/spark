@@ -31,7 +31,7 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -276,19 +276,25 @@ class MicroBatchExecution(
         case Right(restored) =>
           // Only a streaming deduplication or Distinct takes the keys of its state from the
           // columns of its input, so only they can store a key column that is given back: the
-          // other stateful operators read the columns that the analysis resolved. Every other
-          // query keeps its plan, so that a cached static side of it still reads the cache.
+          // other stateful operators read the columns that the analysis resolved. Their keys
+          // are found with every join restored, as only there do they hold the columns given
+          // back. Then only the joins that give back one of those columns, and the joins above
+          // them, are restored. Every other join, and every other query, keeps its plan, so
+          // that a cached static side of it still reads the cache.
           val givenBack = AsOfJoin.keyColumnsGivenBack(analyzedPlan)
-          lazy val restoredWithDedupKeys = withDedupKeys(restored)
-          def statefulOperatorKeysOnGivenBack: Boolean = restoredWithDedupKeys.exists {
-            case d: Deduplicate => d.isStreaming && d.keys.exists(givenBack.contains)
-            case d: DeduplicateWithinWatermark =>
-              d.isStreaming && d.keys.exists(givenBack.contains)
-            case d: Distinct => d.isStreaming && d.child.output.exists(givenBack.contains)
-            case _ => false
+          val stateKeys = if (givenBack.isEmpty) {
+            AttributeSet.empty
+          } else {
+            AttributeSet(withDedupKeys(restored).collect {
+              case d: Deduplicate if d.isStreaming => d.keys.filter(givenBack.contains)
+              case d: DeduplicateWithinWatermark if d.isStreaming =>
+                d.keys.filter(givenBack.contains)
+              case d: Distinct if d.isStreaming => d.child.output.filter(givenBack.contains)
+            }.flatten)
           }
-          if (givenBack.nonEmpty && statefulOperatorKeysOnGivenBack) {
-            restoredWithDedupKeys
+          if (stateKeys.nonEmpty) {
+            withDedupKeys(
+              AsOfJoin.keepBothUsingColumns(analyzedPlan, stateKeys).getOrElse(restored))
           } else {
             withDedupKeys(analyzedPlan)
           }
