@@ -115,6 +115,7 @@ public class ExternalBlockHandler extends RpcHandler
   }
 
   // Shares one validator between the handler and its block resolver.
+  // TODO: Also validate the merge dirs that RemoteBlockPushResolver reloads from its state store.
   private ExternalBlockHandler(
       TransportConf conf,
       File registeredExecutorFile,
