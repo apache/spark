@@ -1400,7 +1400,36 @@ class UDFSuite extends SharedSparkSession {
               // 9 calls in the filter and 7 in the projection.
               check(scan.select($"id", when($"id" =!= 3, $"id" + 1).as("k"), g($"id").as("u"))
                 .where($"u" / $"k" > 0), 7, 16)
+              // A filter above an outer join: the check over `u` would be pushed alone into the
+              // left input and in-lined there, calling `f` twice per row.
+              val right = scan.select(($"id" * 2).as("rid"), lit(-5L).as("y"))
+              check(scan.select($"id", f($"id").as("u"))
+                .join(right, $"id" === $"rid", "left").where($"u" > coalesce($"y", lit(0L))),
+                9, 10)
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62394: No IsNotNull check over a cheap column that can fail is inferred") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      val f = udf((i: Long) => i - 1)
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 10, 1, 1).write.parquet(path)
+        def scan: DataFrame = spark.read.parquet(path)
+        // `q` fails on id 3. A check over it would be pushed below the projection alone.
+        def projected: DataFrame = scan.select($"id", f($"id").as("u"), f($"id").as("v"),
+          (lit(10L) / ($"id" - 3)).as("q"))
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+          assert(projected.where($"u" > 5 && $"q" === $"u").collect().isEmpty)
+        }
+        for (codegen <- Seq("true", "false")) {
+          withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+            assert(projected.where(coalesce($"u", lit(0L)) > 5 && $"q" > $"v").collect().isEmpty)
           }
         }
       }

@@ -525,36 +525,28 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       Some("l.x".attr === "r.y".attr))
   }
 
-  test("SPARK-61823: no constraint but IsNotNull over a column that can fail is inferred as " +
-    "a filter") {
+  test("SPARK-61823: a constraint over a column that can fail is not inferred as a filter") {
     // `i` can fail as the cast does, and `j` as it reads `i`, also through the sample, the
     // projection and the filter above them. So no constraint over either, e.g. `i > 0` from
     // `i = k AND k > 0`, goes ahead of the condition, while one over the non-deterministic `r`,
-    // which is computed on every row, does. Only `isnotnull(i)` is inferred over `i`, just
-    // before `i = k`, which computes `i` anyway (SPARK-62394; the placement is tested below).
-    // `isnotnull(k)` is a constraint of the filter below already.
+    // which is computed on every row, does.
     val projected = LocalRelation($"s".string, $"k".int)
       .select($"k", Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("i"),
         (Rand(1) * $"k").as("r"))
       .sample(0.0, 0.5, withReplacement = false, 1L)
       .select($"k", $"i", IsNull($"i").as("j"), $"r")
     val condition = $"i" === $"k" && $"k" > 0 && $"j" && $"r" > 0.5
-    val optimized = InferFiltersFromConstraints(projected.where($"k" > 1).where(condition).analyze)
-    comparePlans(optimized, projected.where(IsNotNull($"k") && $"k" > 1)
-      .where(IsNotNull($"r") && IsNotNull($"i") && condition).analyze)
-    val Filter(optimizedCondition, _) = optimized
-    val Seq(i, k, j, r) = Seq("i", "k", "j", "r").map(n => optimized.output.find(_.name == n).get)
-    assert(splitConjunctivePredicates(optimizedCondition).map(_.canonicalized) ===
-      Seq(IsNotNull(r), IsNotNull(i), i === k, k > 0, j, r > 0.5).map(_.canonicalized))
+    comparePlans(
+      InferFiltersFromConstraints(projected.where($"k" > 1).where(condition).analyze),
+      projected.where(IsNotNull($"k") && $"k" > 1).where(IsNotNull($"r") && condition).analyze)
   }
 
-  test("SPARK-61921: no constraint but IsNotNull over a column that can fail through a sort, " +
-    "a limit, an offset, a join or an aggregate is inferred as a filter") {
+  test("SPARK-61921: a constraint over a column that can fail through a sort, a limit, an " +
+    "offset, a join or an aggregate is not inferred as a filter") {
     // `i` can fail as the cast does, also through the sort, the limits, the offset and the join,
     // and so can the aggregate result `c`. So no constraint over either, e.g. `i > 0` from
     // `i = k AND k > 0`, goes ahead of the condition, while one over `g`, a grouping key, `m`, an
     // aggregate function, or `f`, a non-deterministic result computed for every group, does.
-    // Only `isnotnull(i)` and `isnotnull(c)` are inferred over them (SPARK-62394).
     val left = LocalRelation($"s".string, $"k".int)
       .select($"k", Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("i"))
       .orderBy($"k".asc)
@@ -570,22 +562,28 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     comparePlans(
       InferFiltersFromConstraints(joined.where(condition).analyze),
       joined.where(IsNotNull($"k") && IsNotNull($"m") && IsNotNull($"f") && IsNotNull($"g") &&
-        IsNotNull($"i") && IsNotNull($"c") && condition).analyze)
+        condition).analyze)
   }
 
   test("SPARK-62394: an inferred IsNotNull check over a column that can fail goes just before " +
     "the first conjunct at which the conjuncts so far imply it, if the first conjunct on the " +
     "column evaluates it on every row") {
-    // `i` can fail as the cast does.
+    // `i` can fail as the UDF does, and is expensive, and `c` can fail as the cast does.
+    def udf(e: Expression): Expression =
+      ScalaUDF((s: String) => s.length, IntegerType, e :: Nil, Nil)
     val projected = LocalRelation($"s".string, $"k".int, $"m".int)
-      .select($"k", $"m", Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("i"))
-    val Seq(k, m, i) = projected.analyze.output
-    def conjuncts(condition: Expression, inOrder: Boolean): Seq[Expression] = {
+      .select($"k", $"m", udf($"s").as("i"),
+        Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("c"))
+    val Seq(k, m, i, c) = projected.analyze.output
+    def conjunctsOver(
+        plan: LogicalPlan, condition: Expression, inOrder: Boolean): Seq[Expression] = {
       withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
-        val Filter(optimized, _) = InferFiltersFromConstraints(projected.where(condition).analyze)
+        val Filter(optimized, _) = InferFiltersFromConstraints(plan.where(condition).analyze)
         splitConjunctivePredicates(optimized).map(_.canonicalized)
       }
     }
+    def conjuncts(condition: Expression, inOrder: Boolean): Seq[Expression] =
+      conjunctsOver(projected, condition, inOrder)
     // For either value of `evaluateNotNullChecksInOrder`. `isnotnull(k)` goes before the first
     // conjunct, or with the config, just before the first conjunct that implies it.
     for (inOrder <- Seq(false, true)) {
@@ -633,7 +631,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           assert(conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)
         }
         // And a struct field: `isnotnull(st.x)` over a struct `st` that can fail.
-        val structs = projected.select(CreateNamedStruct(Seq(Literal("x"), i)).as("st"))
+        val structs = LocalRelation($"s".string)
+          .select(CreateNamedStruct(Seq(Literal("x"), udf($"s"))).as("st"))
         val st = structs.analyze.output.head
         withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
           val Filter(optimized, _) =
@@ -665,6 +664,16 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         assert(!transitive.contains((i === m).canonicalized), transitive)
         // `isnotnull(i)` is the only predicate to infer.
         assert(conjuncts(i > 1, inOrder) === Seq(IsNotNull(i), i > 1).map(_.canonicalized))
+        // None over `c`, which is cheap, so a later rule could push the check below the
+        // projection without the conjunct that reads `c`.
+        assert(conjuncts(c > 1, inOrder) === Seq(c > 1).map(_.canonicalized))
+        // Nor over `i` if the filter is not right above the projection that computes it, or with
+        // `avoidDoubleFilterEval` off, which in-lines the filter anyway.
+        val sampled = projected.sample(0.0, 0.5, withReplacement = false, 1L)
+        assert(conjunctsOver(sampled, i > 1, inOrder) === Seq(i > 1).map(_.canonicalized))
+        withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false") {
+          assert(conjuncts(i > 1, inOrder) === Seq(i > 1).map(_.canonicalized))
+        }
       }
     }
   }

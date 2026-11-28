@@ -2451,17 +2451,24 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // which the conjuncts so far imply it, see `withInferredPredicates`. Either way, one over a
     // column that can fail (see `failableOutput`) may compute that column on rows that the
     // condition does not compute it on, e.g. ones that the conjuncts after it drop, so such a
-    // column gets none (SPARK-61823), except `isnotnull` (SPARK-62394). With `isnotnull`, the
-    // filter reads the column twice, so that `PhysicalOperation` and `ScanOperation` keep it
-    // above a `Project` that computes the column with an expensive expression, e.g. a UDF, which
-    // is then evaluated only once. The `isnotnull` always goes just before the first conjunct at
-    // which the conjuncts so far imply it, whatever the configuration, which is never before the
-    // first conjunct that reads the column, as a constraint of `child` is not added. With
-    // whole-stage codegen, the filter above the `Project` then computes the column for every row
-    // that reaches that conjunct (without it, the `Project` computes it on every row it gets),
-    // while a filter in-lined below it computes the column only where that conjunct evaluates
-    // it, so the `isnotnull` is added only if that conjunct evaluates the column on every row it
-    // is evaluated on (see `evaluatesOnEveryRow`).
+    // column gets none (SPARK-61823), except `isnotnull` (SPARK-62394) over a column that `child`,
+    // a `Project`, computes with an expensive expression, e.g. a UDF, by the test of
+    // `PushPredicateThroughNonJoin`. With it, the filter reads the column twice, so that
+    // `PhysicalOperation` and `ScanOperation` keep it above the `Project`, which then evaluates
+    // the expression only once. `PushPredicateThroughNonJoin` keeps the `isnotnull` above the
+    // `Project` too, with the conjunct that reads the column; over another column, a later rule
+    // could move it away from that conjunct, e.g. below a projection or into the input of an
+    // outer join. The `isnotnull` always goes just before the first conjunct at which the
+    // conjuncts so far imply it, whatever the configuration, which is never before the first
+    // conjunct that reads the column, as a constraint of `child` is not added. With whole-stage
+    // codegen, the filter above the `Project` then computes the column for every row that
+    // reaches that conjunct (without it, the `Project` computes it on every row it gets), while
+    // a filter in-lined below it computes the column only where that conjunct evaluates it, so
+    // the `isnotnull` is added only if that conjunct evaluates the column on every row it is
+    // evaluated on (see `evaluatesOnEveryRow`). As in 4.3.0, the `Project` kept below the filter
+    // still evaluates its common subexpressions on every row it gets, and the filter computes a
+    // column that a later conjunct reads before that conjunct, also one it reads only in a
+    // branch.
     case filter @ Filter(condition, child) =>
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter
@@ -2469,9 +2476,19 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       val conjuncts = splitConjunctivePredicates(condition)
       val (newFilters, overFailable) = (filter.constraints -- (child.constraints ++ conjuncts))
         .toSeq.filter(canAdd).partition(c => !c.references.exists(failable.contains))
+      // The columns that `PushPredicateThroughNonJoin` keeps a conjunct that reads them above
+      // `child` for, and so the `isnotnull` with it.
+      lazy val expensive = child match {
+        case Project(projectList, _) if conf.avoidDoubleFilterEval =>
+          AttributeSet(projectList.collect {
+            case a: Alias if PushPredicateThroughNonJoin.isExpensive(a.child) => a.toAttribute
+          })
+        case _ => AttributeSet.empty
+      }
       val inOrder = overFailable.filter {
         case IsNotNull(e) => e.references.forall { a =>
-          conjuncts.find(_.references.contains(a)).exists(evaluatesOnEveryRow(_, a))
+          expensive.contains(a) &&
+            conjuncts.find(_.references.contains(a)).exists(evaluatesOnEveryRow(_, a))
         }
         case _ => false
       }
@@ -2574,10 +2591,19 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
           place(after, mid + 1, hi)
         }
       }
+      // A predicate of `inOrder` that the first conjunct reading its column implies alone goes
+      // just before it, without the constraints of a prefix: the conjuncts before it do not read
+      // the column, and the constraints of `child` do not imply the predicate.
+      val (atReader, toSearch) = toPlace.map { p =>
+        val reader = conjuncts.indexWhere(c => p.references.subsetOf(c.references))
+        val alone = inOrder.contains(p) && reader >= 0 &&
+          Filter(conjuncts(reader), child).constraints.contains(p)
+        (p, if (alone) reader else -1)
+      }.partition(_._2 >= 0)
       // The whole condition implies every inferred predicate, since they come from the
       // constraints of the filter, so the last range ends at the last conjunct.
       val last = conjuncts.length - 1
-      var remaining = toPlace
+      var remaining = toSearch.map(_._1)
       var lo = 0
       var hi = 0
       while (remaining.nonEmpty) {
@@ -2588,6 +2614,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         lo = hi + 1
         hi = math.min(2 * hi + 1, last)
       }
+      atReader.foreach { case (p, i) => placed(i) = placed(i) :+ p }
       buildBalancedPredicate(conjuncts.zip(placed).flatMap { case (c, ps) => ps :+ c }, And)
     }
     if (ahead.isEmpty) placedCondition else And(ahead.reduce(And), placedCondition)
@@ -2595,10 +2622,11 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
 
   /**
    * Whether evaluating `e` evaluates `a` whenever it is evaluated. Only expressions whose order of
-   * evaluating their children is known count: unary ones that evaluate their child, comparisons
-   * and arithmetic that evaluate the left side and, except `<=>`, skip the right one when the
-   * left one is NULL, and division and modulo, which evaluate the right side and may skip the
-   * left one. Any other expression, e.g. `CaseWhen`, `Coalesce`, `And` or a UDF, does not count,
+   * evaluating their children is known count: `Cast`, `UnaryMinus`, `Abs`, `Not`, `IsNull`,
+   * `IsNotNull` and `GetStructField`, which evaluate their child, comparisons and arithmetic
+   * that evaluate the left side and, except `<=>`, skip the right one when the left one is NULL,
+   * and division and modulo, which evaluate the right side and may skip the left one. Any other
+   * expression, e.g. `CaseWhen`, `Coalesce`, `And`, `Upper` or a UDF, does not count,
    * even if it evaluates the column. For example, `u > 0`, `0 < u` and `k / u > 0` evaluate `u`,
    * but `when(x > 5, x) + u > 0` does not on a row where `x` is at most 5, nor `u / k > 0` on a
    * row where `k` is NULL, or 0 without ANSI mode.
@@ -3322,7 +3350,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
    * expensive as its arguments. Both are checked here rather than in `expensive`, because
    * `hasExpensiveChild` caches the answer of a parent expression.
    */
-  private def isExpensive(e: Expression): Boolean = {
+  private[optimizer] def isExpensive(e: Expression): Boolean = {
     // The stand-in below can only make `e` cheaper, so a cheap `e` needs no rewrite.
     val classified =
       if (!e.expensive || conf.getConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF)) {
