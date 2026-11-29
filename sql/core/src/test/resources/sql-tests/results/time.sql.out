@@ -2509,7 +2509,7 @@ SELECT time_from_seconds(52200.123456789)
 -- !query schema
 struct<time_from_seconds(52200.123456789):time(6)>
 -- !query output
-14:30:00.123456
+14:30:00.123457
 
 
 -- !query
@@ -2537,7 +2537,23 @@ true
 
 
 -- !query
+SELECT time_from_seconds(0.3D - 0.1D - 0.2D)
+-- !query schema
+struct<time_from_seconds(((0.3 - 0.1) - 0.2)):time(6)>
+-- !query output
+00:00:00
+
+
+-- !query
 SELECT time_from_seconds(-0.0000001)
+-- !query schema
+struct<time_from_seconds(-1E-7):time(6)>
+-- !query output
+00:00:00
+
+
+-- !query
+SELECT time_from_seconds(-0.0000005)
 -- !query schema
 struct<>
 -- !query output

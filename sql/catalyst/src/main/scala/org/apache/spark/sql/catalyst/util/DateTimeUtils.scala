@@ -1242,7 +1242,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
   /**
    * Creates a TIME value from seconds since midnight (decimal type).
    * @param seconds Seconds (0 to 86399.999999)
-   * @return Nanoseconds since midnight, truncated to microsecond precision
+   * @return Nanoseconds since midnight, rounded half up to microsecond precision
    */
   def timeFromSeconds(seconds: Decimal): Long = withTimeConversionErrorHandling {
     secondsToMicrosPrecisionNanos(seconds.toJavaBigDecimal)
@@ -1251,19 +1251,21 @@ object DateTimeUtils extends SparkDateTimeUtils {
   /**
    * Creates a TIME value from seconds since midnight (floating point type).
    * @param seconds Seconds (0 to 86399.999999)
-   * @return Nanoseconds since midnight, truncated to microsecond precision
+   * @return Nanoseconds since midnight, rounded half up to microsecond precision
    */
   def timeFromSeconds(seconds: Double): Long = withTimeConversionErrorHandling {
     if (seconds.isNaN || seconds.isInfinite) {
       throw new DateTimeException("Cannot convert NaN or Infinite value to TIME")
     }
-    // Use the shortest decimal form like CAST(double AS DECIMAL) to avoid floating-point error.
+    // Use the shortest decimal form, as CAST(double AS DECIMAL) does, so that binary
+    // floating-point error does not shift the rounded microsecond.
     secondsToMicrosPrecisionNanos(java.math.BigDecimal.valueOf(seconds))
   }
 
-  // Floor, not truncate toward zero, so negative inputs stay out of range.
+  // Rounds half up to microseconds before the range check, as `make_time` does. For example,
+  // `0.3D - 0.1D - 0.2D` (about -2.78E-17) becomes 0 instead of failing as negative.
   private def secondsToMicrosPrecisionNanos(seconds: java.math.BigDecimal): Long = {
-    val micros = seconds.setScale(TimeType.MICROS_PRECISION, java.math.RoundingMode.FLOOR)
+    val micros = seconds.setScale(TimeType.MICROS_PRECISION, java.math.RoundingMode.HALF_UP)
     Math.multiplyExact(micros.unscaledValue().longValueExact(), NANOS_PER_MICROS)
   }
 

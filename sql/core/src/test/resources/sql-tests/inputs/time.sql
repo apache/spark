@@ -324,12 +324,14 @@ SELECT time_from_seconds(86400);        -- invalid: >= 86400 -> exception
 SELECT time_from_seconds(90000);        -- invalid: >= 86400 -> exception
 SELECT time_from_seconds(NULL);
 
--- SPARK-61087: time_from_seconds truncates the result to TIME(6).
+-- SPARK-61087: time_from_seconds rounds half up to microseconds, as make_time does.
 SELECT time_from_seconds(52200.123456789);
 SELECT time_from_seconds(CAST(0.0000001 AS DOUBLE));
 SELECT time_from_seconds(CAST(8.2 AS DOUBLE));
 SELECT time_from_seconds(0.0000001) = TIME'00:00:00';
-SELECT time_from_seconds(-0.0000001);   -- invalid: negative -> exception
+SELECT time_from_seconds(0.3D - 0.1D - 0.2D);
+SELECT time_from_seconds(-0.0000001);
+SELECT time_from_seconds(-0.0000005);   -- invalid: rounds to -0.000001 -> exception
 
 -- time_from_millis (valid: 0 to 86399999)
 SELECT time_from_millis(0);

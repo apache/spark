@@ -867,7 +867,7 @@ abstract class TimeFromBase extends UnaryExpression with RuntimeReplaceable with
   arguments = """
     Arguments:
       * seconds - seconds since midnight (0 to 86399.999999).
-                  Supports decimals for fractional seconds.
+                  Supports decimals for fractional seconds, rounded half up to microseconds.
         An expression that evaluates to a numeric.
   """,
   examples = """
