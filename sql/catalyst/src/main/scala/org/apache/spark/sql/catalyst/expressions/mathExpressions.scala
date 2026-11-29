@@ -782,7 +782,7 @@ case class Factorial(child: Expression)
       > SELECT _FUNC_(0, 0);
        0
   """,
-  since = "4.4.0",
+  since = "4.5.0",
   group = "math_funcs")
 case class Gcd(
     left: Expression,
@@ -850,7 +850,7 @@ case class Gcd(
       > SELECT _FUNC_(0, 5);
        0
   """,
-  since = "4.4.0",
+  since = "4.5.0",
   group = "math_funcs")
 case class Lcm(
     left: Expression,

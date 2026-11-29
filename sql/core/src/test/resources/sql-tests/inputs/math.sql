@@ -167,6 +167,10 @@ SELECT gcd(CAST(24 AS TINYINT), CAST(36 AS SMALLINT));
 SELECT gcd(7.5, 15);
 SELECT gcd(7.5D, 15);
 SELECT gcd(15, 7.5D);
+SELECT gcd(CAST(7 AS FLOAT), 14);
+SELECT gcd(CAST(24 AS DECIMAL(10, 0)), 36);
+-- String arguments are not implicitly cast to an integral type.
+SELECT gcd('24', 36);
 
 -- Lcm
 SELECT lcm(4, 6);
@@ -186,6 +190,10 @@ SELECT lcm(CAST(4 AS TINYINT), 6L);
 SELECT lcm(2.9, 3);
 SELECT lcm(2.9D, 3);
 SELECT lcm(3, 2.9D);
+SELECT lcm(CAST(2 AS FLOAT), 3);
+SELECT lcm(CAST(4 AS DECIMAL(10, 0)), 6);
+-- String arguments are not implicitly cast to an integral type.
+SELECT lcm('4', 6);
 -- Dividing by the gcd before multiplying keeps a representable result in range: the naive product
 -- 4611686018427387904 * 2 would overflow, while the least common multiple does not.
 SELECT lcm(4611686018427387904L, 2L);

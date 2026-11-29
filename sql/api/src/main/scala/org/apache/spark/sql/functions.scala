@@ -5586,7 +5586,7 @@ object functions {
    * @param r
    *   the second value. A column that evaluates to an integral.
    * @group math_funcs
-   * @since 4.4.0
+   * @since 4.5.0
    * @return
    *   Returns a column that evaluates to a long.
    */
@@ -5771,7 +5771,7 @@ object functions {
    * @param r
    *   the second value. A column that evaluates to an integral.
    * @group math_funcs
-   * @since 4.4.0
+   * @since 4.5.0
    * @return
    *   Returns a column that evaluates to a long.
    */
