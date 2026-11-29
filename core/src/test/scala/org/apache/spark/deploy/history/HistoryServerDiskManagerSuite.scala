@@ -33,7 +33,7 @@ import org.apache.spark.internal.config.History._
 import org.apache.spark.internal.config.History.HybridStoreDiskBackend
 import org.apache.spark.status.KVUtils
 import org.apache.spark.tags.ExtendedLevelDBTest
-import org.apache.spark.util.{Clock, ManualClock, Utils}
+import org.apache.spark.util.{Clock, ManualClock, ShutdownHookManager, Utils}
 import org.apache.spark.util.kvstore.KVStore
 
 abstract class HistoryServerDiskManagerSuite extends SparkFunSuite with BeforeAndAfter
@@ -117,6 +117,22 @@ abstract class HistoryServerDiskManagerSuite extends SparkFunSuite with BeforeAn
     thread.start()
     assert(parked.await(10, TimeUnit.SECONDS))
     ParkedRelease(thread, task, resume)
+  }
+
+  test("SPARK-56252: finished leases unregister temporary directories") {
+    val manager = mockManager()
+    val committed = manager.lease(1)
+    assert(ShutdownHookManager.hasShutdownDeleteDir(committed.tmpPath))
+    doReturn(1L).when(manager).sizeOf(meq(committed.tmpPath))
+    val store = committed.commit("committed", None)
+    assert(store.isDirectory)
+    assert(!ShutdownHookManager.hasShutdownDeleteDir(committed.tmpPath))
+
+    val rolledBack = manager.lease(1)
+    assert(ShutdownHookManager.hasShutdownDeleteDir(rolledBack.tmpPath))
+    rolledBack.rollback()
+    assert(!rolledBack.tmpPath.exists())
+    assert(!ShutdownHookManager.hasShutdownDeleteDir(rolledBack.tmpPath))
   }
 
   test("leasing space") {
