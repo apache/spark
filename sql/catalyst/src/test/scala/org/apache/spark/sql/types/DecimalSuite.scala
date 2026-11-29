@@ -168,6 +168,14 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
           checkIntegralConversions(Decimal(unscaled, precision, scale))
       }
       assert(Decimal(123L, 5, -2).toLong === 12300L)
+      checkError(
+        exception = intercept[SparkArithmeticException](Decimal(95L, 2, -17).roundToLong()),
+        condition = "CAST_OVERFLOW",
+        parameters = Map(
+          "value" -> "9.5E+18BD",
+          "sourceType" -> "\"DECIMAL(2,-17)\"",
+          "targetType" -> "\"BIGINT\"",
+          "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
     }
   }
 
@@ -177,6 +185,10 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
       assert(compact.changePrecision(38, scale))
       checkIntegralConversions(compact)
       assert(compact.toLong === 0L)
+      assert(compact.roundToLong() === 0L)
+      assert(compact.roundToInt() === 0)
+      assert(compact.roundToShort() === 0)
+      assert(compact.roundToByte() === 0)
     }
   }
 
