@@ -349,6 +349,16 @@ class DataFrameTestsMixin:
             },
         )
 
+    def test_describe_and_select_expr_accept_single_sequence(self):
+        df = self.spark.createDataFrame([(1, 2)], ["a", "b"])
+        for columns in (["a", "b"], ("a", "b")):
+            with self.subTest(container=type(columns).__name__):
+                self.assertEqual(df.describe(columns).collect(), df.describe("a", "b").collect())
+                self.assertEqual(
+                    df.selectExpr(columns).collect(), df.selectExpr("a", "b").collect()
+                )
+        self.assertEqual(df.selectExpr("a + 1").first()[0], 2)
+
     def test_dataframe_star(self):
         df1 = self.spark.createDataFrame([{"a": 1}])
         df2 = self.spark.createDataFrame([{"a": 1, "b": "v"}])
