@@ -415,6 +415,61 @@ class PandasTransformWithStateUDFHandlerTests(TransformWithStateHandlerTestCase)
         with self.assertRaisesRegex(PySparkValueError, "Invalid return type"):
             list(handler.run(0, iter([self._batch(k=[1], v=[1])])))
 
+    def test_preserves_special_column_names(self):
+        # SPARK-61946: columns starting with '_', Python keywords, or non-identifiers must
+        # keep their names instead of being renamed to '_<position>' (which swaps _2 and _1).
+        seen = []
+
+        def udf(client, mode, key, values):
+            if mode == _PROCESS_DATA:
+                seen.append((key, [(list(pdf.columns), pdf.to_dict("list")) for pdf in values]))
+            return iter([])
+
+        col_names = ["k", "_2", "_1", "a b", "class"]
+        col_types = [pa.int64(), pa.int32(), pa.int32(), pa.string(), pa.int64()]
+
+        def make_batch(rows):
+            return pa.RecordBatch.from_arrays(
+                [pa.array(col, type=t) for col, t in zip(zip(*rows), col_types)],
+                col_names,
+            )
+
+        batches = [
+            make_batch([(1, 4, 40, "x", 5), (1, 6, 60, "y", 6)]),
+            make_batch([(1, 8, 80, "z", 7), (2, 1, 10, "w", 8)]),
+        ]
+        # [length, num_keys, *key_cols, *value_cols]: key at 0, all 5 columns as values.
+        arg_offsets = [7, 1, 0, 0, 1, 2, 3, 4]
+        runner_conf = RunnerConf({"spark.sql.execution.arrow.maxRecordsPerBatch": "2"})
+        handler = self._handler(PandasTransformWithStateUDFHandler, udf, arg_offsets, runner_conf)
+        list(handler.run(0, iter(batches)))
+
+        self.assertEqual(
+            seen,
+            [
+                (
+                    (1,),
+                    [
+                        (
+                            col_names,
+                            {
+                                "k": [1, 1],
+                                "_2": [4, 6],
+                                "_1": [40, 60],
+                                "a b": ["x", "y"],
+                                "class": [5, 6],
+                            },
+                        ),
+                        (col_names, {"k": [1], "_2": [8], "_1": [80], "a b": ["z"], "class": [7]}),
+                    ],
+                ),
+                (
+                    (2,),
+                    [(col_names, {"k": [2], "_2": [1], "_1": [10], "a b": ["w"], "class": [8]})],
+                ),
+            ],
+        )
+
 
 @unittest.skipIf(not (have_pandas and have_pyarrow), _missing_message)
 class PandasTransformWithStateInitStateUDFHandlerTests(TransformWithStateHandlerTestCase):
@@ -491,6 +546,72 @@ class PandasTransformWithStateInitStateUDFHandlerTests(TransformWithStateHandler
         )
         with self.assertRaisesRegex(PySparkValueError, "Invalid return type"):
             list(handler.run(0, iter([self._init_state_batch(input_rows=[{"k": 1, "v": 1}])])))
+
+    def test_preserves_special_column_names(self):
+        # SPARK-61946: both inputData and initState DataFrames must preserve column names
+        # that namedtuple would rename (leading '_', keywords, non-identifiers), even when
+        # the two schemas differ.
+        seen = []
+
+        def udf(client, mode, key, values, init_states):
+            if mode == _PROCESS_DATA:
+                seen.append(
+                    (
+                        key,
+                        [(list(pdf.columns), pdf.to_dict("list")) for pdf in values],
+                        [(list(pdf.columns), pdf.to_dict("list")) for pdf in init_states],
+                    )
+                )
+            return iter([])
+
+        data_cols = ["k", "_2", "_1", "a b", "class"]
+        init_cols = ["k", "_2", "_1", "init col"]
+        data_type = pa.struct(
+            list(zip(data_cols, [pa.int64(), pa.int32(), pa.int32(), pa.string(), pa.int64()]))
+        )
+        init_type = pa.struct(
+            list(zip(init_cols, [pa.int64(), pa.int32(), pa.int32(), pa.string()]))
+        )
+        init_rows = [
+            {"k": 1, "_2": 3, "_1": 30, "init col": "i1"},
+            {"k": 2, "_2": 2, "_1": 20, "init col": "i2"},
+        ]
+        input_rows = [
+            {"k": 2, "_2": 4, "_1": 40, "a b": "x", "class": 5},
+            {"k": 2, "_2": 6, "_1": 60, "a b": "y", "class": 6},
+        ]
+        batches = [
+            pa.RecordBatch.from_arrays(
+                [pa.array([None] * 2, type=data_type), pa.array(init_rows, type=init_type)],
+                ["inputData", "initState"],
+            ),
+            pa.RecordBatch.from_arrays(
+                [pa.array(input_rows, type=data_type), pa.array([None] * 2, type=init_type)],
+                ["inputData", "initState"],
+            ),
+        ]
+        # [length, num_keys, *key_cols, *value_cols] for inputData (5 cols), then initState (4).
+        arg_offsets = [7, 1, 0, 0, 1, 2, 3, 4, 6, 1, 0, 0, 1, 2, 3]
+        runner_conf = RunnerConf({"spark.sql.execution.arrow.maxRecordsPerBatch": "2"})
+        handler = self._handler(
+            PandasTransformWithStateInitStateUDFHandler, udf, arg_offsets, runner_conf
+        )
+        list(handler.run(0, iter(batches)))
+
+        self.assertEqual(
+            seen,
+            [
+                ((1,), [], [(init_cols, {"k": [1], "_2": [3], "_1": [30], "init col": ["i1"]})]),
+                (
+                    (2,),
+                    [
+                        (data_cols, {"k": [2], "_2": [4], "_1": [40], "a b": ["x"], "class": [5]}),
+                        (data_cols, {"k": [2], "_2": [6], "_1": [60], "a b": ["y"], "class": [6]}),
+                    ],
+                    [(init_cols, {"k": [2], "_2": [2], "_1": [20], "init col": ["i2"]})],
+                ),
+            ],
+        )
 
 
 @unittest.skipIf(not (have_pandas and have_pyarrow), _missing_message)
