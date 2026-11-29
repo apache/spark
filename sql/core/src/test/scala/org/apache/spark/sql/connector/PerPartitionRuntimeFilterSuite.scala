@@ -1509,7 +1509,7 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
         // The read of `command` over `table`.
         def readOf(command: RowLevelOperation.Command): DataSourceV2ScanRelation =
           scanOf(RowLevelOperationTable(table, table.newRowLevelOperationBuilder(
-            RowLevelOperationInfoImpl(command, CaseInsensitiveStringMap.empty())).build()))
+            RowLevelOperationInfoImpl(command, CaseInsensitiveStringMap.empty(), Nil)).build()))
         val delete = readOf(RowLevelOperation.Command.DELETE)
         val update = readOf(RowLevelOperation.Command.UPDATE)
         assert(delete.isGroupBasedRead && update.isGroupBasedRead, "test setup")
