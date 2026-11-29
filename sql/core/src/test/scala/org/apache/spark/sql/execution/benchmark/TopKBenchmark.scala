@@ -109,7 +109,7 @@ object TopKBenchmark extends SqlBasedBenchmark {
           // though the table is already sorted the way `WindowGroupLimitExec` needs.
           "spark.sql.legacy.bucketedTableScan.outputOrdering" -> "true",
           // Keeps the bucketed scan from being planned away regardless of what
-          // `DisableUnnecessaryBucketedScan`'s own cost-based judgment call would have done.
+          // `DisableUnnecessaryBucketedScan`'s own plan-shape-based judgment call would have done.
           "spark.sql.sources.bucketing.autoBucketedScan.enabled" -> "false") {
         val tbl = "topk_skew_benchmark_table"
         try {

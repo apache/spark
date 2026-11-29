@@ -95,14 +95,17 @@ case class WindowGroupLimitExec(
   }
 
   // RowNumber, Rank and DenseRank are wired up for codegen (see `doConsume`) only when there is a
-  // `PARTITION BY`. Without one, the whole partition is a single group, and this operator has no
-  // way to tell its child to stop producing rows once the limit is reached the way the
-  // interpreted `BaseLimitIterator.hasNext` (`rank < limit && input.hasNext`) does: every
-  // remaining row would still have to be pulled from the child and rejected one at a time, so the
-  // post-limit cost would grow with the partition size instead of staying bounded. Any other
-  // rank-like function also falls through to `false`, defaulting to the interpreted path above
-  // (`WindowGroupLimitEvaluatorFactory`). `ENABLE_WINDOW_GROUP_LIMIT_CODEGEN` is an escape hatch
-  // back to that same interpreted path, mirroring `SortAggregateExec`'s `supportCodegen`.
+  // `PARTITION BY`. Without one, the whole partition is a single group, and bounding the post-
+  // limit cost would need to stop the child from producing further rows, the way the interpreted
+  // `BaseLimitIterator.hasNext` (`rank < limit && input.hasNext`) does. Codegen has a channel for
+  // that -- `limitNotReachedChecks`, which `BaseLimitExec` publishes and producers like `SortExec`/
+  // `RangeExec`/`InputAdapter`/`ColumnarToRowExec`/`HashAggregateExec` read to stop pulling early
+  // -- but this operator doesn't publish one, and not every producer reads it even when it does
+  // (e.g. a fused `SortMergeJoinExec` would still be drained), so it can't reliably bound the
+  // single-group, whole-partition case the way it bounds the per-key groups under a `PARTITION BY`.
+  // Any other rank-like function also falls through to `false`, defaulting to the interpreted path
+  // above (`WindowGroupLimitEvaluatorFactory`). `ENABLE_WINDOW_GROUP_LIMIT_CODEGEN` is an escape
+  // hatch back to that same interpreted path, mirroring `SortAggregateExec`'s `supportCodegen`.
   override def supportCodegen: Boolean = super.supportCodegen &&
     conf.getConf(SQLConf.ENABLE_WINDOW_GROUP_LIMIT_CODEGEN) &&
     partitionSpec.nonEmpty && (rankLikeFunction match {
@@ -114,23 +117,30 @@ case class WindowGroupLimitExec(
 
   // This operator neither materializes nor reorders columns itself, so let every column stay
   // lazy until a downstream operator actually needs it, the same way `FilterExec` does. Only the
-  // `partitionSpec` columns end up evaluated by `genKeyChangeCode` (shared by all three
-  // functions' grouped branch); the `orderSpec` columns (`Rank`/`DenseRank` only) are evaluated by
-  // the `genKeyProjection` calls inside `doConsumeRank`/`doConsumeDenseRank`.
+  // `partitionSpec` columns end up evaluated by `genKeyChangeCode` (shared by all three functions'
+  // partition-key check); the `orderSpec` columns (`Rank`/`DenseRank` only) are evaluated by the
+  // `genKeyProjection` calls inside `doConsumeRank`/`doConsumeDenseRank`.
   override def usedInputs: AttributeSet = AttributeSet.empty
 
-  // Stable field names, computed once per operator instance rather than inside `doConsume*`.
-  // `doProduce` runs exactly once per operator, but `doConsume` can run more than once for the
-  // same operator if its immediate child calls `consume()` from more than one code site -- e.g. a
-  // fused sort-merge join's matched-row and streamed-only-guard branches -- so declaring these in
-  // `doProduce` and only referencing the names in `doConsume*` guarantees every call site shares
-  // one counter instead of each independently declaring its own. Mirrors
+  // Field names, allocated once per operator instance (in `doProduce`) rather than inside
+  // `doConsume*`. `doProduce` runs exactly once per operator, but `doConsume` can run more than
+  // once for the same operator if its immediate child calls `consume()` from more than one code
+  // site -- e.g. a fused sort-merge join's matched-row and streamed-only-guard branches -- so
+  // declaring these in `doProduce` and only referencing the names in `doConsume*` guarantees every
+  // call site shares one field instead of each independently declaring its own. Mirrors
   // `BaseLimitExec.countTerm`/`newLimitCountTerm`.
-  private lazy val rankTerm = WindowGroupLimitExec.newStateTerm("rank")
-  private lazy val groupKeyTerm = WindowGroupLimitExec.newStateTerm("groupKey")
-  private lazy val countTerm = WindowGroupLimitExec.newStateTerm("count")
-  private lazy val orderKeyTerm = WindowGroupLimitExec.newStateTerm("orderKey")
-  private lazy val orderingTerm = WindowGroupLimitExec.newStateTerm("ordering")
+  //
+  // Left for `ctx.addMutableState` (in `doProduce`) to name via its own per-`CodegenContext` fresh
+  // name counter, not pre-allocated from a counter of this class's own -- a JVM-wide counter would
+  // make every new plan instance of the same query generate different source for an otherwise
+  // identical stage, defeating `CodeGenerator.compile`'s source-keyed cache and forcing a
+  // recompile (on the driver and in every executor) on every execution. Mirrors
+  // `SortExec.sorterVariable`.
+  private var rankTerm: String = _
+  private var groupKeyTerm: String = _
+  private var countTerm: String = _
+  private var orderKeyTerm: String = _
+  private var orderingTerm: String = _
 
   // Builds `orderKeyOrdering()` without pulling this operator (and, through `addReferenceObj`'s
   // object-graph serialization, its whole child subtree) into every task binary just to call back
@@ -139,17 +149,16 @@ case class WindowGroupLimitExec(
     new WindowGroupLimitOrderKeyOrderingHolder(orderSpec)
 
   protected override def doProduce(ctx: CodegenContext): String = {
-    ctx.addMutableState(CodeGenerator.JAVA_INT, rankTerm, forceInline = true, useFreshName = false)
-    ctx.addMutableState("UnsafeRow", groupKeyTerm, forceInline = true, useFreshName = false)
+    rankTerm = ctx.addMutableState(CodeGenerator.JAVA_INT, "rank", forceInline = true)
+    groupKeyTerm = ctx.addMutableState("UnsafeRow", "groupKey", forceInline = true)
     rankLikeFunction match {
       case _: RowNumber => // No further per-function state.
       case _: Rank =>
-        ctx.addMutableState(CodeGenerator.JAVA_INT, countTerm, forceInline = true,
-          useFreshName = false)
-        ctx.addMutableState("UnsafeRow", orderKeyTerm, forceInline = true, useFreshName = false)
+        countTerm = ctx.addMutableState(CodeGenerator.JAVA_INT, "count", forceInline = true)
+        orderKeyTerm = ctx.addMutableState("UnsafeRow", "orderKey", forceInline = true)
         genOrderKeyOrderingTerm(ctx)
       case _: DenseRank =>
-        ctx.addMutableState("UnsafeRow", orderKeyTerm, forceInline = true, useFreshName = false)
+        orderKeyTerm = ctx.addMutableState("UnsafeRow", "orderKey", forceInline = true)
         genOrderKeyOrderingTerm(ctx)
       case other =>
         // Unreachable: `supportCodegen` keeps any other rank-like function off the codegen path.
@@ -184,14 +193,15 @@ case class WindowGroupLimitExec(
    * The returned code MUST be emitted, in the generated method, before any `consume()` call for
    * the same row. `usedInputs` is empty (columns stay lazy), so these columns' evaluation code is
    * still attached to `input` here; `evaluateRequiredVariables` evaluates and clears it directly
-   * on `input`. Emitting after `consume(ctx, input)` instead would be wrong for the opposite
-   * reason: `consume()` calls `prepareRowVar` on `input` itself, whose `evaluateVariables` clears
-   * `input`'s code there, and only afterward points `ctx.currentVars` at a separate set of copies
-   * for whatever `consume()`'s caller builds next (see its `outputVars.map(_.copy())`). A
-   * projection built after `consume(ctx, input)` would read `input`'s now-cleared `ExprCode`s
-   * directly, not those copies, and risk reading a Java variable that was never actually assigned
-   * -- the same hazard `checkLimitAndConsume` (in `doConsumeRowNumber`) calls out for the opposite
-   * ordering.
+   * on `input`. Emitting after `consume(ctx, input)` instead would be wrong for a different
+   * reason: `consume()` points `ctx.currentVars` at its own copies of `input` (see its
+   * `outputVars.map(_.copy())`) before calling the parent's `doConsume`, and a `BoundReference`
+   * generated afterward reads through `ctx.currentVars`, not `input` directly. Those copies still
+   * carry whatever evaluation code `consume()` didn't already claim on `parent.usedInputs`'s
+   * behalf, so a projection built here afterward would re-run -- and re-emit -- that code a second
+   * time, the same duplicate-work hazard `checkLimitAndConsume` (in `doConsumeRowNumber`) calls out
+   * for the opposite ordering; for a non-deterministic expression, the two evaluations could also
+   * disagree.
    */
   private def genKeyProjection(
       ctx: CodegenContext,
@@ -230,9 +240,9 @@ case class WindowGroupLimitExec(
    * `genKeyProjection` followed immediately by `genKeyChangeBranch` against its result -- for
    * callers that evaluate and react to a key change in one place, with nothing else that needs to
    * run before a `consume()` call in between. This is the partition-key boundary check shared by
-   * `RowNumber`/`Rank`/`DenseRank` alike: see `doConsumeRowNumber` and the grouped branches of
-   * `doConsumeRank`/`doConsumeDenseRank`. It is not used for the order-key check in the latter two,
-   * which must evaluate before `consume()` but branch after -- see `genKeyProjection`.
+   * `RowNumber`/`Rank`/`DenseRank` alike: see `doConsumeRowNumber`, `doConsumeRank` and
+   * `doConsumeDenseRank`. It is not used for the order-key check in the latter two, which must
+   * evaluate before `consume()` but branch after -- see `genKeyProjection`.
    */
   private def genKeyChangeCode(
       ctx: CodegenContext,
@@ -261,10 +271,10 @@ case class WindowGroupLimitExec(
    * `SortExec.sorterHolder` for the same pattern, and `orderKeyOrderingHolder`'s declaration above
    * for why that matters here.
    */
-  private def genOrderKeyOrderingTerm(ctx: CodegenContext): String = {
+  private def genOrderKeyOrderingTerm(ctx: CodegenContext): Unit = {
     val holderTerm = ctx.addReferenceObj("orderKeyOrderingHolder", orderKeyOrderingHolder)
-    ctx.addMutableState(classOf[BaseOrdering].getName, orderingTerm,
-      v => s"$v = $holderTerm.orderKeyOrdering();", forceInline = true, useFreshName = false)
+    orderingTerm = ctx.addMutableState(classOf[BaseOrdering].getName, "ordering",
+      v => s"$v = $holderTerm.orderKeyOrdering();", forceInline = true)
   }
 
   private def doConsumeRowNumber(ctx: CodegenContext, input: Seq[ExprCode]): String = {
@@ -272,7 +282,7 @@ case class WindowGroupLimitExec(
 
     // A `def`, not a `val`: `consume(ctx, input)` has the side effect of emitting (and marking
     // consumed) the evaluation code for every column `input` still owes. It must run after the
-    // grouped branch below has already claimed the partition columns' code via
+    // partition-key check below has already claimed the partition columns' code via
     // `genKeyChangeCode`, not before -- otherwise both would emit it, independently.
     def checkLimitAndConsume(): String =
       s"""
@@ -296,8 +306,8 @@ case class WindowGroupLimitExec(
     val numOutput = metricTerm(ctx, "numOutputRows")
 
     // A `def`, not a `val`, for the same reason given on `doConsumeRowNumber`'s
-    // `checkLimitAndConsume`: it must run after the grouped branch's partition-key check has
-    // already claimed its columns' code.
+    // `checkLimitAndConsume`: it must run after the partition-key check below has already claimed
+    // its columns' code.
     //
     // The whole body -- order-key projection, admission, and the resulting rank advance -- is
     // gated on `rank < limit`, mirroring `BaseLimitIterator.hasNext`/
@@ -345,8 +355,8 @@ case class WindowGroupLimitExec(
     val numOutput = metricTerm(ctx, "numOutputRows")
 
     // A `def`, not a `val`, for the same reason given on `doConsumeRowNumber`'s
-    // `checkLimitAndConsume`: it must run after the grouped branch's partition-key check has
-    // already claimed its columns' code.
+    // `checkLimitAndConsume`: it must run after the partition-key check below has already claimed
+    // its columns' code.
     //
     // Gated on `rank < limit` exactly as `doConsumeRank`'s `body` is -- see the longer comment
     // there for why the whole body (not just admission) is inside the guard, and how the guard's
@@ -376,15 +386,6 @@ case class WindowGroupLimitExec(
 
   override protected def withNewChildInternal(newChild: SparkPlan): WindowGroupLimitExec =
     copy(child = newChild)
-}
-
-object WindowGroupLimitExec {
-  private val curId = new java.util.concurrent.atomic.AtomicInteger()
-
-  private def newStateTerm(prefix: String): String = {
-    val id = curId.getAndIncrement()
-    s"_windowGroupLimit_${prefix}_$id"
-  }
 }
 
 /**

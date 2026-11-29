@@ -1956,6 +1956,46 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     }
   }
 
+  test("WindowGroupLimitExec codegen is gated by ENABLE_WINDOW_GROUP_LIMIT_CODEGEN") {
+    // Mirrors `WholeStageCodegenSuite.checkSortAggregateCodegen`'s shape for its own rollback
+    // flag: with the flag off, the operator must plan unfused (the pre-SPARK-61743 behavior);
+    // with it on (the default), it must plan fused. Both must return the same answer.
+    val df = Seq(
+      ("a", 1), ("a", 1), ("a", 2), ("a", 3),
+      ("b", 1), ("b", 2), ("b", 2), ("b", 3),
+      ("c", 1)).toDF("key", "value")
+
+    def topRows(rankLikeFunc: Column): DataFrame = {
+      val w = Window.partitionBy($"key").orderBy($"value")
+      df.withColumn("rn", rankLikeFunc.over(w)).where($"rn" <= 2)
+    }
+
+    def isFused(plan: SparkPlan): Boolean = plan.exists {
+      case WholeStageCodegenExec(_: WindowGroupLimitExec) => true
+      case _ => false
+    }
+
+    Seq(row_number(), rank(), dense_rank()).foreach { rankLikeFunc =>
+      val expected = withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        topRows(rankLikeFunc).collect().toSeq
+      }
+      withSQLConf(SQLConf.ENABLE_WINDOW_GROUP_LIMIT_CODEGEN.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val offDf = topRows(rankLikeFunc)
+        checkAnswer(offDf, expected)
+        assert(!isFused(offDf.queryExecution.executedPlan),
+          s"$rankLikeFunc's WindowGroupLimit should not be fused with the flag off")
+      }
+      withSQLConf(SQLConf.ENABLE_WINDOW_GROUP_LIMIT_CODEGEN.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val onDf = topRows(rankLikeFunc)
+        checkAnswer(onDf, expected)
+        assert(isFused(onDf.queryExecution.executedPlan),
+          s"$rankLikeFunc's WindowGroupLimit should be fused with the flag on")
+      }
+    }
+  }
+
   /**
    * Verifies `buildQuery()` (a `row_number`/`rank`/`dense_rank` top-k query, named by `funcName`)
    * gives the same answer under codegen as under the interpreted path, that both report the same
@@ -1967,10 +2007,12 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
    * The final-answer comparisons alone cannot catch a generated path that over-admits rows: the
    * real `WindowExec` downstream recomputes exact ranks and the `rn <= k` `Filter` above it trims
    * any extras, so an over-admitting bug can still produce the right answer while every row of the
-   * child is needlessly windowed. The `numOutputRows` comparison catches that directly. The
-   * ground-truth comparison, in turn, catches a bug shared by both execution strategies, e.g. a
-   * `WindowGroupLimitExec` that under- or over-filters in a way that happens to agree between
-   * codegen and interpreted.
+   * child is needlessly windowed. The `numOutputRows` comparison catches that directly (comparing
+   * codegen against interpreted). The ground-truth comparison, in turn, catches a bug shared by
+   * both execution strategies that drops rows it shouldn't (over-filtering) and so happens to
+   * agree between codegen and interpreted -- it cannot catch a shared bug that admits too many
+   * rows (under-filtering), since `WindowExec` and the `Filter` above it correct that in the final
+   * answer either way.
    *
    * The ground-truth check is skipped for `row_number`: ties can get arbitrary distinct
    * `row_number`s, so a `limit` that splits a tied group can legitimately return a different *set*
@@ -1984,8 +2026,18 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
    * `numOutputRows` comparison above would find. This helper makes no assertions about plan shape
    * itself; `SQLMetricsSuite`'s "SPARK-37099" test disables AQE for its entire suite rather than
    * per test, for the same underlying reason.
+   *
+   * `partitioned` (default `true`, since every caller except the partition/order/limit
+   * combinations test is unconditionally partitioned) guards an assertion that the plan actually
+   * contains a `WindowGroupLimitExec`: unpartitioned `ROW_NUMBER` is the one combination
+   * `InferWindowGroupLimit` rewrites into a plain `Limit` instead, with no `WindowGroupLimit` node
+   * at all, so that combination is exempted. Every other combination should plan at least one;
+   * without this check, a `limit` at or above `buildQuery`'s row count -- which
+   * `InferWindowGroupLimit` treats as nothing to filter, and skips -- would silently test nothing
+   * about the operator.
    */
-  private def checkWindowGroupLimitCodegen(funcName: String)(buildQuery: => DataFrame): Unit = {
+  private def checkWindowGroupLimitCodegen(funcName: String, partitioned: Boolean = true)(
+      buildQuery: => DataFrame): Unit = {
     def windowGroupLimitOutputRows(df: DataFrame): Map[WindowGroupLimitMode, Long] = {
       df.queryExecution.executedPlan.collect {
         case w: WindowGroupLimitExec => w.mode -> w.metrics("numOutputRows").value
@@ -1996,12 +2048,18 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     // `executedPlan`) must happen inside the same `withSQLConf` scope: `executedPlan` is a lazy
     // val, planned under whatever conf is active the first time it's forced, not under whatever
     // conf was active when the `DataFrame` was merely constructed.
-    val (interpreted, interpretedOutputRows) =
+    val (interpreted, interpretedOutputRows, interpretedPlan) =
       withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
         val interpretedDf = buildQuery
-        (interpretedDf.collect().toSeq, windowGroupLimitOutputRows(interpretedDf))
+        (interpretedDf.collect().toSeq, windowGroupLimitOutputRows(interpretedDf),
+          interpretedDf.queryExecution.executedPlan)
       }
+
+    if (partitioned || funcName != "row_number") {
+      assert(interpretedOutputRows.nonEmpty,
+        s"Expected a WindowGroupLimitExec in the plan for $funcName:\n$interpretedPlan")
+    }
 
     withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
@@ -2063,14 +2121,21 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       partitioned <- Seq(true, false)
       (orderDesc, orderCol) <- orderVariants
       // 1 and 2 land mid-tie-group; 3 lands exactly on a tie boundary; 10 exceeds every
-      // partitioned group's size (at most 4), so the limit is never reached there -- but in the
-      // unpartitioned runs all 11 rows form a single group, so a limit of 10 is reached, with one
-      // row rejected.
+      // partitioned group's size (at most 4), so the limit is never reached there. Unpartitioned,
+      // all 11 rows form a single group, but none of these runs are fused into
+      // `WholeStageCodegenExec` there: `WindowGroupLimitExec.supportCodegen` requires a
+      // `PARTITION BY`, and unpartitioned `ROW_NUMBER` is rewritten into a plain `Limit` with no
+      // `WindowGroupLimitExec` at all. Among the unpartitioned runs, a limit of 10 rejects exactly
+      // one row for `ROW_NUMBER` (that `Limit` always keeps the first 10 of 11) and for `RANK` in
+      // ascending-nulls-first order (its highest rank, 11, belongs to this fixture's single `3`);
+      // every other `RANK` order, and `DENSE_RANK` in every order (at most 4 distinct values among
+      // these 11 rows), admit all 11.
       limit <- Seq(1, 2, 3, 10)
       (funcName, rankLikeFunc) <- rankLikeFuncs
     } {
       withClue(s"partitioned=$partitioned order=($orderDesc) limit=$limit func=$funcName: ") {
-        checkWindowGroupLimitCodegen(funcName)(topRows(partitioned, orderCol, rankLikeFunc, limit))
+        checkWindowGroupLimitCodegen(funcName, partitioned)(
+          topRows(partitioned, orderCol, rankLikeFunc, limit))
       }
     }
   }
@@ -2092,7 +2157,11 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     }
 
     for {
-      limit <- Seq(1, 2, 10)
+      // 5 exceeds every group's size (at most 3, for `key1="a", key2=Some(1)`), exercising the
+      // never-reached case, while staying below this fixture's 7 total rows so
+      // `InferWindowGroupLimit` still inserts the operator (it skips a `limit` at or above the
+      // child's row count).
+      limit <- Seq(1, 2, 5)
       (funcName, rankLikeFunc) <-
         Seq("row_number" -> row_number(), "rank" -> rank(), "dense_rank" -> dense_rank())
     } {
@@ -2139,9 +2208,11 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
 
   test("WindowGroupLimitExec codegen matches interpreted with a multi-column order-by") {
     // `orderKeyOrdering()`/`genKeyProjection(orderSpec.map(_.child))` are written generically for
-    // N order columns; exercise N=2 (with mixed directions, to also cover `orderKeyOrdering`
-    // rebinding each `SortOrder`'s own direction/null-ordering at its new ordinal) rather than
-    // just the single-column case every other test here uses.
+    // N order columns; exercise N=2 (with mixed directions, matching how multi-column ORDER BYs
+    // actually get used) rather than just the single-column case every other test here uses. The
+    // generated code only ever checks `orderingTerm.compare(...) != 0`, so this does not exercise
+    // the ordering's direction or null-ordering specifically -- just that it's built and compared
+    // correctly over more than one column.
     val data = Seq(
       (Some("a"), Some(1), Some(2)),
       (Some("a"), Some(1), Some(1)),
@@ -2159,7 +2230,10 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     }
 
     for {
-      limit <- Seq(1, 2, 10)
+      // 5 exceeds every group's size (at most 4, for key "a"), exercising the never-reached case,
+      // while staying below this fixture's 7 total rows so `InferWindowGroupLimit` still inserts
+      // the operator (it skips a `limit` at or above the child's row count).
+      limit <- Seq(1, 2, 5)
       (funcName, rankLikeFunc) <-
         Seq("row_number" -> row_number(), "rank" -> rank(), "dense_rank" -> dense_rank())
     } {
