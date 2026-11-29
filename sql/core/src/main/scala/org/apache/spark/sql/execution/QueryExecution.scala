@@ -854,7 +854,7 @@ object QueryExecution {
       // leaf until then, so every preparation rule that must see a CTE body has to run after this
       // one. `CoalesceBucketsInJoin` then coalesces the joins inside a body, a
       // `DynamicPruningSubquery` inside a body is planned by `PlanDynamicPruningFilters` (otherwise
-      // it is left unplanned and fails at execution), and `ChoosePerPartitionRuntimeFilters` sees
+      // it is left unplanned and fails at execution), and `SizePerPartitionStorageFilters` sees
       // the semi joins inside a body. Runs in both main and subquery passes so CTE references
       // inside subqueries are also unwrapped.
       UnwrapCTEReuseExchange,
