@@ -18,7 +18,7 @@
 import re
 import sys
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Union, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union, cast, overload
 
 from pyspark.errors import (
     PySparkAttributeError,
@@ -26,7 +26,7 @@ from pyspark.errors import (
     PySparkTypeError,
     PySparkValueError,
 )
-from pyspark.sql.readwriter import OptionUtils, to_str
+from pyspark.sql.readwriter import OptionUtils, _writer_column_names, to_str
 from pyspark.sql.streaming.query import StreamingQuery
 from pyspark.sql.types import Row, StructType
 from pyspark.sql.utils import ForeachBatchFunction
@@ -1198,9 +1198,9 @@ class DataStreamWriter:
     def partitionBy(self, *cols: str) -> "DataStreamWriter": ...
 
     @overload
-    def partitionBy(self, __cols: List[str]) -> "DataStreamWriter": ...
+    def partitionBy(self, __cols: Sequence[str]) -> "DataStreamWriter": ...
 
-    def partitionBy(self, *cols: str) -> "DataStreamWriter":  # type: ignore[misc]
+    def partitionBy(self, *cols: Union[str, Sequence[str]]) -> "DataStreamWriter":
         """Partitions the output by the given columns on the file system.
 
         If specified, the output is laid out on the file system similar
@@ -1245,18 +1245,18 @@ class DataStreamWriter:
         """
         from pyspark.sql.classic.column import _to_seq
 
-        if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
-            cols = cols[0]
-        self._jwrite = self._jwrite.partitionBy(_to_seq(self._spark._sc, cols))
+        self._jwrite = self._jwrite.partitionBy(
+            _to_seq(self._spark._sc, _writer_column_names(cols))
+        )
         return self
 
     @overload
     def clusterBy(self, *cols: str) -> "DataStreamWriter": ...
 
     @overload
-    def clusterBy(self, __cols: List[str]) -> "DataStreamWriter": ...
+    def clusterBy(self, __cols: Sequence[str]) -> "DataStreamWriter": ...
 
-    def clusterBy(self, *cols: str) -> "DataStreamWriter":  # type: ignore[misc]
+    def clusterBy(self, *cols: Union[str, Sequence[str]]) -> "DataStreamWriter":
         """Clusters the output by the given columns.
 
         If specified, the output is laid out such that records with similar values on the clustering
@@ -1302,9 +1302,7 @@ class DataStreamWriter:
         """
         from pyspark.sql.classic.column import _to_seq
 
-        if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
-            cols = cols[0]
-        self._jwrite = self._jwrite.clusterBy(_to_seq(self._spark._sc, cols))
+        self._jwrite = self._jwrite.clusterBy(_to_seq(self._spark._sc, _writer_column_names(cols)))
         return self
 
     def queryName(self, queryName: str) -> "DataStreamWriter":
