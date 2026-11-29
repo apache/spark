@@ -111,9 +111,14 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] with
             preds :+ filteredPredicates.reduce(And)
           }
         }
+        // PhysicalOperation collapses the projection chain for matching, but the original
+        // Project nodes still read attributes from the reference until they are pruned.
+        val retainedProjectAttrs = plan.collect { case p: Project => p.references }
+          .flatMap(_.toSeq).filter(ref.outputSet.contains)
         val newAttributes = attrs ++
           AttributeSet(restoreCTEDefAttrs(projects.flatMap(_.references), attrMapping)) ++
-          AttributeSet(restoreCTEDefAttrs(predicates.flatMap(_.references), attrMapping))
+          AttributeSet(restoreCTEDefAttrs(predicates.flatMap(_.references), attrMapping)) ++
+          AttributeSet(restoreCTEDefAttrs(retainedProjectAttrs, attrMapping))
 
         cteMap.update(ref.cteId, (cteDef, precedence, newPredicates, newAttributes))
         plan.subqueriesAll.foreach(s => gatherPredicatesAndAttributes(s, cteMap))
