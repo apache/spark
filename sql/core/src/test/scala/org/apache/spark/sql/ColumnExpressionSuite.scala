@@ -3611,11 +3611,14 @@ class ColumnExpressionSuite extends SharedSparkSession {
       Seq((Period.ofMonths(-1), BigDecimal(0.5))).toDF("i", "n").select($"i" * $"n"),
       Row(Period.ofMonths(-1)))
 
-    val e = intercept[SparkException] {
-      Seq((Period.ofYears(9999), Long.MinValue)).toDF("i", "n").select($"n" * $"i").collect()
-    }.getCause
-    assert(e.isInstanceOf[ArithmeticException])
-    assert(e.getMessage.contains("overflow"))
+    checkError(
+      exception = intercept[SparkArithmeticException] {
+        Seq((Period.ofYears(9999), Long.MinValue)).toDF("i", "n").select($"n" * $"i").collect()
+      },
+      condition = "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION",
+      parameters = Map("functionName" -> "`try_multiply`"),
+      context = ExpectedContext(
+        fragment = "times", callSitePattern = getCurrentClassCallSitePattern))
   }
 
   test("SPARK-34850: multiply day-time interval by numeric") {
@@ -3645,11 +3648,14 @@ class ColumnExpressionSuite extends SharedSparkSession {
         .toDF("i", "n").select($"i" * $"n"),
       Row(Duration.of(-1, ChronoUnit.MICROS)))
 
-    val e = intercept[SparkException] {
-      Seq((Duration.ofDays(9999), Long.MinValue)).toDF("i", "n").select($"n" * $"i").collect()
-    }.getCause
-    assert(e.isInstanceOf[ArithmeticException])
-    assert(e.getMessage.contains("overflow"))
+    checkError(
+      exception = intercept[SparkArithmeticException] {
+        Seq((Duration.ofDays(9999), Long.MinValue)).toDF("i", "n").select($"n" * $"i").collect()
+      },
+      condition = "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION",
+      parameters = Map("functionName" -> "`try_multiply`"),
+      context = ExpectedContext(
+        fragment = "times", callSitePattern = getCurrentClassCallSitePattern))
   }
 
   test("SPARK-34868: divide year-month interval by numeric") {
