@@ -680,6 +680,9 @@ case class InMemoryRelation(
 
   override def innerChildren: Seq[SparkPlan] = Seq(cachedPlan)
 
+  // Every relation reading this cache shares `cachedPlan`.
+  override protected def printInnerChildrenOnce: Boolean = true
+
   override def doCanonicalize(): logical.LogicalPlan =
     withOutput(output.map(QueryPlan.normalizeExpressions(_, output)))
 

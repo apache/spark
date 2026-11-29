@@ -118,6 +118,15 @@ case class FakeLeafPlan(child: LogicalPlan)
   override def output: Seq[Attribute] = child.output
 }
 
+// A leaf whose inner plan may be shared by other leaves, like a relation reading a cached plan.
+case class SharedInnerPlanLeaf(name: String, inner: LogicalPlan)
+  extends org.apache.spark.sql.catalyst.plans.logical.LeafNode {
+  override def output: Seq[Attribute] = Nil
+  override def innerChildren: Seq[LogicalPlan] = Seq(inner)
+  override protected def printInnerChildrenOnce: Boolean = true
+  override protected def stringArgs: Iterator[Any] = Iterator(name)
+}
+
 case class FakeCurryingProduct(x: Expression)(val y: Int)
 
 case class ConcurrentTreeNode(barrier: CyclicBarrier, computeCount: AtomicInteger)
@@ -1041,6 +1050,31 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
       assert(planString.endsWith(" more characters"))
       assert(planString.length <= SQLConf.get.maxPlanStringLength)
     }
+  }
+
+  test("SPARK-59204: treeString shows an inner child shared by several nodes in full once") {
+    val sharedLeaf = JsonTestTreeNode("shared")
+    val shared = Distinct(sharedLeaf)
+    val first = SharedInnerPlanLeaf("a", shared)
+    val second = SharedInnerPlanLeaf("b", shared)
+    val plan = Union(first, second)
+    assert(plan.treeString ==
+      """Union false, false
+        |:- SharedInnerPlanLeaf a
+        |:     +- Distinct
+        |:        +- JsonTestTreeNode shared
+        |+- SharedInnerPlanLeaf b
+        |      +- Distinct (already shown above)
+        |""".stripMargin)
+    // Each tree string shows the shared inner child in full again.
+    assert(plan.treeString == plan.treeString)
+
+    // The numbering follows the lines of the tree string.
+    assert(plan.numberedTreeString.split("\n").length === 6)
+    Seq(plan, first, shared, sharedLeaf, second, shared).zipWithIndex.foreach {
+      case (node, number) => assert(plan(number) eq node, s"node number $number")
+    }
+    assert(plan(6) === null)
   }
 
   test("treeString limit at zero") {
