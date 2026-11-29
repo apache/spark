@@ -271,16 +271,24 @@ class MicroBatchExecution(
           metadata, SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS).map(_.toBoolean)
       }
     }.getOrElse(streamConf.getConf(SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS))
-    val planWithDedupKeys = if (keepBothAsOfJoinUsingColumns) {
+    // Only a streaming deduplication or Distinct takes the keys of its state from the columns of
+    // its input, so only they can store a key column that is given back: the other stateful
+    // operators read the columns that the analysis resolved. The restore neither adds nor
+    // removes one of them, so a query without one skips the restore.
+    def hasStreamingDedup: Boolean = analyzedPlan.exists {
+      case d: Deduplicate => d.isStreaming
+      case d: DeduplicateWithinWatermark => d.isStreaming
+      case d: Distinct => d.isStreaming
+      case _ => false
+    }
+    val planWithDedupKeys = if (keepBothAsOfJoinUsingColumns && hasStreamingDedup) {
       AsOfJoin.keepBothUsingColumns(analyzedPlan) match {
         case Right(restored) =>
-          // Only a streaming deduplication or Distinct takes the keys of its state from the
-          // columns of its input, so only they can store a key column that is given back: the
-          // other stateful operators read the columns that the analysis resolved. Their keys
-          // are found with every join restored, as only there do they hold the columns given
-          // back. Then only the joins that give back one of those columns, and the joins above
-          // them, are restored. Every other join, and every other query, keeps its plan, so
-          // that a cached static side of it still reads the cache.
+          // The keys of those operators are found with every join restored, as only there do
+          // they hold the columns given back. Then only the joins that give back one of those
+          // columns, the joins above them, and the joins that share with them a Project hiding
+          // keys named through their DataFrames are restored. Every other join, and every other
+          // query, keeps its plan, so that a cached static side of it still reads the cache.
           val givenBack = AsOfJoin.keyColumnsGivenBack(analyzedPlan)
           val stateKeys = if (givenBack.isEmpty) {
             AttributeSet.empty

@@ -2850,9 +2850,13 @@ object AsOfJoin extends PredicateHelper {
    * Like `keepBothUsingColumns(plan)`, but gives both key columns back only to the joins that
    * give back one of `keyColumns`, as [[keyColumnsGivenBack]] finds them, and to the joins above
    * those, whose Project with one column per name would otherwise drop the columns given back
-   * below it. Every other join keeps its Project with one column per name and its mark, so a
-   * cache entry built from its DataFrame still matches it. The checks that keep the plan as it
-   * is still look at every join of the plan.
+   * below it. It also gives both key columns back to a join whose hidden right key is dropped by
+   * the same Project as a key of a restored join, such as the Project the analyzer puts above one
+   * filter that names hidden right keys of two joins through their DataFrames, since that
+   * Project is removed only when all of its joins are restored; a cache entry built from the
+   * DataFrame of such a join then no longer matches it either. Every other join keeps its Project
+   * with one column per name and its mark, so a cache entry built from its DataFrame still
+   * matches it. The checks that keep the plan as it is still look at every join of the plan.
    */
   def keepBothUsingColumns(
       plan: LogicalPlan,

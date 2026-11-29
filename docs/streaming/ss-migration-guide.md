@@ -74,10 +74,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   the DataFrame. The key columns reach the stateful step only up to the first step with its own
   column list, such as `select`, `withColumn`, `drop`, `withColumnRenamed`, `toDF`, `selectExpr`
   or a regular join on column names. A stream-stream join above the join can still store its rows
-  with one key column. When one batch join on column names in the query is under a union,
-  `INTERSECT`, `EXCEPT` or CTE, no join in the query gets both key columns back. In these cases an
-  existing query whose state holds the key columns of the join fails to restart with a state
-  schema error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, set
+  with one key column. When two steps above the join, one above the other, each name a key of the
+  right side through the right DataFrame, such as two filters on `quotes("sym")` where `quotes` is
+  the right DataFrame, or one on `quotes("sym")` and one above it on `quotes("ex")`, the join still
+  keeps one column for the key that the upper step names. When one batch join on column names in
+  the query is under a union, `INTERSECT`, `EXCEPT` or CTE, no join in the query gets both key
+  columns back. In these cases an existing query whose state holds the key columns of the join
+  fails to restart with a state schema error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To
+  recover, set
   `spark.sql.legacy.asOfJoin.keepBothUsingColumns` to `true` before building the query, or use a
   new checkpoint location. The config is read when the DataFrame is built. A new query also
   records the value it starts with in its checkpoint, and when that value is `true`, the query

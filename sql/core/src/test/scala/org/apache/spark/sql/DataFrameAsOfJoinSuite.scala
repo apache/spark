@@ -581,6 +581,26 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
   private def markedJoins(plan: LogicalPlan): Seq[AsOfJoin] =
     plan.collect { case j: AsOfJoin if j.fromDataFrameUsingColumns => j }
 
+  // The join on column names of `plan` whose key of the right side is `key`.
+  private def markedJoinOn(plan: LogicalPlan, key: String): AsOfJoin =
+    markedJoins(plan).find(j => rightKeysOf(j).map(_.name).toSet == Set(key)).get
+
+  // The Project that the analyzer put above the filter at the top of `plan` to drop `keys`
+  // again. Fails if it does not drop each of them, or if another Project of the plan drops one,
+  // since then that Project, not this one, hides the key.
+  private def keyHidingProject(plan: LogicalPlan, keys: AttributeSet): Project = {
+    def drops(p: Project, k: Attribute): Boolean =
+      p.child.outputSet.contains(k) && !p.outputSet.contains(k)
+    val hiding = plan match {
+      case p @ Project(_, _: Filter) => p
+      case other => fail(s"The plan has no Project above its filter:\n${other.treeString}")
+    }
+    assert(keys.nonEmpty && keys.forall(drops(hiding, _)), plan.treeString)
+    assert(plan.collect { case p: Project if keys.exists(drops(p, _)) => p }
+      .forall(_ eq hiding), plan.treeString)
+    hiding
+  }
+
   // A filter or a join condition above a join on column names that names the hidden key of the
   // right side through its DataFrame, as Spark 4.3 code wrote it, since the name alone was
   // ambiguous there. The analyzer adds the key to the Project with one column per name and
@@ -632,6 +652,103 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
         assert(restore(selectPlan).output == selectPlan.output)
         assert(restore(selectPlan).collectFirst { case f: Filter => f }.get.output.length ==
           legacy.columns.length)
+      }
+    }
+  }
+
+  // One filter above two joins on column names, side by side, names the hidden key of the
+  // right side of each join through its DataFrame. The analyzer then puts one Project above the
+  // filter that drops both keys, and keepBothUsingColumns removes it only when both joins are
+  // restored. Fails if keepBothUsingColumns with the key of one join leaves the other join, or
+  // that Project, in the plan, or if the plan output or rows change.
+  gridTest("usingColumns, keepBothUsingColumns restores the joins that share a key-hiding " +
+      "Project")(asOfConfs) { case (singlePass, sortMerge, ansi) =>
+    withAsOfConf(singlePass, sortMerge, ansi) {
+      val trades = Seq((5, "A", 1), (7, "B", 2)).toDF("ts", "sym", "qty")
+        .asInstanceOf[classic.DataFrame]
+      val quotes = Seq((2, "A", 100), (6, "B", 200)).toDF("ts", "sym", "bid")
+        .asInstanceOf[classic.DataFrame]
+      val orders = Seq((5, "X", 1), (7, "Y", 2)).toDF("ots", "ex", "n")
+        .asInstanceOf[classic.DataFrame]
+      val venues = Seq((1, "X", 7), (3, "Y", 8)).toDF("vts", "ex", "fee")
+        .asInstanceOf[classic.DataFrame]
+      val bySym = usingJoin(trades, quotes, Seq("sym"), "left")
+      val byEx = orders.joinAsOf(
+        venues, orders.col("ots"), venues.col("vts"), usingColumns = Seq("ex"),
+        joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
+      val shared = scala.util.Try {
+        bySym.crossJoin(byEx).where(quotes.col("sym") =!= "Z" && venues.col("ex") =!= "Z")
+      }
+      // The single-pass analyzer may not accept these references yet.
+      assert(shared.isSuccess || singlePass, shared)
+      shared.foreach { df =>
+        val plan = df.queryExecution.analyzed
+        val symJoin = markedJoinOn(plan, "sym")
+        val exJoin = markedJoinOn(plan, "ex")
+        val keys = rightKeysOf(symJoin) ++ rightKeysOf(exJoin)
+        val hiding = keyHidingProject(plan, keys)
+        assert(AsOfJoin.keyColumnsGivenBack(plan) == keys)
+        val restored = AsOfJoin.keepBothUsingColumns(plan, rightKeysOf(symJoin))
+          .fold(reason => fail(reason), identity)
+        // Both joins are restored and the Project above the filter is gone: the only Project
+        // left above the filter keeps the output of the DataFrame.
+        assert(markedJoins(restored).isEmpty, restored.treeString)
+        assert(!restored.exists(_ eq hiding), restored.treeString)
+        val filter = restored.collectFirst { case f: Filter => f }.get
+        assert(keys.subsetOf(filter.outputSet))
+        assert(restored.collect { case p: Project if p.exists(_ eq filter) => p }.length == 1,
+          restored.treeString)
+        assert(restored.output == plan.output)
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+          assert(sortedRows(classic.Dataset.ofRows(spark, restored)) == sortedRows(df))
+        }
+      }
+    }
+  }
+
+  // A filter above two chained joins on column names names the hidden key of the right side of
+  // the lower join through its DataFrame. The analyzer adds the key to the Projects with one
+  // column per name and puts a Project above the filter that drops it again, which reaches the
+  // lower join through the upper one. Fails if keepBothUsingColumns does not find that key, or
+  // does not restore both joins and remove that Project, so that the filter misses a column of
+  // the legacy flag output.
+  gridTest("usingColumns, keepBothUsingColumns gives back the hidden key of a lower chained " +
+      "join")(asOfConfs) { case (singlePass, sortMerge, ansi) =>
+    withAsOfConf(singlePass, sortMerge, ansi) {
+      val trades = Seq((5, "A", "X", 1), (7, "B", "Y", 2)).toDF("ts", "sym", "ex", "qty")
+        .asInstanceOf[classic.DataFrame]
+      val quotes = Seq((2, "A", 100), (6, "B", 200)).toDF("ts", "sym", "bid")
+        .asInstanceOf[classic.DataFrame]
+      val venues = Seq((1, "X", 7), (3, "Y", 8)).toDF("vts", "ex", "fee")
+        .asInstanceOf[classic.DataFrame]
+      def chain(): classic.DataFrame = {
+        val first = usingJoin(trades, quotes, Seq("sym"), "left")
+        first.joinAsOf(
+          venues, first.col("qty"), venues.col("vts"), usingColumns = Seq("ex"),
+          joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
+      }
+      val legacy = withSQLConf(
+          SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true") {
+        chain()
+      }
+      val filtered = scala.util.Try(chain().where(quotes.col("sym") =!= "Z"))
+      // The single-pass analyzer may not accept this reference yet.
+      assert(filtered.isSuccess || singlePass, filtered)
+      filtered.foreach { df =>
+        val plan = df.queryExecution.analyzed
+        val lowerKey = rightKeysOf(markedJoinOn(plan, "sym"))
+        val hiding = keyHidingProject(plan, lowerKey)
+        assert(lowerKey.subsetOf(AsOfJoin.keyColumnsGivenBack(plan)))
+        val restored = AsOfJoin.keepBothUsingColumns(plan, lowerKey)
+          .fold(reason => fail(reason), identity)
+        assert(markedJoins(restored).isEmpty, restored.treeString)
+        assert(!restored.exists(_ eq hiding), restored.treeString)
+        val filter = restored.collectFirst { case f: Filter => f }.get
+        assert(DataTypeUtils.fromAttributes(filter.output) == legacy.schema)
+        assert(restored.output == plan.output)
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+          assert(sortedRows(classic.Dataset.ofRows(spark, restored)) == sortedRows(df))
+        }
       }
     }
   }
