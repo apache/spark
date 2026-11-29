@@ -82,8 +82,8 @@ object RowSetUtils {
   private final val KIND_DOUBLE = 6
   private final val KIND_STRING = 7
   private final val KIND_BINARY = 8
-  // Fallback for types with no fixed-width Thrift column representation (CHAR, VARCHAR,
-  // non-default-collation strings, geospatial types, etc.), rendered with `toHiveString`.
+  // Fallback for every type `kindOf` does not match exactly (CHAR, VARCHAR, collated strings,
+  // geospatial, decimal, datetime, complex types, etc.), rendered by `toHiveString` as strings.
   private final val KIND_HIVE_STRING = 9
 
   // Boxed singletons for null-cell filler values, so that a run of nulls in a column doesn't
