@@ -172,10 +172,6 @@ object RowSetUtils {
         val v = row.get(col)
         val value = if (v == null) {
           // BitSet bits already default to false; only touch a bit when it needs to become true.
-          // `set(idx, false)` on an untouched BitSet is a cheap no-op, but once any bit in the same
-          // word has been set, `set(idx, false)` degrades to a clear() that also rescans backward
-          // for the new highest in-use word, so unconditionally calling it on every non-null cell
-          // can turn into O(rowSize) work per call for columns that do contain nulls.
           nulls(col).set(rowIndex)
           defaultVals(col)
         } else {
