@@ -1421,7 +1421,8 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
         proto.PythonUDF
           .newBuilder()
           .setEvalType(evalType)
-          .setOutputType(DataTypeProtoConverter.toConnectProtoType(IntegerType)))
+          .setOutputType(DataTypeProtoConverter.toConnectProtoType(IntegerType))
+          .setPythonVer(IntegratedUDFTestUtils.pythonVer))
       .addArguments(proto.Expression.newBuilder().setLiteral(toLiteralProto(1)))
       .build()
 
@@ -1513,6 +1514,20 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
         assert(
           plannedEvalType(PythonEvalType.SQL_ARROW_BATCHED_UDF, sessionHolder) ===
             PythonEvalType.SQL_ARROW_BATCHED_UDF)
+      }
+    }
+  }
+
+  test("SPARK-60241: Arrow-optimized Python UDF is left alone with an invalid worker env") {
+    assume(IntegratedUDFTestUtils.shouldTestPythonUDFs)
+    withPythonModules("pyarrow" -> notInstalled("pyarrow")) { _ =>
+      // A reserved name, which only fails the launch of the worker, with its own error.
+      withSQLConf("spark.pythonWorkerEnv.SPARK_SPARK60241" -> "1") {
+        val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+        assert(
+          plannedEvalType(PythonEvalType.SQL_ARROW_BATCHED_UDF, sessionHolder) ===
+            PythonEvalType.SQL_ARROW_BATCHED_UDF)
+        assert(sessionHolder.arrowOptimizationChecks.isEmpty)
       }
     }
   }

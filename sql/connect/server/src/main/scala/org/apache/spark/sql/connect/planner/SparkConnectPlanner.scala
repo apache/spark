@@ -32,7 +32,7 @@ import io.grpc.stub.StreamObserver
 
 import org.apache.spark.{SparkClassNotFoundException, SparkEnv, SparkException}
 import org.apache.spark.annotation.{DeveloperApi, Since}
-import org.apache.spark.api.python.{PythonEvalType, PythonUtils, SimplePythonFunction}
+import org.apache.spark.api.python.{PythonEvalType, SimplePythonFunction}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.{CheckpointCommand, CreateResourceProfileCommand, ExecutePlanResponse, SqlCommand, StreamingForeachFunction, StreamingQueryCommand, StreamingQueryCommandResult, StreamingQueryInstanceId, StreamingQueryManagerCommand, StreamingQueryManagerCommandResult, WriteStreamOperationStart, WriteStreamOperationStartResult}
 import org.apache.spark.connect.proto.ExecutePlanResponse.SqlCommandResult
@@ -40,7 +40,7 @@ import org.apache.spark.connect.proto.Parse.ParseFormat
 import org.apache.spark.connect.proto.StreamingQueryManagerCommandResult.StreamingQueryInstance
 import org.apache.spark.connect.proto.WriteStreamOperationStart.TriggerCase
 import org.apache.spark.internal.{Logging, LogKeys}
-import org.apache.spark.internal.LogKeys.{DATAFRAME_ID, PYTHON_EXEC, REASON, SESSION_ID}
+import org.apache.spark.internal.LogKeys.{DATAFRAME_ID, PYTHON_EXEC, SESSION_ID}
 import org.apache.spark.resource.{ExecutorResourceRequest, ResourceProfile, TaskResourceProfile, TaskResourceRequest}
 import org.apache.spark.sql.{AnalysisException, Column, Encoders, ForeachWriter, Row}
 import org.apache.spark.sql.catalyst.{expressions, AliasIdentifier, FunctionIdentifier, InternalRow, QueryPlanningTracker}
@@ -74,7 +74,7 @@ import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.execution.command.{CreateViewCommand, ExternalCommandExecutor}
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
 import org.apache.spark.sql.execution.datasources.v2.python.UserDefinedPythonDataSource
-import org.apache.spark.sql.execution.python.{PythonWorkerEnvironment, UserDefinedPythonFunction, UserDefinedPythonTableFunction}
+import org.apache.spark.sql.execution.python.{ArrowOptimizationCheckRunner, PythonWorkerEnvironment, UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.execution.python.streaming.PythonForeachWriter
 import org.apache.spark.sql.execution.stat.StatFunctions
 import org.apache.spark.sql.execution.streaming.operators.stateful.flatmapgroupswithstate.GroupStateImpl.groupStateTimeoutFromString
@@ -2417,7 +2417,7 @@ class SparkConnectPlanner(
         .forall { envVars =>
           sessionHolder.arrowOptimizationChecks.computeIfAbsent(
             (pythonExec, envVars, requirePandas),
-            _ => canRunArrowOptimization(pythonExec, envVars, requirePandas))
+            _ => canRunArrowOptimization(pythonExec, function, requirePandas))
         }
       if (canRunArrow) evalType else PythonEvalType.SQL_BATCHED_UDF
     } else {
@@ -2427,19 +2427,17 @@ class SparkConnectPlanner(
 
   private def canRunArrowOptimization(
       pythonExec: String,
-      envVars: Map[String, String],
+      function: SimplePythonFunction,
       requirePandas: Boolean): Boolean = {
+    // The check needs only how the UDF's Python is launched, not the UDF itself.
+    val check = function.copy(
+      command = Seq.empty,
+      pythonExec = pythonExec,
+      broadcastVars = java.util.Collections.emptyList(),
+      accumulator = null)
     try {
-      PythonUtils.checkArrowOptimization(pythonExec, envVars, requirePandas) match {
-        case Some(reason) =>
-          logWarning(log"Arrow optimization failed to enable because the server-side Python " +
-            log"does not have the required packages installed. " +
-            log"Falling back to non-Arrow-optimized UDFs. " +
-            log"(session ${MDC(SESSION_ID, sessionId)}, Python ${MDC(PYTHON_EXEC, pythonExec)}: " +
-            log"${MDC(REASON, reason)})")
-          false
-        case None => true
-      }
+      // The session whose conf gave the executable and environment launches the check.
+      session.withActive(new ArrowOptimizationCheckRunner(check, requirePandas).runInPython())
     } catch {
       case NonFatal(e) =>
         logWarning(

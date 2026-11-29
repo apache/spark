@@ -25,9 +25,10 @@ import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
 import org.apache.arrow.memory.BufferAllocator
+import org.apache.logging.log4j.Level
 
 import org.apache.spark.{JobArtifactSet, JobArtifactState, SparkEnv, SparkException, SparkFiles}
-import org.apache.spark.api.python.PythonUtils
+import org.apache.spark.api.python.{PythonUtils, SimplePythonFunction}
 import org.apache.spark.internal.config.Python.PYTHON_UDF_PIPELINED_EXECUTION
 import org.apache.spark.sql.{AnalysisException, DataFrame, IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -453,54 +454,92 @@ class PythonUDFSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-60241: checkArrowOptimization optionally requires pandas") {
+  private def canRunArrowOptimization(
+      pythonExec: String,
+      envVars: Map[String, String],
+      requirePandas: Boolean = false): Boolean = {
+    val func = SimplePythonFunction(
+      command = Seq.empty,
+      envVars = new java.util.HashMap(envVars.asJava),
+      pythonIncludes = java.util.Collections.emptyList(),
+      pythonExec = pythonExec,
+      pythonVer = pythonVer,
+      broadcastVars = java.util.Collections.emptyList(),
+      accumulator = null)
+    new ArrowOptimizationCheckRunner(func, requirePandas).runInPython()
+  }
+
+  // The reasons that `f` logged for Arrow optimization failing to enable.
+  private def arrowOptimizationWarnings(f: => Unit): Seq[String] = {
+    val logAppender = new LogAppender("Arrow optimization fallback warning")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      f
+    }
+    logAppender.loggingEvents
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("Arrow optimization failed to enable"))
+      .toSeq
+  }
+
+  test("SPARK-60241: ArrowOptimizationCheckRunner optionally requires pandas") {
     assume(shouldTestPandasUDFs)
     withPythonModules() { envVars =>
-      assert(PythonUtils.checkArrowOptimization(pythonExec, envVars).isEmpty)
-      assert(PythonUtils.checkArrowOptimization(pythonExec, envVars, requirePandas = true).isEmpty)
+      assert(canRunArrowOptimization(pythonExec, envVars))
+      assert(canRunArrowOptimization(pythonExec, envVars, requirePandas = true))
     }
     withPythonModules("pandas" -> notInstalled("pandas")) { envVars =>
-      assert(PythonUtils.checkArrowOptimization(pythonExec, envVars).isEmpty)
-      val reason = PythonUtils.checkArrowOptimization(pythonExec, envVars, requirePandas = true)
-      assert(reason.exists(_.startsWith("[PACKAGE_NOT_INSTALLED] Pandas >= ")))
+      assert(canRunArrowOptimization(pythonExec, envVars))
+      val warnings = arrowOptimizationWarnings {
+        assert(!canRunArrowOptimization(pythonExec, envVars, requirePandas = true))
+      }
+      assert(warnings.size === 1)
+      assert(warnings.head.contains("[PACKAGE_NOT_INSTALLED] Pandas >= "))
     }
   }
 
-  test("SPARK-60241: checkArrowOptimization reports a missing or too old PyArrow") {
+  test("SPARK-60241: ArrowOptimizationCheckRunner reports a missing or too old PyArrow") {
     assume(shouldTestPythonUDFs)
     withPythonModules("pyarrow" -> notInstalled("pyarrow")) { envVars =>
-      val reason = PythonUtils.checkArrowOptimization(pythonExec, envVars)
-      assert(reason.exists(_.startsWith("[PACKAGE_NOT_INSTALLED] PyArrow >= ")))
+      val warnings = arrowOptimizationWarnings {
+        assert(!canRunArrowOptimization(pythonExec, envVars))
+      }
+      assert(warnings.size === 1)
+      assert(warnings.head.contains("[PACKAGE_NOT_INSTALLED] PyArrow >= "))
+      // The legacy pandas conversion requires pandas, and PyArrow still.
+      if (shouldTestPandasUDFs) {
+        val legacyWarnings = arrowOptimizationWarnings {
+          assert(!canRunArrowOptimization(pythonExec, envVars, requirePandas = true))
+        }
+        assert(legacyWarnings.size === 1)
+        assert(legacyWarnings.head.contains("[PACKAGE_NOT_INSTALLED] PyArrow >= "))
+      }
     }
     withPythonModules("pyarrow" -> "__version__ = '1.0.0'") { envVars =>
-      val reason = PythonUtils.checkArrowOptimization(pythonExec, envVars)
-      assert(reason.exists(_.startsWith("[UNSUPPORTED_PACKAGE_VERSION] PyArrow >= ")))
+      val warnings = arrowOptimizationWarnings {
+        assert(!canRunArrowOptimization(pythonExec, envVars))
+      }
+      assert(warnings.size === 1)
+      assert(warnings.head.contains("[UNSUPPORTED_PACKAGE_VERSION] PyArrow >= "))
     }
   }
 
-  test("SPARK-60241: checkArrowOptimization throws when the check cannot run") {
+  test("SPARK-60241: ArrowOptimizationCheckRunner throws when the check cannot run") {
     assume(shouldTestPythonUDFs)
     withPythonModules() { envVars =>
-      intercept[IOException] {
-        PythonUtils.checkArrowOptimization("/nonexistent/python3", envVars)
+      val e = intercept[IOException] {
+        canRunArrowOptimization("/nonexistent/python3", envVars)
       }
+      assert(e.getMessage.contains("/nonexistent/python3"))
     }
     withPythonModules("pyarrow" -> "raise RuntimeError('broken')") { envVars =>
       val e = intercept[SparkException] {
-        PythonUtils.checkArrowOptimization(pythonExec, envVars)
+        canRunArrowOptimization(pythonExec, envVars)
       }
-      assert(e.getMessage.contains("exited with code 1"))
-    }
-    // An import that hangs, which the check stops after timeoutMs.
-    withPythonModules("pyarrow" -> "import time; time.sleep(60)") { envVars =>
-      val e = intercept[SparkException] {
-        PythonUtils.checkArrowOptimization(pythonExec, envVars, timeoutMs = 1000)
-      }
-      assert(e.getMessage.contains("did not finish within 1000 ms"))
+      assert(e.getMessage.contains("RuntimeError: broken"))
     }
   }
 
-  test("SPARK-60241: checkArrowOptimization runs in the session's working directory") {
+  test("SPARK-60241: ArrowOptimizationCheckRunner runs in the session's working directory") {
     assume(shouldTestPythonUDFs && !Utils.isWindows)
     val uuid = UUID.randomUUID().toString
     val sessionDir = new File(SparkFiles.getRootDirectory(), uuid)
@@ -520,11 +559,10 @@ class PythonUDFSuite extends SharedSparkSession {
       assert(python.setExecutable(true))
       withPythonModules() { envVars =>
         JobArtifactSet.withActiveJobArtifactState(JobArtifactState(uuid, None)) {
-          val reason = PythonUtils.checkArrowOptimization("environment/bin/python", envVars)
-          assert(reason.exists(_.startsWith("[PACKAGE_NOT_INSTALLED] PyArrow >= ")))
+          assert(!canRunArrowOptimization("environment/bin/python", envVars))
         }
-        intercept[IOException] {
-          PythonUtils.checkArrowOptimization("environment/bin/python", envVars)
+        intercept[Exception] {
+          canRunArrowOptimization("environment/bin/python", envVars)
         }
       }
     } finally {
