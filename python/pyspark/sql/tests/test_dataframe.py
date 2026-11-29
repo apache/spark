@@ -33,7 +33,7 @@ from pyspark.errors import (
     PySparkValueError,
     QueryContextType,
 )
-from pyspark.sql import DataFrame, Row, functions, is_remote
+from pyspark.sql import DataFrame, Row, Window, functions, is_remote
 from pyspark.sql.functions import (
     array,
     col,
@@ -44,6 +44,7 @@ from pyspark.sql.functions import (
     struct,
     to_date,
 )
+from pyspark.sql.table_arg import TableArg
 from pyspark.sql.types import (
     IntegerType,
     LongType,
@@ -953,6 +954,19 @@ class DataFrameTestsMixin:
             self.assertEqual(3, buf.getvalue().count("long"))
             self.assertEqual(1, buf.getvalue().count("_1"))
             self.assertEqual(1, buf.getvalue().count("_2"))
+
+    def test_window_and_table_arg_accept_column_tuples(self):
+        df = self.spark.createDataFrame([(1, 3), (1, 1), (2, 2)], ["g", "v"])
+        for spec in (
+            Window.partitionBy(("g",)).orderBy(("v",)),
+            Window.orderBy(("v",)).partitionBy(("g",)),
+        ):
+            result = df.select("g", "v", functions.row_number().over(spec).alias("rn"))
+            self.assertEqual(
+                result.orderBy("g", "v").collect(),
+                [Row(g=1, v=1, rn=1), Row(g=1, v=3, rn=2), Row(g=2, v=2, rn=1)],
+            )
+        self.assertIsInstance(df.asTable().partitionBy(("g",)).orderBy(("v",)), TableArg)
 
     def test_join_without_on(self):
         df1 = self.spark.range(1).toDF("a")

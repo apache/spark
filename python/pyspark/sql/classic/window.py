@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 import sys
-from typing import TYPE_CHECKING, Iterable, Sequence, Tuple, Union, cast
+from typing import TYPE_CHECKING, Sequence, Tuple, Union, cast
 
 from pyspark.sql.utils import get_active_spark_context
 from pyspark.sql.window import (
@@ -39,10 +39,12 @@ def _to_java_cols(
 ) -> "JavaObject":
     from pyspark.sql.classic.column import _to_java_column, _to_seq
 
-    if len(cols) == 1 and isinstance(cols[0], list):
-        cols = cols[0]  # type: ignore[assignment]
+    if len(cols) == 1 and isinstance(cols[0], Sequence) and not isinstance(cols[0], str):
+        columns = cols[0]
+    else:
+        columns = cast(Sequence["ColumnOrName"], cols)
     sc = get_active_spark_context()
-    return _to_seq(sc, cast(Iterable["ColumnOrName"], cols), _to_java_column)
+    return _to_seq(sc, columns, _to_java_column)
 
 
 class Window(ParentWindow):
