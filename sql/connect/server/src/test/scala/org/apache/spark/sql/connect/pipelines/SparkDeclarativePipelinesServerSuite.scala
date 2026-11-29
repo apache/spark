@@ -81,9 +81,11 @@ class SparkDeclarativePipelinesServerSuite
 
       try {
         sendPlan(buildSqlCommandPlan(s"USE spark_catalog.$callerDatabase"))
-        checkMissingDatabase(proto.PipelineCommand.CreateDataflowGraph.newBuilder()
-          .setDefaultCatalog(catalogName)
-          .build())
+        checkMissingDatabase(
+          proto.PipelineCommand.CreateDataflowGraph
+            .newBuilder()
+            .setDefaultCatalog(catalogName)
+            .build())
         val caller = getDefaultSessionHolder.session
         caller.withActive {
           assert(caller.catalog.currentCatalog() == "spark_catalog")
@@ -97,10 +99,12 @@ class SparkDeclarativePipelinesServerSuite
           checkMissingDatabase(command.build())
         }
 
-        val result = sendPlan(buildCreateDataflowGraphPlan(
-          proto.PipelineCommand.CreateDataflowGraph.newBuilder()
-            .setDefaultCatalog("spark_catalog")
-            .build()))
+        val result = sendPlan(
+          buildCreateDataflowGraphPlan(
+            proto.PipelineCommand.CreateDataflowGraph
+              .newBuilder()
+              .setDefaultCatalog("spark_catalog")
+              .build()))
         val graphId =
           result.getPipelineCommandResult.getCreateDataflowGraphResult.getDataflowGraphId
         val graph = getDefaultSessionHolder.dataflowGraphRegistry.getDataflowGraphOrThrow(graphId)
