@@ -476,8 +476,10 @@ object FunctionRegistry {
     expression[Expm1]("expm1"),
     expressionBuilder("floor", FloorExpressionBuilder),
     expression[Factorial]("factorial"),
+    expression[Gcd]("gcd"),
     expression[Hex]("hex"),
     expression[Hypot]("hypot"),
+    expression[Lcm]("lcm"),
     expression[Logarithm]("log"),
     expression[Log10]("log10"),
     expression[Log1p]("log1p"),
@@ -515,6 +517,8 @@ object FunctionRegistry {
     expression[TryMod]("try_mod"),
     expression[TrySubtract]("try_subtract"),
     expression[TryMultiply]("try_multiply"),
+    expression[TryAbs]("try_abs"),
+    expression[TryNegative]("try_negative"),
     expression[Unhex]("unhex")
   )
 
