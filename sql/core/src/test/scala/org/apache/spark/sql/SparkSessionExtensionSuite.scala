@@ -825,6 +825,11 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     }
     // One warning per class, not one per default-list occurrence.
     assert(warnings.size === 1)
+    // Every class listed in both configs is warned about, not just the first.
+    val shared = Seq(classOf[MyExtensions], classOf[MyExtensions2])
+    val sharedWarnings = withExtensionLists(shared, shared)(_ => ())
+    assert(shared.map(c => sharedWarnings.count(_.contains(c.getCanonicalName + " "))) ===
+      Seq(1, 1))
   }
 
   test("SPARK-61843: spark.sql.extensions shows only the user list") {
@@ -846,14 +851,19 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     val sc = new SparkContext(new SparkConf().setMaster("local[1]").setAppName("test")
       .set(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key, classOf[MyExtensions].getCanonicalName)
       .set(key, ext.getCanonicalName))
-    val session = SparkSession.builder().getOrCreate()
     try {
-      assert(session.sparkContext eq sc)
-      assert(session.sessionState.analyzer.extendedResolutionRules.contains(MyRule(session)))
-      assert(session.conf.getOption(key) === Some(ext.getCanonicalName))
-      assert(session.sql(s"SET $key").collect() === Array(Row(key, ext.getCanonicalName)))
+      val session = SparkSession.builder().getOrCreate()
+      try {
+        assert(session.sparkContext eq sc)
+        assert(session.sessionState.analyzer.extendedResolutionRules.contains(MyRule(session)))
+        assert(session.conf.getOption(key) === Some(ext.getCanonicalName))
+        assert(session.sql(s"SET $key").collect() === Array(Row(key, ext.getCanonicalName)))
+      } finally {
+        stop(session)
+      }
     } finally {
-      stop(session)
+      // Also stops the context if the session could not be created.
+      sc.stop()
     }
   }
 
