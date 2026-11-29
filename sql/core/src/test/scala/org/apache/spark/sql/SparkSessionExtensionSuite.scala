@@ -21,7 +21,9 @@ import java.util.{Locale, UUID}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.Future
 
-import org.apache.spark.{MapOutputStatistics, TaskContext}
+import org.apache.logging.log4j.Level
+
+import org.apache.spark.{MapOutputStatistics, SparkConf, SparkContext, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
@@ -769,27 +771,15 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
   test("SPARK-60483: a shared extension is applied last-win with user-list repeats kept") {
     // The shared extension must run only at its user-list positions; plain concatenation,
     // first-win, and whole-list distinct all give a different rule order here.
-    val appender = new LogAppender("SPARK-60483 dedup warning")
-    withLogAppender(appender) {
-      val session = SparkSession.builder()
-        .master("local[1]")
-        .config(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key, classOf[MyExtensions].getCanonicalName)
-        .config(SPARK_SESSION_EXTENSIONS.key, Seq(
-          classOf[MyExtensions].getCanonicalName,
-          classOf[MyExtensions2].getCanonicalName,
-          classOf[MyExtensions].getCanonicalName).mkString(","))
-        .getOrCreate()
-      try {
-        val rules = session.sessionState.analyzer.extendedResolutionRules
-        assert(rules.filter(r => r == MyRule(session) || r == MyRule2(session)) ===
-          Seq(MyRule(session), MyRule2(session), MyRule(session)))
-      } finally {
-        stop(session)
-      }
+    val warnings = withExtensionLists(
+        Seq(classOf[MyExtensions]),
+        Seq(classOf[MyExtensions], classOf[MyExtensions2], classOf[MyExtensions])) { session =>
+      val rules = session.sessionState.analyzer.extendedResolutionRules
+      assert(rules.filter(r => r == MyRule(session) || r == MyRule2(session)) ===
+        Seq(MyRule(session), MyRule2(session), MyRule(session)))
     }
-    val messages = appender.loggingEvents.map(_.getMessage.getFormattedMessage)
-    assert(messages.exists(m => m.contains(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key) &&
-      m.contains(s"appears in ${SPARK_SESSION_EXTENSIONS.key}.")))
+    // One warning per class, not one per user-list occurrence.
+    assert(warnings.size === 1)
   }
 
   /**
@@ -811,7 +801,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       val session = builder.getOrCreate()
       try f(session) finally stop(session)
     }
-    appender.loggingEvents.map(_.getMessage.getFormattedMessage)
+    appender.loggingEvents.filter(_.getLevel == Level.WARN).map(_.getMessage.getFormattedMessage)
       .filter(m => m.contains(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key) &&
         m.contains(s"appears in ${SPARK_SESSION_EXTENSIONS.key}.")).toSeq
   }
@@ -838,7 +828,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
   }
 
   test("SPARK-61843: spark.sql.extensions shows only the user list") {
-    // SET is parsed by SparkSqlParser, so use an extension that injects no parser.
+    // SET is parsed by SparkSqlParser, so use an extension whose parser, if any, delegates to it.
     val ext = classOf[MyExtensions2Duplicate]
     val key = SPARK_SESSION_EXTENSIONS.key
     withExtensionLists(Seq(ext)) { session =>
@@ -850,6 +840,20 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     withExtensionLists(Seq(ext), Seq(ext)) { session =>
       assert(session.conf.getOption(key) === Some(ext.getCanonicalName))
       assert(session.sql(s"SET $key").collect() === Array(Row(key, ext.getCanonicalName)))
+    }
+    // Both lists on the SparkConf that creates the SparkContext, as spark-defaults.conf and
+    // --conf do, so a combined list written back into that conf would show up here.
+    val sc = new SparkContext(new SparkConf().setMaster("local[1]").setAppName("test")
+      .set(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key, classOf[MyExtensions].getCanonicalName)
+      .set(key, ext.getCanonicalName))
+    val session = SparkSession.builder().getOrCreate()
+    try {
+      assert(session.sparkContext eq sc)
+      assert(session.sessionState.analyzer.extendedResolutionRules.contains(MyRule(session)))
+      assert(session.conf.getOption(key) === Some(ext.getCanonicalName))
+      assert(session.sql(s"SET $key").collect() === Array(Row(key, ext.getCanonicalName)))
+    } finally {
+      stop(session)
     }
   }
 
