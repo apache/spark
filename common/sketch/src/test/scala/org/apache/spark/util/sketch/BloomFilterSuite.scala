@@ -233,7 +233,8 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   }
 
   test("V3 maps a 64-bit value below the number of bits as the unsigned product does") {
-    // Up to the largest bit array, which needs all 64 bits of the product.
+    // Up to the largest bit array, 64 * Int.MaxValue bits. From 2^32 bits on, the bit count
+    // takes more than 32 bits, so reduce needs the high half of the full 64-by-64-bit product.
     val bitSizes = Seq(64L, 448L, 1L << 32, (1L << 32) + 64, 64L * Int.MaxValue)
     val r = new Random(37)
     val values = Seq(0L, 1L, -1L, Long.MinValue, Long.MaxValue) ++ Seq.fill(1000)(r.nextLong())
