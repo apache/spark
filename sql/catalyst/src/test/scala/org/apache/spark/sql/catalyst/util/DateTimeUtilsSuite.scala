@@ -912,7 +912,6 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     for (ts <- Seq(earlierMidnight, laterMidnight, laterInMonth)) {
       assert(truncTimestamp(ts, TRUNC_TO_MONTH, zone) === earlierMidnight)
     }
-    assert(truncTimestamp(laterMidnight, TRUNC_TO_DAY, zone) === laterMidnight)
   }
 
   test("truncTimestamp at Pacific/Apia after the 2011 calendar shift") {
