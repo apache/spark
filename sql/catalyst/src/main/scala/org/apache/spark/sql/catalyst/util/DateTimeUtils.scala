@@ -678,7 +678,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
         val candidateSec = Math.floorDiv(candidate, MICROS_PER_SECOND)
         val candidateOffsetSec =
           rules.getOffset(Instant.ofEpochSecond(candidateSec)).getTotalSeconds.toLong
-        // Date-level truncation uses the earlier occurrence of an ambiguous midnight.
+        // Week and coarser units use the earlier occurrence of an ambiguous midnight.
         if (candidateOffsetSec != originalOffsetSec ||
             (level >= TRUNC_TO_WEEK && rules.getValidOffsets(
               LocalDate.ofEpochDay(truncatedLocal / MICROS_PER_DAY).atStartOfDay()).size() > 1)) {
