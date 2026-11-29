@@ -51,7 +51,7 @@ import org.apache.spark.sql.connector.catalog.TruncatableTable
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.distributions.Distribution
 import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
-import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, FormattedMode, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar._
 import org.apache.spark.sql.execution.command.CommandUtils
@@ -1893,6 +1893,31 @@ class CachedTableSuite extends SharedSparkSession
           }
         }
       }
+    }
+  }
+
+  test("SPARK-59204: plan strings show a cached plan read more than once in full once") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+      // Each cache reads the previous one twice, so without sharing the cached plans the plan
+      // string of the last one would repeat the first cached plan exponentially often.
+      val numCaches = 5
+      var df = spark.range(10).toDF("id").cache()
+      df.count()
+      (2 to numCaches).foreach { _ =>
+        df = df.union(df.select($"id" + 1)).cache()
+        df.count()
+      }
+
+      val lines = df.queryExecution.executedPlan.treeString.split("\n").toSeq
+      val numCachedPlanReads = lines.count(_.contains("InMemoryRelation"))
+      val repeatedReads = lines.indices.filter(lines(_).endsWith("(already shown above)"))
+      assert(repeatedReads.nonEmpty)
+      // A cached plan that is not shown in full is replaced by one line under its relation.
+      repeatedReads.foreach(i => assert(lines(i - 1).contains("InMemoryRelation"), lines(i)))
+      assert(numCachedPlanReads - repeatedReads.size === numCaches)
+
+      val formatted = df.queryExecution.explainString(FormattedMode).split("\n").toSeq
+      assert(formatted.count(_.endsWith("(already shown above)")) === repeatedReads.size)
     }
   }
 
