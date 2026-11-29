@@ -34,6 +34,7 @@ private[sql] case class LogicalWriteInfoImpl(
     options: CaseInsensitiveStringMap,
     override val rowIdSchema: Optional[StructType] = Optional.empty[StructType],
     override val metadataSchema: Optional[StructType] = Optional.empty[StructType],
+    override val columnUpdateSchema: Optional[StructType] = Optional.empty[StructType],
     isStreaming: Boolean = false)
   extends LogicalWriteInfo
 
@@ -43,12 +44,14 @@ object LogicalWriteInfoImpl {
       schema: StructType,
       options: CaseInsensitiveStringMap,
       rowIdSchema: Option[StructType],
-      metadataSchema: Option[StructType]): LogicalWriteInfoImpl = {
+      metadataSchema: Option[StructType],
+      columnUpdateSchema: Option[StructType]): LogicalWriteInfoImpl = {
     LogicalWriteInfoImpl(
       queryId,
       schema,
       options,
       rowIdSchema.toJava,
-      metadataSchema.toJava)
+      metadataSchema.toJava,
+      columnUpdateSchema.toJava)
   }
 }
