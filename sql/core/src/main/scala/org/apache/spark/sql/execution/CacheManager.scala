@@ -385,10 +385,29 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   def recacheByPlan(spark: SparkSession, plan: LogicalPlan): Unit = {
     val normalized = QueryExecution.normalize(spark, plan)
-    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+    val matches = matchesAcrossReadModes(normalized)
+    val matchesEntry = matches { (entryPlan, target) =>
       existsWithSubqueries(entryPlan)(_.sameResult(target))
     }
-    recacheByCondition(spark, cd => matches(cd.plan))
+    val matchesRelation = matches { (relation, target) => relation.sameResult(target) }
+    val refreshedIndexes =
+      Collections.newSetFromMap(new IdentityHashMap[FileIndex, java.lang.Boolean])
+    recacheByCondition(spark, cd => {
+      val matched = matchesEntry(cd.plan)
+      if (matched) {
+        (cd.plan +: subqueryPlans(cd.plan)).foreach(_.foreach {
+          case lr: LogicalRelation => lr.relation match {
+            // The cache can retain a different index from the freshly resolved table.
+            case fs: HadoopFsRelation
+                if matchesRelation(lr) && refreshedIndexes.add(fs.location) =>
+              fs.location.refresh()
+            case _ =>
+          }
+          case _ =>
+        })
+      }
+      matched
+    })
   }
 
   /**
