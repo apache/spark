@@ -48,10 +48,13 @@ import org.apache.spark.sql.internal.SQLConf
  *                               repartition shuffles in the plan.
  * @param requiredDistribution The root required distribution we should ensure. This value is used
  *                             in AQE in case we change final stage output partitioning.
+ * @param pushDownShuffleThroughUnionEnabled Whether this AQE preparation enables union shuffle
+ *                                           push-down, requiring records of elided user layouts.
  */
 case class EnsureRequirements(
     optimizeOutRepartition: Boolean = true,
-    requiredDistribution: Option[Distribution] = None)
+    requiredDistribution: Option[Distribution] = None,
+    pushDownShuffleThroughUnionEnabled: Boolean = false)
   extends Rule[SparkPlan] {
 
   /**
@@ -322,7 +325,9 @@ case class EnsureRequirements(
         }
 
         child match {
-          case s: ShuffleExchangeExec =>
+          // A CTE-reuse shuffle is immutable: don't rewrite its partitioning in place,
+          // wrap it in a new shuffle so the shared exchange stays canonically equal.
+          case s: ShuffleExchangeExec if !s.isCreatedForSubplanReuse =>
             s.copy(outputPartitioning = newPartitioning)
           case gpe: GroupPartitionsExec =>
             // Strip every grouping this rule inserted (they can stack on a re-run): a
@@ -339,7 +344,9 @@ case class EnsureRequirements(
    * when no child can serve, and then they all take a shuffle.
    *
    * Find out the shuffle spec that gives better parallelism. A child with no `ShuffleExchangeLike`
-   * node comes first, and the largest number of partitions decides among those.
+   * node comes first, and the largest number of partitions decides among those. A child that is a
+   * CTE reuse shuffle (`isCreatedForSubplanReuse`) ranks like one with no exchange, since it
+   * cannot be re-partitioned in place.
    *
    * NOTE: this is not optimal for the case when there are more than 2 children. Consider:
    *   (10, 10, 11)
@@ -352,61 +359,89 @@ case class EnsureRequirements(
   private def pickCoPartitionTarget(
       children: Seq[SparkPlan],
       specs: Seq[Option[ShuffleSpec]]): Option[CoPartitionTarget] = {
-    // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
-    // during shuffle. To achieve a good trade-off between parallelism and shuffle cost, we only
-    // consider the minimum parallelism iff ALL children need to be re-shuffled.
+    // A member of a child serves as the layout when it can create a partitioning, and either Spark
+    // can evaluate that partitioning or no child has to be shuffled onto it: every other
+    // co-partitioned child pairs with it as it stands, which evaluates nothing. One that cannot
+    // serve does not keep its child from being re-shuffled, so it counts towards neither the
+    // parallelism guard nor the ranking below.
     //
-    // A child needs to be re-shuffled iff either of the following is true:
-    //   1. It can't create partitioning by itself, i.e., `canCreatePartitioning` returns false
-    //      (as for the case of `RangePartitioning`), therefore it needs to be re-shuffled
-    //      according to another child's shuffle spec.
-    //   2. It already has `ShuffleExchangeLike`, so we can re-use existing shuffle without
-    //      introducing extra shuffle.
-    //
-    // On the other hand, in scenarios such as:
-    //   HashPartitioning(5) <-> HashPartitioning(6)
-    // while `spark.sql.shuffle.partitions` is 10, we'll only re-shuffle the left side and make it
-    // HashPartitioning(6).
-    val shouldConsiderMinParallelism = children.zip(specs).forall { case (child, spec) =>
-      spec.forall(!_.canCreatePartitioning) || child.isInstanceOf[ShuffleExchangeLike]
-    }
-    // Choose all the children whose spec can be used to shuffle other children, each with the
-    // members that can serve as the layout. Any other member would build a partitioning its own
-    // child is not laid out on, or is turned away by a co-partition key requirement to avoid skew.
-    // It does not count towards the ranking below either.
-    val candidateSpecs = children.zip(specs).flatMap {
-      case (child, Some(spec)) if !shouldConsiderMinParallelism ||
-          child.outputPartitioning.numPartitions >= conf.defaultNumShufflePartitions =>
-        val members = spec.flatten.filter(_.canCreatePartitioning)
-        if (members.nonEmpty) Some(child -> members) else None
-      case _ => None
-    }
-    // Rank on two things at once. A child with no `ShuffleExchangeLike` node comes first, since
-    // keeping it costs nothing. For instance, if we have:
-    //   A: (No_Exchange, 100) <---> B: (Exchange, 120)
-    // it's better to pick A and change B to (Exchange, 100) instead of picking B and insert a
-    // new shuffle for A. Then the best parallelism decides, and for a collection that is the best
-    // any serving member offers, since a collection has no count of its own.
-    //
-    // What the winner contributes is its members, the alternatives the layout is picked from below.
-    // Empty when no child can serve as the layout.
-    val bestMembers: Seq[LeafShuffleSpec] = candidateSpecs.maxByOption { case (child, members) =>
-      (!child.isInstanceOf[ShuffleExchangeLike], members.map(_.numPartitions).max)
-    }.toSeq.flatMap(_._2)
-
     // A `ShuffleSpecCollection` answers `isCompatibleWith` if *any* of its members does, so the
     // winner alone does not say which member the sides agreed on. The projection pushed into a
     // paired child and the partitioning built for a re-shuffled child both have to come from one
     // member, otherwise the sides end up grouped on different keys, or on a key set the child does
     // not even have. So what is picked here is the pairing, not a member per side.
     //
-    // Per member of the winner, the member each child pairs with it, in child order.
+    // Per child, each member of its spec with the member each child pairs with it, in child order.
+    // The pairing compares partition keys, so it is worked out when first asked for, and once: for
+    // a member that cannot be evaluated by `canServe`, and for the winner's members below.
     val childMembers: Seq[Seq[LeafShuffleSpec]] = specs.map(_.toSeq.flatMap(_.flatten))
-    val pairings: Seq[(LeafShuffleSpec, Seq[Option[LeafShuffleSpec]])] = bestMembers.map { member =>
-      member -> childMembers.map(_.find(member.isCompatibleWith))
+    final class Pairing(val member: LeafShuffleSpec, index: Int) {
+      lazy val paired: Seq[Option[LeafShuffleSpec]] =
+        childMembers.map(_.find(member.isCompatibleWith))
+      // `canEvaluatePartitioning` first: it is kept by the spec, while the pairing compares keys.
+      lazy val canServe: Boolean =
+        member.canCreatePartitioning && (member.canEvaluatePartitioning ||
+          paired.zip(specs).zipWithIndex.forall { case ((pairedMember, spec), j) =>
+            j == index || spec.isEmpty || pairedMember.isDefined
+          })
     }
+    val pairings: Seq[Seq[Pairing]] = childMembers.zipWithIndex.map { case (members, index) =>
+      members.map(new Pairing(_, index))
+    }
+    // Whether the child's own shuffle can be re-partitioned in place, so that re-shuffling it adds
+    // no shuffle. A CTE reuse shuffle cannot: `shuffleToCoPartition` wraps it in a new shuffle to
+    // keep the shared exchange canonically equal, so keeping its layout is as free as keeping that
+    // of a child with no exchange, which is how the AQE plan ranks the same CTE reference.
+    def hasReshufflableExchange(child: SparkPlan): Boolean = child match {
+      case s: ShuffleExchangeLike => !s.isCreatedForSubplanReuse
+      case _ => false
+    }
+    // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
+    // during shuffle. To achieve a good trade-off between parallelism and shuffle cost, we only
+    // consider the minimum parallelism iff ALL children need to be re-shuffled.
+    //
+    // A child needs to be re-shuffled iff either of the following is true:
+    //   1. It can't create partitioning by itself, i.e., no member of its spec can serve as the
+    //      layout (`canServe` above, as for the case of `RangePartitioning`), therefore it needs
+    //      to be re-shuffled according to another child's shuffle spec.
+    //   2. It already has `ShuffleExchangeLike`, so we can re-use existing shuffle without
+    //      introducing extra shuffle. A CTE reuse shuffle is the exception: re-shuffling it adds
+    //      a shuffle on top (see `hasReshufflableExchange`).
+    //
+    // On the other hand, in scenarios such as:
+    //   HashPartitioning(5) <-> HashPartitioning(6)
+    // while `spark.sql.shuffle.partitions` is 10, we'll only re-shuffle the left side and make it
+    // HashPartitioning(6).
+    val shouldConsiderMinParallelism = children.zip(pairings).forall { case (child, members) =>
+      !members.exists(_.canServe) || hasReshufflableExchange(child)
+    }
+    // Choose all the children whose spec can be used to shuffle other children, each with the
+    // members that can serve as the layout. Any other member would build a partitioning its own
+    // child is not laid out on, or is turned away by a co-partition key requirement to avoid skew,
+    // or cannot place the rows of a child shuffled onto it.
+    val candidateSpecs = children.zip(pairings).flatMap {
+      case (child, childPairings) if !shouldConsiderMinParallelism ||
+          child.outputPartitioning.numPartitions >= conf.defaultNumShufflePartitions =>
+        val members = childPairings.filter(_.canServe)
+        if (members.nonEmpty) Some(child -> members) else None
+      case _ => None
+    }
+    // Rank on two things at once. A child with no `ShuffleExchangeLike` node comes first, since
+    // keeping it costs nothing, and so does a child that is a CTE reuse shuffle, which cannot be
+    // re-shuffled without adding a shuffle. For instance, if we have:
+    //   A: (No_Exchange, 100) <---> B: (Exchange, 120)
+    // it's better to pick A and change B to (Exchange, 100) instead of picking B and insert a
+    // new shuffle for A. Then the best parallelism decides, and for a collection that is the best
+    // any serving member offers, since a collection has no count of its own.
+    //
+    // What the winner contributes is its members, the alternatives the layout is picked from below,
+    // each with the member every child pairs with it. Empty when no child can serve as the layout.
+    val bestPairings: Seq[Pairing] = candidateSpecs.maxByOption { case (child, members) =>
+      (!hasReshufflableExchange(child), members.map(_.member.numPartitions).max)
+    }.toSeq.flatMap(_._2)
+
     // Which children the winner reaches at all, over all of its serving members.
-    val reached: Seq[Boolean] = pairings.map(_._2).transpose.map(_.exists(_.isDefined))
+    val reached: Seq[Boolean] = bestPairings.map(_.paired).transpose.map(_.exists(_.isDefined))
     // The member picked has to pair with every child the winner reaches. A child it does not
     // reach, and a child that is not in the decision, are shuffled whichever member wins, so
     // neither asks for anything here. None surviving means there is no layout to align them on, so
@@ -414,14 +449,14 @@ case class EnsureRequirements(
     // two the member that reported the match serves both, and no operator has three today.
     //
     // Ranked by parallelism, preferring the finest.
-    pairings
-      .filter { case (_, paired) =>
-        paired.zip(reached).forall { case (pairedMember, isReached) =>
+    bestPairings
+      .filter { pairing =>
+        pairing.paired.zip(reached).forall { case (pairedMember, isReached) =>
           pairedMember.isDefined || !isReached
         }
       }
-      .maxByOption { case (member, _) => member.numPartitions }
-      .map { case (member, paired) => CoPartitionTarget(member, paired) }
+      .maxByOption(_.member.numPartitions)
+      .map(pairing => CoPartitionTarget(pairing.member, pairing.paired))
   }
 
   private def hasKeyedPartitioning(p: Partitioning): Boolean = p match {
@@ -1447,15 +1482,10 @@ case class EnsureRequirements(
       case operator @ ShuffleExchangeExec(upper: HashPartitioning, child, shuffleOrigin, _, _)
           if optimizeOutRepartition &&
             (shuffleOrigin == REPARTITION_BY_COL || shuffleOrigin == REPARTITION_BY_NUM) =>
-        def hasSemanticEqualPartitioning(partitioning: Partitioning): Boolean = {
-          partitioning match {
-            case lower: HashPartitioning if upper.semanticEquals(lower) => true
-            case lower: PartitioningCollection =>
-              lower.partitionings.exists(hasSemanticEqualPartitioning)
-            case _ => false
+        if (PartitioningOrigin.matchesHashLayout(child.outputPartitioning, upper)) {
+          if (pushDownShuffleThroughUnionEnabled) {
+            PartitioningOrigin.record(child, upper, shuffleOrigin)
           }
-        }
-        if (hasSemanticEqualPartitioning(child.outputPartitioning)) {
           child
         } else {
           operator
