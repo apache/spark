@@ -1295,13 +1295,29 @@ object SQLConf {
         "the whole residual join condition, such as r >= l - 10 for a backward join. The " +
         "bound has the right sort key first, which must be a column, then >= or > for a " +
         "backward join or <= or < for a forward join, then the left sort key, alone or plus " +
-        "or minus a constant. Other joins, and joins on STRUCT, ARRAY, TIME, nanosecond " +
-        "timestamp or user-defined type keys, buffer each right-side group and scan the " +
-        "buffer again for every left row.")
+        "or minus a constant. A nearest join reads the right side once if it allows exact " +
+        "matches and has no tolerance and no residual join condition. Other joins, and joins " +
+        "on STRUCT, ARRAY, TIME, nanosecond timestamp or user-defined type keys, buffer each " +
+        "right-side group and scan the buffer again for every left row.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
+
+  val LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS =
+    buildConf("spark.sql.legacy.asOfJoin.keepBothUsingColumns")
+      .internal()
+      .doc("When true, a batch DataFrame AS-OF join on column names keeps the key column of " +
+        "both sides, as before Spark 4.4, instead of one column per name. It affects DataFrame " +
+        "joins only, and is read when the DataFrame is built. A streaming query keeps the value " +
+        "it starts with in its checkpoint, and a checkpoint written before this config reads " +
+        "true. When that value is true, the query start gives a batch join built without the " +
+        "config both key columns back where a deduplication keeps them, but it never changes a " +
+        "DataFrame that is already built.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION =
     buildConf("spark.sql.requireAllClusterKeysForCoPartition")
@@ -1908,7 +1924,7 @@ object SQLConf {
   val SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR =
     buildConf("spark.sql.subexpressionElimination.skipForShortcutExpr")
       .internal()
-      .doc("When true, shortcut eliminate subexpression with `AND`, `OR`. " +
+      .doc("When true, shortcut eliminate subexpression with `AND`, `OR`, `IN`. " +
         "The subexpression may not need to eval even if it appears more than once. " +
         "e.g., `if(or(a, and(b, b)))`, the expression `b` would be skipped if `a` is true.")
       .version("3.5.0")
@@ -7777,6 +7793,52 @@ object SQLConf {
         "names that differ only in casing (e.g., COLNAME and colname become the same). This is" +
         "the legacy behavior. When false, column name casing is preserved correctly.")
       .version("4.2.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val REPLACE_CTE_REF_WITH_CTE_REUSE =
+    buildConf("spark.sql.cteReuse.enabled")
+      .internal()
+      .doc("When true, a CTE definition marked forceSkipInline whose body the lowered plan of a " +
+        "batch query holds two or more copies of is sealed for reuse: its references become " +
+        "CTEReuseRelation nodes, planned as CTEReuseExchange. With " +
+        "AQE on, the body is materialized once, through a single inner AdaptiveSparkPlanExec " +
+        "that every reference reads; when a shared body cannot be planned adaptively, the " +
+        "whole query runs without AQE. With AQE off, the copies are deduplicated by exchange " +
+        "reuse, which is best effort: a miss is only detected, and logged or, under " +
+        "spark.sql.cteReuse.failOnMissWithoutAQE, thrown. Such a definition can also pin its " +
+        "partitioning. An ordinary retained or user MATERIALIZED CTE, like a forceSkipInline " +
+        "CTE whose body the plan holds only one copy of, keeps its plain lowering, unless its " +
+        "deterministic body equals the body of such a sealed CTE, or the body of such a sealed " +
+        "CTE that does not pin its partitioning only selects it and the plan also reads it " +
+        "elsewhere: it is then sealed with it and shares its single materialization. When " +
+        "sealing these CTEs would leave one of them not sharing the materialization of a CTE " +
+        "sealed on its own, the query is lowered again with every CTE sealed on its own kept " +
+        "sealed, and only when one of them still does not share it does every such CTE of the " +
+        "query keep its plain repartition. A CTE with a copy inside the recursive term of a " +
+        "recursive CTE is never sealed, so the rewrites that term gets before every iteration " +
+        "reach every copy; its copies elsewhere in the query are then deduplicated only by " +
+        "exchange reuse. A CTE read inside the anchor of a recursive CTE is still sealed, " +
+        "but the anchor runs in query executions of its own, so its copy there does not share " +
+        "the query's materialization of that CTE. A " +
+        "forceSkipInline CTE that pins a hash partitioning is repartitioned on its pin even " +
+        "when it is not sealed. When false, forceSkipInline definitions are lowered like any " +
+        "other retained CTE.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
+  val FAIL_ON_CTE_REUSE_WITHOUT_AQE =
+    buildConf("spark.sql.cteReuse.failOnMissWithoutAQE")
+      .internal()
+      .doc("When true, throw an error if guaranteed CTE shuffle reuse fails with AQE off, i.e. " +
+        "two or more shuffles carrying the same cteId in their LOCAL_SHUFFLE_FOR_CTE origin " +
+        "survive after ReuseExchangeAndSubquery (they were not deduplicated into a " +
+        "ReusedExchangeExec). When false, only log the plan and the cteIds. The default is " +
+        "false, in tests too; suites that check guaranteed reuse turn it on.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
