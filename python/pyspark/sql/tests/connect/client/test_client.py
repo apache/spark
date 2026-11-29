@@ -1112,21 +1112,35 @@ class SparkConnectClientTestCase(unittest.TestCase):
                     raise TestException("unavailable", grpc.StatusCode.UNAVAILABLE)
                 return super().AnalyzePlan(req, metadata, timeout=timeout)
 
+        # A 100 ms backoff between the attempts, so the duration must include it.
         client = self._analyze_client(
             FlakyMock,
-            retry_policy=dict(max_retries=1, initial_backoff=1, jitter=0, max_backoff=1),
+            retry_policy=dict(max_retries=1, initial_backoff=100, jitter=0, max_backoff=100),
         )
         with (
             self._fake_clock() as self.advance,
+            # Only makes the backoff sleep on the fake clock; the retry logic is unchanged.
+            # `Retrying` otherwise sleeps through the `time.sleep` bound when retries.py is
+            # imported, which does not move the fake clock.
+            mock.patch.object(
+                client,
+                "_retrying",
+                lambda: Retrying(
+                    client._retry_policies,
+                    sleep=self.advance,
+                    max_retry_exception_elapsed_time=client._max_retry_exception_elapsed_time,
+                ),
+            ),
             # No user frames, so the expected message does not depend on how the test runs.
             mock.patch.object(SparkConnectClient, "_retrieve_stack_frames", return_value=[]),
             self._info_logging() as records,
         ):
             client._analyze("schema", plan=proto.Plan())
         self.assertEqual(FlakyMock.attempts, 2)
+        # Two attempts of 250 ms and a 100 ms backoff.
         self.assertEqual(
             [r.getMessage() for r in records],
-            ["AnalyzePlan(schema) took 500 ms, triggered by unknown call site"],
+            ["AnalyzePlan(schema) took 600 ms, triggered by unknown call site"],
         )
 
     def test_analyze_logs_unknown_call_site(self):
@@ -1215,8 +1229,9 @@ class SparkConnectClientTestCase(unittest.TestCase):
         )
 
     def test_analyze_call_site_unknown_on_standard_library_thread(self):
-        # When every frame before PySpark is standard-library code, e.g. on a thread started
-        # by the client, no user code triggered the call.
+        # When every frame before PySpark is standard-library code, e.g. on a thread started by the
+        # client, the record has no user frame to name and says `unknown call site`, even when
+        # PySpark runs a user callback, such as a streaming query listener, on that thread.
         client = self._analyze_client()
         with self._user_code_in_this_file(), self._info_logging() as records:
             thread = threading.Thread(
@@ -1313,6 +1328,23 @@ class SparkConnectClientTestCase(unittest.TestCase):
         self.assertTrue(core._is_non_user_source("<decorator-gen-17>"))
         self.assertTrue(core._is_non_user_source("<frozen runpy>"))
         self.assertFalse(core._is_non_user_source("<stdin>"))
+
+    def test_every_stdlib_dir_is_checked(self):
+        # `_python_install_dirs` lists both the loaded and the configured standard library
+        # directory, which differ when one goes through a symlink, so each must be consulted.
+        real = os.path.join(os.sep, "fake-python", "real", "lib", "python3")
+        link = os.path.join(os.sep, "fake-python", "link", "lib", "python3")
+        with mock.patch.object(
+            core,
+            "_python_install_dirs",
+            # Replace the real directories with a fake layout; only path strings are compared.
+            return_value=((os.path.join(real, ""), os.path.join(link, "")), ()),
+        ):
+            is_non_user = core._is_non_user_source
+            self.assertTrue(is_non_user(os.path.join(real, "functools.py")))
+            self.assertTrue(is_non_user(os.path.join(link, "functools.py")))
+            self.assertFalse(is_non_user(os.path.join(link, "site-packages", "mylib", "a.py")))
+            self.assertFalse(is_non_user(os.path.join(os.sep, "app", "my_job.py")))
 
     def test_package_dir_with_other_name_in_stdlib_is_user_code(self):
         # Some layouts configure a package directory inside the standard library directory
