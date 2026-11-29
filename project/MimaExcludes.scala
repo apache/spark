@@ -37,7 +37,11 @@ object MimaExcludes {
   lazy val v50excludes: Seq[Problem => Boolean] = v45excludes
 
   // Exclude rules for 4.5.x from 4.4.0 (add 4.5-specific filters below as needed).
-  lazy val v45excludes: Seq[Problem => Boolean] = v44excludes
+  lazy val v45excludes: Seq[Problem => Boolean] = v44excludes ++ Seq(
+    // [SPARK-60775][SQL][PYTHON] Add SparkSession.getOrCreateDataFrame
+    ProblemFilters.exclude[ReversedMissingMethodProblem](
+      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame")
+  )
 
   // Exclude rules for 4.4.x from 4.3.0 (add 4.4-specific filters below as needed).
   lazy val v44excludes: Seq[Problem => Boolean] = v43excludes ++ Seq(
@@ -56,6 +60,9 @@ object MimaExcludes {
       "org.apache.spark.ml.regression.DecisionTreeRegressionModel.predictVariance"),
     // BIN BY DataFrame API.
     ProblemFilters.exclude[ReversedMissingMethodProblem]("org.apache.spark.sql.Dataset.binBy"),
+    // [SPARK-58111] Scan and write schema narrowing for column-level UPDATE in DSv2
+    ProblemFilters.exclude[ReversedMissingMethodProblem](
+      "org.apache.spark.sql.connector.write.RowLevelOperationInfo.updatedColumns"),
     // [SPARK-58645][SQL] Add recursive mode to variant explode table-valued functions
     ProblemFilters.exclude[ReversedMissingMethodProblem](
       "org.apache.spark.sql.TableValuedFunction.variant_explode"),
