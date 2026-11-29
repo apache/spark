@@ -2,183 +2,183 @@
 parsing large select expressions
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 parsing large select:                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-1 select expressions                                  1              2           1          0.0      927427.0       1.0X
-100 select expressions                                3              4           1          0.0     3203544.0       0.3X
-2500 select expressions                              67             67           1          0.0    66700270.0       0.0X
+1 select expressions                                  1              1           0          0.0      887839.0       1.0X
+100 select expressions                                3              4           1          0.0     3230694.0       0.3X
+2500 select expressions                              67             68           2          0.0    66660895.0       0.0X
 
 
 ================================================================================================
 optimize large select expressions
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 optimize large select:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-100 columns                                           3              5           2          0.0     3292881.0       1.0X
-1000 columns                                         19             21           3          0.0    18506836.0       0.2X
-10000 columns                                       169            198          25          0.0   168631092.0       0.0X
+100 columns                                           3              4           1          0.0     3234256.0       1.0X
+1000 columns                                         18             19           1          0.0    17643473.0       0.2X
+10000 columns                                       163            172          12          0.0   163356275.0       0.0X
 
 
 ================================================================================================
 optimize large union
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 optimize large union:                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-100 columns                                           5              6           2          0.0     4564949.0       1.0X
-1000 columns                                        112            124          14          0.0   112026763.0       0.0X
-10000 columns                                     11812          12213         568          0.0 11811887713.0       0.0X
+100 columns                                           4              4           1          0.0     3639775.0       1.0X
+1000 columns                                         20             22           4          0.0    20072487.0       0.2X
+10000 columns                                       397            454          43          0.0   396786393.0       0.0X
 
 
 ================================================================================================
 optimize large cube
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 optimize large cube:                      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-100 columns                                          13             15           3          0.0    12999761.0       1.0X
-1000 columns                                        169            207          48          0.0   168529112.0       0.1X
-10000 columns                                      9267           9306          55          0.0  9266916114.0       0.0X
+100 columns                                          12             13           2          0.0    11583473.0       1.0X
+1000 columns                                         96             99           3          0.0    95642152.0       0.1X
+10000 columns                                      1103           1119          21          0.0  1103467234.0       0.0X
 
 
 ================================================================================================
 many column field read and write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 many column field r/w:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-1 cols x 100000 rows (read in-mem)                   20             27           6          5.0         198.5       1.0X
-1 cols x 100000 rows (exec in-mem)                   19             24           5          5.4         185.6       1.1X
-1 cols x 100000 rows (read parquet)                  34             44           9          3.0         337.9       0.6X
-1 cols x 100000 rows (write parquet)                101            116          13          1.0        1009.1       0.2X
-100 cols x 1000 rows (read in-mem)                   15             19           4          6.7         148.7       1.3X
-100 cols x 1000 rows (exec in-mem)                   17             24           6          5.9         169.6       1.2X
-100 cols x 1000 rows (read parquet)                  29             37           8          3.5         289.8       0.7X
-100 cols x 1000 rows (write parquet)                 92            105           9          1.1         923.7       0.2X
-2500 cols x 40 rows (read in-mem)                   238            288          69          0.4        2376.9       0.1X
-2500 cols x 40 rows (exec in-mem)                   266            356          91          0.4        2663.1       0.1X
-2500 cols x 40 rows (read parquet)                  310            315           4          0.3        3102.9       0.1X
-2500 cols x 40 rows (write parquet)                 324            384          86          0.3        3241.2       0.1X
+1 cols x 100000 rows (read in-mem)                   16             24           7          6.2         162.0       1.0X
+1 cols x 100000 rows (exec in-mem)                   16             22           6          6.1         163.9       1.0X
+1 cols x 100000 rows (read parquet)                  32             40           9          3.1         317.7       0.5X
+1 cols x 100000 rows (write parquet)                110            125          14          0.9        1104.2       0.1X
+100 cols x 1000 rows (read in-mem)                   14             19           5          7.4         135.2       1.2X
+100 cols x 1000 rows (exec in-mem)                   16             21           6          6.3         159.0       1.0X
+100 cols x 1000 rows (read parquet)                  28             36          10          3.6         281.5       0.6X
+100 cols x 1000 rows (write parquet)                108            118          14          0.9        1079.8       0.1X
+2500 cols x 40 rows (read in-mem)                   218            226          11          0.5        2177.4       0.1X
+2500 cols x 40 rows (exec in-mem)                   243            264          31          0.4        2426.0       0.1X
+2500 cols x 40 rows (read parquet)                  308            321          17          0.3        3081.0       0.1X
+2500 cols x 40 rows (write parquet)                 310            367          80          0.3        3104.8       0.1X
 
 
 ================================================================================================
 wide shallowly nested struct field read and write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 wide shallowly nested struct field r/w:   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-1 wide x 100000 rows (read in-mem)                   25             34           8          4.1         245.9       1.0X
-1 wide x 100000 rows (exec in-mem)                   26             35           7          3.8         262.1       0.9X
-1 wide x 100000 rows (read parquet)                  26             34           7          3.8         264.2       0.9X
-1 wide x 100000 rows (write parquet)                104            114          10          1.0        1035.8       0.2X
-100 wide x 1000 rows (read in-mem)                   19             23           6          5.3         188.2       1.3X
-100 wide x 1000 rows (exec in-mem)                   21             27           5          4.7         213.1       1.2X
-100 wide x 1000 rows (read parquet)                  27             33           7          3.8         265.3       0.9X
-100 wide x 1000 rows (write parquet)                 99            107           8          1.0         988.9       0.2X
-2500 wide x 40 rows (read in-mem)                    25             28           5          4.1         245.6       1.0X
-2500 wide x 40 rows (exec in-mem)                    26             32           7          3.9         255.1       1.0X
-2500 wide x 40 rows (read parquet)                   70             80           7          1.4         703.8       0.3X
-2500 wide x 40 rows (write parquet)                 106            119           8          0.9        1058.2       0.2X
+1 wide x 100000 rows (read in-mem)                   23             31           8          4.4         226.6       1.0X
+1 wide x 100000 rows (exec in-mem)                   24             31           8          4.2         239.2       0.9X
+1 wide x 100000 rows (read parquet)                  26             33           8          3.9         259.6       0.9X
+1 wide x 100000 rows (write parquet)                115            127          15          0.9        1149.7       0.2X
+100 wide x 1000 rows (read in-mem)                   17             23           7          5.8         173.0       1.3X
+100 wide x 1000 rows (exec in-mem)                   19             25           7          5.4         186.6       1.2X
+100 wide x 1000 rows (read parquet)                  26             31           9          3.9         256.9       0.9X
+100 wide x 1000 rows (write parquet)                111            122          14          0.9        1110.2       0.2X
+2500 wide x 40 rows (read in-mem)                    24             32           9          4.2         237.5       1.0X
+2500 wide x 40 rows (exec in-mem)                    25             30           6          4.1         245.1       0.9X
+2500 wide x 40 rows (read parquet)                   69             76           8          1.5         685.3       0.3X
+2500 wide x 40 rows (write parquet)                 116            132          19          0.9        1159.2       0.2X
 
 
 ================================================================================================
 deeply nested struct field read and write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 deeply nested struct field r/w:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-1 deep x 100000 rows (read in-mem)                   18             22           6          5.4         184.9       1.0X
-1 deep x 100000 rows (exec in-mem)                   21             25           6          4.8         206.9       0.9X
-1 deep x 100000 rows (read parquet)                  22             27           7          4.6         216.0       0.9X
-1 deep x 100000 rows (write parquet)                 99            108           8          1.0         988.4       0.2X
-100 deep x 1000 rows (read in-mem)                   39             42           3          2.6         392.1       0.5X
-100 deep x 1000 rows (exec in-mem)                  442            445           3          0.2        4417.8       0.0X
-100 deep x 1000 rows (read parquet)                 457            461           3          0.2        4574.4       0.0X
-100 deep x 1000 rows (write parquet)                116            126          12          0.9        1161.6       0.2X
-250 deep x 400 rows (read in-mem)                   151            155           4          0.7        1508.4       0.1X
-250 deep x 400 rows (exec in-mem)                  2640           2649          13          0.0       26400.9       0.0X
-250 deep x 400 rows (read parquet)                 2684           2685           1          0.0       26843.2       0.0X
-250 deep x 400 rows (write parquet)                 228            237           7          0.4        2282.8       0.1X
+1 deep x 100000 rows (read in-mem)                   17             21           6          6.0         167.9       1.0X
+1 deep x 100000 rows (exec in-mem)                   19             24           7          5.2         192.9       0.9X
+1 deep x 100000 rows (read parquet)                  20             25           6          4.9         203.0       0.8X
+1 deep x 100000 rows (write parquet)                111            122          16          0.9        1106.8       0.2X
+100 deep x 1000 rows (read in-mem)                   38             47          13          2.6         380.6       0.4X
+100 deep x 1000 rows (exec in-mem)                  435            442           8          0.2        4348.1       0.0X
+100 deep x 1000 rows (read parquet)                 442            460          29          0.2        4424.3       0.0X
+100 deep x 1000 rows (write parquet)                131            144          17          0.8        1309.3       0.1X
+250 deep x 400 rows (read in-mem)                   149            163          19          0.7        1492.2       0.1X
+250 deep x 400 rows (exec in-mem)                  2613           2650          53          0.0       26125.9       0.0X
+250 deep x 400 rows (read parquet)                 2625           2630           7          0.0       26253.3       0.0X
+250 deep x 400 rows (write parquet)                 238            246           5          0.4        2382.2       0.1X
 
 
 ================================================================================================
 bushy struct field read and write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 bushy struct field r/w:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-1 x 1 deep x 100000 rows (read in-mem)                16             21           5          6.1         163.1       1.0X
-1 x 1 deep x 100000 rows (exec in-mem)                18             23           6          5.6         179.3       0.9X
-1 x 1 deep x 100000 rows (read parquet)               21             25           6          4.8         208.3       0.8X
-1 x 1 deep x 100000 rows (write parquet)              96            105          10          1.0         963.2       0.2X
-128 x 8 deep x 1000 rows (read in-mem)                16             21           5          6.1         162.9       1.0X
-128 x 8 deep x 1000 rows (exec in-mem)                17             21           5          6.0         165.4       1.0X
-128 x 8 deep x 1000 rows (read parquet)               24             28           5          4.2         239.4       0.7X
-128 x 8 deep x 1000 rows (write parquet)              93            101           9          1.1         926.0       0.2X
-1024 x 11 deep x 100 rows (read in-mem)               19             22           5          5.4         185.2       0.9X
-1024 x 11 deep x 100 rows (exec in-mem)               21             28           6          4.7         213.1       0.8X
-1024 x 11 deep x 100 rows (read parquet)              39             49           8          2.6         391.5       0.4X
-1024 x 11 deep x 100 rows (write parquet)            101            106           7          1.0        1008.8       0.2X
+1 x 1 deep x 100000 rows (read in-mem)                15             18           6          6.8         147.8       1.0X
+1 x 1 deep x 100000 rows (exec in-mem)                17             22           7          5.9         168.4       0.9X
+1 x 1 deep x 100000 rows (read parquet)               20             24           7          5.1         196.1       0.8X
+1 x 1 deep x 100000 rows (write parquet)             108            120          15          0.9        1080.0       0.1X
+128 x 8 deep x 1000 rows (read in-mem)                16             20           6          6.4         155.7       0.9X
+128 x 8 deep x 1000 rows (exec in-mem)                16             21           7          6.1         163.2       0.9X
+128 x 8 deep x 1000 rows (read parquet)               23             28           6          4.4         227.6       0.6X
+128 x 8 deep x 1000 rows (write parquet)             105            112          10          1.0        1051.3       0.1X
+1024 x 11 deep x 100 rows (read in-mem)               19             25           6          5.3         189.7       0.8X
+1024 x 11 deep x 100 rows (exec in-mem)               21             24           6          4.8         206.5       0.7X
+1024 x 11 deep x 100 rows (read parquet)              37             42           7          2.7         367.3       0.4X
+1024 x 11 deep x 100 rows (write parquet)            111            131          22          0.9        1114.4       0.1X
 
 
 ================================================================================================
 wide array field read and write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 wide array field r/w:                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-1 wide x 100000 rows (read in-mem)                   18             21           4          5.6         179.5       1.0X
-1 wide x 100000 rows (exec in-mem)                   21             25           5          4.8         207.5       0.9X
-1 wide x 100000 rows (read parquet)                  21             27           8          4.9         206.0       0.9X
-1 wide x 100000 rows (write parquet)                 99            104           8          1.0         988.0       0.2X
-100 wide x 1000 rows (read in-mem)                   13             16           4          7.6         131.1       1.4X
-100 wide x 1000 rows (exec in-mem)                   16             19           5          6.3         159.6       1.1X
-100 wide x 1000 rows (read parquet)                  21             24           6          4.8         210.4       0.9X
-100 wide x 1000 rows (write parquet)                 96            107          17          1.0         958.3       0.2X
-2500 wide x 40 rows (read in-mem)                    13             16           5          7.8         128.0       1.4X
-2500 wide x 40 rows (exec in-mem)                    14             17           5          6.9         144.7       1.2X
-2500 wide x 40 rows (read parquet)                   20             23           6          5.1         195.5       0.9X
-2500 wide x 40 rows (write parquet)                 109            115           7          0.9        1092.1       0.2X
+1 wide x 100000 rows (read in-mem)                   16             20           6          6.3         157.9       1.0X
+1 wide x 100000 rows (exec in-mem)                   18             22           6          5.5         181.1       0.9X
+1 wide x 100000 rows (read parquet)                  19             23           5          5.2         191.0       0.8X
+1 wide x 100000 rows (write parquet)                107            117          13          0.9        1072.1       0.1X
+100 wide x 1000 rows (read in-mem)                   12             15           4          8.2         121.8       1.3X
+100 wide x 1000 rows (exec in-mem)                   14             17           6          7.3         136.5       1.2X
+100 wide x 1000 rows (read parquet)                  19             21           6          5.4         185.4       0.9X
+100 wide x 1000 rows (write parquet)                103            110          12          1.0        1026.6       0.2X
+2500 wide x 40 rows (read in-mem)                    12             15           4          8.4         119.7       1.3X
+2500 wide x 40 rows (exec in-mem)                    14             16           4          7.4         135.6       1.2X
+2500 wide x 40 rows (read parquet)                   18             21           5          5.5         182.6       0.9X
+2500 wide x 40 rows (write parquet)                 103            114          18          1.0        1033.0       0.2X
 
 
 ================================================================================================
 wide map field read and write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 wide map field r/w:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-1 wide x 100000 rows (read in-mem)                   14             17           3          7.3         137.3       1.0X
-1 wide x 100000 rows (exec in-mem)                   17             22           5          5.8         173.2       0.8X
-1 wide x 100000 rows (read parquet)                  24             28           7          4.2         238.2       0.6X
-1 wide x 100000 rows (write parquet)                 93             98           6          1.1         933.7       0.1X
-100 wide x 1000 rows (read in-mem)                    8             10           2         11.8          84.8       1.6X
-100 wide x 1000 rows (exec in-mem)                   10             13           3          9.9         101.1       1.4X
-100 wide x 1000 rows (read parquet)                  22             28           7          4.6         215.3       0.6X
-100 wide x 1000 rows (write parquet)                 87             92           6          1.1         874.5       0.2X
-2500 wide x 40 rows (read in-mem)                    10             12           3          9.7         103.2       1.3X
-2500 wide x 40 rows (exec in-mem)                    12             14           3          8.4         119.4       1.1X
-2500 wide x 40 rows (read parquet)                   22             25           6          4.6         215.6       0.6X
-2500 wide x 40 rows (write parquet)                  89             93           6          1.1         886.2       0.2X
+1 wide x 100000 rows (read in-mem)                   12             14           3          8.1         123.5       1.0X
+1 wide x 100000 rows (exec in-mem)                   16             18           3          6.2         161.4       0.8X
+1 wide x 100000 rows (read parquet)                  22             27           7          4.5         224.3       0.6X
+1 wide x 100000 rows (write parquet)                102            112          15          1.0        1021.1       0.1X
+100 wide x 1000 rows (read in-mem)                    8             10           3         13.0          77.2       1.6X
+100 wide x 1000 rows (exec in-mem)                   11             12           3          9.5         105.3       1.2X
+100 wide x 1000 rows (read parquet)                  21             25           7          4.7         214.3       0.6X
+100 wide x 1000 rows (write parquet)                104            113          11          1.0        1040.2       0.1X
+2500 wide x 40 rows (read in-mem)                     9             12           4         10.6          94.4       1.3X
+2500 wide x 40 rows (exec in-mem)                    11             14           4          8.8         113.0       1.1X
+2500 wide x 40 rows (read parquet)                   20             28           8          4.9         202.3       0.6X
+2500 wide x 40 rows (write parquet)                 101            110          14          1.0        1007.3       0.1X
 
 

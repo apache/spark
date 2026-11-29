@@ -621,6 +621,9 @@ object ParseSqlResult {
 
     def visitExpr(e: Expression): Unit = e.foreach {
       case f: UnresolvedFunction => addFunction(f.nameParts)
+      // A routed JSON constructor is a function call too (a routine may own it).
+      case j: UnresolvedJsonConstructor if j.routeThroughResolution =>
+        addFunction(Seq(j.prettyName))
       case n: NamedParameter => namedParams += n.name
       case _: PosParameter => unnamedCount += 1
       case _ =>
@@ -1043,7 +1046,7 @@ object ParseSqlResult {
     case LocalLimit(_, child) => primaryQueryPlan(child)
     case Offset(_, child) => primaryQueryPlan(child)
     case Repartition(_, _, child) => primaryQueryPlan(child)
-    case RepartitionByExpression(_, child, _, _) => primaryQueryPlan(child)
+    case RepartitionByExpression(_, child, _, _, _) => primaryQueryPlan(child)
     case Sample(_, _, _, _, child, _) => primaryQueryPlan(child)
     case other => other
   }
