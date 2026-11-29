@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple, Union, cast
 
 from pyspark.sql.column import Column
 from pyspark.sql.connect.expressions import Expression, SortOrder
@@ -33,9 +33,11 @@ __all__ = ["Window", "WindowSpec"]
 
 
 def _to_cols(cols: Tuple[Union["ColumnOrName", Sequence["ColumnOrName"]], ...]) -> List[Column]:
-    if len(cols) == 1 and isinstance(cols[0], list):
-        cols = cols[0]  # type: ignore[assignment]
-    return [F._to_col(c) for c in cast(Iterable["ColumnOrName"], cols)]
+    if len(cols) == 1 and isinstance(cols[0], Sequence) and not isinstance(cols[0], str):
+        columns = cols[0]
+    else:
+        columns = cast(Sequence["ColumnOrName"], cols)
+    return [F._to_col(c) for c in columns]
 
 
 class WindowFrame:
