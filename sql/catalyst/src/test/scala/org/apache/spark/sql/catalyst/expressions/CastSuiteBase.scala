@@ -3453,11 +3453,11 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
   }
 
-  test("SPARK-62378: cast date to string sign-prefixes out-of-range years, policy-dependent") {
-    // UnwrapCastInBinaryComparison's DateType -> StringType optimizer rewrite relies on
-    // Cast(Date, String) sign-prefixing every out-of-range year (outside DateType's documented
-    // [0001-01-01, 9999-12-31]) under the default (EXCEPTION/CORRECTED) formatter, and skips the
-    // rewrite entirely under spark.sql.legacy.timeParserPolicy=LEGACY because that invariant
+  test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
+    // UnwrapCastInBinaryComparison's DateType -> StringType optimizer rewrite relies on the
+    // default (EXCEPTION/CORRECTED) formatter printing years after 9999 with '+', years before
+    // 0 with '-', and years 0 through 9999 as four unsigned digits, and skips the rewrite
+    // entirely under spark.sql.legacy.timeParserPolicy=LEGACY because that invariant
     // doesn't hold there (see UnwrapCastInBinaryComparisonSuite). Go through Cast itself (via
     // checkEvaluation, which also covers codegen) so a future change can't silently break that
     // invariant without a test failing.

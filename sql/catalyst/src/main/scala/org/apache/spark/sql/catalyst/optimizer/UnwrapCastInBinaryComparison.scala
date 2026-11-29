@@ -425,6 +425,13 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
     }
   }
 
+  /**
+   * Unwraps `Cast(fromExp, StringType) op literal` when `fromExp` is of `DateType`, moving the
+   * comparison to `DateType` so it can be pushed down past the cast. Guards are explained inline;
+   * skipped entirely under `spark.sql.legacy.timeParserPolicy=LEGACY` (see the caller), whose
+   * formatter breaks the sign-prefix ordering those guards rely on. See
+   * `UnwrapCastInBinaryComparisonSuite` for the cases pinning each guard.
+   */
   private def unwrapStringToDate(
       exp: BinaryComparison,
       fromExp: Expression,
@@ -444,14 +451,17 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       // fromExp or the range at all -- but it's always safe to compute: `dateValue` is already
       // known non-null and of DateType here, so it's always an `Int`.
       val dateDays = dateValue.asInstanceOf[Int]
-      val canRewriteRangePredicate = fromExp.isInstanceOf[Attribute] &&
+      // The range-predicate rewrite embeds `fromExp` twice (the range guard plus the rewritten
+      // comparison), so it's only safe when re-evaluating `fromExp` is cheap -- the same bar
+      // `CollapseProject.isCheap` uses to decide whether an expression may be duplicated.
+      val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) &&
         dateDays >= minDateDays && dateDays <= maxDateDays
       exp match {
         case Equality(_, _) => Some(rewritten)
         case _: LessThan | _: LessThanOrEqual if canRewriteRangePredicate =>
-          Some(Or(GreaterThan(fromExp, maxDateLit), rewritten))
+          Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
         case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRangePredicate =>
-          Some(And(LessThanOrEqual(fromExp, maxDateLit), rewritten))
+          Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
         case _ => None
       }
     }
