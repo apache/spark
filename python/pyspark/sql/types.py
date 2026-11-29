@@ -433,13 +433,27 @@ class DateType(DatetimeType, metaclass=DataTypeSingleton):
     def needConversion(self) -> bool:
         return True
 
-    def toInternal(self, d: datetime.date) -> int:
+    @overload
+    def toInternal(self, d: datetime.date) -> int: ...
+
+    @overload
+    def toInternal(self, d: None) -> None: ...
+
+    def toInternal(self, d: datetime.date | None) -> int | None:
         if d is not None:
             return d.toordinal() - self.EPOCH_ORDINAL
+        return None
 
-    def fromInternal(self, v: int) -> datetime.date:
+    @overload
+    def fromInternal(self, v: int) -> datetime.date: ...
+
+    @overload
+    def fromInternal(self, v: None) -> None: ...
+
+    def fromInternal(self, v: int | None) -> datetime.date | None:
         if v is not None:
             return datetime.date.fromordinal(v + self.EPOCH_ORDINAL)
+        return None
 
 
 class AnyTimeType(DatetimeType):
@@ -461,7 +475,13 @@ class TimeType(AnyTimeType):
     def needConversion(self) -> bool:
         return True
 
-    def toInternal(self, t: datetime.time) -> int:
+    @overload
+    def toInternal(self, t: datetime.time) -> int: ...
+
+    @overload
+    def toInternal(self, t: None) -> None: ...
+
+    def toInternal(self, t: datetime.time | None) -> int | None:
         if t is not None:
             return (
                 t.hour * 3_600_000_000_000
@@ -469,14 +489,22 @@ class TimeType(AnyTimeType):
                 + t.second * 1_000_000_000
                 + t.microsecond * 1_000
             )
+        return None
 
-    def fromInternal(self, nano: int) -> datetime.time:
+    @overload
+    def fromInternal(self, nano: int) -> datetime.time: ...
+
+    @overload
+    def fromInternal(self, nano: None) -> None: ...
+
+    def fromInternal(self, nano: int | None) -> datetime.time | None:
         if nano is not None:
             hours, remainder = divmod(nano, 3_600_000_000_000)
             minutes, remainder = divmod(remainder, 60_000_000_000)
             seconds, remainder = divmod(remainder, 1_000_000_000)
             microseconds = remainder // 1_000
             return datetime.time(hours, minutes, seconds, microseconds)
+        return None
 
     def simpleString(self) -> str:
         return "time(%d)" % (self.precision)
@@ -494,17 +522,31 @@ class TimestampType(DatetimeType, metaclass=DataTypeSingleton):
     def needConversion(self) -> bool:
         return True
 
-    def toInternal(self, dt: datetime.datetime) -> int:
+    @overload
+    def toInternal(self, dt: datetime.datetime) -> int: ...
+
+    @overload
+    def toInternal(self, dt: None) -> None: ...
+
+    def toInternal(self, dt: datetime.datetime | None) -> int | None:
         if dt is not None:
             seconds = (
                 calendar.timegm(dt.utctimetuple()) if dt.tzinfo else time.mktime(dt.timetuple())
             )
             return int(seconds) * 1000000 + dt.microsecond
+        return None
 
-    def fromInternal(self, ts: int) -> datetime.datetime:
+    @overload
+    def fromInternal(self, ts: int) -> datetime.datetime: ...
+
+    @overload
+    def fromInternal(self, ts: None) -> None: ...
+
+    def fromInternal(self, ts: int | None) -> datetime.datetime | None:
         if ts is not None:
             # using int to avoid precision loss in float
             return datetime.datetime.fromtimestamp(ts // 1000000).replace(microsecond=ts % 1000000)
+        return None
 
 
 class TimestampNTZType(DatetimeType, metaclass=DataTypeSingleton):
@@ -517,17 +559,31 @@ class TimestampNTZType(DatetimeType, metaclass=DataTypeSingleton):
     def typeName(cls) -> str:
         return "timestamp_ntz"
 
-    def toInternal(self, dt: datetime.datetime) -> int:
+    @overload
+    def toInternal(self, dt: datetime.datetime) -> int: ...
+
+    @overload
+    def toInternal(self, dt: None) -> None: ...
+
+    def toInternal(self, dt: datetime.datetime | None) -> int | None:
         if dt is not None:
             seconds = calendar.timegm(dt.timetuple())
             return int(seconds) * 1000000 + dt.microsecond
+        return None
 
-    def fromInternal(self, ts: int) -> datetime.datetime:
+    @overload
+    def fromInternal(self, ts: int) -> datetime.datetime: ...
+
+    @overload
+    def fromInternal(self, ts: None) -> None: ...
+
+    def fromInternal(self, ts: int | None) -> datetime.datetime | None:
         if ts is not None:
             # using int to avoid precision loss in float
             return datetime.datetime.fromtimestamp(ts // 1000000, datetime.timezone.utc).replace(
                 microsecond=ts % 1000000, tzinfo=None
             )
+        return None
 
 
 class AnyTimestampNanoType(DatetimeType):
@@ -632,18 +688,32 @@ class TimestampNTZNanosType(AnyTimestampNanoType):
 
     _sqlTypeName = "timestamp_ntz"
 
-    def toInternal(self, dt: datetime.datetime) -> int:
+    @overload
+    def toInternal(self, dt: datetime.datetime) -> int: ...
+
+    @overload
+    def toInternal(self, dt: None) -> None: ...
+
+    def toInternal(self, dt: datetime.datetime | None) -> int | None:
         # Mirrors TimestampNTZType.toInternal: the value is on the UTC grid and carries no zone.
         if dt is not None:
             seconds = calendar.timegm(dt.timetuple())
             return int(seconds) * 1000000 + dt.microsecond
+        return None
 
-    def fromInternal(self, ts: int) -> datetime.datetime:
+    @overload
+    def fromInternal(self, ts: int) -> datetime.datetime: ...
+
+    @overload
+    def fromInternal(self, ts: None) -> None: ...
+
+    def fromInternal(self, ts: int | None) -> datetime.datetime | None:
         if ts is not None:
             # using int to avoid precision loss in float
             return datetime.datetime.fromtimestamp(ts // 1000000, datetime.timezone.utc).replace(
                 microsecond=ts % 1000000, tzinfo=None
             )
+        return None
 
 
 class TimestampLTZNanosType(AnyTimestampNanoType):
@@ -665,7 +735,13 @@ class TimestampLTZNanosType(AnyTimestampNanoType):
 
     _sqlTypeName = "timestamp_ltz"
 
-    def toInternal(self, dt: datetime.datetime) -> int:
+    @overload
+    def toInternal(self, dt: datetime.datetime) -> int: ...
+
+    @overload
+    def toInternal(self, dt: None) -> None: ...
+
+    def toInternal(self, dt: datetime.datetime | None) -> int | None:
         # Mirrors TimestampType.toInternal: an aware value is converted through UTC, a naive one
         # is interpreted in the local time zone.
         if dt is not None:
@@ -673,11 +749,19 @@ class TimestampLTZNanosType(AnyTimestampNanoType):
                 calendar.timegm(dt.utctimetuple()) if dt.tzinfo else time.mktime(dt.timetuple())
             )
             return int(seconds) * 1000000 + dt.microsecond
+        return None
 
-    def fromInternal(self, ts: int) -> datetime.datetime:
+    @overload
+    def fromInternal(self, ts: int) -> datetime.datetime: ...
+
+    @overload
+    def fromInternal(self, ts: None) -> None: ...
+
+    def fromInternal(self, ts: int | None) -> datetime.datetime | None:
         if ts is not None:
             # using int to avoid precision loss in float
             return datetime.datetime.fromtimestamp(ts // 1000000).replace(microsecond=ts % 1000000)
+        return None
 
 
 class DecimalType(FractionalType):
