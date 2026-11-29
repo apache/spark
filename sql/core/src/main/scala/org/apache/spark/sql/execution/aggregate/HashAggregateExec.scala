@@ -21,7 +21,6 @@ import java.util.concurrent.TimeUnit._
 
 import scala.collection.mutable
 
-import org.apache.spark.TaskContext
 import org.apache.spark.internal.LogKeys.CONFIG
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
@@ -140,7 +139,8 @@ case class HashAggregateExec(
             numPassthroughRows,
             adaptivePartialAggEnabled,
             adaptiveMinRows,
-            adaptiveMinCompaction)
+            adaptiveMinCompaction,
+            adaptiveMinCompactionToSpill)
         if (!hasInput && groupingExpressions.isEmpty) {
           numOutputRows += 1
           Iterator.single[UnsafeRow](aggregationIterator.outputForEmptyGroupingKeyWithoutInput())
@@ -208,10 +208,15 @@ case class HashAggregateExec(
       requiredChildDistributionExpressions.isEmpty
   }
 
-  // The number of rows between two compaction-ratio evaluations, and the ratio below which the
-  // partial aggregation is considered ineffective. Only read when the feature applies.
+  // The number of rows between two compaction-ratio evaluations, and the ratios below which the
+  // partial aggregation is considered ineffective: at the periodic check, and when the map is
+  // about to spill. Keeping the aggregation past that point means aggregating the rest of the
+  // input through spills, so the spill check never demands less compaction than the periodic one.
+  // Only read when the feature applies.
   private val adaptiveMinRows: Long = conf.adaptivePartialAggregationMinRows
   private val adaptiveMinCompaction: Double = conf.adaptivePartialAggregationMinCompaction
+  private val adaptiveMinCompactionToSpill: Double =
+    math.max(adaptiveMinCompaction, conf.adaptivePartialAggregationMinCompactionToSpill)
 
   // The name for Fast HashMap
   private var fastHashMapTerm: String = _
@@ -253,6 +258,13 @@ case class HashAggregateExec(
   // keeps both sides of the ratio on the same epoch. Once the fast map fills it stops accepting
   // keys, so the difference settles at zero and the ratio is the regular map's alone.
   private var adaptiveFastKeysAtSpillTerm: String = _
+  // The epoch's key count at its last periodic check, and at the check before that, where the
+  // window of recent rows that the spill check judges starts (see `adaptiveIneffective`). The
+  // checks run at multiples of `minRows`, and the next check row advances only past a check that
+  // keeps aggregating, so the window starts `2 * minRows` rows before the next check row, or at
+  // the epoch start before the second check.
+  private var adaptiveCheckKeysTerm: String = _
+  private var adaptiveWindowKeysTerm: String = _
   // The name of the generated output function, promoted to a field so `doConsumeWithKeys` can emit
   // pass-through rows directly from within the build loop.
   private var outputFunc: String = _
@@ -279,134 +291,22 @@ case class HashAggregateExec(
   /**
    * This is called by generated Java class, should be public.
    */
-  def createHashMap(): UnsafeFixedWidthAggregationMap = {
-    // create initialized aggregate buffer
-    val initExpr = declFunctions.flatMap(f => f.initialValues)
-    val initialBuffer = UnsafeProjection.create(initExpr)(EmptyRow)
-
-    // create hashMap
-    new UnsafeFixedWidthAggregationMap(
-      initialBuffer,
-      bufferSchema,
-      groupingKeySchema,
-      TaskContext.get(),
-      1024 * 16, // initial capacity
-      TaskContext.get().taskMemoryManager().pageSizeBytes
-    )
-  }
-
-  def getTaskContext(): TaskContext = {
-    TaskContext.get()
-  }
-
-  /**
-   * Registers a task-completion hook to close the generated fast hash map, so that the close hook
-   * is a plain method call on this plan, with the listener being a lambda in compiled Scala code,
-   * rather than an anonymous `TaskCompletionListener` emitted per fast hash map (one fewer
-   * generated inner class per map). This is called by the generated Java class, should be public.
-   */
-  def addFastHashMapCloseHook(fastHashMap: AutoCloseable): Unit = {
-    TaskContext.get().addTaskCompletionListener[Unit](_ => fastHashMap.close())
-  }
-
-  def getEmptyAggregationBuffer(): InternalRow = {
-    val initExpr = declFunctions.flatMap(f => f.initialValues)
-    val initialBuffer = UnsafeProjection.create(initExpr)(EmptyRow)
-    initialBuffer
-  }
-
-  /**
-   * This is called by generated Java class, should be public.
-   */
   def createUnsafeJoiner(): UnsafeRowJoiner = {
     GenerateUnsafeRowJoiner.create(groupingKeySchema, bufferSchema)
   }
 
   /**
-   * Called by generated Java class to finish the aggregate and return a KVIterator.
+   * Creates the helper that the generated code calls at runtime. It holds only what those calls
+   * need, so the generated code does not reference this plan node and its child subtree.
    */
-  def finishAggregate(
-      hashMap: UnsafeFixedWidthAggregationMap,
-      sorter: UnsafeKVExternalSorter,
-      peakMemory: SQLMetric,
-      spillSize: SQLMetric,
-      avgHashProbe: SQLMetric,
-      numTasksFallBacked: SQLMetric): KVIterator[UnsafeRow, UnsafeRow] = {
-
-    // update peak execution memory
-    val mapMemory = hashMap.getPeakMemoryUsedBytes
-    val sorterMemory = Option(sorter).map(_.getPeakMemoryUsedBytes).getOrElse(0L)
-    val maxMemory = Math.max(mapMemory, sorterMemory)
-    val metrics = TaskContext.get().taskMetrics()
-    peakMemory.add(maxMemory)
-    metrics.incPeakExecutionMemory(maxMemory)
-
-    // Update average hashmap probe
-    avgHashProbe.set(hashMap.getAvgHashProbesPerKey)
-
-    if (sorter == null) {
-      // not spilled
-      return hashMap.iterator()
-    }
-
-    // merge the final hashMap into sorter
-    numTasksFallBacked += 1
-    sorter.merge(hashMap.destructAndCreateExternalSorter())
-    hashMap.free()
-    val sortedIter = sorter.sortedIterator()
-
-    // Create a KVIterator based on the sorted iterator.
-    new KVIterator[UnsafeRow, UnsafeRow] {
-
-      // Create a MutableProjection to merge the rows of same key together
-      val mergeExpr = declFunctions.flatMap(_.mergeExpressions)
-      val mergeProjection = MutableProjection.create(
-        mergeExpr,
-        aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes))
-      val joinedRow = new JoinedRow()
-
-      var currentKey: UnsafeRow = null
-      var currentRow: UnsafeRow = null
-      var nextKey: UnsafeRow = if (sortedIter.next()) {
-        sortedIter.getKey
-      } else {
-        null
-      }
-
-      override def next(): Boolean = {
-        if (nextKey != null) {
-          currentKey = nextKey.copy()
-          currentRow = sortedIter.getValue.copy()
-          nextKey = null
-          // use the first row as aggregate buffer
-          mergeProjection.target(currentRow)
-
-          // merge the following rows with same key together
-          var findNextGroup = false
-          while (!findNextGroup && sortedIter.next()) {
-            val key = sortedIter.getKey
-            if (hashMap.keysEqual(currentKey, key)) {
-              mergeProjection(joinedRow(currentRow, sortedIter.getValue))
-            } else {
-              // We find a new group.
-              findNextGroup = true
-              nextKey = key
-            }
-          }
-
-          true
-        } else {
-          spillSize.add(sorter.getSpillSize)
-          false
-        }
-      }
-
-      override def getKey: UnsafeRow = currentKey
-      override def getValue: UnsafeRow = currentRow
-      override def close(): Unit = {
-        sortedIter.close()
-      }
-    }
+  private def createCodegenHelper(): HashAggregateCodegenHelper = {
+    new HashAggregateCodegenHelper(
+      groupingKeySchema,
+      bufferSchema,
+      initialValues = declFunctions.flatMap(_.initialValues),
+      boundMergeExpressions = bindReferences(
+        declFunctions.flatMap(_.mergeExpressions),
+        aggregateBufferAttributes ++ declFunctions.flatMap(_.inputAggBufferAttributes)))
   }
 
   /**
@@ -575,6 +475,8 @@ case class HashAggregateExec(
         ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "adaptiveMapSetupDone")
       adaptiveFastKeysAtSpillTerm =
         ctx.addMutableState(CodeGenerator.JAVA_INT, "adaptiveFastKeysAtSpill")
+      adaptiveCheckKeysTerm = ctx.addMutableState(CodeGenerator.JAVA_LONG, "adaptiveCheckKeys")
+      adaptiveWindowKeysTerm = ctx.addMutableState(CodeGenerator.JAVA_LONG, "adaptiveWindowKeys")
       adaptivePendingRowsTerm = ctx.addMutableState(
         "java.util.LinkedList<UnsafeRow[]>", "adaptivePendingRows",
         v => s"$v = new java.util.LinkedList<UnsafeRow[]>();", forceInline = true)
@@ -597,11 +499,14 @@ case class HashAggregateExec(
       case _ => conf.fastHashAggregateRowMaxCapacityBit
     }
 
-    val thisPlan = ctx.addReferenceObj("plan", this)
+    // The generated code calls into a helper rather than into this plan node: a reference to the
+    // node would serialize its whole child subtree into every task binary (see
+    // `HashAggregateCodegenHelper`).
+    val aggHelper = ctx.addReferenceObj("aggHelper", createCodegenHelper())
 
     if (adaptivePartialAggEnabled) {
       adaptiveEmptyBufferTerm = ctx.addMutableState("UnsafeRow", "adaptiveEmptyBuffer",
-        v => s"$v = (UnsafeRow) $thisPlan.getEmptyAggregationBuffer();", forceInline = true)
+        v => s"$v = (UnsafeRow) $aggHelper.getEmptyAggregationBuffer();", forceInline = true)
       adaptivePassThroughBufferTerm = ctx.addMutableState("UnsafeRow",
         "adaptivePassThroughBuffer", v => s"$v = $adaptiveEmptyBufferTerm.copy();",
         forceInline = true)
@@ -637,8 +542,8 @@ case class HashAggregateExec(
           "org.apache.spark.unsafe.KVIterator<UnsafeRow, UnsafeRow>",
           "fastHashMapIter", forceInline = true)
         val create = s"$fastHashMapTerm = new $fastHashMapClassName(" +
-          s"$thisPlan.getTaskContext().taskMemoryManager(), " +
-          s"$thisPlan.getEmptyAggregationBuffer());"
+          s"$aggHelper.getTaskContext().taskMemoryManager(), " +
+          s"$aggHelper.getEmptyAggregationBuffer());"
         (iter, create)
       }
     } else ("", "")
@@ -649,7 +554,7 @@ case class HashAggregateExec(
     // output (e.g. aggregate followed by limit).
     val addHookToCloseFastHashMap = if (isFastHashMapEnabled) {
       s"""
-         |$thisPlan.addFastHashMapCloseHook($fastHashMapTerm);
+         |$aggHelper.addFastHashMapCloseHook($fastHashMapTerm);
        """.stripMargin
     } else ""
 
@@ -669,7 +574,7 @@ case class HashAggregateExec(
     val avgHashProbe = metricTerm(ctx, "avgHashProbe")
     val numTasksFallBacked = metricTerm(ctx, "numTasksFallBacked")
 
-    val finishRegularHashMap = s"$iterTerm = $thisPlan.finishAggregate(" +
+    val finishRegularHashMap = s"$iterTerm = $aggHelper.finishAggregate(" +
       s"$hashMapTerm, $sorterTerm, $peakMemory, $spillSize, $avgHashProbe, $numTasksFallBacked);"
     val finishHashMap = if (isFastHashMapEnabled) {
       s"""
@@ -911,7 +816,7 @@ case class HashAggregateExec(
        |  $initAgg = true;
        |  $createFastHashMap
        |  $addHookToCloseFastHashMap
-       |  $hashMapTerm = $thisPlan.createHashMap();
+       |  $hashMapTerm = $aggHelper.createHashMap();
        |  $startBuildTimer
        |  $doAggFuncName(partitionIndex);
        |  $stopBuildTimer
@@ -980,25 +885,31 @@ case class HashAggregateExec(
       case _ => ("true", "", "")
     }
 
-    // The compaction ratio is measured at the operator level: all processed rows against the keys
-    // held by both maps, so two-level-map routing does not change the decision. The same predicate
-    // decides both check points -- periodically every `minRows` rows, and right before the map
-    // would spill (in which case the spill is skipped entirely). Pass-through cannot be undone
-    // within the task, so the spill check, like the periodic one, waits until the current epoch
-    // has processed `minRows` rows; a map that fills sooner spills as usual. `minRows = 0`
-    // disables the periodic check: the row count is only ever compared after being incremented
-    // past 0, so it never matches and only the spill check remains, without a row floor.
-    val adaptiveIneffective = if (adaptivePartialAggEnabled) {
-      val totalKeys = if (isFastHashMapEnabled) {
-        s"($fastHashMapTerm.getNumKeys() - $adaptiveFastKeysAtSpillTerm + " +
-          s"$hashMapTerm.getNumKeys())"
-      } else {
-        s"$hashMapTerm.getNumKeys()"
-      }
-      s"$processedRowsTerm < (double) $totalKeys * ${adaptiveMinCompaction}D"
+    // The compaction ratio is measured at the operator level: processed rows against the keys
+    // held by both maps, so two-level-map routing does not change the decision. It is evaluated at
+    // two check points:
+    //   - periodically, every `minRows` rows, over the whole epoch against `minCompaction`;
+    //   - right before the map would spill, over the recent rows against the higher
+    //     `minCompactionToSpill`, in which case the map does not spill and the rest of the input
+    //     is passed through. Keeping the aggregation then means aggregating the rest of the input
+    //     through spills, which pays off only if that input keeps repeating keys. The recent rows,
+    //     those since the periodic check before last, measure that: when keys repeat across the
+    //     input, more of them find their key already in the map as it fills, so their ratio
+    //     climbs above the epoch's; when each key's rows arrive together, the two ratios match.
+    // Pass-through cannot be undone within the task, so the spill check, like the periodic one,
+    // waits until the current epoch has processed `minRows` rows; a map that fills sooner spills
+    // as usual. `minRows = 0` disables the periodic check: the row count is only ever compared
+    // after being incremented past 0, so it never matches and only the spill check remains,
+    // without a row floor and over the whole epoch.
+    def adaptiveEpochKeys: String = if (isFastHashMapEnabled) {
+      s"((long) $fastHashMapTerm.getNumKeys() - $adaptiveFastKeysAtSpillTerm + " +
+        s"$hashMapTerm.getNumKeys())"
     } else {
-      ""
+      s"((long) $hashMapTerm.getNumKeys())"
     }
+    // Whether `rows` processed rows fail to collapse into `keys` keys by at least `threshold`.
+    def adaptiveIneffective(rows: String, keys: String, threshold: Double): String =
+      s"$rows < (double) $keys * ${threshold}D"
 
     val findOrInsertRegularHashMap: String = {
       // Assumes the grouping key projection (`unsafeRowKeyCode.code`) has already run for this row,
@@ -1026,7 +937,7 @@ case class HashAggregateExec(
 
       val spillMap =
         s"""
-           |$sorterTerm = org.apache.spark.sql.execution.aggregate.HashAggregateExec
+           |$sorterTerm = ${classOf[HashAggregateCodegenHelper].getName}
            |  .spillHashMapToSorter($hashMapTerm, $sorterTerm);
            |$resetCounter
            |// the hash map had been spilled, so it should have enough memory now,
@@ -1055,7 +966,14 @@ case class HashAggregateExec(
              |$processedRowsTerm = 0L;
              |$adaptiveNextCheckRowTerm = ${adaptiveMinRows}L;
              |$snapshotFastKeys
+             |$adaptiveCheckKeysTerm = 0L;
+             |$adaptiveWindowKeysTerm = 0L;
            """.stripMargin
+        val windowRows = s"Math.max(0L, $adaptiveNextCheckRowTerm - ${2 * adaptiveMinRows}L)"
+        val recentIneffective = adaptiveIneffective(
+          s"($processedRowsTerm - $windowRows)",
+          s"($adaptiveEpochKeys - $adaptiveWindowKeysTerm)",
+          adaptiveMinCompactionToSpill)
         // The spill check needs at least one processed row even when `minRows = 0`.
         val spillCheckMinRows = math.max(adaptiveMinRows, 1L)
         s"""
@@ -1064,7 +982,7 @@ case class HashAggregateExec(
            |if (!$adaptivePassThroughTerm) {
            |  $probeRegularMap
            |  if ($unsafeRowBuffer == null) {
-           |    if ($processedRowsTerm >= ${spillCheckMinRows}L && $adaptiveIneffective) {
+           |    if ($processedRowsTerm >= ${spillCheckMinRows}L && $recentIneffective) {
            |      $adaptivePassThroughTerm = true;
            |    } else {
            |      $spillAndRestartEpoch
@@ -1138,6 +1056,8 @@ case class HashAggregateExec(
         } else {
           s"($unsafeRowBuffer != null)"
         }
+        val epochIneffective =
+          adaptiveIneffective(processedRowsTerm, adaptiveEpochKeys, adaptiveMinCompaction)
         // The grouping key was already projected in `findOrInsertRegularHashMap`
         // (`unsafeRowKeyCode.code`), so `unsafeRowKeyCode.value` holds this row's key. Only build
         // the single-row partial buffer here: reset the reusable buffer to the initial aggregation
@@ -1148,10 +1068,12 @@ case class HashAggregateExec(
            |  if (!$adaptivePassThroughTerm) {
            |    $processedRowsTerm += 1;
            |    if ($processedRowsTerm == $adaptiveNextCheckRowTerm) {
-           |      if ($adaptiveIneffective) {
+           |      if ($epochIneffective) {
            |        $adaptivePassThroughTerm = true;
            |      } else {
            |        $adaptiveNextCheckRowTerm += ${adaptiveMinRows}L;
+           |        $adaptiveWindowKeysTerm = $adaptiveCheckKeysTerm;
+           |        $adaptiveCheckKeysTerm = $adaptiveEpochKeys;
            |      }
            |    }
            |  }
@@ -1400,27 +1322,4 @@ case class HashAggregateExec(
 
   override protected def withNewChildInternal(newChild: SparkPlan): HashAggregateExec =
     copy(child = newChild)
-}
-
-object HashAggregateExec {
-  /**
-   * Spills the in-memory hash map to disk and returns the sorter holding the spilled data. Called
-   * by the generated code of [[HashAggregateExec]] (through the static forwarder) when a buffer
-   * cannot be allocated from the hash map: the first spill destructs the map into a new sorter, and
-   * later spills merge into the existing one. Returning the sorter lets the generated code keep it
-   * in a single mutable field.
-   *
-   * Extracting this type-independent spill machinery into a shared helper keeps it compiled once
-   * per JVM instead of being re-emitted into every HashAggregateExec stage's generated code.
-   */
-  def spillHashMapToSorter(
-      hashMap: UnsafeFixedWidthAggregationMap,
-      sorter: UnsafeKVExternalSorter): UnsafeKVExternalSorter = {
-    if (sorter == null) {
-      hashMap.destructAndCreateExternalSorter()
-    } else {
-      sorter.merge(hashMap.destructAndCreateExternalSorter())
-      sorter
-    }
-  }
 }

@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.execution.columnar
 
-import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal.SQLConf
@@ -178,17 +177,17 @@ class PartitionBatchPruningSuite extends SharedSparkSession with AdaptiveSparkPl
 
   // With disable IN_MEMORY_PARTITION_PRUNING option
   test("disable IN_MEMORY_PARTITION_PRUNING") {
-    spark.conf.set(SQLConf.IN_MEMORY_PARTITION_PRUNING.key, false)
+    withSQLConf(SQLConf.IN_MEMORY_PARTITION_PRUNING.key -> "false") {
+      val df = sql("SELECT key FROM pruningData WHERE key = 1")
+      val result = df.collect().map(_(0)).toArray
+      assert(result.length === 1)
 
-    val df = sql("SELECT key FROM pruningData WHERE key = 1")
-    val result = df.collect().map(_(0)).toArray
-    assert(result.length === 1)
-
-    val (readPartitions, readBatches) = collect(df.queryExecution.executedPlan) {
-        case in: InMemoryTableScanExec => (in.readPartitions.value, in.readBatches.value)
-      }.head
-    assert(readPartitions === 5)
-    assert(readBatches === 10)
+      val (readPartitions, readBatches) = collect(df.queryExecution.executedPlan) {
+          case in: InMemoryTableScanExec => (in.readPartitions.value, in.readBatches.value)
+        }.head
+      assert(readPartitions === 5)
+      assert(readBatches === 10)
+    }
   }
 
   def checkBatchPruning(
@@ -286,13 +285,14 @@ class PartitionBatchPruningSuite extends SharedSparkSession with AdaptiveSparkPl
 
     def checkPruning(filtered: org.apache.spark.sql.DataFrame): Unit = {
       val selected = filtered.select("id")
-      checkAnswer(selected, (12 to 20).map(Row(_)))
+      // Run the query once so the scan metrics reflect a single execution.
+      assert(selected.collect().map(_.getInt(0)).sorted.toSeq === (12 to 20))
 
       val scan = collect(selected.queryExecution.executedPlan) {
         case in: InMemoryTableScanExec => in
       }.head
       assert(scan.readPartitions.value === 1)
-      assert(scan.readBatches.value === 1)
+      assert(scan.readBatches.value === 1, selected.queryExecution.toString)
     }
 
     try {

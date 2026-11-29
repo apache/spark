@@ -158,8 +158,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
             s"${duplicates.mkString(", ")}")
         mapping.toMap
       case Some(n) =>
-        logWarning(s"${HISTORY_LOG_DIR_NAMES.key} has ${n.length} names but " +
-          s"${logDirs.length} directories were specified. Falling back to full paths.")
+        logWarning(log"${MDC(CONFIG, HISTORY_LOG_DIR_NAMES.key)} has ${MDC(COUNT, n.length)} " +
+          log"names but ${MDC(NUM_PATHS, logDirs.length)} directories were specified. " +
+          log"Falling back to full paths.")
         logDirs.map(d => d -> d).toMap
       case None =>
         logDirs.map(d => d -> d).toMap
@@ -1346,6 +1347,10 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     toDelete.foreach { attempt =>
       logInfo(log"Deleting expired event log for ${MDC(PATH, attempt.logPath)}")
       val (logFs, logPath) = resolveLogPath(attempt.logPath, attempt.logSourceFullPath)
+      // LogInfo is keyed by the qualified path returned by FileSystem.listStatus.
+      listing.synchronized {
+        listing.delete(classOf[LogInfo], logFs.makeQualified(logPath).toString())
+      }
       cleanAppData(app.id, attempt.info.attemptId, logPath.toString())
       if (deleteLog(logFs, logPath)) {
         countDeleted += 1
