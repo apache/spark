@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
 
+import org.apache.spark.internal.LogKeys.ERROR
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_REUSE_REPARTITION
@@ -92,8 +93,8 @@ object ReplaceRepartitionWithCTEReuse extends Rule[LogicalPlan] {
       case Some(msg) =>
         // Seal nothing rather than an invalid plan: reset every plan-reuse id so the repartitions
         // plan as ordinary shuffles; only guaranteed reuse is skipped for this query.
-        logWarning(s"CTEReuseRelation validation failed, leaving plan-reuse repartitions " +
-          s"unsealed:\n$msg")
+        logWarning(log"CTEReuseRelation validation failed, leaving plan-reuse repartitions " +
+          log"unsealed:\n${MDC(ERROR, msg)}")
         sealOrReset(plan, Set.empty)
       case None => result
     }
