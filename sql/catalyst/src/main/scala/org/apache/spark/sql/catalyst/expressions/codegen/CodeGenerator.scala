@@ -2205,12 +2205,20 @@ class CodegenContext extends Logging {
    */
   def subexpressionEliminationForWholeStageCodegen(
       equivalentExpressions: EquivalentExpressions): SubExprCodes = {
-    val localSubExprEliminationExprsForNonSplit =
-      mutable.HashMap.empty[ExpressionEquals, SubExprEliminationState]
-
     // Get all the expressions that appear at least twice and set up the state for subexpression
     // elimination.
-    val commonExprs = equivalentExpressions.getCommonSubexpressions
+    commonSubexpressionEliminationForWholeStageCodegen(
+      equivalentExpressions.getCommonSubexpressions)
+  }
+
+  /**
+   * Same as above, but for the given common subexpressions, as `getCommonSubexpressions` orders
+   * them, e.g. those of `conjunctSubexpressionsToEliminate`.
+   */
+  def commonSubexpressionEliminationForWholeStageCodegen(
+      commonExprs: Seq[Expression]): SubExprCodes = {
+    val localSubExprEliminationExprsForNonSplit =
+      mutable.HashMap.empty[ExpressionEquals, SubExprEliminationState]
 
     // The code of the non-split pass is discarded when the split pass below is taken, and with it
     // the calls to every function added while generating it, such as the split methods of a CASE
@@ -2416,15 +2424,91 @@ class CodegenContext extends Logging {
   }
 
   /**
-   * Returns the index of the first of `expressions` that references the common subexpression
-   * `subexpr`, or -1. When the expressions are evaluated in order and one of them can stop the
-   * evaluation, such as a FALSE conjunct of a predicate, the subexpression is evaluated right
-   * before that expression instead of before all of them (SPARK-56032, SPARK-60332). An
-   * occurrence in a conditionally evaluated part of an expression, such as a branch of CASE WHEN,
-   * counts as a reference, so the subexpression is still evaluated before such an expression.
+   * Returns the index of the first of `expressions` that always evaluates the common
+   * subexpression `subexpr` when it is evaluated itself, or -1. When the expressions are
+   * evaluated in order and one of them can stop the evaluation, such as a FALSE conjunct of a
+   * predicate, the subexpression is evaluated right before that expression instead of before all
+   * of them (SPARK-56032, SPARK-60332).
+   *
+   * An occurrence in a conditionally evaluated part of an expression, such as a branch of CASE
+   * WHEN or the right side of OR, does not count: evaluating the subexpression before such an
+   * expression could raise an error on a row where the expression does not evaluate it
+   * (SPARK-60774). The state of the subexpression is not evaluated yet before the returned
+   * expression, so the code of the expressions before it must not read the state: they evaluate
+   * their occurrences of the subexpression themselves.
    */
   def firstReferencingExpression(expressions: Seq[Expression], subexpr: ExpressionEquals): Int = {
-    expressions.indexWhere(_.exists(e => ExpressionEquals(e) == subexpr))
+    expressions.indexWhere(evaluatesUnconditionally(_, subexpr))
+  }
+
+  /**
+   * Whether evaluating `expr` always evaluates `subexpr`. Only the children that `expr` always
+   * evaluates are followed: the always evaluated inputs of a conditional expression, the left
+   * side of AND and OR, which short-circuit, the value of IN, which stops at the first element of
+   * its list that matches and does not evaluate the value for an empty list, and the always
+   * evaluated arguments of a higher-order function. The children of a `CodegenFallback` and of a
+   * `With` are not followed, as the generated code does not read a state there or may not reach
+   * it.
+   */
+  private def evaluatesUnconditionally(expr: Expression, subexpr: ExpressionEquals): Boolean = {
+    ExpressionEquals(expr) == subexpr || (expr match {
+      case _: CodegenFallback | _: With => Nil
+      case c: ConditionalExpression => c.alwaysEvaluatedInputs
+      case and: And => Seq(and.left)
+      case or: Or => Seq(or.left)
+      case in: In => if (in.list.isEmpty) Nil else Seq(in.value)
+      case h: HigherOrderFunction => h.alwaysEvaluatedArguments
+      case other => other.children
+    }).exists(evaluatesUnconditionally(_, subexpr))
+  }
+
+  /**
+   * Returns the common subexpressions of `commonExprs` to eliminate from `conjuncts`, the
+   * conjuncts of a predicate that are evaluated in order, in the order of `commonExprs`, which
+   * puts a contained subexpression before the ones that contain it. The state of each is
+   * evaluated just before the first conjunct that always evaluates it, see
+   * `firstReferencingExpression`, or with the state of an eliminated subexpression that always
+   * evaluates it, since a state evaluates the states of the subexpressions it contains first. A
+   * subexpression that neither reaches is not eliminated.
+   *
+   * The state of a subexpression also evaluates first the states of the subexpressions it holds
+   * only in a conditionally evaluated part, such as a branch of its CASE WHEN. So a subexpression
+   * held that way by one whose state is evaluated before its own is not eliminated either, as it
+   * would be evaluated before a conjunct that may not evaluate it (SPARK-60774). Its occurrences
+   * are then evaluated where they are, by the code of the conjuncts and the states holding them.
+   */
+  def conjunctSubexpressionsToEliminate(
+      conjuncts: Seq[Expression],
+      commonExprs: Seq[Expression]): Seq[Expression] = {
+    val common = commonExprs.map(ExpressionEquals(_))
+    val firstUse = common.map(e => e -> firstReferencingExpression(conjuncts, e)).toMap
+    def contains(holder: ExpressionEquals, e: ExpressionEquals): Boolean =
+      holder.e.children.exists(_.exists(ExpressionEquals(_) == e))
+    def alwaysEvaluates(holder: ExpressionEquals, e: ExpressionEquals): Boolean =
+      holder != e && evaluatesUnconditionally(holder.e, e)
+    var eliminated = common
+    var changed = true
+    while (changed) {
+      // The index of the conjunct before which the state of each subexpression is evaluated.
+      // The subexpressions that hold one come after it, so are placed first in reverse order.
+      val position = mutable.HashMap.empty[ExpressionEquals, Int]
+      eliminated.reverseIterator.foreach { e =>
+        val byHolders = eliminated.flatMap { holder =>
+          position.get(holder).filter(_ => alwaysEvaluates(holder, e))
+        }
+        (Option(firstUse(e)).filter(_ >= 0) ++ byHolders).minOption.foreach(position(e) = _)
+      }
+      val kept = eliminated.filter { e =>
+        position.get(e).exists { p =>
+          !eliminated.exists { holder =>
+            position.get(holder).exists(_ < p) && contains(holder, e) && !alwaysEvaluates(holder, e)
+          }
+        }
+      }
+      changed = kept.length < eliminated.length
+      eliminated = kept
+    }
+    eliminated.map(_.e)
   }
 
   /**
@@ -2439,15 +2523,18 @@ class CodegenContext extends Logging {
    * its conjuncts, keeping an AND of the top-level chain that is itself a common subexpression as
    * one conjunct, which reads the state of the subexpression. The common subexpressions that a
    * conjunct contains are evaluated by functions called just before the first conjunct that
-   * references them, instead of before the whole predicate (SPARK-60332). The other ANDs of the
-   * chain are not generated themselves; only the conjuncts they join are, one by one. Returns,
-   * per conjunct, the code of the calls to put before it and the code of the conjunct, or None,
-   * generating nothing, when no subexpression is eliminated: the caller then generates the
-   * predicate as a whole.
+   * always evaluates them, see `firstReferencingExpression`, instead of before the whole
+   * predicate (SPARK-60332). A conjunct reads the states of only the subexpressions called before
+   * it, and evaluates the others itself, such as one that only a branch of its CASE WHEN holds
+   * (SPARK-60774). The subexpressions to eliminate are those of
+   * `conjunctSubexpressionsToEliminate`. The other ANDs of the chain are not generated themselves;
+   * only the conjuncts they join are, one by one. Returns, per conjunct, the code of the calls to
+   * put before it and the code of the conjunct, or None, generating nothing, when no
+   * subexpression is eliminated: the caller then generates the predicate as a whole.
    *
    * The function of a subexpression that contains an eliminated subexpression reads the state
    * of the latter, so the calls are ordered by their dependencies: a contained subexpression is
-   * called before the conjunct that first references the containing one, even when its own first
+   * called before the conjunct that first evaluates the containing one, even when its own first
    * reference is later. A conjunct can contain a copy of the containing subexpression that lacks
    * the contained one, e.g. `(a + c) + b` for `(a + b) + c` under the canonicalization of a
    * commutative operator.
@@ -2464,25 +2551,27 @@ class CodegenContext extends Logging {
         split(left) ++ split(right)
       case _ => Seq(e)
     }
-    if (allCommonExprs.isEmpty) {
+    // Every common subexpression is a conjunct or lies inside one, since only the ANDs that are
+    // not common are split. A contained one comes before the ones that contain it.
+    val conjuncts = split(cleanedPredicate)
+    val eliminated =
+      conjunctSubexpressionsToEliminate(conjuncts, allCommonExprs).map(ExpressionEquals(_))
+    // The eliminated subexpressions that `expr` contains, other than itself, whose states the
+    // function of `expr` reads.
+    def dependencies(expr: Expression): Seq[ExpressionEquals] = eliminated.filter { dep =>
+      expr.children.exists(_.exists(e => ExpressionEquals(e) == dep))
+    }
+    // The eliminated subexpressions by the conjunct that first always evaluates them, found once.
+    val byFirstReference =
+      eliminated.groupBy(e => firstReferencingExpression(conjuncts, e)) - (-1)
+    if (eliminated.isEmpty) {
       None
     } else {
-      // Every common subexpression is a conjunct or lies inside one, since only the ANDs that are
-      // not common are split. A contained one comes before the ones that contain it.
-      val conjuncts = split(cleanedPredicate)
-      val calls =
-        allCommonExprs.map(expr => ExpressionEquals(expr) -> generateSubexprFunction(expr))
-      val codes = conjuncts.map(e => e.genCode(this))
+      val calls = eliminated.map(e => e -> generateSubexprFunction(e.e))
       val callOf = calls.toMap
-      val eliminated = calls.map(_._1)
-      // The eliminated subexpressions that `expr` contains, other than itself.
-      def dependencies(expr: Expression): Seq[ExpressionEquals] = eliminated.filter { dep =>
-        expr.children.exists(_.exists(e => ExpressionEquals(e) == dep))
-      }
-      // The eliminated subexpressions by the conjunct that first references them, found once.
-      val byFirstReference = eliminated.groupBy(e => firstReferencingExpression(conjuncts, e))
+      val states = subExprEliminationExprs
       val emitted = mutable.HashSet.empty[ExpressionEquals]
-      Some(codes.zipWithIndex.map { case (code, k) =>
+      Some(conjuncts.zipWithIndex.map { case (conjunct, k) =>
         val callsBefore = mutable.ArrayBuffer.empty[String]
         def emit(subexpr: ExpressionEquals): Unit = {
           if (!emitted.contains(subexpr)) {
@@ -2497,6 +2586,11 @@ class CodegenContext extends Logging {
         } else {
           splitExpressions(callsBefore.toSeq, "subexprFunc_split", Seq("InternalRow" -> INPUT_ROW))
         }
+        // The conjunct reads the states of the subexpressions called so far, and evaluates the
+        // others itself.
+        val code = withSubExprEliminationExprs(states.filter { case (e, _) => emitted(e) }) {
+          Seq(conjunct.genCode(this))
+        }.head
         (subexprs, code)
       })
     }

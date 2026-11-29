@@ -40,11 +40,11 @@ object GeneratePredicate extends CodeGenerator[Expression, BasePredicate] {
     // Do sub-expression elimination for predicates.
     // With a subexpression common to the top-level conjuncts, whether several of them share it or
     // one of them repeats it, the conjuncts are generated one by one, and the subexpression is
-    // evaluated just before the first conjunct that references it, not before the whole
+    // evaluated just before the first conjunct that always evaluates it, not before the whole
     // condition, so that a FALSE conjunct before them stops the evaluation, as `And.eval` and the
-    // whole-stage codegen of a filter do (SPARK-60332). The conjuncts are evaluated like
-    // `And.eval`: a FALSE one stops the evaluation, a NULL one does not, and the condition is TRUE
-    // only if all of them are. Otherwise the condition is generated as a whole, as before.
+    // whole-stage codegen of a filter do (SPARK-60332, SPARK-60774). The conjuncts are evaluated
+    // like `And.eval`: a FALSE one stops the evaluation, a NULL one does not, and the condition is
+    // TRUE only if all of them are. Otherwise the condition is generated as a whole, as before.
     val severalConjuncts = predicate.isInstanceOf[And]
     val conjunctCodes = if (useSubexprElimination && severalConjuncts) {
       ctx.generateConjunctsWithSubexprCodes(predicate)
