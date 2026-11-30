@@ -2023,6 +2023,25 @@ class LocalConnectServerPoolUnitTests(unittest.TestCase):
         # launch tops the pool up to the target of two.
         self.assertEqual(spawn.call_count, 1)
 
+    def test_spawned_attendant_is_recognized_by_the_reaping_rules(self) -> None:
+        from unittest import mock
+
+        with self._directory as directory:
+            with mock.patch.object(local_server_pool.subprocess, "Popen") as popen:
+                popen.return_value.pid = 4242
+                MemberAttendant.spawn(directory, "local[2]", {}, "my-fp")
+            (uid,) = directory.uids()
+            pending = PendingState.from_data(directory.read_json(directory.pending_path(uid)))
+        assert pending is not None
+        cmd = popen.call_args.args[0]
+        # The attendant's own launch cleanup compares its argv with this shared prefix.
+        expected = _attendant_command(directory.path, uid)
+        self.assertEqual(cmd[: len(expected)], expected)
+        self.assertEqual(pending.attendant_pid, 4242)
+        # The janitor recognizes the recorded attendant from its command line.
+        with mock.patch.object(local_server_pool, "_process_command", return_value=" ".join(cmd)):
+            self.assertTrue(self._pool._is_pool_attendant(pending.attendant_pid, uid))
+
     def test_acquire_returns_the_member_already_claimed_by_this_process(self) -> None:
         member = PoolMember(self._server_data(15002, os.getpid()))
         member.claim_path = "unused"

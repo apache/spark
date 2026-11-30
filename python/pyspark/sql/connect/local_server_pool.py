@@ -1388,15 +1388,8 @@ class MemberAttendant:
         """
         uid = uuid.uuid4().hex[:12]
         directory.write_json(directory.conf_path(uid), seed_conf)
-        cmd = [
-            sys.executable,
-            "-m",
-            "pyspark.sql.connect.local_server_pool",
-            "--attend",
-            "--pool-dir",
-            directory.path,
-            "--uid",
-            uid,
+        # The shared prefix is what the reaping rules match to recognize this attendant.
+        cmd = _attendant_command(directory.path, uid) + [
             "--master",
             master,
             "--fingerprint",
