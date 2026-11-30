@@ -320,23 +320,24 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
   }
 
   test("SPARK-59146: pipe SET and EVAL with several assignments match chained operators") {
-    val select = "|> SELECT a, b, t.a, t.b, t.*"
-    val queries = Seq(
-      s"VALUES (1, 10) AS t(a, b) |> SET a = a + 1, b = t.a + b $select" ->
-        s"VALUES (1, 10) AS t(a, b) |> SET a = a + 1 |> SET b = t.a + b $select",
-      s"VALUES (1, 10) AS t(a, b) |> EVAL a = a + 1, b = t.a + b $select" ->
-        s"VALUES (1, 10) AS t(a, b) |> EVAL a = a + 1 |> EVAL b = t.a + b $select")
-    queries.foreach { case (severalAssignments, chained) =>
-      checkResolverGuard(severalAssignments)
-      checkResolverGuard(chained)
+    def queries(operator: String): (String, String) = {
+      val select = "|> SELECT a, b, t.a, t.b, t.*"
+      s"VALUES (1, 10) AS t(a, b) |> $operator a = a + 1, b = t.a + b $select" ->
+        s"VALUES (1, 10) AS t(a, b) |> $operator a = a + 1 |> $operator b = t.a + b $select"
     }
+    // The single-pass resolver supports pipe SET, but not pipe EVAL.
+    val (severalSetAssignments, chainedSets) = queries("SET")
+    checkResolverGuard(severalSetAssignments)
+    checkResolverGuard(chainedSets)
 
     Seq(false, true).foreach { singlePassEnabled =>
       withSQLConf(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassEnabled.toString,
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
           SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
-        queries.foreach { case (severalAssignments, chained) =>
+        val operators = if (singlePassEnabled) Seq("SET") else Seq("SET", "EVAL")
+        operators.foreach { operator =>
+          val (severalAssignments, chained) = queries(operator)
           withClue(s"Single-pass: $singlePassEnabled, query: $severalAssignments") {
             checkAnswer(sql(severalAssignments), Row(2, 11, 1, 10, 1, 10))
             checkAnswer(sql(chained), Row(2, 11, 1, 10, 1, 10))
@@ -608,13 +609,19 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
 
   test("SPARK-59146: a qualified star after pipe SET over a view with lazily built output") {
     // A Dataset that selects a LazyList of columns has a lazily evaluated output, and so has the
-    // input row that a pipe SET over it retains.
-    withTempView("lazy_output_view") {
-      spark.range(1).select(LazyList(lit(1).as("a"), lit(2).as("b")): _*)
-        .createOrReplaceTempView("lazy_output_view")
-      val result = sql("TABLE lazy_output_view |> SET a = a + 1 |> SELECT lazy_output_view.*")
-      assert(result.columns.toSeq === Seq("a", "b"))
-      checkAnswer(result, Row(1, 2))
+    // input row that a pipe SET over it retains. The single-pass resolver does not resolve such a
+    // Dataset's projection, so this runs with the fixed-point analyzer.
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withTempView("lazy_output_view") {
+        spark.range(1).select(LazyList(lit(1).as("a"), lit(2).as("b")): _*)
+          .createOrReplaceTempView("lazy_output_view")
+        val result = sql("TABLE lazy_output_view |> SET a = a + 1 |> SELECT lazy_output_view.*")
+        assert(result.columns.toSeq === Seq("a", "b"))
+        checkAnswer(result, Row(1, 2))
+      }
     }
   }
 
