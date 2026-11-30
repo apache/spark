@@ -529,8 +529,10 @@ class RelationResolution(
       // A view is interpreted via v1: project it to a `CatalogTable` and run the v1 scan path,
       // which expands the view text.
       case v: View =>
-        // The query engine does not support CHAR/VARCHAR yet, so expose such view columns as
-        // "annotated" strings, as `SessionCatalog.getTableMetadata` does for a v1 view.
+        // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo` or
+        // `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not support
+        // them, so expose such view columns as "annotated" strings, as
+        // `SessionCatalog.getTableMetadata` does for a v1 view.
         val viewTable = V1Table.toCatalogTable(catalog, ident, v)
         createDataSourceV1Scan(viewTable.copy(
           schema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)))
