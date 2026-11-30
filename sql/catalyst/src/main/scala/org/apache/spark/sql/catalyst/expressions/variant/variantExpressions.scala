@@ -612,7 +612,8 @@ case class VariantGet(
   private lazy val castArgs = VariantCastArgs(
     failOnError,
     timeZoneId,
-    zoneId)
+    zoneId,
+    incrementalJson = VariantGet.incrementalJsonEnabled(dataType))
 
   override def eval(input: InternalRow): Any = {
     val _ = parsedPath
@@ -674,12 +675,38 @@ case class VariantGet(
 }
 
 // Several parameters used by `VariantGet.cast`. Packed together to simplify parameter passing.
+// `incrementalJson` is whether the cast writes variant objects and arrays as JSON with
+// `VariantJsonWriter`; see `VariantGet.incrementalJsonEnabled`.
 case class VariantCastArgs(
     failOnError: Boolean,
     zoneStr: Option[String],
-    zoneId: ZoneId)
+    zoneId: ZoneId,
+    incrementalJson: Boolean = false)
 
 case object VariantGet {
+  /**
+   * Whether a cast to `targetType` writes variant objects and arrays as JSON with
+   * `VariantJsonWriter` (`spark.sql.variant.incrementalJsonWriter.enabled`). Only a target that
+   * holds a string can turn a variant object or array into JSON.
+   */
+  def incrementalJsonEnabled(targetType: DataType): Boolean =
+    targetType.existsRecursively(_.isInstanceOf[StringType]) &&
+      SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+
+  /**
+   * Returns the same text as `UTF8String.fromString(v.toJson(castArgs.zoneId))`. With
+   * `castArgs.incrementalJson`, each value gets a fresh `VariantJsonWriter`, so that nothing is
+   * kept between values, as with `Variant.toJson`. Scalars other than strings and binary still use
+   * `Variant.toJson`, which writes their few chars for less than a writer costs to set up.
+   */
+  def toJsonUTF8String(v: Variant, castArgs: VariantCastArgs): UTF8String = {
+    if (castArgs.incrementalJson && !VariantJsonWriter.isShortScalar(v)) {
+      UTF8String.fromBytes(VariantJsonWriter.toJsonUtf8Once(v, castArgs.zoneId))
+    } else {
+      UTF8String.fromString(v.toJson(castArgs.zoneId))
+    }
+  }
+
   /**
    * Returns whether a data type can be cast into/from variant. For scalar types, we allow a subset
    * of them. For nested types, we reject map types with a non-string key type.
@@ -791,7 +818,7 @@ case object VariantGet {
         val input = variantType match {
           case Type.OBJECT | Type.ARRAY =>
             return if (dataType.isInstanceOf[StringType]) {
-              UTF8String.fromString(v.toJson(castArgs.zoneId))
+              toJsonUTF8String(v, castArgs)
             } else {
               invalidCast()
             }

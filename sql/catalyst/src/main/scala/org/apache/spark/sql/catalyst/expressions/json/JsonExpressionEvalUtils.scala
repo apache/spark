@@ -30,7 +30,9 @@ import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow,
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonGenerator, JacksonParser, JsonInferSchema, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{ArrayData, FailFastMode, FailureSafeParser, MapData, PermissiveMode}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.types.variant.ChunkedUtf8Writer
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 import org.apache.spark.util.Utils
 
@@ -175,48 +177,74 @@ case class StructsToJsonEvaluator(
   @transient
   private lazy val writer = new CharArrayWriter()
 
+  // When the value contains a variant, encode the JSON to UTF-8 as it is written, instead of
+  // holding it as chars, then as a String, then as bytes
+  // (`spark.sql.variant.incrementalJsonWriter.enabled`).
   @transient
-  private lazy val gen = new JacksonGenerator(
-    inputSchema, writer, new JSONOptions(options, timeZoneId.get))
-
-  // This converts rows to the JSON output (as a Java String) according to the given schema.
-  @transient
-  private lazy val converter: Any => String = {
-    def getAndReset(): String = {
-      gen.flush()
-      val json = writer.toString
-      writer.reset()
-      json
+  private lazy val utf8Writer: Option[ChunkedUtf8Writer] =
+    if (inputSchema.existsRecursively(_.isInstanceOf[VariantType]) &&
+        SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)) {
+      Some(new ChunkedUtf8Writer())
+    } else {
+      None
     }
 
-    inputSchema match {
-      case _: StructType =>
-        (row: Any) =>
-          gen.write(row.asInstanceOf[InternalRow])
-          getAndReset()
-      case _: ArrayType =>
-        (arr: Any) =>
-          gen.write(arr.asInstanceOf[ArrayData])
-          getAndReset()
-      case _: MapType =>
-        (map: Any) =>
-          gen.write(map.asInstanceOf[MapData])
-          getAndReset()
-      case _: VariantType =>
-        (v: Any) =>
-          gen.write(v.asInstanceOf[VariantVal])
-          getAndReset()
+  @transient
+  private lazy val gen = new JacksonGenerator(
+    inputSchema, utf8Writer.getOrElse(writer), new JSONOptions(options, timeZoneId.get))
+
+  // Writes `value` into `gen` according to the given schema; `takeUtf8String` / `takeString`
+  // then return the JSON output and reset the buffer.
+  @transient
+  private lazy val writeValue: Any => Unit = inputSchema match {
+    case _: StructType => (row: Any) => gen.write(row.asInstanceOf[InternalRow])
+    case _: ArrayType => (arr: Any) => gen.write(arr.asInstanceOf[ArrayData])
+    case _: MapType => (map: Any) => gen.write(map.asInstanceOf[MapData])
+    case _: VariantType => (v: Any) => gen.write(v.asInstanceOf[VariantVal])
+  }
+
+  private def takeUtf8String(): UTF8String = {
+    gen.flush()
+    utf8Writer match {
+      case Some(utf8) => UTF8String.fromBytes(utf8.toByteArrayAndReset())
+      case None =>
+        val json = writer.toString
+        writer.reset()
+        UTF8String.fromString(json)
     }
   }
 
+  private def takeString(): String = {
+    gen.flush()
+    utf8Writer match {
+      case Some(utf8) => utf8.toStringAndReset()
+      case None =>
+        val json = writer.toString
+        writer.reset()
+        json
+    }
+  }
+
+  // A variant that failed part-way leaves part of its text in the generator and the writer, which
+  // are reused across rows: drop it so that it does not precede this row. (A failure inside a
+  // struct, array or map also leaves the generator inside that value, on either path.)
+  private def dropFailedRow(): Unit = utf8Writer.foreach { utf8 =>
+    gen.flush()
+    utf8.reset()
+  }
+
   final def evaluate(value: Any): Any = {
-    UTF8String.fromString(converter(value))
+    dropFailedRow()
+    writeValue(value)
+    takeUtf8String()
   }
 
   // Serializes `value` to its JSON text as a Java String, letting callers that need a String skip
   // the `UTF8String` round trip that `evaluate` performs.
   final def evaluateString(value: Any): String = {
-    converter(value)
+    dropFailedRow()
+    writeValue(value)
+    takeString()
   }
 }
 

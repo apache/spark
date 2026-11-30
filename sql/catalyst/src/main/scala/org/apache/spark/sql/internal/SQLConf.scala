@@ -8190,6 +8190,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val VARIANT_INCREMENTAL_JSON_WRITER_ENABLED =
+    buildConf("spark.sql.variant.incrementalJsonWriter.enabled")
+      .internal()
+      .doc("When true, Spark writes a variant as JSON text without first building the whole " +
+        "text as a String. JSON generators (to_json, JSON file writes, Dataset.toJSON) write " +
+        "variant values directly into their output, to_json of a value that contains a variant " +
+        "encodes its result to UTF-8 as it is written, and casts of variant objects and arrays " +
+        "to strings (including variant_get and reads of shredded Parquet variants) build the " +
+        "UTF-8 bytes directly. The JSON text is the same either way; only the error raised for " +
+        "a variant whose JSON text exceeds the maximum size differs.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL =
     buildConf("spark.sql.legacy.variantPathBackslashAsLiteral")
       .internal()
