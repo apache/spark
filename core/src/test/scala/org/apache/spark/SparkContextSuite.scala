@@ -52,6 +52,7 @@ import org.apache.spark.resource.ResourceAllocation
 import org.apache.spark.resource.ResourceUtils._
 import org.apache.spark.resource.TestResourceIDs._
 import org.apache.spark.scheduler.{LiveListenerBus, SparkListener, SparkListenerExecutorMetricsUpdate, SparkListenerJobStart, SparkListenerStageSubmitted, SparkListenerTaskEnd, SparkListenerTaskStart}
+import org.apache.spark.scheduler.FlushFailingFileSystem
 import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.util.{ThreadUtils, Utils}
@@ -1781,6 +1782,22 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     }
     assert(e.getMessage.contains(logDir.toURI.toString) ||
       (e.getCause != null && e.getCause.getMessage.contains(logDir.toURI.toString)))
+  }
+
+  test("SPARK-62291: spark.eventLog.failOnError=false releases the stream when flush fails") {
+    withTempDir { dir =>
+      FlushFailingFileSystem.openStreams.clear()
+      val conf = FlushFailingFileSystem.conf()
+        .setAppName("test")
+        .setMaster("local")
+        .set(EVENT_LOG_ENABLED, true)
+        .set(EVENT_LOG_DIR, FlushFailingFileSystem.eventLogDir(dir).toString)
+        .set(EVENT_LOG_FAIL_ON_ERROR, false)
+      sc = new SparkContext(conf)
+      assert(sc.eventLogger.isEmpty)
+      assert(FlushFailingFileSystem.openStreams.isEmpty)
+      assert(sc.parallelize(1 to 10).count() === 10)
+    }
   }
 }
 
