@@ -109,7 +109,9 @@ object PartitionPruning extends Rule[LogicalPlan] with PredicateHelper with Join
     require(filteringKeys.size == 1, "DPP Filters should only have a single broadcasting key " +
       "since there are no usage for multiple broadcasting keys at the moment.")
     val indices = Seq(joinKeys.indexOf(filteringKeys.head))
-    lazy val hasBenefit = pruningHasBenefit(
+    // A side with a UDF that needs extraction may only reuse the join's broadcast, as a standalone
+    // DPP subquery would fail on the UDF.
+    lazy val hasBenefit = !needsUDFExtraction(filteringPlan, filteringKeys) && pruningHasBenefit(
       pruningKey, partScan, filteringKeys.head, filteringPlan)
     if (reuseEnabled || hasBenefit) {
       // insert a DynamicPruning wrapper to identify the subquery during query planning
@@ -125,6 +127,19 @@ object PartitionPruning extends Rule[LogicalPlan] with PredicateHelper with Join
       // abort dynamic partition pruning
       pruningPlan
     }
+  }
+
+  /**
+   * Returns whether the filtering plan or keys have a UDF that only the "Extract Python UDFs"
+   * batch, which runs after this rule, plans for evaluation: a scalar Python UDF or a Python UDTF.
+   * That batch does not rewrite the plan of a [[DynamicPruningSubquery]], so a standalone DPP
+   * subquery, which evaluates the keys over the plan, would fail on such a UDF.
+   */
+  private def needsUDFExtraction(plan: LogicalPlan, keys: Seq[Expression]): Boolean = {
+    (keys ++ plan.flatMap(_.expressions)).exists(_.exists {
+      case _: PythonUDTF => true
+      case e => PythonUDF.isScalarPythonUDF(e)
+    })
   }
 
   /**

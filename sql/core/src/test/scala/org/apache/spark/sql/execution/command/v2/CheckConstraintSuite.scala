@@ -738,6 +738,62 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     }
   }
 
+  test("SPARK-60764: Check constraint violation on table insert - " +
+    "special characters in the condition") {
+    Seq(
+      """id > 0 OR s = "x"""",
+      """id > 0 OR s = 'x"y'""",
+      "id > 0 OR\n s = 'xy'",
+      """id > 0 OR s = 'x\\y'""",
+      """id > 0 OR s = 'x\qy'"""
+    ).foreach { condition =>
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT, s STRING) $defaultUsing")
+        sql(s"ALTER TABLE $t ADD CONSTRAINT c1 CHECK ($condition)")
+        // Read from `range` so that the check runs in whole-stage codegen.
+        sql(s"INSERT INTO $t SELECT id + 1, 'ok' FROM range(2)")
+        val error = intercept[SparkRuntimeException] {
+          sql(s"INSERT INTO $t SELECT id, 'ok' FROM range(2)")
+        }
+        checkError(
+          exception = error,
+          condition = "CHECK_CONSTRAINT_VIOLATION",
+          sqlState = "23001",
+          parameters = Map(
+            "constraintName" -> "c1",
+            "expression" -> condition,
+            "values" -> " - id : 0\n - s : ok"
+          )
+        )
+      }
+    }
+  }
+
+  test("SPARK-60764: Check constraint violation on table insert - " +
+    "special characters in the names") {
+    Seq("a\"b", "a\nb", "a\\b").foreach { name =>
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT, `$name` STRING) $defaultUsing")
+        sql(s"ALTER TABLE $t ADD CONSTRAINT `$name` CHECK (id > 0 OR `$name` = 'x')")
+        // Read from `range` so that the check runs in whole-stage codegen.
+        sql(s"INSERT INTO $t SELECT id + 1, 'ok' FROM range(2)")
+        val error = intercept[SparkRuntimeException] {
+          sql(s"INSERT INTO $t SELECT id, 'ok' FROM range(2)")
+        }
+        checkError(
+          exception = error,
+          condition = "CHECK_CONSTRAINT_VIOLATION",
+          sqlState = "23001",
+          parameters = Map(
+            "constraintName" -> name,
+            "expression" -> s"id > 0 OR `$name` = 'x'",
+            "values" -> s" - $name : ok\n - id : 0"
+          )
+        )
+      }
+    }
+  }
+
   test("Check constraint violation on table update - top level column") {
     withNamespaceAndTable("ns", "tbl", rowLevelOPCatalog) { t =>
       sql(s"CREATE TABLE $t (id INT, value INT," +
@@ -1208,6 +1264,44 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
         checkAnswer(spark.table(target),
           Seq(Row(1, 10, Seq(5, 6)), Row(2, 20, Seq(7, 8)),
             Row(3, 30, null), Row(4, 40, null)))
+      }
+    }
+  }
+
+  test("SPARK-61927: Check constraint is not evaluated on rows a join or a subquery removes") {
+    withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { target =>
+      withNamespaceAndTable("ns", "tbl2", nonPartitionCatalog) { source =>
+        sql(s"CREATE TABLE $target (id INT, value INT," +
+          s" CONSTRAINT positive_id CHECK (id > 0)) $defaultUsing")
+        sql(s"CREATE TABLE $source (id INT, value INT) $defaultUsing")
+        sql(s"INSERT INTO $source VALUES (-1, 10), (1, 20)")
+
+        sql(s"INSERT INTO $target SELECT s.id, s.value FROM $source s " +
+          "JOIN VALUES (20) AS v(value) ON s.value = v.value")
+        sql(s"INSERT INTO $target SELECT id, value FROM $source " +
+          "WHERE value IN (SELECT * FROM VALUES (20))")
+        checkAnswer(spark.table(target), Seq(Row(1, 20), Row(1, 20)))
+      }
+    }
+  }
+
+  test("SPARK-61927: Check constraint is not evaluated on source rows a merge does not insert") {
+    withNamespaceAndTable("ns", "tbl", rowLevelOPCatalog) { target =>
+      withNamespaceAndTable("ns", "tbl2", rowLevelOPCatalog) { source =>
+        sql(s"CREATE TABLE $target (id INT, value INT," +
+          s" CONSTRAINT positive_id CHECK (id > 0)) $defaultUsing")
+        sql(s"CREATE TABLE $source (id INT, value INT) $defaultUsing")
+        sql(s"INSERT INTO $target VALUES (5, 10)")
+        sql(s"INSERT INTO $source VALUES (-1, 10), (1, 20)")
+
+        sql(
+          s"""
+             |MERGE INTO $target t
+             |USING $source s
+             |ON t.value = s.value
+             |WHEN NOT MATCHED THEN INSERT(id, value) VALUES (s.id, s.value)
+             |""".stripMargin)
+        checkAnswer(spark.table(target), Seq(Row(5, 10), Row(1, 20)))
       }
     }
   }

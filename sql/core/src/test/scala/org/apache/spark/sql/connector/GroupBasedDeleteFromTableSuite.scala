@@ -18,7 +18,8 @@
 package org.apache.spark.sql.connector
 
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.expressions.InSubquery
+import org.apache.spark.sql.catalyst.expressions.{DynamicPruning, InSubquery}
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 
@@ -35,6 +36,33 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         |""".stripMargin)
 
     sql(s"DELETE FROM $tableNameAsString WHERE id IN (1, 100)")
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(2, 2, "software") :: Row(3, 3, "hr") :: Row(4, 4, "hr") :: Nil)
+
+    checkLastWriteInfo(
+      expectedRowSchema = table.schema,
+      expectedMetadataSchema = Some(StructType(Array(PARTITION_FIELD, INDEX_FIELD))))
+
+    checkLastWriteLog(
+      writeWithMetadataLogEntry(metadata = Row("hr", 1), data = Row(3, 3, "hr")),
+      writeWithMetadataLogEntry(metadata = Row("hr", 2), data = Row(4, 4, "hr")))
+    checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 2)
+  }
+
+  test("SPARK-60667: delete with type coercion preserves metadata columns for " +
+    "carried-over records") {
+    createAndInitTable("pk INT NOT NULL, id INT, dep STRING",
+      """{ "pk": 1, "id": 1, "dep": "hr" }
+        |{ "pk": 2, "id": 2, "dep": "software" }
+        |{ "pk": 3, "id": 3, "dep": "hr" }
+        |{ "pk": 4, "id": 4, "dep": "hr" }
+        |""".stripMargin)
+
+    // the condition references a metadata column and needs type coercion (`id < 1.5`),
+    // so the DELETE is resolved only in a later iteration of the analyzer
+    sql(s"DELETE FROM $tableNameAsString WHERE _partition = 'hr' AND id < 1.5")
 
     checkAnswer(
       sql(s"SELECT * FROM $tableNameAsString"),
@@ -166,6 +194,28 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
     }
   }
 
+  test("SPARK-60878: delete with a NOT EXISTS subquery on the group key") {
+    withTempView("kept_dep") {
+      createAndInitTable("id INT, salary INT, dep STRING",
+        """{ "id": 1, "salary": 300, "dep": 'hr' }
+          |{ "id": 2, "salary": 150, "dep": 'software' }
+          |{ "id": 3, "salary": 120, "dep": 'hr' }
+          |""".stripMargin)
+
+      Seq("hr").toDF("d").createOrReplaceTempView("kept_dep")
+
+      // `d <> 'x'` is a selective predicate, so dynamic partition pruning applies to the join
+      sql(s"DELETE FROM $tableNameAsString t " +
+        "WHERE NOT EXISTS (SELECT 1 FROM kept_dep WHERE d = t.dep AND d <> 'x')")
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(1, 300, "hr") :: Row(3, 120, "hr") :: Nil)
+
+      checkReplacedPartitions(Seq("software"))
+    }
+  }
+
   test("delete runtime group filtering (DPP enabled)") {
     withSQLConf(SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true") {
       checkDeleteRuntimeGroupFiltering()
@@ -277,6 +327,34 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
 
       checkReplacedPartitions(Seq("software", "hr"))
       checkDeleteMetrics(numDeletedRows = 1, numCopiedRows = 2)
+    }
+  }
+
+  test("SPARK-60863: delete with a scalar subquery condition on the group key") {
+    withTempView("src") {
+      createAndInitTable("pk INT NOT NULL, id INT, salary INT, dep STRING",
+        """{ "pk": 1, "id": 1, "salary": 300, "dep": "hr" }
+          |{ "pk": 2, "id": 2, "salary": 150, "dep": "software" }
+          |{ "pk": 3, "id": 3, "salary": 120, "dep": "hr" }
+          |""".stripMargin)
+      Seq("hr").toDF("d").createOrReplaceTempView("src")
+
+      // every hr row matches, so the negated condition that selects the rows to copy over drops
+      // hr, and pruning the scan with it would leave hr out of the groups to replace
+      val executedPlan = executeAndKeepPlan {
+        sql(s"DELETE FROM $tableNameAsString WHERE dep = (SELECT max(d) FROM src)")
+      }
+      val batchScans = collect(executedPlan) { case s: BatchScanExec => s }
+      assert(batchScans.nonEmpty)
+      batchScans.foreach { batchScan =>
+        assert(batchScan.runtimeFilters.forall(_.isInstanceOf[DynamicPruning]),
+          s"expected only the group filter as a runtime filter, got ${batchScan.runtimeFilters}")
+      }
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Row(2, 2, 150, "software") :: Nil)
+      checkReplacedPartitions(Seq("hr"))
     }
   }
 }
