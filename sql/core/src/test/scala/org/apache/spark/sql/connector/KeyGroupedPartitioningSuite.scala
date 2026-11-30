@@ -2991,6 +2991,10 @@ class KeyGroupedPartitioningSuite
         val both = asOf("i.id = p.item_id AND i.id = 1")
         checkAnswer(both, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
         assert(shuffles(both) == 1, "purchases is shuffled onto the bucket layout")
+        // With the literal first, the position is still rebuilt over the key that reads a column.
+        val reversed = asOf("i.id = 1 AND i.id = p.item_id")
+        checkAnswer(reversed, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
+        assert(shuffles(reversed) == 1, "purchases is shuffled onto the bucket layout")
         // A key that reads no column without being a literal, a scalar subquery, is refused too.
         val subquery = asOf(s"i.id = (SELECT min(item_id) FROM testcat.ns.$purchases)")
         checkAnswer(subquery, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))

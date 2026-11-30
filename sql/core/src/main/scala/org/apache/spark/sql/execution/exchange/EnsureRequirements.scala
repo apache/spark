@@ -383,9 +383,11 @@ case class EnsureRequirements(
           paired.zip(specs).zipWithIndex.forall { case ((pairedMember, spec), j) =>
             j == index || spec.isEmpty || pairedMember.isDefined
           }) &&
-          paired.zip(coPartitioned).zipWithIndex.forall { case ((pairedMember, required), j) =>
-            j == index || pairedMember.isDefined ||
-              required.forall(r => member.canCreatePartitioningOver(r.clustering))
+          // `canCreatePartitioningOver` first, so the pairing is worked out only where a child
+          // would be shuffled onto a layout that cannot build over its keys.
+          coPartitioned.zipWithIndex.forall { case (required, j) =>
+            j == index || required.forall(r => member.canCreatePartitioningOver(r.clustering)) ||
+              paired(j).isDefined
           }
     }
     val pairings: Seq[Seq[Pairing]] = childMembers.zipWithIndex.map { case (members, index) =>

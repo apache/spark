@@ -1029,7 +1029,8 @@ case class KeyedPartitioning(
    * Not the same question as `KeyedShuffleSpec.keyPositions`, and the two must not be merged. That
    * one answers, per expression, which cluster key the expression is a function *of*. That is
    * what `KeyedShuffleSpec.createPartitioning` needs, since it rebuilds the expression over the
-   * other side's clustering with `rebuiltOver(te, clustering(positionSet.head))`. Handing it
+   * other side's clustering with `rebuiltOver(te, rebuildKey(clustering, positionSet))`, over the
+   * first key at those positions that reads a column. Handing it
    * the second form above would rebuild a `years(ts)` clustered on `years(ts)` as
    * `years(years(ts))`.
    * The two coincide exactly where every expression has a single reference and no expression is
