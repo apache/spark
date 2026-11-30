@@ -47,7 +47,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
       "SELECT :first:second:third" -> "SELECT 'first' 'second' 'third'")
 
     cases.foreach { case (sql, expected) =>
-      val ParameterSubstitution(result, _, mapper, _) =
+      val ParameterSubstitution(result, _, mapper) =
         ParameterHandler.substituteParameters(sql, context)
       assert(result === expected)
       assert(mapper.mapToOriginal(result.indexOf("'second'")) === sql.indexOf(":second"))
@@ -71,13 +71,13 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
       "json" -> Literal("{\"a\":{\"b\":1}}"),
       "array" -> Literal("[1]"),
       "value" -> Literal("{\"field\":1}")))
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(
       "SELECT :json:a.b, :array:[0], parse_json(:value):field, v:field FROM t", context)
     assert(result ===
       "SELECT '{\"a\":{\"b\":1}}':a.b, '[1]':[0], " +
         "parse_json('{\"field\":1}'):field, v:field FROM t")
 
-    val ParameterSubstitution(variantResult, _, _, _) = new SubstituteParamsParser().substitute(
+    val ParameterSubstitution(variantResult, _, _) = new SubstituteParamsParser().substitute(
       "SELECT :variant:a", Map("variant" -> "PARSE_JSON('{\"a\":1}')"))
     assert(variantResult === "SELECT PARSE_JSON('{\"a\":1}'):a")
   }
