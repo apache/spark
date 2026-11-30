@@ -601,9 +601,18 @@ case class JsonTable(
     new GenericInternalRow(values)
   }
 
+  // Read where the rows are produced: it changes how much of a document is held in memory, not the
+  // result.
+  @transient private lazy val streamRows: Boolean = SQLConf.get.jsonTableStreamRows
+
   override def eval(input: InternalRow): IterableOnce[InternalRow] = {
     val json = child.eval(input).asInstanceOf[UTF8String]
-    rowEvaluator.evaluateRows(json, columnTrie, columnKinds.length) match {
+    val resolved = if (streamRows) {
+      rowEvaluator.streamRows(json, columnTrie, columnKinds.length)
+    } else {
+      rowEvaluator.evaluateRows(json, columnTrie, columnKinds.length)
+    }
+    resolved match {
       case Some(rows) =>
         // A manual Long counter for FOR ORDINALITY: `zipWithIndex` is Int-based and would wrap
         // past Int.MaxValue for a very large array, whereas ordinality is a BIGINT. Columns are

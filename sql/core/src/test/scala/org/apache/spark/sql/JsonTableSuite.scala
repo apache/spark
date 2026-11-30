@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -585,9 +585,7 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
   }
 
   test("large array row source is expanded correctly") {
-    // A big array is fully and correctly expanded. The columns of every row are resolved in a
-    // single pass over the document, which is checked to be a single well-formed JSON value before
-    // any row is produced.
+    // A big array is fully and correctly expanded.
     val n = 5000
     val arr = (1 to n).map(i => s"""{"id":$i}""").mkString(",")
     val json = s"""{"items":[$arr]}"""
@@ -781,8 +779,7 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
   }
 
   test("array row source over many input rows without leaking parsers") {
-    // Many input rows, each with a `[*]` array row source, must all shred correctly; each input
-    // row's parser is closed before its rows are produced.
+    // Many input rows, each with a `[*]` array row source, must all shred correctly.
     withTempView("docs") {
       spark.range(0, 200)
         .selectExpr("concat('{\"items\":[{\"v\":', id, '},{\"v\":', id, '}]}') AS j")
@@ -887,4 +884,10 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
         """.stripMargin),
       Seq(Row(true, 1), Row(true, 2)))
   }
+}
+
+/** Runs the [[JsonTableSuite]] tests with JSON_TABLE reading a document's rows one at a time. */
+class JsonTableStreamRowsSuite extends JsonTableSuite {
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JSON_TABLE_STREAM_ROWS.key, "true")
 }

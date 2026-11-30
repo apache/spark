@@ -24,7 +24,7 @@ import scala.util.parsing.combinator.RegexParsers
 import com.fasterxml.jackson.core._
 import com.fasterxml.jackson.core.json.JsonReadFeature
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow, GetJsonObject, SpecializedGetters}
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonGenerator, JacksonParser, JsonInferSchema, JSONOptions}
@@ -626,7 +626,8 @@ object PositionResult {
  *     whether the row path ended in `[*]`, and the trie of the column paths, resolves the columns
  *     of every row that the [[org.apache.spark.sql.catalyst.expressions.JsonTable]] generator
  *     produces. `$.items[*]` (containerPath `$.items`, `explodeRoot` = true) explodes an array into
- *     rows; `$` or `$.x` (`explodeRoot` = false) yields exactly one row.
+ *     rows; `$` or `$.x` (`explodeRoot` = false) yields exactly one row. [[streamRows]] does the
+ *     same but resolves the rows one at a time as they are pulled.
  *   - [[lookup]] -- `JSON_VALUE` single-scalar extraction, over a wildcard-free path
  *     (`explodeRoot` = false).
  *   - [[pathExists]] -- `JSON_EXISTS` existence test. Here `containerPath` MAY contain wildcards
@@ -656,7 +657,7 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
    * again), and then checks with [[drainToRootEnd]] that nothing follows the root value. The rows
    * are buffered until that check passes, so that a valid prefix followed by trailing content
    * yields `None` before any row is produced, as a fully malformed input does. The cost is that
-   * every row's column results are held at once.
+   * every row's column results are held at once; [[streamRows]] avoids that.
    */
   final def evaluateRows(
       json: UTF8String,
@@ -679,33 +680,147 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
       numColumns: Int): Option[Iterator[Array[JsonPathResult]]] = {
     if (parser.nextToken() == null) return None // empty or whitespace-only
     val rows = mutable.ArrayBuffer.empty[Array[JsonPathResult]]
-    // Resolves the columns of the row at the parser's current token, consuming the row.
-    def resolveRow(): Unit = {
-      val out = Array.fill[JsonPathResult](numColumns)(JsonPathResult.Missing)
-      // No path columns (e.g. an ordinality-only table): nothing to resolve within the row.
-      if (trie.isEmpty) skipRest(parser) else navigateAll(parser, trie, out)
-      rows += out
-    }
     positionAt(parser, containerPath) match {
       case PositionResult.Missing =>
         // The row path matched nothing: no rows, if the input is well-formed (checked below).
       case PositionResult.NullValue =>
         // The container is JSON null. `[*]` over a non-array is an error; otherwise one row.
         if (explodeRoot) return None
-        resolveRow()
+        rows += resolveRow(parser, trie, numColumns)
       case PositionResult.AtValue if !explodeRoot =>
-        resolveRow()
+        rows += resolveRow(parser, trie, numColumns)
       case PositionResult.AtValue =>
         // `[*]` requires an array; a non-array match is an error.
         if (parser.currentToken != JsonToken.START_ARRAY) return None
         var token = parser.nextToken()
         while (token != JsonToken.END_ARRAY) {
           if (token == null) return None // truncated
-          resolveRow()
+          rows += resolveRow(parser, trie, numColumns)
           token = parser.nextToken()
         }
     }
     if (drainToRootEnd(parser)) Some(rows.iterator) else None
+  }
+
+  /** Resolves the columns of the row at the parser's current token, consuming the row. */
+  private def resolveRow(
+      parser: JsonParser,
+      trie: JsonTablePathTrie,
+      numColumns: Int): Array[JsonPathResult] = {
+    val out = Array.fill[JsonPathResult](numColumns)(JsonPathResult.Missing)
+    // No path columns (e.g. an ordinality-only table): nothing to resolve within the row.
+    if (trie.isEmpty) skipRest(parser) else navigateAll(parser, trie, out)
+    out
+  }
+
+  /**
+   * Like [[evaluateRows]], but first checks that the input is a single well-formed JSON value and
+   * then resolves the rows of a `[*]` row source one at a time as they are pulled. Only one row is
+   * held at once, and a consumer that stops early, such as a LIMIT, does not resolve the rest, at
+   * the cost of a second pass over the input.
+   *
+   * The check skips values without reading them, so a value that fails only when it is read, such
+   * as a string over Jackson's length limit, throws while the rows are pulled instead of yielding
+   * `None`.
+   */
+  final def streamRows(
+      json: UTF8String,
+      trie: JsonTablePathTrie,
+      numColumns: Int): Option[Iterator[Array[JsonPathResult]]] = {
+    if (json == null || !isSingleWellFormedValue(json)) return None
+    // Ownership of `parser` transfers to the row iterator, which closes it; in every other branch
+    // it is closed before returning.
+    val parser = CreateJacksonParser.utf8String(jsonFactory, json)
+    var transferred = false
+    try {
+      parser.nextToken()
+      positionAt(parser, containerPath) match {
+        case PositionResult.Missing =>
+          Some(Iterator.empty)
+        case PositionResult.NullValue =>
+          // `[*]` over a non-array is an error; otherwise one row.
+          if (explodeRoot) None else Some(Iterator.single(resolveRow(parser, trie, numColumns)))
+        case PositionResult.AtValue if !explodeRoot =>
+          Some(Iterator.single(resolveRow(parser, trie, numColumns)))
+        case PositionResult.AtValue =>
+          if (parser.currentToken != JsonToken.START_ARRAY) {
+            None
+          } else {
+            val rows = rowIterator(parser, trie, numColumns)
+            transferred = true
+            Some(rows)
+          }
+      }
+    } catch {
+      case _: JsonProcessingException => None
+    } finally {
+      if (!transferred) parser.close()
+    }
+  }
+
+  // The parser owned by an outstanding `rowIterator`, or null. `GenerateExec` drains the rows of an
+  // input row before it evaluates the next one, so at most one is open per task at a time.
+  @transient private var openRowParser: JsonParser = _
+  @transient private var completionListenerRegistered = false
+
+  /** Whether a row iterator still holds an open parser (for tests). */
+  private[json] def hasOpenRowParser: Boolean = openRowParser != null && !openRowParser.isClosed
+
+  /**
+   * Resolves the rows of the array the `parser` is positioned at (`START_ARRAY`) one at a time. The
+   * iterator owns `parser` and closes it once exhausted. The `Generator` API has no close hook, so
+   * to also close it when the consumer stops early (e.g. a LIMIT, or a failed cast), one
+   * task-completion listener per evaluator, i.e. per task, closes whichever parser is still open,
+   * rather than one listener per input row.
+   */
+  private def rowIterator(
+      parser: JsonParser,
+      trie: JsonTablePathTrie,
+      numColumns: Int): Iterator[Array[JsonPathResult]] = {
+    openRowParser = parser
+    if (!completionListenerRegistered) {
+      Option(TaskContext.get()).foreach { tc =>
+        tc.addTaskCompletionListener[Unit] { _ =>
+          val p = openRowParser
+          if (p != null && !p.isClosed) p.close()
+        }
+        completionListenerRegistered = true
+      }
+    }
+    new Iterator[Array[JsonPathResult]] {
+      private var token = parser.nextToken()
+
+      override def hasNext: Boolean = {
+        val more = token != null && token != JsonToken.END_ARRAY
+        if (!more) close()
+        more
+      }
+
+      override def next(): Array[JsonPathResult] = {
+        val row = resolveRow(parser, trie, numColumns)
+        token = parser.nextToken()
+        row
+      }
+
+      private def close(): Unit = {
+        if (!parser.isClosed) parser.close()
+        if (openRowParser eq parser) openRowParser = null
+      }
+    }
+  }
+
+  /**
+   * Returns true if the input is exactly one well-formed JSON value with no trailing content, so a
+   * valid prefix followed by garbage, or an empty document, is malformed.
+   */
+  private def isSingleWellFormedValue(json: UTF8String): Boolean = {
+    try {
+      Utils.tryWithResource(CreateJacksonParser.utf8String(jsonFactory, json)) { parser =>
+        parser.nextToken() != null && { parser.skipChildren(); parser.nextToken() == null }
+      }
+    } catch {
+      case _: JsonProcessingException => false
+    }
   }
 
   /**
