@@ -3902,7 +3902,7 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
 
         if axis == 1:
             if not isinstance(self.columns, pd.DatetimeIndex):
-                raise TypeError("Index must be DatetimeIndex")
+                raise TypeError("Columns must be DatetimeIndex")
         elif not isinstance(self.index, ps.DatetimeIndex):
             raise TypeError("Index must be DatetimeIndex")
 
@@ -4009,7 +4009,7 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         if axis == 1:
             columns = self.columns
             if not isinstance(columns, pd.DatetimeIndex):
-                raise TypeError("Index must be DatetimeIndex")
+                raise TypeError("Columns must be DatetimeIndex")
             # Column labels live on the driver, so compute the positions with pandas.
             indexer = columns.indexer_at_time(time)
             return cast(DataFrame, self.iloc[:, indexer.tolist()])

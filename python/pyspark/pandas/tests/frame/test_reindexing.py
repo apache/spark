@@ -96,7 +96,7 @@ class FrameReindexingMixin:
         with self.assertRaisesRegex(NotImplementedError, "'asof' argument is not supported"):
             psdf.at_time("0:15", asof=True)
 
-        with self.assertRaisesRegex(TypeError, "Index must be DatetimeIndex"):
+        with self.assertRaisesRegex(TypeError, "Columns must be DatetimeIndex"):
             psdf.at_time("0:15", axis=1)
 
         psdf = ps.DataFrame({"A": [1, 2, 3, 4]})
@@ -113,7 +113,7 @@ class FrameReindexingMixin:
         # pandas-on-Spark, so only compare the shape.
         self.assertEqual(pdf.at_time("0:30", axis=1).shape, psdf.at_time("0:30", axis=1).shape)
 
-        with self.assertRaisesRegex(TypeError, "Index must be DatetimeIndex"):
+        with self.assertRaisesRegex(TypeError, "Columns must be DatetimeIndex"):
             ps.DataFrame({"A": [1, 2]}).at_time("0:20", axis=1)
 
         psser = ps.Series([1, 2, 3, 4], index=cols)
@@ -160,7 +160,7 @@ class FrameReindexingMixin:
             psdf.between_time("0:15", "0:45").sort_index(),
         )
 
-        with self.assertRaisesRegex(TypeError, "Index must be DatetimeIndex"):
+        with self.assertRaisesRegex(TypeError, "Columns must be DatetimeIndex"):
             psdf.between_time("0:15", "0:45", axis=1)
 
         psdf = ps.DataFrame({"A": [1, 2, 3, 4]})
@@ -215,7 +215,7 @@ class FrameReindexingMixin:
                 psdf.between_time("0:20", "1:00", inclusive=inclusive, axis=1),
             )
 
-        with self.assertRaisesRegex(TypeError, "Index must be DatetimeIndex"):
+        with self.assertRaisesRegex(TypeError, "Columns must be DatetimeIndex"):
             ps.DataFrame({"A": [1, 2]}).between_time("0:15", "0:45", axis=1)
 
         psser = ps.Series([1, 2, 3, 4], index=cols)
