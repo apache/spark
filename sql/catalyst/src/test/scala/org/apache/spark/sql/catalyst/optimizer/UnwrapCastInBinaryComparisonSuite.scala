@@ -21,6 +21,7 @@ import java.time.{LocalDate, LocalDateTime, LocalTime, ZoneId}
 
 import scala.collection.immutable.HashSet
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans.DslLogicalPlan
 import org.apache.spark.sql.catalyst.expressions._
@@ -566,6 +567,51 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
 
     assertEquivalent(dateToStrCast === "2023-01-01", computedDate === dateLit)
     assertEquivalent(dateToStrCast <=> "2023-01-01", computedDate <=> dateLit)
+  }
+
+  test("SPARK-62378: range predicates require fromExp to be deterministic") {
+    // CollapseProject.isCheap accepts a PythonUDF unconditionally (see Optimizer.isCheap), but a
+    // Python UDF can be nondeterministic. Embedding one twice -- once in the range guard, once
+    // more in the rewritten comparison -- would then risk two different evaluations for what
+    // should be a single value, so the range-predicate rewrite must also require fromExp to be
+    // deterministic. `=`/`<=>` embed fromExp only once either way and still rewrite.
+    val nondeterministicDate = PythonUDF(
+      "udf", null, DateType, Seq(f7), PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = false)
+    val dateToStrCast = Cast(nondeterministicDate, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    val gt = dateToStrCast > "2023-01-01"
+    assertEquivalent(gt, gt, evaluate = false)
+    val lte = dateToStrCast <= "2023-01-01"
+    assertEquivalent(lte, lte, evaluate = false)
+
+    assertEquivalent(
+      dateToStrCast === "2023-01-01", nondeterministicDate === dateLit, evaluate = false)
+    assertEquivalent(
+      dateToStrCast <=> "2023-01-01", nondeterministicDate <=> dateLit, evaluate = false)
+  }
+
+  test("SPARK-62378: range predicates never rewrite a Nondeterministic fromExp") {
+    // Unlike the PythonUDF case above, CollapseProject.isCheap already declines every
+    // Nondeterministic expression today: the `Nondeterministic` trait forces `foldable = false`,
+    // and nothing else in isCheap's pattern match covers it. This test pins the outcome against
+    // `fromExp.deterministic` directly, independent of isCheap's current implementation, so it
+    // keeps failing if isCheap is ever changed to accept some other cheap-looking Nondeterministic
+    // expression the way it already does for PythonUDF.
+    val nondeterministicDate = CurrentBatchTimestamp(0L, DateType)
+    assert(!nondeterministicDate.deterministic)
+    val dateToStrCast = Cast(nondeterministicDate, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    val gt = dateToStrCast > "2023-01-01"
+    assertEquivalent(gt, gt, evaluate = false)
+    val lte = dateToStrCast <= "2023-01-01"
+    assertEquivalent(lte, lte, evaluate = false)
+
+    assertEquivalent(
+      dateToStrCast === "2023-01-01", nondeterministicDate === dateLit, evaluate = false)
+    assertEquivalent(
+      dateToStrCast <=> "2023-01-01", nondeterministicDate <=> dateLit, evaluate = false)
   }
 
   test("SPARK-62378: range-predicate rewrite's runtime guard is correct for an " +

@@ -453,8 +453,9 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       val dateDays = dateValue.asInstanceOf[Int]
       // The range-predicate rewrite embeds `fromExp` twice (the range guard plus the rewritten
       // comparison), so it's only safe when re-evaluating `fromExp` is cheap -- the same bar
-      // `CollapseProject.isCheap` uses to decide whether an expression may be duplicated.
-      val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) &&
+      // `CollapseProject.isCheap` uses to decide whether an expression may be duplicated -- and
+      // deterministic, so that the two copies are guaranteed to agree.
+      val canRewriteRangePredicate = CollapseProject.isCheap(fromExp) && fromExp.deterministic &&
         dateDays >= minDateDays && dateDays <= maxDateDays
       exp match {
         case Equality(_, _) => Some(rewritten)
