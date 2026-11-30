@@ -1406,7 +1406,7 @@ class UDFSuite extends SharedSparkSession {
                 i.toString
               }
               check(scan.select($"id", h($"id").as("u")).where(upper($"u") === "5"), 1, 10)
-              check(scan.select($"id", h($"id").as("u")).where($"u".like("5%")), 1, 10)
+              check(scan.select($"id", h($"id").as("u")).where($"u".rlike("^5")), 1, 10)
               // A filter above an outer join: the check over `u` would be pushed alone into the
               // left input and in-lined there, calling `f` twice per row.
               val right = scan.select(($"id" * 2).as("rid"), lit(-5L).as("y"))
@@ -1443,7 +1443,8 @@ class UDFSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62394: Another UDF of the projection below a filter kept above it") {
+  test("SPARK-62394: A filter kept above a projection computes another UDF column of it on " +
+      "every row without whole-stage codegen") {
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       val calls = spark.sparkContext.longAccumulator("calls")
       val f = udf { (i: Long) =>
@@ -1467,7 +1468,9 @@ class UDFSuite extends SharedSparkSession {
           assert(query.collect().length == 3)
           assert(calls.value == 10)
         }
-        // Without it, the projection computes `u` on every row, as in 4.3.0, so `g` fails on id 3.
+        // Without it, the projection computes `u` on every row, as in 4.3.0, so `g` fails on id 3,
+        // a known difference from the in-lined filter (see the PR description of SPARK-62394);
+        // a fix for it would invert this assertion.
         withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
           val e = intercept[Exception](query.collect())
           assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)

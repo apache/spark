@@ -635,6 +635,12 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
             Substring(t, 1, 1) === "a").foreach { c =>
           assert(conjunctsOver(strings, c, inOrder).contains(IsNotNull(t).canonicalized), c)
         }
+        // But not a pattern that is a NULL constant, which the generated code of `Like` and
+        // `RLike` does not evaluate the string for.
+        val nullPattern = Literal.create(null, StringType)
+        Seq(Like(t, nullPattern, '\\'), RLike(t, nullPattern)).foreach { c =>
+          assert(!conjunctsOver(strings, c, inOrder).contains(IsNotNull(t).canonicalized), c)
+        }
         // `substring` skips its position when its string is NULL.
         val position = Substring(Cast(k, StringType), i, 1) === "1"
         assert(conjuncts(position && i > 1, inOrder) ===
