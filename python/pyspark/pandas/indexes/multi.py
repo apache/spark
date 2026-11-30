@@ -22,7 +22,8 @@ import pandas as pd
 from pandas.api.types import is_hashable, is_list_like
 
 from pyspark import pandas as ps
-from pyspark.pandas._typing import Label, Name, Scalar
+from pyspark.pandas._typing import Dtype, Label, Name, Scalar
+from pyspark.pandas.data_type_ops.base import _is_object_dtype
 from pyspark.pandas.exceptions import PandasNotImplementedError
 from pyspark.pandas.frame import DataFrame
 from pyspark.pandas.indexes.base import Index
@@ -735,6 +736,34 @@ class MultiIndex(Index):
                    )
         """
         return cast(MultiIndex, super().copy(deep=deep))
+
+    def astype(self, dtype: Union[str, type, Dtype]) -> "MultiIndex":
+        """
+        Cast to the specified dtype. Only ``object`` is supported, as in pandas, in which
+        case this returns a copy of the MultiIndex.
+
+        Parameters
+        ----------
+        dtype : data type
+            Only ``object`` (or ``"object"``, ``"O"``) is supported.
+
+        Returns
+        -------
+        MultiIndex
+
+        Examples
+        --------
+        >>> psmidx = ps.MultiIndex.from_tuples([(1, 'a'), (2, 'b')])
+        >>> psmidx.astype(object)
+        MultiIndex([(1, 'a'),
+                    (2, 'b')],
+                   )
+        """
+        if not _is_object_dtype(dtype):
+            raise TypeError(
+                "Setting a MultiIndex dtype to anything other than object is not supported"
+            )
+        return self.copy()
 
     def symmetric_difference(  # type: ignore[override]
         self,
