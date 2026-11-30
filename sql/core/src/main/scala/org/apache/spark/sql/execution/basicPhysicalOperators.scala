@@ -665,7 +665,21 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
     } else {
       Nil
     }
-    positioned.map { case (_, idx) =>
+    val lastRequired = if (afterNullable) -1 else {
+      notNullPreds.take(precedingNotNulls(k)).zipWithIndex.collect {
+        case (IsNotNull(n), idx) if !generated(idx) && !n.isInstanceOf[Attribute] &&
+            mayRaise(n) && conjunct.exists(_.semanticEquals(n)) => idx
+      }.lastOption.getOrElse(-1)
+    }
+    val toGenerate = if (lastRequired < 0) {
+      positioned
+    } else {
+      val positionedIndices = positioned.map(_._2).toSet
+      pending.filter { case (_, idx) =>
+        idx <= lastRequired || positionedIndices.contains(idx)
+      }
+    }
+    toGenerate.map { case (_, idx) =>
       generated(idx) = true
       idx
     }
@@ -735,8 +749,8 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
       // the expression are covered by the checks above.
       val nestedChecks = if (afterNullable) Nil else notNullPreds.zipWithIndex.collect {
         case (IsNotNull(n), idx)
-            if !generated(idx) && !n.isInstanceOf[Attribute] &&
-              (!mayRaise(n) || idx < precedingNotNulls(k)) && c.exists(_.semanticEquals(n)) =>
+            if !generated(idx) && !n.isInstanceOf[Attribute] && !mayRaise(n) &&
+              c.exists(_.semanticEquals(n)) =>
           generated(idx) = true
           idx
       }
