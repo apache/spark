@@ -31,7 +31,8 @@ import org.apache.spark.sql.execution.{DummySparkPlan, ProjectExec, SortExec, Un
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{
+  BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.python.FlatMapCoGroupsInPandasExec
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
@@ -1505,21 +1506,45 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
       // BroadcastQueryStageExec and ReusedExchangeExec on a broadcast build side do not block
       // reordering the streamed BatchScan.
-      val mode = HashedRelationBroadcastMode(Seq(b1), isNullAware = false)
-      val bcast = BroadcastExchangeExec(mode, ProjectExec(Seq(b1), DummySparkPlan()))
+      val streamed =
+        new DummySparkPlanWithBatchScanChild(KeyGroupedPartitioning(Seq(a1), keys.size, keys))
+      val buildChild = ProjectExec(Seq(b1), DummySparkPlan())
+      // The mode the join requires: over its bound key, cast to long.
+      val mode = BroadcastHashJoinExec(Seq(a1), Seq(b1), Inner, BuildRight, None, streamed,
+        buildChild).requiredChildDistribution(1).asInstanceOf[BroadcastDistribution].mode
+      val bcast = BroadcastExchangeExec(mode, buildChild)
       Seq(
         BroadcastQueryStageExec(0, bcast, bcast),
         ReusedExchangeExec(Seq(b1), bcast)
       ).foreach { buildLeaf =>
         val bhj = BroadcastHashJoinExec(
-          Seq(a1), Seq(b1), Inner, BuildRight, None,
-          new DummySparkPlanWithBatchScanChild(KeyGroupedPartitioning(Seq(a1), keys.size, keys)),
-          buildLeaf)
+          Seq(a1), Seq(b1), Inner, BuildRight, None, streamed, buildLeaf)
         val plannedBhj = EnsureRequirements.apply(SortExec(descOrder, global = true, bhj))
+        // The build leaf is kept as it is, so the walk reaches it.
+        assert(plannedBhj.collect { case b: BroadcastExchangeExec => b }.isEmpty)
         assert(plannedBhj.collect { case s: ShuffleExchangeExec => s }.isEmpty)
         assert(plannedBhj.collect { case b: BatchScanExec => b.spjParams.commonPartitionValues } ===
           Seq(Some(reversed)))
       }
+
+      // A local sort below does not block reordering, whereas a kept global sort does.
+      val ascOrder = Seq(SortOrder(a1, Ascending))
+      val overLocalSort = SortExec(descOrder, global = true,
+        SortExec(ascOrder, global = false, streamed))
+      val plannedLocal = EnsureRequirements.apply(overLocalSort)
+      assert(plannedLocal.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      assert(plannedLocal.collect { case b: BatchScanExec => b.spjParams.commonPartitionValues } ===
+        Seq(Some(reversed)))
+
+      val overGlobalSort = SortExec(descOrder, global = true,
+        SortExec(ascOrder, global = true, streamed))
+      val plannedGlobal = EnsureRequirements.apply(overGlobalSort)
+      assert(plannedGlobal.collect {
+        case s @ ShuffleExchangeExec(_: RangePartitioning, _, _, _) => s
+      }.size == 1)
+      assert(plannedGlobal.collect {
+        case b: BatchScanExec => b.spjParams.commonPartitionValues
+      } === Seq(None))
     }
   }
 
