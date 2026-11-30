@@ -158,10 +158,10 @@ class DetermineModulesToTestTests(unittest.TestCase):
 
 
 class ParseTestModulesTests(unittest.TestCase):
-    def test_resolves_known_names_in_all_modules_order(self):
+    def test_resolves_known_names_in_input_order(self):
         self.assertEqual(
             parse_test_modules("graphx,core,graphx"),
-            [modules.core, modules.graphx],
+            [modules.graphx, modules.core],
         )
 
     def test_unknown_names_keep_input_order(self):
