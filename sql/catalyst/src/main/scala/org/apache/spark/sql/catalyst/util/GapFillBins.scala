@@ -1,0 +1,293 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.catalyst.util
+
+import java.time.{LocalDate, LocalDateTime, ZoneId, ZoneOffset}
+
+import org.apache.spark.SparkException
+import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
+import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.types.DateType
+import org.apache.spark.unsafe.array.ByteArrayMethods
+
+/**
+ * The bin grid of a GAP FILL clause, and the bin starts of the rows that GAP FILL adds next to
+ * one input row. Times are days for a DATE time column and microseconds otherwise. A DATE grid
+ * is whole days in no time zone. Otherwise the grid is the TIME_BUCKET grid in `zone`, so bins
+ * of a day or more of a TIMESTAMP time column follow the calendar days of the session time zone.
+ * A TIMESTAMP_NTZ time column gets UTC, which is exact time.
+ *
+ * After [[setLeading]] or [[setAfter]], [[hasNext]] and [[next]] go through the bin starts of
+ * those added rows in increasing order. [[checkAddedRows]] checks the added rows of one row
+ * before any of them is written, and then [[setRun]] goes through them.
+ *
+ * @param isDate whether the time column is a DATE.
+ * @param binWidth the bin width in microseconds.
+ * @param origin the ALIGN TO value.
+ * @param range the start and the end of RANGE BETWEEN.
+ * @param maxGap the MAX GAP in microseconds.
+ */
+class GapFillBins(
+    isDate: Boolean,
+    binWidth: Long,
+    origin: Long,
+    range: Option[(Long, Long)],
+    maxGap: Option[Long],
+    zone: ZoneId) {
+  import GapFillBins._
+
+  // The next bin start, its number, and the end of the added rows. No row is left when the next
+  // bin start is at the end or after it.
+  private var start = 0L
+  private var index = 0L
+  private var until = 0L
+
+  // The rows before and after the row that [[checkAddedRows]] checked last: for each run, the
+  // number and the start of its first bin and its end.
+  private val runIndex = new Array[Long](2)
+  private val runStart = new Array[Long](2)
+  private val runUntil = new Array[Long](2)
+
+  // A DATE bin width is a whole number of days.
+  private val width = if (isDate) binWidth / MICROS_PER_DAY else binWidth
+  private val minBinStart = if (isDate) MIN_BIN_START_DAYS else MIN_BIN_START
+  private val maxBinStart = if (isDate) MAX_BIN_START_DAYS else MAX_BIN_START
+  private val rangeStart = range.map(_._1).getOrElse(Long.MinValue)
+  private val rangeEnd = range.map(_._2).getOrElse(Long.MaxValue)
+
+  /** The number and the start of the bin that holds `time`. */
+  def binOf(time: Long): (Long, Long) = {
+    try {
+      if (isDate) {
+        val index = Math.floorDiv(Math.subtractExact(time, origin), width)
+        (index, binStart(index))
+      } else {
+        DateTimeUtils.timeBucketFromTimestampDTInterval(binWidth, time, origin, zone)
+      }
+    } catch {
+      case _: ArithmeticException => throw QueryExecutionErrors.gapFillOverflowError()
+    }
+  }
+
+  /** Checks that a bin start that GAP FILL outputs is between the years 1 and 9999. */
+  def checked(binStart: Long): Long = {
+    if (binStart < minBinStart || binStart > maxBinStart) {
+      throw QueryExecutionErrors.gapFillOverflowError()
+    }
+    binStart
+  }
+
+  /** Sets the rows added before the first row of a series that has a time, at `time`. */
+  def setLeading(time: Long): Unit = {
+    val (from, to) = leadingRun(time)
+    set(from, to)
+  }
+
+  /**
+   * Sets the rows added after a row at `time`. `next` is the time of the next row of its series,
+   * unless the row is the last one.
+   */
+  def setAfter(time: Long, next: Long, isLast: Boolean): Unit = {
+    val (from, to) = afterRun(time, next, isLast)
+    set(from, to)
+  }
+
+  /**
+   * Checks the rows that GAP FILL adds next to a row at `time` before any of them is written: the
+   * rows before it when `first` is true, as [[setLeading]] finds, and the rows after it, as
+   * [[setAfter]] finds. The first and the last bin start of each run must be between the years 1
+   * and 9999. Then the bins of both runs, counted by their numbers, can be at most
+   * [[MAX_ADDED_ROWS]]. [[setRun]] then sets the rows of a run.
+   */
+  def checkAddedRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Unit = {
+    val (leadingFrom, leadingTo) = if (first) leadingRun(time) else NO_RUN
+    val leading = findRun(0, leadingFrom, leadingTo)
+    val (afterFrom, afterTo) = afterRun(time, next, isLast)
+    val after = findRun(1, afterFrom, afterTo)
+    setEmpty()
+    if (leading + after > MAX_ADDED_ROWS) {
+      throw QueryExecutionErrors.gapFillTooManyRowsError(leading + after)
+    }
+  }
+
+  /** Sets the rows before (`run` 0) or after (`run` 1) the row of [[checkAddedRows]]. */
+  def setRun(run: Int): Unit = {
+    index = runIndex(run)
+    start = runStart(run)
+    until = runUntil(run)
+  }
+
+  /**
+   * Whether GAP FILL adds a row next to a row at `time`, as [[setLeading]] and [[setAfter]] find.
+   * It does not raise an error. When a bin start overflows, it says that rows are added.
+   */
+  def addsRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Boolean = {
+    try {
+      (first && { setLeading(time); hasNext }) || { setAfter(time, next, isLast); hasNext }
+    } catch {
+      case _: ArithmeticException => true
+    }
+  }
+
+  def setEmpty(): Unit = {
+    start = 0L
+    until = 0L
+  }
+
+  def hasNext: Boolean = start < until
+
+  /** The next bin start. The caller checks [[hasNext]] first. */
+  def next(): Long = {
+    val bin = start
+    nextBinStart()
+    bin
+  }
+
+  // The start and the end of the rows added before a row at `time`.
+  private def leadingRun(time: Long): (Long, Long) = range match {
+    // No row comes before the range start, so the gap starts there.
+    case Some((start, end)) => if (tooLong(start, time)) NO_RUN else (start, math.min(time, end))
+    // Without a range, the bin start before an unaligned first row is in no gap.
+    case None => (binOf(time)._2, time)
+  }
+
+  // The start and the end of the rows added after a row at `time`.
+  private def afterRun(time: Long, next: Long, isLast: Boolean): (Long, Long) = {
+    if (!isLast) {
+      if (next <= time || tooLong(time, next)) {
+        NO_RUN
+      } else {
+        (math.max(time + 1, rangeStart), math.min(next, rangeEnd))
+      }
+    } else {
+      range match {
+        // No row comes at or after the range end, so the gap ends there.
+        case Some((start, end)) if time < end && !tooLong(time, end) =>
+          (math.max(time + 1, start), end)
+        case _ => NO_RUN
+      }
+    }
+  }
+
+  // Finds the rows in [from, to) as `set` does and keeps them as run `run`. It checks the first
+  // and the last bin start, and returns the number of bins.
+  private def findRun(run: Int, from: Long, to: Long): Long = {
+    set(from, to)
+    runIndex(run) = index
+    runStart(run) = start
+    runUntil(run) = until
+    if (!hasNext) {
+      0L
+    } else {
+      checked(start)
+      val (lastIndex, lastStart) = binOf(to - 1)
+      checked(lastStart)
+      lastIndex - index + 1
+    }
+  }
+
+  // MAX GAP compares microseconds, so a DATE gap counts 24 hours a day. A gap too long for a long
+  // is longer than any MAX GAP.
+  private def tooLong(from: Long, to: Long): Boolean = maxGap.exists { max =>
+    try {
+      val length = Math.subtractExact(to, from)
+      (if (isDate) Math.multiplyExact(length, MICROS_PER_DAY) else length) > max
+    } catch {
+      case _: ArithmeticException => true
+    }
+  }
+
+  // The bin starts in [from, to).
+  private def set(from: Long, to: Long): Unit = {
+    if (from >= to) {
+      setEmpty()
+    } else {
+      val (firstIndex, firstStart) = binOf(from)
+      index = firstIndex
+      start = firstStart
+      until = to
+      if (start < from) {
+        nextBinStart()
+      }
+    }
+  }
+
+  // The start of bin number `index`. It throws an ArithmeticException when it does not fit in a
+  // long.
+  private def binStart(index: Long): Long = {
+    if (isDate) {
+      Math.addExact(origin, Math.multiplyExact(index, width))
+    } else {
+      DateTimeUtils.timeBucketFromIndexDTInterval(binWidth, index, origin, zone)
+    }
+  }
+
+  // Each bin start is computed from its number. In a zone that skipped a day, two numbers can have
+  // the same start, which is added once. A start that does not fit in a long comes after every row.
+  private def nextBinStart(): Unit = {
+    val previous = start
+    try {
+      while (start <= previous) {
+        index = Math.addExact(index, 1L)
+        start = binStart(index)
+      }
+    } catch {
+      case _: ArithmeticException => start = Long.MaxValue
+    }
+  }
+}
+
+object GapFillBins {
+  /** The grid of the clause values of a GAP FILL expression, which are constants. */
+  def apply(
+      binWidth: Expression,
+      alignTo: Expression,
+      rangeStart: Option[Expression],
+      rangeEnd: Option[Expression],
+      maxGap: Option[Expression],
+      timeZoneId: Option[String]): GapFillBins = {
+    // A DATE value is a number of days.
+    def value(expression: Expression): Long = expression.eval() match {
+      case days: Int => days.toLong
+      case micros: Long => micros
+      case other => throw SparkException.internalError(
+        s"A GAP FILL clause value must be a number of days or microseconds, but got $other.")
+    }
+    new GapFillBins(
+      alignTo.dataType == DateType,
+      value(binWidth),
+      value(alignTo),
+      for (start <- rangeStart; end <- rangeEnd) yield (value(start), value(end)),
+      maxGap.map(value),
+      timeZoneId.map(DateTimeUtils.getZoneId).getOrElse(ZoneOffset.UTC))
+  }
+
+  // The bin starts that GAP FILL can output, as UTC instants for TIMESTAMP.
+  val MIN_BIN_START: Long = DateTimeUtils.localDateTimeToMicros(LocalDateTime.of(1, 1, 1, 0, 0))
+  val MAX_BIN_START: Long =
+    DateTimeUtils.localDateTimeToMicros(LocalDateTime.of(9999, 12, 31, 23, 59, 59, 999999000))
+  val MIN_BIN_START_DAYS: Long = LocalDate.of(1, 1, 1).toEpochDay
+  val MAX_BIN_START_DAYS: Long = LocalDate.of(9999, 12, 31).toEpochDay
+
+  /** The most rows that GAP FILL adds next to one row, the array size limit of `sequence`. */
+  val MAX_ADDED_ROWS: Long = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+
+  // No added rows.
+  private val NO_RUN = (0L, 0L)
+}

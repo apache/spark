@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{GAP_FILL_ROWS, GENERATOR, TreePattern}
-import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, MapData}
+import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CollationFactory, DateFormatter, DateTimeUtils, GapFillBins, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.SQLKeywordUtils._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -90,6 +90,13 @@ trait Generator extends Expression {
    * Check if this generator supports code generation.
    */
   def supportCodegen: Boolean = !isInstanceOf[CodegenFallback]
+
+  /**
+   * Whether one input row can make more rows than fit in memory at once. Then the generated code
+   * of a Generate makes the rows of one input row one at a time, as the iterator of `eval` does,
+   * instead of all at once.
+   */
+  def mayMakeManyRows: Boolean = false
 }
 
 /**
@@ -355,6 +362,18 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * the optimizer has run. `alignTo`, `rangeStart` and `rangeEnd` have the type of the time column.
  * `timeZoneId` is the session time zone for a TIMESTAMP time column, so that bins of a day or more
  * get the same grid as TIME_BUCKET.
+ *
+ * It makes the rows added before the input row when that row is the first row of its series that
+ * has a time, then the input row, then the rows added after it, see [[GapFillBins]]. So when the
+ * input rows come in the order of the window, the rows it makes of a series come in time order.
+ *
+ * The interpreted path and the generated code use the same [[GapFillRowsIterator]]. The generated
+ * code only evaluates the children on the input row and hands their values to the iterator.
+ *
+ * It raises GAP_FILL_TOO_MANY_ROWS when one input row would add more than
+ * [[GapFillBins.MAX_ADDED_ROWS]] rows, before any added row is made, and DATETIME_OVERFLOW when a
+ * bin start does not fit in a long or a bin start that it outputs is not between the years 1 and
+ * 9999.
  */
 case class GapFillRows(
     neighbors: Expression,
@@ -392,11 +411,56 @@ case class GapFillRows(
       Option.when(outputIsGenerated)(StructField("is_generated", BooleanType, nullable = false)))
   }
 
-  final override def eval(input: InternalRow = null): IterableOnce[InternalRow] =
-    throw QueryExecutionErrors.cannotEvaluateExpressionError(this)
+  // A long gap with a small bin width adds very many rows after one input row.
+  override def mayMakeManyRows: Boolean = true
 
-  final override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
+  /** A new iterator, for the rows of every input row of one task. */
+  def newIterator(): GapFillRowsIterator = new GapFillRowsIterator(this)
+
+  @transient private lazy val rows = newIterator()
+
+  override def eval(input: InternalRow): IterableOnce[InternalRow] = rows.start(input)
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val generator = ctx.addReferenceObj("gapFillRows", this)
+    val iterator = ctx.addMutableState(classOf[GapFillRowsIterator].getName,
+      "gapFillRowsIterator", v => s"$v = $generator.newIterator();", forceInline = true)
+    val row = ctx.freshName("gapFillRow")
+    val time = timeColumn.genCode(ctx)
+    // The values go into the row as they are, as in eval. They are not copied, so a string can
+    // point into the input row, which stays valid while its rows are made.
+    val values = valueColumns.zipWithIndex.map { case (column, i) =>
+      val value = column.genCode(ctx)
+      val set = if (CodeGenerator.isPrimitiveType(column.dataType)) {
+        CodeGenerator.setColumn(row, column.dataType, i + 1, value.value)
+      } else {
+        s"$row.update(${i + 1}, ${value.value})"
+      }
+      s"""
+         |${value.code}
+         |if (${value.isNull}) {
+         |  $row.setNullAt(${i + 1});
+         |} else {
+         |  $set;
+         |}
+       """.stripMargin
+    }
+    val neighborsRow = neighbors.genCode(ctx)
+    val code =
+      code"""
+         |${time.code}
+         |InternalRow $row = $iterator.row();
+         |${values.mkString("\n")}
+         |${neighborsRow.code}
+         |scala.collection.Iterator ${ev.value} = $iterator.start(${time.isNull}, ${time.value},
+         |  ${neighborsRow.isNull} ? null : ${neighborsRow.value});
+       """.stripMargin
+    ev.copy(code = code, isNull = FalseLiteral)
+  }
+
+  override def toString: String = (s"neighbors=$neighbors" +: GapFillRows.clauseArgs(
+    timeColumn, valueColumns, fillMethods, binWidth, alignTo, rangeStart, rangeEnd, maxGap,
+    timeZoneId)).mkString(s"$prettyName(", ", ", ")")
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): GapFillRows = {
@@ -420,6 +484,196 @@ case class GapFillRows(
         case GapFillMethod.Constant(_) => GapFillMethod.Constant(values.next())
         case method => method
       })
+  }
+}
+
+object GapFillRows {
+  /**
+   * The arguments of a GAP FILL clause in a readable form for EXPLAIN, with the times in the time
+   * zone of the grid.
+   */
+  def clauseArgs(
+      timeColumn: Expression,
+      valueColumns: Seq[Expression],
+      fillMethods: Seq[GapFillMethod],
+      binWidth: Expression,
+      alignTo: Expression,
+      rangeStart: Option[Expression],
+      rangeEnd: Option[Expression],
+      maxGap: Option[Expression],
+      timeZoneId: Option[String]): Seq[String] = {
+    val maxFields = SQLConf.get.maxToStringFields
+    def interval(micros: Long): String = IntervalUtils.toDayTimeIntervalString(
+      micros, IntervalStringStyles.ANSI_STYLE, DayTimeIntervalType.DAY, DayTimeIntervalType.SECOND)
+    val formatTime: Any => String = timeColumn.dataType match {
+      case DateType =>
+        val formatter = DateFormatter()
+        days => formatter.format(days.asInstanceOf[Int])
+      case _ =>
+        val formatter = TimestampFormatter.getFractionFormatter(
+          DateTimeUtils.getZoneId(timeZoneId.getOrElse("UTC")))
+        micros => formatter.format(micros.asInstanceOf[Long])
+    }
+    def value(expression: Expression, show: Any => String): String = expression match {
+      case Literal(literal, _) if literal != null => show(literal)
+      case _ => expression.toString
+    }
+    def time(expression: Expression): String = value(expression, formatTime)
+    def length(expression: Expression): String =
+      value(expression, micros => interval(micros.asInstanceOf[Long]))
+    val fills = valueColumns.zip(fillMethods).collect {
+      case (column, GapFillMethod.Linear) => s"$column LINEAR"
+      case (column, GapFillMethod.ForwardFill) => s"$column FFILL"
+      case (column, GapFillMethod.BackwardFill) => s"$column BFILL"
+      case (column, GapFillMethod.Constant(constant)) => s"$column CONSTANT ${constant.sql}"
+    }
+    Seq(
+      s"orderBy=$timeColumn",
+      s"binWidth=${length(binWidth)}",
+      s"alignTo=${time(alignTo)}") ++
+      (for (start <- rangeStart; end <- rangeEnd) yield s"range=[${time(start)}, ${time(end)})") ++
+      maxGap.map(gap => s"maxGap=${length(gap)}") ++
+      Option.when(fills.nonEmpty)(s"fill=${truncatedString(fills, "[", ", ", "]", maxFields)}") ++
+      timeZoneId.map(zone => s"zone=$zone")
+  }
+}
+
+/**
+ * The rows that [[GapFillRows]] makes from one input row at a time. `start` reads the input
+ * row. The input row is always [[row]], and every added row is one other row object, so a row
+ * must be used before the next. The generated code of [[GapFillRows]] puts the values of the
+ * input row in [[row]] itself and then calls `start` with the time and `neighbors`.
+ */
+class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] {
+  import generator._
+
+  private val bins = GapFillBins(binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
+  private val numValues = valueColumns.length
+  private val methods = fillMethods.toArray
+  private val values = valueColumns.toArray
+  private val constants: Array[Any] = methods.map {
+    case GapFillMethod.Constant(value) => value.eval()
+    case _ => null
+  }
+  // The first struct field of `neighbors` of each column, after the time of the next row and
+  // whether the row is the first one.
+  private val fields: Array[Int] = methods.scanLeft(2) {
+    case (field, GapFillMethod.ForwardFill | GapFillMethod.BackwardFill) => field + 1
+    case (field, GapFillMethod.Linear) => field + 4
+    case (field, _) => field
+  }
+  private val fieldTypes = neighbors.dataType.asInstanceOf[StructType].fields.map(_.dataType)
+  // A DATE time is a number of days.
+  private val timeIsDate = timeColumn.dataType == DateType
+  private val binStartIndex = 1 + numValues
+  private val isGeneratedIndex = if (outputBinStart) binStartIndex + 1 else binStartIndex
+  /** The input row. */
+  val row = new GenericInternalRow(elementSchema.length)
+  // Every added row. The added rows before the input row come first, so they cannot use [[row]],
+  // which holds the values of the input row until it is returned.
+  private val added = new GenericInternalRow(elementSchema.length)
+
+  private var neighborsRow: InternalRow = _
+  private var time = 0L
+  // 0 in the rows before the input row, 1 at the input row, 2 after the input row, 3 in the rows
+  // after it.
+  private var stage = 0
+  private var timeIsNull = false
+
+  def start(input: InternalRow): this.type = {
+    val rawTime = timeColumn.eval(input)
+    var i = 0
+    while (i < numValues) {
+      row.update(i + 1, values(i).eval(input))
+      i += 1
+    }
+    if (rawTime == null) {
+      start(true, 0L, null)
+    } else {
+      val inputTime =
+        if (timeIsDate) rawTime.asInstanceOf[Int].toLong else rawTime.asInstanceOf[Long]
+      start(false, inputTime, neighbors.eval(input).asInstanceOf[InternalRow])
+    }
+  }
+
+  /**
+   * Starts the rows of an input row whose values are already in [[row]]. `inputNeighbors` is read
+   * only when the time is not NULL.
+   */
+  def start(timeIsNull: Boolean, inputTime: Long, inputNeighbors: InternalRow): this.type = {
+    this.timeIsNull = timeIsNull
+    bins.setEmpty()
+    stage = 1
+    if (timeIsNull) {
+      row.setNullAt(0)
+      if (outputBinStart) row.setNullAt(binStartIndex)
+    } else {
+      time = inputTime
+      row.update(0, timeValue(time))
+      // The bin of every time is computed, so a time whose bin does not fit in a long raises as
+      // TIME_BUCKET does, also when no bin start is output.
+      val binStart = bins.binOf(time)._2
+      if (outputBinStart) row.update(binStartIndex, timeValue(bins.checked(binStart)))
+      neighborsRow = inputNeighbors
+      // The added rows are checked before any of them is written, so a row that would add too
+      // many rows fails at once.
+      val next = if (timeIsDate) neighborsRow.getInt(0).toLong else neighborsRow.getLong(0)
+      bins.checkAddedRows(time, neighborsRow.getBoolean(1), next, neighborsRow.isNullAt(0))
+      if (neighborsRow.getBoolean(1)) {
+        bins.setRun(0)
+        setAddedValues(afterInput = false)
+        stage = 0
+      }
+    }
+    if (outputIsGenerated) row.setBoolean(isGeneratedIndex, false)
+    this
+  }
+
+  override def hasNext: Boolean = {
+    if (stage == 0 && !bins.hasNext) {
+      stage = 1
+    }
+    if (stage == 2) {
+      stage = 3
+      if (!timeIsNull) {
+        bins.setRun(1)
+        setAddedValues(afterInput = true)
+      }
+    }
+    stage == 1 || bins.hasNext
+  }
+
+  override def next(): InternalRow = {
+    if (!hasNext) {
+      throw new NoSuchElementException("No GAP FILL row is left")
+    }
+    if (stage == 1) {
+      stage = 2
+      row
+    } else {
+      val bin = timeValue(bins.checked(bins.next()))
+      added.update(0, bin)
+      if (outputBinStart) added.update(binStartIndex, bin)
+      added
+    }
+  }
+
+  private def timeValue(time: Long): Any = if (timeIsDate) time.toInt else time
+
+  // The values that are the same in every added row on one side of the input row. A row before
+  // the input row has no FFILL value.
+  private def setAddedValues(afterInput: Boolean): Unit = {
+    var i = 0
+    while (i < numValues) {
+      methods(i) match {
+        case GapFillMethod.ForwardFill if afterInput =>
+          added.update(i + 1, neighborsRow.get(fields(i), fieldTypes(fields(i))))
+        case _: GapFillMethod.Constant => added.update(i + 1, constants(i))
+        case _ => added.setNullAt(i + 1)
+      }
+      i += 1
+    }
+    if (outputIsGenerated) added.setBoolean(isGeneratedIndex, true)
   }
 }
 

@@ -1281,6 +1281,10 @@ case class GapFillNeighbors(
   override def frame: WindowFrame =
     SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
 
+  override def toString: String = GapFillRows.clauseArgs(timeColumn, valueColumns, fillMethods,
+    binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId)
+    .mkString(s"$prettyName(", ", ", ")")
+
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): GapFillNeighbors = {
     val (newColumns, newValues) = newChildren.splitAt(valueColumns.length + 1)

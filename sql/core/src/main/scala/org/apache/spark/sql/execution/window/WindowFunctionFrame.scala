@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate.NoOp
+import org.apache.spark.sql.catalyst.util.GapFillBins
 import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.types.DateType
@@ -927,6 +928,100 @@ final class InterpolateWindowFunctionFrame(
     // releases their spill readers before the window operator buffers the next partition.
     if (index + 1L == input.length) {
       closeAheadIterators()
+    }
+  }
+
+  override def currentLowerBound(): Int = throw SparkUnsupportedOperationException()
+
+  override def currentUpperBound(): Int = throw SparkUnsupportedOperationException()
+}
+
+/**
+ * The frame of [[GapFillNeighbors]], the window function of GAP FILL. It computes the struct of
+ * each row of a partition in one pass in the window order, where the rows without a time come
+ * first. An iterator one row ahead gives the time of the next row, so each row is read a fixed
+ * number of times, also when the buffer has spilled. Only rows with a time give values. The value
+ * fields of a row next to which GAP FILL adds no row are NULL, because [[GapFillRows]] does not
+ * read them.
+ *
+ * @param target to write results to.
+ * @param ordinal the position in `target` of the result of the first function.
+ * @param functions the calls of this frame, which are all the same call.
+ * @param inputSchema required for creating a projection.
+ * @param newMutableProjection function used to create the projections.
+ */
+final class GapFillNeighborsWindowFunctionFrame(
+    target: InternalRow,
+    ordinal: Int,
+    functions: Array[GapFillNeighbors],
+    inputSchema: Seq[Attribute],
+    newMutableProjection: (Seq[Expression], Seq[Attribute]) => MutableProjection)
+  extends WindowFunctionFrame {
+
+  private[this] val function = functions.head
+  private[this] val bins = GapFillBins(function.binWidth, function.alignTo, function.rangeStart,
+    function.rangeEnd, function.maxGap, function.timeZoneId)
+  private[this] val numColumns = function.valueColumns.length
+  private[this] val types = function.valueColumns.map(_.dataType).toArray
+  private[this] val timeType = function.timeColumn.dataType
+  private[this] val timeIsDate = timeType == DateType
+  private[this] val result = new GenericInternalRow(function.dataType.length)
+
+  // The time and every value of a row, and the time of the row ahead.
+  private[this] val rowInputs =
+    newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
+  private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)
+
+  private[this] var ahead: Iterator[UnsafeRow] = _
+  private[this] var previousTimeIsNull = true
+  // The last non-NULL value of each column so far.
+  private[this] val last = new Array[Any](numColumns)
+
+  override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    ahead = rows.generateIterator()
+    if (ahead.hasNext) {
+      ahead.next()
+    }
+    previousTimeIsNull = true
+    var column = 0
+    while (column < numColumns) {
+      last(column) = null
+      column += 1
+    }
+  }
+
+  // A DATE time is a number of days.
+  private[this] def time(row: InternalRow, at: Int): Long =
+    if (timeIsDate) row.getInt(at) else row.getLong(at)
+
+  override def write(index: Int, current: InternalRow): Unit = {
+    val inputs = rowInputs(current)
+    val nextTime = if (ahead.hasNext) aheadTime(ahead.next()) else null
+    val isLast = nextTime == null || nextTime.isNullAt(0)
+    val next = if (isLast) 0L else time(nextTime, 0)
+    if (isLast) result.setNullAt(0) else result.update(0, nextTime.get(0, timeType))
+    val first = previousTimeIsNull
+    result.setBoolean(1, first)
+    previousTimeIsNull = inputs.isNullAt(0)
+    val adds = !inputs.isNullAt(0) && {
+      var column = 0
+      while (column < numColumns) {
+        if (!inputs.isNullAt(column + 1)) {
+          last(column) = InternalRow.copyValue(inputs.get(column + 1, types(column)))
+        }
+        column += 1
+      }
+      bins.addsRows(time(inputs, 0), first, next, isLast)
+    }
+    var column = 0
+    while (column < numColumns) {
+      if (adds) result.update(column + 2, last(column)) else result.setNullAt(column + 2)
+      column += 1
+    }
+    var i = 0
+    while (i < functions.length) {
+      target.update(ordinal + i, result)
+      i += 1
     }
   }
 

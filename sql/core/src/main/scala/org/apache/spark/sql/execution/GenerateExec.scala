@@ -136,6 +136,12 @@ case class GenerateExec(
 
   override def supportCodegen: Boolean = generator match {
     case _: Unnest => conf.getConf(SQLConf.ENABLE_UNNEST_CODEGEN)
+    // A generator that may make many rows from one input row makes them one at a time, which
+    // needs the input row to stay valid between two calls of the stage. An InputAdapter child
+    // keeps it valid until it reads the next input row, so the child must be a plan without
+    // generated code.
+    case g if g.mayMakeManyRows =>
+      g.supportCodegen && !outer && !child.isInstanceOf[CodegenSupport]
     case g => g.supportCodegen
   }
 
@@ -154,23 +160,36 @@ case class GenerateExec(
     }
   }
 
+  // The code that goes on with the rows of the last input row, set by codeGenManyRows.
+  private var resumeRows: String = _
+
   protected override def doProduce(ctx: CodegenContext): String = boundGenerator match {
     case u: Unnest => codeGenUnnest(ctx, u)
-    case _ => child.asInstanceOf[CodegenSupport].produce(ctx, this)
+    case _ =>
+      resumeRows = ""
+      val childCode = child.asInstanceOf[CodegenSupport].produce(ctx, this)
+      s"""
+         |$resumeRows
+         |$childCode
+         |""".stripMargin
   }
 
   // The UNNEST loop returns after each output row that reaches the stage output, so the row needs
   // no copy.
   override def needCopyResult: Boolean = !startsCodegenStage
 
-  // The UNNEST loop reads the stage's input, so it stops at a LIMIT fused above it.
-  override protected def canCheckLimitNotReached: Boolean = startsCodegenStage
+  // The UNNEST loop reads the stage's input, so it stops at a LIMIT fused above it. The loop over
+  // the rows of one input row of a generator that may make many rows checks the LIMIT itself, see
+  // codeGenManyRows.
+  override protected def canCheckLimitNotReached: Boolean =
+    startsCodegenStage || generator.mayMakeManyRows
 
   override def doConsume(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
     val attrToInputCode = AttributeMap(child.output.zip(input))
     val requiredInput = requiredChildOutput.map(attrToInputCode)
     boundGenerator match {
       case e: CollectionGenerator => codeGenCollection(ctx, e, requiredInput)
+      case g if g.mayMakeManyRows => codeGenManyRows(ctx, g, requiredInput)
       case g => codeGenIterableOnce(ctx, g, requiredInput)
     }
   }
@@ -456,6 +475,69 @@ case class GenerateExec(
          |  ${consume(ctx, requiredInput ++ values)}
          |}
       """.stripMargin
+    }
+  }
+
+  /**
+   * Generates code for a [[Generator]] that may make many rows from one input row. The loop over
+   * the rows of one input row also stops when a downstream LIMIT has all its rows. When this stage
+   * outputs the rows itself, the loop also stops after each row, as a leaf does, and the next call
+   * of the stage first goes on with the rest of the rows of the same input row (`resumeRows`), so
+   * the rows of one input row are never all in memory at once. The child is an [[InputAdapter]]
+   * (see `supportCodegen`), which has taken the input row from its iterator before this code
+   * runs, so the input row stays valid until all its rows are made.
+   */
+  private def codeGenManyRows(
+      ctx: CodegenContext,
+      e: Expression,
+      requiredInput: Seq[ExprCode]): String = {
+    val data = e.genCode(ctx)
+    val rows = ctx.addMutableState("scala.collection.Iterator", "generatedRows",
+      forceInline = true)
+    val numOutput = metricTerm(ctx, "numOutputRows")
+    val st = e.dataType.asInstanceOf[ArrayType].elementType.asInstanceOf[StructType]
+    def loop(inputs: Seq[ExprCode], stop: String): String = {
+      val current = ctx.freshName("row")
+      val values = st.fields.toImmutableArraySeq.zipWithIndex.map { case (f, i) =>
+        codeGenAccessor(ctx, current, s"st_col${i}", s"$i", f.dataType, f.nullable, Nil)
+      }
+      s"""
+         |while ($limitNotReachedCond $rows.hasNext()) {
+         |  $numOutput.add(1);
+         |  InternalRow $current = (InternalRow) $rows.next();
+         |  ${consume(ctx, inputs ++ values)}
+         |  $stop
+         |}
+       """.stripMargin
+    }
+    if (needStopCheck) {
+      // The required input columns of the input row are kept in fields when the loop stops.
+      val saved = requiredChildOutput.zip(requiredInput).map { case (attr, ev) =>
+        val value = ctx.addMutableState(CodeGenerator.javaType(attr.dataType), "savedValue",
+          forceInline = true)
+        val isNull = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "savedIsNull",
+          forceInline = true)
+        val save = s"$value = ${ev.value}; $isNull = ${ev.isNull};"
+        (ExprCode(JavaCode.isNullGlobal(isNull), JavaCode.global(value, attr.dataType)), save)
+      }
+      resumeRows =
+        s"""
+           |if ($rows != null) {
+           |  ${loop(saved.map(_._1), "if (shouldStop()) return;")}
+           |}
+         """.stripMargin
+      s"""
+         |${evaluateVariables(requiredInput)}
+         |${data.code}
+         |$rows = ${data.value}.toIterator();
+         |${loop(requiredInput, s"if (shouldStop()) { ${saved.map(_._2).mkString(" ")} return; }")}
+       """.stripMargin
+    } else {
+      s"""
+         |${data.code}
+         |$rows = ${data.value}.toIterator();
+         |${loop(requiredInput, "")}
+       """.stripMargin
     }
   }
 
