@@ -283,4 +283,12 @@ class FunctionTestSuite extends ConnectFunSuite {
     assert(fn.getFunctionName == "randn")
     assert(fn.getArgumentsCount == 1)
   }
+
+  test("uuidv7") {
+    val e = toExpr(uuidv7())
+    assert(e.hasUnresolvedFunction)
+    val fn = e.getUnresolvedFunction
+    assert(fn.getFunctionName == "uuidv7")
+    assert(fn.getArgumentsCount == 0)
+  }
 }

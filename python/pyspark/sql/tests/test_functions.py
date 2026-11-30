@@ -4045,6 +4045,21 @@ class FunctionsTestsMixin:
         df = self.spark.range(1).select(F.session_user())
         self.assertEqual(df.schema.names[0], "session_user()")
 
+    def test_uuidv7(self):
+        import uuid as stdlib_uuid
+
+        df = self.spark.range(0, 10, 1, 1).select(F.uuidv7())
+        self.assertEqual(df.schema.names[0], "uuidv7()")
+        rows = [row[0] for row in df.collect()]
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(set(rows)), 10)
+        for val in rows:
+            parsed = stdlib_uuid.UUID(val)
+            self.assertEqual(val, str(parsed))
+            self.assertEqual(parsed.version, 7)
+            self.assertEqual(parsed.variant, stdlib_uuid.RFC_4122)
+        self.assertEqual(rows, sorted(rows))
+
     def test_bucket(self):
         with self.assertRaises(PySparkTypeError) as pe:
             F.bucket("5", "id")

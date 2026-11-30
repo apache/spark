@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.io.PrintStream
+import java.util.UUID
 
 import scala.util.Random
 
@@ -116,6 +117,82 @@ class MiscExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       val otherPartition = Uuid(Some(seed))
       otherPartition.initialize(1)
       assert(first.eval() == otherPartition.eval())
+    }
+  }
+
+  test("uuidv7") {
+    checkEvaluation(Length(UuidV7(Some(0))), 36)
+    val before = System.currentTimeMillis()
+    val r = new Random()
+    for (seed1 <- Seq(Some(r.nextLong()), Some(Long.MinValue))) {
+      val unsafeRow = evaluateWithUnsafeProjection(UuidV7(seed1))
+      val values = Seq(
+        evaluateWithoutCodegen(UuidV7(seed1)).toString,
+        evaluateWithMutableProjection(UuidV7(seed1)).toString,
+        unsafeRow.getUTF8String(0).toString,
+        unsafeRow.getUTF8String(1).toString)
+      val after = System.currentTimeMillis()
+      values.foreach { s =>
+        val parsed = UUID.fromString(s)
+        assert(s === parsed.toString)
+        assert(parsed.version() === 7)
+        assert(parsed.variant() === 2)
+        val ts = (parsed.getMostSignificantBits >>> 16) & 0xFFFFFFFFFFFFL
+        assert(ts >= before && ts <= after)
+      }
+    }
+  }
+
+  Seq(0L, 42L, Long.MinValue).foreach { seed =>
+    test(s"uuidv7 fresh copies own independent generators for seed $seed") {
+      def extractTs(s: String): Long =
+        (UUID.fromString(s).getMostSignificantBits >>> 16) & 0xFFFFFFFFFFFFL
+
+      // Evaluates `a` and `b` within the same millisecond (retrying if a clock tick separates
+      // them) so their deterministic PRNG + counter outputs can be compared directly.
+      def evalInSameMs(a: UuidV7, b: UuidV7, partition: Int, steps: Int): (String, String) = {
+        var attempts = 0
+        while (attempts < 100) {
+          a.initialize(partition)
+          b.initialize(partition)
+          var va = ""
+          var vb = ""
+          for (_ <- 0 until steps) {
+            va = a.eval().toString
+            vb = b.eval().toString
+          }
+          if (extractTs(va) == extractTs(vb)) {
+            return (va, vb)
+          }
+          attempts += 1
+        }
+        fail("Failed to evaluate two UuidV7 instances within the same millisecond")
+      }
+
+      val original = UuidV7(Some(seed))
+      val first = original.freshCopyIfContainsStatefulExpression().asInstanceOf[UuidV7]
+      val second = original.freshCopyIfContainsStatefulExpression().asInstanceOf[UuidV7]
+      assert(first ne original)
+      assert(second ne original)
+      assert(first ne second)
+      assert(first.randomSeed == original.randomSeed)
+
+      val (vOrig1, vSecond1) = evalInSameMs(original, second, partition = 0, steps = 5)
+      assert(vOrig1 === vSecond1)
+
+      // Advancing and re-initializing `first` on partition 1 must not mutate `original` or
+      // `second`, and `first` must match an independent partition-1 instance.
+      first.initialize(0)
+      for (_ <- 0 until 50) first.eval()
+      val (vOrig2, vSecond2) = evalInSameMs(original, second, partition = 0, steps = 5)
+      assert(vOrig2 === vSecond2)
+
+      val otherPartition = UuidV7(Some(seed))
+      val (vFirst, vOther) = evalInSameMs(first, otherPartition, partition = 1, steps = 5)
+      assert(vFirst === vOther)
+      // Random lower 32 bits come from distinct seeds (seed + 0 vs seed + 1).
+      assert((UUID.fromString(vFirst).getLeastSignificantBits & 0xFFFFFFFFL) !=
+        (UUID.fromString(vOrig2).getLeastSignificantBits & 0xFFFFFFFFL))
     }
   }
 

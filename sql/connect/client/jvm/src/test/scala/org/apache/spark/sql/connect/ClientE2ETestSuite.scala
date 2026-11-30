@@ -1701,6 +1701,24 @@ class ClientE2ETestSuite
       }
   }
 
+  test("uuidv7 function") {
+    val session: SparkSession = spark
+    import session.implicits._
+
+    val rows = spark.range(0, 20, 1, 1).select(uuidv7()).as[String].collect()
+    assert(rows.length === 20)
+    assert(rows.distinct.length === 20)
+    rows.sliding(2).foreach { case Array(prev, curr) =>
+      assert(curr > prev)
+    }
+    rows.foreach { s =>
+      val parsed = java.util.UUID.fromString(s)
+      assert(s === parsed.toString)
+      assert(parsed.version() === 7)
+      assert(parsed.variant() === 2)
+    }
+  }
+
   test("Observable metrics") {
     val df = spark.range(99).withColumn("extra", col("id") - 1)
     val ob1 = new Observation("ob1")

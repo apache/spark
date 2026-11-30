@@ -72,4 +72,46 @@ class ResolvedUuidExpressionsSuite extends AnalysisTest {
     assert(uuids2.distinct.length == 3)
     assert(uuids1.intersect(uuids2).length == 0)
   }
+
+  private def getUuidV7Expressions(plan: LogicalPlan): Seq[UuidV7] = {
+    plan.flatMap {
+      case p =>
+        p.expressions.flatMap(_.collect {
+          case u: UuidV7 => u
+        })
+    }
+  }
+
+  test("analyzed plan sets random seed for UuidV7 expression") {
+    val uuidv7 = UuidV7().as("_uuidv7")
+    val plan = r.select(a, uuidv7)
+    val resolvedPlan = analyzer.executeAndCheck(plan, tracker)
+    getUuidV7Expressions(resolvedPlan).foreach { u =>
+      assert(u.resolved)
+      assert(u.randomSeed.isDefined)
+    }
+  }
+
+  test("UuidV7 expressions should have different random seeds") {
+    val u1 = UuidV7().as("_uuidv7_1")
+    val u2 = UuidV7().as("_uuidv7_2")
+    val u3 = UuidV7().as("_uuidv7_3")
+    val plan = r.select(a, u1).groupBy(u1.toAttribute)(u2, u3)
+    val resolvedPlan = analyzer.executeAndCheck(plan, tracker)
+    assert(getUuidV7Expressions(resolvedPlan).map(_.randomSeed.get).distinct.length == 3)
+  }
+
+  test("Different analyzed plans should have different random seeds in UuidV7s") {
+    val u1 = UuidV7().as("_uuidv7_1")
+    val u2 = UuidV7().as("_uuidv7_2")
+    val u3 = UuidV7().as("_uuidv7_3")
+    val plan = r.select(a, u1).groupBy(u1.toAttribute)(u2, u3)
+    val resolvedPlan1 = analyzer.executeAndCheck(plan, tracker)
+    val resolvedPlan2 = analyzer.executeAndCheck(plan, tracker)
+    val uuids1 = getUuidV7Expressions(resolvedPlan1)
+    val uuids2 = getUuidV7Expressions(resolvedPlan2)
+    assert(uuids1.distinct.length == 3)
+    assert(uuids2.distinct.length == 3)
+    assert(uuids1.intersect(uuids2).length == 0)
+  }
 }

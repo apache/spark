@@ -205,7 +205,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.SQLKeywords",
       "org.apache.spark.sql.catalyst.expressions.SparkPartitionID",
       "org.apache.spark.sql.catalyst.expressions.SparkVersion",
-      "org.apache.spark.sql.catalyst.expressions.Uuid")
+      "org.apache.spark.sql.catalyst.expressions.Uuid",
+      "org.apache.spark.sql.catalyst.expressions.UuidV7")
 
     spark.sessionState.functionRegistry.listFunction().foreach { funcId =>
       val info = spark.sessionState.catalog.lookupFunctionInfo(funcId)
@@ -260,6 +261,7 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.Randn",
       "org.apache.spark.sql.catalyst.expressions.Shuffle",
       "org.apache.spark.sql.catalyst.expressions.Uuid",
+      "org.apache.spark.sql.catalyst.expressions.UuidV7",
       // Other nondeterministic expressions
       "org.apache.spark.sql.catalyst.expressions.MonotonicallyIncreasingID",
       "org.apache.spark.sql.catalyst.expressions.SparkPartitionID",
