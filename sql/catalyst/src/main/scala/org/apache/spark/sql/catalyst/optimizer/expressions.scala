@@ -102,7 +102,7 @@ object ConstantFolding extends Rule[LogicalPlan] {
 
     case i: MergeRows.Instruction =>
       // MERGE evaluates one instruction list per row and stops at the first match.
-      i.mapChildren(constantFolding(_, isConditionalBranch = true))
+      i.mapChildren(constantFolding(_, isConditionalBranch = true, failed))
 
     // Skip redundant folding of literals. This rule is technically not necessary. Placing this
     // here avoids running the next rule for Literal values, which would create a new Literal
