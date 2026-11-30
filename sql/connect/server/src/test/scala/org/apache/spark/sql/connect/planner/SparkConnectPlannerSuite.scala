@@ -1440,8 +1440,8 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(qualifiedStar.collect() === Array(Row(10)))
 
     // References inside the SQL statement still reach the retained columns.
-    val insideStatement = sqlRelation(
-      "VALUES (1, 10) AS t(a, b) |> SET a = a + 1 |> SELECT a, t.a", planId = 2L)
+    val insideStatement =
+      sqlRelation("VALUES (1, 10) AS t(a, b) |> SET a = a + 1 |> SELECT a, t.a", planId = 2L)
     assert(Dataset.ofRows(spark, transform(insideStatement)).collect() === Array(Row(2, 1)))
 
     // A hidden USING join key below the SET stays reachable, as in classic Spark.
