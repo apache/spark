@@ -180,7 +180,7 @@ class ContextTests(unittest.TestCase):
         self.assertRaises(Exception, lambda: SparkContext("an-invalid-master-name"))
 
     def test_init_arguments_and_errors(self):
-        # SparkContext and addPyFile prepend to sys.path.
+        # Each SparkContext that starts inserts its SparkFiles root directory into sys.path.
         sys_path = list(sys.path)
         try:
             with tempfile.TemporaryDirectory() as d:
