@@ -34,8 +34,6 @@ object LiteralExpressionProtoConverter {
   def toCatalystExpression(lit: proto.Expression.Literal): expressions.Literal = {
     lit.getLiteralTypeCase match {
       case proto.Expression.Literal.LiteralTypeCase.TIMESTAMP =>
-        // A java.sql.Timestamp round trip maps dates in the Gregorian cutover gap
-        // (1582-10-05 to 1582-10-14) to 1582-10-15, so the microseconds are used as is.
         expressions.Literal(lit.getTimestamp, TimestampType)
       case _ =>
         val dataType = LiteralValueProtoConverter.getDataType(lit)

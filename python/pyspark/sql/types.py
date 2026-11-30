@@ -4270,7 +4270,6 @@ class DatetimeConverter:
         # Rebases to the hybrid Julian calendar of java.sql.Timestamp, which Spark undoes when
         # it converts the Timestamp back to Proleptic Gregorian microseconds.
         t = DateTimeUtils.toJavaTimestamp(micros)
-        # java.sql.Timestamp cannot represent the days skipped at the Gregorian cutover.
         if DateTimeUtils.fromJavaTimestamp(t) != micros:
             return DateTimeUtils.microsToInstant(micros)
         return t
