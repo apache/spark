@@ -286,8 +286,8 @@ private[spark] object RDDOperationGraph extends Logging {
       cluster: RDDOperationCluster,
       indent: String,
       prefix: String = "graph_"): Unit = {
-    val clusterId = s"$prefix${cluster.id}"
-    subgraph.append(indent).append(s"subgraph $clusterId {\n")
+    val clusterId = StringEscapeUtils.escapeJava(s"$prefix${cluster.id}")
+    subgraph.append(indent).append(s"""subgraph "$clusterId" {\n""")
       .append(indent).append(s"""  id="$clusterId";\n""")
       .append(indent).append(s"""  isCluster="true";\n""")
       .append(indent).append(s"""  label="${StringEscapeUtils.escapeJava(cluster.name)}";\n""")

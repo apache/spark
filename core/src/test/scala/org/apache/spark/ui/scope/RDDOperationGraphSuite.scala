@@ -56,4 +56,17 @@ class RDDOperationGraphSuite extends SparkFunSuite with PrivateMethodTester {
     // The intentional <br> separator between name and callsite must be preserved.
     assert(dotNode.contains("<br>callsite"))
   }
+
+  test("Cluster ids are quoted and escaped in DOT subgraphs") {
+    val root = new RDDOperationCluster("stage_0", false, "Stage 0")
+    val rawId = "a\"; }\n1 [label=\"extra\"]"
+    root.attachChildCluster(new RDDOperationCluster(rawId, false, "map"))
+    val graph = RDDOperationGraph(Seq.empty, Seq.empty, Seq.empty, root)
+
+    val dot = RDDOperationGraph.makeDotFile(graph)
+    val escaped = """cluster_a\"; }\n1 [label=\"extra\"]"""
+    assert(!dot.contains(rawId))
+    assert(dot.contains(s"""subgraph "$escaped" {"""))
+    assert(dot.contains(s"""id="$escaped";"""))
+  }
 }
