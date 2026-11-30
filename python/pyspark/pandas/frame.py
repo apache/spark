@@ -7616,10 +7616,8 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         column_labels = []
         for label in self._internal.column_labels:
             dtype = self._psser_for(label).dtype
-            # pandas 3 creates datetime64/timedelta64 columns with units other than 'ns', such as
-            # 'datetime64[us]', and infer_dtype_from_object rejects them as too specific.
-            # Use the generic numpy type for any unit, as pandas does.
-            if isinstance(dtype, np.dtype) and dtype.kind in "mM":
+            # pandas 3 datetime units like 'us' fail infer_dtype_from_object; use the generic type.
+            if dtype.type in (np.datetime64, np.timedelta64):
                 numpy_type = dtype.type
             else:
                 numpy_type = infer_dtype_from_object(dtype.name)
