@@ -502,6 +502,13 @@ Project [substring_index(utf8_binary#x, a, 2) AS substring_index(utf8_binary, a,
 
 
 -- !query
+select substring_index('AİİB' collate unicode_ci, 'İ', -2), substring_index('AééB' collate unicode, 'é', -2), substring_index('résumé' collate en, 'é', -2)
+-- !query analysis
+Project [substring_index(collate(AİİB, unicode_ci), İ, -2) AS substring_index(collate(AİİB, unicode_ci), 'İ' collate UNICODE_CI, -2)#x, substring_index(collate(AééB, unicode), é, -2) AS substring_index(collate(AééB, unicode), 'é' collate UNICODE, -2)#x, substring_index(collate(résumé, en), é, -2) AS substring_index(collate(résumé, en), 'é' collate en, -2)#x]
++- OneRowRelation
+
+
+-- !query
 select substring_index(utf8_binary, 'AaAA' collate utf8_lcase, 2), substring_index(utf8_lcase, 'AAa' collate utf8_binary, 2) from t1
 -- !query analysis
 Project [substring_index(cast(utf8_binary#x as string collate UTF8_LCASE), collate(AaAA, utf8_lcase), 2) AS substring_index(utf8_binary, collate(AaAA, utf8_lcase), 2)#x, substring_index(cast(utf8_lcase#x as string collate UTF8_BINARY), collate(AAa, utf8_binary), 2) AS substring_index(utf8_lcase, collate(AAa, utf8_binary), 2)#x]
@@ -664,6 +671,13 @@ select instr(utf8_binary, utf8_lcase collate utf8_binary, -1, 2) from t1
 Project [instr(utf8_binary#x, collate(utf8_lcase#x, utf8_binary), -1, 2) AS instr(utf8_binary, collate(utf8_lcase, utf8_binary), -1, 2)#x]
 +- SubqueryAlias spark_catalog.default.t1
    +- Relation spark_catalog.default.t1[s#x,utf8_binary#x,utf8_lcase#x] parquet
+
+
+-- !query
+select instr('café' collate unicode, 'é', -2, 1), instr('crème brûlée' collate unicode_ci, 'lé', -3, 1), instr('résumé' collate en, 'é', -2, 2), instr('ñ' collate unicode, 'ñ', -2, 1)
+-- !query analysis
+Project [instr(collate(café, unicode), é, -2, 1) AS instr(collate(café, unicode), 'é' collate UNICODE, -2, 1)#x, instr(collate(crème brûlée, unicode_ci), lé, -3, 1) AS instr(collate(crème brûlée, unicode_ci), 'lé' collate UNICODE_CI, -3, 1)#x, instr(collate(résumé, en), é, -2, 2) AS instr(collate(résumé, en), 'é' collate en, -2, 2)#x, instr(collate(ñ, unicode), ñ, -2, 1) AS instr(collate(ñ, unicode), 'ñ' collate UNICODE, -2, 1)#x]
++- OneRowRelation
 
 
 -- !query

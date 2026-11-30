@@ -2741,6 +2741,20 @@ public class CollationSupportSuite {
     assertSubstringIndex("a.b.c", ".", Integer.MIN_VALUE, UTF8_LCASE, "a.b.c");
     assertSubstringIndex("a.b.c", ".", Integer.MIN_VALUE, UNICODE, "a.b.c");
     assertSubstringIndex("a.b.c", ".", Integer.MIN_VALUE, UNICODE_CI, "a.b.c");
+    // Backward search for delimiters with more than one collation element.
+    String[] collations = {UTF8_BINARY, UNICODE, UNICODE_CI, "en", "UNICODE_RTRIM"};
+    for (String collation : collations) {
+      assertSubstringIndex("AİİB", "İ", -1, collation, "B");
+      assertSubstringIndex("AİİB", "İ", -2, collation, "İB");
+      assertSubstringIndex("AİİB", "İ", -3, collation, "AİİB");
+      assertSubstringIndex("AééB", "é", -2, collation, "éB");
+      assertSubstringIndex("résumé", "é", -1, collation, "");
+      assertSubstringIndex("résumé", "é", -2, collation, "sumé");
+    }
+    // Backward search for a collation-ignorable delimiter, which a forward search never matches.
+    assertSubstringIndex("a\u0001b", "\u0001", 1, UNICODE, "a\u0001b");
+    assertSubstringIndex("a\u0001b", "\u0001", -1, UNICODE, "a\u0001b");
+    assertSubstringIndex("abc", "\u0001", -1, UNICODE_CI, "abc");
   }
 
   /**
@@ -4442,6 +4456,26 @@ public class CollationSupportSuite {
     assertStringInstrWithOccurrence("aaaa", "aa", -2, 1, UNICODE, 3);
     assertStringInstrWithOccurrence("aaaa", "aa", -1, 3, UNICODE, 1);
     assertStringInstrWithOccurrence("aaaa", "aa", -2, 3, UNICODE, 1);
+    // Backward search for a pattern that ends in an accented character.
+    String[] collations = {UTF8_BINARY, UNICODE, UNICODE_CI, "en", "UNICODE_RTRIM"};
+    for (String collation : collations) {
+      assertStringInstrWithOccurrence("café", "é", -2, 1, collation, 0);
+      assertStringInstrWithOccurrence("café", "é", -1, 1, collation, 4);
+      assertStringInstrWithOccurrence("résumé", "é", -2, 1, collation, 2);
+      assertStringInstrWithOccurrence("résumé", "é", -2, 2, collation, 0);
+      assertStringInstrWithOccurrence("crème brûlée", "lé", -3, 1, collation, 10);
+      assertStringInstrWithOccurrence("Zürich", "Zü", -6, 1, collation, 1);
+      assertStringInstrWithOccurrence("ñ", "ñ", -1, 1, collation, 1);
+      assertStringInstrWithOccurrence("ñ", "ñ", -2, 1, collation, 0);
+      // Adjacent matches of a character with more than one collation element.
+      assertStringInstrWithOccurrence("AééB", "é", -1, 2, collation, 2);
+      assertStringInstrWithOccurrence("AİİB", "İ", -1, 2, collation, 2);
+    }
+    assertStringInstrWithOccurrence("Zürich", "zü", -6, 1, UNICODE_CI, 1);
+    // Backward search for a collation-ignorable pattern, which a forward search never matches.
+    assertStringInstrWithOccurrence("a\u0001b", "\u0001", 1, 1, UNICODE, 0);
+    assertStringInstrWithOccurrence("a\u0001b", "\u0001", -1, 1, UNICODE, 0);
+    assertStringInstrWithOccurrence("a\u0001b", "\u0001", -1, 1, UNICODE_CI, 0);
   }
 
 }
