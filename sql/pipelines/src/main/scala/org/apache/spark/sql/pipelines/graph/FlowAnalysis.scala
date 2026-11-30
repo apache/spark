@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_RELATION
 import org.apache.spark.sql.classic.{DataFrame, DataFrameReader, Dataset, DataStreamReader, SparkSession}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.graph.GraphIdentifierManager.{ExternalDatasetIdentifier, InternalDatasetIdentifier}
@@ -103,10 +104,7 @@ object FlowAnalysis {
    * if any. See [[PIPELINE_TABLE_READ_TAG]].
    */
   private[sql] def pipelineTableRead(plan: LogicalPlan): Option[TableIdentifier] =
-    plan.collectWithSubqueries {
-      case p if p.getTagValue(PIPELINE_TABLE_READ_TAG).isDefined =>
-        p.getTagValue(PIPELINE_TABLE_READ_TAG).get
-    }.headOption
+    plan.collectFirstWithSubqueries(Function.unlift(_.getTagValue(PIPELINE_TABLE_READ_TAG)))
 
   /**
    * Constructs an analyzed [[DataFrame]] from a [[LogicalPlan]] by resolving Pipelines specific
@@ -153,7 +151,10 @@ object FlowAnalysis {
     val spark = context.spark
     // Traverse the user's query plan and recursively resolve nodes that reference Pipelines
     // features that the Spark analyzer is unable to resolve
-    val resolvedPlan = planWithInlinedCTEs transformWithSubqueries {
+    // The traversal skips the subtrees without an unresolved relation, such as the plans of the
+    // relations of a Spark Connect plan that were already resolved.
+    val resolvedPlan = planWithInlinedCTEs.transformDownWithSubqueriesAndPruning(
+      _.containsPattern(UNRESOLVED_RELATION)) {
         // Streaming read on another dataset
         // This branch will be hit for the following kinds of queries:
         // - SELECT ... FROM STREAM(t1)

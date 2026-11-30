@@ -1023,7 +1023,11 @@ class PythonPipelineSuite
     "(json without schema)" -> (
       """spark.read.json(spark.read.table("<table>").select("payload"))""",
       "PARSE_WITHOUT_SCHEMA",
-      Set(Row(1L), Row(2L))))
+      Set(Row(1L), Row(2L))),
+    "(transpose)" -> (
+      """spark.read.table("<table>").select("id", "name").transpose()""",
+      "QUERY",
+      Set(Row("name", "north", "south"))))
 
   private val inputValues =
     """VALUES (1, 'north', '{"a": 1}'), (2, 'south', '{"a": 2}') AS t(id, name, payload)"""
@@ -1125,6 +1129,65 @@ class PythonPipelineSuite
 
       runPipelineToCompletion(graph)
       assert(spark.table("spark_catalog.default.downstream").collect().toSet == expectedRows)
+  }
+
+  test("parsing a dataset of the pipeline as CSV with a header fails the flow") {
+    val graph = buildGraph(s"""
+      |@dp.materialized_view
+      |def src():
+      |  return spark.sql(\"\"\"SELECT * FROM $inputValues\"\"\")
+      |
+      |@dp.materialized_view
+      |def downstream():
+      |  return spark.read.csv(
+      |    spark.read.table("src").select("name"), schema="name STRING", header=True)
+      |""".stripMargin).resolve(sessionCaseSensitive)
+
+    assert(graph.resolutionFailedFlows.map(_.identifier) == Seq(graphIdentifier("downstream")))
+    val message = graph.resolutionFailedFlows.head.failure.head.getMessage
+    assert(
+      message.contains("[PIPELINE_DATASET_QUERIED_DURING_FLOW_ANALYSIS.PARSE_CSV_WITH_HEADER]"),
+      message)
+    assert(message.contains("`spark_catalog`.`default`.`src`"), message)
+  }
+
+  test("parsing an external table as CSV with a header skips the header") {
+    sql("CREATE TABLE spark_catalog.default.ext AS SELECT * FROM VALUES ('name') AS t(line)")
+    val graph = buildGraph("""
+      |@dp.materialized_view
+      |def downstream():
+      |  return spark.read.csv(spark.read.table("ext"), schema="name STRING", header=True)
+      |""".stripMargin)
+
+    runPipelineToCompletion(graph)
+    assert(spark.table("spark_catalog.default.downstream").collect().isEmpty)
+  }
+
+  test("checkpoint that the client releases after defining the flow is read on every run") {
+    sql(s"CREATE TABLE spark_catalog.default.ext AS SELECT * FROM $inputValues")
+    // Each iteration rebinds `checkpoint`, so the client releases the checkpoint of the previous
+    // iteration on the server, after defining the flow that reads it, but before the flow is
+    // analyzed.
+    val pythonText = """
+      |import gc
+      |
+      |for i in [1, 2]:
+      |  checkpoint = spark.read.table("ext").where(f"id = {i}").select("id").localCheckpoint()
+      |
+      |  @dp.materialized_view(name=f"mv_{i}")
+      |  def mv():
+      |    return checkpoint
+      |
+      |del checkpoint
+      |gc.collect()
+      |""".stripMargin
+    for (_ <- 1 to 2) {
+      val graph = buildGraph(pythonText)
+      assert(graph.resolve(sessionCaseSensitive).resolutionFailedFlows.isEmpty)
+      runPipelineToCompletion(graph)
+      assert(spark.table("spark_catalog.default.mv_1").collect().toSeq == Seq(Row(1)))
+      assert(spark.table("spark_catalog.default.mv_2").collect().toSeq == Seq(Row(2)))
+    }
   }
 
   test("parsing a dataset of the pipeline with a schema reads it") {

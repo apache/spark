@@ -20,6 +20,8 @@ package org.apache.spark.sql.connect.pipelines
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import com.google.protobuf.Descriptors.FieldDescriptor
+import com.google.protobuf.Message
 import io.grpc.stub.StreamObserver
 
 import org.apache.spark.SparkException
@@ -57,7 +59,8 @@ private[connect] object PipelinesHandler extends Logging {
    * @param responseObserver
    *   The response observer where the response will be sent
    * @param transformFlowRelationFunc
-   *   Function used to convert the relation that a flow returns to a LogicalPlan, given a
+   *   Function used to convert the relation that a flow returns to a LogicalPlan, given the plans
+   *   of the DataFrames cached on the server that the relation refers to, by their ID, and a
    *   function that resolves the reads of datasets in a plan. It is called when the flow is
    *   analyzed.
    * @param transformExpressionFunc
@@ -69,7 +72,10 @@ private[connect] object PipelinesHandler extends Logging {
       sessionHolder: SessionHolder,
       cmd: proto.PipelineCommand,
       responseObserver: StreamObserver[ExecutePlanResponse],
-      transformFlowRelationFunc: (Relation, LogicalPlan => LogicalPlan) => LogicalPlan,
+      transformFlowRelationFunc: (
+          Relation,
+          Map[String, LogicalPlan],
+          LogicalPlan => LogicalPlan) => LogicalPlan,
       transformExpressionFunc: proto.Expression => Expression): PipelineCommandResult = {
     // Currently most commands do not include any information in the response. We just send back
     // an empty response to the client to indicate that the command was handled successfully
@@ -346,9 +352,31 @@ private[connect] object PipelinesHandler extends Logging {
     }
   }
 
+  /**
+   * Returns the IDs of the DataFrames cached on the server, such as checkpoints, that `message`
+   * refers to with a [[proto.CachedRemoteRelation]], at any depth.
+   */
+  private def cachedRemoteRelationIds(message: Message): Set[String] = message match {
+    case cached: proto.CachedRemoteRelation => Set(cached.getRelationId)
+    case _ =>
+      message.getAllFields.asScala.iterator.flatMap {
+        case (field, value) if field.getJavaType == FieldDescriptor.JavaType.MESSAGE =>
+          val values = if (field.isRepeated) {
+            value.asInstanceOf[java.util.List[Message]].asScala
+          } else {
+            Seq(value.asInstanceOf[Message])
+          }
+          values.flatMap(cachedRemoteRelationIds)
+        case _ => Nil
+      }.toSet
+  }
+
   private def defineFlow(
       flow: proto.PipelineCommand.DefineFlow,
-      transformFlowRelationFunc: (Relation, LogicalPlan => LogicalPlan) => LogicalPlan,
+      transformFlowRelationFunc: (
+          Relation,
+          Map[String, LogicalPlan],
+          LogicalPlan => LogicalPlan) => LogicalPlan,
       transformExpressionFunc: proto.Expression => Expression,
       sessionHolder: SessionHolder): TableIdentifier = {
     if (flow.hasOnce) {
@@ -405,17 +433,20 @@ private[connect] object PipelinesHandler extends Logging {
     flow.getDetailsCase match {
       case proto.PipelineCommand.DefineFlow.DetailsCase.RELATION_FLOW_DETAILS =>
         val relation = flow.getRelationFlowDetails.getRelation
+        // The plans of the cached DataFrames are taken now, as the client may release them on the
+        // server before the flow is analyzed.
+        val cachedRelations = cachedRemoteRelationIds(relation).map { id =>
+          id -> sessionHolder.getDataFrameOrThrow(id).logicalPlan
+        }.toMap
         graphElementRegistry.registerFlow(
           UntypedFlow(
             identifier = flowIdentifier,
             destinationIdentifier = destinationIdentifier,
             // The relation is transformed when the flow is analyzed rather than now, so that the
             // datasets it reads are resolved against the pipeline, also by the transformations
-            // that analyze their input. A DataFrame cached on the server that the relation refers
-            // to, such as a checkpoint, must therefore stay cached until then; the programming
-            // guide asks users to keep a reference to it while the pipeline runs.
+            // that analyze their input.
             func = FlowAnalysis.createFlowFunctionFromPlanBuilder(resolveReads =>
-              transformFlowRelationFunc(relation, resolveReads)),
+              transformFlowRelationFunc(relation, cachedRelations, resolveReads)),
             sqlConf = flow.getSqlConfMap.asScala.toMap,
             once = false,
             queryContext = QueryContext(Option(defaultCatalog), Option(defaultDatabase)),

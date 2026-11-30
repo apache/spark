@@ -7520,6 +7520,11 @@
       "A flow cannot run a query over the pipeline dataset <datasetIdentifier> while the flow is analyzed, because the dataset has no data at that time."
     ],
     "subClass" : {
+      "PARSE_CSV_WITH_HEADER" : {
+        "message" : [
+          "Parsing CSV data with a header reads the header from the first line of the data. Remove the header from the data and the header option."
+        ]
+      },
       "PARSE_WITHOUT_SCHEMA" : {
         "message" : [
           "Parsing <format> data without a schema infers the schema from the data. Specify the schema."
