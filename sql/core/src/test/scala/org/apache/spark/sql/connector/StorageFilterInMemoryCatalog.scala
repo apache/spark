@@ -22,13 +22,14 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, JoinedRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, EqualTo, Expression, GenericInternalRow, In, InSet, JoinedRow, Literal}
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, InMemoryBaseTable, InMemoryCatalog, InMemoryCatalystRuntimeFilterTable}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.distributions.Distribution
-import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference, SortOrder, Transform}
+import org.apache.spark.sql.connector.expressions.{BucketTransform, FieldReference, NamedReference, SortOrder, Transform}
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, StorageFilterRequest, SupportsReportOrdering, SupportsStorageFilters}
+import org.apache.spark.sql.execution.InSubqueryExec
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, LongType, StructType, TimestampType}
@@ -41,8 +42,9 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
  * readers apply the filter, and record what they read in `reads` and `plainReads`. With the table
  * property `columnar-reads` set to `true`, they return each split in one batch. Their tables
  * take runtime filters as [[InMemoryCatalystRuntimeFilterTable]] does, on the source columns of
- * every partition transform by default, as Iceberg's do. Their scans report the ordering of the
- * table.
+ * every partition transform by default, as Iceberg's do. Unlike that table, they also prune the
+ * splits of a `bucket` transform by runtime filters (see `StorageFilterInMemoryCatalog.bucketsOf`).
+ * Their scans report the ordering of the table.
  */
 class StorageFilterInMemoryCatalog extends InMemoryCatalog {
   // scalastyle:off argcount
@@ -63,6 +65,7 @@ class StorageFilterInMemoryCatalog extends InMemoryCatalog {
     // scalastyle:on argcount
     val tableName = name
     val tableOrdering = ordering
+    val tablePartitioning = partitioning
     val declared = Option(properties.get(StorageFilterInMemoryCatalog.DeclaredKey))
       .map(_.split(",").map(_.trim).toSet)
     val columnar = properties.get(StorageFilterInMemoryCatalog.ColumnarKey) == "true"
@@ -84,6 +87,15 @@ class StorageFilterInMemoryCatalog extends InMemoryCatalog {
               override def createReaderFactory(): PartitionReaderFactory =
                 StorageFilterApplyingReaderFactory(
                   tableName, super.createReaderFactory(), scanSchema, columnar)
+              override def planInputPartitionsWithRuntimeFilters(
+                  expressions: Array[Expression]): Array[InputPartition] = {
+                val buckets =
+                  expressions.flatMap(StorageFilterInMemoryCatalog.bucketsOf(tablePartitioning, _))
+                super.planInputPartitionsWithRuntimeFilters(expressions).filter { p =>
+                  val key = p.asInstanceOf[BufferedRows].partitionKey()
+                  buckets.forall { case (ordinal, kept) => kept(key.getInt(ordinal)) }
+                }
+              }
             }
           }
         }
@@ -94,6 +106,38 @@ class StorageFilterInMemoryCatalog extends InMemoryCatalog {
 object StorageFilterInMemoryCatalog {
   val DeclaredKey = "storage-filter-columns"
   val ColumnarKey = "columnar-reads"
+
+  /**
+   * The ordinal in `partitioning` of the `bucket` transform of the column that `filter` checks, and
+   * the buckets of the values it keeps. As Iceberg's inclusive projection, it reads only an
+   * `EqualTo`, `In` or `InSet` of literals, or a DPP filter, and integral values. Like the test
+   * catalog's `bucket`, it puts a value into its bucket modulo the number of buckets.
+   */
+  def bucketsOf(partitioning: Array[Transform], filter: Expression): Option[(Int, Set[Int])] = {
+    val columnValues: Option[(String, Seq[Any])] = filter match {
+      case EqualTo(a: Attribute, Literal(v, _)) => Some(a.name -> Seq(v))
+      case EqualTo(Literal(v, _), a: Attribute) => Some(a.name -> Seq(v))
+      case In(a: Attribute, list) if list.forall(_.isInstanceOf[Literal]) =>
+        Some(a.name -> list.map(_.asInstanceOf[Literal].value))
+      case InSet(a: Attribute, set) => Some(a.name -> set.toSeq)
+      case in: InSubqueryExec => in.child match {
+        case a: Attribute => in.values().map(a.name -> _.toSeq)
+        case _ => None
+      }
+      case _ => None
+    }
+    columnValues.filter(_._2.forall(v => v == null || v.isInstanceOf[Int] || v.isInstanceOf[Long]))
+      .flatMap { case (column, values) =>
+        partitioning.zipWithIndex.collectFirst {
+          case (BucketTransform(numBuckets, Seq(ref), _), ordinal)
+              if ref.fieldNames.sameElements(Array(column)) =>
+            ordinal -> values.collect {
+              case v: Int => Math.floorMod(v, numBuckets)
+              case v: Long => Math.floorMod(v, numBuckets.toLong).toInt
+            }.toSet
+        }
+      }
+  }
 
   /** For each reader that got a storage filter: its table, its split's key, rows read and kept. */
   val reads = new ConcurrentLinkedQueue[(String, String, Int, Int)]()

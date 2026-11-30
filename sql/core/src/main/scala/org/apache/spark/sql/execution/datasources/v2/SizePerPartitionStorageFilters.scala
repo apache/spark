@@ -63,18 +63,28 @@ case class SizePerPartitionStorageFilters(
     unionConf: UnionConfSnapshot) extends Rule[SparkPlan] {
 
   override def apply(plan: SparkPlan): SparkPlan = {
-    val sized = plan.transformUp {
-      case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate)) =>
-        sizeOf(aggregate, filter.sizing) match {
-          case Some((numItems, numBits)) =>
-            scan.withNewChildren(Seq(withSize(aggregate, numItems, numBits)))
-          case None => scan.withoutPerPartitionBloomFilter
-        }
+    // A plan without per-partition bloom filters needs only the walk that finds none.
+    val planned = if (!plan.exists(hasBloomFilters)) {
+      plan
+    } else {
+      readOnce(plan.transformUp {
+        case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate)) =>
+          sizeOf(aggregate, filter.sizing) match {
+            case Some((numItems, numBits)) =>
+              scan.withNewChildren(Seq(withSize(aggregate, numItems, numBits)))
+            case None => scan.withoutPerPartitionBloomFilter
+          }
+      })
     }
-    readOnce(sized).transformAllExpressionsWithPruning(
+    planned.transformAllExpressionsWithPruning(
         _.containsPattern(PER_PARTITION_RUNTIME_FILTER_SUBQUERY)) {
       case _: PerPartitionRuntimeFilterSubquery => Literal.TrueLiteral
     }
+  }
+
+  private def hasBloomFilters(plan: SparkPlan): Boolean = plan match {
+    case scan: BatchScanExec => scan.perPartitionBloomFilter.isDefined
+    case _ => false
   }
 
   // The expected number of items of each bloom filter of `aggregate`, and its number of bits when
@@ -115,12 +125,9 @@ case class SizePerPartitionStorageFilters(
 
   // `plan` with the per-partition bloom filters of only those scans that `scansReadOnce` finds in
   // `plan` as `ensureRequirements` plans it. The bloom filters do not change that planning, so one
-  // planning tells it for every scan.
+  // planning tells it for every scan. Sizing can drop the bloom filters of every scan, and then
+  // there is nothing to plan.
   private def readOnce(plan: SparkPlan): SparkPlan = {
-    def hasBloomFilters(p: SparkPlan): Boolean = p match {
-      case scan: BatchScanExec => scan.perPartitionBloomFilter.isDefined
-      case _ => false
-    }
     if (!plan.exists(hasBloomFilters)) {
       plan
     } else {

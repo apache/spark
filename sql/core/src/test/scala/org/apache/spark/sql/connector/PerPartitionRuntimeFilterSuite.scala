@@ -39,7 +39,7 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReferenc
 import org.apache.spark.sql.connector.expressions.Expressions.{bucket, days, identity, sort}
 import org.apache.spark.sql.connector.read.{Scan, SupportsStorageFilters}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationInfoImpl, RowLevelOperationTable}
-import org.apache.spark.sql.execution.{FormattedMode, ProjectExec, ScalarSubquery => ExecScalarSubquery, SparkPlan}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FormattedMode, ProjectExec, ScalarSubquery => ExecScalarSubquery, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, GroupPartitionsExec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
@@ -103,7 +103,7 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
   // partition keys, since the test catalog's `bucket` takes the value modulo the number of buckets.
   // The rows of `dim` with `flag = 1` have the ids 1, 5 and 9 in bucket 1, and 3 in bucket 3. With
   // `factDeclared`, the scan of `fact` takes storage filters on those columns only. With
-  // `factColumnar`, it reads in batches.
+  // `factColumnar` and `dimColumnar`, the scans of `fact` and `dim` read in batches.
   private def createTables(
       idType: DataType = LongType,
       factPartitioning: Array[Transform] = Array(bucket(4, "id")),
@@ -111,7 +111,8 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
       numFactRows: Int = 16,
       factDeclared: Option[String] = None,
       runtimeFiltering: Boolean = false,
-      factColumnar: Boolean = false): Unit = {
+      factColumnar: Boolean = false,
+      dimColumnar: Boolean = false): Unit = {
     createTableWith("fact", Array(Column.create("id", idType), Column.create("v", IntegerType)),
       factPartitioning, factDeclared.map(StorageFilterInMemoryCatalog.DeclaredKey -> _).toMap ++
         columnarReads(factColumnar), runtimeFiltering)
@@ -119,7 +120,7 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
       (0 until numFactRows).map(i => s"($i, ${i * 10})").mkString(", "))
     createTableWith("dim",
       Array(Column.create("id", idType), Column.create("flag", IntegerType)), dimPartitioning,
-      runtimeFiltering = runtimeFiltering)
+      columnarReads(dimColumnar), runtimeFiltering)
     sql("INSERT INTO testcat.ns.dim VALUES (1, 1), (2, 0), (3, 1), (5, 1), (6, 0), (9, 1)")
   }
 
@@ -331,10 +332,11 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
   }
 
   Seq(true, false).foreach { adaptive =>
-    Seq(false, true).foreach { columnar =>
+    // Whether `fact`, and whether `dim`, read in batches.
+    Seq((false, false), (true, false), (true, true)).foreach { case (columnar, dimColumnar) =>
       test(s"each split of the scan gets the bloom filter of its partition key (AQE $adaptive, " +
-          s"columnar $columnar)") {
-        createTables(factColumnar = columnar)
+          s"columnar $columnar, columnar dim $dimColumnar)") {
+        createTables(factColumnar = columnar, dimColumnar = dimColumnar)
         withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
           withoutGlobalBloomFilter("dim") {
             val df = join()
@@ -344,8 +346,11 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
             val scans = storageFilterScans(plan)
             assert(scans.map(tableOf) == Seq("fact"), plan)
             assert(scans.forall(_.supportsColumnar == columnar), s"test setup:\n$plan")
-            // The aggregate stays row-based below a columnar scan.
+            // The aggregate stays row-based below a columnar scan. It reads a columnar `dim`
+            // through a transition to rows.
             assert(scans.forall(_.bloomFilterAggregate.forall(!_.supportsColumnar)), plan)
+            assert(scans.forall(_.bloomFilterAggregate.forall(
+              _.exists(_.isInstanceOf[ColumnarToRowExec]) == dimColumnar)), plan)
             // The scan reads its columns, which its child does not give it.
             assert(scans.forall(_.missingInput.isEmpty), plan)
             // Bucket 2 has no row of `dim` with `flag = 1`, so no reader opens a split of it. The
@@ -362,6 +367,43 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
               .map(_.metrics("numSkippedSplits").value)
             assert(skipped == Seq(4L), s"the 4 splits of bucket 2 are skipped: $skipped")
           }
+        }
+      }
+    }
+
+    test(s"a split that a runtime filter prunes is read with no bloom filter (AQE $adaptive)") {
+      // The filter on `id` holds a scalar subquery, of the id 9, so it reaches the scan of `fact`
+      // as a runtime filter. The test catalog prunes the splits of buckets 0 and 2 by it, and the
+      // scan pads their places with empty splits. An empty split computes no aggregate partition
+      // and counts as no skipped split. The splits of buckets 1 and 3 still get the bloom filter
+      // of their bucket. With constraint propagation, the filter would also go on `dim`, and then
+      // `dim` gives no per-partition bloom filter.
+      createTables(runtimeFiltering = true)
+      def query: DataFrame = sql(
+        """
+          |SELECT f.id, f.v
+          |FROM testcat.ns.fact f JOIN testcat.ns.dim d ON f.id = d.id
+          |WHERE d.flag = 1
+          |  AND f.id IN (1, 3, 5, (SELECT max(id) FROM testcat.ns.dim WHERE flag = 1))
+          |""".stripMargin)
+      withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        withoutGlobalBloomFilter("dim") {
+          val df = query
+          checkAnswer(df, expectedRows)
+          val scans = storageFilterScans(df.queryExecution.executedPlan)
+          assert(scans.map(tableOf) == Seq("fact"), df.queryExecution.executedPlan)
+          val pruned = scans.head.filteredPartitions.count(_.isEmpty)
+          assert(pruned == 8, s"test setup: the 8 splits of buckets 0 and 2 are pruned: $pruned")
+          val (rows, reads, probed) = factReadsOf(query, probes = Seq(1L, 3L, 5L, 9L))
+          assert(rows == expectedRows.toSet)
+          assert(reads.map(_._1).sorted == Seq("1", "1", "1", "1", "3", "3", "3", "3"), reads)
+          assert(probed == Set("1" -> Set(1L, 5L, 9L), "3" -> Set(3L)), probed)
+          val measured = query
+          measured.collect()
+          val skipped = storageFilterScans(measured.queryExecution.executedPlan)
+            .map(_.metrics("numSkippedSplits").value)
+          assert(skipped == Seq(0L), s"no split is skipped by its bloom filter: $skipped")
         }
       }
     }

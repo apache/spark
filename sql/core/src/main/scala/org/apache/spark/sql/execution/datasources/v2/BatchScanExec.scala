@@ -305,15 +305,17 @@ case class PerPartitionBloomFilter(check: Expression, sizing: PerPartitionSizing
 
 /**
  * A `Scan`, with the `Batch` and the input partitions a [[BatchScanExec]] plans from it once, when
- * a node first asks for them. The node hands it over to the copies `makeCopy` and `clone` make of
- * it, so they read the partitions the first node planned, with a reader factory from the `Batch`
- * that planned them. The partitions have to be the planned ones, because the `Scan` can be shared
- * with another node whose runtime filter prunes it first, e.g. the build side of a DPP subquery
- * (SPARK-60752). A runtime filter replans them, through `planInputPartitionsWithRuntimeFilters` or
- * from a new `Batch` after a pushed `filter`, but keeps the planned `Batch`'s reader factory.
+ * a node first asks for them. The node hands it over to the copies that `makeCopy`, `clone`,
+ * `withNewChildren` and `withoutPerPartitionBloomFilter` make of it, so they read the partitions
+ * the first node planned, with a reader factory from the `Batch` that planned them. The partitions
+ * have to be the planned ones, because the `Scan` can be shared with another node whose runtime
+ * filter prunes it first, e.g. the build side of a DPP subquery (SPARK-60752). A runtime filter
+ * replans them, through `planInputPartitionsWithRuntimeFilters` or from a new `Batch` after a
+ * pushed `filter`, but keeps the planned `Batch`'s reader factory.
  *
  * A rule that rebuilds a node over the same `Scan` keeps the planned partitions through
- * `makeCopy`, e.g. with `transformExpressions`. The case-class `copy` plans them again.
+ * `makeCopy`, e.g. with `transformExpressions`. A case-class `copy` made elsewhere plans them
+ * again.
  */
 private[v2] final class PlannedScan(val scan: Scan) {
   lazy val batch: Batch = scan.toBatch

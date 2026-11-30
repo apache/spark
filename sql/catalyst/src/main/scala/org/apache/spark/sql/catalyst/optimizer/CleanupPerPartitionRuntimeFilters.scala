@@ -172,13 +172,15 @@ case class PerPartitionSizing(numItems: Long, numBits: Option[Long], minPartitio
 
 /**
  * Keeps a [[PerPartitionRuntimeFilterSubquery]] only where predicate pushdown left it in a `Filter`
- * right above a V2 scan, with only filters and projections in between, where the scan can apply
- * its bloom filters (see `PerPartitionRuntimeFilterSubquery.aggregateOf`). The V2 scan strategy
- * then finds it among the filters of the scan. A placeholder gives way to `true` when:
+ * right above a V2 scan, with only deterministic filters and projections in between, where the scan
+ * can apply its bloom filters (see `PerPartitionRuntimeFilterSubquery.aggregateOf`). The V2 scan
+ * strategy then finds it among the filters of the scan. A placeholder gives way to `true` when:
  *  - it has more than one copy, as when pushdown puts one into every branch of a union. The
  *    aggregate of each copy would read the creation side again;
  *  - it is no longer a conjunct of a `Filter`, as when `MergeSubplans` propagates its filter into a
  *    projection;
+ *  - a non-deterministic filter or projection is in between. Checking the bloom filters in the
+ *    scan would change the rows that filter or projection sees;
  *  - the scan below cannot take it, or there is no scan right below;
  *  - its key no longer has the creation side's partition transform there.
  *

@@ -855,8 +855,8 @@ object QueryExecution {
       // one. `CoalesceBucketsInJoin` then coalesces the joins inside a body, a
       // `DynamicPruningSubquery` inside a body is planned by `PlanDynamicPruningFilters` (otherwise
       // it is left unplanned and fails at execution), and `SizePerPartitionStorageFilters` sees
-      // the semi joins inside a body. Runs in both main and subquery passes so CTE references
-      // inside subqueries are also unwrapped.
+      // the scans with per-partition bloom filters inside a body. Runs in both main and subquery
+      // passes so CTE references inside subqueries are also unwrapped.
       UnwrapCTEReuseExchange,
       CoalesceBucketsInJoin,
       // Must run before `EnsureRequirements`, which can put a node between the partial and the
