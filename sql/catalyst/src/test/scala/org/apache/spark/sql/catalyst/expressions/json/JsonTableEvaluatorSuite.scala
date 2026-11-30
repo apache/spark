@@ -26,18 +26,20 @@ class JsonTableEvaluatorSuite extends SparkFunSuite {
     val evaluator = JsonTableEvaluator(Nil, explodeRoot = true)
     // One value column reading each element (`$`).
     val trie = evaluator.buildPathTrie(
-      Array[Seq[PathInstruction]](Nil), include = Array(true), needsValue = Array(true))
+      Array[Seq[PathInstruction]](Nil), include = Array(true), needsValue = Array(true),
+      nestedPaths = Array.empty)
+    val level = new JsonTableLevel(trie, columns = Array(0), nested = Array.empty)
     val json = UTF8String.fromString("[1,2,3]")
 
-    assert(evaluator.streamRows(json, trie, numColumns = 1).get.size == 3)
+    assert(evaluator.streamRows(json, level).get.size == 3)
     assert(!evaluator.hasOpenRowParser)
 
     // A consumer that stops early leaves the parser open until the task completes.
     val context = TaskContext.empty()
     TaskContext.setTaskContext(context)
     try {
-      val rows = evaluator.streamRows(json, trie, numColumns = 1).get
-      assert(rows.next().toSeq == Seq(JsonPathResult.Found(UTF8String.fromString("1"))))
+      val rows = evaluator.streamRows(json, level).get
+      assert(rows.next().values.toSeq == Seq(JsonPathResult.Found(UTF8String.fromString("1"))))
       assert(evaluator.hasOpenRowParser)
       context.markTaskCompleted(None)
       assert(!evaluator.hasOpenRowParser)

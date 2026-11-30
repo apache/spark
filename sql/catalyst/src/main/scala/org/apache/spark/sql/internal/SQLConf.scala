@@ -8095,11 +8095,29 @@ object SQLConf {
       .internal()
       .doc("When true, JSON_TABLE first checks that a JSON document is well-formed and then " +
         "reads its rows one at a time, so that it holds one row in memory and a LIMIT stops " +
-        "reading early, at the cost of reading the document twice. When false, it reads the " +
-        "document once and holds all of its rows until the end of the document. Set it to true " +
-        "for very large documents.")
+        "reading early, at the cost of reading the document twice. With a row path that ends " +
+        "in [*], a value that the JSON parser rejects only when it reads it, such as a string " +
+        "over its length limit, then fails the query when its row is pulled instead of " +
+        "following ON ERROR. Only the rows that the row path selects are read one at a time: " +
+        "each one is held with all of its NESTED PATH rows, so a row path such as '$' that " +
+        "selects a single row holds all of them at once. When false, it reads the document " +
+        "once and holds all of its rows until the end of the document. Set it to true for very " +
+        "large documents.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val JSON_TABLE_NESTED_PATH_WRAPS_NON_ARRAY =
+    buildConf("spark.sql.json.jsonTable.nestedPathWrapsNonArray")
+      .doc("When true, a JSON_TABLE NESTED PATH that ends in '[*]' reads a matched value that " +
+        "is not an array, including a JSON null, as an array of that one value, as Oracle and " +
+        "PostgreSQL do in their default lax mode. When false, such a value matches nothing, as " +
+        "in MySQL, and the parent row is kept with NULL nested columns.")
+      .version("4.5.0")
+      // PERSISTED, like ANSI mode: the flag decides the rows a view body produces, so a view keeps
+      // its creation-time behavior regardless of the caller's session setting.
+      .withBindingPolicy(ConfigBindingPolicy.PERSISTED)
       .booleanConf
       .createWithDefault(false)
 
@@ -11254,6 +11272,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def jsonEnablePartialResults: Boolean = getConf(JSON_ENABLE_PARTIAL_RESULTS)
 
   def jsonTableStreamRows: Boolean = getConf(JSON_TABLE_STREAM_ROWS)
+
+  def jsonTableNestedPathWrapsNonArray: Boolean = getConf(JSON_TABLE_NESTED_PATH_WRAPS_NON_ARRAY)
 
   def jsonEnableDateTimeParsingFallback: Option[Boolean] =
     getConf(LEGACY_JSON_ENABLE_DATE_TIME_PARSING_FALLBACK)
