@@ -785,8 +785,12 @@ object PullupCorrelatedPredicates extends Rule[LogicalPlan] with PredicateHelper
    * cases of LimitPushDown for a Project, the ones into a join and, for a LIMIT 1, through a
    * group-only Aggregate keep the LIMIT above a Project with a scalar subquery with a domain join
    * with keepLimitAbove; the ones over UDF evaluation nodes or a UnionLoop occur only after the
-   * rewrite or in inputs that repeatableInput rejects. A correlated scalar subquery in a grouping
-   * expression is in a Project below the Aggregate by then (PullOutGroupingExpressions).
+   * rewrite or in inputs that repeatableInput rejects. LimitPushDownThroughWindow, which pushes a
+   * LIMIT below a Window under a Project, does not see such a Project before the rewrite either:
+   * repeatableInput rejects a Window in the outer input, and PullUpProjectAliasThroughWindow, which
+   * moves the subquery above windows, runs after it and before RewriteCorrelatedScalarSubquery in
+   * the same batch. A correlated scalar subquery in a grouping expression is in a Project below
+   * the Aggregate by then (PullOutGroupingExpressions).
    */
   private def mayMoveIntoOuterInput(root: LogicalPlan): ExprId => Boolean = {
     lazy val nonDeterministicCondition = root.exists {
