@@ -658,7 +658,9 @@ case class Add(
       } else {
         // SPARK-40903: Avoid reordering decimal Add for canonicalization if the result data type
         // is changed, which may cause data checking error within ComplexTypeMergingExpression.
-        withCanonicalizedChildren
+        // Swapping the two children never changes it, so they are still ordered.
+        val Seq(l, r) = children.map(_.canonicalized).sortBy(_.hashCode())
+        Add(l, r, evalContext)
       }
     }
   }
