@@ -8095,13 +8095,12 @@ object SQLConf {
       .internal()
       .doc("When true, JSON_TABLE first checks that a JSON document is well-formed and then " +
         "reads its rows one at a time, so that it holds one row in memory and a LIMIT stops " +
-        "reading early, at the cost of reading the document twice. When false, it reads the " +
-        "document once and holds all of its rows until the end of the document. Set it to true " +
-        "for very large documents.")
+        "reading early. When false, it reads the document only once, which is faster, but holds " +
+        "all of the document's rows in memory until the end of the document.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val JSON_USE_UNSAFE_ROW =
     buildConf("spark.sql.json.useUnsafeRow")

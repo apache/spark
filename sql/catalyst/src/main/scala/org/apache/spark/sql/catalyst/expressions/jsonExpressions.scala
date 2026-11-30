@@ -526,7 +526,7 @@ case class JsonTable(
     }
   }
 
-  @transient private lazy val rowEvaluator: JsonTableEvaluator =
+  @transient private[expressions] lazy val rowEvaluator: JsonTableEvaluator =
     JsonTableEvaluator(containerInstructions, explodeRoot)
 
   // Parsed instruction list per column (empty for ordinality columns, which have no path).

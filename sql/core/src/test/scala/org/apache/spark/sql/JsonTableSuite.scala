@@ -884,10 +884,47 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
         """.stripMargin),
       Seq(Row(true, 1), Row(true, 2)))
   }
+
+  test("SPARK-62413: an array column alongside columns reading its elements") {
+    val items = """[{"items":[{"id":1},{"id":2}]},{"items":[]},{"items":"s"},{}]"""
+    checkAnswer(
+      sql(
+        s"""
+           |SELECT * FROM json_table('$items', '$$[*]' COLUMNS (
+           |  items STRING PATH '$$.items', first STRING PATH '$$.items[0]',
+           |  second_id INT PATH '$$.items[1].id', has_items BOOLEAN EXISTS PATH '$$.items')) t
+         """.stripMargin),
+      Seq(
+        Row("""[{"id":1},{"id":2}]""", """{"id":1}""", 2, true),
+        Row("[]", null, null, true),
+        Row("s", null, null, true),
+        Row(null, null, null, false)))
+    // Only an EXISTS column ends at the array, and a value column reads an element.
+    checkAnswer(
+      sql(
+        s"""
+           |SELECT * FROM json_table('$items', '$$[*]' COLUMNS (
+           |  has_items BOOLEAN EXISTS PATH '$$.items', first_id INT PATH '$$.items[0].id')) t
+         """.stripMargin),
+      Seq(Row(true, 1), Row(true, null), Row(true, null), Row(false, null)))
+  }
+
+  test("SPARK-62413: LIMIT does not cast the rows it does not read") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // Valid JSON whose second row cannot be cast to INT, so only reading that row fails.
+      val query = """SELECT * FROM json_table('[{"id":1},{"id":"x"}]', '$[*]'""" +
+        """ COLUMNS (id INT PATH '$.id'))"""
+      checkAnswer(sql(s"$query LIMIT 1"), Row(1))
+      val e = intercept[Exception](sql(query).collect())
+      val conditions = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+        .collect { case t: SparkThrowable => t.getCondition }.toSeq
+      assert(conditions.contains("CAST_INVALID_INPUT"), conditions)
+    }
+  }
 }
 
-/** Runs the [[JsonTableSuite]] tests with JSON_TABLE reading a document's rows one at a time. */
-class JsonTableStreamRowsSuite extends JsonTableSuite {
+/** Runs the [[JsonTableSuite]] tests with JSON_TABLE reading each document only once. */
+class JsonTableSinglePassSuite extends JsonTableSuite {
   override protected def sparkConf: SparkConf =
-    super.sparkConf.set(SQLConf.JSON_TABLE_STREAM_ROWS.key, "true")
+    super.sparkConf.set(SQLConf.JSON_TABLE_STREAM_ROWS.key, "false")
 }

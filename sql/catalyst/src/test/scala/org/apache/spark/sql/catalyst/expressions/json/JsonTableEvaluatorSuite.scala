@@ -18,9 +18,14 @@
 package org.apache.spark.sql.catalyst.expressions.json
 
 import org.apache.spark.{SparkFunSuite, TaskContext}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, JsonTable, JsonTableColumn, JsonTableColumnKind, JsonTableErrorMode}
+import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{IntegerType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
-class JsonTableEvaluatorSuite extends SparkFunSuite {
+class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
 
   test("streamRows closes its parser when the rows run out or the task ends") {
     val evaluator = JsonTableEvaluator(Nil, explodeRoot = true)
@@ -43,6 +48,21 @@ class JsonTableEvaluatorSuite extends SparkFunSuite {
       assert(!evaluator.hasOpenRowParser)
     } finally {
       TaskContext.unset()
+    }
+  }
+
+  test("spark.sql.json.jsonTable.streamRows selects how JSON_TABLE reads the rows") {
+    val columns = Seq(JsonTableColumn("v", IntegerType, Some("$"), JsonTableColumnKind.Value))
+    val input = InternalRow(UTF8String.fromString("[1,2,3]"))
+    Seq(true, false).foreach { streamRows =>
+      withSQLConf(SQLConf.JSON_TABLE_STREAM_ROWS.key -> streamRows.toString) {
+        val jsonTable = JsonTable(BoundReference(0, StringType, nullable = true), "$[*]", columns,
+          JsonTableErrorMode.NullOnError, Some("UTC"))
+        val rows = jsonTable.eval(input).iterator
+        assert(rows.next().getInt(0) == 1)
+        // Only reading the rows one at a time keeps the document's parser open after a row.
+        assert(jsonTable.rowEvaluator.hasOpenRowParser == streamRows, s"streamRows=$streamRows")
+      }
     }
   }
 }

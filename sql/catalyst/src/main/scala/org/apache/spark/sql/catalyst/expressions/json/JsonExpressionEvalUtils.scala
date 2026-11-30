@@ -764,7 +764,8 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
   @transient private var completionListenerRegistered = false
 
   /** Whether a row iterator still holds an open parser (for tests). */
-  private[json] def hasOpenRowParser: Boolean = openRowParser != null && !openRowParser.isClosed
+  private[expressions] def hasOpenRowParser: Boolean =
+    openRowParser != null && !openRowParser.isClosed
 
   /**
    * Resolves the rows of the array the `parser` is positioned at (`START_ARRAY`) one at a time. The
