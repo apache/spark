@@ -19,14 +19,20 @@ package org.apache.spark.sql.pipelines.graph
 
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.sql.{functions, Row}
+import org.apache.spark.sql.{functions, AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{
+  CatalogV2Util,
+  Identifier,
+  InMemoryTableCatalog,
+  Table => V2Table,
+  TableCatalog
+}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
 import org.apache.spark.sql.pipelines.graph.TriggeredGraphExecution.StreamState
-import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress}
+import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress, RunProgress}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StringType, StructType}
@@ -747,6 +753,132 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
         Row(null, "dx")
       )
     )
+  }
+
+  /**
+   * A catalog whose tables support streaming writes, so streaming writes go to the connector.
+   * `InMemoryTableCatalog` returns the live table on every load, so concurrent flows commit into
+   * the same table.
+   */
+  private val streamingWriteCatalog = "streaming_write_cat"
+
+  /**
+   * Returns a graph with a streaming table `t` and the flows `f1` .. `f<flowCount>` into it, each
+   * reading a stream that holds three rows.
+   */
+  private def flowsIntoOneStreamingTable(
+      flowCount: Int,
+      format: Option[String] = None,
+      catalog: Option[String] = None,
+      database: Option[String] = None,
+      properties: Map[String, String] = Map.empty): DataflowGraph = {
+    val session = spark
+    import session.implicits._
+
+    new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "t", format = format, catalog = catalog, database = database, properties = properties)
+      (1 to flowCount).foreach { i =>
+        val stream = MemoryStream[Int]
+        stream.addData(3 * i - 2, 3 * i - 1, 3 * i)
+        registerFlow("t", s"f$i", dfFlowFunc(stream.toDF()), catalog = catalog, database = database)
+      }
+    }.toDataflowGraph
+  }
+
+  /** Asserts that the run failed because several flows write to the file-format table `t`. */
+  private def assertMultipleFlowsRejected(
+      ctx: TestPipelineUpdateContext,
+      format: String,
+      flowCount: Int): Unit = {
+    val failure = ctx.eventBuffer.getEvents
+      .find(_.details == RunProgress(RunState.FAILED))
+      .flatMap(_.error)
+    assert(failure.isDefined, "the pipeline run should fail")
+    val cause = Iterator.iterate[Throwable](failure.get)(_.getCause).takeWhile(_ != null)
+      .collectFirst { case e: AnalysisException => e }
+    assert(cause.isDefined, s"expected an AnalysisException in the cause chain of ${failure.get}")
+    checkError(
+      exception = cause.get,
+      condition = "FILE_FORMAT_STREAMING_TABLE_WITH_MULTIPLE_FLOWS",
+      sqlState = Some("0A000"),
+      parameters = Map(
+        "tableName" -> fullyQualifiedIdentifier("t").quotedString,
+        "format" -> format,
+        "flows" -> (1 to flowCount).map(i => fullyQualifiedIdentifier(s"f$i").quotedString)
+          .mkString(", ")
+      )
+    )
+  }
+
+  Seq(
+    // (case name, declared table format, format named in the error)
+    ("parquet are rejected", Some("parquet"), "parquet"),
+    ("json are rejected", Some("json"), "json"),
+    ("the default format are rejected", None, "parquet")
+  ).foreach { case (caseName, format, rejectedFormat) =>
+    test(s"SPARK-62473: two flows into a streaming table stored in $caseName") {
+      val ctx = TestPipelineUpdateContext(
+        spark, flowsIntoOneStreamingTable(2, format), storageRoot)
+      ctx.pipelineExecution.runPipeline()
+
+      assertMultipleFlowsRejected(ctx, rejectedFormat, flowCount = 2)
+      // The run fails after the new table is created and before any flow writes to it.
+      assert(spark.table(fullyQualifiedIdentifier("t").quotedString).isEmpty)
+    }
+  }
+
+  test("SPARK-62473: two flows into a streaming table stored in a connector that supports " +
+      "streaming writes keep all rows") {
+    withSQLConf(s"spark.sql.catalog.$streamingWriteCatalog" ->
+        classOf[InMemoryTableCatalog].getName) {
+      try {
+        spark.sql(s"CREATE NAMESPACE $streamingWriteCatalog.ns")
+        val ctx = TestPipelineUpdateContext(
+          spark,
+          flowsIntoOneStreamingTable(
+            2, catalog = Some(streamingWriteCatalog), database = Some("ns")),
+          storageRoot)
+        ctx.pipelineExecution.runPipeline()
+
+        assert(ctx.eventBuffer.getEvents.exists(_.details == RunProgress(RunState.COMPLETED)))
+        checkAnswer(spark.table(s"$streamingWriteCatalog.ns.t"), (1 to 6).map(Row(_)))
+      } finally {
+        spark.sessionState.catalogManager.reset()
+      }
+    }
+  }
+
+  Seq(false, true).foreach { fullRefresh =>
+    test("SPARK-62473: adding a second flow to an existing parquet streaming table leaves " +
+        s"the table unchanged (fullRefresh = $fullRefresh)") {
+      val tableIdentifier = fullyQualifiedIdentifier("t")
+      val catalogId = Identifier.of(Array(tableIdentifier.database.get), tableIdentifier.table)
+      def loadTable(): V2Table = spark.sessionState.catalogManager.currentCatalog
+        .asInstanceOf[TableCatalog].loadTable(catalogId)
+
+      TestPipelineUpdateContext(spark, flowsIntoOneStreamingTable(1), storageRoot)
+        .pipelineExecution.runPipeline()
+      checkAnswer(spark.table(tableIdentifier), Seq(Row(1), Row(2), Row(3)))
+      val tableBefore = loadTable()
+
+      // The new property would be written by evolving the table, which an incremental run does
+      // too, so the check must run before the table is evolved as well as before it is truncated.
+      val ctx = TestPipelineUpdateContext(
+        spark,
+        flowsIntoOneStreamingTable(2, properties = Map("k" -> "v")),
+        storageRoot,
+        fullRefreshTables = if (fullRefresh) AllTables else NoTables)
+      ctx.pipelineExecution.runPipeline()
+
+      assertMultipleFlowsRejected(ctx, "parquet", flowCount = 2)
+      checkAnswer(spark.table(tableIdentifier), Seq(Row(1), Row(2), Row(3)))
+      val tableAfter = loadTable()
+      assert(!tableAfter.properties().containsKey("k"))
+      assert(tableAfter.columns().toSeq == tableBefore.columns().toSeq)
+      assert(tableAfter.properties() == tableBefore.properties(),
+        "a rejected run must not evolve the table")
+    }
   }
 
   test("multiple hop pipeline with split and merge from single source") {
