@@ -3757,7 +3757,8 @@ object DecimalAggregates extends Rule[LogicalPlan] {
         // Window arm: `ExtractWindowExpressions` hoists composite children
         // (here the widening Cast) into a child Project, so widened-Cast
         // peel is unreachable from this expression-level rule.
-        case s @ Sum(e @ DecimalExpression(prec, scale), _) if prec + 10 <= MAX_LONG_DIGITS =>
+        case s @ Sum(e @ DecimalExpression(prec, scale), _, None)
+            if prec + 10 <= MAX_LONG_DIGITS =>
           MakeDecimal(we.copy(windowFunction =
             ae.copy(aggregateFunction = s.copy(child = UnscaledValue(e)))),
             prec + 10, scale)
@@ -3779,14 +3780,15 @@ object DecimalAggregates extends Rule[LogicalPlan] {
         // matches `Sum(Cast(x, dec(pPrime, s))).dataType` (see Sum.resultType)
         // so the final-value overflow boundary is the same as the un-rewritten
         // expression.
-        case s @ Sum(WidenedDecimalChild(inner, p, pPrime, s_scale), _)
+        case s @ Sum(WidenedDecimalChild(inner, p, pPrime, s_scale), _, None)
             if p + 10 <= MAX_LONG_DIGITS =>
           val target = DecimalType.bounded(pPrime + 10, s_scale)
           MakeDecimal(
             ae.copy(aggregateFunction = s.copy(child = UnscaledValue(inner))),
             target.precision, target.scale)
 
-        case s @ Sum(e @ DecimalExpression(prec, scale), _) if prec + 10 <= MAX_LONG_DIGITS =>
+        case s @ Sum(e @ DecimalExpression(prec, scale), _, None)
+            if prec + 10 <= MAX_LONG_DIGITS =>
           MakeDecimal(ae.copy(aggregateFunction = s.copy(child = UnscaledValue(e))),
             prec + 10, scale)
 

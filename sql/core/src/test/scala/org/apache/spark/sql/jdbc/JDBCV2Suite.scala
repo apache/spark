@@ -149,6 +149,12 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     .set("spark.sql.catalog.h2.pushDownLimit", "true")
     .set("spark.sql.catalog.h2.pushDownOffset", "true")
     .set("spark.sql.catalog.h2.pushDownJoin", "true")
+    // A `pushDownAggregate=false` catalog, since a catalog's push-down options are fixed
+    // the first time it is initialized and do not react to later `withSQLConf` changes.
+    .set("spark.sql.catalog.h2NoAggPushdown", classOf[JDBCTableCatalog].getName)
+    .set("spark.sql.catalog.h2NoAggPushdown.url", url)
+    .set("spark.sql.catalog.h2NoAggPushdown.driver", "org.h2.Driver")
+    .set("spark.sql.catalog.h2NoAggPushdown.pushDownAggregate", "false")
 
   private def withConnection[T](f: Connection => T): T = {
     val conn = DriverManager.getConnection(url, new Properties())
@@ -3320,6 +3326,29 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       Row("cathy", 9000.00), Row("david", 10000.00), Row("jen", 12000.00)))
   }
 
+  test("scan with aggregate push-down: partial push-down SUM does not overflow " +
+    "when a single JDBC partition's own partial sum already needs extra precision") {
+    // `h2` pushes the aggregate down (partially, since numPartitions > 1); `h2NoAggPushdown`
+    // never pushes it down, so Spark computes the whole SUM itself. Both must agree on the
+    // correct answer: only `h2`'s compensation path exercises the fix under test, but
+    // cross-checking against the never-pushed-down catalog guards against the fix
+    // accidentally changing the answer instead of just avoiding the overflow.
+    Seq("h2" -> true, "h2NoAggPushdown" -> false).foreach { case (catalog, pushedDown) =>
+      val df = spark.read
+        .option("partitionColumn", "id")
+        .option("lowerBound", "0")
+        .option("upperBound", "2")
+        .option("numPartitions", "2")
+        .table(s"$catalog.test.item")
+        .agg(sum($"PRICE").as("sum"))
+      checkAggregateRemoved(df, false)
+      if (pushedDown) {
+        checkPushedInfo(df, "PushedAggregates: [SUM(PRICE)]")
+      }
+      checkAnswer(df, Seq(Row(new java.math.BigDecimal("111111111111111111110.246"))))
+    }
+  }
+
   test("scan with aggregate push-down: partial push-down AVG with overflow") {
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf((SQLConf.ANSI_ENABLED.key, ansiEnabled.toString)) {
@@ -3332,15 +3361,7 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           .agg(avg($"PRICE").as("avg"))
         checkAggregateRemoved(df, false)
         checkPushedInfo(df, "PushedAggregates: [COUNT(PRICE), SUM(PRICE)]")
-        if (ansiEnabled) {
-          val e = intercept[ArithmeticException] {
-            df.collect()
-          }
-          assert(e.getMessage.contains("cannot be represented as Decimal") ||
-            e.getMessage.contains("Overflow in sum of decimals"))
-        } else {
-          checkAnswer(df, Seq(Row(null)))
-        }
+        checkAnswer(df, Seq(Row(new java.math.BigDecimal("55555555555555555555.1230000"))))
       }
     }
   }

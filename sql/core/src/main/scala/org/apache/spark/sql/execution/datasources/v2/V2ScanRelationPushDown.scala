@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantIn
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -797,27 +797,22 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           case agg: AggregateExpression =>
             val ordinal = aggExprToOutputOrdinal(agg.canonicalized)
             val aggAttribute = aggOutput(ordinal)
-            val aggFunction: aggregate.AggregateFunction =
-              agg.aggregateFunction match {
-                case max: aggregate.Max =>
-                  max.copy(child = aggAttribute)
-                case min: aggregate.Min =>
-                  min.copy(child = aggAttribute)
-                case sum: aggregate.Sum =>
-                  // To keep the dataType of `Sum` unchanged, we need to cast the
-                  // data-source-aggregated result to `Sum.child.dataType` if it's decimal.
-                  // See `SumBase.resultType`
-                  val newChild = if (sum.dataType.isInstanceOf[DecimalType]) {
-                    addCastIfNeeded(aggAttribute, sum.child.dataType)
-                  } else {
-                    aggAttribute
-                  }
-                  sum.copy(child = newChild)
-                case _: aggregate.Count =>
-                  aggregate.Sum(aggAttribute)
-                case other => other
-              }
-            agg.copy(aggregateFunction = aggFunction)
+            agg.aggregateFunction match {
+              case max: aggregate.Max =>
+                agg.copy(aggregateFunction = max.copy(child = aggAttribute))
+              case min: aggregate.Min =>
+                agg.copy(aggregateFunction = min.copy(child = aggAttribute))
+              case sum: aggregate.Sum =>
+                // `aggAttribute` is already widened once (see `SumBase.resultType`), so pin
+                // the local re-aggregation `Sum`'s result type back to `sum.dataType` instead
+                // of re-deriving (and widening again) from `aggAttribute`'s type.
+                agg.copy(aggregateFunction =
+                  sum.copy(child = aggAttribute, resultDataType = Some(sum.dataType)))
+              case _: aggregate.Count =>
+                agg.copy(aggregateFunction = aggregate.Sum(aggAttribute))
+              case other =>
+                agg.copy(aggregateFunction = other)
+            }
           case expr if groupByExprToOutputOrdinal.contains(expr.canonicalized) =>
             val ordinal = groupByExprToOutputOrdinal(expr.canonicalized)
             expr match {
