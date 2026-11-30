@@ -828,6 +828,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     // Every class listed in both configs is warned about, not just the first.
     val shared = Seq(classOf[MyExtensions], classOf[MyExtensions2])
     val sharedWarnings = withExtensionLists(shared, shared)(_ => ())
+    // The trailing space keeps MyExtensions from also matching the MyExtensions2 warning.
     assert(shared.map(c => sharedWarnings.count(_.contains(c.getCanonicalName + " "))) ===
       Seq(1, 1))
   }
