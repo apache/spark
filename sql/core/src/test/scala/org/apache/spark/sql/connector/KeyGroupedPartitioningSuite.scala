@@ -4628,6 +4628,274 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
     }
   }
 
+  test("SPARK-60579: ORDER BY over a PartitioningCollection reorders BatchScan partitions") {
+    val idCol = Array(Column.create("id", LongType))
+    Seq("xa", "xb", "xc").foreach { t =>
+      createTable(t, idCol, Array(identity("id")))
+      sql(s"INSERT INTO testcat.ns.$t VALUES (1), (2), (3)")
+    }
+    createTable("plain", Array(Column.create("b", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plain VALUES (7), (8), (9)")
+
+    Seq(true, false).foreach { aqe =>
+      Seq(true, false).foreach { sortingEnabled =>
+        withSQLConf(
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> sortingEnabled.toString) {
+          val expectedShuffles = if (sortingEnabled) 0 else 1
+
+          // Selecting both join keys keeps the join's PartitioningCollection.
+          Seq("xa.id DESC", "xb.id DESC").foreach { orderBy =>
+            val df = sql(
+              s"""
+                 |SELECT /*+ MERGE(xa, xb) */ xa.id, xb.id
+                 |FROM testcat.ns.xa JOIN testcat.ns.xb ON xa.id = xb.id
+                 |ORDER BY $orderBy
+                 |""".stripMargin)
+            checkAnswer(df, Seq(Row(3L, 3L), Row(2L, 2L), Row(1L, 1L)))
+            assert(collectAllShuffles(df.queryExecution.executedPlan).size == expectedShuffles,
+              s"orderBy = $orderBy, sorting = $sortingEnabled, aqe = $aqe")
+          }
+
+          val ascDf = sql(
+            """
+              |SELECT /*+ MERGE(xa, xb) */ xa.id, xb.id
+              |FROM testcat.ns.xa JOIN testcat.ns.xb ON xa.id = xb.id
+              |ORDER BY xa.id ASC
+              |""".stripMargin)
+          checkAnswer(ascDf, Seq(Row(1L, 1L), Row(2L, 2L), Row(3L, 3L)))
+          assert(collectAllShuffles(ascDf.queryExecution.executedPlan).size == expectedShuffles)
+
+          // Three-way SPJ produces a nested PartitioningCollection.
+          Seq("xa.id DESC", "xc.id DESC").foreach { orderBy =>
+            val nestedDf = sql(
+              s"""
+                 |SELECT /*+ MERGE(xa, xb, xc) */ xa.id, xb.id, xc.id
+                 |FROM testcat.ns.xa JOIN testcat.ns.xb ON xa.id = xb.id
+                 |JOIN testcat.ns.xc ON xa.id = xc.id
+                 |ORDER BY $orderBy
+                 |""".stripMargin)
+            checkAnswer(nestedDf, Seq(Row(3L, 3L, 3L), Row(2L, 2L, 2L), Row(1L, 1L, 1L)))
+            assert(collectAllShuffles(nestedDf.queryExecution.executedPlan).size ==
+              expectedShuffles)
+          }
+
+          // Aliasing a partition key twice produces a PartitioningCollection on ProjectExec.
+          val aliasDf = sql("SELECT id AS a, id AS b FROM testcat.ns.xa ORDER BY a DESC")
+          checkAnswer(aliasDf, Seq(Row(3L, 3L), Row(2L, 2L), Row(1L, 1L)))
+          assert(collectAllShuffles(aliasDf.queryExecution.executedPlan).size == expectedShuffles)
+
+          // Selecting both keys of a broadcast join keeps its expanded PartitioningCollection.
+          val broadcastDf = sql(
+            """
+              |SELECT /*+ BROADCAST(p) */ xa.id, p.b
+              |FROM testcat.ns.xa JOIN testcat.ns.plain p ON xa.id = 10 - p.b
+              |ORDER BY 10 - p.b DESC
+              |""".stripMargin)
+          checkAnswer(broadcastDf, Seq(Row(3L, 7L), Row(2L, 8L), Row(1L, 9L)))
+          assert(collectAllShuffles(broadcastDf.queryExecution.executedPlan).size ==
+            expectedShuffles)
+        }
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY over a partially clustered SPJ preserves partial clustering") {
+    val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    createTable("xa", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.xa VALUES (1, 'a1'), (1, 'a2'), (2, 'a3'), (3, 'a4')")
+    createTable("xb", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.xb VALUES (1, 'b1'), (2, 'b2'), (3, 'b3')")
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+        Seq("JOIN", "LEFT JOIN").foreach { joinType =>
+          val df = sql(
+            s"""
+               |SELECT /*+ MERGE(xa, xb) */ xa.id, xb.id, xa.data, xb.data
+               |FROM testcat.ns.xa $joinType testcat.ns.xb ON xa.id = xb.id
+               |ORDER BY xa.id DESC
+               |""".stripMargin)
+          val rows = df.collect().toSeq
+          assert(rows.map(_.getInt(0)) == Seq(3, 2, 1, 1),
+            s"joinType = $joinType, aqe = $aqe, rows = $rows")
+          assert(rows.toSet == Set(
+            Row(3, 3, "a4", "b3"),
+            Row(2, 2, "a3", "b2"),
+            Row(1, 1, "a1", "b1"),
+            Row(1, 1, "a2", "b1")))
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty, s"expected no shuffle:\n$plan")
+          assert(plan.execute().getNumPartitions == 4,
+            s"expected 4 partially-clustered partitions:\n$plan")
+        }
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY over a one-side shuffle range-shuffles on PartitioningCollection") {
+    val cols = Array(
+      Column.create("store", IntegerType),
+      Column.create("dept", IntegerType),
+      Column.create("data", StringType))
+    createTable("sa", cols, Array(identity("store"), identity("dept")))
+    // Projected onto dept, the keys appear in [20, 10] order.
+    sql("INSERT INTO testcat.ns.sa VALUES (1, 20, 'a1'), (2, 10, 'a2')")
+    createTable("sb", cols, Array.empty)
+    sql("INSERT INTO testcat.ns.sb VALUES (0, 10, 'b10'), (0, 20, 'b20')")
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_JOIN_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+        // Ascending order reorders [20, 10] to [10, 20], so a range shuffle follows sb's shuffle.
+        val ascDf = sql(
+          """
+            |SELECT /*+ MERGE(sa, sb) */ sa.dept, sb.dept, sa.data, sb.data, sa.store
+            |FROM testcat.ns.sa JOIN testcat.ns.sb ON sa.dept = sb.dept
+            |ORDER BY sa.dept
+            |""".stripMargin)
+        checkAnswer(ascDf, Seq(Row(10, 10, "a2", "b10", 2), Row(20, 20, "a1", "b20", 1)))
+        assert(collectAllShuffles(ascDf.queryExecution.executedPlan).size == 2)
+
+        // Descending order already matches [20, 10], so only sb's one-side shuffle is needed.
+        val descDf = sql(
+          """
+            |SELECT /*+ MERGE(sa, sb) */ sa.dept, sb.dept, sa.data, sb.data, sa.store
+            |FROM testcat.ns.sa JOIN testcat.ns.sb ON sa.dept = sb.dept
+            |ORDER BY sa.dept DESC
+            |""".stripMargin)
+        checkAnswer(descDf, Seq(Row(20, 20, "a1", "b20", 1), Row(10, 10, "a2", "b10", 2)))
+        assert(collectAllShuffles(descDf.queryExecution.executedPlan).size == 1)
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY over a cached key-grouped layout range-shuffles when reordered") {
+    val idCol = Array(Column.create("id", IntegerType))
+    Seq("ct", "xb").foreach { t =>
+      createTable(t, idCol, Array(identity("id")))
+      sql(s"INSERT INTO testcat.ns.$t VALUES (1), (2), (3)")
+    }
+
+    Seq(true, false).foreach { aqe =>
+      Seq(true, false).foreach { sortingEnabled =>
+        withSQLConf(
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> sortingEnabled.toString) {
+          try {
+            // Query before materializing the cache so AQE also exercises TableCacheQueryStageExec,
+            // then query again once materialized.
+            spark.table("testcat.ns.ct").cache()
+            (1 to 2).foreach { _ =>
+              val descDf = sql("SELECT id FROM testcat.ns.ct ORDER BY id DESC")
+              checkAnswer(descDf, Seq(Row(3), Row(2), Row(1)))
+              assert(collectAllShuffles(descDf.queryExecution.executedPlan).size == 1)
+
+              val ascDf = sql("SELECT id FROM testcat.ns.ct ORDER BY id ASC")
+              checkAnswer(ascDf, Seq(Row(1), Row(2), Row(3)))
+              assert(collectAllShuffles(ascDf.queryExecution.executedPlan).size ==
+                (if (sortingEnabled) 0 else 1))
+            }
+
+            // A cached SPJ reports a PartitioningCollection from InMemoryTableScanExec.
+            spark.catalog.clearCache()
+            val cachedJoin = sql(
+              """
+                |SELECT /*+ MERGE(ct, xb) */ ct.id AS a, xb.id AS b
+                |FROM testcat.ns.ct JOIN testcat.ns.xb ON ct.id = xb.id
+                |""".stripMargin)
+            cachedJoin.cache()
+            val joinDesc = cachedJoin.orderBy(col("a").desc)
+            checkAnswer(joinDesc, Seq(Row(3, 3), Row(2, 2), Row(1, 1)))
+            assert(collectAllShuffles(joinDesc.queryExecution.executedPlan).size == 1)
+          } finally {
+            spark.catalog.clearCache()
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY over a checkpointed key-grouped layout range-shuffles when " +
+    "reordered") {
+    withTempDir { dir =>
+      spark.sparkContext.setCheckpointDir(dir.getPath)
+      createTable("ct", Array(Column.create("id", IntegerType)), Array(identity("id")))
+      sql("INSERT INTO testcat.ns.ct VALUES (1), (2), (3)")
+
+      Seq(true, false).foreach { aqe =>
+        Seq(true, false).foreach { local =>
+          withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+            val base = spark.table("testcat.ns.ct")
+            val cp = if (local) base.localCheckpoint() else base.checkpoint()
+
+            val descDf = cp.orderBy(col("id").desc)
+            checkAnswer(descDf, Seq(Row(3), Row(2), Row(1)))
+            assert(collectAllShuffles(descDf.queryExecution.executedPlan).size == 1)
+
+            val ascDf = cp.orderBy(col("id").asc)
+            checkAnswer(ascDf, Seq(Row(1), Row(2), Row(3)))
+            assert(collectAllShuffles(ascDf.queryExecution.executedPlan).isEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY over a broadcast join checks only the streamed side") {
+    val idCol = Array(Column.create("id", IntegerType))
+    Seq("xa", "ct").foreach { t =>
+      createTable(t, idCol, Array(identity("id")))
+      sql(s"INSERT INTO testcat.ns.$t VALUES (1), (2), (3)")
+    }
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        try {
+          spark.table("testcat.ns.ct").cache()
+          spark.table("testcat.ns.ct").count()
+
+          // Cached build side does not block reordering the streamed BatchScan.
+          val streamedScan = sql(
+            """
+              |SELECT /*+ BROADCAST(ct) */ xa.id, ct.id
+              |FROM testcat.ns.xa JOIN testcat.ns.ct ON xa.id = ct.id
+              |ORDER BY xa.id DESC
+              |""".stripMargin)
+          checkAnswer(streamedScan, Seq(Row(3, 3), Row(2, 2), Row(1, 1)))
+          assert(collectAllShuffles(streamedScan.queryExecution.executedPlan).isEmpty)
+
+          // Cached streamed side cannot be reordered even when the build side is a BatchScan.
+          val streamedCache = sql(
+            """
+              |SELECT /*+ BROADCAST(xa) */ ct.id, xa.id
+              |FROM testcat.ns.ct JOIN testcat.ns.xa ON ct.id = xa.id
+              |ORDER BY ct.id DESC
+              |""".stripMargin)
+          checkAnswer(streamedCache, Seq(Row(3, 3), Row(2, 2), Row(1, 1)))
+          assert(collectAllShuffles(streamedCache.queryExecution.executedPlan).size == 1)
+        } finally {
+          spark.catalog.clearCache()
+        }
+      }
+    }
+  }
+
   test("SPARK-48012: one-side shuffle with partition transforms") {
     val items_partitions = Array(bucket(2, "id"), identity("arrive_time"))
     val items_partitions2 = Array(identity("arrive_time"), bucket(2, "id"))
