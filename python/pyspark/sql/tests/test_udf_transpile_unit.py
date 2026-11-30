@@ -3094,6 +3094,37 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                         name,
                     )
 
+    def test_udf_transpile_implicit_none_body(self):
+        def expr_body(x):
+            x + x
+
+        def pass_body(x):
+            pass
+
+        def doc_body(x):
+            """Does nothing."""
+
+        def call_body(x):
+            print(x)
+
+        with self.sql_conf(_TRANSPILE_ON):
+            for name, func, warns in [
+                ("expr", expr_body, True),
+                ("pass", pass_body, False),
+                ("doc", doc_body, False),
+            ]:
+                for rtype in [LongType(), StringType(), BooleanType()]:
+                    with self.subTest(func=name, rtype=rtype):
+                        u, text = self._udf_and_warnings(func, rtype)
+                        self.assertTrue(u.transpiled, f"{name} did not transpile: {text}")
+                        self.assertEqual(warns, "no `return`" in text, text)
+                        df = self.spark.createDataFrame([(1,), (None,)], "a long")
+                        projected = df.select(u("a"))
+                        self.assertEqual(0, self._eval_python_count(projected))
+                        self.assertEqual([None, None], [r[0] for r in projected.collect()])
+            # An expression statement that may have side effects is not dropped.
+            self._fallback_reason(call_body)
+
 
 if __name__ == "__main__":
     from pyspark.testing import main
