@@ -579,6 +579,32 @@ struct<id:int,data:struct<a:int,b:int,s2:struct<>>>
 
 
 -- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data.b, data.s2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"data\"",
+    "expressionAnyValue" : "\"any_value(data)\""
+  }
+}
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data IS NULL, data.b, data.s2
+-- !query schema
+struct<id:int,data:struct<b:int,s2:struct<c:int,d:int>>>
+-- !query output
+0	NULL
+1	{"b":11,"s2":null}
+2	{"b":22,"s2":{"c":222,"d":2222}}
+
+
+-- !query
 DROP VIEW nullable_struct
 -- !query schema
 struct<>

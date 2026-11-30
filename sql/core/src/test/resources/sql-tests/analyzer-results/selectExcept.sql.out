@@ -640,6 +640,32 @@ Project [id#x, if (isnull(data#x)) null else named_struct(a, data#x.a, b, data#x
 
 
 -- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data.b, data.s2
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"data\"",
+    "expressionAnyValue" : "\"any_value(data)\""
+  }
+}
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data IS NULL, data.b, data.s2
+-- !query analysis
+Aggregate [id#x, isnull(data#x), data#x.b, data#x.s2], [id#x, if (isnull(data#x)) null else named_struct(b, data#x.b, s2, data#x.s2) AS data#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
 DROP VIEW nullable_struct
 -- !query analysis
 DropTempViewCommand nullable_struct, false

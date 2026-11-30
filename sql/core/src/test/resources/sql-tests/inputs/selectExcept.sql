@@ -88,9 +88,15 @@ SELECT id, data IS NULL FROM (SELECT * EXCEPT (data.a) FROM nullable_struct);
 SELECT id, data IS NULL, data.s2 IS NULL FROM (SELECT * EXCEPT (data.s2.c) FROM nullable_struct);
 SELECT data.* EXCEPT (s2.c) FROM nullable_struct;
 
--- EXCEPT every field of a STRUCT yields an empty STRUCT for both NULL and non-NULL inputs
+-- EXCEPT every field of a STRUCT yields an empty STRUCT for both NULL and non-NULL inputs; an
+-- enclosing STRUCT that keeps other fields stays NULL when it is NULL
 SELECT * EXCEPT (data.a, data.b, data.s2) FROM nullable_struct;
 SELECT id, data IS NULL FROM (SELECT * EXCEPT (data.a, data.b, data.s2) FROM nullable_struct);
 SELECT * EXCEPT (data.s2.c, data.s2.d) FROM nullable_struct;
+
+-- The rebuilt STRUCT reads the NULL test of the struct, so grouping by the kept fields alone
+-- does not cover it
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data.b, data.s2;
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data IS NULL, data.b, data.s2;
 
 DROP VIEW nullable_struct;

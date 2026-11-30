@@ -81,6 +81,20 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
     the single join for such a query, start it from a new checkpoint location.
 
+- Since Spark 4.5, a struct that `SELECT * EXCEPT` or the `|> DROP` pipe operator rebuilds when it
+  excludes some of the struct's fields is NULL, and nullable, when the input struct is NULL.
+  Previously, it was a non-nullable struct whose remaining fields were NULL. As a result, an
+  existing query started before Spark 4.3 that keeps such a struct in its state, for example as a
+  grouping or deduplication key, fails to restart with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To
+  recover, use a new checkpoint location, or set `spark.sql.streaming.stateStore.stateSchemaCheck`
+  to `false`. Note that the state of such a query can hold a struct of NULL fields for NULL inputs.
+  The same holds for a query started on Spark 4.3 or later, which restarts and then puts new NULL
+  inputs under a separate NULL key. To drop such keys, use a new checkpoint location. A
+  stream-stream join whose output such an exclusion reads, for example
+  `SELECT * EXCEPT (l.data.a) FROM l JOIN r ON ...`, also stores different columns in its state,
+  so it fails to restart from a checkpoint of an earlier version with
+  `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE`. To recover, use a new checkpoint location.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
