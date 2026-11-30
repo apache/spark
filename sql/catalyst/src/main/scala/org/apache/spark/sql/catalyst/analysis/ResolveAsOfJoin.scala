@@ -33,8 +33,11 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
     _.containsPattern(AS_OF_JOIN), ruleId) {
+    // Wait until the two sides have different column IDs. Two references to one CTE start with
+    // the same IDs, so USING would compare the left key with itself.
     case j: AsOfJoin
-        if j.left.resolved && j.right.resolved && j.condition.forall(_.resolved) =>
+        if j.left.resolved && j.right.resolved && j.condition.forall(_.resolved) &&
+          j.duplicateResolved =>
       val left = j.left
       val right = j.right
       val condition = j.condition
@@ -88,6 +91,10 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
         case _ => joinBase
       }
       usingProjection match {
+        // DeduplicateRelations does not update a Project above an unresolved join. If the right
+        // side then gets new IDs, as a CTE that reads another CTE can, the Project keeps the old
+        // ones. So build it only together with MATCH_CONDITION.
+        case Some(_) if resolvedJoin.matchLeftOperand.isDefined => j
         case Some((projectList, hiddenList)) =>
           NaturalAndUsingJoinResolution.buildUsingJoinProject(
             projectList = projectList,

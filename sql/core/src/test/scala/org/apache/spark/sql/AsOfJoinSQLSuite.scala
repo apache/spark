@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import java.sql.Timestamp
 
+import org.apache.spark.sql.catalyst.expressions.EqualTo
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.internal.SQLConf
@@ -604,5 +605,129 @@ class AsOfJoinSQLSuite extends QueryTest with SharedSparkSession {
                        |  MATCH_CONDITION (t.s >= r.s)""".stripMargin,
           start = 47,
           stop = 124)))
+  }
+
+  private def withAsOfJoinAnalyzer(singlePass: Boolean)(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLE_ASOF_JOIN_RESOLUTION.key -> "true") {
+      f
+    }
+  }
+
+  // The single-pass analyzer does not support the deserializer that checkToRDD uses.
+  private def checkRows(sqlText: String, expected: Seq[Row]): Unit =
+    QueryTest.checkAnswer(df = sql(sqlText), expectedAnswer = expected, checkToRDD = false)
+
+  // Both references to one CTE start with the same column IDs. The right one gets new IDs only
+  // on a later pass of the fixed-point analyzer.
+  private val selfJoinCte =
+    "WITH t AS (SELECT * FROM VALUES ('A', 10), ('A', 20), ('B', 15) AS v(sym, ts)) "
+
+  gridTest("ASOF JOIN USING of a CTE with itself matches an earlier row of the same key")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        selfJoinCte + """SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 20, 10)))
+      checkRows(
+        selfJoinCte + """SELECT *
+          |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself compares every USING column")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      // ('A', 'Y', 12) has an earlier row of its sym, but not of its venue.
+      checkRows(
+        """WITH t AS (SELECT * FROM VALUES ('A', 'X', 10), ('A', 'Y', 12), ('A', 'X', 20),
+          |  ('B', 'X', 15) AS v(sym, venue, ts))
+          |SELECT cur.sym, cur.venue, cur.ts, prev.ts
+          |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym, venue)
+          |""".stripMargin,
+        Seq(Row("A", "X", 10, null), Row("A", "Y", 12, null), Row("A", "X", 20, 10),
+          Row("B", "X", 15, null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself works for each MATCH_CONDITION direction")(
+    Seq(false, true)) { singlePass =>
+    // A gap of 5 keeps a row from matching itself when exact matches are allowed.
+    Seq(
+      "cur.ts < prev.ts" -> Seq(Row("A", 10, 20), Row("A", 20, null), Row("B", 15, null)),
+      "prev.ts < cur.ts" -> Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)),
+      "cur.ts >= prev.ts + 5" -> Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)),
+      "cur.ts <= prev.ts - 5" -> Seq(Row("A", 10, 20), Row("A", 20, null), Row("B", 15, null))
+    ).foreach { case (matchCondition, expected) =>
+      withClue(s"MATCH_CONDITION ($matchCondition): ") {
+        withAsOfJoinAnalyzer(singlePass) {
+          checkRows(
+            selfJoinCte + s"""SELECT cur.sym, cur.ts, prev.ts
+              |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION ($matchCondition) USING (sym)
+              |""".stripMargin,
+            expected)
+        }
+      }
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with a CTE that reads it matches the right rows")(
+    Seq(false, true)) { singlePass =>
+    // `u` gets its column IDs from `t`, so a side that reads `u` gets new IDs one pass later.
+    val ctes = selfJoinCte + ", u AS (SELECT * FROM t) "
+    withAsOfJoinAnalyzer(singlePass) {
+      Seq("t" -> "u", "u" -> "t", "u" -> "u").foreach { case (left, right) =>
+        withClue(s"$left ASOF JOIN $right: ") {
+          checkRows(
+            ctes + s"""SELECT cur.sym, cur.ts, prev.ts
+              |FROM $left cur LEFT ASOF JOIN $right prev
+              |  MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+              |""".stripMargin,
+            Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+        }
+      }
+    }
+  }
+
+  gridTest("ASOF JOIN of a CTE with itself on ON, and of two CTEs on USING, gives the same rows")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        selfJoinCte + """SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts)
+          |  ON cur.sym = prev.sym
+          |""".stripMargin,
+        Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+      checkRows(
+        selfJoinCte + """, u AS (SELECT * FROM VALUES ('A', 10), ('A', 20), ('B', 15) AS v(sym, ts))
+          |SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur LEFT ASOF JOIN u prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself binds the key and columns of each side")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      val analyzed = sql(
+        selfJoinCte + """SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin).queryExecution.analyzed
+      val join = analyzed.collectFirst { case j: AsOfJoin => j }.get
+      val Seq(leftSym, leftTs) = join.left.output
+      val Seq(rightSym, rightTs) = join.right.output
+      assert(join.condition.exists(_.semanticEquals(EqualTo(leftSym, rightSym))),
+        s"Expected the condition $leftSym = $rightSym in:\n$analyzed")
+      assert(analyzed.output.map(_.exprId) === Seq(leftSym, leftTs, rightTs).map(_.exprId),
+        s"Expected prev.ts to read the right side in:\n$analyzed")
+    }
   }
 }

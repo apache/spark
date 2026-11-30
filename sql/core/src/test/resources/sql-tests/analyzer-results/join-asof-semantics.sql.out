@@ -1390,3 +1390,120 @@ Project [k#x, k#x]
                +- View (`using_keys`, [k#x])
                   +- Project [cast(col1#x as int) AS k#x]
                      +- LocalRelation [col1#x]
+
+
+-- !query
+WITH t AS (SELECT * FROM trades)
+SELECT cur.symbol, cur.trade_time, prev.trade_time AS prev_time, prev.quantity AS prev_quantity
+FROM t cur ASOF JOIN t prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time
+-- !query analysis
+WithCTE
+:- CTERelationDef xxxx, false
+:  +- SubqueryAlias t
+:     +- Project [trade_time#x, symbol#x, quantity#x]
+:        +- SubqueryAlias trades
+:           +- View (`trades`, [trade_time#x, symbol#x, quantity#x])
+:              +- Project [cast(col1#x as timestamp) AS trade_time#x, cast(col2#x as string) AS symbol#x, cast(col3#x as int) AS quantity#x]
+:                 +- LocalRelation [col1#x, col2#x, col3#x]
++- Sort [trade_time#x ASC NULLS FIRST], true
+   +- Project [symbol#x, trade_time#x, trade_time#x AS prev_time#x, quantity#x AS prev_quantity#x]
+      +- Project [symbol#x, trade_time#x, quantity#x, trade_time#x, quantity#x]
+         +- AsOfJoin (trade_time#x > trade_time#x), (symbol#x = symbol#x), Inner
+            :- SubqueryAlias cur
+            :  +- SubqueryAlias t
+            :     +- CTERelationRef xxxx, true, [trade_time#x, symbol#x, quantity#x], false, false
+            +- SubqueryAlias prev
+               +- SubqueryAlias t
+                  +- CTERelationRef xxxx, true, [trade_time#x, symbol#x, quantity#x], false, false
+
+
+-- !query
+WITH t AS (SELECT * FROM trades)
+SELECT *
+FROM t cur LEFT ASOF JOIN t prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time
+-- !query analysis
+WithCTE
+:- CTERelationDef xxxx, false
+:  +- SubqueryAlias t
+:     +- Project [trade_time#x, symbol#x, quantity#x]
+:        +- SubqueryAlias trades
+:           +- View (`trades`, [trade_time#x, symbol#x, quantity#x])
+:              +- Project [cast(col1#x as timestamp) AS trade_time#x, cast(col2#x as string) AS symbol#x, cast(col3#x as int) AS quantity#x]
+:                 +- LocalRelation [col1#x, col2#x, col3#x]
++- Sort [trade_time#x ASC NULLS FIRST], true
+   +- Project [symbol#x, trade_time#x, quantity#x, trade_time#x, quantity#x]
+      +- Project [symbol#x, trade_time#x, quantity#x, trade_time#x, quantity#x]
+         +- AsOfJoin (trade_time#x > trade_time#x), (symbol#x = symbol#x), LeftOuter
+            :- SubqueryAlias cur
+            :  +- SubqueryAlias t
+            :     +- CTERelationRef xxxx, true, [trade_time#x, symbol#x, quantity#x], false, false
+            +- SubqueryAlias prev
+               +- SubqueryAlias t
+                  +- CTERelationRef xxxx, true, [trade_time#x, symbol#x, quantity#x], false, false
+
+
+-- !query
+WITH t AS (SELECT * FROM trades), u AS (SELECT * FROM t)
+SELECT cur.symbol, cur.trade_time, prev.trade_time AS prev_time
+FROM t cur LEFT ASOF JOIN u prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time
+-- !query analysis
+WithCTE
+:- CTERelationDef xxxx, false
+:  +- SubqueryAlias t
+:     +- Project [trade_time#x, symbol#x, quantity#x]
+:        +- SubqueryAlias trades
+:           +- View (`trades`, [trade_time#x, symbol#x, quantity#x])
+:              +- Project [cast(col1#x as timestamp) AS trade_time#x, cast(col2#x as string) AS symbol#x, cast(col3#x as int) AS quantity#x]
+:                 +- LocalRelation [col1#x, col2#x, col3#x]
+:- CTERelationDef xxxx, false
+:  +- SubqueryAlias u
+:     +- Project [trade_time#x, symbol#x, quantity#x]
+:        +- SubqueryAlias t
+:           +- CTERelationRef xxxx, true, [trade_time#x, symbol#x, quantity#x], false, false
++- Sort [trade_time#x ASC NULLS FIRST], true
+   +- Project [symbol#x, trade_time#x, trade_time#x AS prev_time#x]
+      +- Project [symbol#x, trade_time#x, quantity#x, trade_time#x, quantity#x]
+         +- AsOfJoin (trade_time#x > trade_time#x), (symbol#x = symbol#x), LeftOuter
+            :- SubqueryAlias cur
+            :  +- SubqueryAlias t
+            :     +- CTERelationRef xxxx, true, [trade_time#x, symbol#x, quantity#x], false, false
+            +- SubqueryAlias prev
+               +- SubqueryAlias u
+                  +- CTERelationRef xxxx, true, [trade_time#x, symbol#x, quantity#x], false, false
+
+
+-- !query
+WITH d AS (SELECT * FROM deploys)
+SELECT cur.deploy_ts, seq, service, cur.version, prev.version AS prev_version
+FROM d cur LEFT ASOF JOIN d prev
+  MATCH_CONDITION (cur.deploy_ts > prev.deploy_ts)
+  USING (seq, service)
+ORDER BY cur.deploy_ts, seq
+-- !query analysis
+WithCTE
+:- CTERelationDef xxxx, false
+:  +- SubqueryAlias d
+:     +- Project [deploy_ts#x, seq#x, service#x, version#x]
+:        +- SubqueryAlias deploys
+:           +- View (`deploys`, [deploy_ts#x, seq#x, service#x, version#x])
+:              +- Project [cast(col1#x as timestamp) AS deploy_ts#x, cast(col2#x as int) AS seq#x, cast(col3#x as string) AS service#x, cast(col4#x as string) AS version#x]
+:                 +- LocalRelation [col1#x, col2#x, col3#x, col4#x]
++- Sort [deploy_ts#x ASC NULLS FIRST, seq#x ASC NULLS FIRST], true
+   +- Project [deploy_ts#x, seq#x, service#x, version#x, version#x AS prev_version#x]
+      +- Project [seq#x, service#x, deploy_ts#x, version#x, deploy_ts#x, version#x]
+         +- AsOfJoin (deploy_ts#x > deploy_ts#x), ((seq#x = seq#x) AND (service#x = service#x)), LeftOuter
+            :- SubqueryAlias cur
+            :  +- SubqueryAlias d
+            :     +- CTERelationRef xxxx, true, [deploy_ts#x, seq#x, service#x, version#x], false, false
+            +- SubqueryAlias prev
+               +- SubqueryAlias d
+                  +- CTERelationRef xxxx, true, [deploy_ts#x, seq#x, service#x, version#x], false, false
