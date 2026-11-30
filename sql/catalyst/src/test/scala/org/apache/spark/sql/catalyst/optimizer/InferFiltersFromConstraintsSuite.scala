@@ -635,6 +635,10 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
             Substring(t, 1, 1) === "a").foreach { c =>
           assert(conjunctsOver(strings, c, inOrder).contains(IsNotNull(t).canonicalized), c)
         }
+        // `substring` skips its position when its string is NULL.
+        val position = Substring(Cast(k, StringType), i, 1) === "1"
+        assert(conjuncts(position && i > 1, inOrder) ===
+          Seq(IsNotNull(k), position, i > 1).map(_.canonicalized))
         // So do the null checks, which imply nothing themselves.
         Seq(IsNull(i) === (k > 0), IsNotNull(i) === (k > 0)).foreach { c =>
           assert(conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)
