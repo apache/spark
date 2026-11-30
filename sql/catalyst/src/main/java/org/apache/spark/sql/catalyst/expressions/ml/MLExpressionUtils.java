@@ -30,6 +30,36 @@ public class MLExpressionUtils {
 
   private MLExpressionUtils() {}
 
+  public static ArrayData vectorToArray(InternalRow vector, boolean asFloat) {
+    boolean dense = vector.getByte(0) == DENSE_VECTOR_TYPE;
+    if (vector.isNullAt(3) || (!dense && (vector.isNullAt(1) || vector.isNullAt(2)))) {
+      return null;
+    }
+    ArrayData values = vector.getArray(3);
+    if (dense && !asFloat) {
+      return values;
+    }
+    ArrayData indices = null;
+    if (!dense) {
+      validateSparseVector(vector);
+      indices = vector.getArray(2);
+    }
+    int size = dense ? values.numElements() : vector.getInt(1);
+    if (asFloat) {
+      float[] result = new float[size];
+      for (int i = 0; i < values.numElements(); i++) {
+        result[dense ? i : indices.getInt(i)] = (float) values.getDouble(i);
+      }
+      return UnsafeArrayData.fromPrimitiveArray(result);
+    } else {
+      double[] result = new double[size];
+      for (int i = 0; i < values.numElements(); i++) {
+        result[indices.getInt(i)] = values.getDouble(i);
+      }
+      return UnsafeArrayData.fromPrimitiveArray(result);
+    }
+  }
+
   public static void validateSparseVector(InternalRow vector) {
     byte vectorType = vector.getByte(0);
     if (vectorType != SPARSE_VECTOR_TYPE) {

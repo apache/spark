@@ -17,13 +17,14 @@
 
 package org.apache.spark.sql.catalyst.expressions.ml
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{Cast, EqualTo, Expression, GetStructField, If, Literal, RuntimeReplaceable, StringLiteral, UnwrapUDT, With}
+import org.apache.spark.sql.catalyst.expressions.{Expression, RuntimeReplaceable, StringLiteral, UnaryExpression, UnwrapUDT}
 import org.apache.spark.sql.catalyst.expressions.Cast._
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 /**
@@ -57,6 +58,26 @@ case class VectorToArray(child: Expression, elementType: DataType)
       case udt: UserDefinedType[_] => udt.sqlType
       case other => other
     }
+    VectorToArray.checkInputDataType(child, inputType)
+  }
+
+  override lazy val replacement: Expression = {
+    val vector = child.dataType match {
+      case _: UserDefinedType[_] => UnwrapUDT(child)
+      case _ => child
+    }
+    VectorToArrayData(vector, elementType)
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): VectorToArray = {
+    copy(child = newChild)
+  }
+}
+
+object VectorToArray {
+  private[ml] def checkInputDataType(
+      child: Expression,
+      inputType: DataType): TypeCheckResult = {
     if (inputType == VectorScaleShift.vectorSqlType) {
       TypeCheckResult.TypeCheckSuccess
     } else {
@@ -70,34 +91,6 @@ case class VectorToArray(child: Expression, elementType: DataType)
     }
   }
 
-  override lazy val replacement: Expression = {
-    def convert(input: Expression): Expression = {
-      val vector = input.dataType match {
-        case _: UserDefinedType[_] => UnwrapUDT(input)
-        case _ => input
-      }
-      If(EqualTo(GetStructField(vector, 0), Literal(1.toByte)),
-        Cast(GetStructField(vector, 3), dataType),
-        SparseVectorToArray(vector, elementType))
-    }
-    // Bind beneath an explicit UnwrapUDT too, so a plain UDT column remains cheap to inline.
-    val input = child match {
-      case UnwrapUDT(vector) => vector
-      case other => other
-    }
-    if (SQLConf.get.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
-      convert(input)
-    } else {
-      With(input) { case Seq(ref) => convert(ref) }
-    }
-  }
-
-  override protected def withNewChildInternal(newChild: Expression): VectorToArray = {
-    copy(child = newChild)
-  }
-}
-
-object VectorToArray {
   private def elementType(dtype: Expression): DataType = dtype match {
     case StringLiteral("float64") => DoubleType
     case StringLiteral("float32") => FloatType
@@ -105,5 +98,48 @@ object VectorToArray {
       throw QueryCompilationErrors.invalidParameter("DTYPE", "vector_to_array", "dtype", invalid)
     case invalid =>
       throw QueryCompilationErrors.invalidStringParameter("vector_to_array", "dtype", invalid)
+  }
+}
+
+/**
+ * Converts one evaluated vector SQL struct, so calls inside higher-order function lambdas do not
+ * depend on common-expression rewriting. Dense double arrays can be returned without a copy.
+ */
+case class VectorToArrayData(child: Expression, elementType: DataType) extends UnaryExpression {
+  require(elementType == DoubleType || elementType == FloatType,
+    "VectorToArrayData requires a double or float element type.")
+
+  override def prettyName: String = "vector_to_array_data"
+
+  override def dataType: DataType = ArrayType(elementType, containsNull = false)
+
+  override def nullIntolerant: Boolean = true
+
+  // The dense values and sparse size/indices/values fields can be null.
+  override def nullable: Boolean = true
+
+  override def expensive: Boolean = true
+
+  override def checkInputDataTypes(): TypeCheckResult = {
+    VectorToArray.checkInputDataType(child, child.dataType)
+  }
+
+  override protected def nullSafeEval(input: Any): Any = {
+    MLExpressionUtils.vectorToArray(input.asInstanceOf[InternalRow], elementType == FloatType)
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val utils = classOf[MLExpressionUtils].getName
+    val asFloat = elementType == FloatType
+    nullSafeCodeGen(ctx, ev, vector => {
+      s"""
+         |${ev.value} = $utils.vectorToArray($vector, $asFloat);
+         |${ev.isNull} = ${ev.value} == null;
+       """.stripMargin
+    })
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): VectorToArrayData = {
+    copy(child = newChild)
   }
 }

@@ -24,8 +24,8 @@ import org.apache.spark.mllib.linalg.{Matrices => OldMatrices, MatrixUDT => OldM
   Vector => OldVector, Vectors => OldVectors, VectorUDT => OldVectorUDT}
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{ScalaUDF, With}
-import org.apache.spark.sql.catalyst.expressions.ml.{SparseVectorToArray, VectorPosExplode, VectorScaleShift, VectorToArray}
-import org.apache.spark.sql.functions.{col, from_json, lit, posexplode, rand, struct, typedLit, udf, unwrap_udt, when, wrap_udt}
+import org.apache.spark.sql.catalyst.expressions.ml.{VectorPosExplode, VectorScaleShift, VectorToArray, VectorToArrayData}
+import org.apache.spark.sql.functions.{col, from_json, lit, posexplode, rand, struct, transform, typedLit, udf, unwrap_udt, when, wrap_udt}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, StructField, StructType, UserDefinedType}
 
@@ -165,12 +165,61 @@ class FunctionsSuite extends MLTest {
   test("vector_to_array binds nondeterministic inputs once") {
     val df = Seq.fill(100)((Vectors.dense(1.0, 2.0, 3.0),
       Vectors.sparse(3, Array(1), Array(7.0)))).toDF("dense", "sparse")
-    for (codegen <- Seq(true, false); dtype <- Seq("float64", "float32")) {
+    for (codegen <- Seq(true, false); dtype <- Seq("float64", "float32");
+        inline <- Seq(true, false)) {
       withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
-          SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+          SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
         val result = df.select(
           vector_to_array(when(rand(123) < 0.5, $"dense").otherwise($"sparse"), dtype))
         assert(result.collect().forall(row => !row.isNullAt(0) && row.getSeq[Any](0).size == 3))
+      }
+    }
+  }
+
+  test("vector_to_array evaluates nondeterministic lambda inputs once per element") {
+    val calls = spark.sparkContext.longAccumulator("vector_to_array lambda input calls")
+    val alternating = udf { i: Int =>
+      calls.add(1)
+      if (calls.value % 2 == 1) {
+        Vectors.dense(i.toDouble, 2.0, 3.0)
+      } else {
+        Vectors.sparse(3, Array(1), Array(7.0))
+      }
+    }.asNondeterministic()
+    val df = spark.range(1).select(typedLit(Seq(1, 2, 3, 4)).as("xs"))
+    for (codegen <- Seq(true, false); inline <- Seq(true, false);
+        dtype <- Seq("float64", "float32"); useLambdaVariable <- Seq(true, false)) {
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+          SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
+        calls.reset()
+        val result = df.select(transform($"xs", x =>
+          vector_to_array(alternating(if (useLambdaVariable) x else lit(1)), dtype)))
+        val expected = Seq(Seq(1.0, 2.0, 3.0), Seq(0.0, 7.0, 0.0),
+          Seq(if (useLambdaVariable) 3.0 else 1.0, 2.0, 3.0), Seq(0.0, 7.0, 0.0))
+        val converted = if (dtype == "float32") expected.map(_.map(_.toFloat)) else expected
+        assert(result.collect().toSeq === Seq(Row(converted)))
+        assert(calls.value === 4L)
+      }
+    }
+  }
+
+  test("vector_to_array evaluates deterministic lambda inputs once per element") {
+    val calls = spark.sparkContext.longAccumulator("vector_to_array deterministic lambda calls")
+    val vector = udf { i: Int =>
+      calls.add(1)
+      Vectors.sparse(3, Array(1), Array(i.toDouble))
+    }
+    val df = spark.range(1).select(typedLit(Seq(1, 2, 3, 4)).as("xs"))
+    for (codegen <- Seq(true, false); inline <- Seq(true, false);
+        dtype <- Seq("float64", "float32")) {
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+          SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
+        calls.reset()
+        val result = df.select(transform($"xs", x => vector_to_array(vector(x), dtype)))
+        val expected = (1 to 4).map(i => Seq(0.0, i.toDouble, 0.0))
+        val converted = if (dtype == "float32") expected.map(_.map(_.toFloat)) else expected
+        assert(result.collect().toSeq === Seq(Row(converted)))
+        assert(calls.value === 4L)
       }
     }
   }
@@ -216,7 +265,7 @@ class FunctionsSuite extends MLTest {
     val df = spark.createDataFrame(rows, schema)
     val result = df.select(vector_to_array($"vec").as("arr")).filter($"arr"(1) > 0)
     val conversions = result.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(
-      _.collect { case e: SparseVectorToArray => e }))
+      _.collect { case e: VectorToArrayData => e }))
     assert(conversions.length === 1)
     checkAnswer(result, Row(Seq(0.0, 2.0, 0.0)))
   }

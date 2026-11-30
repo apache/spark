@@ -21,7 +21,7 @@ import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, FunctionIdentifier, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, EmptyRow, Expression, ExpressionEvalHelper, LeafExpression, Literal, Nondeterministic, UnsafeArrayData, UnsafeProjection, UnwrapUDT, With}
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, EmptyRow, Expression, ExpressionEvalHelper, LeafExpression, Literal, Nondeterministic, UnsafeArrayData, UnsafeProjection, UnwrapUDT}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -142,8 +142,8 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("vector to array evaluates nondeterministic inputs once") {
     for (elementType <- Seq(DoubleType, FloatType);
-        inputType <- Seq(vectorSqlType, new VectorToArrayTestUDT)) {
-      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+        inputType <- Seq(vectorSqlType, new VectorToArrayTestUDT); inline <- Seq(true, false)) {
+      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
         def expression: Expression =
           VectorToArray(AlternatingVector(inputType), elementType).replacement
         val expected = if (elementType == FloatType) Seq(1.0f, 2.0f, 3.0f)
@@ -158,13 +158,13 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("vector to array honors the common expression inline setting") {
+  test("vector to array conversion does not require a common expression binding") {
     val vector = InternalRow(1.toByte, null, null,
       UnsafeArrayData.fromPrimitiveArray(Array(1.0, 2.0)))
     for (inline <- Seq(true, false)) {
       withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
         val expression = VectorToArray(Literal(vector, vectorSqlType), DoubleType)
-        assert(expression.replacement.exists(_.isInstanceOf[With]) === !inline)
+        assert(expression.replacement.isInstanceOf[VectorToArrayData])
         checkEvaluation(expression, Seq(1.0, 2.0))
       }
     }
