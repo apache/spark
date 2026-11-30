@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.PlanTest
+import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
@@ -282,13 +282,15 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val first = Project(
       Seq(Alias(a, "a")(), Alias(a, "a")(), Alias(b, "b")()),
       LocalRelation(a, b))
-    // Non-first branch has a Repartition between the top Project and the deduplicating Alias,
-    // plus an unrelated redundant alias on `b` that can still be safely removed.
+    // Non-first branch has a Repartition between the top Project and the deduplicating Alias.
+    // Stripping the aliases makes the output repeat an ExprId, so the branch is walked once more
+    // with its whole output protected, which also keeps the unrelated `b` alias.
     val second = Project(
       Seq(a, aDupAttr, bRedundantAttr),
       Repartition(2, true, Project(Seq(a, aDup, bRedundant), LocalRelation(a, b))))
+    // The top Project is a no-op once the inner one keeps all aliases.
     val expectedSecond =
-      Repartition(2, true, Project(Seq(a, aDup, b), LocalRelation(a, b)))
+      Repartition(2, true, Project(Seq(a, aDup, bRedundant), LocalRelation(a, b)))
 
     val union = Union(Seq(first, second))
     withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
@@ -319,15 +321,15 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val reversedSecond = Project(Seq(a1, a), LocalRelation(a))
     val reversedUnion = Union(Seq(first, reversedSecond))
 
-    // 3-way colliding duplicate group: `k - 1` exclusion drops `a1` and keeps `a2` and `a3`.
+    // 3-way colliding duplicate group: the retried branch keeps its whole output protected, so
+    // every one of `a1`, `a2` and `a3` stays.
     val tripleFirst = Project(
       Seq(Alias(a, "a")(), Alias(a, "a")(), Alias(a, "a")()), LocalRelation(a))
     val tripleUnion = Union(Seq(tripleFirst, Project(Seq(a1, a2, a3), LocalRelation(a))))
     val tripleWithMiddleBare = Union(
       Seq(tripleFirst, Project(Seq(a1, a, a2), LocalRelation(a))))
 
-    // Four independent collision groups: one round has to protect every group, not just one
-    // attribute overall. This pins the `k - 1` rule, not the collision-set implementation.
+    // Four independent collision groups: the whole-output pass has to settle every group.
     val b = AttributeReference("b", IntegerType)()
     val c = AttributeReference("c", IntegerType)()
     val d = AttributeReference("d", IntegerType)()
@@ -340,13 +342,13 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
       (Alias(c, "c")(), Alias(c, "c")()), (Alias(d, "d")(), Alias(d, "d")()))
     val groupsOperation = Project(groups.flatMap { case (kept, dropped) => Seq(kept, dropped) },
       abcd)
-    val groupsSecond = Project(
-      Seq(a, groups(0)._2, b, groups(1)._2, c, groups(2)._2, d, groups(3)._2), abcd)
 
     withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
       val optimized = Optimize.execute(union)
       assert(optimized.resolved)
-      comparePlans(optimized, Union(Seq(first, Project(Seq(a, a2), LocalRelation(a)))))
+      // Stripping repeats an ExprId, so the branch is redone with its whole output protected and
+      // both aliases stay.
+      comparePlans(optimized, union)
 
       val optReversed = Optimize.execute(reversedUnion)
       assert(optReversed.resolved)
@@ -354,7 +356,7 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
 
       val optTriple = Optimize.execute(tripleUnion)
       assert(optTriple.resolved)
-      comparePlans(optTriple, Union(Seq(tripleFirst, Project(Seq(a, a2, a3), LocalRelation(a)))))
+      comparePlans(optTriple, tripleUnion)
 
       val optMiddleBare = Optimize.execute(tripleWithMiddleBare)
       assert(optMiddleBare.resolved)
@@ -362,7 +364,7 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
 
       val optGroups = Optimize.execute(Union(Seq(groupsFirst, groupsOperation)))
       assert(optGroups.resolved)
-      comparePlans(optGroups, Union(Seq(groupsFirst, groupsSecond)))
+      comparePlans(optGroups, Union(Seq(groupsFirst, groupsOperation)))
     }
 
     withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false") {
@@ -413,7 +415,7 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val r = LocalRelation(x)
     val left = Project(Seq(leftAlias), r)
     val right = Project(Seq(rightAlias1, rightAlias2), r)
-    val join = Join(left, right, org.apache.spark.sql.catalyst.plans.Inner, None, JoinHint.NONE)
+    val join = Join(left, right, Inner, None, JoinHint.NONE)
     val second = Project(
       Seq(leftAlias.toAttribute, topAlias, rightAlias1.toAttribute, rightAlias2.toAttribute),
       join)
@@ -421,29 +423,23 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
       Seq(Alias(x, "x")(), Alias(x, "x")(), Alias(x, "x")(), Alias(x, "x")()),
       r)
     val union = Union(Seq(first, second))
-    val expectedSecond = Project(
-      Seq(x, Alias(x, "x")(exprId = topAlias.exprId),
-        rightAlias1.toAttribute, rightAlias2.toAttribute),
-      Join(r, right, org.apache.spark.sql.catalyst.plans.Inner, None, JoinHint.NONE))
+    val expectedSecond = second
     val barrierUnion = Union(Seq(first, Repartition(2, true, second)))
 
-    // The collision moves from the top projection to the right side of the join: preserving
-    // `leftAlias` keeps `x` out of `newLeft.outputSet`, so the next pass strips both right aliases
-    // and a further pass keeps `rightAlias2`.
+    // The same branch with a different output order. Stripping still repeats `x` in the output,
+    // so the retried branch is walked once more with its whole output protected and stays
+    // unchanged, with every leg alias kept.
     val cascadeSecond = Project(
       Seq(topAlias, leftAlias.toAttribute, rightAlias1.toAttribute, rightAlias2.toAttribute),
       join)
     val cascadeUnion = Union(Seq(first, Repartition(2, true, cascadeSecond)))
-    val expectedCascadeSecond = Repartition(2, true, Project(
-      Seq(topAlias, leftAlias.toAttribute, x, rightAlias2.toAttribute),
-      Join(left, Project(Seq(x, rightAlias2), r),
-        org.apache.spark.sql.catalyst.plans.Inner, None, JoinHint.NONE)))
+    val expectedCascadeSecond = Repartition(2, true, cascadeSecond)
 
     withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
       val optimized = Optimize.execute(union)
       assert(optimized.resolved)
-      // `topAlias` aliases `leftAlias`, which the same node also outputs, so the branch keeps the
-      // aliases that produce its output, exactly like the first child, and stays unchanged.
+      // `topAlias` aliases `leftAlias`, which the same node also outputs, so the branch is
+      // protected and stays unchanged.
       comparePlans(optimized, Union(Seq(first, second)))
 
       val optBarrier = Optimize.execute(barrierUnion)
@@ -456,42 +452,6 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     }
   }
 
-  test("SPARK-62383: RemoveRedundantAliases resolves a deep Join cascade through the retries") {
-    val x = AttributeReference("x", IntegerType)()
-    val b = AttributeReference("b", IntegerType)()
-    val leftAlias = Alias(x, "x")()
-    val bAlias = Alias(b, "b")()
-    val legs = Seq.fill(12)(Alias(x, "x")())
-    val r = LocalRelation(x, b)
-
-    // `b` reaches the branch output through the left leg, so `bAlias` is well-formed.
-    // `innerRedundant` is not part of the branch output and must still be stripped.
-    val innerRedundant = Alias(b, "b")()
-    val join = legs.grouped(2).foldLeft[LogicalPlan](Project(Seq(leftAlias, b, innerRedundant),
-        r)) {
-      case (left, Seq(first, second)) =>
-        Join(left, Project(Seq(first, second), r),
-          org.apache.spark.sql.catalyst.plans.Inner, None, JoinHint.NONE)
-    }
-    // The top of the branch passes the legs' attributes through without re-aliasing one of its own
-    // outputs, so the branch takes the retry path: every leg alias is stripped first and then
-    // protected again until the branch output is distinct.
-    val second = Project(bAlias +: legs.map(_.toAttribute), join)
-    val first = Project(
-      Alias(b, "b")() +: legs.map(_ => Alias(x, "x")()), r)
-
-    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
-      val optimized = Optimize.execute(Union(Seq(first, second)))
-      assert(optimized.resolved)
-      val branchOutput = optimized.children(1).output
-      assert(branchOutput.map(_.exprId).distinct.size == branchOutput.size)
-      // `b AS b` collides with nothing, so it is stripped: the branch was processed, not skipped.
-      assert(!branchOutput.exists(_.exprId == bAlias.exprId))
-      // An alias below the output is stripped as well.
-      assert(!optimized.exists(_.output.exists(_.exprId == innerRedundant.exprId)))
-    }
-  }
-
   test("SPARK-62383: RemoveRedundantAliases preserves Union uniqueness for Aggregate, Window, " +
     "and chains") {
     val a = AttributeReference("a", IntegerType)()
@@ -499,7 +459,9 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val a2 = Alias(a1.toAttribute, "a")()
     val b = AttributeReference("b", IntegerType)()
 
-    // Unrelated lower alias on bare `a` is still stripped while top deduplicating alias stays.
+    // The branch output repeats an ExprId once the aliases are stripped, so the branch is redone
+    // with its whole output protected and every alias that produces or wraps an output attribute
+    // stays.
     val lowerDup = Alias(a, "a")()
     val chainFirst = Project(Seq(Alias(a, "a")(), Alias(a, "a")()), LocalRelation(a))
     val chainSecond = Project(
@@ -507,21 +469,19 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
       Repartition(2, true,
         Project(Seq(a, a1.toAttribute, lowerDup),
           Project(Seq(a1, a), LocalRelation(a)))))
-    val expectedChainSecond = Project(
-      Seq(a, a1.toAttribute),
-      Repartition(2, true,
-        Project(Seq(a, a1.toAttribute, a),
-          Project(Seq(a1, a), LocalRelation(a)))))
+    val expectedChainSecond = chainSecond
 
-    // Chained alias across barriers: inner `a1` can be stripped while outer `a2` stays.
+    // Chained alias across barriers: the repaired branch keeps both `a1` and `a2` because the
+    // whole output is protected.
     val twoLevelSecond = Project(
       Seq(a, a2.toAttribute),
       Repartition(2, true,
         Project(Seq(a, a2),
           Repartition(2, true, Project(Seq(a, a1), LocalRelation(a))))))
-    val expectedTwoLevelSecond = Repartition(2, true,
-      Project(Seq(a, Alias(a, "a")(exprId = a2.exprId)),
-        Repartition(2, true, Project(Seq(a, a), LocalRelation(a)))))
+    val expectedTwoLevelSecond =
+      Repartition(2, true,
+        Project(Seq(a, a2),
+          Repartition(2, true, Project(Seq(a, a1), LocalRelation(a)))))
 
     // Aggregate and Window behind a Repartition barrier in non-first Union child.
     val aggSecond = Repartition(2, true,
@@ -548,7 +508,23 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
       assert(optWin.resolved)
       comparePlans(optWin, Union(Seq(winFirst, winSecond)))
 
-      // Nested Unions with Repartition barriers, inner removable alias, and duplicate aliases.
+      // A Union child whose top is the Window itself exercises the Window arm of
+      // `hasDuplicateTopAlias`: the protected walk keeps the inner `b AS b`.
+      val innerBAlias = Alias(b, "b")()
+      val winDirectFirst = Project(
+        Seq(Alias(a, "a")(), Alias(a, "a")()), LocalRelation(a, b))
+      val winDirectSecond = Window(
+        Seq(Alias(a, "a")()), Seq(a), Nil,
+        Project(Seq(a), Project(Seq(a, innerBAlias), LocalRelation(a, b))))
+      val optWinDirect = Optimize.execute(Union(Seq(winDirectFirst, winDirectSecond)))
+      assert(optWinDirect.resolved)
+      assert(optWinDirect.exists {
+        case p: Project => p.projectList.exists(_.exprId == innerBAlias.exprId)
+        case _ => false
+      })
+
+      // Nested Unions with Repartition barriers. The outer branch is protected, so the inner
+      // branch inherits the protection and keeps `innerDup` along with its other output aliases.
       val innerFirst = Project(
         Seq(Alias(a, "a")(), Alias(a, "a")(), Alias(b, "b")()), LocalRelation(a, b))
       val innerDup = Alias(a, "a")()
@@ -574,23 +550,106 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
   }
 
   test("SPARK-62383: an Aggregate branch that re-aliases an output is protected") {
-    val a = AttributeReference("a", IntegerType)()
-    val b = AttributeReference("b", IntegerType)()
-    val first = Project(Seq(Alias(a, "a")(), Alias(b, "b")()), LocalRelation(a, b))
-    val aggAlias = Alias(a, "a")()
-    val second = Aggregate(Seq(a), Seq(a, aggAlias), LocalRelation(a, b))
+    val x = AttributeReference("x", IntegerType)()
+    val first = Project(Seq(Alias(x, "x")(), Alias(x, "y")()), LocalRelation(x))
+    val innerAlias = Alias(x, "x")()
+    val aggAlias = Alias(innerAlias.toAttribute, "y")()
+    // The top Aggregate outputs the grouping attribute and an alias of it, so the branch takes
+    // the protected arm. Without the Aggregate case of `hasDuplicateTopAlias` the branch is
+    // stripped as a later branch, which removes the same-name `x AS x` below the Repartition
+    // without any collision.
+    val second = Aggregate(
+      Seq(innerAlias.toAttribute),
+      Seq(innerAlias.toAttribute, aggAlias),
+      Repartition(2, true, Project(Seq(innerAlias), LocalRelation(x))))
     val union = Union(Seq(first, second))
+    def keepsInnerAlias(plan: LogicalPlan): Boolean = plan.exists {
+      case p: Project => p.projectList.exists(_.exprId == innerAlias.exprId)
+      case _ => false
+    }
 
     withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
       val optimized = Optimize.execute(union)
       assert(optimized.resolved)
-      assert(optimized.children(1).output.exists(_.exprId == aggAlias.exprId))
+      // A protected branch keeps all aliases, including the inner `x AS x`.
+      assert(keepsInnerAlias(optimized))
     }
 
     withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false") {
       val optimized = Optimize.execute(union)
       assert(optimized.resolved)
-      assert(!optimized.children(1).output.exists(_.exprId == aggAlias.exprId))
+      assert(!keepsInnerAlias(optimized))
+    }
+  }
+
+  test("SPARK-62383: the whole-branch protection is used only for a nested Union") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val aDup = Alias(a, "a")()
+    val bRedundant = Alias(b, "b")()
+    val first = Project(Seq(Alias(a, "a")(), Alias(b, "b")()), LocalRelation(a, b))
+    def aliases(plan: LogicalPlan): Set[ExprId] = plan.collect {
+      case p: Project => p.projectList.collect { case al: Alias => al.exprId }
+    }.flatten.toSet
+
+    // No nested Union: the repair keeps `a AS a` (its attribute is a branch output) and still
+    // strips the unrelated `b AS b`.
+    val plain = Project(
+      Seq(a, aDup.toAttribute),
+      Repartition(2, true, Project(Seq(a, aDup, bRedundant), LocalRelation(a, b))))
+    val plainUnion = Union(Seq(first, plain))
+
+    // A nested Union in the branch switches the repair to protected mode, which keeps both
+    // `a AS a` and the unrelated `b AS b`. The Repartition below the inner Project keeps
+    // PushProjectionThroughUnion from moving that Project into the Union branches.
+    val x = AttributeReference("x", IntegerType)()
+    val y = AttributeReference("y", IntegerType)()
+    val innerUnion = Union(Seq(
+      Project(Seq(Alias(x, "x")(), Alias(y, "y")()), LocalRelation(x, y)),
+      Project(Seq(Alias(x, "x")(), Alias(y, "y")()), LocalRelation(x, y))))
+    val o = innerUnion.output(0)
+    val yOut = innerUnion.output(1)
+    val oDup = Alias(o, "x")()
+    val yAlias = Alias(yOut, "y")()
+    val nested = Project(
+      Seq(o, oDup.toAttribute),
+      Repartition(2, true,
+        Project(Seq(o, oDup, yAlias), Repartition(2, true, innerUnion))))
+    val nestedFirst = Project(Seq(Alias(x, "x")(), Alias(y, "y")()), LocalRelation(x, y))
+    val nestedUnion = Union(Seq(nestedFirst, nested))
+
+    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
+      val optPlain = Optimize.execute(plainUnion)
+      assert(optPlain.resolved)
+      assert(aliases(optPlain).contains(aDup.exprId))
+      assert(!aliases(optPlain).contains(bRedundant.exprId))
+
+      val optNested = Optimize.execute(nestedUnion)
+      assert(optNested.resolved)
+      assert(aliases(optNested).contains(oDup.exprId))
+      assert(aliases(optNested).contains(yAlias.exprId))
+    }
+  }
+
+  test("SPARK-62383: protectOutput is forwarded through Subquery") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val innerBAlias = Alias(b, "b")()
+    // The alias sits below the Subquery child's output, so only the forwarded `protectOutput`
+    // keeps it; the Subquery case's own `excluded ++ child.outputSet` does not.
+    val sub = Subquery(
+      Project(Seq(a), Project(Seq(a, innerBAlias), LocalRelation(a, b))),
+      correlated = false)
+    val second = Project(Seq(sub.output.head, Alias(sub.output.head, "a")()), sub)
+    val first = Project(Seq(Alias(a, "a")(), Alias(a, "a")()), LocalRelation(a, b))
+
+    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
+      val optimized = Optimize.execute(Union(Seq(first, second)))
+      assert(optimized.resolved)
+      assert(optimized.exists {
+        case p: Project => p.projectList.exists(_.exprId == innerBAlias.exprId)
+        case _ => false
+      })
     }
   }
 }

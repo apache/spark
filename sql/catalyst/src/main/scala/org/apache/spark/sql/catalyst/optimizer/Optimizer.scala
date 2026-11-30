@@ -702,21 +702,23 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
   }
 
   /**
-   * The most retry rounds for a non-first [[Union]] branch whose output repeats an `ExprId`. A
-   * round resolves every collision its output comparison sees, so one round is enough unless
-   * keeping an alias uncovers another collision; a plan needs one more round per `Join` hop that
-   * hides such an alias, and every plan measured so far settles in at most two rounds. A branch
-   * that still repeats an `ExprId` after the last round is processed once more with its whole
-   * output protected, as the first child is, which always makes it distinct.
+   * A protected branch keeps every alias, as the rule did by skipping the branch. An ObjectType
+   * alias is still removed when `removeRedundantAlias` can remove it, i.e. when its attribute
+   * and its own exprId are not part of an excluded output, so an ObjectType projection does not
+   * reach execution.
    */
-  private val MAX_UNION_BRANCH_RETRIES = 2
+  private def protectedClean(e: Expression, excluded: AttributeSet): Expression = e match {
+    case a @ Alias(attr: Attribute, _) if attr.dataType.isInstanceOf[ObjectType] =>
+      removeRedundantAlias(a, excluded)
+    case other => other
+  }
 
   /**
-   * Whether `plan`'s top node re-aliases an attribute that the same node also outputs, i.e. the
-   * branch shape whose output the first child's protection has to be mirrored for. Only the top
-   * node is examined, so a re-aliasing `Project` below a barrier, below a `Sort` or below any
-   * other node is not detected and gets no protection. Removability is not checked either, so this
-   * can be true for an alias that `removeRedundantAlias` always keeps.
+   * Whether `plan`'s top node re-aliases an attribute that the same node also outputs, i.e. a
+   * branch that this rule used to skip as a whole. Only the top node is examined, so a
+   * re-aliasing `Project` below a barrier, below a `Sort` or below any other node is not detected
+   * and gets no protection. Removability is not checked either, so this can be true for an alias
+   * that `removeRedundantAlias` always keeps.
    *
    * The `Window` arm can only match a hand-built plan: the analyzer puts only
    * `Alias(window: WindowExpression, _)` into `windowExpressions`, and `Window.output` already
@@ -744,12 +746,12 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
    * - top-level subquery attributes and
    * - attributes of a Union's first child
    *
-   * `protectOutput` says that every branch of every [[Union]] below this node keeps the aliases
-   * that produce its output, so that a subtree stays identical to the same subtree in another
-   * branch and its exchanges still canonicalize. An alias below a protected output is still
-   * removed unless it wraps an attribute of that output. A branch protected because its top node
-   * aliases its own output passes `true` down; the other branches inherit the flag, so the flag
-   * only makes two subtrees identical when both of them are protected.
+   * `protectOutput` says that this node and every branch of every [[Union]] below it keep all
+   * of their aliases, except the ObjectType alias that EliminateSerialization inserts, so that a
+   * subtree stays identical to the same subtree in another branch and its exchanges still
+   * canonicalize. A protected branch is one this rule used to skip as a whole. A branch protected
+   * because its top node aliases its own output passes `true` down; the other branches inherit
+   * the flag, so the flag only makes two subtrees identical when both of them are protected.
    */
   private def removeRedundantAliases(
       plan: LogicalPlan,
@@ -782,17 +784,22 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
         Join(newLeft, newRight, joinType, newCondition, hint)
 
       case u: Union =>
-        u.withNewChildren(u.children.zipWithIndex.map { case (child, index) =>
+        // The first branch the rule used to walk gets the first child's exclusions. A protected
+        // branch is one the rule used to skip, so it does not consume the flag.
+        var first = true
+        u.withNewChildren(u.children.map { child =>
           if (!child.containsPattern(ALIAS)) {
+            first = false
             child
           } else if (protectOutput || (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
               hasDuplicateTopAlias(child))) {
-            // The node re-aliases an attribute it also outputs, so the branch is one the first
-            // child's protection has to be mirrored for; otherwise this branch would keep fewer
-            // aliases than the first child and the two subtrees would stop canonicalizing equal.
-            // Keep the aliases that produce the output, and protect every Union nested below.
+            // An enclosing protected branch, or a branch whose top node re-aliases an attribute
+            // it also outputs. The rule used to skip such a branch as a whole. Walk it, but keep
+            // every alias, so the branch stays identical to its copies in other branches; only
+            // the ObjectType alias is removed below.
             removeRedundantAliases(child, excluded ++ child.outputSet, protectOutput = true)
-          } else if (index == 0) {
+          } else if (first) {
+            first = false
             // `Union` inherits its first child's outputs. We don't remove those aliases from the
             // first child's tree that prevent aliased attributes to appear multiple times in the
             // `Union`'s output. A parent projection node on the top of an `Union` with
@@ -801,46 +808,32 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
           } else {
             // We don't need to exclude those attributes that `Union` inherits from its first
             // child.
-            var branchExcluded = excluded -- u.children.head.outputSet
-            var newChild = removeRedundantAliases(child, branchExcluded, protectOutput)
+            val branchExcluded = excluded -- u.children.head.outputSet
+            val newChild = removeRedundantAliases(child, branchExcluded, protectOutput)
             if (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
-                child.outputSet.size == child.output.size) {
-              var retries = 0
-              var continue = newChild.outputSet.size < newChild.output.size
-              while (continue && retries < MAX_UNION_BRANCH_RETRIES) {
-                // Removing aliases inside `child` introduced duplicate ExprIds in its output,
-                // which would make `Union` unresolved. Exclude k - 1 colliding stripped output
-                // attributes (keeping one unchanged or the first stripped one) and re-run.
-                val (unchanged, changed) = child.output.zip(newChild.output).partition {
-                  case (oldAttr, newAttr) => oldAttr.exprId == newAttr.exprId
-                }
-                val seen = mutable.HashSet.empty[ExprId]
-                unchanged.foreach { case (_, newAttr) => seen += newAttr.exprId }
-                val collidingAttrs = AttributeSet(changed.flatMap { case (oldAttr, newAttr) =>
-                  if (!seen.add(newAttr.exprId)) Some(oldAttr) else None
-                })
-                if (collidingAttrs.subsetOf(branchExcluded)) {
-                  // No progress is possible. Unreachable on valid plans: the size check above
-                  // guarantees distinct input ExprIds, and `removeRedundantAliases` preserves any
-                  // output attribute already in `branchExcluded`, so every collision yields at
-                  // least one new `oldAttr`. Stop retrying and take the fallback below.
-                  retries = MAX_UNION_BRANCH_RETRIES
-                } else {
-                  retries += 1
-                  branchExcluded = branchExcluded ++ collidingAttrs
-                  newChild = removeRedundantAliases(child, branchExcluded, protectOutput)
-                  continue = newChild.outputSet.size < newChild.output.size
-                }
-              }
-              if (continue) {
-                // More rounds were needed than the cap allows. Protect the whole branch output
-                // the way the first child is protected; aliases below the output are still
-                // stripped, so no ObjectType projection or inner redundant alias survives.
-                newChild = removeRedundantAliases(
+                child.outputSet.size == child.output.size &&
+                newChild.outputSet.size < newChild.output.size) {
+              // Stripping repeated an ExprId in the branch output, which would make the `Union`
+              // unresolved. Walk the branch once more with its whole output protected; the
+              // output is then distinct.
+              //
+              // A nested Union makes that walk recursive: its own colliding later branch is
+              // repaired by walking its subtree again. A Union's width is linear (each later
+              // branch is walked once), but every nesting level can double the walks, so keeping
+              // only the output aliases costs O(width * 2^depth). Protected mode keeps every
+              // alias in the subtree, so nested Unions are visited once and the cost stays
+              // O(width * depth^2). Use it only when the branch contains a nested Union;
+              // otherwise the output-only repair is linear in width and keeps the plan smaller.
+              if (child.containsPattern(UNION)) {
+                removeRedundantAliases(
+                  child, excluded ++ child.outputSet, protectOutput = true)
+              } else {
+                removeRedundantAliases(
                   child, branchExcluded ++ child.outputSet, protectOutput)
               }
+            } else {
+              newChild
             }
-            newChild
           }
         })
 
@@ -871,6 +864,8 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
         // Create a an expression cleaning function for nodes that can actually produce redundant
         // aliases, use identity otherwise.
         val clean: Expression => Expression = plan match {
+          case _: Project | _: Aggregate | _: Window if protectOutput =>
+            protectedClean(_, excluded)
           case _: Project => removeRedundantAlias(_, excluded)
           case _: Aggregate => removeRedundantAlias(_, excluded)
           case _: Window => removeRedundantAlias(_, excluded)
