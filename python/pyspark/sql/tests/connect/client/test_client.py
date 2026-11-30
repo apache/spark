@@ -16,6 +16,7 @@
 #
 
 import gc
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -1132,6 +1133,71 @@ class SparkConnectClientReattachTestCase(unittest.TestCase):
             gc.collect()
             self.assertTrue(finalized_during_rpc)
             self.assertFalse(any(finalized_during_rpc))
+
+        for release_all in [False, True]:
+            with self.subTest(release_all=release_all):
+                check_release(release_all)
+
+    def test_overlapping_release_keeps_gc_disabled(self):
+        def check_release(release_all):
+            first_entered = threading.Event()
+            second_entered = threading.Event()
+            finish_first = threading.Event()
+            finish_second = threading.Event()
+            observed = []
+
+            def release_first(*args, **kwargs):
+                first_entered.set()
+                if not finish_first.wait(10):
+                    raise TimeoutError("First release was not unblocked")
+
+            def release_second(*args, **kwargs):
+                second_entered.set()
+                if not finish_second.wait(10):
+                    raise TimeoutError("Second release was not unblocked")
+                observed.append(gc.isenabled())
+
+            first_stub = self._stub_with([self.response])
+            first_stub.ReleaseExecute = release_first
+            second_stub = self._stub_with([self.response])
+            second_stub.ReleaseExecute = release_second
+            first = ExecutePlanResponseReattachableIterator(
+                self.request, first_stub, self.retrying, []
+            )
+            second = ExecutePlanResponseReattachableIterator(
+                proto.ExecutePlanRequest(), second_stub, self.retrying, []
+            )
+            with (
+                ThreadPoolExecutor(max_workers=2) as pool,
+                patch.object(
+                    ExecutePlanResponseReattachableIterator,
+                    "_release_thread_pool_instance",
+                    pool,
+                ),
+            ):
+                try:
+                    if release_all:
+                        first._release_all()
+                    else:
+                        first._release_until("1")
+                    first_futures = list(first.release_futures)
+                    self.assertTrue(first_entered.wait(10))
+                    if release_all:
+                        second._release_all()
+                    else:
+                        second._release_until("1")
+                    self.assertTrue(second_entered.wait(10))
+                    finish_first.set()
+                    for future in first_futures:
+                        future.result(timeout=10)
+                    # The first callback has exited its GC scope while the
+                    # second callback remains inside the RPC.
+                    finish_second.set()
+                finally:
+                    finish_first.set()
+                    finish_second.set()
+            self.assertEqual(observed, [False])
+            self.assertTrue(gc.isenabled())
 
         for release_all in [False, True]:
             with self.subTest(release_all=release_all):
