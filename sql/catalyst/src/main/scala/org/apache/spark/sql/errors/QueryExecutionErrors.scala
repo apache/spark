@@ -3000,8 +3000,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
       messageParameters = Map(
-        "operation" -> (s"find the next $dayOfWeek after " +
-          s"${toSQLValue(DateTimeUtils.daysToLocalDate(days), DateType)}")),
+        "operation" -> s"find the next $dayOfWeek after ${toSQLDate(days)}"),
       context = Array.empty,
       summary = "")
   }
@@ -3010,8 +3009,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
       messageParameters = Map(
-        "operation" -> (s"find the last day of the month of " +
-          s"${toSQLValue(DateTimeUtils.daysToLocalDate(days), DateType)}")),
+        "operation" -> s"find the last day of the month of ${toSQLDate(days)}"),
       context = Array.empty,
       summary = "")
   }
@@ -3020,10 +3018,22 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkArithmeticException(
       errorClass = "DATETIME_OVERFLOW",
       messageParameters = Map(
-        "operation" -> (s"truncate ${toSQLValue(DateTimeUtils.daysToLocalDate(days), DateType)} " +
-          s"to $unit")),
+        "operation" -> s"truncate ${toSQLDate(days)} to $unit"),
       context = Array.empty,
       summary = "")
+  }
+
+  def subtractDatesOverflowError(
+      endDay: Int,
+      startDay: Int,
+      context: QueryContext): SparkArithmeticException = {
+    val end = toSQLDate(endDay)
+    val start = toSQLDate(startDay)
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map("operation" -> s"subtract $start from $end"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
   }
 
   def calendarIntervalArrowNanosOverflowError(
