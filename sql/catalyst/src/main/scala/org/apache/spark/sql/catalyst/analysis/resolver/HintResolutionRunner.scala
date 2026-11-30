@@ -173,7 +173,7 @@ class HintResolutionRunner(hintResolutionRules: Seq[Rule[LogicalPlan]])
         case withCte: WithCTE if exposedWiths.contains(withCte.cteDefs.map(_.id)) =>
           val unresolvedWith = exposedWiths(withCte.cteDefs.map(_.id))
           val newCteRelations = unresolvedWith.cteRelations.zip(withCte.cteDefs).map {
-            case (cteRelation, CTERelationDef(cteDefinition: SubqueryAlias, _, _, _, _, _, _)) =>
+            case (cteRelation, CTERelationDef(cteDefinition: SubqueryAlias, _, _, _, _, _, _, _)) =>
               cteRelation.copy(plan = cteDefinition)
             case (cteRelation, _) =>
               throw SparkException.internalError(
