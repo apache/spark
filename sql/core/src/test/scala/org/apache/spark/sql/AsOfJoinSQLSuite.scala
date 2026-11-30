@@ -730,6 +730,74 @@ class AsOfJoinSQLSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  gridTest("ASOF JOIN USING chained over three references to one CTE matches an earlier row")(
+    Seq(false, true)) { singlePass =>
+    // Each of the two joins has sides that start with the same column IDs.
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        """WITH t AS (SELECT * FROM VALUES ('A', 10), ('A', 20), ('A', 30), ('B', 15) AS v(sym, ts))
+          |SELECT a.sym, a.ts, b.ts, c.ts
+          |FROM t a LEFT ASOF JOIN t b MATCH_CONDITION (a.ts > b.ts) USING (sym)
+          |  LEFT ASOF JOIN t c MATCH_CONDITION (b.ts > c.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 10, null, null), Row("A", 20, 10, null), Row("A", 30, 20, 10),
+          Row("B", 15, null, null)))
+    }
+  }
+
+  test("ASOF JOIN USING of a CTE with itself matches an earlier row in a LATERAL body") {
+    // The single-pass analyzer does not support LATERAL yet.
+    withAsOfJoinAnalyzer(singlePass = false) {
+      checkRows(
+        selfJoinCte + """SELECT o.x, s.sym, s.ts, s.pts
+          |FROM VALUES (1) AS o(x), LATERAL (
+          |  SELECT cur.sym, cur.ts, prev.ts AS pts
+          |  FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)) s
+          |""".stripMargin,
+        Seq(Row(1, "A", 10, null), Row(1, "A", 20, 10), Row(1, "B", 15, null)))
+      checkRows(
+        selfJoinCte + """SELECT o.x, s.sym, s.ts, s.pts
+          |FROM VALUES (12), (17) AS o(x), LATERAL (
+          |  SELECT cur.sym, cur.ts, prev.ts AS pts
+          |  FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |  WHERE cur.ts > o.x) s
+          |""".stripMargin,
+        Seq(Row(12, "A", 20, 10), Row(12, "B", 15, null), Row(17, "A", 20, 10)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself matches an earlier row in a correlated subquery")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        selfJoinCte + """SELECT o.s, (
+          |  SELECT max(prev.ts)
+          |  FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |  WHERE cur.sym = o.s) AS m
+          |FROM VALUES ('A'), ('B') AS o(s)
+          |""".stripMargin,
+        Seq(Row("A", 10), Row("B", null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself fails on an unknown USING column")(
+    Seq(false, true)) { singlePass =>
+    // The wait must still end in the user error, not in an internal error.
+    val sqlText = selfJoinCte + """SELECT *
+      |FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (nosuch)
+      |""".stripMargin
+    withAsOfJoinAnalyzer(singlePass) {
+      checkError(
+        exception = intercept[AnalysisException](sql(sqlText)),
+        condition = "UNRESOLVED_USING_COLUMN_FOR_JOIN",
+        sqlState = Some("42703"),
+        parameters = Map(
+          "colName" -> "`nosuch`",
+          "side" -> "left",
+          "suggestion" -> "`sym`, `ts`"))
+    }
+  }
+
   gridTest("ASOF JOIN of a CTE with itself on ON, and of two CTEs on USING, gives the same rows")(
     Seq(false, true)) { singlePass =>
     withAsOfJoinAnalyzer(singlePass) {
