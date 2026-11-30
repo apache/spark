@@ -4769,7 +4769,7 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
 
 
 def uuidv7() -> Column:
-    return _invoke_function("uuidv7")
+    return _invoke_function("seeded_uuidv7", lit(py_random.randint(0, sys.maxsize)))
 
 
 uuidv7.__doc__ = pysparkfuncs.uuidv7.__doc__

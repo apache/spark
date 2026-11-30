@@ -288,7 +288,8 @@ class FunctionTestSuite extends ConnectFunSuite {
     val e = toExpr(uuidv7())
     assert(e.hasUnresolvedFunction)
     val fn = e.getUnresolvedFunction
-    assert(fn.getFunctionName == "uuidv7")
-    assert(fn.getArgumentsCount == 0)
+    assert(fn.getFunctionName == "seeded_uuidv7")
+    assert(fn.getIsInternal)
+    assert(fn.getArgumentsCount == 1)
   }
 }

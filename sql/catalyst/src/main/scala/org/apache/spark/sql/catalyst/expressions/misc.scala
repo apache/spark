@@ -357,11 +357,17 @@ case class Uuid(randomSeed: Option[Long] = None) extends LeafExpression with Non
   examples = """
     Examples:
       > SELECT _FUNC_();
-       019535d9-3df7-79fb-b466-fa907fa17f9e
+       019535d9-3df7-72b2-b68a-040d375a4171
   """,
   note = """
-    The function is non-deterministic. Generated UUIDs are monotonically increasing within a
-    single task, but global ordering across partitions or executors is not guaranteed.
+    The function is non-deterministic. Values that one uuidv7() call generates within one
+    partition increase strictly, as UUIDs and as strings, even when the clock stalls or moves
+    back; values from different partitions, tasks, or executors have no guaranteed order, and an
+    operation such as coalesce that reads several partitions in one task does not keep its output
+    in order. Because each value embeds the wall-clock timestamp at generation time, a retried
+    task, a recomputed stage or cache block, a range-partitioning sample, or a reused DataFrame
+    branch generates new values; materialize results (for example with a write, checkpoint, or
+    localCheckpoint) before sorting, shuffling, or reusing them.
   """,
   since = "4.5.0",
   group = "misc_funcs")

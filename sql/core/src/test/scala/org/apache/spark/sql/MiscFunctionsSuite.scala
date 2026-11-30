@@ -100,8 +100,12 @@ class MiscFunctionsSuite extends SharedSparkSession {
 
   test("uuidv7") {
     val before = System.currentTimeMillis()
-    val sqlResult = spark.range(0, 100, 1, 1).selectExpr("uuidv7()").as[String].collect()
-    val apiResult = spark.range(0, 100, 1, 4).select(uuidv7()).as[String].collect()
+    val sqlDf = spark.range(0, 100, 1, 1).selectExpr("uuidv7()")
+    val apiDf = spark.range(0, 100, 1, 4).select(uuidv7())
+    assert(sqlDf.columns === Array("uuidv7()"))
+    assert(apiDf.columns === Array("uuidv7()"))
+    val sqlResult = sqlDf.as[String].collect()
+    val apiResult = apiDf.as[String].collect()
     val after = System.currentTimeMillis()
 
     // Single-partition SQL results should be strictly monotonically increasing.
@@ -142,6 +146,17 @@ class MiscFunctionsSuite extends SharedSparkSession {
         "actualNum" -> "1",
         "docroot" -> "https://spark.apache.org/docs/latest"),
       context = ExpectedContext(fragment = "uuidv7(1)", start = 7, stop = 15))
+
+    // Internal seeded helper is not exposed in SQL.
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT seeded_uuidv7(1)")
+      },
+      condition = "UNRESOLVED_ROUTINE",
+      parameters = Map(
+        "routineName" -> "`seeded_uuidv7`",
+        "searchPath" -> "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]"),
+      context = ExpectedContext(fragment = "seeded_uuidv7(1)", start = 7, stop = 22))
   }
 
   test("aes_encrypt") {

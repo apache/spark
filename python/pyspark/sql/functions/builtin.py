@@ -15313,9 +15313,18 @@ def uuidv7() -> Column:
 
     Notes
     -----
-    The function is non-deterministic. Generated UUIDs are monotonically increasing
-    within a single task, but global ordering across partitions or executors is not
-    guaranteed.
+    The function is non-deterministic. Values that one ``uuidv7()`` call generates within
+    one partition increase strictly, as UUIDs and as strings, even when the clock stalls or
+    moves back; values from different partitions, tasks, or executors have no guaranteed
+    order, and an operation such as ``coalesce`` that reads several partitions in one task
+    does not keep its output in order.
+
+    Because each value embeds the wall-clock timestamp at generation time, a retried task,
+    a recomputed stage or cache block, a range-partitioning sample, or a reused DataFrame
+    branch generates new values. Materialize results (for example with a write,
+    ``checkpoint``, or ``localCheckpoint``) before sorting, shuffling, or reusing them.
+    Using one ``uuidv7()`` ``Column`` object in several places of a query does not
+    guarantee identical values; select it once and reference that column.
 
     Returns
     -------
@@ -15331,15 +15340,13 @@ def uuidv7() -> Column:
     >>> from pyspark.sql import functions as sf
     >>> spark.range(1).select(sf.length(sf.uuidv7()).alias("len")).collect()
     [Row(len=36)]
-    >>> spark.range(5).select(sf.uuidv7()).show(truncate=False) # doctest: +SKIP
+    >>> spark.range(0, 3, 1, 1).select(sf.uuidv7()).show(truncate=False) # doctest: +SKIP
     +------------------------------------+
     |uuidv7()                            |
     +------------------------------------+
-    |019535d9-3df7-79fb-b466-fa907fa17f9e|
-    |019535d9-3df7-79fb-b467-2c4a19e801d2|
-    |019535d9-3df7-79fb-b468-7a1f3e0c9b45|
-    |019535d9-3df7-79fb-b469-11d8a4b26f01|
-    |019535d9-3df7-79fb-b46a-9e03c5d782ab|
+    |019535d9-3df7-72b2-b68a-040d375a4171|
+    |019535d9-3df7-72b2-b68a-040e8652cb36|
+    |019535d9-3df7-72b2-b68a-040fd1c49e08|
     +------------------------------------+
     """
     return _invoke_function("uuidv7")
