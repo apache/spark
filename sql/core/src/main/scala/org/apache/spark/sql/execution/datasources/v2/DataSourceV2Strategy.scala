@@ -270,8 +270,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       val storageFilters = storageFiltersFor(relation, filtersAbove)
       val checked = StorageFilterPlanning.checkedColumn(
         session.sessionState.conf, storageFilters, relation.output)
-      val batchExec = BatchScanExec(relation.output ++ checked, new PlannedScan(relation.scan),
-        runtimeFilters, relation.ordering, relation.relation.table, keyGroupedPartitioning,
+      val batchExec = BatchScanExec(relation.output ++ checked, relation.scan, runtimeFilters,
+        relation.ordering, relation.relation.table, keyGroupedPartitioning,
         storageFilters, checked.isDefined)
       // With the checked column the scan's output differs from `project`, so a Project drops it.
       DataSourceV2Strategy.withProjectAndFilter(project,
@@ -687,7 +687,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         projections,
         write,
         rd.operation.command,
-        r.name) :: Nil
+        r.name,
+        useWriteColumnUpdate = V2Writes.hasNarrowRows(rd)) :: Nil
 
     case wd @ WriteDelta(_: DataSourceV2Relation, _, query, r: DataSourceV2Relation, projections,
         _, Some(write)) =>
