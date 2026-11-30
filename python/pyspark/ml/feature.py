@@ -36,6 +36,7 @@ from pyspark.ml.param.shared import (
     HasHandleInvalid,
     HasInputCol,
     HasInputCols,
+    HasIntermediateStorageLevel,
     HasLabelCol,
     HasMaxIter,
     HasNumFeatures,
@@ -6144,7 +6145,9 @@ class VectorSlicer(
         return self._set(outputCol=value)
 
 
-class _Word2VecParams(HasStepSize, HasMaxIter, HasSeed, HasInputCol, HasOutputCol):
+class _Word2VecParams(
+    HasStepSize, HasMaxIter, HasSeed, HasInputCol, HasOutputCol, HasIntermediateStorageLevel
+):
     """
     Params for :py:class:`Word2Vec` and :py:class:`Word2VecModel`.
 
@@ -6195,6 +6198,7 @@ class _Word2VecParams(HasStepSize, HasMaxIter, HasSeed, HasInputCol, HasOutputCo
             maxIter=1,
             windowSize=5,
             maxSentenceLength=1000,
+            intermediateStorageLevel="MEMORY_ONLY",
         )
 
     @since("1.4.0")
@@ -6319,11 +6323,12 @@ class Word2Vec(
         outputCol: Optional[str] = None,
         windowSize: int = 5,
         maxSentenceLength: int = 1000,
+        intermediateStorageLevel: str = "MEMORY_ONLY",
     ):
         """
         __init__(self, \\*, vectorSize=100, minCount=5, numPartitions=1, stepSize=0.025, \
                  maxIter=1, seed=None, inputCol=None, outputCol=None, windowSize=5, \
-                 maxSentenceLength=1000)
+                 maxSentenceLength=1000, intermediateStorageLevel="MEMORY_ONLY")
         """
         super().__init__()
         self._java_obj = self._new_java_obj("org.apache.spark.ml.feature.Word2Vec", self.uid)
@@ -6345,11 +6350,12 @@ class Word2Vec(
         outputCol: Optional[str] = None,
         windowSize: int = 5,
         maxSentenceLength: int = 1000,
+        intermediateStorageLevel: str = "MEMORY_ONLY",
     ) -> "Word2Vec":
         """
         setParams(self, \\*, minCount=5, numPartitions=1, stepSize=0.025, maxIter=1, \
                   seed=None, inputCol=None, outputCol=None, windowSize=5, \
-                  maxSentenceLength=1000)
+                  maxSentenceLength=1000, intermediateStorageLevel="MEMORY_ONLY")
         Sets params for this Word2Vec.
         """
         kwargs = self._input_kwargs
@@ -6420,6 +6426,14 @@ class Word2Vec(
         Sets the value of :py:attr:`stepSize`.
         """
         return self._set(stepSize=value)
+
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "Word2Vec":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        Default is "MEMORY_ONLY".
+        """
+        return self._set(intermediateStorageLevel=value)
 
     def _create_model(self, java_model: "JavaObject") -> "Word2VecModel":
         return Word2VecModel(java_model)

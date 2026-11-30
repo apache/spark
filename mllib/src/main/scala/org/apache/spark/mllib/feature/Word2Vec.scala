@@ -39,6 +39,7 @@ import org.apache.spark.mllib.linalg.{Vector, Vectors}
 import org.apache.spark.mllib.util.{Loader, Saveable}
 import org.apache.spark.rdd._
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.Utils
 import org.apache.spark.util.collection.{Utils => CUtils}
 import org.apache.spark.util.random.XORShiftRandom
@@ -311,6 +312,12 @@ class Word2Vec extends Serializable with Logging {
    */
   @Since("1.1.0")
   def fit[S <: Iterable[String]](dataset: RDD[S]): Word2VecModel = {
+    fit(dataset, StorageLevel.MEMORY_ONLY)
+  }
+
+  private[spark] def fit[S <: Iterable[String]](
+      dataset: RDD[S],
+      intermediateStorageLevel: StorageLevel): Word2VecModel = {
 
     learnVocab(dataset)
 
@@ -322,7 +329,7 @@ class Word2Vec extends Serializable with Logging {
     val bcVocab = sc.broadcast(vocab)
     val bcVocabHash = sc.broadcast(vocabHash)
     try {
-      doFit(dataset, sc, expTable, bcVocab, bcVocabHash)
+      doFit(dataset, sc, expTable, bcVocab, bcVocabHash, intermediateStorageLevel)
     } finally {
       expTable.destroy()
       bcVocab.destroy()
@@ -334,7 +341,8 @@ class Word2Vec extends Serializable with Logging {
     dataset: RDD[S], sc: SparkContext,
     expTable: Broadcast[Array[Float]],
     bcVocab: Broadcast[Array[VocabWord]],
-    bcVocabHash: Broadcast[mutable.HashMap[String, Int]]) = {
+    bcVocabHash: Broadcast[mutable.HashMap[String, Int]],
+    intermediateStorageLevel: StorageLevel) = {
     // each partition is a collection of sentences,
     // will be translated into arrays of Index integer
     val sentences: RDD[Array[Int]] = dataset.mapPartitions { sentenceIter =>
@@ -347,7 +355,7 @@ class Word2Vec extends Serializable with Logging {
       }
     }
 
-    val newSentences = sentences.repartition(numPartitions).cache()
+    val newSentences = sentences.repartition(numPartitions).persist(intermediateStorageLevel)
     val initRandom = new XORShiftRandom(seed)
 
     if (vocabSize.toLong * vectorSize >= Int.MaxValue) {
