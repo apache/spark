@@ -1711,7 +1711,7 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       ("$454", "$999") -> Decimal(454),
       ("  454,123 ", "999G099") -> Decimal(454123),
       ("$454,123", "$999G099") -> Decimal(454123),
-      ("+$89,1,2,3,45.123", "S$999,0,0,0,999.00000") -> Decimal(8912345.123),
+      ("+$89,1,2,3,45.123", "S$999,0,0,0,99.00000") -> Decimal(8912345.123),
       ("-454", "S999") -> Decimal(-454),
       ("+454", "S999") -> Decimal(454),
       ("454", "999PR") -> Decimal(454),
@@ -1738,7 +1738,7 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
             (s"$i$j$k", "999") -> Decimal(s"$i$j$k".toInt),
             (s"$i$j$k", "S099.") -> Decimal(s"$i$j$k".toInt),
             (s"$i$j.$k", "99.9") -> Decimal(s"$i$j.$k".toDouble),
-            (s"$i,$j,$k", "999,999,0") -> Decimal(s"$i$j$k".toInt)
+            (s"$i,$j,$k", "999,9,0") -> Decimal(s"$i$j$k".toInt)
           ).foreach { case ((str: String, format: String), expected: Decimal) =>
             val toNumberExpr = ToNumber(Literal(str), Literal(format))
             assert(toNumberExpr.checkInputDataTypes() == TypeCheckResult.TypeCheckSuccess)
@@ -1749,6 +1749,74 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
             checkEvaluation(tryToNumberExpr, expected)
           }
         }
+      }
+    }
+  }
+
+  test("ToNumber: grouping separators match the format group widths") {
+    Seq(
+      ("1,416", "S9,999,999,999.9999") -> Decimal(1416),
+      ("12,345.67", "S9,999,999,999.9999") -> Decimal(12345.67),
+      ("123.45", "S9,999,999,999.9999") -> Decimal(123.45),
+      ("123", "S9,999,999,999.9999") -> Decimal(123),
+      ("123.", "S9,999,999,999.9999") -> Decimal(123),
+      (".1234", "S9,999,999,999.9999") -> Decimal(0.1234),
+      ("-1,234.5  ", "S9,999,999,999.9999") -> Decimal(-1234.5),
+      ("  1,234.5  ", "S9,999,999,999.9999") -> Decimal(1234.5),
+      ("1,234,567,890.1234", "S9,999,999,999.9999") -> Decimal("1234567890.1234"),
+      ("12,34,567.8", "99,99,999.9999") -> Decimal(1234567.8),
+      ("1,23,45", "99,99,99") -> Decimal(12345)
+    ).foreach { case ((input, format), expected) =>
+      for (fmt <- Seq(format, format.replace(',', 'G').replace('.', 'D'))) {
+        checkEvaluation(ToNumber(Literal(input), Literal(fmt)), expected)
+        checkEvaluation(TryToNumber(Literal(input), Literal(fmt)), expected)
+      }
+    }
+  }
+
+  test("ToNumber: grouping separators reject short non-leading groups") {
+    Seq(
+      ("1,41,6", "S9,999,999,999.9999"),
+      ("12,41.40", "S9,999,999,999.9999"),
+      ("1,2,3,4", "S9,999,999,999.9999"),
+      ("1,23,456.78", "S9,999,999,999.9999"),
+      ("1,234,56.78", "S9,999,999,999.9999"),
+      ("1,2,45", "99,99,99"),
+      ("1,2,3", "999,999,0"),
+      ("+$89,1,2,3,45.123", "S$999,0,0,0,999.00000")
+    ).foreach { case (input, format) =>
+      for (fmt <- Seq(format, format.replace(',', 'G').replace('.', 'D'))) {
+        checkErrorInExpression[SparkIllegalArgumentException](
+          ToNumber(Literal(input), Literal(fmt)),
+          condition = "INVALID_FORMAT.MISMATCH_INPUT",
+          parameters = Map("inputType" -> "\"STRING\"", "input" -> input, "format" -> fmt))
+        checkEvaluation(TryToNumber(Literal(input), Literal(fmt)), null)
+      }
+    }
+  }
+
+  test("ToNumber: grouping separators reject empty groups") {
+    Seq(
+      ("1,,000.00", "S9,999,999,999.9999"),
+      ("1,,000", "S9,999,999,999.9999"),
+      (",123", "S9,999,999,999.9999"),
+      ("123,", "S9,999,999,999.9999"),
+      (",123.45", "S9,999,999,999.9999"),
+      ("123,.45", "S9,999,999,999.9999"),
+      ("1, ,000.00", "S9,999,999,999.9999"),
+      (",,123", "S9,999,999,999.9999"),
+      ("123,,", "S9,999,999,999.9999"),
+      ("1,234,", "S9,999,999,999.9999"),
+      (",.1234", "S9,999,999,999.9999"),
+      ("-,123", "S9,999,999,999.9999"),
+      ("123,-", "9,999MI")
+    ).foreach { case (input, format) =>
+      for (fmt <- Seq(format, format.replace(',', 'G').replace('.', 'D'))) {
+        checkErrorInExpression[SparkIllegalArgumentException](
+          ToNumber(Literal(input), Literal(fmt)),
+          condition = "INVALID_FORMAT.MISMATCH_INPUT",
+          parameters = Map("inputType" -> "\"STRING\"", "input" -> input, "format" -> fmt))
+        checkEvaluation(TryToNumber(Literal(input), Literal(fmt)), null)
       }
     }
   }

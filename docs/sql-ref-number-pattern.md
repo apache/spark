@@ -50,7 +50,8 @@ Each number format string can contain the following elements (case insensitive):
   same size. Otherwise, the 0/9 sequence matches any digit sequence with the same or smaller size
   when parsing, and pads the digit sequence with spaces (if before the decimal point) or zeros (if
   after the decimal point) in the result string when formatting. Note that the digit sequence will
-  become a '#' sequence when formatting if the size is larger than the 0/9 sequence.
+  become a '#' sequence when formatting if the size is larger than the 0/9 sequence. Grouping
+  separators impose additional digit-count requirements when parsing, as described below.
 
 - **`.`** or **`D`**
 
@@ -62,8 +63,12 @@ Each number format string can contain the following elements (case insensitive):
 
   Specifies the position of the `,` grouping (thousands) separator.
 
-  There must be a `0` or `9` to the left and right of each grouping separator. When parsing,
-  the input string must match the grouping separator relevant for the size of the number.
+  There must be a `0` or `9` to the left and right of each grouping separator in the format string.
+  When parsing, input groups are matched to the format from right to left. Each input group after
+  a grouping separator must contain exactly as many digits as the corresponding `0`/`9` sequence.
+  The leftmost input group may contain fewer digits if its format sequence starts with `9`.
+  Leading format groups that start with `9` may be omitted together with their separators.
+  Leading, trailing, and consecutive grouping separators in the input are not allowed.
 
 - **`$`**
 
@@ -150,6 +155,18 @@ Note that the format string used in most of these examples expects:
  
 -- The format requires at least three digits.
 > SELECT try_to_number('$45', 'S$999,099.99');
+  NULL
+
+-- The leftmost input group may have fewer digits than its format sequence.
+> SELECT try_to_number('1,234', '99,999');
+  1234
+
+-- Every input group after a grouping separator must match its format sequence size.
+> SELECT try_to_number('12,34', '99,999');
+  NULL
+
+-- Grouping separators must have digits on both sides in the input.
+> SELECT try_to_number('1,,234', '9,999,999');
   NULL
 ```
 
