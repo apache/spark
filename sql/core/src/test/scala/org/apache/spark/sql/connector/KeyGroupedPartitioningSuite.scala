@@ -3557,9 +3557,12 @@ class KeyGroupedPartitioningSuite
     // A semi-join from an IN or EXISTS subquery is built after `RewriteCollationJoin`, so it
     // compares the collated `s` itself rather than its collation key, and asks each side to be
     // clustered on `s`. A bucket of `s` must not pair the sides on it: 'A' and 'a' are in
-    // different buckets. In `(identity(id), bucket(n, s))`, the sides may pair on `id` alone.
+    // different buckets. In `(identity(id), bucket(n, s))`, the sides may pair on `id` alone, with
+    // the subset conf, but only where the co-partition key requirement allows keys that cover
+    // only some of the join keys, since the bucket of `s` covers none.
     val n = separatingBucketCount
     val subset = SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key
+    val requireAll = SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key
     val cols = Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
     Seq(
       Array(bucket(n, "s")),
@@ -3582,14 +3585,20 @@ class KeyGroupedPartitioningSuite
           "SELECT id, s FROM testcat.ns.t1 WHERE EXISTS (SELECT 1 FROM testcat.ns.t2 " +
             "WHERE t2.s = t1.s)" -> false
         ).foreach { case (query, onId) =>
-          Seq("true", "false").foreach { allowSubset =>
-            withSQLConf(subset -> allowSubset) {
+          for (allowSubset <- Seq("true", "false"); requireAllKeys <- Seq("true", "false")) {
+            withSQLConf(subset -> allowSubset, requireAll -> requireAllKeys) {
               val df = sql(query)
-              withClue(s"$order, allowKeysSubsetOfPartitionKeys=$allowSubset: ") {
+              val clue = s"$order, allowKeysSubsetOfPartitionKeys=$allowSubset, " +
+                s"requireAllClusterKeysForCoPartition=$requireAllKeys: "
+              withClue(clue) {
                 checkAnswer(df, Seq(Row(1, "A"), Row(2, "b")))
-              }
-              if (allowSubset == "true" && partitioning.length == 2 && onId) {
-                assert(shuffleCount(df) == 0, s"$order: the sides pair on id")
+                if (allowSubset == "true" && partitioning.length == 2 && onId) {
+                  if (requireAllKeys == "true") {
+                    assert(shuffleCount(df) > 0, "`id` alone does not cover the join keys")
+                  } else {
+                    assert(shuffleCount(df) == 0, "the sides pair on `id`")
+                  }
+                }
               }
             }
           }
@@ -3668,9 +3677,11 @@ class KeyGroupedPartitioningSuite
               yield Row(id, l, r))
             assert(shuffleCount(join) == 0, order)
           }
-          val aggregate = sql(groupBy)
-          checkAnswer(aggregate, Seq(Row(1, 2L), Row(2, 2L)))
-          assert(shuffleCount(aggregate) == 1, order)
+          withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false") {
+            val aggregate = sql(groupBy)
+            checkAnswer(aggregate, Seq(Row(1, 2L), Row(2, 2L)))
+            assert(shuffleCount(aggregate) == 1, order)
+          }
           catalog.clearTables()
         }
     }

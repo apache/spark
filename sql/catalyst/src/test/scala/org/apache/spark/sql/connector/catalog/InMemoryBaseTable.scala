@@ -393,6 +393,7 @@ abstract class InMemoryBaseTable(
         }
       case NamedTransform("sign_bit", Seq(ref: NamedReference)) =>
         extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (null, _) => null
           case (value: Double, DoubleType) => SignBitFunction.produceResult(InternalRow(value))
           case (v, t) =>
             throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")

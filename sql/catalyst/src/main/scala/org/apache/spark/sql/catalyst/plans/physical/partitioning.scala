@@ -27,12 +27,13 @@ import scala.util.Success
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparableWrapper, UnsafeRowUtils}
 import org.apache.spark.sql.connector.catalog.functions.Reducer
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, IntegerType}
+import org.apache.spark.sql.types.{DataType, IntegerType}
 import org.apache.spark.util.TransientBestEffortLazyVal
 
 /**
@@ -1020,7 +1021,8 @@ case class KeyedPartitioning(
    * have to survive a projection. An expression covers one in two ways:
    *
    *  - one of its *references* covers a cluster key (`KeyedPartitioning.coversKey`), as a
-   *    `bucket(4, a)` covers `a` unless equal values of `a` can be stored differently;
+   *    `bucket(4, a)` covers `a` unless equal values of `a` can be stored differently, and as a
+   *    field `st.a` as a key of its own covers `st`;
    *  - the expression *itself* is a cluster key, as a `years(ts)` under a clustering that names
    *    `years(ts)` rather than `ts`.
    *
@@ -1045,8 +1047,24 @@ case class KeyedPartitioning(
   def positionsCoveringClusterKeys(required: ClusteredDistribution): BitSet =
     expressions.zipWithIndex.collect {
       case (e, i) if required.isClusterKey(e) ||
-          e.references.exists(KeyedPartitioning.coversKey(required)) => i
+          e.references.exists(KeyedPartitioning.coversKey(required, e)) => i
     }.to(BitSet)
+
+  /**
+   * The positions a projection onto the cluster keys of `required` keeps: those that cover a
+   * cluster key (`positionsCoveringClusterKeys`) and whose single reference is one, which
+   * `KeyedShuffleSpec.keyPositions` maps. `keysCanSatisfy` asks whether there is one, and
+   * `createShuffleSpec` projects onto them, so the two agree on one set.
+   *
+   * The reference half matters only for a position that is itself a cluster key while its
+   * reference is not, e.g. a `years(ts)` under a clustering that names `years(ts)`: it covers that
+   * key, but `keyPositions` maps nothing for it, so there would be nothing to project onto.
+   */
+  private def projectablePositions(required: ClusteredDistribution): BitSet =
+    positionsCoveringClusterKeys(required).filter { i =>
+      val references = expressions(i).references
+      references.size == 1 && required.isClusterKey(references.head)
+    }
 
   /**
    * Whether these keys meet the V2 co-partition key requirement
@@ -1059,7 +1077,10 @@ case class KeyedPartitioning(
    * Only an expression over a single column covers that column. One over several, e.g. `b + c`,
    * maps to no position (`KeyedShuffleSpec.keyPositions`). The spec turns it away or projects it
    * away, so its columns are not covered. Unlike `positionsCoveringClusterKeys`, this reads the
-   * references only, as `keyPositions` does.
+   * references only, as `keyPositions` does. So it counts a function of a cluster key that does
+   * not cover it (`KeyedPartitioning.coversKey`), e.g. a bucket of a collated column, which
+   * `createShuffleSpec` projects away; `EnsureRequirements.createKeyedShuffleSpecs` asks this of
+   * the projected layout too.
    */
   def meetsCoPartitionKeyRequirement(required: ClusteredDistribution): Boolean =
     !SQLConf.get.v2BucketingRequireAllClusterKeysForCoPartition ||
@@ -1077,12 +1098,12 @@ case class KeyedPartitioning(
    * `positionsCoveringClusterKeys(required).size == expressions.length`.
    *
    * Rows that share a cluster key have equal values of it, while a function of it computes from
-   * the value as stored, so a reference counts only if it stores equal values alike
-   * (`KeyedPartitioning.coversKey`).
+   * the value as stored, so a reference counts only if what the expression reads of it stores
+   * equal values alike (`KeyedPartitioning.coversKey`).
    */
   private def isFunctionOfClusterKeys(required: ClusteredDistribution): Boolean =
     expressions.forall { e =>
-      required.isClusterKey(e) || e.references.forall(KeyedPartitioning.coversKey(required))
+      required.isClusterKey(e) || e.references.forall(KeyedPartitioning.coversKey(required, e))
     }
 
   /**
@@ -1159,25 +1180,15 @@ case class KeyedPartitioning(
    * `keysSatisfy` may read the partition keys to decide whether a projection would merge anything.
    * `mayProjectToClusterKeys` holds the permission.
    *
-   * Where every partition expression has a single reference, that case asks whether some
-   * position is both mapped by `KeyedShuffleSpec.keyPositions` and counted by
-   * `positionsCoveringClusterKeys`, which are the positions `createShuffleSpec` projects onto. The
-   * two derivations themselves cannot be merged into one, see `positionsCoveringClusterKeys`. The
-   * `keyPositions` half keeps this as master had it for a position that is itself a cluster key
-   * but whose reference is not; such a position is safe, but `createShuffleSpec` would find
-   * nothing to project onto.
+   * That case asks whether a projection keeps some position (`projectablePositions`), the set
+   * `createShuffleSpec` projects onto, so the two cannot disagree. The two position derivations
+   * that set combines cannot be merged into one, see `positionsCoveringClusterKeys`.
    */
   private def keysCanSatisfy(required: Distribution): Boolean = {
     val satisfiesAfterProjection = required match {
       case c: ClusteredDistribution if mayProjectToClusterKeys(c) =>
-        // Some position covers a cluster key, so there is something to project onto: it is a
-        // cluster key itself, as a collated column as a key of its own is, or a function of one
-        // that covers it (`KeyedPartitioning.coversKey`). Its reference has to be a cluster key
-        // too, since `createShuffleSpec` projects onto what `KeyedShuffleSpec.keyPositions` maps.
-        expressions.exists { e =>
-          e.references.exists(c.isClusterKey) &&
-            (c.isClusterKey(e) || e.references.exists(KeyedPartitioning.coversKey(c)))
-        }
+        // Some position covers a cluster key, so there is something to project onto.
+        projectablePositions(c).nonEmpty
       case _ => false
     }
     satisfiesAfterProjection || keysSatisfy(required)
@@ -1205,12 +1216,6 @@ case class KeyedPartitioning(
   override def createShuffleSpec(distribution: ClusteredDistribution): KeyedShuffleSpec = {
     val result = KeyedShuffleSpec(this, distribution)
     if (SQLConf.get.v2BucketingAllowKeysSubsetOfPartitionKeys) {
-      // A position that maps to a cluster key but does not cover it, e.g. a bucket of a collated
-      // column, cannot keep rows sharing that key together, so it is not projected onto either.
-      val covering = positionsCoveringClusterKeys(distribution)
-      val joinKeyPositions = result.keyPositions.zipWithIndex.collect {
-        case (positions, i) if positions.nonEmpty && covering(i) => i
-      }
       // A marked claim is never projected. The claim says the undeclared rows sit at
       // `hash(key) % numPartitions` over *these* keys in *this* order, and both halves of the
       // projection below can break it: narrowing loses co-location, and `toGrouped` sorts it,
@@ -1229,6 +1234,9 @@ case class KeyedPartitioning(
       if (mayContainUnknownPartitionKeys) {
         return result
       }
+      // A position that maps to a cluster key but does not cover it, e.g. a bucket of a collated
+      // column, cannot keep rows sharing that key together, so it is not projected onto either.
+      val joinKeyPositions = projectablePositions(distribution).toSeq
       // No position covers a cluster key, so there is nothing to project onto. Projecting onto
       // none would coalesce every partition into one, which is never the answer, and it is the
       // same refusal `EnsureRequirements.resolveKeyedPartitioning` makes for its own caller.
@@ -1331,50 +1339,60 @@ object KeyedPartitioning {
   }
 
   /**
-   * Whether the reference `ref` of a partition expression covers a cluster key of `required`, so
-   * that a function of it keeps the rows sharing that key on one partition: `ref` is a cluster
-   * key, and values that its type deems equal are stored alike.
+   * Whether the reference `ref` of the partition expression `e` covers a cluster key of
+   * `required`, so that `e` keeps the rows sharing that key on one partition: `ref` is a cluster
+   * key, and what `e` reads of it stores equal values alike.
    *
    * Rows that share a cluster key have equal values of it, while a function of the key, such as a
    * connector's transform, computes from the value as stored. The two differ for a string of a
    * non-binary collation, whose equal values 'A' and 'a' under `UTF8_LCASE` have different bytes
    * (`UnsafeRowUtils.isBinaryStable`), and for a `FLOAT` or `DOUBLE`, whose equal values `0.0` and
-   * `-0.0`, or two NaNs, have different bits. An aggregate normalizes a floating point key, but
-   * under the column's own exprId, so its clustering still names the column. A `bucket` over the
-   * bytes, or a transform of the bits, then splits equal values, so such a reference covers no
-   * cluster key, whoever built the expression: a scan, or a broadcast hash join that reports the
-   * streamed side's layout over the build side's key, e.g. over `c.s COLLATE UTF8_BINARY`
-   * (SPARK-62150).
+   * `-0.0`, or two NaNs, have different bits (`NormalizeFloatingNumbers.needNormalize`). An
+   * aggregate normalizes a floating point key, but under the column's own exprId, so its
+   * clustering still names the column. A `bucket` over the bytes, or a transform of the bits,
+   * then splits equal values, so such a reference covers no cluster key, whoever built the
+   * expression: a scan, or a broadcast hash join that reports the streamed side's layout over the
+   * build side's key, e.g. over `c.s COLLATE UTF8_BINARY` (SPARK-62150). This also holds for a
+   * join: one built from an `IN` or `EXISTS` subquery compares a collated column itself, since it
+   * is planned after `RewriteCollationJoin`, and is clustered on it.
    *
-   * An expression that is itself a cluster key is not asked about, so a column of any type as a
-   * partition key of its own still covers it: partition keys are compared under their type's
-   * equality, which groups equal values together. Spark cannot tell whether a transform respects
-   * the equality, so this holds for every transform. It reads the reference's whole type, so a
-   * transform of a stable field of a struct that also holds such a value is refused too.
-   *
-   * This also holds for a join: one built from an `IN` or `EXISTS` subquery compares a collated
-   * column itself, since it is planned after `RewriteCollationJoin`, and is clustered on it.
+   * What `e` reads of `ref` is each column or field of it that `e` reads (`readPaths`), so a
+   * transform of a stable field of a struct covers the struct, even if another field of it is
+   * collated or floating point. A column or a field of one as a partition key of its own reads
+   * nothing through a function, so it covers its column whatever its type: partition keys are
+   * compared under their type's equality, which groups equal values together, and equal structs
+   * have equal fields. An expression that is itself a cluster key is not asked about. Spark cannot
+   * tell whether a transform respects the equality, so this holds for every transform.
    */
-  private[physical] def coversKey(required: ClusteredDistribution)(ref: Expression): Boolean =
-    required.isClusterKey(ref) && equalValuesStoredAlike(ref.dataType)
+  private[physical] def coversKey(required: ClusteredDistribution, e: Expression)(
+      ref: Expression): Boolean =
+    required.isClusterKey(ref) && (isReference(e) || readPaths(e).forall { path =>
+      !path.references.exists(_.semanticEquals(ref)) || equalValuesStoredAlike(path.dataType)
+    })
 
-  /** Whether values that `dataType` deems equal have the same bytes, see `coversKey`. */
+  /**
+   * Whether values that `dataType` deems equal have the same bytes, see `coversKey`. A map's keys
+   * are not asked about, as `NormalizeFloatingNumbers.needNormalize` does not, since a map is never
+   * a cluster key.
+   */
   private def equalValuesStoredAlike(dataType: DataType): Boolean =
-    UnsafeRowUtils.isBinaryStable(dataType) && !dataType.existsRecursively {
-      case FloatType | DoubleType => true
-      case _ => false
-    }
+    UnsafeRowUtils.isBinaryStable(dataType) && !NormalizeFloatingNumbers.needNormalize(dataType)
+
+  /** A column, or a field of one, as `supportsExpressions` admits a partition key's argument. */
+  @tailrec
+  private def isReference(e: Expression): Boolean = e match {
+    case _: Attribute => true
+    case g: GetStructField => isReference(g.child)
+    case _ => false
+  }
+
+  /** The columns and fields `e` reads: each outermost reference (`isReference`) in it. */
+  private def readPaths(e: Expression): Seq[Expression] =
+    if (isReference(e)) Seq(e) else e.children.flatMap(readPaths)
 
   def supportsExpressions(expressions: Seq[Expression]): Boolean = {
     def isSupportedTransform(transform: TransformExpression): Boolean = {
       transform.children.size == 1 && isReference(transform.children.head)
-    }
-
-    @tailrec
-    def isReference(e: Expression): Boolean = e match {
-      case _: Attribute => true
-      case g: GetStructField => isReference(g.child)
-      case _ => false
     }
 
     expressions.forall {

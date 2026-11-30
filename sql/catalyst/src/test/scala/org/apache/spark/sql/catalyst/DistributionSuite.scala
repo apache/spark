@@ -21,7 +21,7 @@ import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Cast, CollationAwareMurmur3Hash, Expression, Literal, Pmod, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Cast, CollationAwareMurmur3Hash, Expression, GetStructField, Literal, Pmod, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
@@ -520,13 +520,35 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
       KeyedPartitioning(Seq(id, transformOf(s)), Seq(InternalRow(1, 1), InternalRow(1, 2)))
     val onBoth = ClusteredDistribution(Seq(id, s))
     assert(mixed.positionsCoveringClusterKeys(onBoth) == Set(0))
-    checkSatisfied(mixed, onBoth, false)
-    assert(!mixed.keysMaySatisfy(onBoth))
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false") {
+      checkSatisfied(mixed, onBoth, false)
+      assert(!mixed.keysMaySatisfy(onBoth))
+    }
     withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
       // Grouped on `id` alone, which needs the conf, the two partitions of `id` 1 merge.
       checkSatisfied(mixed, onBoth, false)
       assert(mixed.keysMaySatisfy(onBoth))
     }
+
+    // A field of a struct as a key of its own covers the struct, whatever the field's type or the
+    // other fields' types: equal structs have equal fields, and partition keys are compared under
+    // their type's equality. A transform of a field covers the struct only if that field stores
+    // equal values alike, whatever the other fields hold; one of the whole struct does not.
+    val struct = AttributeReference("st", StructType(Seq(StructField("a", IntegerType),
+      StructField("d", DoubleType), StructField("s", lcase))))()
+    val onStruct = ClusteredDistribution(Seq(struct))
+    Seq(
+      GetStructField(struct, 0) -> Seq(InternalRow(1), InternalRow(2)),
+      GetStructField(struct, 1) -> Seq(InternalRow(0.5), InternalRow(1.5)),
+      GetStructField(struct, 2) ->
+        Seq(InternalRow(UTF8String.fromString("a")), InternalRow(UTF8String.fromString("b")))
+    ).foreach { case (field, keys) =>
+      checkSatisfied(KeyedPartitioning(Seq(field), keys), onStruct, true)
+    }
+    checkSatisfied(transformedBy(GetStructField(struct, 0)), onStruct, true)
+    checkSatisfied(transformedBy(GetStructField(struct, 1)), onStruct, false)
+    checkSatisfied(transformedBy(GetStructField(struct, 2)), onStruct, false)
+    checkSatisfied(transformedBy(struct), onStruct, false)
   }
 
   test("SPARK-56877: fromPartitionings reuses already-consistent nested collections") {

@@ -21,19 +21,21 @@ import org.apache.spark.sql.types.{DataType, DoubleType, IntegerType}
 
 /**
  * A partition transform that keys a `DOUBLE` on its sign bit: 1 where the bit is set, as for
- * `-1.0` and `-0.0`, and 0 otherwise. So it maps `0.0` and `-0.0`, which are equal, to different
- * keys, as a transform that reads the bits of a floating point value can.
+ * `-1.0` and `-0.0`, 0 otherwise, and NULL for NULL. So it maps `0.0` and `-0.0`, which are equal,
+ * to different keys, as a transform that reads the bits of a floating point value can.
  *
  * A [[SimpleFunction]], and it lives in catalyst's test sources, like [[FlipLowBitFunction]], so
  * that `InMemoryBaseTable` can compute its partition keys by calling `produceResult` here.
  */
-object SignBitFunction extends SimpleFunction with ScalarFunction[Int] {
+object SignBitFunction extends SimpleFunction with ScalarFunction[Integer] {
   override def inputTypes(): Array[DataType] = Array(DoubleType)
   override def resultType(): DataType = IntegerType
   override def name(): String = "sign_bit"
   override def canonicalName(): String = name()
   override def description(): String = name()
   override def toString: String = name()
-  override def produceResult(input: InternalRow): Int =
-    if (java.lang.Double.doubleToRawLongBits(input.getDouble(0)) < 0) 1 else 0
+  override def produceResult(input: InternalRow): Integer =
+    if (input.isNullAt(0)) null
+    else if (java.lang.Double.doubleToRawLongBits(input.getDouble(0)) < 0) 1
+    else 0
 }

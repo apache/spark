@@ -1215,7 +1215,14 @@ case class EnsureRequirements(
         // what the join will see and claiming the sorted one would be a lie. This is the whole
         // reason the two cases are told apart here rather than always grouping.
         val grouped = if (partitioning.isGrouped) partitioning else partitioning.toGrouped
-        Some(grouped.createShuffleSpec(distribution))
+        val spec = grouped.createShuffleSpec(distribution)
+        // The spec pairs the sides on the layout it reports, which a projection can narrow below
+        // what the requirement was asked of: it drops a function of a cluster key that does not
+        // cover the key (`KeyedPartitioning.coversKey`), e.g. a bucket of a collated column, whose
+        // reference the requirement still counted. So ask the requirement of that layout too, as
+        // `KeyedShuffleSpec.canCreatePartitioning` does.
+        Option.when(spec.joinKeyPositions.isEmpty ||
+          spec.partitioning.meetsCoPartitionKeyRequirement(distribution))(spec)
       } else {
         None
       }
