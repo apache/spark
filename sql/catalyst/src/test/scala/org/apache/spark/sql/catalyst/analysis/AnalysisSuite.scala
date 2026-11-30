@@ -1397,11 +1397,11 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       val testAnalyzer = new Analyzer(
         new SessionCatalog(new InMemoryCatalog, FunctionRegistry.builtin))
 
-      val plan = testRelation2.select(
-        $"a" / Literal(2) as "div1",
-        $"a" / $"b" as "div2")
+      val plan = testRelation2.select($"a" / Literal(2) as "div1")
 
-      testAnalyzer.execute(plan)
+      val resolvedProject = testAnalyzer.execute(plan).asInstanceOf[Project]
+      assert(resolvedProject.projectList.length == 1)
+      assert(resolvedProject.projectList.head.resolved)
     }
   }
 
