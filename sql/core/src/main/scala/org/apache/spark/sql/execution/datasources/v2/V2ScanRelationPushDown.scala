@@ -1343,7 +1343,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         if (needsAdjustment) {
           Some(condition)
         } else {
-          removeFullyPushedConjuncts(condition, ExpressionSet(sHolder.pushedFilterExpressions))
+          removeFullyPushedFilters(condition, ExpressionSet(sHolder.pushedFilterExpressions))
         }
       }.filter { condition =>
         // Fall back if pushdown rewrote predicates or another rule changed residual filters.
@@ -1362,12 +1362,12 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   // Remove only AND conjuncts; matching predicates inside OR must remain intact.
-  private def removeFullyPushedConjuncts(
+  private def removeFullyPushedFilters(
       condition: Expression,
       pushedFilters: ExpressionSet): Option[Expression] = condition match {
     case And(left, right) =>
-      val remainingLeft = removeFullyPushedConjuncts(left, pushedFilters)
-      val remainingRight = removeFullyPushedConjuncts(right, pushedFilters)
+      val remainingLeft = removeFullyPushedFilters(left, pushedFilters)
+      val remainingRight = removeFullyPushedFilters(right, pushedFilters)
       (remainingLeft, remainingRight) match {
         case (Some(l), Some(r)) => Some(And(l, r))
         case _ => remainingLeft.orElse(remainingRight)
