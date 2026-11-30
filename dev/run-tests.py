@@ -116,16 +116,6 @@ def run_python_style_checks():
     run_cmd([os.path.join(SPARK_HOME, "dev", "lint-python")])
 
 
-def run_sparkr_style_checks():
-    if which("R"):
-        # R style check should be executed after `install-dev.sh`.
-        # Since warnings about `no visible global function definition` appear
-        # without the installation. SEE ALSO: SPARK-9121.
-        run_cmd([os.path.join(SPARK_HOME, "dev", "lint-r")])
-    else:
-        print("Ignoring SparkR style check as R was not found in PATH")
-
-
 def exec_maven(mvn_args=()):
     """Will call Maven in the current directory with the list of mvn_args passed
     in and returns the subprocess for any further processing"""
@@ -395,13 +385,6 @@ def run_shell_script_tests(
             run_cmd(command)
 
 
-def run_sparkr_tests():
-    if which("R"):
-        run_cmd([os.path.join(SPARK_HOME, "R", "run-tests.sh")])
-    else:
-        print("Ignoring SparkR tests as R was not found in PATH")
-
-
 def parse_opts():
     parser = ArgumentParser(prog="run-tests")
     parser.add_argument(
@@ -479,15 +462,6 @@ def main():
 
     should_only_test_modules = opts.modules is not None
     test_modules = opts.modules or []
-
-    if not should_only_test_modules or modules.sparkr in test_modules:
-        # If tests modules are specified, we will not run R linter.
-        # SparkR needs the manual SparkR installation.
-        if which("R"):
-            with titled_block("Installing SparkR"):
-                run_cmd([os.path.join(SPARK_HOME, "R", "install-dev.sh")])
-        else:
-            print("Cannot install SparkR as R was not found in PATH")
 
     build_tool = "sbt"
     scala_version = os.environ.get("SCALA_PROFILE")
@@ -604,11 +578,6 @@ def main():
         ):
             with titled_block("Running Python style checks"):
                 run_python_style_checks()
-        if not changed_files or any(
-            f.endswith(".R") or f.endswith("lint-r") or f.endswith(".lintr") for f in changed_files
-        ):
-            with titled_block("Running R style checks"):
-                run_sparkr_style_checks()
 
     run_shell_script_tests(
         test_modules,
@@ -667,9 +636,6 @@ def main():
         if os.environ.get("SKIP_PACKAGING", "false") != "true":
             with titled_block("Running PySpark packaging tests"):
                 run_python_packaging_tests()
-    if any(m.should_run_r_tests for m in test_modules) and not os.environ.get("SKIP_R"):
-        with titled_block("Running SparkR tests"):
-            run_sparkr_tests()
 
 
 def _test():
