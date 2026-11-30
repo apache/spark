@@ -33,7 +33,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2CommandExec
-import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.exchange.{PipelinedShuffleResultExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.SQL_EVENT_TRUNCATE_LENGTH
@@ -92,15 +92,6 @@ object SQLExecution extends Logging {
     executionIdToQueryExecution.get(executionId)
   }
 
-  /** Publish the physical plan selected at job submission, scoped to this SQL execution ID. */
-  private[execution] def updatePhysicalPlan(id: Long, qe: QueryExecution): Unit = {
-    executionIdToQueryExecution.put(id, qe)
-    val session = qe.sparkSession
-    session.sparkContext.listenerBus.post(ui.SparkListenerSQLAdaptiveExecutionUpdate(
-      id, planDescription(qe, session.sessionState.conf.uiExplainMode),
-      SparkPlanInfo.fromSparkPlan(qe.executedPlan)))
-  }
-
   private val testing = sys.props.contains(IS_TESTING.key)
 
   private[sql] def executionIdJobTag(session: SparkSession, id: Long) =
@@ -143,21 +134,28 @@ object SQLExecution extends Logging {
   private[execution] def cleanupShuffleDependencies(
       queryExecution: QueryExecution,
       executionId: Long): Unit = {
+    cleanupShuffleDependencies(queryExecution, executionId, None)
+  }
+
+  private def cleanupShuffleDependencies(
+      queryExecution: QueryExecution,
+      executionId: Long,
+      distributedActionPlan: Option[SparkPlan]): Unit = {
     val sc = queryExecution.sparkSession.sparkContext
     try {
-      val plan = queryExecution.executedPlan
-      if (plan.getTagValue(DistributedPipelinedShuffle.ownsShuffles).isDefined) {
-        DistributedPipelinedShuffle.cleanup(plan)
-        return
-      }
-      if (queryExecution.shuffleCleanupMode == DoNotCleanup) return
-      val shuffleIds = plan match {
-        case command: V2CommandExec =>
-          command.children.flatMap(extractShuffleIds)
-        case dataWritingCommand: DataWritingCommandExec =>
-          extractShuffleIds(dataWritingCommand.child)
-        case plan =>
-          extractShuffleIds(plan)
+      val shuffleIds = distributedActionPlan match {
+        // The result node already cleaned its pipelined dependencies in collectWithPlan.
+        case Some(selected) => selected.collect {
+          case s: ShuffleExchangeExec if !s.pipelined => s.initializedShuffleId
+        }.flatten
+        case None => queryExecution.executedPlan match {
+          case command: V2CommandExec =>
+            command.children.flatMap(extractShuffleIds)
+          case dataWritingCommand: DataWritingCommandExec =>
+            extractShuffleIds(dataWritingCommand.child)
+          case plan =>
+            extractShuffleIds(plan)
+        }
       }
       shuffleIds.foreach { shuffleId =>
         queryExecution.shuffleCleanupMode match {
@@ -281,7 +279,8 @@ object SQLExecution extends Logging {
         sparkSession.artifactManager.withResources {
           withSessionTagsApplied(sparkSession) {
             var ex: Option[Throwable] = None
-            var isExecutedPlanAvailable = false
+            var plan: SparkPlan = null
+            var listenerPlan = Option.empty[(PipelinedShuffleResultExec, SparkPlan)]
             val startTime = System.nanoTime()
             val startEvent = SparkListenerSQLExecutionStart(
               executionId = executionId,
@@ -302,30 +301,38 @@ object SQLExecution extends Logging {
                   sc.listenerBus.post(startEvent)
                   throw e
                 case Right(f) =>
-                  val planDesc = planDescription(
-                    queryExecution, sparkSession.sessionState.conf.uiExplainMode)
-                  val planInfo = try {
-                    val plan = queryExecution.executedPlan
-                    isExecutedPlanAvailable = true
-                    SparkPlanInfo.fromSparkPlan(plan)
+                  plan = try {
+                    queryExecution.executedPlan
                   } catch {
                     case NonFatal(e) =>
-                      logDebug("Failed to generate SparkPlanInfo", e)
-                      // If the queryExecution already failed before this, we are not able to
-                      // generate the the plan info, so we use and empty graphviz node to make the
-                      // UI happy
-                      SparkPlanInfo.EMPTY
+                      logDebug("Failed to obtain executed plan for SQL start event", e)
+                      null
                   }
-                  sc.listenerBus.post(
-                    startEvent.copy(physicalPlanDescription = planDesc, sparkPlanInfo = planInfo))
-                  f()
+                  def runAction(): T = {
+                    val planDesc = planDescription(
+                      queryExecution, sparkSession.sessionState.conf.uiExplainMode)
+                    val planInfo = if (plan == null) SparkPlanInfo.EMPTY else {
+                      try SparkPlanInfo.fromSparkPlan(plan) catch {
+                        case NonFatal(e) =>
+                          logDebug("Failed to generate SparkPlanInfo", e)
+                          SparkPlanInfo.EMPTY
+                      }
+                    }
+                    sc.listenerBus.post(startEvent.copy(
+                      physicalPlanDescription = planDesc, sparkPlanInfo = planInfo))
+                    f()
+                  }
+                  plan match {
+                    case p: PipelinedShuffleResultExec =>
+                      p.withAction(selected => listenerPlan = Some((p, selected)))(runAction())
+                    case _ => runAction()
+                  }
               }
             } catch {
               case e: Throwable =>
                 ex = Some(e)
                 throw e
             } finally {
-              val executedQuery = getQueryExecution(executionId)
               // `SparkContext.stop()` nulls `dagScheduler` before it stops the listener bus, so the
               // end event may still be posted after the scheduler is unavailable. Keep observation
               // completion in a `finally` so an error in this block never leaves a waiter hung.
@@ -349,9 +356,8 @@ object SQLExecution extends Logging {
                       e.getClass.getName
                   }
                 }
-                if (isExecutedPlanAvailable) {
-                  cleanupShuffleDependencies(executedQuery, executionId)
-                  Utils.tryLogNonFatalError { executedQuery.recordMetricScopes() }
+                if (queryExecution.shuffleCleanupMode != DoNotCleanup && plan != null) {
+                  cleanupShuffleDependencies(queryExecution, executionId, listenerPlan.map(_._2))
                 }
                 val event = SparkListenerSQLExecutionEnd(
                   executionId,
@@ -366,7 +372,8 @@ object SQLExecution extends Logging {
                 // `QueryExecutionListener` can track more cases.
                 event.executionName = name
                 event.duration = endTime - startTime
-                event.qe = executedQuery
+                event.pipelinedPlan = listenerPlan
+                event.qe = queryExecution
                 event.executionFailure = ex
                 // Snapshot the `@volatile` `dagScheduler` once and share it across both reads
                 // below; it is null once `SparkContext.stop()` has run.
@@ -389,7 +396,7 @@ object SQLExecution extends Logging {
                 // Complete the observation whatever the block above threw, so an `Observation.get`
                 // waiter is never left hung. `promise.tryComplete` is idempotent.
                 try {
-                  sparkSession.observationManager.tryComplete(executedQuery)
+                  sparkSession.observationManager.tryComplete(queryExecution)
                 } catch {
                   case NonFatal(e) =>
                     logWarning(log"Failed to complete observations for execution " +

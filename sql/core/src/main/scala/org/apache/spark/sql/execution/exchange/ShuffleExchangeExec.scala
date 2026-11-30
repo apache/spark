@@ -259,7 +259,7 @@ case class ShuffleExchangeExec(
 
   // Cleanup after a failed prefix must not construct dependencies or start broadcast jobs.
   @transient @volatile private var allocatedShuffleId: Option[Int] = None
-  private[exchange] def initializedShuffleId: Option[Int] = allocatedShuffleId
+  private[execution] def initializedShuffleId: Option[Int] = allocatedShuffleId
 
   /**
    * A [[ShuffleDependency]] that will partition rows of its child based on

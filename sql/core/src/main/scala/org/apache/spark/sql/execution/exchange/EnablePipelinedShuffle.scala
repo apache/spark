@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.exchange
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 import scala.annotation.tailrec
 
 import org.apache.spark.SparkEnv
@@ -31,10 +33,9 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
-import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand
-import org.apache.spark.sql.execution.datasources.WriteFilesExec
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.util.Utils
 
 /**
  * Opt-in (SPARK-57399). Rewrites EVERY [[ShuffleExchangeExec]] in a
@@ -167,55 +168,59 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
 private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
   val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
 
-  val ownsShuffles = TreeNodeTag[Unit]("ownsDistributedPipelinedShuffles")
+  private val aqeWarned = new AtomicBoolean(false)
 
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) return plan
-    val input = plan match {
-      // A V1 file write drains its child when it writes. Inspect the child for exchanges and
-      // keep the command as the execution root. Other DataWritingCommands decide how much of
-      // their input to consume, so leave them behind the command guard below.
-      case DataWritingCommandExec(_: InsertIntoHadoopFsRelationCommand, child) => child
-      case other => other
-    }
-    if (input.exists(_.logicalLink.exists(p => p.isStreaming || p.isInstanceOf[Command]))) {
-      return plan
-    }
+    if (plan.exists(p => p.isInstanceOf[DataWritingCommandExec] ||
+        p.logicalLink.exists(l => l.isStreaming || l.isInstanceOf[Command]))) return plan
 
     if (conf.adaptiveExecutionEnabled) {
-      logWarning(log"Skipping distributed pipelined shuffle for this batch query. " +
-        log"${MDC(CONFIG, SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key)} is enabled, " +
-        log"but it requires ${MDC(CONFIG2, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key)}=false.")
+      if (aqeWarned.compareAndSet(false, true)) {
+        logWarning(log"Skipping distributed pipelined shuffle for this batch query. " +
+          log"${MDC(CONFIG, SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key)} is enabled, " +
+          log"but it requires ${MDC(CONFIG2, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key)}=false.")
+      }
       return plan
     }
-    if (conf.localPipelinedShuffleEnabled && plan.session.sparkContext.isLocal) return plan
+    if (conf.localPipelinedShuffleEnabled && plan.session.sparkContext.isLocal) {
+      logDebug("Skipping distributed pipelined shuffle: local pipelined shuffle takes precedence.")
+      return plan
+    }
 
     // Subqueries and reused exchanges can introduce another reader outside the unary chain.
-    if (input.exists(p => p.subqueries.nonEmpty || p.isInstanceOf[ReusedExchangeExec])) return plan
+    if (plan.exists(p => p.subqueries.nonEmpty || p.isInstanceOf[ReusedExchangeExec])) return plan
 
-    val isResult = input eq plan
-    val consumer = consumerInput(input, collectTopK = isResult)
+    val consumer = consumerInput(plan)
     val group = singleSourceGroup(consumer)
     if (group.isEmpty) return plan
-    group.foreach(s => s.setTagValue(candidate, s.id))
     val sc = plan.session.sparkContext
-    if (sc.isLocal || sc.cleaner.isEmpty || sc.conf.get(config.SPECULATION_ENABLED) ||
-        sc.conf.get(config.DYN_ALLOCATION_ENABLED) ||
-        !sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED) ||
-        !SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager]) return plan
+    val reason = if (sc.isLocal) {
+      Some("local SparkContext")
+    } else if (sc.cleaner.isEmpty) {
+      Some("context cleaner disabled")
+    } else if (sc.conf.get(config.SPECULATION_ENABLED)) {
+      Some("speculation enabled")
+    } else if (sc.conf.get(config.DYN_ALLOCATION_ENABLED)) {
+      Some("dynamic allocation enabled")
+    } else if (!sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)) {
+      Some("pipelined group slot check disabled")
+    } else if (!SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager]) {
+      Some("incremental shuffle manager does not support distributed pipelining")
+    } else {
+      None
+    }
+    if (reason.isDefined) {
+      logDebug(s"Skipping distributed pipelined shuffle: ${reason.get}")
+      return plan
+    }
     val readers = group.map(_.outputPartitioning.numPartitions)
     val fits = stageWidth(group.head.child).exists { source =>
       PipelinedShuffleEligibility.fitsCapacity(plan, source +: readers)
     }
     if (!fits) return plan
-    val ids = group.iterator.map(_.id).toSet
-    if (isResult) {
-      PipelinedShuffleResultExec(input, ids)
-    } else {
-      val write = plan.withNewChildren(Seq(pipeline(input, ids).clone()))
-      write.setTagValue(ownsShuffles, ())
-      write
-    }
+    group.foreach(s => s.setTagValue(candidate, s.id))
+    PipelinedShuffleResultExec(plan, group.iterator.map(_.id).toSet)
   }
 
   // These unary operators preserve the task-to-partition mapping and consuming all output drains
@@ -247,12 +252,11 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
     }
   }
 
-  private def consumerInput(plan: SparkPlan, collectTopK: Boolean): SparkPlan = plan match {
+  private def consumerInput(plan: SparkPlan): SparkPlan = plan match {
     // Only the root uses TakeOrderedAndProjectExec.executeCollect. With ordered input it
     // takes at most K rows per partition, and nested Top-K can introduce another shuffle.
-    case k: TakeOrderedAndProjectExec if collectTopK && k.limit > 0 &&
+    case k: TakeOrderedAndProjectExec if k.limit > 0 &&
         !SortOrder.orderingSatisfies(k.child.outputOrdering, k.sortOrder) => k.child
-    case w: WriteFilesExec => w.child
     case other => other
   }
 
@@ -263,7 +267,7 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
     plan.session.sparkContext.cleaner.foreach { cleaner =>
       plan.foreach {
         case s: ShuffleExchangeExec =>
-          s.initializedShuffleId.foreach(cleaner.doCleanupShuffle(_, blocking = true))
+          s.initializedShuffleId.foreach(cleaner.doCleanupShuffle(_, blocking = Utils.isTesting))
         case _ =>
       }
     }
