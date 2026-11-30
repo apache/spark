@@ -775,7 +775,20 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       condition = Some(rtWithWatermark === rbWithWatermark))
     val shiftedBesideRename = Alias(forward(rtWithWatermark, 10), "rc")()
     val shiftedFromSecond = Alias(forward(rbWithWatermark, 10), "rc")()
-    Seq(
+    val shiftedInAggregate = Alias(forward(rtWithWatermark, 10), "rc")()
+    // Nodes that keep the values and expression IDs of their child's columns.
+    val passThrough = Seq(
+      "a Repartition" -> Repartition(4, shuffle = true, forwardShift._2),
+      "a RepartitionByExpression" ->
+        RepartitionByExpression(Seq(rightKey), forwardShift._2, Some(4)),
+      "a ResolvedHint" -> ResolvedHint(forwardShift._2),
+      "a CollectMetrics" -> CollectMetrics(
+        "m", Seq(Alias(Count(Literal(1)).toAggregateExpression(), "c")()), forwardShift._2, 0L),
+      "a Deduplicate" -> Deduplicate(Seq(rightKey, rtWithWatermark), forwardShift._2)
+    ).map { case (node, right) =>
+      (s"a forward shift below $node", right, forwardShift._3, true)
+    }
+    (passThrough ++ Seq(
       ("a forward shift, then a rename of rt",
         Project(Seq(rightKey, rtime, forwardShift._3), forwardShift._2), forwardShift._3, true),
       ("a forward shift and a rename of rt in one projection",
@@ -790,11 +803,17 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         new TestStreamingRelation(Seq(rightKey, rtWithWatermark, rwWithWatermark)),
         GetStructField(rwWithWatermark, 1, Some("end")), true),
       ("the second event time of an inner join", innerJoin, rbWithWatermark, true),
+      ("a forward shift in an Aggregate", Aggregate(Seq(rightKey, rtWithWatermark),
+        Seq(rightKey, rtWithWatermark, shiftedInAggregate), rightInput),
+        shiftedInAggregate.toAttribute, true),
+      // An Expand can give a column other values per row under the same expression ID.
+      ("a forward shift below an Expand", Expand(Seq(forwardShift._2.output),
+        forwardShift._2.output, forwardShift._2), forwardShift._3, false),
       ("a forward shift of a watermarked column that is not the first",
         Project(Seq(rightKey, rtWithWatermark, rbWithWatermark, shiftedFromSecond),
           new TestStreamingRelation(Seq(rightKey, rtWithWatermark, rbWithWatermark))),
         shiftedFromSecond.toAttribute, false)
-    ).foreach { case (name, right, key, supported) =>
+    )).foreach { case (name, right, key, supported) =>
       assert(key.resolved, name)
       val plan = new TestStreamingRelation(Seq(leftKey, lt)).join(right, joinType = LeftOuter,
         condition = Some(lt === key))

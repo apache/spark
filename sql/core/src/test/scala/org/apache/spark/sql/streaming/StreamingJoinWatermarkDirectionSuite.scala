@@ -100,6 +100,17 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       CheckNewAnswer((1, 15L, 5L)))
   }
 
+  test("a key computed before a repartition of the right input bounds the left state") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val shifted = right.withColumn("rs", $"rt" + expr("INTERVAL 10 SECONDS")).repartition(4)
+    val joined = left.join(shifted, expr("lk = rk AND lt = rs"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rt".cast("long"))
+    testStream(joined)(
+      AddData(leftInput, (1, 15, 0)),
+      AddData(rightInput, (1, 5, 0)),
+      CheckNewAnswer((1, 15L, 5L)))
+  }
+
   test("a key computed before the right input renames its event time bounds the left state") {
     val (leftInput, rightInput, left, right) = watermarkedInputs()
     val renamed = right.withColumn("rs", $"rt" + expr("INTERVAL 10 SECONDS"))

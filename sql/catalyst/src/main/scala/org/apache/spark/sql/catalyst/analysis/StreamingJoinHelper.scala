@@ -25,7 +25,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LogicalPlan, Project, SubqueryAlias, View}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EventTimeWatermark, Expand, LogicalPlan, Project, UnaryNode}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -190,33 +190,41 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * metadata of the plan it was taken from. A column that the join condition names reaches the
    * join, so any watermarked column of the output counts for it: it is the one late-row filtering
    * compares, or the join fails with MULTIPLE_EVENT_TIME_COLUMNS. A key, or the start of a shift,
-   * can also be a column that the input computes before the join, in a Project reached only
-   * through nodes that keep the values of their child's columns. Its base must be the first
-   * watermarked column of the output, or a column that it renames.
+   * can also be a column that the input computes before the join, in a Project or an Aggregate
+   * below it. Its base must be the first watermarked column of the output, or a column that it
+   * renames. The lookup passes through any other unary node whose child outputs the column, since
+   * a node that changes a column's values gives it a new expression ID, except an Expand, whose
+   * projections can change a column per row under the same ID. It stops at any other node.
    *
    * TODO: The join condition does not name the base of such a computed key, so column pruning can
    *  drop it before the join, which then filters no late rows of that input, as in earlier
    *  versions.
    */
   def isKeyBoundedByWatermark(key: Expression, input: LogicalPlan): Boolean = {
-    // The expression that defines `a` in a Project of `plan`, and the plan it reads.
-    def definition(a: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] =
+    // The expression that defines `a` in a Project or an Aggregate of `plan`, and the plan that
+    // the expression reads.
+    def definition(a: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] = {
+      def aliasChild(namedExpressions: Seq[NamedExpression]): Option[Expression] =
+        namedExpressions.collectFirst { case al: Alias if al.exprId == a.exprId => al.child }
       plan match {
-        case Project(projectList, child) => projectList.collectFirst {
-          case alias: Alias if alias.exprId == a.exprId => (alias.child, child)
-        }.orElse(definition(a, child))
-        case _: Filter | _: EventTimeWatermark | _: SubqueryAlias | _: View =>
-          definition(a, plan.children.head)
+        case Project(projectList, child) if aliasChild(projectList).isDefined =>
+          aliasChild(projectList).map(_ -> child)
+        case aggregate: Aggregate if aliasChild(aggregate.aggregateExpressions).isDefined =>
+          aliasChild(aggregate.aggregateExpressions).map(_ -> aggregate.child)
+        case _: Expand => None
+        case node: UnaryNode if node.child.outputSet.contains(a) => definition(a, node.child)
         case _ => None
       }
+    }
     val watermarked = input.output.filter(_.metadata.contains(delayKey)).map(_.exprId).toSet
     // The first watermarked column of the output and the columns it renames.
-    val firstAndRenamed = input.output.find(_.metadata.contains(delayKey)).toSeq.flatMap { first =>
-      Iterator.iterate(Option[(Expression, LogicalPlan)]((first, input))) {
-        case Some((a: Attribute, plan)) => definition(a, plan)
-        case _ => None
-      }.takeWhile(_.isDefined).flatten.collect { case (a: Attribute, _) => a.exprId }.toSeq
-    }.toSet
+    lazy val firstAndRenamed =
+      input.output.find(_.metadata.contains(delayKey)).toSeq.flatMap { first =>
+        Iterator.iterate(Option[(Expression, LogicalPlan)]((first, input))) {
+          case Some((a: Attribute, plan)) => definition(a, plan)
+          case _ => None
+        }.takeWhile(_.isDefined).flatten.collect { case (a: Attribute, _) => a.exprId }.toSeq
+      }.toSet
     // A fresh copy: queries that start at the same time can check the same analyzed plan.
     def isNotBackward(shift: Expression): Boolean = shift.foldable &&
       (shift.freshCopyIfContainsStatefulExpression().eval() match {
