@@ -129,8 +129,9 @@ if TYPE_CHECKING:
 
 PYSPARK_ROOT = os.path.dirname(pyspark.__file__)
 _OPERATION_ID_METADATA_KEY = "spark-connect-operation-id"
-# Masks map/KeyValue values in logged plans whose key matches the server's default
-# spark.redaction.regex or spark.sql.redaction.options.regex.
+# Masks map/KeyValue values in logged plans. Copy of the default spark.redaction.regex and
+# spark.sql.redaction.options.regex: the client has no JVM, and reading the server config
+# would need an RPC inside logging.
 _REDACTION_PATTERN = re.compile(
     r'(key: "[^"]*(?i:secret|password|token|access[.]?key|credential|url)[^"]*" value: )'
     r'"(?:[^"\\]|\\.)*"'
