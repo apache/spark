@@ -98,13 +98,12 @@ class DetermineModulesToTestTests(unittest.TestCase):
             "pyspark-structured-streaming-connect",
             "pyspark-testing",
             "repl",
-            "sparkr",
             "sql",
             "sql-kafka-0-10",
         }
         for changed, deduplicated in (
             ([modules.sql], True),
-            ([modules.sparkr, modules.sql], False),
+            ([modules.repl, modules.sql], False),
         ):
             with self.subTest(changed=changed, deduplicated=deduplicated):
                 result = determine_modules_to_test(changed, deduplicated=deduplicated)
@@ -146,7 +145,6 @@ class DetermineModulesToTestTests(unittest.TestCase):
             "pyspark-testing",
             "repl",
             "root",
-            "sparkr",
             "sql",
             "sql-kafka-0-10",
             "streaming",
