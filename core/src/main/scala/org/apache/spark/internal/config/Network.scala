@@ -38,6 +38,7 @@ private[spark] object Network {
   private[spark] val NETWORK_SSL_MAX_ENCRYPTED_BLOCK_SIZE =
     ConfigBuilder("spark.network.ssl.maxEncryptedBlockSize")
       .version("4.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("64k")
 
