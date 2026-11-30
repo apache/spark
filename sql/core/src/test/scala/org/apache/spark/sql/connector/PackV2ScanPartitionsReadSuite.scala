@@ -94,9 +94,11 @@ class PackV2ScanPartitionsReadSuite extends KeyGroupedPartitioningSuiteBase {
     spark.read.format(classOf[SizedPackingRowSource].getName).option("sizes", sizes).load()
 
   test("SPARK-60265: packed readers preserve storage filters and their checked column") {
-    // The storage filter source reports no sizes, so the count cap packs it.
+    // The storage filter source reports no sizes, so the count cap packs it. The checked column
+    // is planned only with whole-stage codegen.
     withSQLConf(enabled -> "true", SQLConf.V2_SCAN_PARTITION_PACKING_MAX_PARTITION_NUM.key -> "2",
         SQLConf.V2_STORAGE_FILTER_PUSHDOWN_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
         SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
         SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1000") {
       withTable("packing_bloom_build") {
@@ -331,6 +333,7 @@ class PackV2ScanPartitionsReadSuite extends KeyGroupedPartitioningSuiteBase {
     for (adaptive <- Seq(false, true); packing <- Seq(false, true);
         (aggregate, expected) <- aggregates) {
       withSQLConf(enabled -> packing.toString,
+          SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "true",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
         val df = sql(s"SELECT name, $aggregate FROM testcat.ns.$items GROUP BY name")
         checkAnswer(df, expected)
@@ -370,7 +373,7 @@ class PackV2ScanPartitionsReadSuite extends KeyGroupedPartitioningSuiteBase {
     // above the aggregate, and the project runs once per input below it. The built-in expression
     // sees the input's partition there, and the UDF that reads the task's sees the packed task.
     val taskPartition = udf(() => TaskContext.getPartitionId()).asNondeterministic()
-    withSQLConf(enabled -> "true") {
+    withSQLConf(enabled -> "true", SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "true") {
       val df = spark.table(s"testcat.ns.$items")
         .select($"name", expr("spark_partition_id()").as("pid"), taskPartition().as("tid"))
         .groupBy("name").agg(expr("collect_set(pid)"), expr("collect_set(tid)"))
@@ -392,7 +395,8 @@ class PackV2ScanPartitionsReadSuite extends KeyGroupedPartitioningSuiteBase {
     sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
       (1 to 6).map(i => s"($i, 1.0, NULL)").mkString(", "))
     for (adaptive <- Seq(false, true)) {
-      withSQLConf(enabled -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+      withSQLConf(enabled -> "true", SQLConf.REPLACE_HASH_WITH_SORT_AGG_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
         // The join keeps the streamed scan's ordering, which the partial sort aggregate above it
         // reads, so the node goes above the aggregate, with the join below it.
         val df = sql(s"SELECT /*+ BROADCAST(p) */ i.name, size(collect_list(i.id)) " +
@@ -421,6 +425,7 @@ class PackV2ScanPartitionsReadSuite extends KeyGroupedPartitioningSuiteBase {
       withSQLConf(enabled -> "true", SQLConf.V2_BUCKETING_ENABLED.key -> "true",
           SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true",
           SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "false",
+          SQLConf.USE_OBJECT_HASH_AGG.key -> "true",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
         // The keyed scan's layout satisfies the sort's ordered distribution, so no range shuffle
         // sits below the sort, and the node goes above it. The scan's ordering satisfies the sort
@@ -461,7 +466,8 @@ class PackV2ScanPartitionsReadSuite extends KeyGroupedPartitioningSuiteBase {
       sql(s"INSERT INTO testcat.ns.$items VALUES ($i, 'n${i % 2}', 1.0, NULL)")
     }
     for (adaptive <- Seq(false, true)) {
-      withSQLConf(enabled -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+      withSQLConf(enabled -> "true", SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
         // The project keeps the sort from being the shuffle's direct child, so only the scan's
         // ordering makes it redundant. Packed first, the node would go below the sort, which
         // would then stay.

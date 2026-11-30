@@ -724,9 +724,10 @@ are, unless `spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum` is set. 
 of the scan's inputs by count into at most that many tasks, which balances input counts, not bytes.
 This applies to any eligible V2 scan with such an input, such as a scan of a Python data source or
 of a connector whose inputs do not implement `HasPartitionStatistics`, but not to file-based V2
-sources. Spark plans the packing for every eligible scan before any input reports a size, so EXPLAIN
-shows its `PackScanPartitions` node, and a local shuffle read over the shuffle reports no keyed
-layout, even when no input gets packed.
+sources. With `spark.python.worker.reuse` set to false, a task that packs the inputs of a Python
+data source keeps a Python worker for each of them until it ends. Spark plans the packing for every
+eligible scan before any input reports a size, so EXPLAIN shows its `PackScanPartitions` node, and a
+local shuffle read over the shuffle reports no keyed layout, even when no input gets packed.
 
 Spark decides the tasks when the shuffle's map stage runs, from the inputs that runtime filtering,
 such as dynamic partition pruning, leaves. An input that runtime filtering emptied joins the task of

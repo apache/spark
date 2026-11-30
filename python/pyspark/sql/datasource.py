@@ -686,6 +686,8 @@ class DataSourceReader(ABC):
         consecutive partitions into at most that many tasks where a shuffle reads them; see
         "DataSource V2 Scan Partition Packing" in the SQL performance tuning guide. Such a task
         calls :meth:`DataSourceReader.read` once for each of its partitions, one after another.
+        With `spark.python.worker.reuse` set to false, it keeps a Python worker for each of its
+        partitions until it ends.
 
         This method is called once during query planning. By default, it returns a
         single partition with the value `InputPartition(None)`. Subclasses can override

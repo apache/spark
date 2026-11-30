@@ -236,6 +236,7 @@ class PackV2ScanPartitionsSuite extends KeyGroupedPartitioningSuiteBase {
     createSplits(splits = 3)
     for (adaptive <- Seq(false, true); packing <- Seq(false, true)) {
       withSQLConf(enabled -> packing.toString,
+          SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "true",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
         val df = spark.table(s"testcat.ns.$items").sortWithinPartitions("name")
           .repartition(3, $"price")

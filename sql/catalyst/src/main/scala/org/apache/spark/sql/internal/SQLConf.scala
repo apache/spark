@@ -3784,8 +3784,10 @@ object SQLConf {
         "many tasks of consecutive inputs, which cannot bound the bytes per task; when unset, " +
         "such a scan's inputs are left as they are, " +
         "except that partitions that runtime filtering emptied still join a neighboring task. " +
-        "Scans of file-based V2 sources are left to the spark.sql.files.* settings. Takes " +
-        s"effect when ${V2_SCAN_PARTITION_PACKING_ENABLED.key} is true.")
+        "With spark.python.worker.reuse set to false, a task that groups the partitions of a " +
+        "Python data source keeps a Python worker for each of them until it ends. Scans of " +
+        "file-based V2 sources are left to the spark.sql.files.* settings. Takes effect when " +
+        s"${V2_SCAN_PARTITION_PACKING_ENABLED.key} is true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
