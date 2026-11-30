@@ -1013,6 +1013,21 @@ public class CollationSupportSuite {
     assertEndsWith("𝔸", "𝔸", UTF8_LCASE, true);
     assertEndsWith("𝔸", "𝔸", UNICODE, true);
     assertEndsWith("𝔸", "𝔸", UNICODE_CI, true);
+    // A final contraction, which ICU's backward search measures too short.
+    assertEndsWith("ich", "ch", "cs", true);
+    assertEndsWith("ich", "ich", "cs", true);
+    assertEndsWith("chchch", "chch", "cs", true);
+    assertEndsWith("ich", "ch", "sk", true);
+    assertEndsWith("dz", "dz", "hu", true);
+    assertEndsWith("dzdzdz", "dzdz", "hu", true);
+    assertEndsWith("chx", "ch", "cs", false);
+    assertEndsWith("xch", "h", "cs", false);
+    // Trailing ignorable characters, overlapping matches and no match.
+    assertEndsWith("ö\u0001", "ö\u0001", UNICODE, true);
+    assertEndsWith("😀😀😀", "😀😀", UNICODE, true);
+    assertEndsWith("dz\u0001", "z", UNICODE, false);
+    assertEndsWith("abc", "\u0001", UNICODE, false);
+    assertEndsWith("abc", "x", UNICODE, false);
   }
 
   /**
@@ -2750,7 +2765,19 @@ public class CollationSupportSuite {
       assertSubstringIndex("AééB", "é", -2, collation, "éB");
       assertSubstringIndex("résumé", "é", -1, collation, "");
       assertSubstringIndex("résumé", "é", -2, collation, "sumé");
+      // Overlapping matches that start with a supplementary character.
+      assertSubstringIndex("😀😀😀", "😀😀", -1, collation, "");
+      assertSubstringIndex("😀😀😀😀", "😀😀", -2, collation, "😀");
+      assertSubstringIndex("😀😀😀😀", "😀😀", -3, collation, "😀😀");
+      // More matches than the initial buffer holds.
+      assertSubstringIndex("x.".repeat(40), ".", -20, collation, "x.".repeat(19));
+      assertSubstringIndex("x.".repeat(50), ".", -40, collation, "x.".repeat(39));
     }
+    // Overlapping matches that start with a contraction.
+    assertSubstringIndex("chchch", "chch", -1, "cs", "");
+    assertSubstringIndex("dzdzdz", "dzdz", -1, "hu", "");
+    assertSubstringIndex("eñchñsi̇ñ", "ch", -1, "cs", "ñsi̇ñ");
+    assertSubstringIndex("dzö", "dz", -1, "hu", "ö");
     // Backward search for a collation-ignorable delimiter, which a forward search never matches.
     assertSubstringIndex("a\u0001b", "\u0001", 1, UNICODE, "a\u0001b");
     assertSubstringIndex("a\u0001b", "\u0001", -1, UNICODE, "a\u0001b");
@@ -4470,7 +4497,16 @@ public class CollationSupportSuite {
       // Adjacent matches of a character with more than one collation element.
       assertStringInstrWithOccurrence("AééB", "é", -1, 2, collation, 2);
       assertStringInstrWithOccurrence("AİİB", "İ", -1, 2, collation, 2);
+      // Overlapping matches that start with a supplementary character.
+      assertStringInstrWithOccurrence("a😀😀😀", "😀😀", -1, 1, collation, 3);
+      assertStringInstrWithOccurrence("😀😀😀😀", "😀😀", -1, 2, collation, 2);
+      assertStringInstrWithOccurrence("😀😀😀😀", "😀😀", -1, 3, collation, 1);
+      // More matches than the initial buffer holds.
+      assertStringInstrWithOccurrence("a.".repeat(40), ".", -1, 20, collation, 42);
     }
+    // Overlapping matches that start with a contraction.
+    assertStringInstrWithOccurrence("chchch", "chch", -1, 1, "cs", 3);
+    assertStringInstrWithOccurrence("dzdzdz", "dzdz", -1, 1, "hu", 3);
     assertStringInstrWithOccurrence("Zürich", "zü", -6, 1, UNICODE_CI, 1);
     // Backward search for a collation-ignorable pattern, which a forward search never matches.
     assertStringInstrWithOccurrence("a\u0001b", "\u0001", 1, 1, UNICODE, 0);

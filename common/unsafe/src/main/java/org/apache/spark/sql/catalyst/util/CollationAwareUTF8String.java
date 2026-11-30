@@ -989,6 +989,8 @@ public class CollationAwareUTF8String {
    * Returns {start, length} of the {@code count}-th match from the right among the matches that
    * start at or before {@code maxStart}, or null if there are fewer. Enumerates the matches of a
    * new StringSearch forwards, since ICU's {@code previous()} can skip or invent matches.
+   * TODO: scan from a window before maxStart that widens until it holds count matches, so the
+   * cost follows the distance to the match rather than maxStart.
    */
   private static int[] findMatchReverse(final StringSearch stringSearch, final long count,
       final int maxStart) {
@@ -998,14 +1000,16 @@ public class CollationAwareUTF8String {
     int[] starts = new int[Math.min(capacity, 16)];
     int[] lengths = new int[starts.length];
     long total = 0;
-    int previous = MATCH_NOT_FOUND;
+    int lastStart = MATCH_NOT_FOUND;
+    int resume = MATCH_NOT_FOUND;
     int index = stringSearch.next();
     while (index != StringSearch.DONE && index <= maxStart) {
       int length = stringSearch.getMatchLength();
-      if (index == previous || length == 0) {
-        // Skip a repeated match (as `findIndex` does) or an empty one, which `next()` would
-        // report again.
-        int resume = index + Math.max(1, length);
+      if (index <= lastStart || length == 0) {
+        // ICU reports a match again when it starts with a supplementary character or a
+        // contraction, so step past it one position at a time to keep overlapping matches.
+        // Empty matches are skipped the same way.
+        resume = Math.max(resume, index) + 1;
         if (resume >= stringSearch.getTarget().getEndIndex()) break;
         stringSearch.setIndex(resume);
       } else {
@@ -1019,8 +1023,8 @@ public class CollationAwareUTF8String {
         starts[slot] = index;
         lengths[slot] = length;
         total++;
+        lastStart = index;
       }
-      previous = index;
       index = stringSearch.next();
     }
     if (total < count) return null;
