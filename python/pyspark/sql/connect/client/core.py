@@ -28,6 +28,7 @@ import logging
 import os
 import pickle
 import platform
+import re
 import sys
 import threading
 import time
@@ -128,6 +129,12 @@ if TYPE_CHECKING:
 
 PYSPARK_ROOT = os.path.dirname(pyspark.__file__)
 _OPERATION_ID_METADATA_KEY = "spark-connect-operation-id"
+# Masks map/KeyValue values in logged plans whose key matches the server's default
+# spark.redaction.regex or spark.sql.redaction.options.regex.
+_REDACTION_PATTERN = re.compile(
+    r'(key: "[^"]*(?i:secret|password|token|access[.]?key|credential|url)[^"]*" value: )'
+    r'"(?:[^"\\]|\\.)*"'
+)
 
 
 @dataclass(frozen=True)
@@ -1344,7 +1351,9 @@ class SparkConnectClient(object):
         try:
             max_level = 8 if truncate else sys.maxsize
             p2 = self._truncate(p, max_level) if truncate else p
-            return text_format.MessageToString(p2, as_one_line=True)
+            return _REDACTION_PATTERN.sub(
+                r'\1"*********(redacted)"', text_format.MessageToString(p2, as_one_line=True)
+            )
         except RecursionError:
             return "<Truncated message due to recursion error>"
         except Exception:
