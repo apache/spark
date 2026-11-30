@@ -17,7 +17,10 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import org.apache.spark.sql.catalyst.analysis.UnresolvedExecuteImmediate
+import org.apache.spark.sql.catalyst.analysis.{
+  PlanWithUnresolvedIdentifier,
+  UnresolvedExecuteImmediate
+}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.plans.logical.{
   Command,
@@ -69,11 +72,12 @@ case class PipeOperator(child: LogicalPlan) extends UnaryNode {
 }
 
 /**
- * Preserves the qualified input row of a SQL pipe SET assignment as metadata output.
+ * Preserves the qualified input row of a SQL pipe SET, EVAL or DROP operator as metadata output.
  *
- * The SET projection replaces assigned columns in its visible output. Keeping the original row as
- * qualified-access-only metadata lets a later `t.a` or `t.*` continue to refer to the input row
- * without changing the SET output schema or unqualified star expansion.
+ * The projection of these operators replaces assigned columns or removes dropped columns in its
+ * visible output. Keeping the original row as qualified-access-only metadata lets a later `t.a`
+ * or `t.*` continue to refer to the input row without changing the operator's output schema or
+ * unqualified star expansion.
  */
 case class PipeSetInput(child: LogicalPlan) extends UnaryNode {
   final override val nodePatterns: Seq[TreePattern] = Seq(PIPE_OPERATOR)
@@ -84,16 +88,26 @@ case class PipeSetInput(child: LogicalPlan) extends UnaryNode {
 
   // A node and its children are immutable, so the retained row is derived once per instance
   // rather than on every lookup, which would re-derive every earlier assignment's row.
+  //
+  // The retained row consists of the visible input row and the rows that earlier pipe operators
+  // retained. Other qualified-access-only attributes, such as the hidden keys of a USING or
+  // NATURAL join, pass through unchanged, so that they keep resolving, expanding and surviving
+  // analysis as they do without this operator. The single-pass resolver can carry such a hidden
+  // key in the output of the join's projection, so it is left out of the visible input row too.
   override lazy val metadataOutput: Seq[Attribute] = {
     val childMetadataOutput = child.metadataOutput
+    val visibleChildOutput = child.output.filter { attribute =>
+      !attribute.qualifiedAccessOnly || attribute.pipeSetRetained
+    }
     val retainedQualifiedOutput = AttributeSeq
       .mergeHiddenAndVisibleOutput(
-        childMetadataOutput.filter(_.qualifiedAccessOnly), child.output)
+        childMetadataOutput.filter(_.pipeSetRetained), visibleChildOutput)
       .filter(_.qualifier.nonEmpty)
       .map(_.markAsQualifiedAccessOnly().markAsPipeSetRetained())
     val retainedQualifiedOutputIds = retainedQualifiedOutput.iterator.map(_.exprId).toSet
     retainedQualifiedOutput ++ childMetadataOutput.filterNot { attribute =>
-      attribute.qualifiedAccessOnly || retainedQualifiedOutputIds.contains(attribute.exprId)
+      attribute.pipeSetRetained ||
+        (!attribute.qualifiedAccessOnly && retainedQualifiedOutputIds.contains(attribute.exprId))
     }
   }
 
@@ -106,8 +120,8 @@ case class PipeSetInput(child: LogicalPlan) extends UnaryNode {
  * composes a DataFrame operation on a SQL relation. References inside the query resolve below
  * this node and still see the retained row; operators above it see only the query's output and
  * the metadata output that the query has once analysis removed the retained rows, as they would
- * after classic `spark.sql` analyzed the query eagerly. A hidden USING join key, for example,
- * stays reachable even though a pipe SET above the join retained it as part of its input row.
+ * after classic `spark.sql` analyzed the query eagerly. A hidden USING join key below a pipe SET,
+ * for example, stays reachable.
  */
 case class PipeSetBoundary(child: LogicalPlan) extends UnaryNode {
   final override val nodePatterns: Seq[TreePattern] = Seq(PIPE_OPERATOR)
@@ -127,8 +141,11 @@ case class PipeSetBoundary(child: LogicalPlan) extends UnaryNode {
 object PipeSetBoundary {
 
   /**
-   * Wraps a parsed SQL query that uses pipe SET in a [[PipeSetBoundary]]. Plans that contain a
-   * command or a statement are left unchanged, because they are executed rather than composed.
+   * Wraps a parsed SQL query that uses pipe SET, EVAL or DROP in a [[PipeSetBoundary]]. Plans
+   * that contain a command or a statement are left unchanged, because they are executed rather
+   * than composed. This includes a statement named by an IDENTIFIER clause, such as
+   * `CREATE VIEW IDENTIFIER(...) AS ...`, which the parser defers building until analysis: its
+   * [[PlanWithUnresolvedIdentifier]] carries the statement's query as a child.
    */
   def wrapQuery(plan: LogicalPlan): LogicalPlan = {
     val usesPipeSet = plan.containsPattern(PIPE_OPERATOR) && plan.exists {
@@ -138,6 +155,7 @@ object PipeSetBoundary {
     val isQuery = !plan.exists {
       case _: Command | _: CTEInChildren | _: ExecutableDuringAnalysis |
           _: UnresolvedExecuteImmediate => true
+      case deferredStatement: PlanWithUnresolvedIdentifier => deferredStatement.children.nonEmpty
       case _ => false
     }
     if (usesPipeSet && isQuery) PipeSetBoundary(plan) else plan
@@ -186,7 +204,12 @@ object EliminateResolvedPipeSetInputs extends Rule[LogicalPlan] {
       case marker @ (_: PipeSetInput | _: PipeSetBoundary) if !onlyResolved || marker.resolved =>
         val child = marker.children.head
         if (onlyResolved) {
+          // `copyTagsFrom` copies nothing into a child that already has tags, such as the
+          // wrapper of a USING join, so forward the Spark Connect plan id explicitly, as
+          // ResolveNaturalAndUsingJoin does for its replacement Project.
           child.copyTagsFrom(marker)
+          marker.getTagValue(LogicalPlan.PLAN_ID_TAG)
+            .foreach(child.setTagValue(LogicalPlan.PLAN_ID_TAG, _))
         }
         child
       case project: Project => withoutRetainedHiddenOutput(project)

@@ -145,11 +145,13 @@ trait RetainsOriginalJoinOutput {
 
   /**
    * Restores the visible output of a [[Join]] at a boundary that discards hidden output. Descend
-   * through operators that preserve their child's output so the [[Project]] is placed directly on
-   * top of the [[Join]], matching fixed-point analysis. A [[SubqueryAlias]] is already a boundary
-   * and restores its child while it is being resolved. An existing [[Project]] is trimmed at the
-   * boundary instead of descending through it because operators below may still reference its
-   * hidden attributes.
+   * through operators that preserve their child's output and reference only columns of the
+   * boundary output, so the [[Project]] is placed directly on top of the [[Join]], matching
+   * fixed-point analysis. At an operator that references other columns the descent stops and the
+   * plan is returned unchanged, because moving the [[Project]] below it would remove columns that
+   * it reads. A [[SubqueryAlias]] is already a boundary and restores its child while it is being
+   * resolved. An existing [[Project]] is trimmed at the boundary instead of descending through it
+   * because operators below may still reference its hidden attributes.
    */
   def retainOriginalJoinOutputAtBoundary(
       plan: LogicalPlan,

@@ -1352,9 +1352,8 @@ class Analyzer(
       plan.resolveOperatorsDownWithPruning(AlwaysProcess.fn, ruleId) {
         case hint: UnresolvedHint => hint
         // Add metadata output to all node types
-        case node if node.children.nonEmpty && node.resolved && hasMetadataCol(node) =>
-          val inputAttrs = AttributeSet(node.children.flatMap(_.output))
-          val metaCols = getMetadataAttributes(node).filterNot(inputAttrs.contains)
+        case node if node.children.nonEmpty && node.resolved =>
+          val metaCols = getMissingMetadataAttributes(node)
           if (metaCols.isEmpty) {
             node
           } else {
@@ -1375,27 +1374,36 @@ class Analyzer(
       }
     }
 
-    private def getMetadataAttributes(plan: LogicalPlan): Seq[Attribute] = {
+    /**
+     * Returns the metadata attributes that `plan` references and its children do not output, in
+     * the order of its expressions. If an attribute is resolved before being labeled as metadata
+     * (i.e. from the originating Dataset), it is matched by expression ID against the children's
+     * metadata output, which yields the first child's attribute.
+     *
+     * This rule visits every node in every analysis, and the attributes of a node can share their
+     * expression IDs with wide metadata output, such as the input row that a pipe SET retained.
+     * So the children's metadata output is indexed by expression ID once per node, and it and
+     * the children's output are only collected when the node references such an attribute.
+     */
+    private def getMissingMetadataAttributes(plan: LogicalPlan): Seq[Attribute] = {
+      lazy val childMetadataAttributesById: util.Map[ExprId, Attribute] = {
+        val childMetadataOutputs = plan.children.map(_.metadataOutput)
+        if (childMetadataOutputs.forall(_.isEmpty)) {
+          util.Collections.emptyMap[ExprId, Attribute]()
+        } else {
+          val attributesById = new util.HashMap[ExprId, Attribute]
+          childMetadataOutputs.foreach(_.foreach { attribute =>
+            attributesById.putIfAbsent(attribute.exprId, attribute)
+          })
+          attributesById
+        }
+      }
+      lazy val inputAttrs = AttributeSet(plan.children.flatMap(_.output))
       plan.expressions.flatMap(_.collect {
         case a: Attribute if a.isMetadataCol => a
-        case a: Attribute
-          if plan.children.exists(c => c.metadataOutput.exists(_.exprId == a.exprId)) =>
-          plan.children.collectFirst {
-            case c if c.metadataOutput.exists(_.exprId == a.exprId) =>
-              c.metadataOutput.find(_.exprId == a.exprId).get
-          }.get
-      })
-    }
-
-    private def hasMetadataCol(plan: LogicalPlan): Boolean = {
-      plan.expressions.exists(_.exists {
-        case a: Attribute =>
-          // If an attribute is resolved before being labeled as metadata
-          // (i.e. from the originating Dataset), we check with expression ID
-          a.isMetadataCol ||
-            plan.children.exists(c => c.metadataOutput.exists(_.exprId == a.exprId))
-        case _ => false
-      })
+        case a: Attribute if childMetadataAttributesById.containsKey(a.exprId) =>
+          childMetadataAttributesById.get(a.exprId)
+      }).filterNot(inputAttrs.contains)
     }
 
     // DELETE, UPDATE and MERGE on a table that supports row-level operations are rewritten into
@@ -1432,7 +1440,9 @@ class Analyzer(
         val uniqueMetadataColumns = if (onlyUniqueAndNecessaryMetadataColumns) {
           val actualRequiredExprIds = new util.HashSet[ExprId](requiredAttrIds.asJava)
           p.projectList.foreach(ne => actualRequiredExprIds.remove(ne.exprId))
-          p.metadataOutput.filter(attr => actualRequiredExprIds.contains(attr.exprId))
+          // Take one column per expression ID: the metadata output of a pipe SET, EVAL or DROP
+          // can list a column both in its retained input row and as a hidden join key.
+          p.metadataOutput.filter(attr => actualRequiredExprIds.remove(attr.exprId))
         } else {
           p.metadataOutput
         }

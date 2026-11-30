@@ -260,6 +260,111 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
         sql("SELECT p.id FROM VALUES (named_struct('id', 7), 1) AS o(p, id) " +
           "JOIN VALUES (1) AS p(id) USING (id)"),
         Row(7))
+
+      // SET, EVAL and DROP above the join do not retain the hidden key as part of their input
+      // row, so the struct field keeps its precedence.
+      Seq("SET z = 1", "EVAL z = 1", "DROP z").foreach { operator =>
+        val query = "VALUES (named_struct('id', 7), 1, 0) AS o(p, id, z) " +
+          s"|> INNER JOIN VALUES (1) AS p(id) USING (id) |> $operator |> SELECT p.id"
+        withClue(s"Query: $query") {
+          checkAnswer(sql(query), Row(7))
+        }
+      }
+    }
+  }
+
+  test("SPARK-59146: hidden join keys below pipe SET or DROP are not retained") {
+    // A qualified star returns the same columns with and without a SET or DROP above the join,
+    // also when a projection re-exposed the hidden key. The single-pass resolver does not support
+    // pipe SELECT or AGGREGATE, so pipe-operators.sql covers COUNT with the fixed-point analyzer.
+    val joins = Seq(
+      "VALUES (1, 10) AS t1(k, v) |> INNER JOIN VALUES (1, 20) AS t2(k, w) USING (k) " +
+        "|> SELECT *, t2.k" -> Row(1, 20, 1),
+      "VALUES (1, 10) AS t1(k, v) |> NATURAL JOIN VALUES (1, 20) AS t2(k, w)" -> Row(1, 20))
+    val operators = Seq("", "|> SET v = 0", "|> DROP v")
+    def qualifiedStarQuery(join: String, operator: String): String =
+      s"$join $operator |> SELECT t2.*"
+    for ((join, _) <- joins; operator <- operators) {
+      val query = qualifiedStarQuery(join, operator)
+      withClue(s"Query: $query") {
+        checkResolverGuard(query)
+      }
+    }
+
+    Seq(false, true).foreach { singlePassEnabled =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassEnabled.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        joins.foreach { case (join, expectedRow) =>
+          val rowsByOperator = operators.map { operator =>
+            val query = qualifiedStarQuery(join, operator)
+            operator -> sql(query).queryExecution.executedPlan.executeCollectPublic().toSeq
+          }
+          withClue(s"Single-pass: $singlePassEnabled, join: $join") {
+            assert(rowsByOperator.map(_._2).distinct === Seq(rowsByOperator.head._2),
+              rowsByOperator)
+            if (!singlePassEnabled) {
+              assert(rowsByOperator.head._2 === Seq(expectedRow))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59146: a hidden USING join key below pipe SET survives analysis") {
+    // A later USING join copies the hidden key into its hidden output, which a DataFrame
+    // operation on the analyzed result still reaches, as without the SET.
+    def selectHiddenKey(operator: String): Either[String, Seq[Row]] = {
+      val query = "FROM VALUES (1, 10) AS o(id, x) JOIN VALUES (1, 20) AS p(id, y) USING (id) " +
+        s"$operator |> JOIN VALUES (1, 30) AS q(id, z) USING (id)"
+      try {
+        Right(sql(query).select("p.id").queryExecution.executedPlan.executeCollectPublic().toSeq)
+      } catch {
+        case e: SparkThrowable => Left(e.getCondition)
+      }
+    }
+    Seq(false, true).foreach { singlePassEnabled =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassEnabled.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        withClue(s"Single-pass: $singlePassEnabled") {
+          val withoutSet = selectHiddenKey("")
+          assert(selectHiddenKey("|> SET x = 0") === withoutSet)
+          if (!singlePassEnabled) {
+            assert(withoutSet === Right(Seq(Row(1))))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59146: subquery expressions over pipe SET or DROP return their visible output") {
+    val queries = Seq(
+      "SELECT (VALUES (1, 10) AS t(a, b) |> DROP a) AS x" -> Row(10),
+      "SELECT (VALUES (1) AS t(a) |> SET a = a + 1) AS x" -> Row(2),
+      "SELECT 10 IN (VALUES (1, 10) AS t(a, b) |> DROP a) AS x" -> Row(true),
+      "SELECT EXISTS (VALUES (1) AS t(a) |> SET a = a + 1) AS x" -> Row(true))
+    queries.foreach { case (query, _) =>
+      withClue(s"Query: $query") {
+        checkResolverGuard(query)
+      }
+    }
+
+    Seq(false, true).foreach { singlePassEnabled =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassEnabled.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        queries.foreach { case (query, expectedRow) =>
+          withClue(s"Single-pass: $singlePassEnabled, query: $query") {
+            val rows = sql(query).queryExecution.executedPlan.executeCollectPublic()
+            assert(rows.toSeq === Seq(expectedRow))
+          }
+        }
+      }
     }
   }
 

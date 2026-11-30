@@ -471,6 +471,36 @@ values (1, 10) as t1(k, v)
 |> select *, t2.k
 |> select t2.*;
 
+-- The hidden keys of a USING or NATURAL join below SET, EVAL or DROP are not part of the retained
+-- input row, so a qualified star still lists the hidden key first and returns the same columns.
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> select *, t2.k
+|> set v = 0
+|> select t2.*;
+
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> select *, t2.k
+|> drop v
+|> select t2.*;
+
+-- A qualified star in COUNT over a table whose only columns are hidden join keys counts rows.
+values (1, 2) as t1(k, v)
+|> inner join values (1) as t2(k) using (k)
+|> set v = 0
+|> aggregate count(t2.*);
+
+values (1, 2) as t1(k, v)
+|> natural join values (1) as t2(k)
+|> eval v = 0
+|> aggregate count(t2.*);
+
+values (1, 2) as t1(k, v)
+|> inner join values (1) as t2(k) using (k)
+|> drop v
+|> aggregate count(t2.*);
+
 -- Qualified source values remain available past a later SELECT or DROP.
 values (1, 10) as t(a, b)
 |> set a = a + 1

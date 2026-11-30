@@ -1255,6 +1255,90 @@ Project [k#x, w#x, k#x]
 
 
 -- !query
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> select *, t2.k
+|> set v = 0
+|> select t2.*
+-- !query analysis
+Project [k#x, w#x, k#x]
++- Project [k#x, 0 AS v#x, w#x, k#x]
+   +- Project [k#x, v#x, w#x, k#x]
+      +- Project [k#x, v#x, w#x, k#x]
+         +- Join Inner, (k#x = k#x)
+            :- SubqueryAlias t1
+            :  +- LocalRelation [k#x, v#x]
+            +- SubqueryAlias t2
+               +- LocalRelation [k#x, w#x]
+
+
+-- !query
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> select *, t2.k
+|> drop v
+|> select t2.*
+-- !query analysis
+Project [k#x, w#x, k#x]
++- Project [k#x, w#x, k#x]
+   +- Project [k#x, v#x, w#x, k#x]
+      +- Project [k#x, v#x, w#x, k#x]
+         +- Join Inner, (k#x = k#x)
+            :- SubqueryAlias t1
+            :  +- LocalRelation [k#x, v#x]
+            +- SubqueryAlias t2
+               +- LocalRelation [k#x, w#x]
+
+
+-- !query
+values (1, 2) as t1(k, v)
+|> inner join values (1) as t2(k) using (k)
+|> set v = 0
+|> aggregate count(t2.*)
+-- !query analysis
+Aggregate [count(k#x) AS count(k)#xL]
++- Project [k#x, 0 AS v#x, k#x]
+   +- Project [k#x, v#x, k#x]
+      +- Join Inner, (k#x = k#x)
+         :- SubqueryAlias t1
+         :  +- LocalRelation [k#x, v#x]
+         +- SubqueryAlias t2
+            +- LocalRelation [k#x]
+
+
+-- !query
+values (1, 2) as t1(k, v)
+|> natural join values (1) as t2(k)
+|> eval v = 0
+|> aggregate count(t2.*)
+-- !query analysis
+Aggregate [count(k#x) AS count(k)#xL]
++- Project [k#x, 0 AS v#x, k#x]
+   +- Project [k#x, v#x, k#x]
+      +- Join Inner, (k#x = k#x)
+         :- SubqueryAlias t1
+         :  +- LocalRelation [k#x, v#x]
+         +- SubqueryAlias t2
+            +- LocalRelation [k#x]
+
+
+-- !query
+values (1, 2) as t1(k, v)
+|> inner join values (1) as t2(k) using (k)
+|> drop v
+|> aggregate count(t2.*)
+-- !query analysis
+Aggregate [count(k#x) AS count(k)#xL]
++- Project [k#x, k#x]
+   +- Project [k#x, v#x, k#x]
+      +- Join Inner, (k#x = k#x)
+         :- SubqueryAlias t1
+         :  +- LocalRelation [k#x, v#x]
+         +- SubqueryAlias t2
+            +- LocalRelation [k#x]
+
+
+-- !query
 values (1, 10) as t(a, b)
 |> set a = a + 1
 |> select b

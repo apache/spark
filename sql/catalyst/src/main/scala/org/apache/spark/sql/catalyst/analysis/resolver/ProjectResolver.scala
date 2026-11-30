@@ -91,7 +91,15 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
         } else {
           resolvedChild match {
             case pipeSetInput: PipeSetInput =>
-              pipeSetInput.metadataOutput.filter(_.pipeSetRetained)
+              // The projection of a pipe SET, EVAL or DROP also carries the hidden USING or
+              // NATURAL join keys that its input carries in its output, as the projection of the
+              // join does, because they are not part of the retained row.
+              val retainedRow = pipeSetInput.metadataOutput.filter(_.pipeSetRetained)
+              val retainedRowExprIds = retainedRow.iterator.map(_.exprId).toSet
+              retainedRow ++ pipeSetInput.child.output.filter { attribute =>
+                attribute.qualifiedAccessOnly && !attribute.pipeSetRetained &&
+                  !retainedRowExprIds.contains(attribute.exprId)
+              }
             case _ =>
               val retainedHiddenOutput = scopes.current.hiddenOutput.filter(_.pipeSetRetained)
               if (retainedHiddenOutput.isEmpty) {

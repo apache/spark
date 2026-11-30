@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import java.util.HashMap
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
@@ -45,7 +46,6 @@ import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
-  AttributeSeq,
   AttributeSet,
   EliminateResolvedPipeSetInputs,
   Expression,
@@ -388,7 +388,7 @@ class Resolver(
   private def resolvePipeSetInput(unresolvedPipeSetInput: PipeSetInput): LogicalPlan = {
     val resolvedPipeSetInput =
       unresolvedPipeSetInput.copy(child = resolve(unresolvedPipeSetInput.child))
-    val hiddenOutput = AttributeSeq.mergeHiddenAndVisibleOutput(
+    val hiddenOutput = mergePipeSetInputMetadataOutput(
       scopes.current.hiddenOutput,
       resolvedPipeSetInput.metadataOutput
     )
@@ -397,13 +397,51 @@ class Resolver(
   }
 
   /**
+   * Merges the metadata output of a resolved [[PipeSetInput]] into the scope's hidden output.
+   * Each hidden attribute takes the next unused metadata entry with its expression ID, preferring
+   * one with the same pipe SET retained mark, and the unused metadata entries follow in their
+   * order. The preference matters for a hidden USING join key that a projection re-exposed: the
+   * metadata output has it both as part of the retained input row and as the hidden key, and the
+   * scope's hidden key must stay the hidden key, as in the fixed-point analyzer.
+   */
+  private def mergePipeSetInputMetadataOutput(
+      hiddenOutput: Seq[Attribute],
+      metadataOutput: Seq[Attribute]): Seq[Attribute] = {
+    val metadata = metadataOutput.toIndexedSeq
+    val unusedIndices = mutable.HashMap.empty[(ExprId, Boolean), mutable.Queue[Int]]
+    metadata.zipWithIndex.foreach {
+      case (attribute, index) =>
+        unusedIndices
+          .getOrElseUpdate((attribute.exprId, attribute.pipeSetRetained), mutable.Queue.empty[Int])
+          .enqueue(index)
+    }
+    val used = Array.fill(metadata.length)(false)
+    def takeUnused(exprId: ExprId, pipeSetRetained: Boolean): Option[Attribute] =
+      unusedIndices.get((exprId, pipeSetRetained)).filter(_.nonEmpty).map { indices =>
+        val index = indices.dequeue()
+        used(index) = true
+        metadata(index)
+      }
+    val mergedHiddenOutput = hiddenOutput.map { attribute =>
+      takeUnused(attribute.exprId, attribute.pipeSetRetained)
+        .orElse(takeUnused(attribute.exprId, !attribute.pipeSetRetained))
+        .getOrElse(attribute)
+    }
+    mergedHiddenOutput ++ metadata.zipWithIndex.collect {
+      case (attribute, index) if !used(index) => attribute
+    }
+  }
+
+  /**
    * Resolves the boundary that hides the columns pipe SET retained from the operators above a
    * parsed SQL query. In the scope's hidden output it keeps a retained attribute only when the
-   * boundary's metadata output still has it, as for a USING join key below the SET, and then in
-   * that form. Like a [[SubqueryAlias]], it trims its child to the scope output, so the other
-   * retained columns that a non-top-level SET projection appended do not leak above it; the
-   * columns of the kept attributes stay, and [[PruneMetadataColumns]] removes those that nothing
-   * above references.
+   * boundary's metadata output still has an attribute with its expression ID, such as a metadata
+   * column or a hidden USING join key that a projection below the SET re-exposed, and then in that
+   * form. Other hidden attributes, such as the hidden keys of a USING or NATURAL join below the
+   * SET, are kept as they are. Like a [[SubqueryAlias]], it trims its child to the scope output,
+   * so the other retained columns that a non-top-level SET projection appended do not leak above
+   * it; the appended columns of the kept attributes stay, and [[PruneMetadataColumns]] removes
+   * those that nothing above references.
    */
   private def resolvePipeSetBoundary(unresolvedPipeSetBoundary: PipeSetBoundary): LogicalPlan = {
     val resolvedChild = resolve(unresolvedPipeSetBoundary.child)
@@ -412,6 +450,7 @@ class Resolver(
       .map(attribute => attribute.exprId -> attribute)
       .toMap
     val keptRetainedExprIds = new java.util.HashSet[ExprId]
+    val keptOtherExprIds = new java.util.HashSet[ExprId]
     val hiddenOutput = scopes.current.hiddenOutput.flatMap { attribute =>
       if (attribute.pipeSetRetained) {
         // A retained row can repeat an attribute; keep at most one entry for it.
@@ -419,14 +458,19 @@ class Resolver(
           keptRetainedExprIds.add(attribute.exprId)
         }
       } else {
+        keptOtherExprIds.add(attribute.exprId)
         Some(attribute)
       }
     }
 
+    // A non-top-level SET projection appends the retained row and the hidden join keys that its
+    // input carries, as qualified-access-only columns.
     val scopeOutputExprIds = scopes.current.output.map(_.exprId).toSet
     val keptAppendedOutput = resolvedChild.output.filter { attribute =>
-      keptRetainedExprIds.contains(attribute.exprId) &&
-      !scopeOutputExprIds.contains(attribute.exprId)
+      !scopeOutputExprIds.contains(attribute.exprId) &&
+      (keptRetainedExprIds.contains(attribute.exprId) ||
+        (attribute.qualifiedAccessOnly && !attribute.pipeSetRetained &&
+          keptOtherExprIds.contains(attribute.exprId)))
     }
     val resolvedChildWithScopeOutput = retainOriginalJoinOutputAtBoundary(
       plan = resolvedChild,

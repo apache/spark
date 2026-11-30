@@ -1140,6 +1140,63 @@ struct<k:int,w:int,k:int>
 
 
 -- !query
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> select *, t2.k
+|> set v = 0
+|> select t2.*
+-- !query schema
+struct<k:int,w:int,k:int>
+-- !query output
+1	20	1
+
+
+-- !query
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> select *, t2.k
+|> drop v
+|> select t2.*
+-- !query schema
+struct<k:int,w:int,k:int>
+-- !query output
+1	20	1
+
+
+-- !query
+values (1, 2) as t1(k, v)
+|> inner join values (1) as t2(k) using (k)
+|> set v = 0
+|> aggregate count(t2.*)
+-- !query schema
+struct<count(k):bigint>
+-- !query output
+1
+
+
+-- !query
+values (1, 2) as t1(k, v)
+|> natural join values (1) as t2(k)
+|> eval v = 0
+|> aggregate count(t2.*)
+-- !query schema
+struct<count(k):bigint>
+-- !query output
+1
+
+
+-- !query
+values (1, 2) as t1(k, v)
+|> inner join values (1) as t2(k) using (k)
+|> drop v
+|> aggregate count(t2.*)
+-- !query schema
+struct<count(k):bigint>
+-- !query output
+1
+
+
+-- !query
 values (1, 10) as t(a, b)
 |> set a = a + 1
 |> select b

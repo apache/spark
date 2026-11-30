@@ -1417,4 +1417,21 @@ class SparkDeclarativePipelinesServerSuite
         }
       }
   }
+
+  test(
+    "SPARK-59146: blockUnsupportedSqlCommand catches CREATE VIEW IDENTIFIER whose query " +
+      "uses pipe SET") {
+    withRawBlockingStub { implicit stub =>
+      val graphId = createDataflowGraph
+      val request = buildSqlCommandRequestWithPipelineContext(
+        graphId,
+        input = sqlRelation(
+          "CREATE TEMPORARY VIEW IDENTIFIER('pipe_set_identifier_view') AS " +
+            "SELECT 1 AS a |> SET a = 2"))
+      val ex = intercept[RuntimeException] {
+        stub.executePlan(request).next()
+      }
+      assert(ex.getMessage.contains("UNSUPPORTED_PIPELINE_SPARK_SQL_COMMAND"))
+    }
+  }
 }

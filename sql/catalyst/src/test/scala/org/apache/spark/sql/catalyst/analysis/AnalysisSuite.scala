@@ -2492,12 +2492,43 @@ class AnalysisSuite extends AnalysisTest with Matchers {
         PipeSetInput(child))
     }
 
-    getAnalyzer.execute(Project(Seq(UnresolvedAttribute(Seq("t", "a"))), plan))
+    val analyzed = getAnalyzer.execute(Project(Seq(UnresolvedAttribute(Seq("t", "a"))), plan))
 
+    // `t.a` resolves through the retained rows to the leaf's original attribute, which takes the
+    // leaf's metadata output into account.
+    assert(analyzed.resolved, analyzed)
+    assert(analyzed.output.map(a => (a.name, a.exprId)) === Seq(("a", attribute.exprId)))
+    assert(leaf.metadataOutputCalls >= 1)
     // Each PipeSetInput instance derives its retained row once, so the leaf is asked for its
     // metadata output only as often as analysis rebuilds the lowest marker. Re-deriving the row
     // on every lookup instead makes this grow with the attribute references and iterations.
     assert(leaf.metadataOutputCalls <= assignmentCount, leaf.metadataOutputCalls)
+  }
+
+  test("SPARK-59146: AddMetadataColumns reads a child's metadata output once per node") {
+    // Like a pipe SET input, the leaf exposes its whole row again as metadata output, sharing the
+    // expression IDs of its visible columns.
+    case class WideMetadataLeaf(override val output: Seq[Attribute]) extends LeafNode {
+      var metadataOutputCalls: Int = 0
+      private val retainedRow =
+        output.map(_.markAsQualifiedAccessOnly().markAsPipeSetRetained())
+
+      override def metadataOutput: Seq[Attribute] = {
+        metadataOutputCalls += 1
+        retainedRow
+      }
+    }
+
+    val leaf = WideMetadataLeaf((1 to 100).map { i =>
+      AttributeReference(s"c$i", IntegerType)().withQualifier(Seq("t"))
+    })
+    val project = Project(leaf.output, leaf)
+
+    // Every column is already in the child's output, so the plan is unchanged. Looking each
+    // column up in the child's metadata output separately would read it once per column and make
+    // the rule's cost grow with the square of the width.
+    assert(getAnalyzer.AddMetadataColumns(project) === project)
+    assert(leaf.metadataOutputCalls <= 1, leaf.metadataOutputCalls)
   }
 
   test("SPARK-59146: pipe SET cleanup skips analyzed sub-plans") {
