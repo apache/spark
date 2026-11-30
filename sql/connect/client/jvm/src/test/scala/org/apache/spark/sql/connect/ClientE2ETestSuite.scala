@@ -1738,7 +1738,7 @@ class ClientE2ETestSuite
     val pairRow = spark.range(0, 1, 1, 1).select(u.as("u1"), u.as("u2")).head()
     val u1 = java.util.UUID.fromString(pairRow.getString(0))
     val u2 = java.util.UUID.fromString(pairRow.getString(1))
-    assert((u1.getMostSignificantBits & 0xFFFL) === (u2.getMostSignificantBits & 0xFFFL))
+    assert((u1.getMostSignificantBits & 0xfffL) === (u2.getMostSignificantBits & 0xfffL))
     assert(u1.getLeastSignificantBits === u2.getLeastSignificantBits)
   }
 
