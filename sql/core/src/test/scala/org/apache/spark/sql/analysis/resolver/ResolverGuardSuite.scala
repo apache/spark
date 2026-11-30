@@ -335,12 +335,14 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassEnabled.toString,
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
           SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        def rows(query: String): Seq[Row] =
+          sql(query).queryExecution.executedPlan.executeCollectPublic().toSeq
         val operators = if (singlePassEnabled) Seq("SET") else Seq("SET", "EVAL")
         operators.foreach { operator =>
           val (severalAssignments, chained) = queries(operator)
           withClue(s"Single-pass: $singlePassEnabled, query: $severalAssignments") {
-            checkAnswer(sql(severalAssignments), Row(2, 11, 1, 10, 1, 10))
-            checkAnswer(sql(chained), Row(2, 11, 1, 10, 1, 10))
+            assert(rows(severalAssignments) === Seq(Row(2, 11, 1, 10, 1, 10)))
+            assert(rows(chained) === Seq(Row(2, 11, 1, 10, 1, 10)))
           }
         }
       }
