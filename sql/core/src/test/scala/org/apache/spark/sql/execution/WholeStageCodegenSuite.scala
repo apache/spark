@@ -3896,48 +3896,56 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-60377: a check on an expression that can raise is not generated before an " +
       "earlier conjunct") {
     withNullConjunctTable(Int.MaxValue) {
-      // `cast(s AS INT)` raises on the first row, where `coalesce(b, cast(s AS INT))` is 1
+      // `cast(s AS INT)` raises on the first row of `t`, where `coalesce(b, cast(s AS INT))` is 1
       // without evaluating the cast. With codegen on, a check on an expression is generated
-      // before the first conjunct that contains the expression only when the expression cannot
-      // raise (SPARK-51356), so a check on `cast(s AS INT)` is generated after all the conjuncts,
-      // and does not raise on a row that a conjunct drops. No conjunct can be NULL, so the
-      // NULL-conjunct flag does not change the placement.
+      // before the first conjunct that contains the expression (SPARK-51356), but a check on an
+      // expression that can raise only when it is written before the conjunct, as `And.eval`
+      // evaluates it first then too. Written after the conjunct, a check on `cast(s AS INT)` is
+      // generated after all the conjuncts, so it does not raise on a row that the conjunct drops.
+      // No conjunct can be NULL, so the NULL-conjunct flag does not change the placement.
       //
       // The common `coalesce(b, 0) * 2` takes the CSE path of FilterExec.
-      def query(cse: Boolean, conjuncts: String*): String = {
+      def query(table: String, cse: Boolean, conjuncts: String*): String = {
         val common = if (cse) Seq("coalesce(b, 0) * 2 > 0", "coalesce(b, 0) * 2 > -1") else Nil
-        "SELECT a FROM t WHERE " + (common ++ conjuncts).mkString(" AND ")
+        s"SELECT s FROM $table WHERE " + (common ++ conjuncts).mkString(" AND ")
       }
       val check = "cast(s AS INT) IS NOT NULL"
+      // Both rows of `t` fail `drops` and pass `keeps`.
+      val drops = "coalesce(b, cast(s AS INT)) < 0"
+      val keeps = "coalesce(b, cast(s AS INT)) < 2"
       def multiplyExactCount(filterExecCSE: Boolean): Int = {
         withSQLConf(
             SQLConf.ANSI_ENABLED.key -> "true",
             SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> filterExecCSE.toString) {
-          val plan = sql(query(cse = true, "coalesce(b, cast(s AS INT)) < 0", check))
+          val plan = sql(query("t", cse = true, drops, check))
           "multiplyExact".r.findAllIn(codegenString(plan.queryExecution.executedPlan)).length
         }
       }
       assert(multiplyExactCount(filterExecCSE = true) < multiplyExactCount(filterExecCSE = false))
 
-      for (codegen <- Seq(true, false); cse <- Seq(true, false)) {
-        withSQLConf(
-            SQLConf.ANSI_ENABLED.key -> "true",
-            SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
-            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
-            SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> cse.toString) {
-          withClue(s"wholeStage=$codegen, cse=$cse: ") {
-            // The conjunct drops both rows before the check written after it.
-            checkAnswer(sql(query(cse, "coalesce(b, cast(s AS INT)) < 0", check)), Seq.empty)
-            // The conjunct keeps both rows, and the check raises on the first one.
-            checkCastInvalidInput(query(cse, "coalesce(b, cast(s AS INT)) < 2", check))
-            // With the check written first, codegen off evaluates it first and raises, while
-            // codegen on generates it after the conjunct, which drops the row: codegen raises
-            // less, as when a later conjunct drops a row on which a check on a column raises.
-            val checkFirst = query(cse, check, "coalesce(b, cast(s AS INT)) < 0")
-            if (codegen) {
-              checkAnswer(sql(checkFirst), Seq.empty)
-            } else {
-              checkCastInvalidInput(checkFirst, first = true)
+      withTable("r") {
+        // On the first row, `a[i]` is NULL, so `coalesce(a[i], cast(s AS INT))` evaluates the
+        // cast, which raises. The second row passes `a[i] IS NOT NULL` and the conjunct.
+        sql("CREATE TABLE r USING parquet AS SELECT * FROM VALUES " +
+          "(array(CAST(NULL AS INT)), 0, 1, 'x'), (array(1), 0, 1, '1') AS v(a, i, b, s)")
+        for (codegen <- Seq(true, false); cse <- Seq(true, false)) {
+          withSQLConf(
+              SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+              SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> cse.toString) {
+            withClue(s"wholeStage=$codegen, cse=$cse: ") {
+              // The conjunct drops both rows before the check written after it.
+              checkAnswer(sql(query("t", cse, drops, check)), Seq.empty)
+              // The conjunct keeps both rows, and the check raises on the first one.
+              checkCastInvalidInput(query("t", cse, keeps, check))
+              // The check written first raises on the first row before the conjunct drops it.
+              checkCastInvalidInput(query("t", cse, check, drops), first = true)
+              // The check written first drops the first row before the conjunct raises on it,
+              // though `a[i]` can raise, on an index out of bounds.
+              checkAnswer(
+                sql(query("r", cse, "a[i] IS NOT NULL", "coalesce(a[i], cast(s AS INT)) > 0")),
+                Row("1"))
             }
           }
         }

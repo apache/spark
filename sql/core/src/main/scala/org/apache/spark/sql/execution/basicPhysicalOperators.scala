@@ -375,7 +375,8 @@ trait GeneratePredicateHelper extends PredicateHelper {
    * non-nullable, and so before the conjuncts between that one and its own position. The check
    * is never NULL, so it only drops a row that `And.eval` drops too, unless one of these
    * conjuncts raises an error on the row first. Also, the first conjunct that can be NULL keeps
-   * the checks on the expressions it contains that cannot raise before it (SPARK-51356).
+   * before it the checks on the expressions it contains that cannot raise or are written before
+   * it (SPARK-51356).
    */
   protected def precedingNotNullChecks(
       notNullPreds: Seq[Expression],
@@ -426,7 +427,8 @@ trait GeneratePredicateHelper extends PredicateHelper {
    *     it covers gets a synthetic check instead, so that the expression, which may be expensive
    *     or raise an error, is not evaluated on a row that an earlier conjunct drops.
    *  2. A check on an expression that a conjunct contains is generated before the conjunct when
-   *     the expression cannot raise (SPARK-51356). One that can raise is left to (6), as in (1).
+   *     the expression cannot raise or the check is written before the conjunct (SPARK-51356).
+   *     Otherwise, the check is left to (6), as in (1).
    *  3. With the NULL-conjunct flag, once a conjunct that can be NULL is generated, the checks
    *     are evaluated in the order of the condition, as `And.eval` does (SPARK-60315): the ones
    *     written before a conjunct go before it, see `precedingNotNullChecks`, and (2) does not
@@ -552,16 +554,18 @@ trait GeneratePredicateHelper extends PredicateHelper {
       // A check on an expression that the predicate contains is generated before the predicate
       // when the expression cannot raise, such as a struct field (SPARK-51356). Such a check
       // only drops a row earlier, and the columns it reads are loaded before the predicate
-      // anyway. A check on an expression that can raise is left to the remaining checks, so
-      // that it does not raise an error on a row that a conjunct drops (SPARK-60377), see (1).
+      // anyway. So is a check on an expression that can raise when it is written before the
+      // predicate, as `And.eval` evaluates it before the predicate too. Written after it, such a
+      // check is left to the remaining checks, so that it does not raise an error on a row that
+      // a conjunct drops (SPARK-60377), see (1).
       // After a predicate that can be NULL, the checks written before this one are generated
       // above when one of them or the predicate can raise, and a check written after it is left
       // to the remaining checks, as `And.eval` evaluates it after the predicate. The columns of
       // the expression are covered by the checks above.
       val nestedNullChecks = if (afterNullable) "" else notNullPreds.zipWithIndex.collect {
         case (p @ IsNotNull(n), idx)
-            if !generatedIsNotNullChecks(idx) && !n.isInstanceOf[Attribute] && !mayRaise(n) &&
-              c.exists(_.semanticEquals(n)) =>
+            if !generatedIsNotNullChecks(idx) && !n.isInstanceOf[Attribute] &&
+              (!mayRaise(n) || idx < precedingNotNulls(k)) && c.exists(_.semanticEquals(n)) =>
           generatedIsNotNullChecks(idx) = true
           genNotNull(p)
       }.mkString("\n").trim
