@@ -524,6 +524,17 @@ class CanonicalizeSuite extends SparkFunSuite {
     assert(!Add(Add(p, q), r).canonicalized.isInstanceOf[MultiCommutativeOp])
   }
 
+  test("SPARK-60178: commuted exact decimal Add matches when re-association changes its type") {
+    // The exact sum has 38 digits, but a reordered chain would have a different type, so the
+    // canonical form falls back to the operator's own two children.
+    val p = AttributeReference("p", DecimalType(20, 18))()
+    val q = AttributeReference("q", DecimalType(10, 0))()
+    val r = AttributeReference("r", DecimalType(18, 0))()
+    assert(Add(Add(q, r), p).dataType === DecimalType(38, 18))
+    assert(Add(p, Add(q, r)).semanticEquals(Add(Add(q, r), p)))
+    assert(Add(p, Add(q, r)).semanticEquals(Add(Add(r, q), p)))
+  }
+
   test("SPARK-60178: per-operator canonicalization keeps each operator's eval mode") {
     val Seq(d1, d2, d3) =
       Seq("d1", "d2", "d3").map(AttributeReference(_, DecimalType(DecimalType.MAX_PRECISION, 18))())
