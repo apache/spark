@@ -638,7 +638,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         // But not a pattern that is a NULL constant, which the generated code of `Like` and
         // `RLike` does not evaluate the string for.
         val nullPattern = Literal.create(null, StringType)
-        Seq(Like(t, nullPattern, '\\'), RLike(t, nullPattern)).foreach { c =>
+        Seq(Like(t, nullPattern, '\\'), RLike(t, nullPattern),
+            Like(t, Cast(Literal(null), StringType), '\\')).foreach { c =>
           assert(!conjunctsOver(strings, c, inOrder).contains(IsNotNull(t).canonicalized), c)
         }
         // `substring` skips its position when its string is NULL.
