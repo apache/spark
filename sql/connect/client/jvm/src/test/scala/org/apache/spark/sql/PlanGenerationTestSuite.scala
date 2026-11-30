@@ -701,6 +701,23 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     simple.unionByName(right, allowMissingColumns = true)
   }
 
+  test("unionByName nested arrays of structs") {
+    // The fields of the innermost struct are in a different order on the right side, so the
+    // analyzer rewrites `arr` with two nested `transform` calls.
+    createLocalRelation("struct<id:bigint,arr:array<struct<s:array<struct<a:int,b:string>>>>>")
+      .unionByName(
+        createLocalRelation(
+          "struct<arr:array<struct<s:array<struct<b:string,a:int>>>>,id:bigint>"))
+  }
+
+  test("unionByName nested arrays of structs allowMissingColumns") {
+    // Each side misses a struct field of the other, so the analyzer rewrites `arr` on both sides.
+    createLocalRelation("struct<id:bigint,arr:array<struct<a:int,b:string>>>")
+      .unionByName(
+        createLocalRelation("struct<arr:array<struct<c:int,a:int>>,id:bigint>"),
+        allowMissingColumns = true)
+  }
+
   test("intersect") {
     simple.intersect(simple)
   }
@@ -1406,6 +1423,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     fn.sqrt("b")
   }
 
+  functionTest("try_abs") {
+    fn.try_abs(fn.col("a"))
+  }
+
   functionTest("try_add") {
     fn.try_add(fn.col("a"), fn.col("a"))
   }
@@ -1420,6 +1441,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   functionTest("try_multiply") {
     fn.try_multiply(fn.col("a"), fn.col("a"))
+  }
+
+  functionTest("try_negative") {
+    fn.try_negative(fn.col("a"))
   }
 
   functionTest("try_subtract") {
@@ -1578,6 +1603,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     fn.floor(fn.col("b"), lit(2))
   }
 
+  functionTest("gcd") {
+    fn.gcd(fn.col("a"), lit(12))
+  }
+
   functionTest("greatest") {
     fn.greatest(fn.col("a"), fn.col("d").getItem("a"))
   }
@@ -1592,6 +1621,10 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
 
   functionTest("hypot") {
     fn.hypot(fn.col("a"), fn.col("b"))
+  }
+
+  functionTest("lcm") {
+    fn.lcm(fn.col("a"), lit(6))
   }
 
   functionTest("least") {
