@@ -1428,6 +1428,41 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     TaskContext.unset()
   }
 
+  test("tryWithSafeFailureCallback") {
+    // On success, the result is returned and the callback is not run.
+    var callbackRuns = 0
+    assert(Utils.tryWithSafeFailureCallback(1)(callbackRuns += 1) === 1)
+    assert(callbackRuns === 0)
+
+    // On failure, the callback runs and the original throwable is rethrown, including errors
+    // that NonFatal does not match.
+    val e = new InterruptedException("Block")
+    val e1 = intercept[InterruptedException] {
+      Utils.tryWithSafeFailureCallback(throw e)(callbackRuns += 1)
+    }
+    assert(e1 eq e)
+    assert(e1.getSuppressed.isEmpty)
+    assert(callbackRuns === 1)
+
+    // A throwable from the callback is suppressed into the original one.
+    val blockError = new Error("Block")
+    val callbackError = new Error("Callback")
+    val e2 = intercept[Error] {
+      Utils.tryWithSafeFailureCallback(throw blockError)(throw callbackError)
+    }
+    assert(e2 eq blockError)
+    assert(e2.getSuppressed.toSeq === Seq(callbackError))
+
+    // If the callback rethrows the original throwable, it is not added to itself as suppressed,
+    // which would throw an IllegalArgumentException.
+    val sameError = new Error("Same")
+    val e3 = intercept[Error] {
+      Utils.tryWithSafeFailureCallback(throw sameError)(throw sameError)
+    }
+    assert(e3 eq sameError)
+    assert(e3.getSuppressed.isEmpty)
+  }
+
   test("load extensions") {
     val extensions = Seq(
       classOf[SimpleExtension],

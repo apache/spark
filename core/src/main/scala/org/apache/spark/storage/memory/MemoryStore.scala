@@ -367,21 +367,12 @@ private[spark] class MemoryStore(
     val valuesHolder = new SerializedValuesHolder[T](blockId, chunkSize, classTag,
       memoryMode, serializerManager, checksum)
 
-    val putResult = try {
+    // On a normal return, ownership of the stream and buffers passes to the memory entry or to the
+    // PartiallySerializedBlock instead.
+    val putResult = Utils.tryWithSafeFailureCallback {
       putIterator(blockId, values, classTag, memoryMode, valuesHolder)
-    } catch {
-      case t: Throwable =>
-        // Purposefully not using NonFatal: errors it does not match, such as an
-        // InterruptedException from a task kill, fail the task without killing the executor,
-        // so the holder's resources must be released for them too.
-        // On a normal return, ownership of the stream and buffers passes to the memory entry or
-        // to the PartiallySerializedBlock instead.
-        try {
-          valuesHolder.closeOnFailure()
-        } catch {
-          case cleanupError: Throwable if cleanupError ne t => t.addSuppressed(cleanupError)
-        }
-        throw t
+    } {
+      valuesHolder.closeOnFailure()
     }
 
     val res = putResult match {
@@ -400,18 +391,12 @@ private[spark] class MemoryStore(
           classTag))
     }
 
-    try {
+    // If the task was killed, the caller never receives a PartiallySerializedBlock, so discard it
+    // to close its still-open stream. The kill is rethrown, so the task is reported as killed.
+    Utils.tryWithSafeFailureCallback {
       Option(TaskContext.get()).foreach(_.killTaskIfInterrupted())
-    } catch {
-      case t: Throwable =>
-        // The caller never receives a PartiallySerializedBlock here, so discard it to close its
-        // still-open stream. Keep `t` so that the task is still reported as killed.
-        try {
-          res.swap.foreach(_.discard())
-        } catch {
-          case cleanupError: Throwable if cleanupError ne t => t.addSuppressed(cleanupError)
-        }
-        throw t
+    } {
+      res.swap.foreach(_.discard())
     }
     res
   }

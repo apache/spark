@@ -1341,6 +1341,33 @@ private[spark] object Utils
   }
 
   /**
+   * Executes `block`, and if it throws, runs `failureCallback` and rethrows the original
+   * throwable. A throwable from `failureCallback` is added to the original one as suppressed
+   * instead of replacing it. Use this to release resources that `block` would otherwise hand off
+   * to its caller, such as closing a stream when writing to it fails.
+   *
+   * Unlike [[tryWithSafeFinallyAndFailureCallbacks]], this neither logs the error nor marks the
+   * task as failed, so it can also be used where the caller might handle the error or where the
+   * error is a task kill.
+   */
+  def tryWithSafeFailureCallback[T](block: => T)(failureCallback: => Unit): T = {
+    try {
+      block
+    } catch {
+      case t: Throwable =>
+        // Purposefully not using NonFatal: errors it does not match, such as an
+        // InterruptedException from a task kill, fail the task without killing the executor,
+        // so the resources must be released for them too.
+        try {
+          failureCallback
+        } catch {
+          case callbackError: Throwable if callbackError ne t => t.addSuppressed(callbackError)
+        }
+        throw t
+    }
+  }
+
+  /**
    * Execute a block of code and call the failure callbacks in the catch block. If exceptions occur
    * in either the catch or the finally block, they are appended to the list of suppressed
    * exceptions in original exception which is then rethrown.
