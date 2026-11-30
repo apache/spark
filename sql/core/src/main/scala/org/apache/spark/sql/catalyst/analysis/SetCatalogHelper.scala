@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util.QuotingUtils
  *
  * {{{ SetCatalogCommand(Literal("`foo`")) }}}
  */
-private[sql] object SetCatalogCommandResolution {
+private[sql] object SetCatalogHelper {
 
   /**
    * Replaces an unresolved name with its quoted string literal. Any other expression is returned

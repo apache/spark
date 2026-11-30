@@ -27,7 +27,7 @@ import org.mockito.invocation.InvocationOnMock
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, ResolveSetCatalogCommand, SetCatalogCommandResolution, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, ResolveSetCatalogCommand, SetCatalogHelper, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, CatalogTable, CatalogTableType, InMemoryCatalog, SessionCatalog, TempVariableManager}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, EqualTo, Expression, InSubquery, IntegerLiteral, ListQuery, Literal, StringLiteral}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
@@ -4252,7 +4252,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     val command = parsePlan(testCase.sqlText).asInstanceOf[SetCatalogCommand]
     val expectedName = Literal(testCase.expectedName)
     val resolvedName =
-      SetCatalogCommandResolution.resolveCatalogNameExpression(command.catalogNameExpr)
+      SetCatalogHelper.resolveCatalogNameExpression(command.catalogNameExpr)
     assert(resolvedName == expectedName)
     assert(ResolveSetCatalogCommand(command) == SetCatalogCommand(expectedName))
   }
@@ -4264,7 +4264,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     val command = parsePlan(sqlText).asInstanceOf[SetCatalogCommand]
     val catalogName = command.catalogNameExpr
     assert(!catalogName.isInstanceOf[UnresolvedAttribute])
-    assert(SetCatalogCommandResolution.resolveCatalogNameExpression(catalogName) eq catalogName)
+    assert(SetCatalogHelper.resolveCatalogNameExpression(catalogName) eq catalogName)
     assert(ResolveSetCatalogCommand(command) == command)
   }
 

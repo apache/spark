@@ -23,12 +23,12 @@ import org.apache.spark.sql.execution.command.SetCatalogCommand
 
 /**
  * Replaces unresolved catalog name attributes in SetCatalogCommand
- * with a string literal. See [[SetCatalogCommandResolution]].
+ * with a string literal. See [[SetCatalogHelper]].
  */
 object ResolveSetCatalogCommand extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
     case cmd @ SetCatalogCommand(expr) =>
-      cmd.copy(catalogNameExpr = SetCatalogCommandResolution.resolveCatalogNameExpression(expr))
+      cmd.copy(catalogNameExpr = SetCatalogHelper.resolveCatalogNameExpression(expr))
   }
 }
