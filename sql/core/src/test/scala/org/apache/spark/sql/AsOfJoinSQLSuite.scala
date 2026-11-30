@@ -696,6 +696,40 @@ class AsOfJoinSQLSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  gridTest("ASOF JOIN USING of a CTE with a CTE that reads it matches when the keys need a cast")(
+    Seq(false, true)) { singlePass =>
+    // The INT and BIGINT USING keys and the TIMESTAMP and DATE MATCH_CONDITION operands get a cast
+    // one pass after USING is expanded.
+    val ctes =
+      """WITH t AS (SELECT * FROM VALUES ('A', 1, TIMESTAMP '2024-01-01 10:00:00'),
+        |  ('A', 1, TIMESTAMP '2024-01-03 10:00:00'), ('B', 2, TIMESTAMP '2024-01-02 10:00:00')
+        |  AS v(sym, k, ts)),
+        |u AS (SELECT sym, CAST(k AS BIGINT) AS k, ts, CAST(ts AS DATE) AS d FROM t)
+        |""".stripMargin
+    def ts(day: Int): Timestamp = Timestamp.valueOf(s"2024-01-0$day 10:00:00")
+    def date(day: Int): java.sql.Date = java.sql.Date.valueOf(s"2024-01-0$day")
+    withAsOfJoinAnalyzer(singlePass) {
+      Seq(
+        "SELECT cur.k, cur.ts, prev.ts FROM t cur LEFT ASOF JOIN u prev " +
+          "MATCH_CONDITION (cur.ts > prev.ts) USING (k)" ->
+          Seq(Row(1, ts(1), null), Row(1, ts(3), ts(1)), Row(2, ts(2), null)),
+        "SELECT cur.k, cur.ts, prev.ts FROM u cur LEFT ASOF JOIN t prev " +
+          "MATCH_CONDITION (cur.ts > prev.ts) USING (k)" ->
+          Seq(Row(1L, ts(1), null), Row(1L, ts(3), ts(1)), Row(2L, ts(2), null)),
+        "SELECT cur.sym, cur.ts, prev.d FROM t cur LEFT ASOF JOIN u prev " +
+          "MATCH_CONDITION (cur.ts >= prev.d + 1) USING (sym)" ->
+          Seq(Row("A", ts(1), null), Row("A", ts(3), date(1)), Row("B", ts(2), null)),
+        "SELECT cur.sym, cur.d, prev.ts FROM u cur LEFT ASOF JOIN t prev " +
+          "MATCH_CONDITION (cur.d > prev.ts) USING (sym)" ->
+          Seq(Row("A", date(1), null), Row("A", date(3), ts(1)), Row("B", date(2), null))
+      ).foreach { case (query, expected) =>
+        withClue(s"$query: ") {
+          checkRows(ctes + query, expected)
+        }
+      }
+    }
+  }
+
   gridTest("ASOF JOIN of a CTE with itself on ON, and of two CTEs on USING, gives the same rows")(
     Seq(false, true)) { singlePass =>
     withAsOfJoinAnalyzer(singlePass) {

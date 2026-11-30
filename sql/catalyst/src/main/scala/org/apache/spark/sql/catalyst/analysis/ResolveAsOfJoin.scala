@@ -33,8 +33,8 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
     _.containsPattern(AS_OF_JOIN), ruleId) {
-    // Wait until the two sides have different column IDs. Two references to one CTE start with
-    // the same IDs, so USING would compare the left key with itself.
+    // Resolve nothing until the two sides have different column IDs. Two references to one CTE
+    // start with the same IDs, and then USING and the MATCH_CONDITION sides cannot tell them apart.
     case j: AsOfJoin
         if j.left.resolved && j.right.resolved && j.condition.forall(_.resolved) &&
           j.duplicateResolved =>

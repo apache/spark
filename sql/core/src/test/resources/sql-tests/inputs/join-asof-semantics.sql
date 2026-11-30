@@ -399,7 +399,7 @@ FROM t cur LEFT ASOF JOIN t prev
   USING (symbol)
 ORDER BY cur.trade_time;
 
--- FVT-ASOF-2-055: same as FVT-ASOF-2-054, with a CTE that reads the first CTE on the right
+-- FVT-ASOF-2-055: LEFT ASOF JOIN USING of a CTE with a CTE that reads it
 WITH t AS (SELECT * FROM trades), u AS (SELECT * FROM t)
 SELECT cur.symbol, cur.trade_time, prev.trade_time AS prev_time
 FROM t cur LEFT ASOF JOIN u prev
