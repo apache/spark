@@ -20,11 +20,14 @@ package org.apache.spark.sql.graph
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
+import org.apache.hadoop.fs.Path
+
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
+import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.functions.col
 
 /**
@@ -42,10 +45,11 @@ import org.apache.spark.sql.functions.col
  *   - Before removing a checkpoint, materialize everything that was derived from it. Lazy
  *     `DataFrame`s still read it after the removal, and what happens then depends on the
  *     implementation.
- *   - Do not return a checkpoint as the result of an algorithm: `close()` releases it.
- *   - Do not use it to cut the lineage of state that is rebuilt from itself in a loop, whatever
- *     the implementation: use `Dataset.checkpoint` or `Dataset.localCheckpoint` for that. The
- *     persist-based implementation does not cut the lineage at all.
+ *   - Do not return a checkpoint as the result of an algorithm: `close()` releases it. Use
+ *     `GraphCheckpointer.checkpointResult` for the result.
+ *   - Cut the lineage of state that is rebuilt from itself in a loop with `cutLineage`, and push
+ *     that state in every iteration. The Parquet implementation cuts the lineage with every push,
+ *     so its `cutLineage` does nothing; the persist-based one does not cut it with a push.
  *
  * The class is not thread-safe! Please, do not use outside of `graph` namespace: this tool
  * targets a very specific usecase, not a generic iterative checkpointer.
@@ -59,6 +63,7 @@ private[spark] abstract class GraphCheckpointer(protected val spark: SparkSessio
   import GraphCheckpointer.Checkpoint
 
   private val stored = mutable.ArrayDeque.empty[Checkpoint]
+  private val lineageCuts = mutable.ArrayBuffer.empty[DataFrame]
   private var closed = false
 
   /** The number of stored checkpoints. */
@@ -185,13 +190,44 @@ private[spark] abstract class GraphCheckpointer(protected val spark: SparkSessio
   def purge(): Unit = evict(stored.length)
 
   /**
-   * Removes all the checkpoints and everything else the instance stored. It is safe to call this
-   * method more than once. New pushes fail after it.
+   * Cuts the lineage of `df` eagerly with `Dataset.localCheckpoint` or `Dataset.checkpoint`, and
+   * keeps the cut until `close()`. Local checkpoints use `spark.graph.storageLevel`.
+   *
+   * `df` must be state that the algorithm pushes into this instance in every iteration, or data
+   * derived from such state. The Parquet implementation does nothing, because its pushes already
+   * cut the lineage: for other data the lineage is not cut at all.
+   *
+   * @param df
+   *   the data to checkpoint
+   * @param useLocalCheckpoint
+   *   true for `Dataset.localCheckpoint`, false for `Dataset.checkpoint`
+   * @return
+   *   the data with a short lineage
+   * @throws org.apache.spark.SparkException
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` if a reliable checkpoint is needed and the checkpoint
+   *   directory of the `SparkContext` is not set
+   */
+  def cutLineage(df: DataFrame, useLocalCheckpoint: Boolean): DataFrame = {
+    checkInternal(!closed, "The checkpointer is closed.")
+    if (pushCutsLineage) {
+      df
+    } else {
+      val cut = GraphCheckpointer.checkpointResult(df, useLocalCheckpoint)
+      lineageCuts.append(cut)
+      cut
+    }
+  }
+
+  /**
+   * Removes all the checkpoints, the lineage cuts and everything else the instance stored. It is
+   * safe to call this method more than once. New pushes fail after it.
    */
   override def close(): Unit = {
     if (!closed) {
       closed = true
       purge()
+      lineageCuts.foreach(GraphCheckpointer.releaseResult)
+      lineageCuts.clear()
       quietly("all")(cleanup())
     }
   }
@@ -209,6 +245,9 @@ private[spark] abstract class GraphCheckpointer(protected val spark: SparkSessio
    *   the stored data and how to release it
    */
   protected def store(df: DataFrame, name: String, layout: Option[BucketSpec]): Checkpoint
+
+  /** Whether the data returned by a push has a lineage that starts at the stored data. */
+  protected def pushCutsLineage: Boolean = false
 
   /** Releases what is not tracked as a checkpoint. Called once, by `close()`. */
   protected def cleanup(): Unit = ()
@@ -241,7 +280,7 @@ private[spark] abstract class GraphCheckpointer(protected val spark: SparkSessio
   }
 }
 
-private[spark] object GraphCheckpointer {
+private[spark] object GraphCheckpointer extends Logging {
 
   /**
    * A stored result.
@@ -254,4 +293,73 @@ private[spark] object GraphCheckpointer {
    *   frees the storage of `data`
    */
   private[graph] case class Checkpoint(name: String, data: DataFrame, release: () => Unit)
+
+  /**
+   * Checkpoints the result of an algorithm eagerly with `Dataset.localCheckpoint` or
+   * `Dataset.checkpoint`, following `spark.graph.checkpointMode`, so that the result does not
+   * read the checkpoints that `close()` releases. Local checkpoints use
+   * `spark.graph.storageLevel`.
+   *
+   * @param df
+   *   the data to checkpoint
+   * @return
+   *   the checkpointed data; it can be freed with `releaseResult`
+   * @throws org.apache.spark.SparkException
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` in the reliable mode if the checkpoint directory of the
+   *   `SparkContext` is not set
+   */
+  def checkpointResult(df: DataFrame): DataFrame = {
+    val useLocalCheckpoint =
+      GraphConf.checkpointMode(df.sparkSession) == GraphConf.CheckpointMode.LOCAL
+    checkpointResult(df, useLocalCheckpoint)
+  }
+
+  /**
+   * Checkpoints the result of an algorithm eagerly with `Dataset.localCheckpoint` or
+   * `Dataset.checkpoint`, whatever `spark.graph.checkpointMode` is. Use it when the algorithm
+   * sets the checkpoint type explicitly. Local checkpoints use `spark.graph.storageLevel`.
+   *
+   * @param df
+   *   the data to checkpoint
+   * @param useLocalCheckpoint
+   *   true for `Dataset.localCheckpoint`, false for `Dataset.checkpoint`
+   * @return
+   *   the checkpointed data; it can be freed with `releaseResult`
+   * @throws org.apache.spark.SparkException
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` if `useLocalCheckpoint` is false and the checkpoint
+   *   directory of the `SparkContext` is not set
+   */
+  def checkpointResult(df: DataFrame, useLocalCheckpoint: Boolean): DataFrame = {
+    if (useLocalCheckpoint) {
+      df.localCheckpoint(eager = true, storageLevel = GraphConf.storageLevel(df.sparkSession))
+    } else {
+      df.checkpoint(eager = true)
+    }
+  }
+
+  /**
+   * Frees the blocks of a local checkpoint or the files of a reliable checkpoint made by
+   * `checkpointResult`. Without it, they live until the `ContextCleaner` collects them: forever
+   * for the files with the default configuration. Reading `df` or anything derived from it fails
+   * after this call. A failure is logged, not thrown.
+   *
+   * @param df
+   *   the result of `checkpointResult`
+   */
+  def releaseResult(df: DataFrame): Unit = {
+    try {
+      df.queryExecution.analyzed match {
+        case relation: LogicalRDD =>
+          val rdd = relation.rdd
+          rdd.unpersist(blocking = false)
+          rdd.getCheckpointFile.foreach { file =>
+            val path = new Path(file)
+            path.getFileSystem(df.sparkSession.sessionState.newHadoopConf()).delete(path, true)
+          }
+        case _ =>
+      }
+    } catch {
+      case NonFatal(e) => logWarning("Failed to release a checkpoint", e)
+    }
+  }
 }
