@@ -1224,6 +1224,77 @@ Sort [x#x ASC NULLS FIRST], true
 
 
 -- !query
+table t
+|> select *, _metadata
+|> set _metadata = 1
+|> select t.*
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query analysis
+Sort [x#x ASC NULLS FIRST], true
++- PipeOperator
+   +- Project [x#x, isnotnull(_metadata#x.file_name) AS has_file_name#x]
+      +- Project [x#x, y#x, _metadata#x]
+         +- Project [x#x, y#x, 1 AS _metadata#x, _metadata#x]
+            +- Project [x#x, y#x, _metadata#x]
+               +- SubqueryAlias spark_catalog.default.t
+                  +- Relation spark_catalog.default.t[x#x,y#x,_metadata#x] csv
+
+
+-- !query
+table t
+|> select *, _metadata
+|> drop _metadata
+|> select x, _metadata is not null as has_metadata,
+     _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query analysis
+Sort [x#x ASC NULLS FIRST], true
++- PipeOperator
+   +- Project [x#x, isnotnull(_metadata#x) AS has_metadata#x, isnotnull(_metadata#x.file_name) AS has_file_name#x]
+      +- Project [x#x, y#x, _metadata#x]
+         +- Project [x#x, y#x, _metadata#x]
+            +- SubqueryAlias spark_catalog.default.t
+               +- Relation spark_catalog.default.t[x#x,y#x,_metadata#x] csv
+
+
+-- !query
+table t
+|> select x, _metadata
+|> set x = x + 1
+|> select x
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query analysis
+Sort [x#x ASC NULLS FIRST], true
++- PipeOperator
+   +- Project [x#x, isnotnull(_metadata#x.file_name) AS has_file_name#x]
+      +- Project [x#x, _metadata#x]
+         +- Project [(x#x + 1) AS x#x, _metadata#x]
+            +- Project [x#x, _metadata#x]
+               +- SubqueryAlias spark_catalog.default.t
+                  +- Relation spark_catalog.default.t[x#x,y#x,_metadata#x] csv
+
+
+-- !query
+table t
+|> select x, _metadata
+|> eval x = x + 1
+|> select x
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query analysis
+Sort [x#x ASC NULLS FIRST], true
++- PipeOperator
+   +- Project [x#x, isnotnull(_metadata#x.file_name) AS has_file_name#x]
+      +- Project [x#x, _metadata#x]
+         +- Project [(x#x + 1) AS x#x, _metadata#x]
+            +- Project [x#x, _metadata#x]
+               +- SubqueryAlias spark_catalog.default.t
+                  +- Relation spark_catalog.default.t[x#x,y#x,_metadata#x] csv
+
+
+-- !query
 values (1, 10) as t(a, b)
 |> set a = a + 1
 |> inner join values (5) as t(a) on true
@@ -1288,6 +1359,65 @@ Project [k#x, w#x, k#x]
             :  +- LocalRelation [k#x, v#x]
             +- SubqueryAlias t2
                +- LocalRelation [k#x, w#x]
+
+
+-- !query
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> set v = 0, w = 1
+|> select t2.*
+-- !query analysis
+Project [k#x, w#x]
++- Project [k#x, v#x, 1 AS w#x, w#x, k#x]
+   +- Project [k#x, 0 AS v#x, w#x, k#x]
+      +- Project [k#x, v#x, w#x, k#x]
+         +- Join Inner, (k#x = k#x)
+            :- SubqueryAlias t1
+            :  +- LocalRelation [k#x, v#x]
+            +- SubqueryAlias t2
+               +- LocalRelation [k#x, w#x]
+
+
+-- !query
+values (1, 10) as t1(k, v)
+|> natural join values (1, 20) as t2(k, w)
+|> set v = 0, w = 1
+|> select t2.*
+-- !query analysis
+Project [k#x, w#x]
++- Project [k#x, v#x, 1 AS w#x, w#x, k#x]
+   +- Project [k#x, 0 AS v#x, w#x, k#x]
+      +- Project [k#x, v#x, w#x, k#x]
+         +- Join Inner, (k#x = k#x)
+            :- SubqueryAlias t1
+            :  +- LocalRelation [k#x, v#x]
+            +- SubqueryAlias t2
+               +- LocalRelation [k#x, w#x]
+
+
+-- !query
+values (1, 10) as t(a, b)
+|> set a = a + 1, b = t.a + b
+|> select a, b, t.a, t.b, t.*
+-- !query analysis
+Project [a#x, b#x, a#x, b#x, a#x, b#x]
++- Project [a#x, (a#x + b#x) AS b#x, a#x, b#x]
+   +- Project [(a#x + 1) AS a#x, b#x, a#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, b#x]
+
+
+-- !query
+values (1, 10) as t(a, b)
+|> eval a = a + 1, b = t.a + b, c = t.a
+|> select a, b, c, t.a, t.b, t.*
+-- !query analysis
+Project [a#x, b#x, c#x, a#x, b#x, a#x, b#x]
++- Project [a#x, b#x, a#x AS c#x, a#x, b#x]
+   +- Project [a#x, (a#x + b#x) AS b#x, a#x, b#x]
+      +- Project [(a#x + 1) AS a#x, b#x, a#x]
+         +- SubqueryAlias t
+            +- LocalRelation [a#x, b#x]
 
 
 -- !query

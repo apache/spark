@@ -2326,15 +2326,47 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       parameters = Map("name" -> "\"b\""))
   }
 
-  test("SPARK-59146: pipe SET does not duplicate retained metadata output") {
+  test("SPARK-59146: pipe SET retains one copy of a selected metadata column beside its own") {
     val a = AttributeReference("a", IntegerType)().withQualifier(Seq("t"))
     val metadata = MetadataAttribute("_metadata", StringType).withQualifier(Seq("t"))
     val child = Project(Seq(a, metadata), LocalRelation(a, metadata))
     child.setTagValue(Project.hiddenOutputTag, Seq(metadata))
 
+    // The retained row has one qualified-access-only copy of the selected metadata column, and
+    // the child's ordinary copy follows it, so that an unqualified name still resolves to the
+    // column once a later projection removed it from the visible output.
     val metadataOutput = PipeSetInput(child).metadataOutput
-    assert(metadataOutput.map(_.exprId) === Seq(a.exprId, metadata.exprId))
-    assert(metadataOutput.forall(_.qualifiedAccessOnly))
+    assert(metadataOutput.map(_.exprId) === Seq(a.exprId, metadata.exprId, metadata.exprId))
+    assert(metadataOutput.map(m => (m.qualifiedAccessOnly, m.pipeSetRetained)) ===
+      Seq((true, true), (true, true), (false, false)))
+    assert(metadataOutput.last.isMetadataCol)
+  }
+
+  test("SPARK-59146: merging hidden and visible output does not depend on hidden laziness") {
+    val a = AttributeReference("a", IntegerType)().withQualifier(Seq("t"))
+    val b = AttributeReference("b", IntegerType)().withQualifier(Seq("t"))
+    val c = AttributeReference("c", IntegerType)()
+    val hidden = Seq(a.markAsQualifiedAccessOnly(), b.markAsQualifiedAccessOnly())
+    val visible = Seq(c, b)
+
+    // The hidden `b` consumes the visible `b`, so each visible occurrence appears once.
+    val merged = AttributeSeq.mergeHiddenAndVisibleOutput(hidden, visible)
+    assert(merged.map(_.exprId) === Seq(a.exprId, b.exprId, c.exprId))
+    assert(AttributeSeq.mergeHiddenAndVisibleOutput(LazyList.from(hidden), visible) === merged)
+  }
+
+  test("SPARK-59146: pipe SET and EVAL build one input marker for all assignments") {
+    Seq("SET", "EVAL").foreach { operator =>
+      val assignments = (1 to 40).map(i => s"c$i = c$i + 1").mkString(", ")
+      val plan = parsePlan(s"VALUES (1) AS t(c1) |> $operator $assignments")
+      withClue(s"Plan: $plan") {
+        val markers = plan.collect { case marker: PipeSetInput => marker }
+        assert(markers.length === 1)
+        // The marker is the input of the first assignment's projection.
+        assert(markers.head.child.isInstanceOf[SubqueryAlias])
+        assert(plan.collect { case project: Project => project }.length === 40)
+      }
+    }
   }
 
   test("SPARK-59146: pipe SET input forwards cardinality bounds") {

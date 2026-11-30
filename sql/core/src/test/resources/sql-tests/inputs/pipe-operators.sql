@@ -458,6 +458,38 @@ table t
      t._metadata.file_name is not null as original_metadata_available
 |> order by x;
 
+-- A table-qualified star lists a selected metadata column once after SET replaces it.
+table t
+|> select *, _metadata
+|> set _metadata = 1
+|> select t.*
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x;
+
+-- A selected metadata column keeps resolving by its unqualified name after DROP removes it.
+table t
+|> select *, _metadata
+|> drop _metadata
+|> select x, _metadata is not null as has_metadata,
+     _metadata.file_name is not null as has_file_name
+|> order by x;
+
+-- A selected metadata column keeps resolving by its unqualified name after SET or EVAL, once a
+-- later projection removes it.
+table t
+|> select x, _metadata
+|> set x = x + 1
+|> select x
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x;
+
+table t
+|> select x, _metadata
+|> eval x = x + 1
+|> select x
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x;
+
 -- A visible column takes precedence over a retained column with the same qualified name.
 values (1, 10) as t(a, b)
 |> set a = a + 1
@@ -484,6 +516,27 @@ values (1, 10) as t1(k, v)
 |> select *, t2.k
 |> drop v
 |> select t2.*;
+
+-- The same holds for a SET with several assignments above a USING or NATURAL join.
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> set v = 0, w = 1
+|> select t2.*;
+
+values (1, 10) as t1(k, v)
+|> natural join values (1, 20) as t2(k, w)
+|> set v = 0, w = 1
+|> select t2.*;
+
+-- A later assignment of a SET or EVAL and the operators after it reach the operator's input row
+-- through the table alias.
+values (1, 10) as t(a, b)
+|> set a = a + 1, b = t.a + b
+|> select a, b, t.a, t.b, t.*;
+
+values (1, 10) as t(a, b)
+|> eval a = a + 1, b = t.a + b, c = t.a
+|> select a, b, c, t.a, t.b, t.*;
 
 -- A qualified star in COUNT over a table whose only columns are hidden join keys counts rows.
 values (1, 2) as t1(k, v)

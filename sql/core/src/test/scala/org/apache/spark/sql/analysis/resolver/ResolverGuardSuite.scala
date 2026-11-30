@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util._
+import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -276,12 +277,17 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
   test("SPARK-59146: hidden join keys below pipe SET or DROP are not retained") {
     // A qualified star returns the same columns with and without a SET or DROP above the join,
     // also when a projection re-exposed the hidden key. The single-pass resolver does not support
-    // pipe SELECT or AGGREGATE, so pipe-operators.sql covers COUNT with the fixed-point analyzer.
+    // pipe SELECT items that are expressions rather than column references or stars, such as
+    // COUNT(t2.*), or pipe AGGREGATE, so pipe-operators.sql covers COUNT with the fixed-point
+    // analyzer.
     val joins = Seq(
       "VALUES (1, 10) AS t1(k, v) |> INNER JOIN VALUES (1, 20) AS t2(k, w) USING (k) " +
         "|> SELECT *, t2.k" -> Row(1, 20, 1),
       "VALUES (1, 10) AS t1(k, v) |> NATURAL JOIN VALUES (1, 20) AS t2(k, w)" -> Row(1, 20))
-    val operators = Seq("", "|> SET v = 0", "|> DROP v")
+    // A SET with several assignments carries the hidden keys through the projection of each
+    // assignment, as chained SET operators do.
+    val operators =
+      Seq("", "|> SET v = 0", "|> DROP v", "|> SET v = 0, w = 1", "|> SET v = 0 |> SET w = 1")
     def qualifiedStarQuery(join: String, operator: String): String =
       s"$join $operator |> SELECT t2.*"
     for ((join, _) <- joins; operator <- operators) {
@@ -307,6 +313,33 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
             if (!singlePassEnabled) {
               assert(rowsByOperator.head._2 === Seq(expectedRow))
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59146: pipe SET and EVAL with several assignments match chained operators") {
+    val select = "|> SELECT a, b, t.a, t.b, t.*"
+    val queries = Seq(
+      s"VALUES (1, 10) AS t(a, b) |> SET a = a + 1, b = t.a + b $select" ->
+        s"VALUES (1, 10) AS t(a, b) |> SET a = a + 1 |> SET b = t.a + b $select",
+      s"VALUES (1, 10) AS t(a, b) |> EVAL a = a + 1, b = t.a + b $select" ->
+        s"VALUES (1, 10) AS t(a, b) |> EVAL a = a + 1 |> EVAL b = t.a + b $select")
+    queries.foreach { case (severalAssignments, chained) =>
+      checkResolverGuard(severalAssignments)
+      checkResolverGuard(chained)
+    }
+
+    Seq(false, true).foreach { singlePassEnabled =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassEnabled.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        queries.foreach { case (severalAssignments, chained) =>
+          withClue(s"Single-pass: $singlePassEnabled, query: $severalAssignments") {
+            checkAnswer(sql(severalAssignments), Row(2, 11, 1, 10, 1, 10))
+            checkAnswer(sql(chained), Row(2, 11, 1, 10, 1, 10))
           }
         }
       }
@@ -556,7 +589,11 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
     })
   }
 
-  test("SPARK-59146: dropDuplicates discards hidden pipe SET values") {
+  test("SPARK-59146: dropDuplicates over a pipe SET result sees only the result's columns") {
+    // `sql` analyzes the query eagerly, and that analysis removes the retained row before
+    // dropDuplicates runs, so this checks the Dataset boundary. The analyzer test
+    // "SPARK-59146: distinct-like operators discard pipe SET retained metadata" covers the
+    // Deduplicate override.
     val dataFrame = sql("VALUES (1), (2) AS t(a) |> SET a = 0")
     val error = intercept[SparkThrowable] {
       dataFrame.dropDuplicates().select("t.a").queryExecution.analyzed
@@ -567,6 +604,18 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase {
       "VALUES (1), (2) AS t(a) |> SET a = 0 |> SELECT a, t.a AS source_a")
     assert(selectedSource.dropDuplicates().select("source_a").collect().map(_.getInt(0)).sorted ===
       Array(1, 2))
+  }
+
+  test("SPARK-59146: a qualified star after pipe SET over a view with lazily built output") {
+    // A Dataset that selects a LazyList of columns has a lazily evaluated output, and so has the
+    // input row that a pipe SET over it retains.
+    withTempView("lazy_output_view") {
+      spark.range(1).select(LazyList(lit(1).as("a"), lit(2).as("b")): _*)
+        .createOrReplaceTempView("lazy_output_view")
+      val result = sql("TABLE lazy_output_view |> SET a = a + 1 |> SELECT lazy_output_view.*")
+      assert(result.columns.toSeq === Seq("a", "b"))
+      checkAnswer(result, Row(1, 2))
+    }
   }
 
   test("Binary arithmetic") {

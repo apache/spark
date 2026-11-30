@@ -1507,6 +1507,15 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
 
     val pipeSetQuery = "SELECT 1 AS a |> SET a = 2"
     assert(hasBoundary(pipeSetQuery))
+    // The parser also defers a table function or a table named by a computed IDENTIFIER, without
+    // plan children. Such a query is still wrapped.
+    Seq(
+      "SELECT * FROM IDENTIFIER('ra' || 'nge')(0, 1) |> SET id = 2",
+      "SELECT * FROM IDENTIFIER('pipe_set_' || 'source') |> SET a = 2").foreach { query =>
+      withClue(s"Query: $query") {
+        assert(hasBoundary(query))
+      }
+    }
     Seq(
       s"INSERT INTO pipe_set_target $pipeSetQuery",
       s"CREATE TABLE pipe_set_target AS $pipeSetQuery",

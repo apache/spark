@@ -101,14 +101,26 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
                   !retainedRowExprIds.contains(attribute.exprId)
               }
             case _ =>
-              val retainedHiddenOutput = scopes.current.hiddenOutput.filter(_.pipeSetRetained)
+              val (retainedHiddenOutput, otherHiddenOutput) =
+                scopes.current.hiddenOutput.partition(_.pipeSetRetained)
               if (retainedHiddenOutput.isEmpty) {
                 Seq.empty
               } else {
                 // The projection only carries values here; qualified star expansion reads the
                 // repeated positions of the retained row from the scope's hidden output.
                 val childOutput = resolvedChild.outputSet
-                retainedHiddenOutput.filter(childOutput.contains).distinctBy(_.exprId)
+                val carriedRetainedOutput =
+                  retainedHiddenOutput.filter(childOutput.contains).distinctBy(_.exprId)
+                // A projection without a marker, such as that of a later assignment of the same
+                // SET or EVAL, also carries the hidden USING or NATURAL join keys that its child
+                // carries in its output, as the projection directly over the marker does.
+                val carriedRetainedExprIds = carriedRetainedOutput.iterator.map(_.exprId).toSet
+                val otherHiddenExprIds = otherHiddenOutput.iterator.map(_.exprId).toSet
+                carriedRetainedOutput ++ resolvedChild.output.filter { attribute =>
+                  attribute.qualifiedAccessOnly && !attribute.pipeSetRetained &&
+                    !carriedRetainedExprIds.contains(attribute.exprId) &&
+                    otherHiddenExprIds.contains(attribute.exprId)
+                }
               }
           }
         }

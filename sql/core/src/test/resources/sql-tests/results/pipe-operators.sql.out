@@ -1118,6 +1118,62 @@ struct<x:int,_metadata:int,original_metadata_available:boolean>
 
 
 -- !query
+table t
+|> select *, _metadata
+|> set _metadata = 1
+|> select t.*
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query schema
+struct<x:int,has_file_name:boolean>
+-- !query output
+0	true
+1	true
+
+
+-- !query
+table t
+|> select *, _metadata
+|> drop _metadata
+|> select x, _metadata is not null as has_metadata,
+     _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query schema
+struct<x:int,has_metadata:boolean,has_file_name:boolean>
+-- !query output
+0	true	true
+1	true	true
+
+
+-- !query
+table t
+|> select x, _metadata
+|> set x = x + 1
+|> select x
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query schema
+struct<x:int,has_file_name:boolean>
+-- !query output
+1	true
+2	true
+
+
+-- !query
+table t
+|> select x, _metadata
+|> eval x = x + 1
+|> select x
+|> select x, _metadata.file_name is not null as has_file_name
+|> order by x
+-- !query schema
+struct<x:int,has_file_name:boolean>
+-- !query output
+1	true
+2	true
+
+
+-- !query
 values (1, 10) as t(a, b)
 |> set a = a + 1
 |> inner join values (5) as t(a) on true
@@ -1161,6 +1217,48 @@ values (1, 10) as t1(k, v)
 struct<k:int,w:int,k:int>
 -- !query output
 1	20	1
+
+
+-- !query
+values (1, 10) as t1(k, v)
+|> inner join values (1, 20) as t2(k, w) using (k)
+|> set v = 0, w = 1
+|> select t2.*
+-- !query schema
+struct<k:int,w:int>
+-- !query output
+1	20
+
+
+-- !query
+values (1, 10) as t1(k, v)
+|> natural join values (1, 20) as t2(k, w)
+|> set v = 0, w = 1
+|> select t2.*
+-- !query schema
+struct<k:int,w:int>
+-- !query output
+1	20
+
+
+-- !query
+values (1, 10) as t(a, b)
+|> set a = a + 1, b = t.a + b
+|> select a, b, t.a, t.b, t.*
+-- !query schema
+struct<a:int,b:int,a:int,b:int,a:int,b:int>
+-- !query output
+2	11	1	10	1	10
+
+
+-- !query
+values (1, 10) as t(a, b)
+|> eval a = a + 1, b = t.a + b, c = t.a
+|> select a, b, c, t.a, t.b, t.*
+-- !query schema
+struct<a:int,b:int,c:int,a:int,b:int,a:int,b:int>
+-- !query output
+2	11	1	1	10	1	10
 
 
 -- !query

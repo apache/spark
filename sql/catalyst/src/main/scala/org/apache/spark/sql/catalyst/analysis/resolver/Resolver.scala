@@ -422,7 +422,8 @@ class Resolver(
         used(index) = true
         metadata(index)
       }
-    val mergedHiddenOutput = hiddenOutput.map { attribute =>
+    // Materialized so that the bookkeeping completes before the unused entries are collected.
+    val mergedHiddenOutput = hiddenOutput.toIndexedSeq.map { attribute =>
       takeUnused(attribute.exprId, attribute.pipeSetRetained)
         .orElse(takeUnused(attribute.exprId, !attribute.pipeSetRetained))
         .getOrElse(attribute)
@@ -451,7 +452,8 @@ class Resolver(
       .toMap
     val keptRetainedExprIds = new java.util.HashSet[ExprId]
     val keptOtherExprIds = new java.util.HashSet[ExprId]
-    val hiddenOutput = scopes.current.hiddenOutput.flatMap { attribute =>
+    // Materialized so that the bookkeeping completes before the kept appended output reads it.
+    val hiddenOutput = scopes.current.hiddenOutput.toIndexedSeq.flatMap { attribute =>
       if (attribute.pipeSetRetained) {
         // A retained row can repeat an attribute; keep at most one entry for it.
         metadataOutputByExprId.get(attribute.exprId).filter { _ =>

@@ -158,22 +158,22 @@ abstract class LogicalPlan
   }
 
   /**
-   * Returns the visible `output` together with the input columns that a SQL pipe SET retained
-   * in `metadataOutput` (see [[PipeSetInput]]) and that `output` does not contain. Multi-part
-   * names resolve against this sequence first, so a qualified reference to a retained column
-   * takes precedence over a struct field of a visible column. Other qualified-access-only
-   * metadata, such as the hidden keys of a USING or NATURAL join, stays in the fallback tier.
+   * Returns the visible output, `visibleAttributes`, together with the input columns that a SQL
+   * pipe SET retained in `metadataOutput` (see [[PipeSetInput]]) and that the visible output
+   * does not contain. Multi-part names resolve against this sequence first, so a qualified
+   * reference to a retained column takes precedence over a struct field of a visible column.
+   * Other qualified-access-only metadata, such as the hidden keys of a USING or NATURAL join,
+   * stays in the fallback tier. Without retained columns, `visibleAttributes` itself is returned.
    */
   private def outputWithPipeSetRetained(
-      output: Seq[Attribute],
+      visibleAttributes: AttributeSeq,
       metadataOutput: Seq[Attribute]): AttributeSeq = {
     val retained = metadataOutput.filter(_.pipeSetRetained)
     if (retained.isEmpty) {
-      AttributeSeq.fromNormalOutput(output)
+      visibleAttributes
     } else {
-      val outputSet = AttributeSet(output)
-      new AttributeSeq(
-        output.map(_.markAsAllowAnyAccess()) ++ retained.filterNot(outputSet.contains))
+      val outputSet = AttributeSet(visibleAttributes.attrs)
+      new AttributeSeq(visibleAttributes.attrs ++ retained.filterNot(outputSet.contains))
     }
   }
 
@@ -226,21 +226,19 @@ abstract class LogicalPlan
     }
   }
 
-  private[this] lazy val childOutput = children.flatMap(_.output)
-
   private[this] lazy val childMetadataOutput = children.flatMap(_.metadataOutput)
 
-  private[this] lazy val childAttributes = AttributeSeq.fromNormalOutput(childOutput)
+  private[this] lazy val childAttributes = AttributeSeq.fromNormalOutput(children.flatMap(_.output))
 
   private[this] lazy val childAttributesWithPipeSetRetained =
-    outputWithPipeSetRetained(childOutput, childMetadataOutput)
+    outputWithPipeSetRetained(childAttributes, childMetadataOutput)
 
   private[this] lazy val childMetadataAttributes = AttributeSeq(childMetadataOutput)
 
   private[this] lazy val outputAttributes = AttributeSeq.fromNormalOutput(output)
 
   private[this] lazy val outputAttributesWithPipeSetRetained =
-    outputWithPipeSetRetained(output, metadataOutput)
+    outputWithPipeSetRetained(outputAttributes, metadataOutput)
 
   private[this] lazy val outputMetadataAttributes = AttributeSeq(metadataOutput)
 

@@ -94,6 +94,11 @@ case class PipeSetInput(child: LogicalPlan) extends UnaryNode {
   // NATURAL join, pass through unchanged, so that they keep resolving, expanding and surviving
   // analysis as they do without this operator. The single-pass resolver can carry such a hidden
   // key in the output of the join's projection, so it is left out of the visible input row too.
+  //
+  // An ordinary metadata column, such as `_metadata`, that was selected into the input also
+  // passes through beside its retained copy: unqualified names skip qualified-access-only
+  // attributes, so they resolve through the ordinary copy once a later projection removed the
+  // column from the visible output, as they do without this operator.
   override lazy val metadataOutput: Seq[Attribute] = {
     val childMetadataOutput = child.metadataOutput
     val visibleChildOutput = child.output.filter { attribute =>
@@ -104,11 +109,7 @@ case class PipeSetInput(child: LogicalPlan) extends UnaryNode {
         childMetadataOutput.filter(_.pipeSetRetained), visibleChildOutput)
       .filter(_.qualifier.nonEmpty)
       .map(_.markAsQualifiedAccessOnly().markAsPipeSetRetained())
-    val retainedQualifiedOutputIds = retainedQualifiedOutput.iterator.map(_.exprId).toSet
-    retainedQualifiedOutput ++ childMetadataOutput.filterNot { attribute =>
-      attribute.pipeSetRetained ||
-        (!attribute.qualifiedAccessOnly && retainedQualifiedOutputIds.contains(attribute.exprId))
-    }
+    retainedQualifiedOutput ++ childMetadataOutput.filterNot(_.pipeSetRetained)
   }
 
   override def withNewChildInternal(newChild: LogicalPlan): PipeSetInput = copy(child = newChild)

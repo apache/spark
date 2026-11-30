@@ -1382,8 +1382,9 @@ class Analyzer(
      *
      * This rule visits every node in every analysis, and the attributes of a node can share their
      * expression IDs with wide metadata output, such as the input row that a pipe SET retained.
-     * So the children's metadata output is indexed by expression ID once per node, and it and
-     * the children's output are only collected when the node references such an attribute.
+     * So the children's metadata output is read and indexed by expression ID at most once per
+     * visited node, when the node references an attribute that is not labeled as metadata, and
+     * the children's output is collected only after a metadata attribute is found.
      */
     private def getMissingMetadataAttributes(plan: LogicalPlan): Seq[Attribute] = {
       lazy val childMetadataAttributesById: util.Map[ExprId, Attribute] = {

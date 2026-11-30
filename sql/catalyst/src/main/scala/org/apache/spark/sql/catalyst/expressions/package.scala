@@ -110,7 +110,10 @@ package object expressions  {
           .enqueue(index)
       }
       val consumedVisible = Array.fill(visible.length)(false)
-      val mergedHidden = hiddenOutput.map { hiddenAttribute =>
+      // The hidden output is materialized so that the consumption bookkeeping of a lazily
+      // evaluated sequence, such as a LazyList, completes before the unconsumed visible
+      // occurrences are collected.
+      val mergedHidden = hiddenOutput.toIndexedSeq.map { hiddenAttribute =>
         visibleIndicesByExprId.get(hiddenAttribute.exprId) match {
           case Some(visibleIndices) if visibleIndices.nonEmpty =>
             val visibleIndex = visibleIndices.dequeue()

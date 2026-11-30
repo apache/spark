@@ -8583,7 +8583,11 @@ class AstBuilder extends DataTypeAstBuilder
     }
     val (setIdentifiers: Seq[String], setTargets: Seq[Expression]) =
       visitOperatorPipeSetAssignmentSeq(assignments)
-    var plan = left
+    // Only the first assignment's input is wrapped in PipeSetInput. A later assignment's
+    // projection reads the operator's input row through the untagged projections of the earlier
+    // assignments, which expose that marker's metadata output and add only unqualified aliases,
+    // so another marker would derive the same row again.
+    var plan = withPipeSetInput(left)
     setIdentifiers.zip(setTargets).foreach {
       case (ident, target) =>
         // Add an UnresolvedStarExceptOrReplace to exclude the assigned column from the relation
@@ -8597,15 +8601,19 @@ class AstBuilder extends DataTypeAstBuilder
         // Add a projection using the UnresolvedStarExceptOrReplace expression. We do this once per
         // assignment to allow for multiple assignments with optional lateral references to
         // previous ones.
-        plan = Project(projectList, withPipeSetInput(plan))
+        plan = Project(projectList, plan)
     }
     plan
   }
 
   /**
-   * Wraps the input of a pipe SET, EVAL or DROP projection in [[PipeSetInput]], which retains
+   * Wraps the input of a pipe SET, EVAL or DROP operator in [[PipeSetInput]], which retains
    * qualified access to the row before the operator, unless
    * [[SQLConf.LEGACY_PIPE_OPERATOR_HIDE_REPLACED_COLUMNS]] restores the legacy behavior.
+   *
+   * TODO: Chained SET, EVAL and DROP operators still add one marker node each, and
+   * analysis derives each marker's retained row. A carrier of the retained row that is not a plan
+   * node would remove that per-operator cost.
    */
   private def withPipeSetInput(input: LogicalPlan): LogicalPlan = {
     if (conf.getConf(SQLConf.LEGACY_PIPE_OPERATOR_HIDE_REPLACED_COLUMNS)) {
