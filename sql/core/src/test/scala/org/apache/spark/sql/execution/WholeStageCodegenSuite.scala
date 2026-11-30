@@ -3932,6 +3932,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
           withSQLConf(
               SQLConf.ANSI_ENABLED.key -> "true",
               SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "false",
               SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
               SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> cse.toString) {
             withClue(s"wholeStage=$codegen, cse=$cse: ") {
@@ -3941,6 +3942,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
               checkCastInvalidInput(query("t", cse, keeps, check))
               // The check written first raises on the first row before the conjunct drops it.
               checkCastInvalidInput(query("t", cse, check, drops), first = true)
+              checkAnswer(sql(query("t", cse, "x IS NOT NULL", check, drops)), Seq.empty)
               // The check written first drops the first row before the conjunct raises on it,
               // though `a[i]` can raise, on an index out of bounds.
               checkAnswer(

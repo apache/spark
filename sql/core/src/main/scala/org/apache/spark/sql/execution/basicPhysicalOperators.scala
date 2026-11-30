@@ -401,7 +401,21 @@ trait GeneratePredicateHelper extends PredicateHelper {
     } else {
       Nil
     }
-    positioned.map { case (p, idx) =>
+    val lastRequired = if (afterNullable) -1 else {
+      notNullPreds.take(precedingNotNulls(k)).zipWithIndex.collect {
+        case (IsNotNull(n), idx) if !generated(idx) && !n.isInstanceOf[Attribute] &&
+            mayRaise(n) && conjunct.exists(_.semanticEquals(n)) => idx
+      }.lastOption.getOrElse(-1)
+    }
+    val toGenerate = if (lastRequired < 0) {
+      positioned
+    } else {
+      val positionedIndices = positioned.map(_._2).toSet
+      pending.filter { case (_, idx) =>
+        idx <= lastRequired || positionedIndices.contains(idx)
+      }
+    }
+    toGenerate.map { case (p, idx) =>
       generated(idx) = true
       p
     }
@@ -565,7 +579,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
       val nestedNullChecks = if (afterNullable) "" else notNullPreds.zipWithIndex.collect {
         case (p @ IsNotNull(n), idx)
             if !generatedIsNotNullChecks(idx) && !n.isInstanceOf[Attribute] &&
-              (!mayRaise(n) || idx < precedingNotNulls(k)) && c.exists(_.semanticEquals(n)) =>
+              !mayRaise(n) && c.exists(_.semanticEquals(n)) =>
           generatedIsNotNullChecks(idx) = true
           genNotNull(p)
       }.mkString("\n").trim
