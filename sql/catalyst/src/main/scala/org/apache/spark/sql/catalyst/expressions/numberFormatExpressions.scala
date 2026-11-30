@@ -118,11 +118,14 @@ abstract class ToNumberBase(left: Expression, right: Expression, errorOnFail: Bo
            string matches a sequence of digits in the input string. If the 0/9 sequence starts with
            0 and is before the decimal point, it can only match a digit sequence of the same size.
            Otherwise, if the sequence starts with 9 or is after the decimal point, it can match a
-           digit sequence that has the same or smaller size.
+           digit sequence that has the same or smaller size, subject to the grouping rules below.
          '.' or 'D': Specifies the position of the decimal point (optional, only allowed once).
          ',' or 'G': Specifies the position of the grouping (thousands) separator (,). There must be
-           a 0 or 9 to the left and right of each grouping separator. 'expr' must match the
-           grouping separator relevant for the size of the number.
+           a 0 or 9 to the left and right of each grouping separator in the format. Each input group
+           after a grouping separator must match the corresponding 0/9 sequence size exactly. Only
+           the leftmost input group may be shorter if its format sequence starts with 9. Leading
+           format groups starting with 9 may be omitted together with their separators. Leading,
+           trailing, and consecutive grouping separators in the input are not allowed.
          '$': Specifies the location of the $ currency sign. This character may only be specified
            once.
          'S' or 'MI': Specifies the position of a '-' or '+' sign (optional, only allowed once at
