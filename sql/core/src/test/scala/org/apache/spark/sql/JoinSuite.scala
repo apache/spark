@@ -2057,15 +2057,23 @@ class JoinSuite extends SharedSparkSession with AdaptiveSparkPlanHelper
 
   test("SPARK-53618: full outer join with a false condition and a side repeating a column") {
     // A union branch may not repeat an attribute, so the join must not be rewritten here
-    val df = sql(
+    val leftRepeats = sql(
       """
         |SELECT * FROM (SELECT a, a FROM (SELECT id AS a FROM range(1, 3))) s
         |FULL OUTER JOIN (SELECT id AS b FROM range(10, 11)) u ON false
         |""".stripMargin)
-
-    checkAnswer(df,
+    checkAnswer(leftRepeats,
       Row(1, 1, null) :: Row(2, 2, null) :: Row(null, null, 10) :: Nil)
-    assert(!df.queryExecution.optimizedPlan.exists(_.isInstanceOf[Union]))
+    assert(!leftRepeats.queryExecution.optimizedPlan.exists(_.isInstanceOf[Union]))
+
+    val rightRepeats = sql(
+      """
+        |SELECT * FROM (SELECT id AS a FROM range(1, 3)) s
+        |FULL OUTER JOIN (SELECT b, b FROM (SELECT id AS b FROM range(10, 11))) u ON false
+        |""".stripMargin)
+    checkAnswer(rightRepeats,
+      Row(1, null, null) :: Row(2, null, null) :: Row(null, 10, 10) :: Nil)
+    assert(!rightRepeats.queryExecution.optimizedPlan.exists(_.isInstanceOf[Union]))
   }
 
   test("SPARK-61930: reordering inner joins does not move a throwable condition into " +

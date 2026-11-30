@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.analysis.CastSupport
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.FalseLiteral
 import org.apache.spark.sql.catalyst.plans._
@@ -48,7 +47,7 @@ import org.apache.spark.sql.types.Metadata
  *     - Aggregate with all empty children and at least one grouping expression.
  *     - Generate(Explode) with all empty children. Others like Hive UDTF may return results.
  */
-abstract class PropagateEmptyRelationBase extends Rule[LogicalPlan] with CastSupport {
+abstract class PropagateEmptyRelationBase extends Rule[LogicalPlan] {
   // This tag is used to mark a repartition as a root repartition which is user-specified
   private[sql] val ROOT_REPARTITION = TreeNodeTag[Unit]("ROOT_REPARTITION")
 
@@ -67,10 +66,11 @@ abstract class PropagateEmptyRelationBase extends Rule[LogicalPlan] with CastSup
 
   // Construct a project list from plan's output, while the value is always NULL. The aliases keep
   // the qualifier and metadata of the attributes they replace, so that the output of the rewritten
-  // plan only differs from the original one in nullability.
+  // plan only differs from the original one in nullability. The value is a typed literal and not a
+  // cast, as identical casts make the number of constraints quadratic in the number of columns.
   private def nullValueProjectList(plan: LogicalPlan): Seq[NamedExpression] = plan.output.map { a =>
     val explicitMetadata = if (a.metadata != Metadata.empty) Some(a.metadata) else None
-    Alias(cast(Literal(null), a.dataType), a.name)(a.exprId, a.qualifier, explicitMetadata)
+    Alias(Literal(null, a.dataType), a.name)(a.exprId, a.qualifier, explicitMetadata)
   }
 
   protected def canExecuteWithoutJoin(plan: LogicalPlan): Boolean = true
