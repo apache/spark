@@ -626,6 +626,15 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
             IntegralDivide(Cast(k, LongType), Cast(i, LongType)) > 1L).foreach { c =>
           assert(conjuncts(c, inOrder).contains(IsNotNull(i).canonicalized), c)
         }
+        // And the listed string functions over a string `t` that can fail.
+        val strings = LocalRelation($"s".string)
+          .select(ScalaUDF((s: String) => s, StringType, $"s" :: Nil, Nil).as("t"))
+        val t = strings.analyze.output.head
+        Seq(Upper(t) === "A", Lower(t) === "a", Length(t) > 1, StartsWith(t, "a"),
+            EndsWith(t, "a"), Contains(t, "a"), Like(t, "a%", '\\'), RLike(t, "^a"),
+            Substring(t, 1, 1) === "a").foreach { c =>
+          assert(conjunctsOver(strings, c, inOrder).contains(IsNotNull(t).canonicalized), c)
+        }
         // So do the null checks, which imply nothing themselves.
         Seq(IsNull(i) === (k > 0), IsNotNull(i) === (k > 0)).foreach { c =>
           assert(conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)

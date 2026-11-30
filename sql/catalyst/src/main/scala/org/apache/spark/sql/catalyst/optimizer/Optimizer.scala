@@ -2637,21 +2637,23 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * Whether evaluating `e` evaluates `a` whenever it is evaluated. Only expressions whose order of
    * evaluating their children is known count: `Cast`, `UnaryMinus`, `Abs`, `Not`, `IsNull`,
-   * `IsNotNull` and `GetStructField`, which evaluate their child, comparisons and arithmetic
-   * that evaluate the left side and, except `<=>`, skip the right one when the left one is NULL,
-   * and division and modulo, which evaluate the right side and may skip the left one. Any other
-   * expression, e.g. `CaseWhen`, `Coalesce`, `And`, `Upper` or a UDF, does not count,
-   * even if it evaluates the column. For example, `u > 0`, `0 < u` and `k / u > 0` evaluate `u`,
-   * but `when(x > 5, x) + u > 0` does not on a row where `x` is at most 5, nor `u / k > 0` on a
-   * row where `k` is NULL, or 0 without ANSI mode.
+   * `IsNotNull`, `GetStructField`, `Upper`, `Lower` and `Length`, which evaluate their child;
+   * comparisons, arithmetic and the string predicates and patterns (e.g. `StartsWith`, `Like`),
+   * which evaluate the left side and, except `<=>`, skip the right one when the left one is
+   * NULL; division and modulo, which evaluate the right side and may skip the left one; and
+   * `Substring`, which evaluates its string first. Any other expression, e.g. `CaseWhen`,
+   * `Coalesce`, `And`, `StringTrim` or a UDF, does not count, even if it evaluates the column.
+   * For example, `u > 0`, `0 < u`, `k / u > 0` and `upper(u) = 'A'` evaluate `u`, but
+   * `when(x > 5, x) + u > 0` does not on a row where `x` is at most 5, nor `u / k > 0` on a row
+   * where `k` is NULL, or 0 without ANSI mode.
    */
   private def evaluatesOnEveryRow(e: Expression, a: Attribute): Boolean = e match {
     case r: Attribute => r.semanticEquals(a)
     case u @ (_: Cast | _: UnaryMinus | _: Abs | _: Not | _: IsNull | _: IsNotNull |
-        _: GetStructField) =>
+        _: GetStructField | _: Upper | _: Lower | _: Length) =>
       evaluatesOnEveryRow(u.children.head, a)
     case b @ (_: BinaryComparison | _: Add | _: Subtract | _: Multiply | _: BitwiseAnd |
-        _: BitwiseOr | _: BitwiseXor) =>
+        _: BitwiseOr | _: BitwiseXor | _: StringPredicate | _: StringRegexExpression) =>
       val Seq(left, right) = b.children
       if (left.references.contains(a)) {
         evaluatesOnEveryRow(left, a)
@@ -2661,6 +2663,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     case b @ (_: DivModLike | _: Pmod) =>
       val Seq(_, right) = b.children
       evaluatesOnEveryRow(right, a)
+    case s: Substring => evaluatesOnEveryRow(s.str, a)
     case _ => false
   }
 

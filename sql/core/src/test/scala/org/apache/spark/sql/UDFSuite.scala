@@ -1400,6 +1400,13 @@ class UDFSuite extends SharedSparkSession {
               // 9 calls in the filter and 7 in the projection.
               check(scan.select($"id", when($"id" =!= 3, $"id" + 1).as("k"), g($"id").as("u"))
                 .where($"u" / $"k" > 0), 7, 16)
+              // A string function of the result evaluates it too.
+              val h = udf { (i: Long) =>
+                calls.add(1)
+                i.toString
+              }
+              check(scan.select($"id", h($"id").as("u")).where(upper($"u") === "5"), 1, 10)
+              check(scan.select($"id", h($"id").as("u")).where($"u".like("5%")), 1, 10)
               // A filter above an outer join: the check over `u` would be pushed alone into the
               // left input and in-lined there, calling `f` twice per row.
               val right = scan.select(($"id" * 2).as("rid"), lit(-5L).as("y"))
@@ -1431,6 +1438,40 @@ class UDFSuite extends SharedSparkSession {
           withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
             assert(projected.where(coalesce($"u", lit(0L)) > 5 && $"q" > $"v").collect().isEmpty)
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62394: Another UDF of the projection below a filter kept above it") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val calls = spark.sparkContext.longAccumulator("calls")
+      val f = udf { (i: Long) =>
+        calls.add(1)
+        i - 1
+      }
+      // `g` fails on id 3, which `v > 5` removes.
+      val g = udf { (i: Long) =>
+        require(i != 3, "id = 3")
+        i - 1
+      }
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 10, 1, 1).write.parquet(path)
+        def query: DataFrame = spark.read.parquet(path)
+          .select(f($"id").as("v"), g($"id").as("u")).where($"v" > 5 && $"u" > 0)
+        // With whole-stage codegen, the filter computes `u` only on the rows that `v > 5` keeps,
+        // and `f` is called once per row.
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+          calls.reset()
+          assert(query.collect().length == 3)
+          assert(calls.value == 10)
+        }
+        // Without it, the projection computes `u` on every row, as in 4.3.0, so `g` fails on id 3.
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+          val e = intercept[Exception](query.collect())
+          assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+            .exists(c => String.valueOf(c.getMessage).contains("id = 3")), e)
         }
       }
     }
