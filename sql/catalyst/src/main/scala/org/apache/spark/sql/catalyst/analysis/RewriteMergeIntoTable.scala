@@ -35,6 +35,7 @@ import org.apache.spark.sql.connector.write.{RowLevelOperationTable, SupportsDel
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.MERGE
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, IntegerType, NullType}
 import org.apache.spark.util.Utils
 
@@ -122,7 +123,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   }
 
   /**
-   * Builds an append query, keeping expressions with failing constants in MergeRows.
+   * Builds an append query, optionally keeping expressions with failing constants in MergeRows.
    *
    * A source filter evaluates the action condition even for matched rows, so deferred failures
    * in the condition must stay above the anti join. Subqueries and window values require a
@@ -134,7 +135,9 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       source: LogicalPlan,
       cond: Expression,
       insertAction: InsertAction): LogicalPlan = {
-    val skipFolding = SubqueryExpression.hasSubquery(insertAction) ||
+    val skipFolding =
+      !conf.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED) ||
+      SubqueryExpression.hasSubquery(insertAction) ||
       insertAction.containsPattern(WINDOW_EXPRESSION) ||
       conf.optimizerExcludedRules.exists(Utils.stringToSeq(_).contains(ConstantFolding.ruleName))
     val condition = insertAction.condition.getOrElse(TrueLiteral)

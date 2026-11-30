@@ -48,8 +48,31 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     RewriteMergeIntoTable(plan).asInstanceOf[InsertOnlyMerge]
   }
 
+  private def rewriteWithFallback(actions: Seq[InsertAction]): InsertOnlyMerge = {
+    withSQLConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
+      rewrite(actions)
+    }
+  }
+
   private def insert(condition: Expression, value: Expression = key): InsertAction = {
     InsertAction(Some(condition), Seq(Assignment(target.output.head, value)))
+  }
+
+  namedGridTest("skip the single-insert folding probe when disabled")(
+      Map("default" -> None, "explicit false" -> Some("false"))) { setting =>
+    val settings = setting.toSeq.map(
+      SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> _)
+    withSQLConf((Seq(SQLConf.ANSI_ENABLED.key -> "true") ++ settings): _*) {
+      assert(!SQLConf.get.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED))
+      val evaluations = new AtomicInteger()
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val condition = key > CountingConstant(evaluations) && bad === 1L
+      val result = rewrite(Seq(insert(condition, bad)))
+      val project = result.query.asInstanceOf[Project]
+      comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == bad)
+      assert(evaluations.get() == 0)
+    }
   }
 
   namedGridTest("preserve the projection when prepared constants fold")(Map(
@@ -62,7 +85,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
   )) { condition =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      val result = rewrite(Seq(insert(condition)))
+      val result = rewriteWithFallback(Seq(insert(condition)))
       val project = result.query.asInstanceOf[Project]
       val join = project.child.asInstanceOf[Join]
       assert(join.joinType == LeftAnti)
@@ -74,7 +97,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
   test("push a safe condition below the anti join when only the value fails to fold") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       val bad = IntegralDivide(Literal(1L), Literal(0L))
-      val result = rewrite(Seq(insert(key > Cast(Literal("5"), LongType), bad)))
+      val result = rewriteWithFallback(Seq(insert(key > Cast(Literal("5"), LongType), bad)))
       val rows = result.query.asInstanceOf[MergeRows]
       assert(rows.notMatchedInstructions.head.condition == TrueLiteral)
       comparePlans(rows.child.asInstanceOf[Join].left,
@@ -88,7 +111,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
   } yield (current, inCondition)) { case (current, inCondition) =>
     val value = Cast(current, LongType)
     val action = if (inCondition) insert(key > value) else insert(TrueLiteral, value)
-    val result = rewrite(Seq(action))
+    val result = rewriteWithFallback(Seq(action))
     assert(result.query.isInstanceOf[MergeRows])
   }
 
@@ -99,7 +122,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       val condition = Cast(key, StringType) === current
       val value = if (failingValue) IntegralDivide(Literal(1L), Literal(0L)) else key
-      val result = rewrite(Seq(insert(condition, value)))
+      val result = rewriteWithFallback(Seq(insert(condition, value)))
       val join = result.query match {
         case rows: MergeRows =>
           assert(failingValue)
@@ -122,7 +145,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       val bad = IntegralDivide(Literal(1L), Literal(0L))
       val condition = If(key > 0L, TrueLiteral, bad === 1L)
-      val result = rewrite(Seq(insert(condition, value)))
+      val result = rewriteWithFallback(Seq(insert(condition, value)))
       val project = result.query.asInstanceOf[Project]
       comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
       assert(project.projectList.head.asInstanceOf[Alias].child == value)
@@ -132,7 +155,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
   test("reuse folded constants in the condition and values") {
     val evaluations = new AtomicInteger()
     val condition = CountingConstant(evaluations) > 0L
-    val result = rewrite(Seq(insert(condition, CountingConstant(evaluations))))
+    val result = rewriteWithFallback(Seq(insert(condition, CountingConstant(evaluations))))
     assert(evaluations.get() == 2)
     ConstantFolding(result)
     assert(evaluations.get() == 2)
@@ -140,7 +163,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
 
   test("preserve runtime-replaceable wrappers in analyzed values") {
     val value = new Nvl(key, Literal(0L))
-    val result = rewrite(Seq(insert(TrueLiteral, value)))
+    val result = rewriteWithFallback(Seq(insert(TrueLiteral, value)))
     val project = result.query.asInstanceOf[Project]
     assert(project.projectList.head.asInstanceOf[Alias].child == value)
   }
@@ -150,7 +173,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
       val evaluations = new AtomicInteger()
       val condition = key > CountingConstant(evaluations)
       val value = CountingConstant(evaluations)
-      val result = rewrite(Seq(insert(condition, value)))
+      val result = rewriteWithFallback(Seq(insert(condition, value)))
       val project = result.query.asInstanceOf[Project]
       comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
       assert(project.projectList.head.asInstanceOf[Alias].child == value)
@@ -163,7 +186,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
         SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName) {
       val bad = IntegralDivide(Literal(1L), Literal(0L))
       val condition = bad === 1L
-      val result = rewrite(Seq(insert(condition, bad)))
+      val result = rewriteWithFallback(Seq(insert(condition, bad)))
       val project = result.query.asInstanceOf[Project]
       comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
       assert(project.projectList.head.asInstanceOf[Alias].child == bad)
@@ -172,7 +195,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
 
   test("leave current-time values for the optimizer") {
     val value = Cast(CurrentTimestamp(), LongType, Some("UTC"))
-    val result = rewrite(Seq(insert(TrueLiteral, value)))
+    val result = rewriteWithFallback(Seq(insert(TrueLiteral, value)))
     val project = result.query.asInstanceOf[Project]
     assert(project.projectList.head.asInstanceOf[Alias].child == value)
   }
@@ -187,7 +210,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
         case "if input" => insert(If(bad === 1L, key > 0L, key < 0L))
         case "if branch" => insert(If(key > 0L, bad === 1L, FalseLiteral))
       }
-      val result = rewrite(Seq(action))
+      val result = rewriteWithFallback(Seq(action))
       assert(result.query.isInstanceOf[MergeRows])
       assert(!action.exists(_.containsTag(ConstantFolding.FAILED_TO_EVALUATE)))
     }
@@ -201,7 +224,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
   test("a conditional insert value keeps its own failed folds protected") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       val value = If(key > 0L, key, IntegralDivide(Literal(1L), Literal(0L)))
-      val result = rewrite(Seq(insert(TrueLiteral, value)))
+      val result = rewriteWithFallback(Seq(insert(TrueLiteral, value)))
       val project = result.query.asInstanceOf[Project]
       assert(project.projectList.head.asInstanceOf[Alias].child == value)
     }
@@ -210,7 +233,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
   namedGridTest("preserve false and null insert conditions")(
       Map("false" -> FalseLiteral, "boolean null" -> Literal.create(null, BooleanType),
         "void null" -> Literal(null))) { condition =>
-    val result = rewrite(Seq(insert(condition)))
+    val result = rewriteWithFallback(Seq(insert(condition)))
     val project = result.query.asInstanceOf[Project]
     val expected = if (condition.dataType == NullType) Cast(condition, BooleanType) else condition
     comparePlans(project.child.asInstanceOf[Join].left, Filter(expected, source))

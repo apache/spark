@@ -2006,13 +2006,16 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
-  gridTest("insert-only MERGE defers constant-folding failures")(Seq(
-    "" -> "1 DIV 0",
-    "AND 1 DIV 0 = 1" -> "s.salary",
-    "AND IF(1 DIV 0 = 1, s.salary > 0, s.salary < 0)" -> "s.salary",
-    "AND IF(s.salary > 0, 1 DIV 0 = 1, FALSE)" -> "s.salary"
-  )) { case (condition, salary) =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+  gridTest("insert-only MERGE constant-folding failures with optional fallback")(for {
+    enabled <- Seq(false, true)
+    (condition, salary) <- Seq(
+      "" -> "1 DIV 0",
+      "AND 1 DIV 0 = 1" -> "s.salary",
+      "AND IF(1 DIV 0 = 1, s.salary > 0, s.salary < 0)" -> "s.salary",
+      "AND IF(s.salary > 0, 1 DIV 0 = 1, FALSE)" -> "s.salary")
+  } yield (enabled, condition, salary)) { case (enabled, condition, salary) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
       withTempView("source") {
         // BIGINT avoids wrapping DIVIDE_BY_ZERO in an assignment-cast overflow error.
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
@@ -2027,7 +2030,14 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
              |""".stripMargin
 
         Seq((1, 10L, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
-        sql(merge)
+        if (enabled) {
+          sql(merge)
+        } else {
+          val error = intercept[SparkArithmeticException] {
+            sql(merge)
+          }
+          assert(error.getCondition == "DIVIDE_BY_ZERO")
+        }
         checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
 
         Seq((1, 10L, "hr"), (2, 20L, "hr"))
@@ -2046,7 +2056,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       "current_timezone()")
     inCondition <- Seq(false, true)
   } yield (function, inCondition)) { case (function, inCondition) =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
@@ -2121,7 +2132,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
 
   gridTest("insert-only MERGE preserves condition pushdown with CHECK constraints")(
       Seq(false, true)) { failingValue =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
@@ -2163,7 +2175,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
 
   gridTest("single-insert MERGE accepts nondeterministic values")(Seq(false, true)) {
       failingCondition =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
@@ -2223,7 +2236,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       "AND IF(s.pk > 0, TRUE, 1 DIV 0 = 1)" -> false)
   } yield (value, expectedSalary, condition, conditional)) {
       case (value, expectedSalary, condition, conditional) =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
       withTempView("source", "other") {
         createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
@@ -2247,7 +2261,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
   }
 
   test("single-insert MERGE with a subquery preserves eager value folding") {
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
       withTempView("source", "other") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
@@ -2272,7 +2287,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
 
   gridTest("single-insert MERGE preserves nullable UDF values with CHECK constraints")(
       Seq(false, true)) { failingConstant =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
       withTempView("source") {
         withUserDefinedFunction("merge_plus_one" -> true) {
           spark.udf.register("merge_plus_one", (value: Int) => value + 1)
@@ -2328,6 +2344,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
 
   test("single-insert MERGE initializes nondeterministic values without whole-stage codegen") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
