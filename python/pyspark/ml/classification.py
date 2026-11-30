@@ -3144,6 +3144,7 @@ class _MultilayerPerceptronParams(
     HasStepSize,
     HasSolver,
     HasBlockSize,
+    HasIntermediateStorageLevel,
 ):
     """
     Params for :py:class:`MultilayerPerceptronClassifier`.
@@ -3292,12 +3293,14 @@ class MultilayerPerceptronClassifier(
         initialWeights: Optional[Vector] = None,
         probabilityCol: str = "probability",
         rawPredictionCol: str = "rawPrediction",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ):
         """
         __init__(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                  maxIter=100, tol=1e-6, seed=None, layers=None, blockSize=128, stepSize=0.03, \
                  solver="l-bfgs", initialWeights=None, probabilityCol="probability", \
-                 rawPredictionCol="rawPrediction")
+                 rawPredictionCol="rawPrediction", \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._java_obj = self._new_java_obj(
@@ -3324,12 +3327,14 @@ class MultilayerPerceptronClassifier(
         initialWeights: Optional[Vector] = None,
         probabilityCol: str = "probability",
         rawPredictionCol: str = "rawPrediction",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "MultilayerPerceptronClassifier":
         """
         setParams(self, \\*, featuresCol="features", labelCol="label", predictionCol="prediction", \
                   maxIter=100, tol=1e-6, seed=None, layers=None, blockSize=128, stepSize=0.03, \
                   solver="l-bfgs", initialWeights=None, probabilityCol="probability", \
-                  rawPredictionCol="rawPrediction"):
+                  rawPredictionCol="rawPrediction", \
+                  intermediateStorageLevel="MEMORY_AND_DISK")
         Sets params for MultilayerPerceptronClassifier.
         """
         kwargs = self._input_kwargs
@@ -3389,6 +3394,13 @@ class MultilayerPerceptronClassifier(
         Sets the value of :py:attr:`solver`.
         """
         return self._set(solver=value)
+
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "MultilayerPerceptronClassifier":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
 
 
 class MultilayerPerceptronClassificationModel(
