@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.errors.ExecutionErrors
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.V1WriteCommand
@@ -61,9 +62,9 @@ trait ColumnarToRowTransition extends UnaryExecNode
  * Provides a common executor to translate an [[RDD]] of [[ColumnarBatch]] into an [[RDD]] of
  * [[InternalRow]]. This is inserted whenever such a transition is determined to be needed.
  *
- * The implementation is based off of similar implementations in
- * [[org.apache.spark.sql.execution.python.ArrowEvalPythonExec]] and
- * [[MapPartitionsInRWithArrowExec]]. Eventually this should replace those implementations.
+ * The implementation is based off of a similar implementation in
+ * [[org.apache.spark.sql.execution.python.ArrowEvalPythonExec]]. Eventually this should replace
+ * that implementation.
  */
 case class ColumnarToRowExec(child: SparkPlan)
     extends ColumnarToRowTransition with CodegenSupport with SafeForKWayMerge {
@@ -288,7 +289,12 @@ private object RowToColumnConverter {
     }
   }
 
-  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter = {
+  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter =
+    // A framework type stored as a struct, such as FileType, is converted as its representation.
+    TypeOps.rowRepresentation(dataType).map(getConverterForType(_, nullable))
+      .getOrElse(getConverterForTypeDefault(dataType, nullable))
+
+  private def getConverterForTypeDefault(dataType: DataType, nullable: Boolean): TypeConverter = {
     val core = dataType match {
       case BinaryType => BinaryConverter
       case BooleanType => BooleanConverter
