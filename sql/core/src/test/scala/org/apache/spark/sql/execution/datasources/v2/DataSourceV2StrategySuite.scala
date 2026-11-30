@@ -21,6 +21,7 @@ import java.time.LocalTime
 import java.util.{EnumSet, OptionalLong, TimeZone}
 
 import org.apache.spark.SparkConf
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.{Row, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
@@ -40,6 +41,7 @@ import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTru
 import org.apache.spark.sql.connector.join.{JoinType => V2JoinType}
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, Statistics, SupportsPushDownAggregates, SupportsPushDownJoin, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTopN, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
 import org.apache.spark.sql.execution.{InSubqueryExec, LocalTableScanExec, SubqueryExec}
+import org.apache.spark.sql.execution.python.DummyUDF
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
@@ -1228,7 +1230,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val inferredFilter =
       EqualTo(AttributeReference("s.tz", StringType)(), Literal("UTC"))
     val relation = DataSourceV2Relation.create(
-      new InMemoryCatalystFilterTable(tableSchema, inferredFilter),
+      new InMemoryCatalystFilterTable(tableSchema, Seq(inferredFilter)),
       None,
       None,
       CaseInsensitiveStringMap.empty)
@@ -1251,7 +1253,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val inferredFilter =
       EqualTo(AttributeReference("`a.b`.`c.d`", StringType)(), Literal("PST"))
     val relation = DataSourceV2Relation.create(
-      new InMemoryCatalystFilterTable(tableSchema, inferredFilter),
+      new InMemoryCatalystFilterTable(tableSchema, Seq(inferredFilter)),
       None,
       None,
       CaseInsensitiveStringMap.empty)
@@ -1284,7 +1286,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     Seq(inferredUDF, externalInferredUDF).foreach { udf =>
       val relation = DataSourceV2Relation.create(
-        new InMemoryCatalystFilterTable(schema, udf),
+        new InMemoryCatalystFilterTable(schema, Seq(udf)),
         None,
         None,
         CaseInsensitiveStringMap.empty)
@@ -1310,7 +1312,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     invalidInferredFilters.foreach { inferred =>
       val schema = StructType(Seq(StructField("id", LongType, nullable = false)))
       val relation = DataSourceV2Relation.create(
-        new InMemoryCatalystFilterTable(schema, inferred),
+        new InMemoryCatalystFilterTable(schema, Seq(inferred)),
         None,
         None,
         CaseInsensitiveStringMap.empty)
@@ -1335,7 +1337,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     invalidInferredFilters.foreach { inferred =>
       val relation = DataSourceV2Relation.create(
-        new InMemoryCatalystFilterTable(schema, inferred),
+        new InMemoryCatalystFilterTable(schema, Seq(inferred)),
         None,
         None,
         CaseInsensitiveStringMap.empty)
@@ -1352,7 +1354,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val ambiguousInferred =
       GreaterThan(AttributeReference("Id", LongType)(), Literal(0L))
     val ambiguousRelation = DataSourceV2Relation.create(
-      new InMemoryCatalystFilterTable(ambiguousSchema, ambiguousInferred),
+      new InMemoryCatalystFilterTable(ambiguousSchema, Seq(ambiguousInferred)),
       None,
       None,
       CaseInsensitiveStringMap.empty)
@@ -1370,7 +1372,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       StructField("value", LongType, nullable = false)))
     val inferred = EqualTo(BoundReference(99, LongType, nullable = false), Literal(0L))
     val relation = DataSourceV2Relation.create(
-      new InMemoryCatalystFilterTable(schema, inferred),
+      new InMemoryCatalystFilterTable(schema, Seq(inferred)),
       None,
       None,
       CaseInsensitiveStringMap.empty)
@@ -1398,7 +1400,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     invalidInferredFilters.foreach { inferred =>
       val relation = DataSourceV2Relation.create(
-        new InMemoryCatalystFilterTable(schema, inferred),
+        new InMemoryCatalystFilterTable(schema, Seq(inferred)),
         None,
         None,
         CaseInsensitiveStringMap.empty)
@@ -1430,7 +1432,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     invalidInferredFilters.foreach { inferred =>
       assert(inferred.resolved && inferred.dataType == BooleanType)
       val relation = DataSourceV2Relation.create(
-        new InMemoryCatalystFilterTable(schema, inferred, estimateInferred = estimateInferred),
+        new InMemoryCatalystFilterTable(schema, Seq(inferred), estimateInferred = estimateInferred),
         None,
         None,
         CaseInsensitiveStringMap.empty)
@@ -1469,7 +1471,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
         assert(inferred.resolved)
       }
       val relation = DataSourceV2Relation.create(
-        new InMemoryCatalystFilterTable(schema, inferred, estimateInferred = estimateInferred),
+        new InMemoryCatalystFilterTable(schema, Seq(inferred), estimateInferred = estimateInferred),
         None,
         None,
         CaseInsensitiveStringMap.empty)
@@ -1493,7 +1495,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       EqualTo(AttributeReference("a", BooleanType)(), Literal(true)),
       EqualTo(AttributeReference("b", BooleanType)(), Literal(true)))
     val relation = DataSourceV2Relation.create(
-      new InMemoryCatalystFilterTable(schema, inferred),
+      new InMemoryCatalystFilterTable(schema, Seq(inferred)),
       None,
       None,
       CaseInsensitiveStringMap.empty)
@@ -1680,6 +1682,390 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     }, s"inferred filters must not survive variant pushdown:\n$pushedPlan")
   }
 
+  // Filter order and grouping
+
+  private val filterGroupingSchema = new StructType().add("value", "int").add("other", "int")
+
+  private case class PushdownMode(name: String, isFullyPushed: Expression => Boolean) {
+    override def toString: String = name
+  }
+
+  private val noPushdown = PushdownMode("none pushed", _ => false)
+  private val equalityPushdown = PushdownMode("equalities pushed", _.isInstanceOf[EqualTo])
+  private val fullPushdown = PushdownMode("all deterministic filters pushed", _ => true)
+  private val pushdownModes = Seq(noPushdown, equalityPushdown, fullPushdown)
+
+  gridTest("SPARK-62453: preserve grouping before BooleanSimplification")(
+      Seq(false, true)) { adjustStatistics =>
+    val source = newFilterGroupingRelation(adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val firstNotIn = Not(In(value, Seq(Literal(1), Literal(2), Literal(3))))
+    val secondNotIn = Not(In(value, Seq(Literal(4), Literal(5))))
+    val first = Or(IsNull(value), firstNotIn)
+    val second = Or(IsNull(value), secondNotIn)
+    val notNull = IsNotNull(queryColumn(source, "other"))
+    val condition = And(first, And(second, notNull))
+    val originalPlan = Filter(condition, source)
+    assert(BooleanSimplification(originalPlan) == originalPlan)
+
+    // Regrouping AND exposes the shared IsNull expression to BooleanSimplification.
+    val leftAssociatedCondition = And(And(first, second), notNull)
+    val factoredCondition = And(Or(IsNull(value), And(firstNotIn, secondNotIn)), notNull)
+    assert(BooleanSimplification(Filter(leftAssociatedCondition, source)) ==
+      Filter(factoredCondition, source))
+
+    val (conditions, scan) = pushDown(originalPlan)
+    assert(conditions == Seq(condition))
+    assert(BooleanSimplification(Filter(conditions.head, scan)) == Filter(condition, scan))
+  }
+
+  gridTest("SPARK-62453: retain residual grouping after partial pushdown")(
+      Seq(false, true)) { adjustStatistics =>
+    val source = newFilterGroupingRelation(equalityPushdown, adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val first = GreaterThan(value, Literal(1))
+    val pushed = EqualTo(value, Literal(2))
+    val third = GreaterThan(value, Literal(3))
+    val fourth = GreaterThan(value, Literal(4))
+    val condition = And(And(first, pushed), And(third, fourth))
+
+    val (conditions, scan) = pushDown(Project(Seq(value), Filter(condition, source)))
+
+    val expected = if (adjustStatistics) condition else And(first, And(third, fourth))
+    assert(conditions == Seq(expected))
+    assert(scan.output.map(_.name) == Seq("value"))
+  }
+
+  gridTest("SPARK-62453: restore fully pushed filters only for statistics adjustment")(
+      Seq(false, true)) { adjustStatistics =>
+    val source = newFilterGroupingRelation(fullPushdown, adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val Seq(first, second, third, fourth) = (1 to 4).map(i => GreaterThan(value, Literal(i)))
+    val condition = And(And(first, second), And(third, fourth))
+
+    val (conditions, scan) = pushDown(Project(Seq(value), Filter(condition, source)))
+
+    assert(conditions == (if (adjustStatistics) Seq(condition) else Nil))
+    assert(scan.output.map(_.name) == Seq("value"))
+  }
+
+  test("SPARK-62453: keep matching predicates inside OR") {
+    val source = newFilterGroupingRelation(equalityPushdown, adjustStatistics = false)
+    val value = queryColumn(source, "value")
+    val pushed = EqualTo(value, Literal(2))
+    val disjunction = Or(pushed, IsNull(value))
+    val random = newRandomPredicate()
+    val condition = And(pushed, And(disjunction, random))
+
+    val (conditions, scan) = pushDown(Filter(condition, source))
+
+    assert(conditions == Seq(And(disjunction, random)))
+    assert(scan.pushedFilters == Seq(pushed))
+  }
+
+  test("SPARK-62453: fall back when a fully pushed column is pruned") {
+    val source = newFilterGroupingRelation(equalityPushdown, adjustStatistics = true)
+    val value = queryColumn(source, "value")
+    val first = GreaterThan(value, Literal(1))
+    val pushed = EqualTo(queryColumn(source, "other"), Literal(2))
+    val third = GreaterThan(value, Literal(3))
+    val fourth = GreaterThan(value, Literal(4))
+    val condition = And(And(first, pushed), And(third, fourth))
+    val (conditions, scan) = pushDown(Project(Seq(value), Filter(condition, source)))
+    assert(conditions == Seq(And(And(first, third), fourth)))
+    assert(scan.output.map(_.name) == Seq("value"))
+    assert(conditions.forall(_.references.subsetOf(scan.outputSet)))
+  }
+
+  test("SPARK-62453: group inferred adjustment filters below query filters") {
+    val reportedValue = AttributeReference("value", IntegerType)()
+    val reportedFilters = Seq(
+      IsNotNull(reportedValue), GreaterThan(reportedValue, Literal(0)))
+    val source = newFilterGroupingRelation(equalityPushdown, inferredFilters = reportedFilters)
+    val value = queryColumn(source, "value")
+    val first = GreaterThan(value, Literal(1))
+    val second = EqualTo(value, Literal(2))
+    val third = GreaterThan(value, Literal(3))
+    val condition = And(first, And(second, third))
+
+    val pushedPlan = V2ScanRelationPushDown(Filter(condition, source))
+
+    val scan = findScan(pushedPlan)
+    val inferred = Seq(IsNotNull(value), GreaterThan(value, Literal(0)))
+    val inferredCondition = And(inferred.head, inferred.last)
+    assert(pushedPlan == Filter(condition, Filter(inferredCondition, scan)))
+    assert(scan.inferredFilters == inferred)
+
+    // CombineFilters flattens the outer condition and keeps the inner condition on the left.
+    val combined = Filter(And(inferredCondition, And(And(first, second), third)), scan)
+    assert(CombineFilters(pushedPlan) == combined)
+  }
+
+  gridTest("SPARK-62453: retain additional residual filters")(
+      Seq(false, true)) { adjustStatistics =>
+    val source = newFilterGroupingRelation(adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val first = GreaterThan(value, Literal(1))
+    val second = GreaterThan(value, Literal(2))
+    val third = GreaterThan(value, Literal(3))
+    val extra = GreaterThan(value, Literal(4))
+    val condition = And(first, And(second, third))
+    val (conditions, _) = pushDown(Filter(extra, Filter(condition, source)))
+    assert(conditions == Seq(And(And(And(first, second), third), extra)))
+  }
+
+  gridTest("SPARK-62453: preserve predicate order, grouping and repeated occurrences")(
+      for {
+        adjustStatistics <- Seq(false, true)
+        mode <- pushdownModes
+      } yield (adjustStatistics, mode)) { case (adjustStatistics, mode) =>
+    val source = newFilterGroupingRelation(pushdownMode = mode, adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val firstCall = newRandomPredicate()
+    val secondCall = newRandomPredicate()
+    assert(firstCall == secondCall)
+    assert(!(firstCall eq secondCall))
+    val greater = GreaterThan(value, Literal(1))
+    val equal = EqualTo(value, Literal(2))
+    val tail = And(secondCall, And(greater, firstCall))
+    val condition = And(firstCall, And(greater, And(equal, tail)))
+
+    val (conditions, _) = pushDown(Filter(condition, source))
+
+    val expected = if (adjustStatistics) {
+      condition
+    } else {
+      mode match {
+        case `noPushdown` => condition
+        case `equalityPushdown` => And(firstCall, And(greater, tail))
+        case `fullPushdown` => And(firstCall, And(secondCall, firstCall))
+        case other => fail(s"Unexpected pushdown mode: $other")
+      }
+    }
+    assert(conditions == Seq(expected))
+    val calls = conditions.flatMap(splitConjunctivePredicates).filterNot(_.deterministic)
+    assert(calls.corresponds(Seq(firstCall, secondCall, firstCall))(_ eq _))
+  }
+
+  test("SPARK-62453: preserve nondeterministic grouping during name normalization") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val source = newFilterGroupingRelation()
+      val value = queryColumn(source, "VALUE")
+      val udf = newNonDeterministicUdf(value)
+      val condition = And(udf, And(GreaterThan(value, Literal(1)), IsNotNull(value)))
+
+      val (conditions, _) = pushDown(Filter(condition, source))
+
+      val normalizedValue = queryColumn(source, "value")
+      val expected = And(udf.copy(children = Seq(normalizedValue)),
+        And(GreaterThan(normalizedValue, Literal(1)), IsNotNull(normalizedValue)))
+      assert(conditions == Seq(expected))
+    }
+  }
+
+  gridTest("SPARK-62453: retain rewritten deterministic residuals")(
+      Seq(false, true)) { adjustStatistics =>
+    val source = newFilterGroupingRelation(adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val first = GreaterThan(value, Literal(1))
+    val second = GreaterThan(value, Literal(2))
+    val originalCondition = And(first, And(second, IsNotNull(value)))
+    val holder = holderWithOriginalCondition(source, originalCondition)
+    val rewritten = And(first, GreaterThan(value, Literal(3)))
+    val result = V2ScanRelationPushDown.pruneColumns(Filter(rewritten, holder))
+    assert(filterConditions(result) == Seq(rewritten))
+  }
+
+  gridTest("SPARK-62453: retain changed nondeterministic residuals")(
+      Seq("replaced", "reordered", "duplicated", "removed")) { change =>
+    val source = newFilterGroupingRelation(adjustStatistics = false)
+    val first = newRandomPredicate()
+    val second = newRandomPredicate()
+    val deterministic = GreaterThan(queryColumn(source, "value"), Literal(1))
+    val originalCondition = And(first, And(deterministic, second))
+    val holder = holderWithOriginalCondition(source, originalCondition)
+    val currentCalls = change match {
+      case "replaced" => Seq(newRandomPredicate(), second)
+      case "reordered" => Seq(second, first)
+      case "duplicated" => Seq(first, second, first)
+      case "removed" => Seq(first)
+    }
+    val current = (Seq(deterministic) ++ currentCalls).reduceLeft(And)
+    // Model another rule changing residuals between filter pushdown and column pruning.
+    val changed = Filter(current, holder)
+    val result = V2ScanRelationPushDown.pruneColumns(changed)
+    val conditions = filterConditions(result)
+
+    assert(conditions == Seq(current))
+    val calls = conditions.flatMap(splitConjunctivePredicates).filterNot(_.deterministic)
+    assert(calls.corresponds(currentCalls)(_ eq _))
+  }
+
+  gridTest("SPARK-62453: retain an outer nondeterministic filter")(
+      Seq(false, true)) { adjustStatistics =>
+    val source = newFilterGroupingRelation(fullPushdown, adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val originalCondition = GreaterThan(value, Literal(1))
+    val randomCondition = newRandomPredicate()
+    val plan = Filter(randomCondition, Filter(originalCondition, source))
+    assert(CombineFilters(plan) == plan)
+    val (conditions, scan) = pushDown(plan)
+
+    val expected = if (adjustStatistics) {
+      And(randomCondition, originalCondition)
+    } else {
+      randomCondition
+    }
+    assert(conditions == Seq(expected))
+    assert(scan.pushedFilters == Seq(originalCondition))
+  }
+
+  gridTest("SPARK-62453: retain grouping through nested schema pruning")(
+      Seq(false, true)) { adjustStatistics =>
+    withSQLConf(
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val structType = new StructType().add("unused", "int").add("value", "int")
+      val source = newFilterGroupingRelation(
+        pushdownMode = equalityPushdown,
+        adjustStatistics = adjustStatistics,
+        sourceSchema = new StructType().add("s", structType))
+      val value = GetStructField(queryColumn(source, "S"), 1, Some("value"))
+      val random = newRandomPredicate()
+      val condition = And(random, And(GreaterThan(value, Literal(1)),
+        And(EqualTo(value, Literal(2)), GreaterThan(value, Literal(3)))))
+
+      val (conditions, scan) = pushDown(
+        Project(Seq(Alias(value, "selected")()), Filter(condition, source)))
+
+      assert(scan.scan.readSchema() ==
+        new StructType().add("s", new StructType().add("value", "int")))
+      val prunedValue = GetStructField(scan.output.head, 0)
+      val remaining = if (adjustStatistics) {
+        And(EqualTo(prunedValue, Literal(2)), GreaterThan(prunedValue, Literal(3)))
+      } else {
+        GreaterThan(prunedValue, Literal(3))
+      }
+      assert(conditions == Seq(And(random, And(GreaterThan(prunedValue, Literal(1)), remaining))))
+      assert(conditions.forall(_.references.subsetOf(scan.outputSet)))
+      assert(splitConjunctivePredicates(conditions.head).head eq random)
+      assert(scan.outputBoundPushedFilters == Seq(EqualTo(prunedValue, Literal(2))))
+      val originalPushed = Seq(EqualTo(value, Literal(2)))
+      assert(scan.pushedFilters.corresponds(originalPushed)(_.semanticEquals(_)))
+    }
+  }
+
+  test("SPARK-62453: fall back when a fully pushed nested field is pruned") {
+    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val structType = new StructType().add("pushed", "int").add("value", "int")
+      val source = newFilterGroupingRelation(
+        pushdownMode = equalityPushdown,
+        sourceSchema = new StructType().add("s", structType))
+      val struct = queryColumn(source, "s")
+      val value = GetStructField(struct, 1)
+      val condition = And(GreaterThan(value, Literal(1)),
+        And(EqualTo(GetStructField(struct, 0), Literal(2)), GreaterThan(value, Literal(3))))
+      val (conditions, scan) = pushDown(
+        Project(Seq(Alias(value, "selected")()), Filter(condition, source)))
+
+      assert(scan.scan.readSchema() ==
+        new StructType().add("s", new StructType().add("value", "int")))
+      val prunedValue = GetStructField(scan.output.head, 0)
+      assert(conditions == Seq(
+        And(GreaterThan(prunedValue, Literal(1)), GreaterThan(prunedValue, Literal(3)))))
+      assert(conditions.forall(_.references.subsetOf(scan.outputSet)))
+      assert(scan.pushedFilters == Seq(EqualTo(GetStructField(struct, 0), Literal(2))))
+      assert(scan.outputBoundPushedFilters.isEmpty)
+    }
+  }
+
+  test("SPARK-62453: retain residual order after pruning a pushed nested field") {
+    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val structType = new StructType().add("pushed", "int").add("value", "int")
+      val source = newFilterGroupingRelation(
+        pushdownMode = equalityPushdown,
+        adjustStatistics = false,
+        sourceSchema = new StructType().add("s", structType))
+      val struct = queryColumn(source, "s")
+      val value = GetStructField(struct, 1)
+      val random = newRandomPredicate()
+      val pushed = EqualTo(GetStructField(struct, 0), Literal(2))
+      val condition = And(random, And(GreaterThan(value, Literal(1)),
+        And(pushed, GreaterThan(value, Literal(3)))))
+
+      val (conditions, scan) = pushDown(
+        Project(Seq(Alias(value, "selected")()), Filter(condition, source)))
+
+      assert(scan.scan.readSchema() ==
+        new StructType().add("s", new StructType().add("value", "int")))
+      val prunedValue = GetStructField(scan.output.head, 0)
+      val expected = And(random,
+        And(GreaterThan(prunedValue, Literal(1)), GreaterThan(prunedValue, Literal(3))))
+      assert(conditions == Seq(expected))
+      assert(conditions.forall(_.references.subsetOf(scan.outputSet)))
+      assert(splitConjunctivePredicates(conditions.head).head eq random)
+      assert(scan.pushedFilters == Seq(pushed))
+      assert(scan.outputBoundPushedFilters.isEmpty)
+    }
+  }
+
+  private def newFilterGroupingRelation(
+      pushdownMode: PushdownMode = noPushdown,
+      adjustStatistics: Boolean = true,
+      inferredFilters: Seq[Expression] = Nil,
+      sourceSchema: StructType = filterGroupingSchema): DataSourceV2Relation = {
+    val table = new InMemoryCatalystFilterTable(
+      sourceSchema,
+      inferredFilters,
+      scanFactory = Some(new FilterGroupingScan(_, adjustStatistics)),
+      fullyPushed = pushdownMode.isFullyPushed)
+    DataSourceV2Relation.create(table, None, None)
+  }
+
+  private class FilterGroupingScan(requiredSchema: StructType, adjustStatistics: Boolean)
+      extends Scan with SupportsSparkFilterEstimation {
+    override def readSchema(): StructType = requiredSchema
+    override def toBatch: Batch = emptyBatch
+    override def reflectsFullyPushedDownFilters(): Boolean = !adjustStatistics
+  }
+
+  /** The relation's column as a query resolves it when spelling it `name`. */
+  private def queryColumn(relation: DataSourceV2Relation, name: String): AttributeReference =
+    relation.output.find(_.name.equalsIgnoreCase(name)).get.withName(name)
+
+  // Calls are structurally equal, but each must remain a distinct predicate occurrence.
+  private def newRandomPredicate(): Expression = GreaterThan(Rand(Literal(0L)), Literal(0.5))
+
+  private def newNonDeterministicUdf(value: Expression): PythonUDF = {
+    PythonUDF("f", new DummyUDF, BooleanType, Seq(value),
+      PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = false)
+  }
+
+  // Build the intermediate state so tests can change residual filters before column pruning.
+  private def holderWithOriginalCondition(
+      relation: DataSourceV2Relation,
+      condition: Expression): ScanBuilderHolder = {
+    val builder = relation.table.asInstanceOf[SupportsRead]
+      .newScanBuilder(CaseInsensitiveStringMap.empty)
+    val holder = ScanBuilderHolder(relation.output, relation, builder)
+    holder.originalFilterCondition = Some(condition)
+    holder
+  }
+
+  private def filterConditions(plan: LogicalPlan): Seq[Expression] = {
+    plan.collect { case Filter(condition, _) => condition }
+  }
+
+  private def findScan(plan: LogicalPlan): DataSourceV2ScanRelation = {
+    plan.collectFirst { case scan: DataSourceV2ScanRelation => scan }
+      .getOrElse(fail("expected a V2 scan relation"))
+  }
+
+  private def pushDown(plan: LogicalPlan): (Seq[Expression], DataSourceV2ScanRelation) = {
+    val pushedPlan = V2ScanRelationPushDown(plan)
+    (filterConditions(pushedPlan), findScan(pushedPlan))
+  }
+
   private def newPushdownRelation(
       inferredColumn: String = "id"): (PushdownTable, DataSourceV2Relation) = {
     val schema = StructType(Seq(
@@ -1726,7 +2112,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val inferredFilter =
       GreaterThanOrEqual(AttributeReference("value", LongType)(), Literal(0L))
     val relation = DataSourceV2Relation.create(
-      new InMemoryCatalystFilterTable(schema, inferredFilter, Some(scanFactory)),
+      new InMemoryCatalystFilterTable(schema, Seq(inferredFilter), Some(scanFactory)),
       None,
       None,
       CaseInsensitiveStringMap.empty)
@@ -1760,9 +2146,10 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
   private class InMemoryCatalystFilterTable(
       tableSchema: StructType,
-      inferredFilter: Expression,
+      inferredFilters: Seq[Expression] = Nil,
       scanFactory: Option[StructType => Scan] = None,
-      estimateInferred: Boolean = true) extends Table with SupportsRead {
+      estimateInferred: Boolean = true,
+      fullyPushed: Expression => Boolean = _ => false) extends Table with SupportsRead {
 
     override def name(): String = "in-memory-catalyst-filter-table"
 
@@ -1773,14 +2160,15 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
       new InMemoryCatalystFilterScanBuilder(
-        tableSchema, inferredFilter, scanFactory, estimateInferred)
+        tableSchema, inferredFilters, scanFactory, estimateInferred, fullyPushed)
   }
 
   private class InMemoryCatalystFilterScanBuilder(
       tableSchema: StructType,
-      inferredFilter: Expression,
+      reportedInferredFilters: Seq[Expression],
       scanFactory: Option[StructType => Scan],
-      estimateInferred: Boolean)
+      estimateInferred: Boolean,
+      fullyPushed: Expression => Boolean)
     extends ScanBuilder
     with SupportsPushDownCatalystFilters
     with SupportsPushDownRequiredColumns {
@@ -1801,11 +2189,12 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       this.requiredSchema = requiredSchema
     }
 
-    override def pushFilters(filters: Seq[Expression]): Seq[Expression] = filters
+    override def pushFilters(filters: Seq[Expression]): Seq[Expression] =
+      filters.filterNot(fullyPushed)
 
     override def pushedFilters: Array[Predicate] = Array.empty
 
-    override def inferredFilters: Seq[Expression] = Seq(inferredFilter)
+    override def inferredFilters: Seq[Expression] = reportedInferredFilters
   }
 
   private class PushdownTable(
