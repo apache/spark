@@ -686,6 +686,61 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  // With the sort-merge as-of join, a cache of a SQL ASOF JOIN USING serves the same batch
+  // DataFrame join on column names. The restart finds the joins to restore before any cache is
+  // read, so it still gives both key columns back, and the restored join does not read that
+  // cache of one key column. Fails with STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE if the cache hides
+  // the join from the restore, and fails if a batch reads the cache.
+  test("cached SQL ASOF JOIN USING of a batch DataFrame ASOF join with using columns in a " +
+      "stream, then dropDuplicates(), restarts with both key columns") {
+    withSQLConf(
+        SQLConf.SORT_MERGE_AS_OF_JOIN_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withTempView("trades", "quotes") {
+        val trades = Seq((5, "A", 1)).toDF("ts", "sym", "qty").asInstanceOf[classic.DataFrame]
+        val quotes = Seq((2, "A", 100)).toDF("ts", "sym", "bid").asInstanceOf[classic.DataFrame]
+        trades.createOrReplaceTempView("trades")
+        quotes.createOrReplaceTempView("quotes")
+        def join(): DataFrame = trades.joinAsOf(
+          quotes, trades.col("ts"), quotes.col("ts"), usingColumns = Seq("sym"),
+          joinType = "left", tolerance = null, allowExactMatches = true, direction = "backward")
+        val input = MemoryStream[Int]
+        withTempDir { checkpoint =>
+          withSQLConf(keepBothUsingColumns -> "true") {
+            testStream(dedupWithBatchJoin(input, join()))(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              AddData(input, 1),
+              CheckNewAnswer(Row(1, 5, "A", 1, 2, "A", 100)),
+              StopStream)
+          }
+          val sqlJoin = sql(
+            "SELECT * FROM trades LEFT ASOF JOIN quotes " +
+              "MATCH_CONDITION (trades.ts >= quotes.ts) USING (sym)").cache()
+          try {
+            assert(spark.sharedState.cacheManager.lookupCachedData(join()).isDefined)
+            val df = dedupWithBatchJoin(input, join())
+            assertHasJoinToRestore(df)
+            testStream(df)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              // The restored state drops 1, seen before the restart.
+              AddData(input, 1, 3),
+              CheckNewAnswer(Row(3, "A", 5, 1, 2, 100)),
+              AssertOnQuery { q =>
+                val plan = q.lastExecution.executedPlan
+                assert(find(plan)(_.isInstanceOf[InMemoryTableScanExec]).isEmpty, plan)
+                true
+              },
+              StopStream)
+          } finally {
+            sqlJoin.unpersist()
+          }
+        }
+      }
+    }
+  }
+
   // dropDuplicates("sym") keys on the sym columns, which are keys of the lower join only. The
   // upper join lists the output of the lower one with one key column, so it gets both key
   // columns back too. Fails with STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE if the restart keys on

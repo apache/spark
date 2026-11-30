@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Filter, Join, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -288,6 +289,63 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
               assert(sortedRows(df) == sortedRows(sqlDf))
               assert(sortedRows(df) == sortedRows(expected))
             }
+          }
+        }
+      }
+  }
+
+  // A SQL ASOF JOIN USING and a DataFrame join on the same column names differ only in the mark
+  // of the DataFrame join, so a cache of one serves the other. Without the sort-merge as-of join,
+  // the DataFrame join takes another plan. Fails if the mark is part of the canonical form, if a
+  // join given both key columns back reads the cache of a join with one key column, or if a
+  // join of another type, direction or column names reads it.
+  gridTest("usingColumns and SQL ASOF JOIN USING read the cache of each other")(
+    asOfConfs.filter { case (_, sortMerge, _) => sortMerge }) {
+    case (singlePass, sortMerge, ansi) =>
+      withTempView("trades", "quotes") {
+        val (trades, quotes) = prepareTradesQuotes()
+        trades.createOrReplaceTempView("trades")
+        quotes.createOrReplaceTempView("quotes")
+        withAsOfConf(singlePass, sortMerge, ansi) {
+          def readsCache(df: DataFrame): Boolean =
+            df.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+          for ((joinType, sqlJoinType) <- Seq("inner" -> "INNER", "left" -> "LEFT")) {
+            def sqlJoin(): DataFrame = sql(
+              s"""SELECT * FROM trades $sqlJoinType ASOF JOIN quotes
+                 |MATCH_CONDITION (trades.ts >= quotes.ts) USING (sym)""".stripMargin)
+            def dfJoin(): DataFrame = usingJoin(trades, quotes, Seq("sym"), joinType)
+            val expected = sortedRows(sqlJoin())
+            val restored = restore(dfJoin().where("qty > 0").queryExecution.analyzed)
+            val apis = Seq(("SQL", () => sqlJoin(), () => dfJoin()),
+              ("DataFrame", () => dfJoin(), () => sqlJoin()))
+            for ((api, cached, other) <- apis) {
+              withClue(s"$joinType, cached through $api: ") {
+                val cachedJoin = cached().cache()
+                try {
+                  assert(readsCache(other()), other().queryExecution.withCachedData)
+                  assert(sortedRows(other()) == expected)
+                  withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+                    val bothKeys = classic.Dataset.ofRows(spark, restored)
+                    assert(!readsCache(bothKeys), bothKeys.queryExecution.withCachedData)
+                    assert(sortedRows(bothKeys) == expected)
+                  }
+                } finally {
+                  cachedJoin.unpersist(blocking = true)
+                }
+              }
+            }
+          }
+          val inner = usingJoin(trades, quotes, Seq("sym"), "inner").cache()
+          try {
+            assert(readsCache(usingJoin(trades, quotes, Seq("sym"), "inner")))
+            Seq(
+              usingJoin(trades, quotes, Seq("sym"), "left"),
+              usingJoin(trades, quotes, Seq("sym"), "inner", direction = "forward"),
+              usingJoin(trades, quotes, Seq("sym", "ex"), "inner")).foreach { other =>
+              assert(!readsCache(other), other.queryExecution.withCachedData)
+            }
+          } finally {
+            inner.unpersist(blocking = true)
           }
         }
       }
