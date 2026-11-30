@@ -1467,7 +1467,12 @@ class MemberAttendant:
             assert data is not None  # launch() saved it
             process_start_id = self._pool._process_start_id(data["pid"])
             if process_start_id is None:
-                raise RuntimeError(f"could not identify launched server pid {data['pid']}")
+                raise PySparkRuntimeError(
+                    errorClass="LOCAL_CONNECT_SERVER_START_FAILED",
+                    messageParameters={
+                        "reason": f"could not identify launched server pid {data['pid']}"
+                    },
+                )
             data["process_start_id"] = process_start_id
         except Exception as e:
             self._log(f"boot failed: {e!r}")
