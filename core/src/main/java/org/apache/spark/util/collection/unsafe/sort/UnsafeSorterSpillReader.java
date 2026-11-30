@@ -131,7 +131,8 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
     JavaUtils.readFully(in, arr, 0, recordLength);
     numRecordsRemaining--;
     if (numRecordsRemaining == 0) {
-      close();
+      // The caller still reads this record, so only the file is closed here.
+      closeStream();
     }
   }
 
@@ -155,8 +156,22 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
     return keyPrefix;
   }
 
+  /**
+   * Closes the file and drops the record buffer, so the current record can no longer be read from
+   * this reader. The task completion listener keeps the reader until the task ends, so a closed
+   * reader must not keep its buffer.
+   */
   @Override
   public void close() throws IOException {
+    try {
+      closeStream();
+    } finally {
+      arr = null;
+      baseObject = null;
+    }
+  }
+
+  private void closeStream() throws IOException {
    if (in != null) {
      try {
        in.close();
