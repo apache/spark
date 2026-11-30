@@ -682,21 +682,22 @@ object WatermarkSupport {
       optionalWatermarkMs: Option[Long]): Option[Expression] = {
     if (optionalWatermarkExpression.isEmpty || optionalWatermarkMs.isEmpty) return None
 
-    val watermarkAttribute = optionalWatermarkExpression.get
-    // If we are evicting based on a window, use the end of the window. Otherwise just
-    // use the attribute itself.
-    val evictionExpression =
-      if (watermarkAttribute.dataType.isInstanceOf[StructType]) {
-        LessThanOrEqual(
-          GetStructField(watermarkAttribute, 1),
-          Literal(optionalWatermarkMs.get * 1000))
-      } else {
-        LessThanOrEqual(
-          watermarkAttribute,
-          Literal(optionalWatermarkMs.get * 1000))
-      }
-    Some(evictionExpression)
+    Some(LessThanOrEqual(
+      eventTimeValue(optionalWatermarkExpression.get),
+      Literal(optionalWatermarkMs.get * 1000)))
   }
+
+  /**
+   * The event time, in microseconds, that a watermark column carries: the column itself for a
+   * timestamp, or the end of the window for a window struct.
+   */
+  def eventTimeValue(eventTimeColumn: Expression): Expression =
+    if (eventTimeColumn.dataType.isInstanceOf[StructType]) {
+      // NOTE: We assume this is a window struct, whose second field is the end.
+      GetStructField(eventTimeColumn, 1)
+    } else {
+      eventTimeColumn
+    }
 
   /**
    * Find the column which is marked as "event time" column.
@@ -1674,7 +1675,11 @@ case class StreamingDeduplicateWithinWatermarkExec(
 
   protected val extraOptionOnStateStore: Map[String, String] = Map.empty
 
-  // Below three variables are defined as lazy, as evaluating these variables does not work with
+  // Read when the plan is built, so that rows expire on the same scale as the watermark.
+  private val watermarkReadsWindowEnd: Boolean =
+    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
+  // Below variables are defined as lazy, as evaluating these variables does not work with
   // canonicalized plan. Specifically, attributes in child won't have an event time column in
   // the canonicalized plan. These variables are NOT referenced in canonicalized plan, hence
   // defining these variables as lazy would avoid such error.
@@ -1682,6 +1687,15 @@ case class StreamingDeduplicateWithinWatermarkExec(
     allowMultipleEventTimeColumns = false).get
   private lazy val delayThresholdMs = eventTimeCol.metadata.getLong(EventTimeWatermark.delayKey)
   private lazy val eventTimeColOrdinal: Int = child.output.indexOf(eventTimeCol)
+  // The event time of a row, in microseconds, as the watermark reads it: the end of the window
+  // for a window struct column.
+  @transient private lazy val eventTimeMicros: UnsafeRow => Long =
+    EventTimeWatermarkExec.eventTimeValue(eventTimeCol, watermarkReadsWindowEnd) match {
+      case _: Attribute => row => row.getLong(eventTimeColOrdinal)
+      case value =>
+        val projection = UnsafeProjection.create(value :: Nil, child.output)
+        row => projection(row).getLong(0)
+    }
 
   protected def initializeReusedDupInfoRow(): Option[UnsafeRow] = {
     val timeoutToUnsafeRow = UnsafeProjection.create(schemaForValueRow)
@@ -1697,9 +1711,7 @@ case class StreamingDeduplicateWithinWatermarkExec(
     assert(reusedDupInfoRow.isDefined, "This should have reused row.")
     val timeoutRow = reusedDupInfoRow.get
 
-    // We expect data type of event time column to be TimestampType or TimestampNTZType which both
-    // are internally represented as Long.
-    val timestamp = data.getLong(eventTimeColOrdinal)
+    val timestamp = eventTimeMicros(data)
     // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
     val expiresAt = timestamp + DateTimeUtils.millisToMicros(delayThresholdMs)
 

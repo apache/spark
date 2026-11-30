@@ -23,6 +23,24 @@ Note that this migration guide describes the items specific to Structured Stream
 Many items of SQL migration can be applied when migrating Structured Streaming to higher versions.
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
 
+## Upgrading from Structured Streaming 4.4 to 4.5
+
+- Since Spark 4.5, a watermark defined on a window column, such as
+  `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks
+  the end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its
+  window plus the delay. Previously, both used the internal layout of the window struct instead of
+  its end, which reads as a time on 1970-01-01, so the watermark and the event time statistics in
+  `StreamingQueryProgress` stayed near 1970: state was not evicted, append mode aggregations did
+  not emit, and late rows were not dropped. Existing queries use the end of the window after a
+  restart, so at their first micro-batch with data the watermark moves to the latest window end
+  minus the delay. Rows older than that are then dropped as late, windows kept in state are
+  emitted and evicted, and event time timers and timeouts fire. Keys that
+  `dropDuplicatesWithinWatermark` kept before the upgrade expire at that point too, so a later
+  duplicate of such a key is emitted once more. To keep the previous behavior, set
+  `spark.sql.streaming.watermark.readWindowEnd` to `false` before restarting. Setting it after the
+  watermark advanced does not move the watermark back, and `dropDuplicatesWithinWatermark` then
+  no longer drops duplicates across micro-batches.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join

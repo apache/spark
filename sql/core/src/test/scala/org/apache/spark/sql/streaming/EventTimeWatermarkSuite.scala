@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC
 import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeStats, StateStoreSaveExec}
 import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
-import org.apache.spark.sql.functions.{count, expr, struct, timestamp_seconds, to_timestamp, window}
+import org.apache.spark.sql.functions.{count, expr, struct, timestamp_seconds, to_timestamp, when, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode._
 import org.apache.spark.tags.SlowSQLTest
@@ -785,6 +785,77 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
       CheckNewAnswer(),
       assertNumStateRows(2)
     )
+  }
+
+  // A count per 10 second window, with the watermark on the window column. Event times are in
+  // seconds, later than the time a struct reads as when taken for a timestamp (68719 seconds).
+  private def countPerWatermarkedWindow(input: MemoryStream[Int]): Dataset[(Long, Long)] =
+    input.toDF()
+      .select(window(timestamp_seconds($"value"), "10 seconds").as("w"))
+      .withWatermark("w", "10 seconds")
+      .groupBy($"w")
+      .agg(count("*").as("count"))
+      .select($"w".getField("start").cast("long").as[Long], $"count".as[Long])
+
+  test("SPARK-62479: a watermark on a window column tracks the end of the window") {
+    val input = MemoryStream[Int]
+    testStream(countPerWatermarkedWindow(input))(
+      AddData(input, 100001, 100002, 100003),
+      CheckNewAnswer(),
+      // The event time of window [100000, 100010) is its end.
+      assertEventStats(min = 100010, max = 100010, avg = 100010, wtrmark = 0),
+      AddData(input, 100025),
+      // The watermark is 100030 - 10 seconds, past the end of the first window.
+      CheckNewAnswer((100000, 3)),
+      assertEventStats(min = 100030, max = 100030, avg = 100030, wtrmark = 100000),
+      // Window [100000, 100010) ends before the watermark, so its row is late.
+      AddData(input, 100005),
+      CheckNewAnswer(),
+      assertNumRowsDroppedByWatermark(1))
+  }
+
+  test("SPARK-62479: a NULL window does not move the watermark") {
+    val input = MemoryStream[Int]
+    val time = timestamp_seconds($"value")
+    val windowed = input.toDF()
+      .select(when($"value" >= 0,
+        struct(time.as("start"), (time + expr("INTERVAL 10 SECONDS")).as("end"))).as("w"))
+      .withWatermark("w", "10 seconds")
+      .select($"w.end".cast("long").as[Option[Long]])
+    testStream(windowed)(
+      AddData(input, -1, 100001),
+      CheckNewAnswer(None, Some(100011L)),
+      assertEventStats { e =>
+        assert(e.get("max") === formatTimestamp(100011))
+      },
+      AddData(input, 100002),
+      CheckNewAnswer(Some(100012L)),
+      assertEventStats { e =>
+        assert(e.get("watermark") === formatTimestamp(100001))
+      })
+  }
+
+  test("SPARK-62479: an existing query tracks the end of the window after a restart") {
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[Int]
+      val aggregated = countPerWatermarkedWindow(input)
+      // Run as earlier versions do: the watermark stays near 1970, so no window is done.
+      testStream(aggregated)(
+        StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false")),
+        AddData(input, 100001, 100002, 100003),
+        CheckNewAnswer(),
+        AddData(input, 100025),
+        CheckNewAnswer(),
+        StopStream)
+
+      // The conf is not in the offset log, so the restarted query reads the window end and
+      // emits the window it kept in state.
+      testStream(aggregated)(
+        StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+        AddData(input, 100026),
+        CheckNewAnswer((100000, 3)))
+    }
   }
 
   test("test no-data flag") {

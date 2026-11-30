@@ -22,7 +22,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset, SaveMode}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.Append
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorsUtils, StreamingDeduplicateWithinWatermarkExec}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.timestamp_seconds
+import org.apache.spark.sql.functions.{timestamp_seconds, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.{LongType, StringType, StructType}
@@ -567,6 +567,33 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
       AddData(inputData, (1, 2)),
       CheckAnswer(2)
     )
+  }
+
+  test("SPARK-62479: a watermark on a window column keeps a key until the window end + delay") {
+    val inputData = MemoryStream[(String, Int)]
+    val result = inputData.toDS()
+      .select($"_1".as("id"), window(timestamp_seconds($"_2"), "10 seconds").as("w"))
+      .withWatermark("w", "10 seconds")
+      .dropDuplicatesWithinWatermark("id")
+      .select($"id", $"w.end".cast("long").as[Long])
+
+    // Real event times, far later than the time a struct reads as when taken for a timestamp.
+    val t = 1700000000
+    testStream(result, Append)(
+      // Window [t, t + 10) ends at t + 10, so "a" expires at t + 20.
+      AddData(inputData, "a" -> (t + 1)),
+      CheckNewAnswer(("a", t + 10L)),
+      // The watermark moves to t + 20 - 10 seconds, before "a" expires.
+      AddData(inputData, "b" -> (t + 15)),
+      CheckNewAnswer(("b", t + 20L)),
+      // A duplicate of "a" within the delay is still dropped.
+      AddData(inputData, "a" -> (t + 12)),
+      CheckNewAnswer(),
+      // The watermark moves to t + 30 - 10 seconds, when "a" expires, so "a" is new again.
+      AddData(inputData, "c" -> (t + 25)),
+      CheckNewAnswer(("c", t + 30L)),
+      AddData(inputData, "a" -> (t + 21)),
+      CheckNewAnswer(("a", t + 30L)))
   }
 
   test("Partition key extraction - DedupeWithinWatermark") {

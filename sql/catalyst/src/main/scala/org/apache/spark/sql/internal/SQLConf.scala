@@ -5066,6 +5066,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STREAMING_WATERMARK_READ_WINDOW_END =
+    buildConf("spark.sql.streaming.watermark.readWindowEnd")
+      .internal()
+      .doc("When true, a watermark on a window struct column tracks the end of the window, " +
+        "and dropDuplicatesWithinWatermark expires a key at the end of its window. When false, " +
+        "both read the struct as a timestamp, which gives a meaningless time. State eviction " +
+        "reads the end of the window either way. This flag is a kill switch for the fix: it " +
+        "does not move back a watermark that a query already advanced.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD =
     buildConf("spark.sql.objectHashAggregate.sortBased.fallbackThreshold")
       .internal()
