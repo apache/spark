@@ -44,7 +44,6 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/spark-test-image/lint/Dockerfile": {
                 modules.lint_js,
                 modules.lint_java,
-                modules.lint_r,
             },
             "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.lint_js},
             "ui-test/package.json": set(),
@@ -73,22 +72,6 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/checkstyle.xml": {modules.lint_java},
             "dev/lint-java": {modules.lint_java},
             "pom.xml": {modules.build, modules.lint_java},
-        }
-        for filename, expected in cases.items():
-            with self.subTest(filename=filename):
-                self.assertEqual(determine_modules_for_files([filename]), expected)
-
-    def test_lint_r_module_selection(self):
-        self.assertIn(
-            modules.ShellScriptTestGoal("dev/lint-r"),
-            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
-        )
-        cases = {
-            "R/pkg/R/DataFrame.R": {modules.sparkr, modules.lint_r},
-            "R/pkg/.lintr": {modules.sparkr, modules.lint_r},
-            "dev/lint-r": {modules.lint_r},
-            "dev/lint-r.R": {modules.lint_r},
-            "examples/src/main/r/dataframe.R": {modules.examples},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
@@ -139,13 +122,12 @@ class DetermineModulesToTestTests(unittest.TestCase):
             "pyspark-structured-streaming-connect",
             "pyspark-testing",
             "repl",
-            "sparkr",
             "sql",
             "sql-kafka-0-10",
         }
         for changed, deduplicated in (
             ([modules.sql], True),
-            ([modules.sparkr, modules.sql], False),
+            ([modules.repl, modules.sql], False),
         ):
             with self.subTest(changed=changed, deduplicated=deduplicated):
                 result = determine_modules_to_test(changed, deduplicated=deduplicated)
@@ -187,7 +169,6 @@ class DetermineModulesToTestTests(unittest.TestCase):
             "pyspark-testing",
             "repl",
             "root",
-            "sparkr",
             "sql",
             "sql-kafka-0-10",
             "streaming",
