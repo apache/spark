@@ -955,8 +955,7 @@ public class CollationAwareUTF8String {
     // Search for target index.
     int searchIndex;
     if (start > 0) {
-      stringSearch.setIndex(startIndex);
-      searchIndex = findIndex(stringSearch, occurrence);
+      searchIndex = findIndex(stringSearch, startIndex, occurrence);
     } else {
       // Backward search: count the matches that start at or before the start character.
       int[] match = findMatchReverse(stringSearch, occurrence, startIndex);
@@ -968,27 +967,59 @@ public class CollationAwareUTF8String {
     return targetStr.codePointCount(0, searchIndex);
   }
 
-  private static int findIndex(final StringSearch stringSearch, int count) {
-    assert(count >= 0);
-    int index = 0;
-    while (count > 0) {
-      int nextIndex = stringSearch.next();
-      if (nextIndex == StringSearch.DONE) {
-        return MATCH_NOT_FOUND;
-      } else if (nextIndex == index && index != 0) {
-        stringSearch.setIndex(stringSearch.getIndex() + stringSearch.getMatchLength());
-      } else {
-        count--;
-        index = nextIndex;
+  /**
+   * Enumerates the non-empty matches of an overlapping StringSearch that start at or after a
+   * position, each once. ICU reports a match again when it starts with a supplementary character
+   * or a contraction, and reports a match that starts before the position when the position is
+   * inside one, so such reports are stepped past one position at a time.
+   */
+  private static final class MatchIterator {
+    private final StringSearch stringSearch;
+    private int lastStart;
+    private int resume;
+
+    MatchIterator(final StringSearch stringSearch, final int start) {
+      this.stringSearch = stringSearch;
+      this.lastStart = start - 1;
+      this.resume = start - 1;
+      stringSearch.setIndex(start);
+    }
+
+    /** Returns the start of the next match, whose length is getMatchLength(), or DONE. */
+    int next() {
+      int index = stringSearch.next();
+      while (index != StringSearch.DONE &&
+          (index <= lastStart || stringSearch.getMatchLength() == 0)) {
+        resume = Math.max(resume, index) + 1;
+        if (resume >= stringSearch.getTarget().getEndIndex()) return StringSearch.DONE;
+        stringSearch.setIndex(resume);
+        index = stringSearch.next();
       }
+      if (index != StringSearch.DONE) lastStart = index;
+      return index;
+    }
+  }
+
+  /**
+   * Returns the start of the {@code count}-th match that starts at or after {@code start}, or
+   * MATCH_NOT_FOUND if there are fewer.
+   */
+  private static int findIndex(final StringSearch stringSearch, final int start, int count) {
+    assert(count > 0);
+    MatchIterator matches = new MatchIterator(stringSearch, start);
+    int index = MATCH_NOT_FOUND;
+    while (count-- > 0) {
+      index = matches.next();
+      if (index == StringSearch.DONE) return MATCH_NOT_FOUND;
     }
     return index;
   }
 
   /**
    * Returns {start, length} of the {@code count}-th match from the right among the matches that
-   * start at or before {@code maxStart}, or null if there are fewer. Enumerates the matches of a
-   * new StringSearch forwards, since ICU's {@code previous()} can skip or invent matches.
+   * start at or before {@code maxStart}, or null if there are fewer. Enumerates the matches
+   * forwards from the start of the string, since ICU's {@code previous()} can skip or invent
+   * matches.
    * TODO: scan from a window before maxStart that widens until it holds count matches, so the
    * cost follows the distance to the match rather than maxStart.
    */
@@ -1000,32 +1031,19 @@ public class CollationAwareUTF8String {
     int[] starts = new int[Math.min(capacity, 16)];
     int[] lengths = new int[starts.length];
     long total = 0;
-    int lastStart = MATCH_NOT_FOUND;
-    int resume = MATCH_NOT_FOUND;
-    int index = stringSearch.next();
-    while (index != StringSearch.DONE && index <= maxStart) {
-      int length = stringSearch.getMatchLength();
-      if (index <= lastStart || length == 0) {
-        // ICU reports a match again when it starts with a supplementary character or a
-        // contraction, so step past it one position at a time to keep overlapping matches.
-        // Empty matches are skipped the same way.
-        resume = Math.max(resume, index) + 1;
-        if (resume >= stringSearch.getTarget().getEndIndex()) break;
-        stringSearch.setIndex(resume);
-      } else {
-        // The buffer grows only before it wraps, so the copies keep the matches in order.
-        if (total == starts.length && starts.length < capacity) {
-          int newLength = (int) Math.min(capacity, 2L * starts.length);
-          starts = Arrays.copyOf(starts, newLength);
-          lengths = Arrays.copyOf(lengths, newLength);
-        }
-        int slot = (int) (total % starts.length);
-        starts[slot] = index;
-        lengths[slot] = length;
-        total++;
-        lastStart = index;
+    MatchIterator matches = new MatchIterator(stringSearch, 0);
+    for (int index = matches.next(); index != StringSearch.DONE && index <= maxStart;
+        index = matches.next()) {
+      // The buffer grows only before it wraps, so the copies keep the matches in order.
+      if (total == starts.length && starts.length < capacity) {
+        int newLength = (int) Math.min(capacity, 2L * starts.length);
+        starts = Arrays.copyOf(starts, newLength);
+        lengths = Arrays.copyOf(lengths, newLength);
       }
-      index = stringSearch.next();
+      int slot = (int) (total % starts.length);
+      starts[slot] = index;
+      lengths[slot] = stringSearch.getMatchLength();
+      total++;
     }
     if (total < count) return null;
     int slot = (int) ((total - count) % starts.length);
@@ -1043,7 +1061,7 @@ public class CollationAwareUTF8String {
     stringSearch.setOverlapping(true);
     if (count > 0) {
       // If the count is positive, we search for the count-th delimiter from the left.
-      int searchIndex = findIndex(stringSearch, count);
+      int searchIndex = findIndex(stringSearch, 0, count);
       if (searchIndex == MATCH_NOT_FOUND) {
         return string;
       } else if (searchIndex == 0) {
