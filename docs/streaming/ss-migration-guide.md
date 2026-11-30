@@ -23,6 +23,17 @@ Note that this migration guide describes the items specific to Structured Stream
 Many items of SQL migration can be applied when migrating Structured Streaming to higher versions.
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
 
+## Upgrading from Structured Streaming 4.4 to 4.5
+
+- Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as one
+  join. Previously, the optimizer pushed a left semi join, and with
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` an inner or left outer join whose right
+  side is small enough to broadcast, below the union, one join per union input. Each of these
+  joins keeps its own state, so the query could fail with `CANNOT_LOAD_STATE_STORE` when the
+  number of joins changed between micro-batches or restarts, for example when an input had no
+  data in a micro-batch. Checkpoints from earlier Spark versions keep the join plan they were
+  written with.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
