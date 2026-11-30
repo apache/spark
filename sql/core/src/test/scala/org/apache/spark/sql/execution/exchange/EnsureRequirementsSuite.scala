@@ -27,10 +27,11 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.physical.{SinglePartition, _}
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.connector.catalog.functions._
-import org.apache.spark.sql.execution.{DummySparkPlan, SortExec}
+import org.apache.spark.sql.execution.{DummySparkPlan, ProjectExec, SortExec, UnionExec}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.python.FlatMapCoGroupsInPandasExec
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
@@ -1455,6 +1456,69 @@ class EnsureRequirementsSuite extends SharedSparkSession {
           assert(p1.expressions == Seq(exprC))
           assert(p2.expressions == Seq(exprD))
         case other => fail(s"Expected shuffles on both sides due to key mismatch, but got: $other")
+      }
+    }
+  }
+
+  test("SPARK-60579: ensureOrdering checks every branch and broadcast stages") {
+    val a1 = AttributeReference("a1", IntegerType)()
+    val a2 = AttributeReference("a2", IntegerType)()
+    val b1 = AttributeReference("b1", IntegerType)()
+    val keys = Seq(InternalRow(1), InternalRow(2), InternalRow(3))
+    val reversed = Seq((InternalRow(3), 1), (InternalRow(2), 1), (InternalRow(1), 1))
+    val descOrder = Seq(SortOrder(a1, Descending))
+
+    withSQLConf(SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+      // Union of two BatchScan branches reorders both scans in place.
+      val scanBranch1 = ProjectExec(Seq(a1),
+        new DummySparkPlanWithBatchScanChild(KeyGroupedPartitioning(Seq(a1), keys.size, keys)))
+      val scanBranch2 = ProjectExec(Seq(a2),
+        new DummySparkPlanWithBatchScanChild(KeyGroupedPartitioning(Seq(a2), keys.size, keys)))
+      val reorderableUnion = SortExec(descOrder, global = true,
+        UnionExec(Seq(scanBranch1, scanBranch2)))
+      val plannedUnion = EnsureRequirements.apply(reorderableUnion)
+      assert(plannedUnion.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      assert(plannedUnion.collect { case b: BatchScanExec => b.spjParams.commonPartitionValues } ===
+        Seq(Some(reversed), Some(reversed)))
+
+      // Union with a non-reorderable leaf falls back to a range shuffle without mutating the scan.
+      val staticBranch = ProjectExec(Seq(a2),
+        DummySparkPlan(outputPartitioning = KeyGroupedPartitioning(Seq(a2), keys.size, keys)))
+      val mixedUnion = SortExec(descOrder, global = true,
+        UnionExec(Seq(scanBranch1, staticBranch)))
+      val plannedMixed = EnsureRequirements.apply(mixedUnion)
+      assert(plannedMixed.collect {
+        case s @ ShuffleExchangeExec(_: RangePartitioning, _, _, _) => s
+      }.size == 1)
+      assert(plannedMixed.collect { case b: BatchScanExec => b.spjParams.commonPartitionValues } ===
+        Seq(None))
+
+      // A PartitioningCollection that already satisfies OrderedDistribution via RangePartitioning
+      // needs neither a push nor a shuffle.
+      val alreadyOrdered = DummySparkPlan(
+        outputPartitioning = PartitioningCollection(Seq(
+          RangePartitioning(descOrder, keys.size),
+          KeyGroupedPartitioning(Seq(a1), keys.size, keys))))
+      val plannedAlreadyOrdered = EnsureRequirements.apply(
+        SortExec(descOrder, global = true, alreadyOrdered))
+      assert(plannedAlreadyOrdered.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+
+      // BroadcastQueryStageExec and ReusedExchangeExec on a broadcast build side do not block
+      // reordering the streamed BatchScan.
+      val mode = HashedRelationBroadcastMode(Seq(b1), isNullAware = false)
+      val bcast = BroadcastExchangeExec(mode, ProjectExec(Seq(b1), DummySparkPlan()))
+      Seq(
+        BroadcastQueryStageExec(0, bcast, bcast),
+        ReusedExchangeExec(Seq(b1), bcast)
+      ).foreach { buildLeaf =>
+        val bhj = BroadcastHashJoinExec(
+          Seq(a1), Seq(b1), Inner, BuildRight, None,
+          new DummySparkPlanWithBatchScanChild(KeyGroupedPartitioning(Seq(a1), keys.size, keys)),
+          buildLeaf)
+        val plannedBhj = EnsureRequirements.apply(SortExec(descOrder, global = true, bhj))
+        assert(plannedBhj.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+        assert(plannedBhj.collect { case b: BatchScanExec => b.spjParams.commonPartitionValues } ===
+          Seq(Some(reversed)))
       }
     }
   }
