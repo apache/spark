@@ -18,7 +18,7 @@
 package org.apache.spark.network.netty
 
 import java.io.IOException
-import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CopyOnWriteArrayList, ExecutionException, TimeUnit}
 
 import scala.concurrent.Future
 import scala.jdk.CollectionConverters._
@@ -37,6 +37,7 @@ import org.apache.spark.network.shuffle.{BlockFetchingListener, DownloadFileMana
 import org.apache.spark.network.shuffle.protocol.LocalDirsForExecutors
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.serializer.{JavaSerializer, SerializerManager}
+import org.apache.spark.storage.BlockManagerMessages.IsExecutorAlive
 
 class NettyBlockTransferServiceSuite
   extends SparkFunSuite
@@ -123,7 +124,8 @@ class NettyBlockTransferServiceSuite
     val port = 17634 + Random.nextInt(10000)
     logInfo("random port for test: " + port)
 
-    val driverEndpointRef = createDriverEndpointRef(alive = false)
+    val askedMessages = new CopyOnWriteArrayList[Any]()
+    val driverEndpointRef = createDriverEndpointRef(alive = false, askedMessages)
 
     val clientFactory = mock(classOf[TransportClientFactory])
     var createClientCount = 0
@@ -142,6 +144,7 @@ class NettyBlockTransferServiceSuite
     }
     assert(error.getCause.isInstanceOf[ExecutorDeadException])
     assert(createClientCount === 1)
+    assert(askedMessages.asScala.toSeq === Seq(IsExecutorAlive("exec1")))
   }
 
   test("SPARK-62324: get host local dirs retries when the executor is alive") {
@@ -165,7 +168,9 @@ class NettyBlockTransferServiceSuite
       client
     })
 
-    service0 = createService(port, createDriverEndpointRef(alive = true), retryWait = "0s")
+    val askedMessages = new CopyOnWriteArrayList[Any]()
+    service0 = createService(port, createDriverEndpointRef(alive = true, askedMessages),
+      retryWait = "0s")
     injectClientFactory(service0, clientFactory)
 
     val future = new CompletableFuture[java.util.Map[String, Array[String]]]()
@@ -173,6 +178,7 @@ class NettyBlockTransferServiceSuite
     val result = future.get(30, TimeUnit.SECONDS)
     assert(result.get("exec1").toSeq === Seq("/tmp/dir0"))
     assert(createClientCount === 2)
+    assert(askedMessages.asScala.toSeq === Seq(IsExecutorAlive("exec1")))
   }
 
   test("SPARK-62324: get host local dirs skips the aliveness check when retries are disabled") {
@@ -186,7 +192,8 @@ class NettyBlockTransferServiceSuite
       throw new IOException()
     })
 
-    service0 = createService(port, createDriverEndpointRef(alive = false),
+    val askedMessages = new CopyOnWriteArrayList[Any]()
+    service0 = createService(port, createDriverEndpointRef(alive = false, askedMessages),
       retryWait = "0s", maxRetries = "0")
     injectClientFactory(service0, clientFactory)
 
@@ -197,14 +204,18 @@ class NettyBlockTransferServiceSuite
     }
     assert(error.getCause.isInstanceOf[IOException])
     assert(createClientCount === 1)
+    assert(askedMessages.isEmpty)
   }
 
-  private def createDriverEndpointRef(alive: Boolean): RpcEndpointRef = {
+  private def createDriverEndpointRef(
+      alive: Boolean,
+      askedMessages: java.util.List[Any] = new CopyOnWriteArrayList[Any]()): RpcEndpointRef = {
     new RpcEndpointRef(new SparkConf()) {
       override def address: RpcAddress = null
       override def name: String = "test"
       override def send(message: Any): Unit = {}
       override def ask[T: ClassTag](message: Any, timeout: RpcTimeout): Future[T] = {
+        askedMessages.add(message)
         Future.successful(alive.asInstanceOf[T])
       }
     }
