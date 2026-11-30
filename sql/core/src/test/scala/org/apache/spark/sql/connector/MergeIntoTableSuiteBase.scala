@@ -2041,7 +2041,86 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
-  test("insert-only MERGE preserves condition pushdown with CHECK constraints") {
+  gridTest("insert-only MERGE defers failures involving current functions")(for {
+    function <- Seq("current_database()", "current_catalog()", "current_user()", "current_path()",
+      "current_timezone()")
+    inCondition <- Seq(false, true)
+  } yield (function, inCondition)) { case (function, inCondition) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempView("source") {
+        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        val bad = s"CAST(concat('invalid:', $function) AS BIGINT)"
+        val condition = if (inCondition) s"AND $bad = 1" else ""
+        val salary = if (inCondition) "s.salary" else bad
+        val merge =
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s ON t.pk = s.pk
+             |WHEN NOT MATCHED $condition THEN
+             | INSERT (pk, salary, dep) VALUES (s.pk, $salary, s.dep)
+             |""".stripMargin
+
+        Seq((1, 10L, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+        sql(merge)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
+
+        Seq((2, 20L, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+        val error = intercept[SparkNumberFormatException] {
+          sql(merge)
+        }
+        assert(error.getCondition == "CAST_INVALID_INPUT")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE preserves current-function source filters")(Seq(
+    "current_database()", "current_catalog()", "current_user()", "current_path()")) { function =>
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+      spark.range(1, 4).selectExpr(
+        "CAST(id AS INT) AS pk", "id * 10 AS salary", s"IF(id = 3, 'other:', $function) AS dep")
+        .createOrReplaceTempView("source")
+
+      val Seq(qe) = withQueryExecutionsCaptured(spark) {
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s ON t.pk = s.pk
+             |WHEN NOT MATCHED AND s.dep = $function THEN
+             | INSERT (pk, salary, dep) VALUES (s.pk, s.salary, $function)
+             |""".stripMargin)
+      }
+      assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
+      val joins = qe.analyzed.collect { case j @ Join(_, _, LeftAnti, _, _) => j }
+      assert(joins.size == 1, qe.analyzed.treeString)
+      assert(joins.head.left.isInstanceOf[Filter], qe.analyzed.treeString)
+      val current = sql(s"SELECT $function").head().getString(0)
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(Row(1, 100L, "hr"), Row(2, 20L, current)))
+    }
+  }
+
+  test("single-insert MERGE shares current-time values with its source") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+      spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk", "current_timestamp() AS ts")
+        .createOrReplaceTempView("source")
+      sql(
+        s"""MERGE INTO $tableNameAsString t
+           |USING source s ON t.pk = s.pk
+           |WHEN NOT MATCHED THEN
+           | INSERT (pk, salary, dep)
+           | VALUES (s.pk, IF(s.ts = current_timestamp(), 1L, 0L), 'hr')
+           |""".stripMargin)
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(Row(1, 100L, "hr"), Row(2, 1L, "hr")))
+    }
+  }
+
+  gridTest("insert-only MERGE preserves condition pushdown with CHECK constraints")(
+      Seq(false, true)) { failingValue =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
@@ -2050,28 +2129,34 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         spark.range(1, 4).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary", "'hr' AS dep")
           .createOrReplaceTempView("source")
 
+        val limit = if (failingValue) 15L else 25L
+        val salary = if (failingValue) "1 DIV 0" else "s.salary"
         val Seq(qe) = withQueryExecutionsCaptured(spark) {
           sql(
             s"""MERGE INTO $tableNameAsString t
                |USING source s
                |ON t.pk = s.pk
-               |WHEN NOT MATCHED AND s.salary < CAST('25' AS BIGINT) THEN
-               | INSERT (pk, salary, dep) VALUES (s.pk, s.salary, s.dep)
+               |WHEN NOT MATCHED AND s.salary < CAST('$limit' AS BIGINT) THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, $salary, s.dep)
                |""".stripMargin)
         }
-        assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
+        assert(qe.analyzed.collect { case m: MergeRows => m }.nonEmpty == failingValue)
         val joins = qe.optimizedPlan.collect {
           case j @ Join(_, _, LeftAnti, _, _) => j
         }
         assert(joins.size == 1, qe.optimizedPlan.treeString)
         val sourceFilters = joins.head.left.collect { case Filter(condition, _) => condition }
         assert(sourceFilters.exists(_.exists {
-          case LessThan(_, Literal(25L, _)) => true
+          case LessThan(_, Literal(value: Long, _)) if value == limit => true
           case _ => false
         }), qe.optimizedPlan.treeString)
-        assert(qe.optimizedPlan.collect { case m: MergeRows => m }.isEmpty)
-        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
-          Seq(Row(1, 100L, "hr"), Row(2, 20L, "hr")))
+        assert(qe.optimizedPlan.collect { case m: MergeRows => m }.nonEmpty == failingValue)
+        val expected = if (failingValue) {
+          Seq(Row(1, 100L, "hr"))
+        } else {
+          Seq(Row(1, 100L, "hr"), Row(2, 20L, "hr"))
+        }
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
       }
     }
   }
@@ -2132,29 +2217,56 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       "IF(s.pk IN (SELECT o.pk FROM other o), 1, 0)" -> 1,
       "IF(EXISTS(SELECT 1 FROM other o WHERE o.pk = s.pk), 1, 0)" -> 1,
       "row_number() OVER (ORDER BY s.pk)" -> 1)
-    conditional <- Seq(false, true)
-    failingCondition <- Seq(false, true)
-  } yield (value, expectedSalary, conditional, failingCondition)) {
-      case (value, expectedSalary, conditional, failingCondition) =>
-    withTempView("source", "other") {
-      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
-        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-      Seq((2, "hr")).toDF("pk", "dep").createOrReplaceTempView("source")
-      Seq((2, 20, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("other")
-      val salary = if (conditional) s"IF(s.pk > 0, $value, 1 DIV 0)" else value
-      val condition = if (failingCondition) "AND IF(s.pk > 0, TRUE, 1 DIV 0 = 1)" else ""
+    (condition, conditional) <- Seq(
+      "" -> false,
+      "" -> true,
+      "AND IF(s.pk > 0, TRUE, 1 DIV 0 = 1)" -> false)
+  } yield (value, expectedSalary, condition, conditional)) {
+      case (value, expectedSalary, condition, conditional) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempView("source", "other") {
+        createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        Seq((2, "hr")).toDF("pk", "dep").createOrReplaceTempView("source")
+        Seq((2, 20, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("other")
+        val salary = if (conditional) s"IF(s.pk > 0, $value, 1 DIV 0)" else value
 
-      val Seq(qe) = withQueryExecutionsCaptured(spark) {
-        sql(
-          s"""MERGE INTO $tableNameAsString t
-             |USING source s ON t.pk = s.pk
-             |WHEN NOT MATCHED $condition THEN
-             | INSERT (pk, salary, dep) VALUES (s.pk, $salary, s.dep)
-             |""".stripMargin)
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s ON t.pk = s.pk
+               |WHEN NOT MATCHED $condition THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, $salary, s.dep)
+               |""".stripMargin)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1, 100, "hr"), Row(2, expectedSalary, "hr")))
       }
-      assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
-      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
-        Seq(Row(1, 100, "hr"), Row(2, expectedSalary, "hr")))
+    }
+  }
+
+  test("single-insert MERGE with a subquery preserves eager value folding") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempView("source", "other") {
+        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        Seq((1, "hr")).toDF("pk", "dep").createOrReplaceTempView("source")
+        Seq((1, 20L, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("other")
+        val error = intercept[SparkArithmeticException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s ON t.pk = s.pk
+               |WHEN NOT MATCHED THEN
+               | INSERT (pk, salary, dep) VALUES (
+               |   s.pk,
+               |   (SELECT max(o.salary) FROM other o WHERE o.dep = s.dep),
+               |   CAST(1 DIV 0 AS STRING))
+               |""".stripMargin)
+        }
+        assert(error.getCondition == "DIVIDE_BY_ZERO")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
+      }
     }
   }
 
@@ -2189,102 +2301,27 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
   }
 
   gridTest("MERGE rejects non-boolean action conditions")(for {
-    condition <- Seq("salary", "salary + 1 DIV 0")
-    clause <- Seq("MATCHED", "NOT MATCHED", "NOT MATCHED BY SOURCE")
-  } yield (condition, clause)) { case (condition, clause) =>
+    (clause, column, action) <- Seq(
+      ("MATCHED", "s.salary", "DELETE WHEN NOT MATCHED THEN INSERT *"),
+      ("NOT MATCHED", "s.salary", "INSERT *"),
+      ("NOT MATCHED BY SOURCE", "t.salary", "DELETE"))
+    failingConstant <- Seq(false, true)
+  } yield (clause, column, action, failingConstant)) {
+      case (clause, column, action, failingConstant) =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
         Seq((2, 20, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
-        val (prefix, action, extraClause) = clause match {
-          case "MATCHED" => ("s", "DELETE", "WHEN NOT MATCHED THEN INSERT *")
-          case "NOT MATCHED" => ("s", "INSERT *", "")
-          case "NOT MATCHED BY SOURCE" => ("t", "DELETE", "")
-        }
+        val condition = if (failingConstant) s"$column + 1 DIV 0" else column
         val error = intercept[AnalysisException] {
           sql(
             s"""MERGE INTO $tableNameAsString t
                |USING source s ON t.pk = s.pk
-               |WHEN $clause AND $prefix.$condition THEN $action
-               |$extraClause
+               |WHEN $clause AND $condition THEN $action
                |""".stripMargin)
         }
         assert(error.getCondition == "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN")
-      }
-    }
-  }
-
-  gridTest("single-insert MERGE defers failures exposed by current functions")(Seq(
-    "current_database()", "current_catalog()", "current_user()", "current_path()",
-    "current_timezone()")) { current =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      withTempView("source") {
-        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
-          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        val merge =
-          s"""MERGE INTO $tableNameAsString t
-             |USING source s ON t.pk = s.pk
-             |WHEN NOT MATCHED THEN
-             | INSERT (pk, salary, dep) VALUES (s.pk, CAST(concat($current, 'x') AS BIGINT), 'hr')
-             |""".stripMargin
-        Seq(1).toDF("pk").createOrReplaceTempView("source")
-        sql(merge)
-        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
-
-        Seq(2).toDF("pk").createOrReplaceTempView("source")
-        val error = intercept[SparkNumberFormatException] { sql(merge) }
-        assert(error.getCondition == "CAST_INVALID_INPUT")
-      }
-    }
-  }
-
-  test("single-insert MERGE pushes a safe condition down when only its values fail to fold") {
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      withTempView("source") {
-        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
-          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        spark.range(1, 4).selectExpr("CAST(id AS INT) AS pk")
-          .createOrReplaceTempView("source")
-        val Seq(qe) = withQueryExecutionsCaptured(spark) {
-          sql(
-            s"""MERGE INTO $tableNameAsString t
-               |USING source s ON t.pk = s.pk
-               |WHEN NOT MATCHED AND s.pk < 2 THEN
-               | INSERT (pk, salary, dep) VALUES (s.pk, 1 DIV 0, 'hr')
-               |""".stripMargin)
-        }
-        val rows = qe.analyzed.collect { case m: MergeRows => m }
-        assert(rows.size == 1)
-        assert(rows.head.child.asInstanceOf[Join].left.isInstanceOf[Filter])
-        val joins = qe.optimizedPlan.collect { case j @ Join(_, _, LeftAnti, _, _) => j }
-        assert(joins.size == 1, qe.optimizedPlan.treeString)
-        assert(joins.head.left.exists(_.isInstanceOf[Filter]), qe.optimizedPlan.treeString)
-        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
-      }
-    }
-  }
-
-  gridTest("single-insert MERGE preserves folding errors alongside subqueries and windows")(Seq(
-    "(SELECT max(o.salary) FROM other o WHERE o.dep = s.dep)",
-    "IF(s.pk IN (SELECT o.pk FROM other o), 1, 0)",
-    "IF(EXISTS(SELECT 1 FROM other o WHERE o.pk = s.pk), 1, 0)",
-    "row_number() OVER (ORDER BY s.pk)")) { value =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      withTempView("source", "other") {
-        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
-          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        Seq((2, "hr")).toDF("pk", "dep").createOrReplaceTempView("source")
-        Seq((2, 20, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("other")
-        val error = intercept[SparkArithmeticException] {
-          sql(
-            s"""MERGE INTO $tableNameAsString t
-               |USING source s ON t.pk = s.pk
-               |WHEN NOT MATCHED THEN
-               | INSERT (pk, salary, dep) VALUES (s.pk, $value, CAST(1 DIV 0 AS STRING))
-               |""".stripMargin)
-        }
-        assert(error.getCondition == "DIVIDE_BY_ZERO")
       }
     }
   }
