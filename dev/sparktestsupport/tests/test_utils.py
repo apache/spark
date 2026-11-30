@@ -65,23 +65,18 @@ class IdentifyChangedFilesFromGitHistoryTests(unittest.TestCase):
     def test_unmatched_commit_selects_root_module(self):
         self.assertIn(modules.root, self.changed_modules("50a0496a43", "6765ef9"))
 
-    def test_diff_passes_no_renames_and_returns_both_paths(self):
-        patch_sha = "aaaaaaaa"
-        target_ref = "bbbbbbbb"
-        diff_output = "old.txt\nnew.txt\n"
-        with mock.patch(
-            "sparktestsupport.utils.subprocess.check_output", return_value=diff_output
-        ) as check_output:
-            changed_files = identify_changed_files_from_git_commits(
-                patch_sha, target_ref=target_ref
-            )
-
-        self.assertEqual(changed_files, ["old.txt", "new.txt"])
-        command = check_output.call_args.args[0]
-        self.assertIn("diff", command)
-        self.assertIn("--no-renames", command)
-        self.assertIn(patch_sha, command)
-        self.assertIn(target_ref, command)
+    def test_renamed_file_lists_both_paths(self):
+        # 65bd338c62b moves getGpusResources.sh from resources/ to scripts/ with no other changes.
+        changed_files = identify_changed_files_from_git_commits(
+            "65bd338c62b", target_ref="c647f9011c2"
+        )
+        self.assertCountEqual(
+            changed_files,
+            [
+                "examples/src/main/resources/getGpusResources.sh",
+                "examples/src/main/scripts/getGpusResources.sh",
+            ],
+        )
 
 
 class DetermineModulesToTestTests(unittest.TestCase):
