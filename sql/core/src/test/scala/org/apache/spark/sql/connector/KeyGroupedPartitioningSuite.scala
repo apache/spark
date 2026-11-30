@@ -3776,6 +3776,20 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         assert(rows.map(_.getInt(0)) == Seq(10, 10, 20, 30), "rows should be ordered by b")
         assert(rows.toSet ==
           Set(Row(10, 1, 0), Row(10, 3, 0), Row(20, 2, 0), Row(30, 4, null)))
+
+        // Descending order reorders the merged values, pushing into scans that carry key positions.
+        val descDf = sql(
+          """
+            |SELECT /*+ MERGE(oa3, ob3) */ oa3.b, oa3.a, ob3.a
+            |FROM testcat.ns.oa3 LEFT JOIN testcat.ns.ob3 ON oa3.b = ob3.b
+            |ORDER BY oa3.b DESC
+            |""".stripMargin)
+        val descRows = descDf.collect().toSeq
+        assert(descRows.map(_.getInt(0)) == Seq(30, 20, 10, 10),
+          "rows should be ordered by b descending")
+        assert(descRows.toSet ==
+          Set(Row(10, 1, 0), Row(10, 3, 0), Row(20, 2, 0), Row(30, 4, null)))
+        assert(collectAllShuffles(descDf.queryExecution.executedPlan).isEmpty)
       }
     }
   }
@@ -4268,7 +4282,8 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
-        // sb7 is shuffled onto sa7's layout, and ordering then pushes sa7's values.
+        // sb7 is shuffled onto sa7's layout; sa7's values are already ascending, so ordering
+        // returns before pushing.
         val orderedDf = sql(
           """
             |SELECT /*+ MERGE(sa7, sb7) */ sa7.dept, sb7.region
@@ -4892,6 +4907,53 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         } finally {
           spark.catalog.clearCache()
         }
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY does not reorder scans below a kept global sort") {
+    val idCol = Array(Column.create("id", IntegerType))
+    Seq("xa", "xb").foreach { t =>
+      createTable(t, idCol, Array(identity("id")))
+      sql(s"INSERT INTO testcat.ns.$t VALUES (1), (2), (3)")
+    }
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        // monotonically_increasing_id() keeps the inner global sort in the plan and numbers rows
+        // in its ascending partition order; the outer descending sort must range-shuffle rather
+        // than reorder the scan under it.
+        val bareDf = sql(
+          """
+            |SELECT id, monotonically_increasing_id() AS rn
+            |FROM (SELECT id FROM testcat.ns.xa ORDER BY id)
+            |ORDER BY id DESC
+            |""".stripMargin)
+        val bareRows = bareDf.collect().toSeq
+        assert(bareRows.map(_.getInt(0)) == Seq(3, 2, 1))
+        val bareRns = bareRows.sortBy(_.getInt(0)).map(_.getLong(1))
+        assert(bareRns == bareRns.sorted && bareRns.distinct.size == 3,
+          s"expected rn to increase with id, got $bareRows")
+        assert(collectAllShuffles(bareDf.queryExecution.executedPlan).size == 1)
+
+        // Same check over an inner SPJ that reports a PartitioningCollection.
+        val joinDf = sql(
+          """
+            |SELECT a, b, monotonically_increasing_id() AS rn
+            |FROM (SELECT /*+ MERGE(xa, xb) */ xa.id AS a, xb.id AS b
+            |      FROM testcat.ns.xa JOIN testcat.ns.xb ON xa.id = xb.id
+            |      ORDER BY a)
+            |ORDER BY a DESC
+            |""".stripMargin)
+        val joinRows = joinDf.collect().toSeq
+        assert(joinRows.map(r => (r.getInt(0), r.getInt(1))) == Seq((3, 3), (2, 2), (1, 1)))
+        val joinRns = joinRows.sortBy(_.getInt(0)).map(_.getLong(2))
+        assert(joinRns == joinRns.sorted && joinRns.distinct.size == 3,
+          s"expected rn to increase with a, got $joinRows")
+        assert(collectAllShuffles(joinDf.queryExecution.executedPlan).size == 1)
       }
     }
   }

@@ -370,8 +370,8 @@ case class EnsureRequirements(
           satisfying.collectFirst { case p: KeyGroupedPartitioning => p } match {
             case Some(KeyGroupedPartitioning(
                 expressions, _, partitionValues, _, isPartiallyClustered, _)) =>
-              // A partition value holds the values of the partition expressions. `p.satisfies(d)`
-              // holds here only when those expressions are the ordering's, position by position,
+              // A partition value holds the values of the partition expressions. The filter above
+              // keeps a member only when its expressions are the ordering's, position by position,
               // so each sort order reads its position of the partition value. The expression need
               // not be a bare column. A broadcast join can report the other side's join key, e.g.
               // `100 - b`.
@@ -420,12 +420,15 @@ case class EnsureRequirements(
   /**
    * Whether [[populateSpjParams]] can reorder every branch that feeds `plan`'s partitioning. A
    * broadcast build side does not feed it, so the walk stops there as `populateSpjParams` does.
-   * Any other branch must end at a [[BatchScanExec]]: a shuffle (such as a one-side key-grouped
-   * shuffle), a cached scan, or a checkpointed scan keeps its existing partition order and is not
-   * reached by the push.
+   * Any other branch must end at a [[BatchScanExec]] without crossing a global [[SortExec]] or a
+   * shuffle (such as a one-side key-grouped shuffle): those, like a cached or checkpointed scan,
+   * keep their existing partition order.
    */
   private def canReorderPartitions(plan: SparkPlan): Boolean = plan match {
     case _: BatchScanExec => true
+    // A global sort below has put its partitions in its own order. Reordering the scan under it
+    // would break that order for the operators between the two sorts.
+    case s: SortExec if s.global => false
     case _: BroadcastExchangeLike | _: BroadcastQueryStageExec |
         ReusedExchangeExec(_, _: BroadcastExchangeLike) => true
     case _: ShuffleExchangeLike | _: ShuffleQueryStageExec |
