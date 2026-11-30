@@ -1908,6 +1908,9 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     check[RDDStorageInfoWrapper](rddBlock.rddId) { wrapper =>
       assert(wrapper.info.memoryUsed == rddBlock.memSize)
       assert(wrapper.info.diskUsed == rddBlock.diskSize)
+      val dist = wrapper.info.dataDistribution.get.head
+      assert(dist.memoryUsed == rddBlock.memSize)
+      assert(dist.diskUsed == rddBlock.diskSize)
     }
   }
 
@@ -1929,16 +1932,24 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     // One replica is in memory, and the other is on disk
     listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
       bm1, rddBlock.blockId, StorageLevel.MEMORY_ONLY, rddBlock.memSize, 0L)))
-    listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
-      bm2, rddBlock.blockId, StorageLevel.DISK_ONLY, 0L, rddBlock.diskSize)))
-    // Re-register the block manager of the replica on disk
+    val bm2Updated = SparkListenerBlockUpdated(BlockUpdatedInfo(
+      bm2, rddBlock.blockId, StorageLevel.DISK_ONLY, 0L, rddBlock.diskSize))
+    listener.onBlockUpdated(bm2Updated)
+    // Re-register the block manager of the replica on disk. Then it reports the block again.
     listener.onBlockManagerRemoved(SparkListenerBlockManagerRemoved(time, bm2))
     listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(time, bm2, 42L))
+    listener.onBlockUpdated(bm2Updated)
 
+    check[ExecutorSummaryWrapper](bm2.executorId) { exec =>
+      assert(exec.info.rddBlocks == 1)
+      assert(exec.info.diskUsed == rddBlock.diskSize)
+    }
     check[RDDStorageInfoWrapper](rddBlock.rddId) { wrapper =>
+      // The share of the re-registered replica is unknown, so the block keeps its size and the
+      // re-report adds that replica again.
       assert(wrapper.info.memoryUsed == rddBlock.memSize)
-      assert(wrapper.info.diskUsed == rddBlock.diskSize)
-      assert(wrapper.info.partitions.get.head.executors == Seq(bm1.executorId))
+      assert(wrapper.info.diskUsed == 2 * rddBlock.diskSize)
+      assert(wrapper.info.partitions.get.head.executors == Seq(bm1.executorId, bm2.executorId))
     }
   }
 
