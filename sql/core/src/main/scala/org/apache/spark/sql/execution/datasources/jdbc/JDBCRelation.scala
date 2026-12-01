@@ -28,7 +28,6 @@ import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession, SQLContext}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{getZoneId, stringToDate, stringToTimestamp, stringToTimestampWithoutTimeZone}
-import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
@@ -310,9 +309,10 @@ private[sql] case class JDBCRelation(
   override def buildScan(requiredColumns: Array[String], filters: Array[Filter]): RDD[Row] = {
     // When pushDownPredicate is false, all Filters that need to be pushed down should be ignored
     val pushedPredicates = if (jdbcOptions.pushDownPredicate) {
-      filters.map(_.toV2)
+      val dialect = JdbcDialects.get(jdbcOptions.url)
+      filters.flatMap(f => dialect.compileExpression(f.toV2))
     } else {
-      Array.empty[Predicate]
+      Array.empty[String]
     }
     // Rely on a type erasure hack to pass RDD[InternalRow] back as RDD[Row]
     JDBCRDD.scanTable(
@@ -329,7 +329,7 @@ private[sql] case class JDBCRelation(
   def buildScan(
       requiredColumns: Array[String],
       finalSchema: StructType,
-      predicates: Array[Predicate],
+      predicates: Array[String],
       groupByColumns: Option[Array[String]],
       tableSampleClause: Option[String],
       limit: Int,

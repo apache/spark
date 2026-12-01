@@ -1742,7 +1742,8 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         }
       }
 
-      // Tasks compile the pushed cast and its literal under the flag the scan was planned with.
+      // Tasks run the pushed cast and its literal as compiled under the flag the scan was planned
+      // with.
       withSQLConf(
           SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",

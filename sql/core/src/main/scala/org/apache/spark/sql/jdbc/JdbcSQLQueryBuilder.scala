@@ -108,11 +108,15 @@ class JdbcSQLQueryBuilder(dialect: JdbcDialect, options: JDBCOptions) {
   /**
    * Constructs the WHERE clause that following dialect's SQL syntax.
    */
-  def withPredicates(predicates: Array[Predicate], part: JDBCPartition): JdbcSQLQueryBuilder = {
+  def withPredicates(predicates: Array[Predicate], part: JDBCPartition): JdbcSQLQueryBuilder =
+    withCompiledPredicates(predicates.flatMap(dialect.compileExpression(_)), part)
+
+  // Takes predicates compiled at pushdown, so tasks run exactly the SQL that pushdown accepted.
+  private[sql] def withCompiledPredicates(
+      predicates: Array[String],
+      part: JDBCPartition): JdbcSQLQueryBuilder = {
     // `filters`, but as a WHERE clause suitable for injection into a SQL query.
-    val filterWhereClause: String = {
-      predicates.flatMap(dialect.compileExpression(_)).map(p => s"($p)").mkString(" AND ")
-    }
+    val filterWhereClause: String = predicates.map(p => s"($p)").mkString(" AND ")
 
     // A WHERE clause representing both `filters`, if any, and the current partition.
     whereClause = if (part.whereClause != null && filterWhereClause.length > 0) {

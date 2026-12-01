@@ -18,7 +18,6 @@ package org.apache.spark.sql.execution.datasources.v2.jdbc
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Row, SQLContext}
-import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCRelation
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.types.StructType
@@ -31,7 +30,7 @@ case class JDBCV1RelationFromV2Scan(
     context: SQLContext,
     prunedSchema: StructType,
     relation: JDBCRelation,
-    pushedPredicates: Array[Predicate],
+    compiledPredicates: Array[String],
     pushedAggregateColumn: Array[String] = Array(),
     groupByColumns: Option[Array[String]],
     tableSampleClause: Option[String],
@@ -48,7 +47,7 @@ case class JDBCV1RelationFromV2Scan(
       pushedAggregateColumn
     }
 
-    relation.buildScan(columnList, prunedSchema, pushedPredicates, groupByColumns,
+    relation.buildScan(columnList, prunedSchema, compiledPredicates, groupByColumns,
       tableSampleClause, pushedLimit, sortOrders, pushedOffset)
   }
 

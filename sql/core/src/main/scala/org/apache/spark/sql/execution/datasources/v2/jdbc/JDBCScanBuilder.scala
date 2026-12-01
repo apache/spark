@@ -58,6 +58,8 @@ case class JDBCScanBuilder(
 
   private var pushedPredicate = Array.empty[Predicate]
 
+  private var compiledPredicates = Array.empty[String]
+
   private var finalSchema = schema
 
   private var tableSampleClause: Option[String] = None
@@ -81,18 +83,20 @@ case class JDBCScanBuilder(
     }
   }
 
-  // Compiles under the cast pushdown conf values the scan's tasks use.
+  // Compiles under the legacy cast conf value the scan's tasks use.
   private def compile(expr: Expression): Option[String] =
-    JdbcUtils.withPushdownConfs(jdbcOptions) {
+    JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
       dialect.compileExpression(expr)
     }
 
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
     if (jdbcOptions.pushDownPredicate) {
       val (unsupportedCharPad, rest) = predicates.partition(containsUnsupportedCharPad)
-      val (pushed, unSupported) = rest.partition(compile(_).isDefined)
-      this.pushedPredicate = pushed
-      unSupported ++ unsupportedCharPad
+      val (pushed, unSupported) = rest.map(p => p -> compile(p)).partition(_._2.isDefined)
+      this.pushedPredicate = pushed.map(_._1)
+      // Tasks run this SQL as is: compiling the predicates anew in a task could refuse one.
+      this.compiledPredicates = pushed.map(_._2.get)
+      unSupported.map(_._1) ++ unsupportedCharPad
     } else {
       predicates
     }
@@ -289,6 +293,7 @@ case class JDBCScanBuilder(
     // We need to reset the pushedPredicate because it has already been consumed in previously
     // crafted SQL query.
     pushedPredicate = Array.empty[Predicate]
+    compiledPredicates = Array.empty[String]
     // Table sample is pushed down already as well, so we need to reset it to None to not push it
     // down again when join pushdown is triggered again on this JDBCScanBuilder.
     tableSampleClause = None
@@ -302,10 +307,10 @@ case class JDBCScanBuilder(
     val quotedAliases = columnsWithAliases
       .map(col => Option(col.alias()).map(dialect.quoteIdentifier))
 
-    val builder = JdbcUtils.withPushdownConfs(jdbcOptions) {
+    val builder = JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
       dialect
         .getJdbcSQLQueryBuilder(jdbcOptions)
-        .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
+        .withCompiledPredicates(compiledPredicates, JDBCPartition(whereClause = null, idx = 1))
         .withAliasedColumns(quotedColumns, quotedAliases)
     }
 
@@ -389,7 +394,7 @@ case class JDBCScanBuilder(
     // prunedSchema and quote them (will become "MAX(SALARY)", "MIN(BONUS)" and can't
     // be used in sql string.
     JDBCScan(JDBCRelation(schema, parts, jdbcOptions, additionalMetrics)(session, databaseMetadata),
-      finalSchema, pushedPredicate, pushedAggregateList, pushedGroupBys,
+      finalSchema, pushedPredicate, compiledPredicates, pushedAggregateList, pushedGroupBys,
       tableSampleClause, pushedLimit, sortOrders, pushedOffset)
   }
 
