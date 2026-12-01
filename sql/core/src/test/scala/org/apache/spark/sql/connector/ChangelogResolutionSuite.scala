@@ -636,15 +636,14 @@ class ChangelogResolutionSuite extends SharedSparkSession {
       Dataset.ofRows(spark, refreshed).select("id"), expected, checkToRDD = false)
   }
 
-  test("versioned-only refresh leaves an unversioned changelog captured") {
+  test("versioned-only refresh reloads an open-ended changelog") {
     val cat = cdcCatalog
     val analyzed = spark.read.option("startingVersion", "1")
       .changes(s"$cdcCatalogName.test_table").queryExecution.analyzed
     cat.resetLoadChangelogCalls()
     cat.resetLoadTableCalls()
-    val refreshed = V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
-    assert(refreshed.fastEquals(analyzed))
-    assert(cat.loadChangelogCalls.isEmpty)
+    V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
+    assert(cat.loadChangelogCalls.size == 1)
     assert(cat.loadTableCalls.isEmpty)
   }
 
