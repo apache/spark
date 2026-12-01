@@ -266,43 +266,60 @@ private[spark] class AppStatusListener(
       exec.removeReason = event.reason
       update(exec, now, last = true)
 
-      // Remove all RDD distributions that reference the removed executor, in case there wasn't
-      // a corresponding event.
-      liveRDDs.values.foreach { rdd =>
-        if (rdd.removeDistribution(exec)) {
-          update(rdd, now)
-        }
-      }
-      // Remove all RDD partitions that reference the removed executor
-      liveRDDs.values.foreach { rdd =>
-        rdd.getPartitions().values
-          .filter(_.executors.contains(event.executorId))
-          .foreach { partition =>
-            if (partition.executors.length == 1) {
-              rdd.removePartition(partition.blockName)
-              rdd.memoryUsed = addDeltaToValue(rdd.memoryUsed, partition.memoryUsed * -1)
-              rdd.diskUsed = addDeltaToValue(rdd.diskUsed, partition.diskUsed * -1)
-            } else {
-              rdd.memoryUsed = addDeltaToValue(rdd.memoryUsed,
-                (partition.memoryUsed / partition.executors.length) * -1)
-              rdd.diskUsed = addDeltaToValue(rdd.diskUsed,
-                (partition.diskUsed / partition.executors.length) * -1)
-              partition.update(
-                partition.executors.filter(!_.equals(event.executorId)),
-                addDeltaToValue(partition.memoryUsed,
-                  (partition.memoryUsed / partition.executors.length) * -1),
-                addDeltaToValue(partition.diskUsed,
-                  (partition.diskUsed / partition.executors.length) * -1))
-            }
-          }
-        update(rdd, now)
-      }
+      removeExecutorFromRDDs(exec, now, keepReplicatedSizes = false)
       if (isExecutorActiveForLiveStages(exec)) {
         // the executor was running for a currently active stage, so save it for now in
         // deadExecutors, and remove when there are no active stages overlapping with the
         // executor.
         deadExecutors.put(event.executorId, exec)
       }
+    }
+  }
+
+  /**
+   * Remove the RDD blocks stored in the given executor from all live RDDs. A block with other
+   * replicas loses an equal split of its size as the executor's share, or keeps its size if
+   * `keepReplicatedSizes` is true, e.g. because the executor reports its blocks again.
+   */
+  private def removeExecutorFromRDDs(
+      exec: LiveExecutor,
+      now: Long,
+      keepReplicatedSizes: Boolean): Unit = {
+    // Remove all RDD distributions that reference the executor, in case there wasn't
+    // a corresponding event.
+    liveRDDs.values.foreach { rdd =>
+      if (rdd.removeDistribution(exec)) {
+        update(rdd, now)
+      }
+    }
+    // Remove all RDD partitions that reference the executor
+    liveRDDs.values.foreach { rdd =>
+      rdd.getPartitions().values
+        .filter(_.executors.contains(exec.executorId))
+        .foreach { partition =>
+          if (partition.executors.length == 1) {
+            rdd.removePartition(partition.blockName)
+            rdd.memoryUsed = addDeltaToValue(rdd.memoryUsed, partition.memoryUsed * -1)
+            rdd.diskUsed = addDeltaToValue(rdd.diskUsed, partition.diskUsed * -1)
+          } else if (keepReplicatedSizes) {
+            // An equal split for the executor's unknown share can be worse than counting that
+            // share twice, e.g. when one replica is in memory and another on disk.
+            partition.update(partition.executors.filter(!_.equals(exec.executorId)),
+              partition.memoryUsed, partition.diskUsed)
+          } else {
+            rdd.memoryUsed = addDeltaToValue(rdd.memoryUsed,
+              (partition.memoryUsed / partition.executors.length) * -1)
+            rdd.diskUsed = addDeltaToValue(rdd.diskUsed,
+              (partition.diskUsed / partition.executors.length) * -1)
+            partition.update(
+              partition.executors.filter(!_.equals(exec.executorId)),
+              addDeltaToValue(partition.memoryUsed,
+                (partition.memoryUsed / partition.executors.length) * -1),
+              addDeltaToValue(partition.diskUsed,
+                (partition.diskUsed / partition.executors.length) * -1))
+          }
+        }
+      update(rdd, now)
     }
   }
 
@@ -909,6 +926,15 @@ private[spark] class AppStatusListener(
     // This needs to set fields that are already set by onExecutorAdded because the driver is
     // considered an "executor" in the UI, but does not have a SparkListenerExecutorAdded event.
     val exec = getOrCreateExecutor(event.blockManagerId.executorId, event.time)
+    // `hostPort` is set only below, so it is already set when the BlockManager re-registers,
+    // e.g. after the driver removed it while the executor is still alive. It reports all of its
+    // blocks again, so remove the blocks counted so far to avoid counting them twice.
+    if (exec.hostPort != null) {
+      removeExecutorFromRDDs(exec, System.nanoTime(), keepReplicatedSizes = true)
+      exec.rddBlocks = 0
+      exec.memoryUsed = 0
+      exec.diskUsed = 0
+    }
     exec.hostPort = event.blockManagerId.hostPort
     event.maxOnHeapMem.foreach { _ =>
       exec.totalOnHeap = event.maxOnHeapMem.get
@@ -929,7 +955,8 @@ private[spark] class AppStatusListener(
   }
 
   override def onBlockManagerRemoved(event: SparkListenerBlockManagerRemoved): Unit = {
-    // Nothing to do here. Covered by onExecutorRemoved.
+    // Nothing to do here. Covered by onExecutorRemoved, or by onBlockManagerAdded when the
+    // BlockManager re-registers while the executor is still alive.
   }
 
   override def onUnpersistRDD(event: SparkListenerUnpersistRDD): Unit = {
