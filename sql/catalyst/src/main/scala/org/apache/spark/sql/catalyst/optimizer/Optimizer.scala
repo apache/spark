@@ -3792,6 +3792,15 @@ object DecimalAggregates extends Rule[LogicalPlan] {
           MakeDecimal(ae.copy(aggregateFunction = s.copy(child = UnscaledValue(e))),
             prec + 10, scale)
 
+        // A Sum pinned to exactly its own child's decimal type has no spare precision
+        // headroom, unlike a normal Sum (always +10 digits). Route it through the Long
+        // fast-path too, so overflow is checked on every merge instead of only at the end.
+        case Sum(e @ DecimalExpression(prec, scale), ctx, Some(pin))
+            if pin == DecimalType(prec, scale) && prec <= MAX_LONG_DIGITS =>
+          val longCtx = if (ctx.evalMode == EvalMode.ANSI) ctx else NumericEvalContext(EvalMode.TRY)
+          MakeDecimal(ae.copy(aggregateFunction = Sum(UnscaledValue(e), longCtx)),
+            prec, scale, nullOnOverflow = ctx.evalMode != EvalMode.ANSI)
+
         // Hoist a scale-preserving widening Cast out of Average. Guarded on
         // the OUTER precision `pPrime + 4 <= MAX_DOUBLE_DIGITS` so the
         // rewrite only fires inside the existing Double-regime envelope;

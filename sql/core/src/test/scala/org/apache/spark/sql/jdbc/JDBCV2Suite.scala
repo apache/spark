@@ -213,6 +213,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       batchStmt.addBatch("INSERT INTO \"test\".\"item\"" +
         "VALUES (1, 'bottle', 99999999999999999999.123)")
 
+      // A small (<= `Decimal.MAX_LONG_DIGITS`) precision counterpart to `item`, so a
+      // single JDBC partition's own partial SUM already needs extra precision over its
+      // *small*, Long-fast-path-eligible column type too, not just a wide one.
+      batchStmt.addBatch(
+        "CREATE TABLE \"test\".\"small_item\" (id INTEGER, price NUMERIC(7, 2))")
+      batchStmt.addBatch("INSERT INTO \"test\".\"small_item\" VALUES (1, 99999.99)")
+      batchStmt.addBatch("INSERT INTO \"test\".\"small_item\" VALUES (1, 99999.99)")
+
       batchStmt.addBatch(
         "CREATE TABLE \"test\".\"datetime\" (name TEXT(32), date1 DATE, time1 TIMESTAMP)")
       batchStmt.addBatch("INSERT INTO \"test\".\"datetime\"" +
@@ -2031,7 +2039,8 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(sql("SHOW TABLES IN h2.test"),
       Seq(Row("test", "address", false), Row("test", "people", false),
         Row("test", "empty_table", false), Row("test", "employee", false),
-        Row("test", "item", false), Row("test", "dept", false),
+        Row("test", "item", false), Row("test", "small_item", false),
+        Row("test", "dept", false),
         Row("test", "null_literal", false), Row("test", "person", false),
         Row("test", "view1", false), Row("test", "view2", false),
         Row("test", "datetime", false), Row("test", "binary_tab", false),
@@ -3349,7 +3358,35 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
-  test("scan with aggregate push-down: partial push-down AVG with overflow") {
+  test("scan with aggregate push-down: partial push-down SUM over a small-precision " +
+    "DECIMAL(7, 2) column does not overflow when a single JDBC partition's own partial " +
+    "sum already needs extra precision") {
+    // Unlike `item`'s DECIMAL(23, 3) (whose widened `precision + 10` result type is too
+    // wide for the `DecimalAggregates` Long fast-path), `small_item`'s DECIMAL(7, 2) is
+    // small enough that the pinned compensation `Sum` this push-down builds is itself
+    // routed through that Long fast-path; this exercises that path end-to-end.
+    Seq(true, false).foreach { ansiEnabled =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+        Seq("h2" -> true, "h2NoAggPushdown" -> false).foreach { case (catalog, pushedDown) =>
+          val df = spark.read
+            .option("partitionColumn", "id")
+            .option("lowerBound", "0")
+            .option("upperBound", "2")
+            .option("numPartitions", "2")
+            .table(s"$catalog.test.small_item")
+            .agg(sum($"PRICE").as("sum"))
+          checkAggregateRemoved(df, false)
+          if (pushedDown) {
+            checkPushedInfo(df, "PushedAggregates: [SUM(PRICE)]")
+          }
+          checkAnswer(df, Seq(Row(new java.math.BigDecimal("199999.98"))))
+        }
+      }
+    }
+  }
+
+  test("scan with aggregate push-down: partial push-down AVG does not overflow " +
+    "when a single JDBC partition's own partial sum already needs extra precision") {
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf((SQLConf.ANSI_ENABLED.key, ansiEnabled.toString)) {
         val df = spark.read

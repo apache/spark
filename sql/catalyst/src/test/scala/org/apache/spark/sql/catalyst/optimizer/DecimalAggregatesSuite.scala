@@ -689,4 +689,77 @@ class DecimalAggregatesSuite extends PlanTest with ScalaCheckDrivenPropertyCheck
 
     comparePlans(optimized, correctAnswer)
   }
+
+  // ---------------------------------------------------------------------------
+  // SPARK-62455: a Sum pinned (via `resultDataType`) to exactly its own child's
+  // decimal type -- the shape the JDBC partial aggregate push-down compensation
+  // in `V2ScanRelationPushDown` builds -- has no spare precision headroom above
+  // its child, unlike every other Sum (which always widens by 10 digits). Route
+  // it through the Long fast-path too, so its buffer merges are checked on every
+  // merge instead of relying solely on the final `CheckOverflowInSum` bound,
+  // which cannot catch an intermediate `Long` wrap that happens to land back in
+  // range. Non-ANSI eval modes delegate to `EvalMode.TRY` for the inner Sum so a
+  // `Long` overflow surfaces as NULL, matching the non-ANSI decimal-overflow
+  // contract, instead of silently wrapping.
+  // ---------------------------------------------------------------------------
+
+  test("SPARK-62455: Sum pinned to its own child's DECIMAL(17, 2) type peels " +
+      "via the Long fast-path") {
+    val pinned = Sum($"d17_2", NumericEvalContext(EvalMode.LEGACY), Some(DecimalType(17, 2)))
+    val q = widenRel.select(pinned.toAggregateExpression().as("s"))
+    val optimized = Optimize.execute(q.analyze)
+    val correctAnswer = widenRel
+      .select(MakeDecimal(
+        Sum(UnscaledValue($"d17_2"), NumericEvalContext(EvalMode.TRY)).toAggregateExpression(),
+        17, 2, nullOnOverflow = true).as("s"))
+      .analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62455: Sum pinned to its own child's DECIMAL(17, 2) type under ANSI " +
+      "keeps the ANSI eval mode and nullOnOverflow = false") {
+    val pinned = Sum($"d17_2", NumericEvalContext(EvalMode.ANSI), Some(DecimalType(17, 2)))
+    val q = widenRel.select(pinned.toAggregateExpression().as("s"))
+    val optimized = Optimize.execute(q.analyze)
+    val correctAnswer = widenRel
+      .select(MakeDecimal(
+        Sum(UnscaledValue($"d17_2"), NumericEvalContext(EvalMode.ANSI)).toAggregateExpression(),
+        17, 2, nullOnOverflow = false).as("s"))
+      .analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62455: Sum pinned to its own child's DECIMAL(19, 2) type does NOT peel " +
+      "(pin precision > MAX_LONG_DIGITS)") {
+    val pinned = Sum($"d9_2".cast(DecimalType(19, 2)), resultDataType = Some(DecimalType(19, 2)))
+    val q = widenRel.select(pinned.toAggregateExpression().as("s"))
+    val optimized = Optimize.execute(q.analyze)
+    val correctAnswer = q.analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62455: unpinned Sum over DECIMAL(7, 2) keeps the existing " +
+      "(resultDataType = None) fast path, not the pinned-Sum arm") {
+    val q = widenRel.select(sum($"d7_2").as("s"))
+    val optimized = Optimize.execute(q.analyze)
+    val correctAnswer = widenRel
+      .select(MakeDecimal(sum(UnscaledValue($"d7_2")), 17, 2).as("s")).analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62455: Sum pinned to a type other than its own child's decimal type " +
+      "does NOT peel (pin must equal the child's own type)") {
+    // `resultDataType` here differs from `d7_2`'s own DecimalType(7, 2) -- not the shape
+    // the pinned-Sum arm targets.
+    val pinned = Sum($"d7_2", resultDataType = Some(DecimalType(17, 2)))
+    val q = widenRel.select(pinned.toAggregateExpression().as("s"))
+    val optimized = Optimize.execute(q.analyze)
+    val correctAnswer = q.analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
 }
