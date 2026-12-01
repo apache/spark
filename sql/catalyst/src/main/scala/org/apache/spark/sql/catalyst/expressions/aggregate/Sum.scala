@@ -48,8 +48,7 @@ import org.apache.spark.sql.types._
   since = "1.0.0")
 case class Sum(
     child: Expression,
-    evalContext: NumericEvalContext = NumericEvalContext.fromSQLConf(SQLConf.get),
-    resultDataType: Option[DataType] = None)
+    evalContext: NumericEvalContext = NumericEvalContext.fromSQLConf(SQLConf.get))
   extends DeclarativeAggregate
   with ImplicitCastInputTypes
   with UnaryLike[Expression]
@@ -78,14 +77,14 @@ case class Sum(
 
   final override val nodePatterns: Seq[TreePattern] = Seq(SUM)
 
-  private lazy val resultType = resultDataType.getOrElse(child.dataType match {
+  private lazy val resultType = child.dataType match {
     case DecimalType.Fixed(precision, scale) =>
       DecimalType.bounded(precision + 10, scale)
     case _: IntegralType => LongType
     case it: YearMonthIntervalType => it
     case it: DayTimeIntervalType => it
     case _ => DoubleType
-  })
+  }
 
   private lazy val sum = AttributeReference("sum", resultType)()
 

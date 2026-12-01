@@ -32,7 +32,7 @@ import org.scalatest.matchers.must.Matchers.the
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, Partial, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, Partial}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
@@ -5851,59 +5851,6 @@ class DataFrameAggregateSuite extends SharedSparkSession
     // Un-rewritten Average.dataType = bounded(pPrime + 4, s + 4) = (24, 6).
     assert(outType.precision == 24 && outType.scale == 6,
       s"expected DecimalType(24, 6) from un-rewritten AVG, got $outType")
-  }
-
-  // SPARK-62455: a `Sum` pinned via `resultDataType` to exactly its own child's
-  // decimal type -- the shape the JDBC partial aggregate push-down compensation in
-  // `V2ScanRelationPushDown` builds for an original column whose widened
-  // `precision + 10 <= 18` -- has no spare precision headroom above its child, unlike
-  // every other Sum (which always widens by 10 digits over its child). Confirmed via
-  // `DecimalAggregatesSuite`'s plan-shape test that `DecimalAggregates` now routes this
-  // shape through the Long fast-path (`UnscaledValue` + `Sum[Long]` + `MakeDecimal`),
-  // which checks for overflow on every merge. Before that fast-path case existed, this
-  // shape fell back to the generic decimal path, whose buffer merges via
-  // `DecimalAddNoOverflowCheck` -- `Decimal.+`'s compact-decimal `Long` addition, which is
-  // itself unchecked -- and relies solely on `CheckOverflowInSum`'s final bounds check,
-  // which cannot distinguish a correctly-computed in-range value from one that already
-  // silently wrapped past 64 bits and happens to land back in range. That gap was only
-  // reachable under interpreted (non-codegen) execution; whole-stage codegen's own
-  // decimal-write path already validated every merge.
-  //
-  // 19 additions of 999999999999999999 (DECIMAL(18, 0)): the true sum has 20 digits and
-  // does not fit DECIMAL(18, 0), so a correct implementation must raise (ANSI) or return
-  // NULL (non-ANSI). Before the fast-path case, non-codegen execution instead silently
-  // returned 553255926290448365 -- the true total modulo 2^64, reinterpreted as signed --
-  // because that value happens to fit in 18 digits.
-  test("SPARK-62455: Sum pinned to its own child's DECIMAL(<= 18, _) type " +
-      "detects Long-accumulator overflow instead of silently wrapping") {
-    val rows = Seq.fill(19)(Row(new java.math.BigDecimal("999999999999999999")))
-    val schema = StructType(StructField("x", DecimalType(18, 0)) :: Nil)
-    def pinnedSum(): Column =
-      Column(Sum(col("x").expr, resultDataType = Some(DecimalType(18, 0)))
-        .toAggregateExpression())
-
-    Seq(1, 19).foreach { numPartitions =>
-      val df = spark.createDataFrame(
-        spark.sparkContext.parallelize(rows, numPartitions), schema)
-      Seq(true, false).foreach { codegenEnabled =>
-        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegenEnabled.toString) {
-          // ANSI: the true sum (20 digits) overflows a 64-bit Long outright, so the inner
-          // `Sum(UnscaledValue(...))`'s own checked `Add` raises first -- a generic
-          // ARITHMETIC_OVERFLOW ("try_add"), not the decimal-SUM-specific message, which
-          // matches what an ordinary (un-pinned) small-precision `SUM` already raises in
-          // this same regime (see the `SPARK-56627` widened-Cast peel, which routes
-          // through the identical UnscaledValue + Sum[Long] + MakeDecimal shape).
-          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-            intercept[SparkArithmeticException] {
-              df.select(pinnedSum().as("s")).collect()
-            }
-          }
-          withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
-            checkAnswer(df.select(pinnedSum().as("s")), Seq(Row(null)))
-          }
-        }
-      }
-    }
   }
 
   test("SPARK-60124: listagg(DISTINCT ...) with FILTER") {
