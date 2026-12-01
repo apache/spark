@@ -158,10 +158,11 @@ case class CheckOverflow(
 
 object CheckOverflow {
   /**
-   * Narrows `child` down to `dataType` with an overflow check, unless `child` already has
-   * that exact type. Useful for pinning a recomputed decimal expression back to an
-   * already-known-correct output type instead of letting it re-derive (and potentially
-   * widen past) that type on its own.
+   * Pins a recomputed decimal expression back to an already-known output type, instead of
+   * letting it re-derive (and potentially widen past) that type on its own. When `dataType`
+   * is a `DecimalType` different from `child.dataType`, `child` must be a decimal expression;
+   * it is wrapped in a `CheckOverflow` that narrows to `dataType`, returning null on overflow
+   * unless `evalMode` is ANSI, in which case it throws. Otherwise `child` is returned as-is.
    */
   def ifNeeded(child: Expression, dataType: DataType, evalMode: EvalMode.Value): Expression =
     dataType match {

@@ -793,8 +793,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         // Aggregate [c2#10], [min(min(c1)#21) AS min(c1)#17, max(max(c1)#22) AS max(c1)#18]
         // +- RelationV2[c2#10, min(c1)#21, max(c1)#22] ...
         // scalastyle:on
-        val aggExprs = finalResultExprs.map(_.transformUp {
-          case agg: AggregateExpression =>
+        val aggExprs = finalResultExprs.map(_.transform {
+          case agg: AggregateExpression if aggExprToOutputOrdinal.contains(agg.canonicalized) =>
             val ordinal = aggExprToOutputOrdinal(agg.canonicalized)
             val aggAttribute = aggOutput(ordinal)
             agg.aggregateFunction match {

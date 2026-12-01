@@ -213,9 +213,9 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       batchStmt.addBatch("INSERT INTO \"test\".\"item\"" +
         "VALUES (1, 'bottle', 99999999999999999999.123)")
 
-      // A small (<= `Decimal.MAX_LONG_DIGITS`) precision counterpart to `item`, so a
-      // single JDBC partition's own partial SUM already needs extra precision over its
-      // *small*, Long-fast-path-eligible column type too, not just a wide one.
+      // A small-precision counterpart to `item`: with a precision of 8 or less, its SUM result
+      // type, DECIMAL(17, 2), fits within `Decimal.MAX_LONG_DIGITS`. Both rows share one JDBC
+      // partition, whose own partial SUM already needs more digits than the column type.
       batchStmt.addBatch(
         "CREATE TABLE \"test\".\"small_item\" (id INTEGER, price NUMERIC(7, 2))")
       batchStmt.addBatch("INSERT INTO \"test\".\"small_item\" VALUES (1, 99999.99)")
@@ -2636,6 +2636,42 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df8, Seq(Row(0, 32000), Row(12000, 12000), Row(9000, 9000)))
   }
 
+  test("SPARK-62455: partial push-down compensation does not mis-rewrite an aggregate " +
+      "argument that is itself a GROUP BY key") {
+    // `name` is both `count`'s argument and the GROUP BY key, so the compensation rewrite
+    // must replace the whole `count(name)` aggregate before it ever looks at its `name`
+    // child, instead of first replacing that `name` child with the pushed GROUP BY output.
+    val df = spark.read
+      .option("partitionColumn", "dept")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.employee")
+      .groupBy($"name")
+      .agg(count($"name").as("cnt"))
+    checkAggregateRemoved(df, false)
+    checkAnswer(df, Seq(
+      Row("amy", 1), Row("alex", 1), Row("cathy", 1), Row("david", 1), Row("jen", 1)))
+  }
+
+  test("SPARK-62455: partial push-down compensation does not mis-rewrite a GROUP BY " +
+      "expression that itself contains another GROUP BY key") {
+    // `DEPT` is both a standalone GROUP BY key and referenced inside the `CASE WHEN` GROUP BY
+    // key, so the compensation rewrite must replace the whole `CASE WHEN` expression before
+    // it ever looks at the `DEPT` reference nested inside it.
+    val df = spark.read
+      .option("partitionColumn", "dept")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.employee")
+      .groupBy($"DEPT", when($"DEPT" > 1, $"SALARY").otherwise(0).as("key"))
+      .agg(sum($"SALARY"))
+    checkAggregateRemoved(df, false)
+    checkAnswer(df, Seq(
+      Row(1, 0, 19000), Row(2, 12000, 12000), Row(2, 10000, 10000), Row(6, 12000, 12000)))
+  }
+
   test("scan with aggregate push-down: DISTINCT SUM with group by") {
     val df = sql("SELECT SUM(DISTINCT SALARY) FROM h2.test.employee GROUP BY DEPT")
     checkAggregateRemoved(df)
@@ -3361,10 +3397,11 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
   test("scan with aggregate push-down: partial push-down SUM over a small-precision " +
     "DECIMAL(7, 2) column does not overflow when a single JDBC partition's own partial " +
     "sum already needs extra precision") {
-    // Unlike `item`'s DECIMAL(23, 3) (whose widened `precision + 10` result type is too
-    // wide for the `DecimalAggregates` Long fast-path), `small_item`'s DECIMAL(7, 2) is
-    // small enough that the pinned compensation `Sum` this push-down builds is itself
-    // routed through that Long fast-path; this exercises that path end-to-end.
+    // Unlike `item`'s DECIMAL(23, 3), `small_item`'s DECIMAL(7, 2) has a SUM result type,
+    // DECIMAL(17, 2), within `Decimal.MAX_LONG_DIGITS`. So Spark's own SUM over it, which
+    // `h2NoAggPushdown` runs, takes the `DecimalAggregates` unscaled-Long path, while the
+    // partial push-down re-sums the DECIMAL(17, 2) partial sums in decimal and narrows the
+    // total back to DECIMAL(17, 2).
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
         Seq("h2" -> true, "h2NoAggPushdown" -> false).foreach { case (catalog, pushedDown) =>

@@ -78,6 +78,25 @@ class DecimalExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       Literal.create(null, DecimalType(2, 1)), DecimalType(3, 2), false), null)
   }
 
+  test("SPARK-62455: CheckOverflow.ifNeeded") {
+    val d = Decimal("123.45")
+    // Same type as `child`: returned unchanged, no CheckOverflow wrapping.
+    assert(CheckOverflow.ifNeeded(Literal(d), DecimalType(5, 2), EvalMode.ANSI) === Literal(d))
+    // Non-decimal `dataType`: returned unchanged.
+    assert(CheckOverflow.ifNeeded(Literal(d), LongType, EvalMode.ANSI) === Literal(d))
+
+    // Different decimal type that the value fits in: narrows without overflowing.
+    checkEvaluation(CheckOverflow.ifNeeded(Literal(d), DecimalType(10, 2), EvalMode.ANSI), d)
+
+    // Different decimal type that the value overflows: null outside ANSI, throws under ANSI.
+    checkEvaluation(
+      CheckOverflow.ifNeeded(Literal(d), DecimalType(4, 2), EvalMode.LEGACY), null)
+    checkEvaluation(
+      CheckOverflow.ifNeeded(Literal(d), DecimalType(4, 2), EvalMode.TRY), null)
+    intercept[ArithmeticException](
+      CheckOverflow.ifNeeded(Literal(d), DecimalType(4, 2), EvalMode.ANSI).eval())
+  }
+
   test("SPARK-39208: CheckOverflow & CheckOverflowInSum support query context in runtime errors") {
     val d = Decimal(101, 3, 1)
     val query = "select cast(d as decimal(4, 3)) from t"
