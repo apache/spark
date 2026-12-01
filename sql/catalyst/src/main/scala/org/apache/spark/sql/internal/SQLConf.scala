@@ -3726,9 +3726,10 @@ object SQLConf {
   val LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS =
     buildConf("spark.sql.legacy.files.ignoreCorruptFilesSkipsUpgradeErrors")
       .internal()
-      .doc("When true, restores the old behavior where 'spark.sql.files.ignoreCorruptFiles' also " +
-        "skips the rest of a file whose read raises a SparkUpgradeException. When false, the " +
-        "upgrade error is raised, since it is not file corruption.")
+      .doc("When true, restores the old behavior where the configuration " +
+        "'spark.sql.files.ignoreCorruptFiles' or the data source option 'ignoreCorruptFiles' " +
+        "also skips the rest of a file whose read raises a SparkUpgradeException. When false, " +
+        "the upgrade error is raised, since it is not file corruption.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

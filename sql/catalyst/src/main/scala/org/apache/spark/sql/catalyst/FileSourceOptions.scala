@@ -49,6 +49,15 @@ class FileSourceOptions(
   val ignoreCorruptFiles: Boolean = parameters.get(IGNORE_CORRUPT_FILES).map(_.toBoolean)
     .getOrElse(SQLConf.get.ignoreCorruptFiles)
 
+  /**
+   * Whether [[ignoreCorruptFiles]] also skips the rest of a file whose read raises a
+   * `SparkUpgradeException`. Resolved at construction, on the driver, so the value travels with
+   * the scan to its tasks like [[ignoreCorruptFiles]], even for a job that does not propagate the
+   * session's SQL confs, such as an action on `Dataset.rdd`.
+   */
+  val ignoreCorruptFilesSkipsUpgradeErrors: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS)
+
   val ignoreMissingFiles: Boolean = parameters.get(IGNORE_MISSING_FILES).map(_.toBoolean)
     .getOrElse(SQLConf.get.ignoreMissingFiles)
 

@@ -270,18 +270,23 @@ object DataSourceUtils extends PredicateHelper {
     QueryExecutionErrors.sparkUpgradeInWritingDatesError(format, config)
   }
 
-  def shouldIgnoreCorruptFileException(e: Throwable): Boolean = e match {
-    // An upgrade error (e.g. a datetime the new parser rejects) is not file corruption, so by
-    // default it is raised rather than skipped along with the rest of the file.
-    case _: SparkUpgradeException => ignoreUpgradeErrorAsCorruptFile()
-    case p: ParquetDecodingException if p.getCause.isInstanceOf[SparkUpgradeException] =>
-      ignoreUpgradeErrorAsCorruptFile()
-    case _: RuntimeException | _: IOException | _: InternalError => true
-    case _ => false
-  }
-
-  private def ignoreUpgradeErrorAsCorruptFile(): Boolean =
-    SQLConf.get.getConf(SQLConf.LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS)
+  /**
+   * Whether `ignoreCorruptFiles` may skip the rest of a file whose read raised `e`.
+   *
+   * @param skipUpgradeErrors whether a `SparkUpgradeException` also counts as file corruption,
+   *                          from `FileSourceOptions.ignoreCorruptFilesSkipsUpgradeErrors`.
+   */
+  def shouldIgnoreCorruptFileException(e: Throwable, skipUpgradeErrors: Boolean): Boolean =
+    e match {
+      // An upgrade error (e.g. an ancient datetime under an EXCEPTION rebase mode, or a datetime
+      // only the legacy parser accepts under the EXCEPTION time parser policy) is not file
+      // corruption, so by default it is raised rather than skipped along with the rest of the file.
+      case _: SparkUpgradeException => skipUpgradeErrors
+      case p: ParquetDecodingException if p.getCause.isInstanceOf[SparkUpgradeException] =>
+        skipUpgradeErrors
+      case _: RuntimeException | _: IOException | _: InternalError => true
+      case _ => false
+    }
 
   def createDateRebaseFuncInRead(
       rebaseMode: LegacyBehaviorPolicy.Value,
