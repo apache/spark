@@ -57,10 +57,9 @@ object SparkPipelines extends Logging {
    * Split the arguments into spark-submit args (--master, --remote, etc.) and pipeline args
    * (run, --spec, etc.).
    *
-   * `run` and `dry-run` are refused unless `--remote sc://host:port` names a Spark Connect server.
-   * Without one, spark-submit would start a local server that ends with the command, and its
-   * in-memory catalog would forget the tables while their storage stays. `init` and help need no
-   * server and still get `--remote local`.
+   * `run` and `dry-run` need `--remote` because a local server's in-memory catalog forgets the
+   * tables while their storage stays. `init` and help need no server and still get
+   * `--remote local`.
    */
   private def splitArgs(args: Array[String]): (Seq[String], Seq[String]) = {
     val sparkSubmitArgs = new ArrayBuffer[String]()
@@ -115,8 +114,9 @@ object SparkPipelines extends Logging {
         !pipelinesArgs.exists(Seq("-h", "--help").contains) &&
         !remote.startsWith("sc://")) {
       logError(
-        log"A pipeline run needs a Spark Connect server. Start one, for example with " +
-          log"sbin/start-connect-server.sh, and pass its address with --remote sc://host:port.")
+        log"A pipeline run needs a Spark Connect server, and only --remote chooses it. Start " +
+          log"one, for example with sbin/start-connect-server.sh, and pass its address with " +
+          log"--remote sc://host:port.")
       throw SparkUserAppException(SparkExitCode.EXIT_FAILURE)
     }
 
@@ -128,9 +128,8 @@ object SparkPipelines extends Logging {
   }
 
   /**
-   * Returns the first positional pipeline argument, which the Python CLI's parser takes as the
-   * command. `--name` is the only option the parser accepts before the command whose value
-   * arrives as a separate argument, so its value is skipped.
+   * Returns the first positional pipeline argument, the command, skipping options. `--name`
+   * takes a value, which is skipped.
    */
   @scala.annotation.tailrec
   private def pipelineCommand(pipelinesArgs: Seq[String]): Option[String] = pipelinesArgs match {

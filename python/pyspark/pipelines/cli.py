@@ -356,8 +356,8 @@ def run(
 ) -> None:
     """Run the pipeline defined with the given spec.
 
-    The session connects to the Spark Connect server given with `--remote`; `SparkPipelines`
-    refuses `run` and `dry-run` without one.
+    `run` and `dry-run` need `--remote` because a local server's in-memory catalog forgets the
+    tables while their storage stays.
 
     :param spec_path: Path to the pipeline specification file.
     :param full_refresh: List of datasets to reset and recompute.
@@ -385,10 +385,8 @@ def run(
     log_with_curr_timestamp(f"Loading pipeline spec from {spec_path}...")
     spec = load_pipeline_spec(spec_path)
 
-    # The session connects to the server given with --remote, which spark-submit passes to this
-    # process as SPARK_REMOTE. The spec's spark.remote is not passed to the builder, so it cannot
-    # point the run at another server. The rest of the spec's configuration is set once the
-    # session exists, so that the settings the server cannot apply are reported in one place.
+    # spark.remote is not read. The server is the one in SPARK_REMOTE, which spark-submit sets
+    # from --remote.
     if "spark.remote" in spec.configuration:
         print(
             "The pipeline spec sets spark.remote, which is ignored; the run uses the Spark Connect "

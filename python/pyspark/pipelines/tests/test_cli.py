@@ -469,9 +469,9 @@ class CLIUtilityTests(ReusedConnectTestCase):
         self.check_refused_without_spark_connect_server("dry-run")
 
     def check_refused_without_spark_connect_server(self, command):
-        # SPARK-61826: without --remote the command has no Spark Connect server to run against.
-        # spark-pipelines exits with an error that names the argument before the Python process
-        # starts, and leaves the project as it found it.
+        # SPARK-61826: the launcher refuses the command before the Python process starts, so the
+        # project is left as it was. It refuses the command when --remote is missing, even if
+        # SPARK_REMOTE is set.
         with tempfile.TemporaryDirectory() as temp_dir:
             project = Path(temp_dir)
             storage = project / "pipeline-storage"
@@ -495,7 +495,11 @@ class CLIUtilityTests(ReusedConnectTestCase):
             result = subprocess.run(
                 [os.path.join(os.environ["SPARK_HOME"], "bin", "spark-pipelines"), command],
                 cwd=project,
-                env={**os.environ, "PYSPARK_PYTHON": sys.executable},
+                env={
+                    **os.environ,
+                    "PYSPARK_PYTHON": sys.executable,
+                    "SPARK_REMOTE": "sc://localhost:15002",
+                },
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -508,7 +512,9 @@ class CLIUtilityTests(ReusedConnectTestCase):
             output = result.stdout
             if test_log_file.exists():
                 output += test_log_file.read_text()
-            self.assertIn("A pipeline run needs a Spark Connect server", output)
+            self.assertIn(
+                "A pipeline run needs a Spark Connect server, and only --remote chooses it", output
+            )
             self.assertIn("sbin/start-connect-server.sh", output)
             self.assertIn("--remote sc://host:port", output)
             self.assertFalse(storage.exists())
@@ -517,7 +523,7 @@ class CLIUtilityTests(ReusedConnectTestCase):
             written = [path for path in sorted(project.rglob("*")) if path not in test_log]
             self.assertEqual(written, files)
 
-    def test_remote_flag_wins_over_spark_remote_in_the_spec(self):
+    def test_spec_spark_remote_is_ignored(self):
         # SPARK-61826: --remote wins over spark.remote in the spec. The spec's value is not passed
         # to the session builder, and one line says it is ignored, whatever the value is.
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -705,7 +711,7 @@ class CLIUtilityTests(ReusedConnectTestCase):
                 "CREATE MATERIALIZED VIEW static_setting_one_row AS SELECT 1 AS id"
             )
             stderr = io.StringIO()
-            # The suite's server needs its authentication token, so the steps of `run` after the
+            # run() builds its own session through the builder, so the steps of `run` after the
             # session is created are driven on the suite's session.
             try:
                 with redirect_stderr(stderr):
