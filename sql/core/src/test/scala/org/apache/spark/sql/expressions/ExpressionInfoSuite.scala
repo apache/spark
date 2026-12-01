@@ -281,7 +281,10 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.ToProtobuf",
       classOf[CurrentUser].getName,
       // The encrypt expression includes a random initialization vector to its encrypted result
-      classOf[AesEncrypt].getName)
+      classOf[AesEncrypt].getName,
+      // Gated by spark.sql.interpolateFunctions.enabled, which is off by default.
+      "org.apache.spark.sql.catalyst.expressions.InterpolateFFillExpressionBuilder",
+      "org.apache.spark.sql.catalyst.expressions.InterpolateBFillExpressionBuilder")
 
     ThreadUtils.parmap(
       spark.sessionState.functionRegistry.listFunction(),

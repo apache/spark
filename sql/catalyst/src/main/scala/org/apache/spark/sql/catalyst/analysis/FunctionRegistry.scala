@@ -906,7 +906,9 @@ object FunctionRegistry {
     expression[Rank]("rank"),
     expression[DenseRank]("dense_rank"),
     expression[PercentRank]("percent_rank"),
-    expressionBuilder("counter_diff", CounterDiffExpressionBuilder)
+    expressionBuilder("counter_diff", CounterDiffExpressionBuilder),
+    expressionBuilder("interpolate_ffill", InterpolateFFillExpressionBuilder),
+    expressionBuilder("interpolate_bfill", InterpolateBFillExpressionBuilder)
   )
 
   private def generatorExpressions: Seq[FunctionRegistryEntry] = Seq(

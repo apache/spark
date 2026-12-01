@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AggregateWindowFunction,
   CurrentRow,
   FrameLessOffsetWindowFunction,
+  InterpolateFunction,
   RangeFrame,
   RankLike,
   RowFrame,
@@ -59,6 +60,14 @@ object WindowResolution {
    * is unspecified.
    */
   def resolveFrame(windowExpression: WindowExpression): WindowExpression = windowExpression match {
+    // An INTERPOLATE function takes no frame. ResolveInterpolateFunctions sets its frame when it
+    // adds the ORDER BY expression, so a frame on a call without it was written in the query.
+    case WindowExpression(
+        f: InterpolateFunction,
+        WindowSpecDefinition(_, _, _: SpecifiedWindowFrame)) if f.order.isEmpty =>
+      throw QueryCompilationErrors.cannotSpecifyWindowFrameError(f.prettyName)
+    case w @ WindowExpression(_: InterpolateFunction, _) => w
+
     case WindowExpression(
         wf: FrameLessOffsetWindowFunction,
         WindowSpecDefinition(_, _, f: SpecifiedWindowFrame)
@@ -116,6 +125,7 @@ object WindowResolution {
    *   - [[AggregateExpression]] (non-distinct)
    *   - [[FrameLessOffsetWindowFunction]]
    *   - [[AggregateWindowFunction]]
+   *   - [[InterpolateFunction]]
    */
   def validateResolvedWindowExpression(windowExpression: WindowExpression): Unit = {
     checkWindowFunctionAndFrameMismatch(windowExpression)
@@ -163,7 +173,8 @@ object WindowResolution {
           errorClass = "INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC",
           messageParameters = Map("aggFunc" -> toSQLExpr(agg.aggregateFunction))
         )
-      case _: AggregateExpression | _: FrameLessOffsetWindowFunction | _: AggregateWindowFunction =>
+      case _: AggregateExpression | _: FrameLessOffsetWindowFunction | _: AggregateWindowFunction |
+           _: InterpolateFunction =>
       case other =>
         other.failAnalysis(
           errorClass = "UNSUPPORTED_EXPR_FOR_WINDOW",
