@@ -565,8 +565,8 @@ class CLIUtilityTests(ReusedConnectTestCase):
             self.assertIn("--conf spark.sql.defaultCatalog=<name>", output)
 
     def test_in_memory_session_catalog_is_read_through_the_session(self):
-        # SPARK-61826: both values come from the server through the session. The test session
-        # connects to a server with the default catalog settings.
+        # SPARK-61826: both values come from the server through the session. The suite's server
+        # is started with spark.sql.catalogImplementation set to in-memory; see conf().
         self.assertEqual(self.spark.conf.get("spark.sql.catalogImplementation"), "in-memory")
         self.assertEqual(self.spark.catalog.currentCatalog(), "spark_catalog")
         output = self.catalog_message(self.spark, None)

@@ -415,7 +415,15 @@ def run(
     # Stop the session even if graph creation, registration, or the run itself fails, so a failure
     # after the session is created does not leak it.
     try:
-        run_in_session(spark, spec_path, spec, full_refresh, full_refresh_all, refresh, dry)
+        run_in_session(
+            spark,
+            spec_path,
+            spec,
+            full_refresh=full_refresh,
+            full_refresh_all=full_refresh_all,
+            refresh=refresh,
+            dry=dry,
+        )
     finally:
         spark.stop()
 
