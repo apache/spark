@@ -42,8 +42,8 @@ private[sql] object SuppliedVariableRegistry
 
   /**
    * The type of the supplied variable named `nameParts`. The arguments are by-name, so the name
-   * and the resolver are built only when a registry is installed, which is the common case
-   * outside parse_sql ANALYZE.
+   * and the resolver are built only when a registry is installed. Outside parse_sql ANALYZE none
+   * is, so a lookup is one thread-local read.
    */
   def lookup(
       nameParts: => Seq[String],

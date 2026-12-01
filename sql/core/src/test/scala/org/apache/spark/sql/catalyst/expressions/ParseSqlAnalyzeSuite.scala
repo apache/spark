@@ -2327,6 +2327,88 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+
+  test("ANALYZE rejects time travel on a supplied temp view stand-in as the temp view does") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      Seq(
+        ("session.parse_sql_tt", "SELECT a FROM system.session.parse_sql_tt VERSION AS OF 1"),
+        ("session.parse_sql_tt", "SELECT a FROM session.parse_sql_tt VERSION AS OF 1"),
+        ("session.parse_sql_tt", "SELECT a FROM parse_sql_tt VERSION AS OF 1"),
+        ("global_temp.parse_sql_tt", "SELECT a FROM global_temp.parse_sql_tt VERSION AS OF 1")
+      ).foreach { case (supplied, query) =>
+        val overlay = s"relations => array(named_struct('name', '$supplied', 'schema', 'a INT'))"
+        val result = evalCall(s"SELECT parse_sql('$query', 'ANALYZE', $overlay)").head
+        assert(errorClass(result) === JString("UNSUPPORTED_FEATURE.TIME_TRAVEL"), result)
+      }
+    }
+  }
+
+  test("ANALYZE rejects a write with time travel options to a supplied relation") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val overlay = "relations => array(named_struct('name', 'parse_sql_tw', 'schema', 'a INT'))"
+      val result = evalCall(
+        "SELECT parse_sql('INSERT INTO parse_sql_tw WITH (''versionAsOf'' = ''1'') SELECT 1', " +
+          s"'ANALYZE', $overlay)").head
+      assert(errorClass(result) === JString("UNSUPPORTED_FEATURE.TIME_TRAVEL"), result)
+    }
+  }
+
+  test("ANALYZE with the single-pass resolver keeps a bare and a qualified name apart") {
+    withTable("parse_sql_sp_c") {
+      sql("CREATE TABLE parse_sql_sp_c (a INT) USING parquet")
+      withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+        val overlay = "relations => array(named_struct('name', 'session.parse_sql_sp_c', " +
+          "'schema', 'b STRING'))"
+        val bareFirst = evalCall(
+          "SELECT parse_sql('SELECT * FROM parse_sql_sp_c x JOIN " +
+            s"spark_catalog.default.parse_sql_sp_c y ON true', 'ANALYZE', $overlay)").head
+        assert(bareFirst \ "analyze_success" === JBool(true), bareFirst)
+        assert(bareFirst \ "select_list" ===
+          typedColumns("b" -> jsonString, "a" -> jsonInt), bareFirst)
+        val qualifiedFirst = evalCall(
+          "SELECT parse_sql('SELECT * FROM spark_catalog.default.parse_sql_sp_c y JOIN " +
+            s"parse_sql_sp_c x ON true', 'ANALYZE', $overlay)").head
+        assert(qualifiedFirst \ "select_list" ===
+          typedColumns("a" -> jsonInt, "b" -> jsonString), qualifiedFirst)
+      }
+    }
+  }
+
+  test("ANALYZE takes a reserved context name passed in backquotes by name") {
+    withDatabase("parse_sql_bq") {
+      sql("CREATE DATABASE parse_sql_bq")
+      sql("CREATE TABLE parse_sql_bq.parse_sql_bq_t (a INT) USING parquet")
+      withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
+        val result = evalCall(
+          "SELECT parse_sql('SELECT a FROM parse_sql_bq_t', 'ANALYZE', " +
+            "`current_schema` => 'parse_sql_bq')").head
+        assert(result \ "analyze_success" === JBool(true), result)
+        assert(result \ "select_list" === typedColumns("a" -> jsonInt), result)
+      }
+    }
+  }
+
+  test("parse_sql with no context keeps the inferred IS NOT NULL on its statement column") {
+    withTable("parse_sql_nn") {
+      sql("CREATE TABLE parse_sql_nn (c STRING) USING parquet")
+      withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+        val plan = sql(
+          "SELECT c FROM parse_sql_nn WHERE contains(parse_sql(c), 'DROP')")
+          .queryExecution.optimizedPlan
+        val inferred = plan.collect {
+          case f: org.apache.spark.sql.catalyst.plans.logical.Filter => f.constraints
+        }.flatten.exists {
+          case IsNotNull(a: Attribute) => a.name == "c"
+          case _ => false
+        }
+        assert(inferred, plan)
+      }
+    }
+  }
+
 }
 
 object ParseSqlAnalyzeSuite {

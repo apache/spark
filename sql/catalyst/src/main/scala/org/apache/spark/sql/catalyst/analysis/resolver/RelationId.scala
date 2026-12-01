@@ -30,8 +30,10 @@ case class RelationId(
     options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty,
     isStreaming: Boolean = false,
     timeTravelSpec: Option[TimeTravelSpec] = None,
-    // Whether caller-supplied relations apply where the key is computed. A view body is resolved
-    // with them cleared, so it does not share the entry of a statement reference to the same
-    // identity, which reads the supplied relation.
-    suppliedRelations: Boolean = false
+    // The reference's identifier as written, set only where caller-supplied relations apply. A
+    // view body is resolved with them cleared, so it does not share the entry of a statement
+    // reference to the same identity, which reads the supplied relation. Two spellings of one
+    // object, such as `t` and `default.t`, also keep separate entries, so each reads the object
+    // its own name resolves to.
+    suppliedRelationIdentifier: Seq[String] = Nil
 )

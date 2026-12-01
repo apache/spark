@@ -63,7 +63,8 @@ import org.apache.spark.unsafe.types.UTF8String
     table references, select-list column names, and parameter markers. Every parameter
     may be passed by name (`sqlStmt => ...`, `mode => ...`), except `current_schema` and
     `current_path` when `spark.sql.ansi.enabled` and `spark.sql.ansi.enforceReservedKeywords`
-    are both true. They are reserved keywords then, so they must be passed by position.
+    are both true. They are reserved keywords then, so pass them by name in backquotes
+    (`current_schema` => ...) or by position.
     `mode` is `PARSE` (default) or `ANALYZE` (case-insensitive). `PARSE` is unresolved and
     does not need a catalog. `ANALYZE` needs an active session; it types selected columns,
     fully qualifies resolved relations and routines, and reports analysis failures as JSON
@@ -195,10 +196,25 @@ case class ParseSql(
 
   override def prettyName: String = "parse_sql"
 
+  /**
+   * True when the call gives a context argument that is not a NULL literal. A NULL context
+   * argument means the invoker's value, so a call whose context is all NULL is the same call as
+   * one that gives no context.
+   */
+  private def hasContext: Boolean =
+    Seq(currentCatalog, currentSchema, currentPath, variables, relations, parameterMarkers)
+      .exists(!ParseSql.isNullLiteral(_))
+
+  // A call with no context has only the statement and the mode as children, so constraint
+  // inference reaches the statement column, as it does for the two-argument form.
   override def children: Seq[Expression] =
-    Seq(
-      sqlStmt, mode, currentCatalog, currentSchema, currentPath,
-      variables, relations, parameterMarkers)
+    if (hasContext) {
+      Seq(
+        sqlStmt, mode, currentCatalog, currentSchema, currentPath,
+        variables, relations, parameterMarkers)
+    } else {
+      Seq(sqlStmt, mode)
+    }
 
   // Omit trailing NULL context arguments, so the generated column name for a call that
   // gives no context is unchanged. The defaults are NULL literals, possibly implicitly cast,
@@ -221,9 +237,10 @@ case class ParseSql(
 
   override val nodePatterns: Seq[TreePattern] = Seq(PARSE_SQL)
 
-  // Every context argument defaults to a NULL literal, so null propagation would fold every
-  // call that omits one to NULL. eval returns NULL itself for a NULL statement or mode.
-  override def nullIntolerant: Boolean = false
+  // With context, a NULL context argument would fold the call to NULL under null propagation, but
+  // it means the invoker's value. eval returns NULL itself for a NULL statement or mode, so a call
+  // with no context, whose children are only the statement and the mode, is null-intolerant.
+  override def nullIntolerant: Boolean = !hasContext
 
   override def dataType: DataType = StringType
 
@@ -338,15 +355,20 @@ case class ParseSql(
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): ParseSql =
-    copy(
-      sqlStmt = newChildren(0),
-      mode = newChildren(1),
-      currentCatalog = newChildren(2),
-      currentSchema = newChildren(3),
-      currentPath = newChildren(4),
-      variables = newChildren(5),
-      relations = newChildren(6),
-      parameterMarkers = newChildren(7))
+    if (newChildren.length == 2) {
+      // The call has no context, so its context fields are NULL literals, which stay as they are.
+      copy(sqlStmt = newChildren(0), mode = newChildren(1))
+    } else {
+      copy(
+        sqlStmt = newChildren(0),
+        mode = newChildren(1),
+        currentCatalog = newChildren(2),
+        currentSchema = newChildren(3),
+        currentPath = newChildren(4),
+        variables = newChildren(5),
+        relations = newChildren(6),
+        parameterMarkers = newChildren(7))
+    }
 }
 
 object ParseSql extends ExpressionBuilder {
@@ -371,6 +393,13 @@ object ParseSql extends ExpressionBuilder {
   def nullRelations: Expression = Literal.create(null, relationsType)
 
   def nullParameterMarkers: Expression = Literal.create(null, parameterMarkersType)
+
+  /** True for a NULL literal, possibly implicitly cast, such as a default context argument. */
+  def isNullLiteral(e: Expression): Boolean = e match {
+    case Literal(null, _) => true
+    case c: Cast => isNullLiteral(c.child)
+    case _ => false
+  }
 
   def apply(sqlStmt: Expression): ParseSql = new ParseSql(sqlStmt)
 

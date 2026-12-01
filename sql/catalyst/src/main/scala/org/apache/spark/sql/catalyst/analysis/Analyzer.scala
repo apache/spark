@@ -1623,6 +1623,9 @@ class Analyzer(
    * Resolve an INSERT whose target is a caller-supplied relation into
    * [[InsertIntoSuppliedRelation]]. No other rule resolves [[InsertIntoStatement]] for such a
    * target, so without this rule the statement would stay unresolved.
+   *
+   * The rule is in the Resolution batch, so every query dispatches it in each iteration. With
+   * nothing supplied it returns after one registry read.
    */
   object ResolveInsertIntoSuppliedRelation extends ResolveInsertionBase {
     override def apply(plan: LogicalPlan): LogicalPlan = {

@@ -88,7 +88,9 @@ trait RelationMetadataProvider extends LookupCatalog {
           options = unresolvedRelation.options,
           isStreaming = unresolvedRelation.isStreaming,
           timeTravelSpec = None,
-          suppliedRelations = SuppliedRelationRegistry.get().isDefined
+          suppliedRelationIdentifier =
+            if (SuppliedRelationRegistry.get().isDefined) unresolvedRelation.multipartIdentifier
+            else Nil
         )
       case _ =>
         val searchPath = relationResolution.resolutionSearchPathForError

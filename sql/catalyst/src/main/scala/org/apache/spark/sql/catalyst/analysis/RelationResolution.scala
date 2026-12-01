@@ -283,13 +283,11 @@ class RelationResolution(
     // system.session.v (3 parts): overlay, then local temp view by name.
     if (CatalogManager.isFullyQualifiedSystemSessionViewName(identifier)) {
       val normalized = normalizeSessionQualifiedViewIdentifier(identifier)
-      return lookupSuppliedRelation(
-        SuppliedRelationRegistry.sessionIdentity(identifier.last)).orElse(
-        resolveTempView(
-          normalized,
-          u.isStreaming,
-          isTimeTravel
-        ))
+      return lookupSuppliedTempView(
+        SuppliedRelationRegistry.sessionIdentity(identifier.last),
+        normalized,
+        isTimeTravel
+      ).orElse(resolveTempView(normalized, u.isStreaming, isTimeTravel))
     }
 
     // Two-part session.v: local temp view `v`, or persistent relation `v` in schema `session`.
@@ -298,8 +296,11 @@ class RelationResolution(
         identifier.head.equalsIgnoreCase(CatalogManager.SESSION_NAMESPACE)) {
       val viewNameOnly = Seq(identifier.last)
       val tempSession = () =>
-        lookupSuppliedRelation(SuppliedRelationRegistry.sessionIdentity(identifier.last)).orElse(
-          resolveTempView(viewNameOnly, u.isStreaming, isTimeTravel))
+        lookupSuppliedTempView(
+          SuppliedRelationRegistry.sessionIdentity(identifier.last),
+          viewNameOnly,
+          isTimeTravel
+        ).orElse(resolveTempView(viewNameOnly, u.isStreaming, isTimeTravel))
       val persistentSessionDb = () =>
         tryResolvePersistent(u, identifier, finalTimeTravelSpec)
       return if (conf.prioritizeSystemCatalog) {
@@ -314,8 +315,10 @@ class RelationResolution(
     if (identifier.length > 1) {
       val globalOverlay =
         if (identifier.length == 2 && v1SessionCatalog.isGlobalTempViewDB(identifier.head)) {
-          lookupSuppliedRelation(
-            SuppliedRelationRegistry.canonicalize(catalogManager, identifier))
+          lookupSuppliedTempView(
+            SuppliedRelationRegistry.canonicalize(catalogManager, identifier),
+            identifier,
+            isTimeTravel)
         } else {
           None
         }
@@ -330,9 +333,11 @@ class RelationResolution(
     for (step <- steps) {
       val result = step match {
         case SessionScopeStep =>
-          lookupSuppliedRelation(
-            SuppliedRelationRegistry.sessionIdentity(identifier.head)).orElse(
-            resolveTempView(identifier, u.isStreaming, isTimeTravel))
+          lookupSuppliedTempView(
+            SuppliedRelationRegistry.sessionIdentity(identifier.head),
+            identifier,
+            isTimeTravel
+          ).orElse(resolveTempView(identifier, u.isStreaming, isTimeTravel))
         case PersistentCatalogStep(prefix) =>
           tryResolvePersistent(u, prefix ++ identifier, finalTimeTravelSpec)
       }
@@ -342,13 +347,13 @@ class RelationResolution(
   }
 
   /**
-   * Schema-only stand-in for a caller-supplied relation identity. Eclipses the
-   * real object of that identity for this analysis.
-   */
-  /**
-   * The stand-in for the supplied relation of `identity`, if one is supplied. Each lookup site
-   * passes its identity by name, and the registry is read before the identity is built, so a
-   * call with no supplied relations costs one thread-local read here.
+   * The schema-only stand-in for the supplied relation of `identity`, if one is supplied. The
+   * stand-in eclipses the real object of that identity for this analysis. Each lookup site passes
+   * its identity by name, and the registry is read before the identity is built, so a call with no
+   * supplied relations costs one thread-local read here. The hooks stay in the lookup steps because
+   * supplied objects are statement-scoped thread-local state read where names are resolved;
+   * carrying them through the analyzer instead would hand that state between components, where
+   * losing it would silently drop the stand-ins.
    */
   private def lookupSuppliedRelation(identity: => Seq[String]): Option[LogicalPlan] = {
     SuppliedRelationRegistry.lookup(identity, conf.resolver).map { schema =>
@@ -360,6 +365,22 @@ class RelationResolution(
   }
 
   /**
+   * The stand-in for a supplied temp view identity, if one is supplied. A temp view never supports
+   * time travel, so a time-travel read of the stand-in fails with the error the view lookup it
+   * eclipses raises, and `identifier` names the relation in that error as the view lookup does.
+   */
+  private def lookupSuppliedTempView(
+      identity: => Seq[String],
+      identifier: Seq[String],
+      isTimeTravel: Boolean): Option[LogicalPlan] = {
+    val supplied = lookupSuppliedRelation(identity)
+    if (isTimeTravel && supplied.isDefined) {
+      throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
+    }
+    supplied
+  }
+
+  /**
    * Try to resolve the identifier as a persistent table/view (current catalog/namespace).
    */
   private def tryResolvePersistent(
@@ -367,21 +388,24 @@ class RelationResolution(
       identifier: Seq[String],
       finalTimeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
     val supplied = lookupSuppliedPersistentRelation(identifier)
-    if (supplied.isDefined) return supplied
+    // A stand-in for a write target gets the time-travel checks of the persistent lookup it
+    // eclipses, which run before the lookup that follows.
+    if (supplied.isDefined) {
+      if (u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
+        expandIdentifier(identifier) match {
+          case CatalogAndIdentifier(catalog, ident) =>
+            rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
+          case _ =>
+        }
+      }
+      return supplied
+    }
     expandIdentifier(identifier) match {
       case CatalogAndIdentifier(catalog, ident) =>
         val planId = u.getTagValue(LogicalPlan.PLAN_ID_TAG)
         val writePrivileges = u.options.get(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
         val finalOptions = u.clearWritePrivileges.options
-        if (writePrivileges != null) {
-          CatalogV2Util.rejectTimeTravelOptionsForWrite(catalog, ident, finalOptions)
-        }
-        // Time travel applies to reads only; reject an explicit time-travel specification on a
-        // write target with a user-facing error.
-        if (finalTimeTravelSpec.nonEmpty && writePrivileges != null) {
-          throw QueryCompilationErrors.timeTravelUnsupportedError(
-            toSQLId(ident.toQualifiedNameParts(catalog)))
-        }
+        rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
         val key = toCacheKey(catalog, ident, finalTimeTravelSpec, finalOptions)
         // A reference that requires write privileges is never served from the per-query relation
         // cache. The catalog authorizes the write during the uncached `loadTable` below, and a
@@ -499,6 +523,25 @@ class RelationResolution(
             }
           }
       case _ => None
+    }
+  }
+
+  /**
+   * Rejects time travel on a write target of `ident`. Time travel applies to reads only, so an
+   * explicit time-travel option or specification on a write target fails with a user-facing error.
+   */
+  private def rejectTimeTravelForWrite(
+      u: UnresolvedRelation,
+      catalog: CatalogPlugin,
+      ident: Identifier,
+      finalTimeTravelSpec: Option[TimeTravelSpec]): Unit = {
+    val writePrivileges = u.options.get(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
+    if (writePrivileges != null) {
+      CatalogV2Util.rejectTimeTravelOptionsForWrite(catalog, ident, u.clearWritePrivileges.options)
+    }
+    if (finalTimeTravelSpec.nonEmpty && writePrivileges != null) {
+      throw QueryCompilationErrors.timeTravelUnsupportedError(
+        toSQLId(ident.toQualifiedNameParts(catalog)))
     }
   }
 
