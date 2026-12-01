@@ -940,7 +940,7 @@ private[sql] object CatalogV2Util {
     }
   }
 
-  private def checkDefaultColumnConflicts(f: StructField): Unit = {
+  private[sql] def checkDefaultColumnConflicts(f: StructField): Unit = {
     if (GeneratedColumn.isGeneratedColumn(f)) {
       throw new AnalysisException(
         errorClass = "GENERATED_COLUMN_WITH_DEFAULT_VALUE",

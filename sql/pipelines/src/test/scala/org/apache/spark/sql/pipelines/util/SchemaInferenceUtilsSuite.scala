@@ -996,6 +996,45 @@ class SchemaInferenceUtilsSuite extends QueryTest with SharedSparkSession {
         "identityColumnSpec" -> IdentityColumn.getIdentityInfo(identity).get.toString))
   }
 
+  test("SPARK-59269: unchanged default stored in normalized form is not re-sent") {
+    val today = java.time.LocalDate.now(
+      java.time.ZoneId.of(spark.sessionState.conf.sessionLocalTimeZone))
+    Seq(
+      // (column type, current default, target default, expected default update)
+      (IntegerType, "CAST(7 AS INT)", "7", None),
+      (IntegerType, "7", "CAST(7 AS INT)", None),
+      (IntegerType, "7", "8", Some("8")),
+      // A stored default that does not analyze is compared by its text.
+      (IntegerType, "'abc'", "7", Some("7")),
+      // A default that reads the clock is compared by its text, not by its value at diff time.
+      (DateType, "current_date()", s"DATE'$today'", Some(s"DATE'$today'"))
+    ).foreach { case (dataType, currentDefault, targetDefault, expectedUpdate) =>
+      val changes = SchemaInferenceUtils.diffSchemas(
+        new StructType().add(StructField("v", dataType).withCurrentDefaultValue(currentDefault)),
+        new StructType().add(StructField("v", dataType).withCurrentDefaultValue(targetDefault)))
+      assert(
+        defaultUpdatesOf(changes) === expectedUpdate.map(sql => Seq("v") -> Some(sql)).toMap,
+        s"current=$currentDefault target=$targetDefault changes=$changes")
+    }
+  }
+
+  test("SPARK-59269: type change re-validates an unchanged default") {
+    val ex = intercept[AnalysisException] {
+      SchemaInferenceUtils.diffSchemas(
+        new StructType().add(StructField("b", StringType).withCurrentDefaultValue("'abc'")),
+        new StructType().add(StructField("b", IntegerType).withCurrentDefaultValue("'abc'")))
+    }
+    checkError(
+      ex,
+      condition = "INVALID_DEFAULT_VALUE.DATA_TYPE",
+      parameters = Map(
+        "statement" -> "COLUMN ANALYSIS",
+        "colName" -> "`b`",
+        "defaultValue" -> "'abc'",
+        "actualType" -> "\"STRING\"",
+        "expectedType" -> "\"INT\""))
+  }
+
   test("SPARK-59269: diffSchemas - DSv2 catalog applies emitted default value changes") {
     val currentSchema = new StructType()
       .add("id", IntegerType)

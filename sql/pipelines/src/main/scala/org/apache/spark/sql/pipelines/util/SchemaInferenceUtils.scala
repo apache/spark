@@ -17,20 +17,23 @@
 
 package org.apache.spark.sql.pipelines.util
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{FIELD_NAME, NEW_VALUE, OLD_VALUE}
-import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{
   caseInsensitiveResolution,
   caseSensitiveResolution,
-  Resolver
+  Resolver,
+  UnresolvedFunction
 }
-import org.apache.spark.sql.catalyst.util.{GeneratedColumn, IdentityColumn, ResolveDefaultColumns}
+import org.apache.spark.sql.catalyst.expressions.{Expression, LeafExpression, Literal}
+import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{
   CURRENT_DEFAULT_COLUMN_METADATA_KEY,
   EXISTS_DEFAULT_COLUMN_METADATA_KEY
@@ -328,17 +331,21 @@ object SchemaInferenceUtils extends Logging {
    * update for an existing column. `alterTable` applies changes in order, so the update finds the
    * column the `AddColumn` just created.
    *
-   * Either way the current default is validated first, like the update for an existing column.
+   * Either way the current default is validated, like the update for an existing column.
    */
   private def addColumnChanges(field: StructField, pathToField: Seq[String]): Seq[TableChange] = {
     val hasCurrentDefault = field.getCurrentDefaultValue().isDefined
     val hasExistenceDefault = field.getExistenceDefaultValue().isDefined
-    if (hasCurrentDefault) {
-      validateCurrentDefault(field, columnDefinition = field)
-    }
     val defaultOnAddColumn = if (hasCurrentDefault && hasExistenceDefault) {
-      CatalogV2Util.structTypeToV2Columns(new StructType(Array(field))).head.defaultValue()
+      // The conversion itself rejects a default on a generated or identity column.
+      val defaultValue =
+        CatalogV2Util.structTypeToV2Columns(new StructType(Array(field))).head.defaultValue()
+      analyzeCurrentDefault(field)
+      defaultValue
     } else {
+      if (hasCurrentDefault) {
+        validateCurrentDefault(field, columnDefinition = field)
+      }
       null
     }
     val addColumn = TableChange.addColumn(
@@ -427,55 +434,86 @@ object SchemaInferenceUtils extends Logging {
   }
 
   /**
-   * Emits a current default value update when it differs. A null `DefaultValue` drops the default.
-   * A new default is validated first and sent as its SQL text, as written: the catalog re-evaluates
-   * it on each write, so the analyzed value is not what the column should store.
+   * Emits a current default value update when the target's current default differs from the
+   * current one. A null `DefaultValue` drops the default. The target default is validated whenever
+   * its text or the column's type changes, so that a type change cannot keep a default the new type
+   * rejects.
+   *
+   * Defaults with different text are the same default when both are built from literals (see
+   * [[isLiteralOnlyDefault]]) and analyze to the same constant for the target type, so a catalog
+   * that stores a normalized form of the text, such as `CAST(7 AS INT)` for `7`, is not sent the
+   * unchanged default on every run. A stored default that does not analyze is compared by its
+   * text. A new default is sent as its SQL text, as written: the catalog re-evaluates it on each
+   * write, so the analyzed value is not what the column should store.
    */
   private def diffCurrentDefault(
       currentField: StructField,
       targetField: StructField,
       pathToField: Seq[String]
   ): Option[TableChange] = {
-    Option.when(currentField.getCurrentDefaultValue() != targetField.getCurrentDefaultValue()) {
-      val newDefault = targetField.getCurrentDefaultValue().map { defaultSql =>
-        validateCurrentDefault(targetField, columnDefinition = currentField)
-        new DefaultValue(defaultSql)
-      }
-      TableChange.updateColumnDefaultValue(pathToField.toArray, newDefault.orNull)
+    val currentDefault = currentField.getCurrentDefaultValue()
+    targetField.getCurrentDefaultValue() match {
+      case None =>
+        Option.when(currentDefault.isDefined)(
+          TableChange.updateColumnDefaultValue(pathToField.toArray, null: DefaultValue))
+      case Some(targetSql) =>
+        val textChanged = !currentDefault.contains(targetSql)
+        if (!textChanged && currentField.dataType == targetField.dataType) {
+          None
+        } else {
+          val analyzedTarget = validateCurrentDefault(targetField, columnDefinition = currentField)
+          val sameDefault = currentDefault.exists { currentSql =>
+            isLiteralOnlyDefault(currentSql) && isLiteralOnlyDefault(targetSql) &&
+              Try(analyzeCurrentDefault(targetField.withCurrentDefaultValue(currentSql)))
+                .toOption.exists(sameConstant(_, analyzedTarget))
+          }
+          Option.when(textChanged && !sameDefault)(
+            TableChange.updateColumnDefaultValue(pathToField.toArray, new DefaultValue(targetSql)))
+        }
     }
   }
 
   /**
+   * Whether `defaultSql` uses no function and no keyword such as `CURRENT_DATE`, so that its
+   * analyzed constant does not depend on when it is analyzed. `current_date()` analyzes to the
+   * current date, which equals a date literal on one day only.
+   */
+  private def isLiteralOnlyDefault(defaultSql: String): Boolean =
+    Try(CatalystSqlParser.parseExpression(defaultSql)).toOption.exists { parsed =>
+      !parsed.exists {
+        case _: UnresolvedFunction => true
+        case leaf: LeafExpression => !leaf.isInstanceOf[Literal]
+        case _ => false
+      }
+    }
+
+  /** Whether two analyzed defaults (always constants) are the same constant. */
+  private def sameConstant(left: Expression, right: Expression): Boolean =
+    left.semanticEquals(right) ||
+      (left.dataType == right.dataType && left.eval() == right.eval())
+
+  /**
    * Validates `targetField`'s current default the way table creation validates a declared default,
    * so that a definition which would fail to create a table also fails to evolve one instead of
-   * being stored and failing the next write to the table. `columnDefinition` is the stored
-   * definition of the column (the target field itself for a column being added): a default on a
-   * generated or identity column is rejected, as creation rejects it. The default's SQL text must
-   * then analyze to a constant using built-in functions only, see
-   * [[ResolveDefaultColumns.analyze]].
+   * being stored and failing the next write to the table, and returns the analyzed default.
+   * `columnDefinition` is the stored definition of the column (the target field itself for a
+   * column being added), checked with the target default as table creation checks a column: a
+   * default on a generated or identity column is rejected.
    */
   private def validateCurrentDefault(
       targetField: StructField,
-      columnDefinition: StructField): Unit = {
-    val defaultSql = targetField.getCurrentDefaultValue().get
-    GeneratedColumn.getGenerationExpression(columnDefinition).foreach { generationExpression =>
-      throw new AnalysisException(
-        errorClass = "GENERATED_COLUMN_WITH_DEFAULT_VALUE",
-        messageParameters = Map(
-          "colName" -> targetField.name,
-          "defaultValue" -> defaultSql,
-          "genExpr" -> generationExpression))
-    }
-    IdentityColumn.getIdentityInfo(columnDefinition).foreach { identityColumnSpec =>
-      throw new AnalysisException(
-        errorClass = "IDENTITY_COLUMN_WITH_DEFAULT_VALUE",
-        messageParameters = Map(
-          "colName" -> targetField.name,
-          "defaultValue" -> defaultSql,
-          "identityColumnSpec" -> identityColumnSpec.toString))
-    }
-    ResolveDefaultColumns.analyze(targetField, statementType = DEFAULT_VALUE_STATEMENT_TYPE)
+      columnDefinition: StructField): Expression = {
+    CatalogV2Util.checkDefaultColumnConflicts(
+      columnDefinition.withCurrentDefaultValue(targetField.getCurrentDefaultValue().get))
+    analyzeCurrentDefault(targetField)
   }
+
+  /**
+   * Analyzes `field`'s current default, which must be a constant using built-in functions only,
+   * see [[ResolveDefaultColumns.analyze]].
+   */
+  private def analyzeCurrentDefault(field: StructField): Expression =
+    ResolveDefaultColumns.analyze(field, statementType = DEFAULT_VALUE_STATEMENT_TYPE)
 
   /**
    * The statement name in default value errors raised by the schema diff. It is the one
