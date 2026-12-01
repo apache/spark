@@ -19,6 +19,7 @@ package org.apache.spark.graph.lib
 
 import scala.collection.mutable
 
+import org.apache.spark.SparkException
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
@@ -51,7 +52,7 @@ import org.apache.spark.storage.StorageLevel
  *     All the update expressions and the conditions of a hop are evaluated together. To check
  *     the updated value, repeat the update in the condition: with the update
  *     `col("time") + edgeAttr("time")`, the target condition "reachable in 25 minutes" is
- *     `col("time") + edgeAttr("time") <= 25`, not `col("time") <= 25`.
+ *     `(col("time") + edgeAttr("time")).leq(25)`, not `col("time").leq(25)`.
  *   - A NULL condition is false: a walk continues if both conditions are NULL or false.
  *   - A target ends the walk: the walk does not continue through a target to other targets.
  *   - The starting vertices themselves are never in the result, even if they satisfy a
@@ -463,6 +464,7 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
    * @since 4.5.0
    */
   @throws[AnalysisException]
+  @throws[SparkException]
   def run(): DataFrame = {
     validateParameters()
     GraphUtils.withRestoredJobDescription(sparkSession)(runHops())
