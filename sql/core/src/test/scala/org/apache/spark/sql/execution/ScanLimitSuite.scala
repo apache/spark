@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
 
@@ -42,6 +44,11 @@ class ScanLimitSuite extends QueryTest with SharedSparkSession {
 
   // Slow enough for several heartbeats to report what the task has read.
   private val slow = udf((id: Long) => { Thread.sleep(200); id })
+
+  // Keeps a task running until the test releases it, for at most a minute.
+  private val waitForRelease = udf((id: Long) => {
+    ScanLimitSuite.release.await(1, TimeUnit.MINUTES); id
+  })
 
   /** Runs `f` with the path of a Parquet file that has the IDs 0 to 3. */
   private def withData(f: String => Unit): Unit = {
@@ -116,12 +123,14 @@ class ScanLimitSuite extends QueryTest with SharedSparkSession {
   test("cancelling a query does not cancel the other queries of its session") {
     withData { path =>
       withSQLConf(SQLConf.MAX_SCAN_BYTES.key -> "1") {
+        val release = new CountDownLatch(1)
+        ScanLimitSuite.release = release
         val executor = ThreadUtils.newDaemonSingleThreadExecutor("scan-limit-other-query")
         try {
-          // The other query reads no data source, so it stays within the limit, and it runs for
-          // about 2 seconds.
+          // The other query reads no data source, so it stays within the limit, and it runs
+          // until the test releases it.
           val other = Future {
-            spark.range(0, 10, 1, 1).select(slow($"id")).as[Long].collect()
+            spark.range(0, 10, 1, 1).select(waitForRelease($"id")).as[Long].collect()
           }(ExecutionContext.fromExecutorService(executor))
           eventually(timeout(1.minute)) {
             assert(spark.sparkContext.statusTracker.getActiveJobIds().nonEmpty)
@@ -130,8 +139,12 @@ class ScanLimitSuite extends QueryTest with SharedSparkSession {
             spark.read.parquet(path).select(block($"id")).collect()
           }
           assert(e.getCondition == "SCAN_BYTES_LIMIT_EXCEEDED")
+          // The other query was running when this one was cancelled.
+          assert(!other.isCompleted)
+          release.countDown()
           assert(ThreadUtils.awaitResult(other, 1.minute).toSeq == (0L until 10L))
         } finally {
+          release.countDown()
           executor.shutdown()
         }
       }
@@ -244,4 +257,9 @@ class ScanLimitSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
+}
+
+object ScanLimitSuite {
+  // A task cannot capture a latch, which is not serializable, so the test sets it here.
+  @volatile var release: CountDownLatch = _
 }

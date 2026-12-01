@@ -67,7 +67,10 @@ class ScanLimitListenerSuite extends SparkFunSuite {
    * The start of a job of an execution that depends on the given stages. A stage that has been
    * submitted has the metrics of its latest attempt.
    */
-  private def startJob(stageIds: Seq[Int], rootExecutionId: Long): Unit = {
+  private def startJob(
+      jobId: Int,
+      stageIds: Seq[Int],
+      rootExecutionId: Long = executionId): Unit = {
     val stageInfos = stageIds.map { stageId =>
       new StageInfo(
         stageId = stageId,
@@ -80,7 +83,12 @@ class ScanLimitListenerSuite extends SparkFunSuite {
         taskMetrics = stageMetrics.getOrElse(stageId, null),
         resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
     }
-    listener.onJobStart(SparkListenerJobStart(0, 0L, stageInfos, jobProperties(rootExecutionId)))
+    listener.onJobStart(
+      SparkListenerJobStart(jobId, 0L, stageInfos, jobProperties(rootExecutionId)))
+  }
+
+  private def endJob(jobId: Int): Unit = {
+    listener.onJobEnd(SparkListenerJobEnd(jobId, 0L, JobSucceeded))
   }
 
   private def jobProperties(rootExecutionId: Long): Properties = {
@@ -131,6 +139,7 @@ class ScanLimitListenerSuite extends SparkFunSuite {
 
   test("cancels an execution once its tasks have read more than the limit") {
     listener.register(executionId, maxScanBytes = 100, jobTag)
+    startJob(jobId = 0, stageIds = Seq(0))
     submitStage(stageId = 0)
     startTask(stageId = 0, taskId = 1, partitionId = 0)
     startTask(stageId = 0, taskId = 2, partitionId = 1)
@@ -152,6 +161,7 @@ class ScanLimitListenerSuite extends SparkFunSuite {
 
   test("counts a partition once over the attempts of its task and of its stage") {
     listener.register(executionId, maxScanBytes = 100, jobTag)
+    startJob(jobId = 0, stageIds = Seq(0))
     submitStage(stageId = 0)
     // The first attempt of the task fails after it read 60 bytes, and the second one reads the
     // same data again.
@@ -164,24 +174,31 @@ class ScanLimitListenerSuite extends SparkFunSuite {
     submitStage(stageId = 0, attemptId = 1)
     startTask(stageId = 0, taskId = 3, partitionId = 0)
     endTask(stageId = 0, taskId = 3, partitionId = 0, bytesRead = 70)
+    // So does one for a later job of the execution, after the job that ran the stage ended.
+    endJob(jobId = 0)
+    startJob(jobId = 1, stageIds = Seq(0, 1))
+    submitStage(stageId = 0, attemptId = 2)
+    startTask(stageId = 0, taskId = 4, partitionId = 0)
+    endTask(stageId = 0, taskId = 4, partitionId = 0, bytesRead = 70)
     assert(cancelledTags.isEmpty)
 
     // Only another partition adds to the 70 bytes read.
-    startTask(stageId = 0, taskId = 4, partitionId = 1)
-    endTask(stageId = 0, taskId = 4, partitionId = 1, bytesRead = 31)
+    startTask(stageId = 0, taskId = 5, partitionId = 1)
+    endTask(stageId = 0, taskId = 5, partitionId = 1, bytesRead = 31)
     assert(cancelledTags.toSeq == Seq(jobTag))
     assert(listener.bytesReadOverLimit(executionId).contains(101))
   }
 
   test("cancels the jobs that an execution starts after it went over the limit") {
     listener.register(executionId, maxScanBytes = 100, jobTag)
+    startJob(jobId = 0, stageIds = Seq(0))
     submitStage(stageId = 0)
     endTask(stageId = 0, taskId = 1, partitionId = 0, bytesRead = 101)
     assert(cancelledTags.toSeq == Seq(jobTag))
 
     // The job waits for a stage that a job of another execution is running, and submits none.
     submitStage(stageId = 1, rootExecutionId = executionId + 1)
-    startJob(stageIds = Seq(1, 2), rootExecutionId = executionId)
+    startJob(jobId = 1, stageIds = Seq(1, 2))
     assert(cancelledTags.toSeq == Seq(jobTag, jobTag))
   }
 
@@ -190,11 +207,12 @@ class ScanLimitListenerSuite extends SparkFunSuite {
     val otherJobTag = "execution-8"
     listener.register(executionId, maxScanBytes = 100, jobTag)
     listener.register(otherExecutionId, maxScanBytes = 100, otherJobTag)
+    startJob(jobId = 0, stageIds = Seq(0))
     submitStage(stageId = 0)
     startTask(stageId = 0, taskId = 1, partitionId = 0)
     heartbeat(stageId = 0, taskId = 1, bytesRead = 50)
     // A job of the other execution depends on the running stage, which is not submitted again.
-    startJob(stageIds = Seq(0, 1), rootExecutionId = otherExecutionId)
+    startJob(jobId = 1, stageIds = Seq(0, 1), rootExecutionId = otherExecutionId)
     // The first execution ends, and the stage goes on running for the other one.
     listener.unregister(executionId)
     heartbeat(stageId = 0, taskId = 1, bytesRead = 151)
@@ -213,7 +231,7 @@ class ScanLimitListenerSuite extends SparkFunSuite {
     submitStage(stageId = 0, rootExecutionId = executionId + 1)
     startTask(stageId = 0, taskId = 1, partitionId = 0)
     // A job of the execution depends on the running stage, which is not submitted again.
-    startJob(stageIds = Seq(0), rootExecutionId = executionId)
+    startJob(jobId = 0, stageIds = Seq(0))
     startTask(stageId = 0, taskId = 2, partitionId = 1)
     heartbeat(stageId = 0, taskId = 2, bytesRead = 60)
     // The task that was already running when the job started only counts when it ends.
@@ -228,7 +246,7 @@ class ScanLimitListenerSuite extends SparkFunSuite {
   test("counts a waiting stage that an execution without a limit submits later") {
     listener.register(executionId, maxScanBytes = 100, jobTag)
     // A job of the execution depends on a stage that has not been submitted yet.
-    startJob(stageIds = Seq(0), rootExecutionId = executionId)
+    startJob(jobId = 0, stageIds = Seq(0))
     // An earlier job of another execution, without a limit, depends on it too and submits it.
     submitStage(stageId = 0, rootExecutionId = executionId + 1)
     startTask(stageId = 0, taskId = 1, partitionId = 0)
@@ -237,12 +255,29 @@ class ScanLimitListenerSuite extends SparkFunSuite {
     assert(listener.bytesReadOverLimit(executionId).contains(101))
   }
 
+  test("does not count a stage against an execution once its jobs that depend on it end") {
+    listener.register(executionId, maxScanBytes = 100, jobTag)
+    // A job of the execution skips stage 0, whose output is available, and another job of the
+    // execution goes on running.
+    startJob(jobId = 0, stageIds = Seq(0, 1))
+    startJob(jobId = 1, stageIds = Seq(2))
+    endJob(jobId = 0)
+    // The output of stage 0 is lost, and the stage runs again for a job of another execution.
+    submitStage(stageId = 0, rootExecutionId = executionId + 1)
+    startTask(stageId = 0, taskId = 1, partitionId = 0)
+    heartbeat(stageId = 0, taskId = 1, bytesRead = 60)
+    endTask(stageId = 0, taskId = 1, partitionId = 0, bytesRead = 101)
+    assert(cancelledTags.isEmpty)
+    assert(listener.bytesReadOverLimit(executionId).isEmpty)
+  }
+
   test("only tracks the registered executions") {
     listener.register(executionId, maxScanBytes = 100, jobTag)
     // A stage of another execution.
     submitStage(stageId = 0, rootExecutionId = executionId + 1)
     endTask(stageId = 0, taskId = 1, partitionId = 0, bytesRead = 1000)
     // A heartbeat of a task whose start event has not arrived.
+    startJob(jobId = 0, stageIds = Seq(1))
     submitStage(stageId = 1)
     heartbeat(stageId = 1, taskId = 2, bytesRead = 1000)
     assert(cancelledTags.isEmpty)

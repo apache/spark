@@ -21,6 +21,7 @@ import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 
 import org.apache.spark.InternalAccumulator
 import org.apache.spark.internal.Logging
@@ -46,10 +47,13 @@ import org.apache.spark.util.collection.OpenHashMap
  *
  * A job can depend on a stage that a job of another execution is already running, and that stage
  * is not submitted again. So the listener learns from the start of each job which stages it
- * depends on, and from then on counts what a stage reads against every execution that depends on
- * it: what the stage read before was read for another execution. If no execution with a limit
- * depended on the stage before, the tasks that were already running then only count when they
- * end.
+ * depends on, and counts what a stage reads against every execution with an active job that
+ * depends on it. What the stage reads before such a job starts, or after such jobs end, such as
+ * when it runs again for a job of another execution, is read for other executions. If no
+ * execution with a limit depended on the stage before, the tasks that were already running then
+ * only count when they end. The listener keeps what a stage read until the executions that
+ * depended on it end, so a stage that runs again for a later job of one of them does not count
+ * twice.
  *
  * @param cancelJobsWithTag cancels the active jobs that have the given tag, for the given reason
  */
@@ -103,6 +107,7 @@ private[sql] class ScanLimitListener(cancelJobsWithTag: (String, String) => Unit
     if (executions.isEmpty) return
     synchronized {
       executionOf(event.properties).foreach { execution =>
+        execution.activeJobStageIds(event.jobId) = event.stageIds.toSet
         event.stageInfos.foreach { stageInfo =>
           val stage = stages.getOrElseUpdate(stageInfo.stageId, new StageScanState)
           stage.executions += execution
@@ -115,6 +120,13 @@ private[sql] class ScanLimitListener(cancelJobsWithTag: (String, String) => Unit
         // it waits for a stage that a job of another execution is running.
         if (execution.bytesReadOverLimit.isDefined) cancel(execution)
       }
+    }
+  }
+
+  override def onJobEnd(event: SparkListenerJobEnd): Unit = {
+    if (executions.isEmpty) return
+    synchronized {
+      executions.values().asScala.foreach(_.activeJobStageIds.remove(event.jobId))
     }
   }
 
@@ -155,7 +167,7 @@ private[sql] class ScanLimitListener(cancelJobsWithTag: (String, String) => Unit
           accumUpdates.find(update => stage.bytesReadAccumIds.contains(update.id))
             .flatMap(_.update)
             .foreach {
-              case bytesRead: Long => recordBytesRead(stage, partitionId, bytesRead)
+              case bytesRead: Long => recordBytesRead(stageId, stage, partitionId, bytesRead)
               case _ =>
             }
         }
@@ -170,8 +182,8 @@ private[sql] class ScanLimitListener(cancelJobsWithTag: (String, String) => Unit
         stage.runningTasks.remove(event.taskInfo.taskId)
         // A task that failed before it reported its metrics has none.
         if (event.taskMetrics != null) {
-          recordBytesRead(
-            stage, event.taskInfo.partitionId, event.taskMetrics.inputMetrics.bytesRead)
+          recordBytesRead(event.stageId, stage, event.taskInfo.partitionId,
+            event.taskMetrics.inputMetrics.bytesRead)
         }
       }
     }
@@ -185,22 +197,25 @@ private[sql] class ScanLimitListener(cancelJobsWithTag: (String, String) => Unit
     }
   }
 
-  /** Records the bytes that an attempt of a task has read so far. */
-  private def recordBytesRead(stage: StageScanState, partitionId: Int, bytesRead: Long): Unit = {
+  /** Records the bytes that an attempt of a task of a stage has read so far. */
+  private def recordBytesRead(
+      stageId: Int, stage: StageScanState, partitionId: Int, bytesRead: Long): Unit = {
     val previous = stage.partitionBytes.get(partitionId).getOrElse(0L)
     if (bytesRead > previous) {
       stage.partitionBytes(partitionId) = bytesRead
-      stage.executions.filter(_.bytesReadOverLimit.isEmpty).foreach { execution =>
-        execution.bytesRead += bytesRead - previous
-        if (execution.bytesRead > execution.maxScanBytes) {
-          logWarning(log"Cancelling SQL execution " +
-            log"${MDC(EXECUTION_ID, execution.executionId)}: it read " +
-            log"${MDC(NUM_BYTES, execution.bytesRead)} bytes, more than the limit of " +
-            log"${MDC(NUM_BYTES_MAX, execution.maxScanBytes)} bytes set by " +
-            log"${MDC(CONFIG, SQLConf.MAX_SCAN_BYTES.key)}.")
-          cancel(execution)
+      stage.executions
+        .filter(e => e.bytesReadOverLimit.isEmpty && e.dependsOn(stageId))
+        .foreach { execution =>
+          execution.bytesRead += bytesRead - previous
+          if (execution.bytesRead > execution.maxScanBytes) {
+            logWarning(log"Cancelling SQL execution " +
+              log"${MDC(EXECUTION_ID, execution.executionId)}: it read " +
+              log"${MDC(NUM_BYTES, execution.bytesRead)} bytes, more than the limit of " +
+              log"${MDC(NUM_BYTES_MAX, execution.maxScanBytes)} bytes set by " +
+              log"${MDC(CONFIG, SQLConf.MAX_SCAN_BYTES.key)}.")
+            cancel(execution)
+          }
         }
-      }
     }
   }
 
@@ -240,12 +255,22 @@ private class ExecutionScanState(
 
   /** The bytes that the execution had read when it went over its limit, if it did. */
   def bytesReadOverLimit: Option[Long] = Some(bytesRead).filter(_ > maxScanBytes)
+
+  /** The IDs of the stages that each active job of the execution depends on, by job ID. */
+  val activeJobStageIds = new mutable.HashMap[Int, Set[Int]]()
+
+  /** Whether an active job of the execution depends on the stage. */
+  def dependsOn(stageId: Int): Boolean =
+    activeJobStageIds.valuesIterator.exists(_.contains(stageId))
 }
 
 /** What the tasks of a stage have read, over all the attempts of the stage. */
 private class StageScanState {
 
-  /** The executions that depend on the stage. What the stage reads counts against each. */
+  /**
+   * The executions that depend, or depended, on the stage. What the stage reads counts against
+   * the ones with an active job that depends on it.
+   */
   val executions = new mutable.HashSet[ExecutionScanState]()
 
   /**
