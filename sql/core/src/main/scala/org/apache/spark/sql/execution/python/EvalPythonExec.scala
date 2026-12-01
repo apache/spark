@@ -88,9 +88,9 @@ trait EvalPythonExec extends UnaryExecNode {
 
   protected override def doExecute(): RDD[InternalRow] = {
     val inputRDD = child.execute().map(_.copy())
+    val factory = evaluatorFactory
     if (evalCondition.isDefined) {
       val condition = evalCondition.get
-      val factory = evaluatorFactory
       val childOutput = child.output
       val passThrough = requiredChildOutput
       val results = resultAttrs
@@ -107,10 +107,10 @@ trait EvalPythonExec extends UnaryExecNode {
         }
       }
     } else if (conf.usePartitionEvaluator) {
-      inputRDD.mapPartitionsWithEvaluator(evaluatorFactory)
+      inputRDD.mapPartitionsWithEvaluator(factory)
     } else {
       inputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
-        evaluatorFactory.createEvaluator().eval(index, iter)
+        factory.createEvaluator().eval(index, iter)
       }
     }
   }
