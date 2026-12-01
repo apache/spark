@@ -36,6 +36,7 @@ from sparktestsupport.utils import (
     determine_modules_to_test,
     determine_shell_script_test_goals,
     identify_changed_files_from_git_commits,
+    parse_test_modules,
 )
 
 
@@ -113,16 +114,6 @@ def run_java_style_checks(build_profiles):
 
 def run_python_style_checks():
     run_cmd([os.path.join(SPARK_HOME, "dev", "lint-python")])
-
-
-def run_sparkr_style_checks():
-    if which("R"):
-        # R style check should be executed after `install-dev.sh`.
-        # Since warnings about `no visible global function definition` appear
-        # without the installation. SEE ALSO: SPARK-9121.
-        run_cmd([os.path.join(SPARK_HOME, "dev", "lint-r")])
-    else:
-        print("Ignoring SparkR style check as R was not found in PATH")
 
 
 def exec_maven(mvn_args=()):
@@ -394,13 +385,6 @@ def run_shell_script_tests(
             run_cmd(command)
 
 
-def run_sparkr_tests():
-    if which("R"):
-        run_cmd([os.path.join(SPARK_HOME, "R", "run-tests.sh")])
-    else:
-        print("Ignoring SparkR tests as R was not found in PATH")
-
-
 def parse_opts():
     parser = ArgumentParser(prog="run-tests")
     parser.add_argument(
@@ -419,7 +403,7 @@ def parse_opts():
     parser.add_argument(
         "-m",
         "--modules",
-        type=str,
+        type=parse_test_modules,
         default=None,
         help="A comma-separated list of modules to test "
         "(default: %s)" % ",".join(sorted([m.name for m in modules.all_modules])),
@@ -477,19 +461,7 @@ def main():
         sys.exit(2)
 
     should_only_test_modules = opts.modules is not None
-    test_modules = []
-    if should_only_test_modules:
-        str_test_modules = [m.strip() for m in opts.modules.split(",")]
-        test_modules = [m for m in modules.all_modules if m.name in str_test_modules]
-
-    if not should_only_test_modules or modules.sparkr in test_modules:
-        # If tests modules are specified, we will not run R linter.
-        # SparkR needs the manual SparkR installation.
-        if which("R"):
-            with titled_block("Installing SparkR"):
-                run_cmd([os.path.join(SPARK_HOME, "R", "install-dev.sh")])
-        else:
-            print("Cannot install SparkR as R was not found in PATH")
+    test_modules = opts.modules or []
 
     build_tool = "sbt"
     scala_version = os.environ.get("SCALA_PROFILE")
@@ -606,11 +578,6 @@ def main():
         ):
             with titled_block("Running Python style checks"):
                 run_python_style_checks()
-        if not changed_files or any(
-            f.endswith(".R") or f.endswith("lint-r") or f.endswith(".lintr") for f in changed_files
-        ):
-            with titled_block("Running R style checks"):
-                run_sparkr_style_checks()
 
     run_shell_script_tests(
         test_modules,
@@ -669,9 +636,6 @@ def main():
         if os.environ.get("SKIP_PACKAGING", "false") != "true":
             with titled_block("Running PySpark packaging tests"):
                 run_python_packaging_tests()
-    if any(m.should_run_r_tests for m in test_modules) and not os.environ.get("SKIP_R"):
-        with titled_block("Running SparkR tests"):
-            run_sparkr_tests()
 
 
 def _test():
