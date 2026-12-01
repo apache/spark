@@ -307,6 +307,37 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
+  test("SPARK-62478: Union: stream-stream LeftSemi join stays above a streaming Union") {
+    val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
+    val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
+    val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def query(right: LogicalPlan): LogicalPlan = Union(Seq(left1, left2))
+      .join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)).analyze
+    def pushedDown(right: LogicalPlan): LogicalPlan = Union(Seq(
+      left1.join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)),
+      left2.join(right, joinType = LeftSemi, condition = Some($"x" === right.output.head))))
+      .analyze
+
+    comparePlans(Optimize.execute(query(streamingRight)), query(streamingRight))
+    // A stream-static join is stateless, so it is still pushed down.
+    comparePlans(Optimize.execute(query(testRelation1)), pushedDown(testRelation1))
+    // So is a join of a batch union with a streaming right side.
+    val batchLeft1 = LocalRelation(Seq($"a".int))
+    val batchLeft2 = LocalRelation(Seq($"x".int))
+    comparePlans(
+      Optimize.execute(Union(Seq(batchLeft1, batchLeft2))
+        .join(streamingRight, joinType = LeftSemi, condition = Some($"a" === $"d")).analyze),
+      Union(Seq(
+        batchLeft1.join(streamingRight, joinType = LeftSemi, condition = Some($"a" === $"d")),
+        batchLeft2.join(streamingRight, joinType = LeftSemi, condition = Some($"x" === $"d"))))
+        .analyze)
+
+    withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true") {
+      comparePlans(Optimize.execute(query(streamingRight)), pushedDown(streamingRight))
+    }
+  }
+
   test("Unary: LeftSemi join pushdown") {
     val originalQuery = testRelation
       .select(star())
