@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.csv
 
-import java.io.InputStream
+import java.io.{InputStream, PushbackInputStream}
 import java.util.Locale
 
 import scala.collection.mutable.ArrayBuffer
@@ -621,9 +621,18 @@ private[sql] object UnivocityParser {
       parser: UnivocityParser,
       headerChecker: CSVHeaderChecker,
       schema: StructType): Iterator[InternalRow] = {
+    // An empty decompressed stream can make Univocity emit a record when a custom line
+    // separator is in use. Probe for EOF before handing it the stream without consuming data.
+    val input = new PushbackInputStream(inputStream)
+    val firstByte = input.read()
+    if (firstByte == -1) {
+      return Iterator.empty
+    }
+    input.unread(firstByte)
+
     val tokenizer = parser.tokenizer
     val safeParser = new FailureSafeParser[Array[String]](
-      input => parser.convert(input),
+      tokens => parser.convert(tokens),
       parser.options.parseMode,
       schema,
       parser.options.columnNameOfCorruptRecord)
@@ -631,7 +640,7 @@ private[sql] object UnivocityParser {
     val handleHeader: () => Unit =
       () => headerChecker.checkHeaderColumnNames(tokenizer)
 
-    convertStream(inputStream, tokenizer, handleHeader, parser.options.charset) { tokens =>
+    convertStream(input, tokenizer, handleHeader, parser.options.charset) { tokens =>
       safeParser.parse(tokens)
     }.flatten
   }

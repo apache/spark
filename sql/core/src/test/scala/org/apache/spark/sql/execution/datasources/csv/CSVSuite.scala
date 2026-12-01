@@ -29,6 +29,7 @@ import java.util.Locale
 import scala.jdk.CollectionConverters._
 import scala.util.Properties
 
+import com.github.luben.zstd.Zstd
 import com.univocity.parsers.common.TextParsingException
 import org.apache.commons.lang3.time.FastDateFormat
 import org.apache.hadoop.fs.Path
@@ -438,6 +439,25 @@ abstract class CSVSuite
 
     assert(result.collect().length === 0)
     assert(result.schema.fieldNames.length === 1)
+  }
+
+  test("SPARK-49812: empty compressed multiline CSV does not emit a row") {
+    withTempDir { dir =>
+      val empty = dir.toPath.resolve("empty.csv.zst")
+      val nulls = dir.toPath.resolve("nulls.csv.zst")
+      Files.write(empty, Zstd.compress(Array.emptyByteArray))
+      Files.write(nulls, Zstd.compress(",".getBytes(StandardCharsets.UTF_8)))
+      Seq("PERMISSIVE", "FAILFAST").foreach { mode =>
+        val reader = spark.read
+          .schema("first STRING, second STRING")
+          .option("mode", mode)
+          .option("multiLine", true)
+          .option("lineSep", "|")
+          .option("quote", "")
+        checkAnswer(reader.csv(empty.toString), Seq.empty)
+        checkAnswer(reader.csv(nulls.toString), Row(null, null))
+      }
+    }
   }
 
   test("DDL test with empty file") {
