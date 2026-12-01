@@ -16,18 +16,20 @@
  */
 package org.apache.spark.sql.execution.datasources.parquet.types.ops
 
-import org.apache.parquet.io.api.Converter
-import org.apache.parquet.schema.{GroupType, LogicalTypeAnnotation}
+import org.apache.parquet.io.api.{Converter, RecordConsumer}
+import org.apache.parquet.schema.{GroupType, LogicalTypeAnnotation, Type}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, INT64}
+import org.apache.parquet.schema.Type.Repetition
 import org.apache.parquet.schema.Type.Repetition.{OPTIONAL, REPEATED, REQUIRED}
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.execution.datasources.parquet.{HasParentContainerUpdater, NoopUpdater, ParentContainerUpdater, ParquetRowConverter, ParquetToSparkSchemaConverter, SparkToParquetSchemaConverter, StructFieldUpdater}
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
-import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, LongType, StringType, StructField, StructType}
 
 /**
  * Unit tests for [[FileTypeParquetOps]], a struct-backed [[ParquetTypeOps]].
@@ -135,6 +137,31 @@ class FileTypeParquetOpsSuite extends SparkFunSuite with SQLHelper {
   test("the simple newConverter overload is unsupported for a struct-backed type") {
     intercept[UnsupportedOperationException] {
       ops.newConverter(ops.convertToParquetType("f", OPTIONAL), null)
+    }
+  }
+
+  test("a struct-backed type that omits the extended newConverter fails when it is called") {
+    // The compiler does not require the override, as ParquetTypeOps defines the extended overload
+    // concretely; it delegates to the simple overload, which a struct-backed type fails.
+    val omitting = new StructBackedParquetTypeOps {
+      override def structSchema: StructType = new StructType().add("a", LongType)
+      override def convertToParquetType(
+          fieldName: String, repetition: Repetition, inShredded: Boolean): Type =
+        throw new UnsupportedOperationException
+      override def makeWriter(
+          recordConsumer: () => RecordConsumer,
+          makeFieldWriter: DataType => (SpecializedGetters, Int) => Unit)
+          : (SpecializedGetters, Int) => Unit =
+        throw new UnsupportedOperationException
+    }
+    intercept[UnsupportedOperationException] {
+      omitting.newConverter(
+        ops.convertToParquetType("f", OPTIONAL),
+        NoopUpdater,
+        new ParquetToSparkSchemaConverter(),
+        convertTz = None,
+        datetimeRebaseSpec = RebaseSpec(LegacyBehaviorPolicy.CORRECTED),
+        int96RebaseSpec = RebaseSpec(LegacyBehaviorPolicy.CORRECTED))
     }
   }
 

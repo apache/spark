@@ -199,8 +199,10 @@ private[parquet] trait ParquetTypeOps extends Serializable {
    * Parquet column, must also supply a batch decoder via [[getVectorUpdater]] when it returns
    * true; otherwise the vectorized factory would not recognize it. TimeType returns true and
    * overrides getVectorUpdater accordingly. A struct-backed type ([[parquetStructSchema]]) needs
-   * no updater: its group is read through its struct schema, so the factory sees only the types
-   * of its fields.
+   * no updater when ParquetToSparkSchemaConverter.convertField reads its group as a struct of its
+   * fields through a case for that type, as for FILE, and ParquetColumnVector assembles it as a
+   * struct because its row representation is a struct; a new struct-backed type needs both
+   * before it returns true from this method.
    *
    * @param sqlConf the active SQL configuration
    */

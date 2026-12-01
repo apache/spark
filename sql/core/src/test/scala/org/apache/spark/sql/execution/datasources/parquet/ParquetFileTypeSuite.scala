@@ -21,6 +21,8 @@ import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.types.ops.FileTypeOps
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -395,6 +397,83 @@ class ParquetFileTypeSuite extends QueryTest with SharedSparkSession {
         val countStar = df.selectExpr("COUNT(*)")
         checkAnswer(countStar, Row(3))
         assert(pushed(countStar))
+        // COUNT(*) next to another aggregate, in either order, is not answered from the footer.
+        Seq(Seq("COUNT(*)", "MAX(x)"), Seq("MAX(x)", "COUNT(*)")).foreach { aggs =>
+          val mixed = df.selectExpr(aggs: _*)
+          checkAnswer(mixed, Row(aggs.map(a => if (a == "COUNT(*)") 3L else 5L): _*))
+          assert(!pushed(mixed), aggs)
+        }
+      }
+    }
+  }
+
+  test("V2 aggregate pushdown over a table with a FILE under a user-defined type") {
+    withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> "",
+        SQLConf.PARQUET_AGGREGATE_PUSHDOWN_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // The FILE offsets (10, unset) differ from the values of x (3, 4).
+        spark.createDataFrame(spark.sparkContext.parallelize(
+          Seq(Row(FileHolder(f1), 3L), Row(FileHolder(inlineOnly), 4L)), 1),
+          new StructType().add("u", new FileHolderUDT).add("x", LongType))
+          .write.parquet(path)
+        val df = spark.read.parquet(path)
+        def pushed(agg: org.apache.spark.sql.DataFrame): Boolean =
+          agg.queryExecution.optimizedPlan.collectFirst {
+            case r: DataSourceV2ScanRelation => r.scan.asInstanceOf[ParquetScan]
+          }.get.pushedAggregate.isDefined
+        val maxX = df.selectExpr("MAX(x)")
+        checkAnswer(maxX, Row(4L))
+        assert(!pushed(maxX))
+        val countU = df.selectExpr("COUNT(u)")
+        checkAnswer(countU, Row(2L))
+        assert(!pushed(countU))
+        val countStar = df.selectExpr("COUNT(*)")
+        checkAnswer(countStar, Row(2L))
+        assert(pushed(countStar))
+      }
+    }
+  }
+
+  test("CREATE TABLE over Parquet files with a FILE of unknown mode fails") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(1, f1, Row(f1))), 1),
+        new StructType()
+          .add("id", IntegerType)
+          .add("f", FileType())
+          .add("s", new StructType().add("g", FileType())))
+        .write.parquet(path)
+      withTable("t") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE TABLE t USING parquet LOCATION '$path'")
+          },
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          parameters = Map("colNames" -> "[`f`, `s`.`g`]"))
+        assert(!spark.catalog.tableExists("t"))
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.catalog.createTable("t", path, "parquet")
+          },
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          parameters = Map("colNames" -> "[`f`, `s`.`g`]"))
+        assert(!spark.catalog.tableExists("t"))
+      }
+    }
+  }
+
+  test("CREATE TABLE over Parquet files with a FILE EXTERNAL column keeps its type") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+      spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(1, f1)), 1), schema)
+        .write.parquet(path)
+      withTable("t") {
+        sql(s"CREATE TABLE t USING parquet LOCATION '$path'")
+        assert(spark.table("t").schema === schema)
+        checkAnswer(spark.table("t"), Row(1, f1))
       }
     }
   }
@@ -427,4 +506,16 @@ class ParquetFileTypeSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
+}
+
+/** A user-defined type over FILE EXTERNAL, for the aggregate pushdown test. */
+@SQLUserDefinedType(udt = classOf[FileHolderUDT])
+private case class FileHolder(file: FileRef)
+
+private class FileHolderUDT extends UserDefinedType[FileHolder] {
+  override def sqlType: DataType = FileType.external
+  override def serialize(obj: FileHolder): Any = FileTypeOps.fromFileRef(obj.file)
+  override def deserialize(datum: Any): FileHolder =
+    FileHolder(FileTypeOps.toFileRef(datum.asInstanceOf[InternalRow]))
+  override def userClass: Class[FileHolder] = classOf[FileHolder]
 }

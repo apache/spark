@@ -83,6 +83,23 @@ class HiveFileTypeSuite extends QueryTest with TestHiveSingleton {
     }
   }
 
+  test("a data source table over Parquet files with a FILE of unknown mode is rejected") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(1, file)), 1),
+        new StructType().add("id", IntegerType).add("c", FileType())).write.parquet(path)
+      withTable("t") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE TABLE t USING parquet LOCATION '$path'")
+          },
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          parameters = Map("colNames" -> "[`c`]"))
+        assert(!spark.catalog.tableExists("t"))
+      }
+    }
+  }
+
   test("a Hive serde table rejects a FILE column") {
     withSource {
       Seq("TEXTFILE", "PARQUET", "ORC").foreach { format =>

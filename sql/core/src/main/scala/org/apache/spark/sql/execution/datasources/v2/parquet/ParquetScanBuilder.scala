@@ -28,7 +28,7 @@ import org.apache.spark.sql.execution.datasources.parquet.{ParquetFilters, Spark
 import org.apache.spark.sql.execution.datasources.v2.FileScanBuilder
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.sources.Filter
-import org.apache.spark.sql.types.{FileType, StructType}
+import org.apache.spark.sql.types.{DataType, FileType, StructType, UserDefinedType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
@@ -100,8 +100,14 @@ case class ParquetScanBuilder(
     }
     // The footer holds one column chunk per leaf, and a FILE column has one per field, so the
     // chunk of a column's statistics is not at its top-level position once the data schema holds
-    // a FILE. Only COUNT(*), which needs the row counts alone, is answered from the footer then.
-    if (dataSchema.existsRecursively(_.isInstanceOf[FileType]) &&
+    // a FILE, also under a user-defined type. Only COUNT(*), which needs the row counts alone, is
+    // answered from the footer then.
+    def holdsFile(dt: DataType): Boolean = dt.existsRecursively {
+      case _: FileType => true
+      case udt: UserDefinedType[_] => holdsFile(udt.sqlType)
+      case _ => false
+    }
+    if (holdsFile(dataSchema) &&
         !aggregation.aggregateExpressions.forall(_.isInstanceOf[CountStar])) {
       return false
     }

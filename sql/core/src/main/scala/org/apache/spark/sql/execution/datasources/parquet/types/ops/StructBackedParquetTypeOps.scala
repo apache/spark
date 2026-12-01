@@ -31,14 +31,19 @@ import org.apache.spark.sql.types.StructType
  * separately, declaring the struct schema and overriding the extended `newConverter`:
  *
  *   - [[structSchema]] is abstract and defines [[parquetStructSchema]], which is final.
- *   - The extended `newConverter` overload is abstract again, so a subclass implements the one
- *     that receives the schema converter, the time zone and the rebase specs.
+ *   - A subclass must override the extended `newConverter` overload, which receives the schema
+ *     converter, the time zone and the rebase specs. The redeclaration below does not make the
+ *     compiler require it, as [[ParquetTypeOps]] defines that overload concretely: a subclass
+ *     that omits it fails with UnsupportedOperationException from the simple overload when the
+ *     row-based reader builds its converter.
  *   - The simple `newConverter` overload, which lacks that context and is never called for a
  *     struct-backed type, fails.
  *
- * The vectorized reader reads the group through [[structSchema]], so the updaters are those of
- * its fields: a struct-backed type that returns true from `isBatchReadSupported` supplies no
- * `getVectorUpdater`.
+ * A struct-backed type needs no `getVectorUpdater` when
+ * `ParquetToSparkSchemaConverter.convertField` reads its group as a struct of its fields through
+ * a case for that type, as for FILE, and `ParquetColumnVector` assembles it as a struct because
+ * its row representation is a struct; a new struct-backed type needs both before it returns true
+ * from `isBatchReadSupported`.
  */
 private[parquet] trait StructBackedParquetTypeOps extends ParquetTypeOps {
 
