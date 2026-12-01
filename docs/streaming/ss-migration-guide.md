@@ -30,7 +30,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   the end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its
   window plus the delay. The end of the window is the first field named `end`, which
   `withWatermark` requires of a struct column; state eviction now also reads that field instead
-  of the second field of the struct. Previously, the watermark and the expiry used the internal
+  of the second field of the struct. With stream-stream join state format 4 and a watermark on a
+  struct whose `end` field is not its second field, rows kept in state before the upgrade no
+  longer match; restart such a query from a new checkpoint. Previously, the watermark and the expiry used the internal
   layout of the window struct instead of its end, which reads as a time on 1970-01-01, so the
   watermark and the event time statistics in `StreamingQueryProgress` stayed near 1970: state was
   not evicted, append mode aggregations did not emit, and late rows were not dropped. With the

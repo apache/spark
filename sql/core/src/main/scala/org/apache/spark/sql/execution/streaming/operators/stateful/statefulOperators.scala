@@ -701,7 +701,13 @@ object WatermarkSupport {
    * The ordinal of the end of the window in a window struct used as an event time column. As in
    * the analysis check of `withWatermark`, it is the first field named `end`.
    */
-  def windowEndOrdinal(window: StructType): Int = window.fields.indexWhere(_.name == "end")
+  def windowEndOrdinal(window: StructType): Int =
+    window.fields.indexWhere(_.name == "end") match {
+      // transformWithState sets an event time column without the check of withWatermark, so
+      // keep reading the second field there, as before.
+      case -1 => 1
+      case ordinal => ordinal
+    }
 
   /**
    * Find the column which is marked as "event time" column.

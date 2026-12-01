@@ -32,12 +32,13 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC
-import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeStats, StateStoreSaveExec}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeStats, StateStoreSaveExec, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.functions.{count, expr, struct, timestamp_seconds, to_timestamp, when, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode._
+import org.apache.spark.sql.types.{StructField, StructType, TimestampType}
 import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.util.Utils
 
@@ -871,6 +872,16 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
         AddData(input, 100026),
         CheckNewAnswer((100000, 3)))
     }
+  }
+
+  test("SPARK-62479: the end of a window struct is its first field named end") {
+    def ordinal(fieldNames: String*): Int = WatermarkSupport.windowEndOrdinal(
+      StructType(fieldNames.map(StructField(_, TimestampType))))
+    assert(ordinal("start", "end") === 1)
+    assert(ordinal("end", "start") === 0)
+    assert(ordinal("end") === 0)
+    // A struct set as the event time column by transformWithState need not have an end field.
+    assert(ordinal("from", "until") === 1)
   }
 
   test("SPARK-62479: a watermark on a struct column reads its field named end") {
