@@ -33,11 +33,13 @@ import org.apache.spark.sql.connector.catalog.{
   SupportsRowLevelOperations,
   Table => V2Table,
   TableCatalog,
+  TableCatalogCapability,
   TableChange,
   TableInfo
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.CreateViewCommand
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.{
@@ -411,12 +413,18 @@ object DatasetManager extends Logging {
           catalog = catalog,
           tableIdentifier = identifier,
           existingTable = existingTable,
-          desiredSchema = schemaToEvolveTowards(table, outputSchema),
+          desiredSchema = schemaToEvolveTowards(table, outputSchema, isTableIncrementallyUpdated),
           properties = mergedProperties,
           mergeWithExistingSchema = isTableIncrementallyUpdated,
+          mergeWithDesiredDefaults = true,
+          defaultsDeclared = table.specifiedSchema.isDefined,
+          defaultColumnsEnabled = context.spark.sessionState.conf.enableDefaultColumns,
           caseSensitive = effectiveCaseSensitive
         )
       case None =>
+        // Known limitation: unlike `evolveTable`, creation passes the schema's defaults to the
+        // catalog without checking that the catalog and `spark.sql.defaultColumn.enabled` support
+        // them.
         createTable(
           catalog = catalog,
           tableIdentifier = identifier,
@@ -437,19 +445,23 @@ object DatasetManager extends Logging {
   }
 
   /**
-   * The schema an existing `table` is evolved towards. A declared schema is used as-is. An inferred
-   * schema has the existence default removed from its fields first.
+   * The schema an existing `table` is evolved towards. When the table is updated incrementally and
+   * has no declared schema, the existence default is removed from the inferred schema's fields.
+   * Otherwise `outputSchema` is used as-is.
    *
-   * An inferred schema's fields inherit their default-value metadata from the flows' sources. On a
-   * new table such a default governs only later writes, because no rows exist yet. Keeping the
-   * existence default on an existing table would instead back-fill the rows that earlier runs wrote
-   * without the column with a value no flow wrote. Only declared defaults back-fill, so the
-   * inherited default is kept as the current default alone, which applies to later writes just as
-   * on a new table. An existing column is unaffected, as [[SchemaInferenceUtils.diffSchemas]] never
-   * updates its existence default.
+   * An inferred schema's fields inherit their default-value metadata from the flows' sources. An
+   * incremental update keeps the rows earlier runs wrote, and keeping the existence default of a
+   * column added now would back-fill those rows with a value no flow wrote. Only declared defaults
+   * back-fill, so the inherited default is kept as the current default alone, which governs later
+   * writes. Every other run starts from an emptied table, like a new table, so the column keeps the
+   * inherited existence default it would get on creation. An existing column is unaffected, as
+   * [[SchemaInferenceUtils.diffSchemas]] never updates its existence default.
    */
-  private def schemaToEvolveTowards(table: Table, outputSchema: StructType): StructType = {
-    if (table.specifiedSchema.isDefined) {
+  private def schemaToEvolveTowards(
+      table: Table,
+      outputSchema: StructType,
+      isTableIncrementallyUpdated: Boolean): StructType = {
+    if (table.specifiedSchema.isDefined || !isTableIncrementallyUpdated) {
       outputSchema
     } else {
       StructType(outputSchema.fields.map { field =>
@@ -557,6 +569,9 @@ object DatasetManager extends Logging {
             desiredSchema = auxiliaryTableSpec.schema,
             properties = auxiliaryTableSpec.properties,
             mergeWithExistingSchema = true,
+            mergeWithDesiredDefaults = false,
+            defaultsDeclared = false,
+            defaultColumnsEnabled = context.spark.sessionState.conf.enableDefaultColumns,
             caseSensitive = caseSensitive
           )
         case None =>
@@ -688,6 +703,13 @@ object DatasetManager extends Logging {
    * @param mergeWithExistingSchema whether the effective schema is the merge of the existing and
    *                                desired schemas (additive evolution) rather than the desired
    *                                schema as-is.
+   * @param mergeWithDesiredDefaults whether the merge takes the current defaults of shared columns
+   *                                from the desired schema, so that a changed or dropped default
+   *                                is applied, rather than keeping the table's.
+   * @param defaultsDeclared        whether the desired schema's defaults are declared in the
+   *                                pipeline rather than inherited from the flows' sources, see
+   *                                [[withoutUnsupportedDefaults]].
+   * @param defaultColumnsEnabled   the session's `spark.sql.defaultColumn.enabled`.
    * @param caseSensitive           whether the additive schema merge treats field names differing
    *                                only in case as distinct columns. Callers should pass the
    *                                effective `spark.sql.caseSensitive` used to resolve the schema
@@ -705,9 +727,15 @@ object DatasetManager extends Logging {
       desiredSchema: StructType,
       properties: Map[String, String],
       mergeWithExistingSchema: Boolean,
+      mergeWithDesiredDefaults: Boolean,
+      defaultsDeclared: Boolean,
+      defaultColumnsEnabled: Boolean,
       caseSensitive: Boolean): Unit = {
     val currentSchema = v2ColumnsToStructType(existingTable.columns())
-    val targetSchema = if (mergeWithExistingSchema) {
+    val targetSchema = if (mergeWithExistingSchema && mergeWithDesiredDefaults) {
+      SchemaMergingUtils.mergeSchemasWithDataCurrentDefaults(
+        currentSchema, desiredSchema, caseSensitive)
+    } else if (mergeWithExistingSchema) {
       SchemaMergingUtils.mergeSchemas(currentSchema, desiredSchema, caseSensitive)
     } else {
       desiredSchema
@@ -716,7 +744,24 @@ object DatasetManager extends Logging {
     // above has already folded a case-only-differing incoming field onto the persisted one. On the
     // non-merging paths (materialized views, full refresh), `targetSchema` is the declared schema
     // as-is, where exact-name matching keeps a case-only rename visible as a schema change.
-    val columnChanges = diffSchemas(currentSchema, targetSchema)
+    val columnChanges = withoutUnsupportedDefaults(
+      diffSchemas(currentSchema, targetSchema),
+      catalog,
+      tableIdentifier,
+      defaultsDeclared,
+      defaultColumnsEnabled)
+
+    // A default update can replace or drop a default set directly on the table, so record it.
+    val columnsWithDefaultChange = columnChanges.collect {
+      case c: TableChange.UpdateColumnDefaultValue => c.fieldNames().mkString(".")
+    }
+    if (columnsWithDefaultChange.nonEmpty) {
+      logInfo(
+        log"Updating the default values of columns " +
+        log"${MDC(LogKeys.COLUMN_NAMES, columnsWithDefaultChange.mkString(", "))} of table " +
+        log"${MDC(LogKeys.TABLE_NAME, tableIdentifier)} to match the pipeline's schema."
+      )
+    }
 
     val existingProperties = existingTable.properties()
 
@@ -736,6 +781,60 @@ object DatasetManager extends Logging {
     // If there are no table changes to evolve with, avoid the no-op round-trip alter altogether.
     if (allTableChanges.nonEmpty) {
       catalog.alterTable(tableIdentifier, allTableChanges.toArray: _*)
+    }
+  }
+
+  /**
+   * Returns `columnChanges` unchanged when the table can store column default values, as
+   * `ALTER TABLE` requires: `spark.sql.defaultColumn.enabled` is true and `catalog` declares
+   * [[TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE]]. Otherwise a change that adds or
+   * updates a default fails the run with the error `ALTER TABLE` raises when `defaultsDeclared`,
+   * and is otherwise left out, with the column added without a default: an inherited default
+   * comes from reading a source table, which must not fail the run. Dropping a default is kept.
+   */
+  private def withoutUnsupportedDefaults(
+      columnChanges: Seq[TableChange],
+      catalog: TableCatalog,
+      tableIdentifier: Identifier,
+      defaultsDeclared: Boolean,
+      defaultColumnsEnabled: Boolean): Seq[TableChange] = {
+    def setsDefault(change: TableChange): Boolean = change match {
+      case add: TableChange.AddColumn => add.defaultValue() != null
+      case update: TableChange.UpdateColumnDefaultValue => update.newCurrentDefault() != null
+      case _ => false
+    }
+    val unsupported: Option[(String, () => Throwable)] = if (!defaultColumnsEnabled) {
+      Some(("spark.sql.defaultColumn.enabled is false", () => new AnalysisException(
+        errorClass = "UNSUPPORTED_DEFAULT_VALUE.WITH_SUGGESTION", messageParameters = Map.empty)))
+    } else if (!catalog.capabilities().contains(
+        TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE)) {
+      Some((s"catalog ${catalog.name()} does not support column default values", () =>
+        QueryCompilationErrors.unsupportedTableOperationError(
+          catalog, tableIdentifier, "column default value")))
+    } else {
+      None
+    }
+    val columnsWithDefault = columnChanges.collect {
+      case change: TableChange.ColumnChange if setsDefault(change) =>
+        change.fieldNames().mkString(".")
+    }
+    unsupported match {
+      case Some(_) if columnsWithDefault.isEmpty => columnChanges
+      case Some((_, error)) if defaultsDeclared => throw error()
+      case Some((reason, _)) =>
+        logInfo(
+          log"Not setting the inherited default values of columns " +
+          log"${MDC(LogKeys.COLUMN_NAMES, columnsWithDefault.distinct.mkString(", "))} of table " +
+          log"${MDC(LogKeys.TABLE_NAME, tableIdentifier)}: ${MDC(LogKeys.REASON, reason)}.")
+        columnChanges.flatMap {
+          case add: TableChange.AddColumn if setsDefault(add) =>
+            Some(TableChange.addColumn(
+              add.fieldNames(), add.dataType(), add.isNullable(), add.comment(), add.position(),
+              null))
+          case update: TableChange.UpdateColumnDefaultValue if setsDefault(update) => None
+          case other => Some(other)
+        }
+      case None => columnChanges
     }
   }
 

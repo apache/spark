@@ -21,14 +21,19 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.{AnalysisException, Row, SQLContext}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SQLContext}
 import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
+  Column,
+  ColumnDefaultValue,
+  DefaultValue,
   Identifier,
   InMemoryTableCatalog,
   Table => V2Table,
   TableCatalog,
-  TableChange
+  TableCatalogCapability,
+  TableChange,
+  TableInfo
 }
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, FieldReference}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -1137,14 +1142,13 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   private val recordingNamespace = "rec_ns"
 
   /**
-   * Registers [[RecordingInMemoryTableCatalog]] under `recordingCatalogName`, creates
-   * `recordingNamespace`, runs `body`, then tears the registration back down.
+   * Registers `catalogClass` under `recordingCatalogName`, creates `recordingNamespace`, runs
+   * `body`, then tears the registration back down.
    */
-  private def withRecordingCatalog(body: => Unit): Unit = {
-    spark.conf.set(
-      s"spark.sql.catalog.$recordingCatalogName",
-      classOf[RecordingInMemoryTableCatalog].getName
-    )
+  private def withRecordingCatalog(
+      catalogClass: Class[_ <: RecordingInMemoryTableCatalog] =
+        classOf[RecordingInMemoryTableCatalog])(body: => Unit): Unit = {
+    spark.conf.set(s"spark.sql.catalog.$recordingCatalogName", catalogClass.getName)
     try {
       spark.sql(s"CREATE NAMESPACE IF NOT EXISTS $recordingCatalogName.$recordingNamespace")
       body
@@ -1162,14 +1166,11 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       name: String,
       schema: StructType,
       properties: Map[String, String]): Unit = {
-    // All nulls dummy row, compatible with any schema type
-    val row = Row.fromSeq(Seq.fill(schema.length)(null))
-    val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(row)), schema)
     materializeGraph(
       new TestGraphRegistrationContext(spark) {
         registerTable(
           name,
-          query = Option(dfFlowFunc(df)),
+          query = Option(dfFlowFunc(allNullsDf(schema))),
           specifiedSchema = Option(schema),
           properties = properties,
           catalog = Option(recordingCatalogName),
@@ -1179,6 +1180,38 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       storageRoot = storageRoot
     )
   }
+
+  /** A one-row DataFrame of nulls, compatible with any schema. */
+  private def allNullsDf(schema: StructType) = {
+    val row = Row.fromSeq(Seq.fill(schema.length)(null))
+    spark.createDataFrame(spark.sparkContext.parallelize(Seq(row)), schema)
+  }
+
+  /**
+   * Materializes a single materialized view under the recording catalog/namespace, with a declared
+   * schema when `specifiedSchema` is set and an inferred one otherwise.
+   */
+  private def materializeMaterializedView(
+      name: String,
+      query: DataFrame,
+      specifiedSchema: Option[StructType] = None): Unit = {
+    materializeGraph(
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          name,
+          query = dfFlowFunc(query),
+          specifiedSchema = specifiedSchema,
+          catalog = Option(recordingCatalogName),
+          database = Option(recordingNamespace)
+        )
+      }.resolveToDataflowGraph(),
+      storageRoot = storageRoot
+    )
+  }
+
+  /** The schema of table `name` in the recording catalog/namespace. */
+  private def recordingTableSchema(name: String): StructType =
+    CatalogV2Util.v2ColumnsToStructType(loadTableFromRecordingCatalog(name).columns())
 
   private def recordingCatalog: RecordingInMemoryTableCatalog =
     spark.sessionState.catalogManager
@@ -1193,7 +1226,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   }
 
   test("re-materializing an unchanged table does not issue an alterTable") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       val schema = new StructType().add("id", IntegerType).add("value", StringType)
       val props = Map("p.a" -> "1", "p.b" -> "2")
       // Creating the table issues no alter, and re-materializing the unchanged table is a no-op,
@@ -1206,7 +1239,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   }
 
   test("re-materializing with changed/new properties issues an alterTable that sets them") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       val schema = new StructType().add("id", IntegerType).add("value", StringType)
       // Creating the table issues no alter; re-materializing with changed/added properties issues
       // exactly one alter that sets them.
@@ -1229,7 +1262,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   }
 
   test("re-materializing with an added column issues an alterTable") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       // Creating the table issues no alter; re-materializing with an added column issues exactly
       // one alter that adds it.
       materializeStreamingTable("t", new StructType().add("id", IntegerType), Map("p.a" -> "1"))
@@ -1255,7 +1288,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   test("SPARK-58517: re-materializing with a case-only column difference is a no-op under " +
     "case-insensitive resolution") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
         // Create the table with `value`, then re-materialize with the same column cased as `Value`.
         // Under case-insensitive resolution these are the same column, so schema evolution must
@@ -1284,7 +1317,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   test("SPARK-58517: multi-flow schema inference folds case-only column differences under " +
     "case-insensitive resolution") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
         // Two append flows write to the same streaming table, one emitting `value` and the other
         // `Value`. The target schema is INFERRED by merging the flows' schemas, which happens
@@ -1382,7 +1415,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   test("multi-flow schema inference keeps case-only column differences distinct under " +
     "case-sensitive resolution") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
         // The case-sensitive control: `value` and `Value` are distinct columns, so inference
         // contributes both.
@@ -1507,7 +1540,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   test("re-materializing with a case-only column difference adds a column under case-sensitive " +
     "resolution") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
         // The case-sensitive counterpart: `value` and `Value` are distinct, so `Value` is added.
         materializeStreamingTable(
@@ -1529,7 +1562,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     // read it from the flows. Here the session default is case-INsensitive while the pipeline asks
     // for case-SENSITIVE, so `Value` must become its own column alongside the persisted `value` --
     // matching how the flow itself resolves the name.
-    withRecordingCatalog {
+    withRecordingCatalog() {
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
         materializeGraph(
           new TestGraphRegistrationContext(
@@ -1649,7 +1682,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   }
 
   test("re-materializing with a dropped property neither removes it nor issues an alterTable") {
-    withRecordingCatalog {
+    withRecordingCatalog() {
       val schema = new StructType().add("id", IntegerType)
       // This test locks in the current buggy behavior where dropped properties do not materialize
       // against the catalog table entity. See SPARK-57670.
@@ -1659,6 +1692,126 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       assert(recordingCatalog.recordedAlters.isEmpty)
 
       assert(loadTableFromRecordingCatalog("t").properties().get("p.stale") == "old")
+    }
+  }
+
+  /** An INT column `name` declared with `DEFAULT <default>`, which sets both default keys. */
+  private def intWithDeclaredDefault(name: String, default: String): StructField =
+    StructField(name, IntegerType)
+      .withCurrentDefaultValue(default)
+      .withExistenceDefaultValue(default)
+
+  /**
+   * Creates `spark_catalog.<default database>.src_with_default_b` as `(a INT, b INT DEFAULT 7)`,
+   * runs `body` with its fully qualified name, and drops it.
+   */
+  private def withSourceWithDefault(body: String => Unit): Unit = {
+    val source =
+      s"spark_catalog.${TestGraphRegistrationContext.DEFAULT_DATABASE}.src_with_default_b"
+    withTable(source) {
+      sql(s"CREATE TABLE $source (a INT, b INT DEFAULT 7)")
+      body(source)
+    }
+  }
+
+  test("SPARK-59269: streaming table applies a changed or dropped declared default") {
+    withRecordingCatalog() {
+      def schema(b: StructField): StructType = new StructType().add("a", IntegerType).add(b)
+      def currentDefaultOfB: Option[String] =
+        recordingTableSchema("st")("b").getCurrentDefaultValue()
+
+      materializeStreamingTable("st", schema(intWithDeclaredDefault("b", "0")), Map.empty)
+      assert(currentDefaultOfB === Some("0"))
+      materializeStreamingTable("st", schema(intWithDeclaredDefault("b", "42")), Map.empty)
+      assert(currentDefaultOfB === Some("42"))
+      materializeStreamingTable("st", schema(StructField("b", IntegerType)), Map.empty)
+      assert(currentDefaultOfB.isEmpty)
+    }
+  }
+
+  /** Where defaults cannot be stored: a catalog without the capability, or the session conf. */
+  private val defaultsUnsupportedCases = Seq(
+    ("catalog without SUPPORT_COLUMN_DEFAULT_VALUE",
+      classOf[NoColumnDefaultsRecordingCatalog], SQLConf.ENABLE_DEFAULT_COLUMNS.key -> "true"),
+    ("spark.sql.defaultColumn.enabled=false",
+      classOf[RecordingInMemoryTableCatalog], SQLConf.ENABLE_DEFAULT_COLUMNS.key -> "false"))
+
+  test("SPARK-59269: an inherited default is not sent where defaults are not supported") {
+    withSourceWithDefault { source =>
+      defaultsUnsupportedCases.foreach { case (caseName, catalogClass, conf) =>
+        withRecordingCatalog(catalogClass) {
+          withSQLConf(conf) {
+            materializeMaterializedView("mv", spark.sql(s"SELECT a FROM $source"))
+            materializeMaterializedView("mv", spark.sql(s"SELECT a, b FROM $source"))
+
+            val changes = recordingCatalog.recordedAlters.flatten
+            val adds = changes.collect { case a: TableChange.AddColumn => a }
+            assert(adds.map(_.fieldNames().toSeq) === Seq(Seq("b")), caseName)
+            assert(adds.head.defaultValue() === null, caseName)
+            assert(!changes.exists(_.isInstanceOf[TableChange.UpdateColumnDefaultValue]), caseName)
+            assert(recordingTableSchema("mv")("b").getCurrentDefaultValue().isEmpty, caseName)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59269: a declared default fails the run where defaults are not supported") {
+    val withoutB = new StructType().add("a", IntegerType)
+    val withB = withoutB.add(intWithDeclaredDefault("b", "7"))
+    val expectedErrors = Seq(
+      ("UNSUPPORTED_FEATURE.TABLE_OPERATION", Map(
+        "tableName" -> s"`$recordingCatalogName`.`$recordingNamespace`.`mv`",
+        "operation" -> "column default value")),
+      ("UNSUPPORTED_DEFAULT_VALUE.WITH_SUGGESTION", Map.empty[String, String]))
+    defaultsUnsupportedCases.zip(expectedErrors).foreach {
+      case ((caseName, catalogClass, conf), (condition, parameters)) =>
+        withRecordingCatalog(catalogClass) {
+          withSQLConf(conf) {
+            materializeMaterializedView("mv", allNullsDf(withoutB), Some(withoutB))
+            val ex = intercept[TableMaterializationException] {
+              materializeMaterializedView("mv", allNullsDf(withB), Some(withB))
+            }
+            checkError(
+              ex.cause.asInstanceOf[AnalysisException],
+              condition = condition,
+              parameters = parameters)
+            assert(recordingCatalog.recordedAlters.isEmpty, caseName)
+          }
+        }
+    }
+  }
+
+  test("SPARK-59269: unchanged default stored in normalized form is not re-sent") {
+    withRecordingCatalog(classOf[NormalizingDefaultsRecordingCatalog]) {
+      val schema = new StructType().add(intWithDeclaredDefault("v", "7"))
+      materializeMaterializedView("mv", allNullsDf(schema), Some(schema))
+      assert(recordingTableSchema("mv")("v").getCurrentDefaultValue() === Some("CAST(7 AS INT)"))
+
+      (2 to 3).foreach { run =>
+        materializeMaterializedView("mv", allNullsDf(schema), Some(schema))
+        assert(
+          !recordingCatalog.recordedAlters.flatten
+            .exists(_.isInstanceOf[TableChange.UpdateColumnDefaultValue]),
+          s"run $run: ${recordingCatalog.recordedAlters}")
+      }
+    }
+  }
+
+  test("SPARK-59269: evolving a materialized view keeps an inherited existence default") {
+    withSourceWithDefault { source =>
+      withRecordingCatalog() {
+        materializeMaterializedView("evolved", spark.sql(s"SELECT a FROM $source"))
+        materializeMaterializedView("evolved", spark.sql(s"SELECT a, b FROM $source"))
+        materializeMaterializedView("fresh", spark.sql(s"SELECT a, b FROM $source"))
+
+        def defaultsOfB(name: String): (Option[String], Option[String]) = {
+          val b = recordingTableSchema(name)("b")
+          (b.getCurrentDefaultValue(), b.getExistenceDefaultValue())
+        }
+        assert(defaultsOfB("fresh")._2.isDefined)
+        assert(defaultsOfB("evolved") === defaultsOfB("fresh"))
+      }
     }
   }
 }
@@ -1673,5 +1826,50 @@ class RecordingInMemoryTableCatalog extends InMemoryTableCatalog {
   override def alterTable(ident: Identifier, changes: TableChange*): V2Table = {
     recordedAlters += changes.toSeq
     super.alterTable(ident, changes: _*)
+  }
+}
+
+/** A [[RecordingInMemoryTableCatalog]] that does not declare `SUPPORT_COLUMN_DEFAULT_VALUE`. */
+class NoColumnDefaultsRecordingCatalog extends RecordingInMemoryTableCatalog {
+  override def capabilities: java.util.Set[TableCatalogCapability] =
+    super.capabilities.asScala.toSet
+      .excl(TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE)
+      .asJava
+}
+
+/**
+ * A [[RecordingInMemoryTableCatalog]] that stores each top-level column's current default as
+ * `CAST(<sql> AS <type>)`, like a connector that normalizes the default text it is given.
+ */
+class NormalizingDefaultsRecordingCatalog extends RecordingInMemoryTableCatalog {
+  private def normalized(sql: String, dataType: DataType): String = s"CAST($sql AS ${dataType.sql})"
+
+  override def createTable(ident: Identifier, tableInfo: TableInfo): V2Table = {
+    val columns = tableInfo.columns().map { column =>
+      Option(column.defaultValue()).map { default =>
+        Column.builderFrom(column)
+          .defaultValue(new ColumnDefaultValue(
+            normalized(default.getSql, column.dataType()), default.getValue))
+          .build()
+      }.getOrElse(column)
+    }
+    super.createTable(ident, new TableInfo.Builder()
+      .withColumns(columns)
+      .withPartitions(tableInfo.partitions())
+      .withProperties(tableInfo.properties())
+      .build())
+  }
+
+  override def alterTable(ident: Identifier, changes: TableChange*): V2Table = {
+    val columnTypes = loadTable(ident).columns().map(c => c.name() -> c.dataType()).toMap
+    super.alterTable(ident, changes.map {
+      case u: TableChange.UpdateColumnDefaultValue
+          if u.newCurrentDefault() != null && u.fieldNames().length == 1 =>
+        TableChange.updateColumnDefaultValue(
+          u.fieldNames(),
+          new DefaultValue(
+            normalized(u.newCurrentDefault().getSql, columnTypes(u.fieldNames().head))))
+      case other => other
+    }: _*)
   }
 }

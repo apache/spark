@@ -54,4 +54,32 @@ class SchemaMergingUtilsSuite extends SparkFunSuite {
     assert(
       mergedDefaults("score").getCurrentDefaultValue() === Some("0"))
   }
+
+  test("SPARK-59269: mergeSchemasWithDataCurrentDefaults takes only the data-side current " +
+    "default, also on nested fields") {
+    def withDefaults(name: String, current: Option[String]): StructField = {
+      val field = StructField(name, IntegerType).withExistenceDefaultValue("0")
+      current.map(field.withCurrentDefaultValue).getOrElse(field)
+    }
+    val tableSchema = new StructType()
+      .add(withDefaults("changed", Some("0")).withComment("table comment"))
+      .add(withDefaults("dropped", Some("0")))
+      .add("s", new StructType().add(withDefaults("nested", Some("0"))))
+      .add(withDefaults("tableOnly", Some("0")))
+    val dataSchema = new StructType()
+      .add(StructField("CHANGED", IntegerType).withCurrentDefaultValue("42"))
+      .add("dropped", IntegerType)
+      .add("s", new StructType().add(StructField("nested", IntegerType)
+        .withCurrentDefaultValue("43")))
+
+    val merged = SchemaMergingUtils.mergeSchemasWithDataCurrentDefaults(
+      tableSchema, dataSchema, caseSensitive = false)
+    val nested = merged("s").dataType.asInstanceOf[StructType]("nested")
+    assert(
+      Seq(merged("changed"), merged("dropped"), nested, merged("tableOnly"))
+        .map(f => (f.getCurrentDefaultValue(), f.getExistenceDefaultValue())) ===
+      Seq((Some("42"), Some("0")), (None, Some("0")), (Some("43"), Some("0")),
+        (Some("0"), Some("0"))))
+    assert(merged("changed").getComment() === Some("table comment"))
+  }
 }
