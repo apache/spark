@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.util
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StructType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
 
 /**
  * The read-side normalization that a scan applies to the CHAR and VARCHAR values it returns.
@@ -98,6 +98,9 @@ private[sql] case class CharVarcharReadNormalization(
    * was derived from: the normalization of the columns in the descriptor, and a reference to the
    * other columns. A scan can fold them into its own projection, or evaluate the normalization of
    * a single column. The checks return CHAR/VARCHAR or STRING as the type of the column does.
+   *
+   * It only checks the number of columns and the shape of their types, so it cannot tell apart
+   * two columns of the same shape. The caller has to pass the output the descriptor came from.
    */
   def normalizedExprs(input: Seq[Attribute]): Seq[Expression] = {
     columns.foreach { column =>
@@ -191,7 +194,10 @@ private[sql] object CharVarcharReadNormalization {
           pruneRawType(rawKeyType, keyType),
           pruneRawType(rawValueType, valueType),
           rawValueContainsNull)
-      case (_: StructType | _: ArrayType | _: MapType, _) |
+      case (_: CharType | _: VarcharType, _: StringType | _: CharType | _: VarcharType) =>
+        rawType
+      case (_: CharType | _: VarcharType, _) |
+          (_: StructType | _: ArrayType | _: MapType, _) |
           (_, _: StructType | _: ArrayType | _: MapType) =>
         throw mismatch(rawType, dataType)
       case _ => rawType

@@ -279,7 +279,12 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
       ArrayType(StringType),
       nullable = true,
       attr("s", CharType(3)).metadata)()
-    Seq(missingField, shape).foreach { column =>
+    val leaf = AttributeReference(
+      "c",
+      IntegerType,
+      nullable = true,
+      attr("c", CharType(3)).metadata)()
+    Seq(missingField, shape, leaf).foreach { column =>
       intercept[SparkException] {
         CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(column))
       }
@@ -309,12 +314,15 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
       ArrayType(CharType(5)),
       MapType(CharType(2), VarcharType(3)))
     val values = Seq("", "a", "ab ", "abc", "abc  ")
-    // The first-class types follow the standard semantics, as for the session of the analysis.
+    // The first-class types follow the standard semantics or the preserve config, as for the
+    // session of the analysis.
     Seq(
-      (CharVarcharReadMode.Padding, false),
-      (CharVarcharReadMode.Check, true)).foreach { case (mode, standardSemantics) =>
+      (CharVarcharReadMode.Padding, false, false),
+      (CharVarcharReadMode.Padding, false, true),
+      (CharVarcharReadMode.Check, true, true)).foreach { config =>
+      val (mode, standardSemantics, firstClassTypes) = config
       rawTypes.foreach { rawType =>
-        val column = attr("c", rawType, firstClassTypes = standardSemantics)
+        val column = attr("c", rawType, firstClassTypes)
         values.foreach { value =>
           val input = rawType match {
             case _: StructType => InternalRow(InternalRow(utf8(value), utf8(value)))
@@ -324,7 +332,8 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
             case _ => InternalRow(utf8(value))
           }
           val expectedExpr = withSQLConf(
-            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString) {
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString,
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> firstClassTypes.toString) {
             CharVarcharUtils.addPaddingForScan(column)
           }
           val descriptor = CharVarcharReadNormalization.fromOutput(mode, Seq(column))
