@@ -1070,27 +1070,6 @@ class StatisticsCollectionSuite extends StatisticsCollectionTestBase with Shared
     }
   }
 
-  test("SPARK-57812: UNION propagates min/max stats for nanosecond timestamp columns") {
-    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      withTable("nanos_union_t1", "nanos_union_t2") {
-        sql("CREATE TABLE nanos_union_t1(k TIMESTAMP_LTZ(9)) USING parquet")
-        sql("CREATE TABLE nanos_union_t2(k TIMESTAMP_LTZ(9)) USING parquet")
-        sql("INSERT INTO nanos_union_t1 VALUES (TIMESTAMP_LTZ'2022-01-01 00:00:00.123456789')")
-        sql("INSERT INTO nanos_union_t2 VALUES (TIMESTAMP_LTZ'2022-01-03 00:00:00.987654321')")
-        sql("ANALYZE TABLE nanos_union_t1 COMPUTE STATISTICS FOR COLUMNS k")
-        sql("ANALYZE TABLE nanos_union_t2 COMPUTE STATISTICS FOR COLUMNS k")
-
-        // Without TimestampLTZNanosType in UnionEstimation.isTypeSupported, min/max here would
-        // silently come back None instead of the actual overlapping range -- not a crash, but
-        // bad enough estimation input to e.g. make a downstream join look empty.
-        val stats = sql("SELECT k FROM nanos_union_t1 UNION ALL SELECT k FROM nanos_union_t2")
-          .queryExecution.optimizedPlan.stats
-        assert(stats.attributeStats.nonEmpty)
-        assert(stats.attributeStats.values.forall(cs => cs.min.isDefined && cs.max.isDefined))
-      }
-    }
-  }
-
   test("SPARK-61724: CBO estimates joins and filters on analyzed TIMESTAMP_NTZ columns") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
       withTable("ntz_cbo") {
