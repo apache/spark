@@ -416,7 +416,9 @@ object DatasetManager extends Logging {
           desiredSchema = schemaToEvolveTowards(table, outputSchema, isTableIncrementallyUpdated),
           properties = mergedProperties,
           mergeWithExistingSchema = isTableIncrementallyUpdated,
-          mergeWithDesiredDefaults = true,
+          // The legacy setting restores keeping the table's metadata, as in Spark 4.4.
+          mergeWithDesiredMetadata =
+            !context.spark.sessionState.conf.legacyPipelinesKeepStreamingTableColumnMetadata,
           defaultsDeclared = table.specifiedSchema.isDefined,
           defaultColumnsEnabled = context.spark.sessionState.conf.enableDefaultColumns,
           caseSensitive = effectiveCaseSensitive
@@ -569,7 +571,12 @@ object DatasetManager extends Logging {
             desiredSchema = auxiliaryTableSpec.schema,
             properties = auxiliaryTableSpec.properties,
             mergeWithExistingSchema = true,
-            mergeWithDesiredDefaults = false,
+            // The auxiliary schema is derived from the target's inferred schema, not from a
+            // declaration, and nothing reads the auxiliary table's column comments. Keep its
+            // persisted metadata on shared columns, so that comment drift in the source never
+            // alters this table, nor fails the update when the drift sits under nested complex
+            // types that `diffSchemas` cannot evolve.
+            mergeWithDesiredMetadata = false,
             defaultsDeclared = false,
             defaultColumnsEnabled = context.spark.sessionState.conf.enableDefaultColumns,
             caseSensitive = caseSensitive
@@ -703,9 +710,9 @@ object DatasetManager extends Logging {
    * @param mergeWithExistingSchema whether the effective schema is the merge of the existing and
    *                                desired schemas (additive evolution) rather than the desired
    *                                schema as-is.
-   * @param mergeWithDesiredDefaults whether the merge takes the current defaults of shared columns
-   *                                from the desired schema, so that a changed or dropped default
-   *                                is applied, rather than keeping the table's.
+   * @param mergeWithDesiredMetadata whether shared columns take their metadata from the desired
+   *                                schema (see `mergeSchemasWithDataMetadata`) rather than keeping
+   *                                the table's.
    * @param defaultsDeclared        whether the desired schema's defaults are declared in the
    *                                pipeline rather than inherited from the flows' sources, see
    *                                [[withoutUnsupportedDefaults]].
@@ -727,15 +734,17 @@ object DatasetManager extends Logging {
       desiredSchema: StructType,
       properties: Map[String, String],
       mergeWithExistingSchema: Boolean,
-      mergeWithDesiredDefaults: Boolean,
+      mergeWithDesiredMetadata: Boolean,
       defaultsDeclared: Boolean,
       defaultColumnsEnabled: Boolean,
       caseSensitive: Boolean): Unit = {
     val currentSchema = v2ColumnsToStructType(existingTable.columns())
-    val targetSchema = if (mergeWithExistingSchema && mergeWithDesiredDefaults) {
-      SchemaMergingUtils.mergeSchemasWithDataCurrentDefaults(
-        currentSchema, desiredSchema, caseSensitive)
+    val targetSchema = if (mergeWithExistingSchema && mergeWithDesiredMetadata) {
+      // Shared columns take the desired schema's comments and current defaults, so that a changed
+      // or dropped one is applied.
+      SchemaMergingUtils.mergeSchemasWithDataMetadata(currentSchema, desiredSchema, caseSensitive)
     } else if (mergeWithExistingSchema) {
+      // Shared columns keep the existing table's metadata.
       SchemaMergingUtils.mergeSchemas(currentSchema, desiredSchema, caseSensitive)
     } else {
       desiredSchema
@@ -750,7 +759,18 @@ object DatasetManager extends Logging {
       tableIdentifier,
       defaultsDeclared,
       defaultColumnsEnabled)
-
+    // A comment change can remove a comment that was set directly on the table, which the
+    // pipeline cannot restore, so record which columns had theirs changed.
+    val columnsWithCommentChange = columnChanges.collect {
+      case c: TableChange.UpdateColumnComment => c.fieldNames().mkString(".")
+    }
+    if (columnsWithCommentChange.nonEmpty) {
+      logInfo(
+        log"Updating the comments of columns " +
+        log"${MDC(LogKeys.COLUMN_NAMES, columnsWithCommentChange.mkString(", "))} of table " +
+        log"${MDC(LogKeys.TABLE_NAME, tableIdentifier)} to match the pipeline's schema."
+      )
+    }
     // A default update can replace or drop a default set directly on the table, so record it.
     val columnsWithDefaultChange = columnChanges.collect {
       case c: TableChange.UpdateColumnDefaultValue => c.fieldNames().mkString(".")

@@ -19,8 +19,7 @@ package org.apache.spark.sql.pipelines.util
 
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.CURRENT_DEFAULT_COLUMN_METADATA_KEY
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, MetadataBuilder, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 
 object SchemaMergingUtils {
 
@@ -43,30 +42,28 @@ object SchemaMergingUtils {
       tableSchema: StructType,
       dataSchema: StructType,
       caseSensitive: Boolean): StructType = {
-    // TODO (SPARK-59268): don't drop changes to comments and field metadata `desiredSchema`, or
-    // loudly reject changes to such fields.
     StructType.merge(tableSchema, dataSchema, caseSensitive).asInstanceOf[StructType]
   }
 
   /**
-   * Like [[mergeSchemas]], but a field present in both schemas (at any nesting level) takes its
-   * current default value from `dataSchema`, so a default changed or dropped there is not lost.
-   * Its existence default and other metadata are `tableSchema`'s, as in [[mergeSchemas]].
+   * Like [[mergeSchemas]], but on a field present in both schemas (at any nesting level), the
+   * field's metadata (comment, default value, etc.) is taken from `dataSchema` rather than from
+   * `tableSchema`. Fields present only in `tableSchema` keep their metadata.
    */
-  def mergeSchemasWithDataCurrentDefaults(
+  def mergeSchemasWithDataMetadata(
       tableSchema: StructType,
       dataSchema: StructType,
       caseSensitive: Boolean): StructType = {
     val merged = mergeSchemas(tableSchema, dataSchema, caseSensitive)
-    overlayCurrentDefaults(merged, dataSchema, caseSensitive).asInstanceOf[StructType]
+    overlayFieldMetadata(merged, dataSchema, caseSensitive).asInstanceOf[StructType]
   }
 
   /**
-   * Returns `target` with the current default of every struct field that also exists (by name,
-   * honoring `caseSensitive`) in `source` replaced by the `source` field's, recursing into nested
-   * structs, arrays, and maps.
+   * Returns `target` with the metadata of every struct field that also exists (by name, honoring
+   * `caseSensitive`) in `source` replaced by the metadata of the `source` field, recursing into
+   * nested structs, arrays, and maps. Names, types, and nullability are taken from `target`.
    */
-  private def overlayCurrentDefaults(
+  private def overlayFieldMetadata(
       target: DataType,
       source: DataType,
       caseSensitive: Boolean): DataType = (target, source) match {
@@ -77,25 +74,20 @@ object SchemaMergingUtils {
       StructType(targetStruct.fields.map { targetField =>
         sourceFields.get(normalize(targetField.name)) match {
           case Some(sourceField) =>
-            val metadata = new MetadataBuilder()
-              .withMetadata(targetField.metadata)
-              .remove(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
-            sourceField.getCurrentDefaultValue().foreach(
-              metadata.putString(CURRENT_DEFAULT_COLUMN_METADATA_KEY, _))
             targetField.copy(
-              dataType = overlayCurrentDefaults(
+              dataType = overlayFieldMetadata(
                 targetField.dataType, sourceField.dataType, caseSensitive),
-              metadata = metadata.build())
+              metadata = sourceField.metadata)
           case None => targetField
         }
       })
     case (targetArray: ArrayType, sourceArray: ArrayType) =>
-      targetArray.copy(elementType = overlayCurrentDefaults(
+      targetArray.copy(elementType = overlayFieldMetadata(
         targetArray.elementType, sourceArray.elementType, caseSensitive))
     case (targetMap: MapType, sourceMap: MapType) =>
       targetMap.copy(
-        keyType = overlayCurrentDefaults(targetMap.keyType, sourceMap.keyType, caseSensitive),
-        valueType = overlayCurrentDefaults(targetMap.valueType, sourceMap.valueType, caseSensitive))
+        keyType = overlayFieldMetadata(targetMap.keyType, sourceMap.keyType, caseSensitive),
+        valueType = overlayFieldMetadata(targetMap.valueType, sourceMap.valueType, caseSensitive))
     case _ => target
   }
 }
