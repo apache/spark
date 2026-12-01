@@ -495,8 +495,9 @@ class SqlScriptingExecutionScope(
   def findHandler(condition: String, sqlState: String): Option[ExceptionHandlerExec] = {
     // Check if there is a specific handler for the given condition.
     var errorHandler: Option[ExceptionHandlerExec] = None
-    val uppercaseCondition = condition.toUpperCase(Locale.ROOT)
-    val uppercaseSqlState = sqlState.toUpperCase(Locale.ROOT)
+    // A SparkThrowable without structured error information can still match SQLEXCEPTION.
+    val uppercaseCondition = Option(condition).fold("")(_.toUpperCase(Locale.ROOT))
+    val uppercaseSqlState = Option(sqlState).fold("")(_.toUpperCase(Locale.ROOT))
 
     errorHandler = triggerToExceptionHandlerMap.getHandlerForCondition(uppercaseCondition)
 
