@@ -4111,7 +4111,7 @@
   },
   "INTERPOLATE_ORDER_BY_TYPE_MISMATCH" : {
     "message" : [
-      "The ORDER BY expression of the window function <funcName> must be of type TIMESTAMP, TIMESTAMP_NTZ, DATE, or TIMESTAMP(9). The expression <orderBy> has type <orderByType>."
+      "The ORDER BY expression of the window function <funcName> must be of type TIMESTAMP, TIMESTAMP_NTZ, or DATE. The expression <orderBy> has type <orderByType>."
     ],
     "sqlState" : "42K09"
   },

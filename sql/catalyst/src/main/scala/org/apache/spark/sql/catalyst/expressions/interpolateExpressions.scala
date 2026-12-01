@@ -24,8 +24,8 @@ import org.apache.spark.sql.types.DataType
 
 /**
  * A window function of the INTERPOLATE family. It returns the value of its argument, and fills a
- * NULL value from the rows around it in the window order. The window operator evaluates all of
- * them in one pass over each partition.
+ * NULL value from the rows around it in the window order. One window frame evaluates all the
+ * INTERPOLATE functions of a window.
  *
  * `order` holds the one ORDER BY expression of the window. The analyzer adds it once it has
  * checked the call, see [[org.apache.spark.sql.catalyst.analysis.InterpolateResolution]]. A row
@@ -112,7 +112,7 @@ abstract class InterpolateFunctionBuilder extends ExpressionBuilder {
        2026-01-02	10
        2026-01-03	30
   """,
-  since = "4.4.0",
+  since = "4.5.0",
   group = "window_funcs")
 // scalastyle:on line.size.limit line.contains.tab
 object InterpolateFFillExpressionBuilder extends InterpolateFunctionBuilder {
@@ -139,7 +139,7 @@ object InterpolateFFillExpressionBuilder extends InterpolateFunctionBuilder {
        2026-01-02	30
        2026-01-03	30
   """,
-  since = "4.4.0",
+  since = "4.5.0",
   group = "window_funcs")
 // scalastyle:on line.size.limit line.contains.tab
 object InterpolateBFillExpressionBuilder extends InterpolateFunctionBuilder {

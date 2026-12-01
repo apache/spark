@@ -21,6 +21,8 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, WindowExpression}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.WINDOW_EXPRESSION
+import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
+import org.apache.spark.sql.types.MetadataBuilder
 
 /**
  * Checks and resolves the calls of the INTERPOLATE window functions with
@@ -36,9 +38,16 @@ object ResolveInterpolateFunctions extends Rule[LogicalPlan] {
       // The window reads the input of the operator that holds the call.
       val streaming = operator.children.exists(_.isStreaming)
       operator.transformExpressionsWithPruning(_.containsPattern(WINDOW_EXPRESSION)) {
-        // Name the column after the call, without the frame that the analyzer adds.
-        case UnresolvedAlias(w: WindowExpression, _) if canResolve(w) =>
-          Alias(resolve(w, streaming), columnName(w))()
+        // Name the column after the call, without the frame that the analyzer adds. Like
+        // ResolveAliases, mark a name that the query did not give, so that a permanent view needs
+        // an explicit alias.
+        case UnresolvedAlias(w: WindowExpression, aliasFunc) if canResolve(w) =>
+          val metadata = if (aliasFunc.isEmpty) {
+            Some(new MetadataBuilder().putString(AUTO_GENERATED_ALIAS, "true").build())
+          } else {
+            None
+          }
+          Alias(resolve(w, streaming), columnName(w))(explicitMetadata = metadata)
         case w: WindowExpression if canResolve(w) =>
           resolve(w, streaming)
       }

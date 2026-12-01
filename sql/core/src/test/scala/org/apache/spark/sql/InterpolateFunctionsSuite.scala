@@ -33,7 +33,9 @@ import org.apache.spark.sql.types.{IntegerType, LongType, StructField, StructTyp
 
 class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
 
-  // The rows of the first example of the spec, in time order.
+  // In time order. p1 has a NULL value before its first value, two NULL values between two values
+  // and a NULL value after its last value. p2 has a row with a NULL ts, which keeps its value and
+  // fills no other row.
   private val readings =
     """SELECT * FROM VALUES
       |  ('p1', TIMESTAMP_NTZ '2026-01-01 00:00:00', NULL),
@@ -157,8 +159,10 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
         "interpolate_bfill(v) OVER (ORDER BY ts DESC NULLS LAST)"))
       checkAnswer(df.select(df.columns.head), Seq(null, 90, 90, 90, 75, 75).map(Row(_)))
       // The function holds the ORDER BY expression, and the window has the frame of the whole
-      // partition. Both calls are in one window operator.
+      // partition. The two calls have different window specs, so they are in two window
+      // operators.
       val windows = df.queryExecution.analyzed.collect { case w: LogicalWindow => w }
+      assert(windows.length == 2)
       val calls = windows.flatMap(_.windowExpressions).flatMap(_.collect {
         case w @ WindowExpression(f: InterpolateFunction, _) => (f, w.windowSpec)
       })
@@ -169,6 +173,49 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing))
       }
       assert(calls.map(_._1.prettyName).sorted == Seq("interpolate_bfill", "interpolate_ffill"))
+    }
+  }
+
+  test("a permanent view needs an alias for an unaliased call, as for LAG") {
+    withReadings {
+      withTable("t") {
+        sql("CREATE TABLE t USING parquet AS SELECT * FROM readings")
+        Seq("interpolate_ffill", "interpolate_bfill", "lag").foreach { f =>
+          withView("v1") {
+            val call = s"$f(v) OVER (PARTITION BY p ORDER BY ts)"
+            val e = intercept[AnalysisException](
+              sql(s"CREATE VIEW v1 AS SELECT p, ts, $call FROM t"))
+            assert(e.getCondition == "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS", f)
+            sql(s"CREATE VIEW v1 AS SELECT p, ts, $call AS f FROM t")
+            checkAnswer(sql("SELECT * FROM v1"), sql(s"SELECT p, ts, $call FROM t"))
+          }
+        }
+      }
+      // The column name stays the same, and a temporary view over the call needs no alias.
+      withTempView("tv") {
+        sql("CREATE TEMPORARY VIEW tv AS SELECT ts, " +
+          "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts) FROM readings")
+        assert(spark.table("tv").columns.toSeq == Seq("ts",
+          "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST)"))
+      }
+    }
+  }
+
+  test("INTERPOLATE calls in one window operator with other window functions") {
+    withReadings {
+      val w = "PARTITION BY p ORDER BY ts"
+      val calls = Seq(s"lag(v) OVER ($w)", s"sum(v) OVER ($w)",
+        s"interpolate_ffill(v) OVER ($w)", s"interpolate_bfill(v) OVER ($w)")
+      val mixed = sql(s"SELECT p, ts, v, ${calls.mkString(", ")} FROM readings")
+      assert(mixed.queryExecution.analyzed.collect { case w: LogicalWindow => w }.length == 1)
+      // Each call computed in its own query. The pair of p and ts is unique in readings.
+      val singles = calls.map { call =>
+        sql(s"SELECT p, ts, $call FROM readings").collect()
+          .map(r => (r.get(0), r.get(1)) -> r.get(2)).toMap
+      }
+      checkAnswer(mixed, sql("SELECT p, ts, v FROM readings").collect().toSeq.map { r =>
+        Row.fromSeq(r.toSeq ++ singles.map(_((r.get(0), r.get(1)))))
+      })
     }
   }
 
@@ -375,6 +422,12 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
               "orderByType" -> "\"TIMESTAMP_NTZ(9)\""))
         }
       }
+      // The message lists only the ORDER BY types that the functions accept.
+      val e = intercept[AnalysisException](
+        sql("SELECT interpolate_ffill(v) OVER (ORDER BY v) FROM readings"))
+      assert(e.getMessage.startsWith("[INTERPOLATE_ORDER_BY_TYPE_MISMATCH] The ORDER BY " +
+        "expression of the window function `interpolate_ffill` must be of type TIMESTAMP, " +
+        "TIMESTAMP_NTZ, or DATE. The expression \"v\" has type \"INT\". SQLSTATE: 42K09"))
     }
   }
 

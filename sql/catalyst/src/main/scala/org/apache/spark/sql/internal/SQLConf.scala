@@ -6831,7 +6831,7 @@ object SQLConf {
       .doc("Gate for the INTERPOLATE_* window functions, which are under development. When " +
         "false, a call of one of them is rejected during analysis.")
       .internal()
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)

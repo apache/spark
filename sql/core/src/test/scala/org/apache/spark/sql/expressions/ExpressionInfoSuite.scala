@@ -281,10 +281,7 @@ class ExpressionInfoSuite extends SharedSparkSession {
       "org.apache.spark.sql.catalyst.expressions.ToProtobuf",
       classOf[CurrentUser].getName,
       // The encrypt expression includes a random initialization vector to its encrypted result
-      classOf[AesEncrypt].getName,
-      // Gated by spark.sql.interpolateFunctions.enabled, which is off by default.
-      "org.apache.spark.sql.catalyst.expressions.InterpolateFFillExpressionBuilder",
-      "org.apache.spark.sql.catalyst.expressions.InterpolateBFillExpressionBuilder")
+      classOf[AesEncrypt].getName)
 
     ThreadUtils.parmap(
       spark.sessionState.functionRegistry.listFunction(),
@@ -297,6 +294,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       clonedSpark.conf.set(SQLConf.COALESCE_PARTITIONS_ENABLED.key, false)
       // parse_sql examples require the experimental feature flag.
       clonedSpark.conf.set(SQLConf.PARSE_SQL_ENABLED.key, true)
+      // The INTERPOLATE examples require their feature flag.
+      clonedSpark.conf.set(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key, true)
       val info = clonedSpark.sessionState.catalog.lookupFunctionInfo(funcId)
       val className = info.getClassName
       if (!ignoreSet.contains(className)) {

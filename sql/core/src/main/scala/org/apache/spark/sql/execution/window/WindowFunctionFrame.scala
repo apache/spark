@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.window
 
+import java.io.Closeable
 import java.util
 
 import org.apache.spark.SparkUnsupportedOperationException
@@ -732,7 +733,10 @@ final class UnboundedFollowingWindowFunctionFrame(
 
 /**
  * The frame of the INTERPOLATE window functions. It fills the NULL values of every INTERPOLATE
- * function of a window in one pass over each partition, in the window order.
+ * function of a window, in the window order. The window operator reads each partition once and
+ * calls the frame for each row, and each INTERPOLATE_BFILL function reads the partition once more
+ * with its own forward iterator, so a window with k BFILL functions reads each partition at most
+ * 1 + k times.
  *
  * A source is a row with a value and a non-NULL ORDER BY value. A NULL value gets the value of
  * the nearest source before it in the window order for INTERPOLATE_FFILL, and of the nearest
@@ -789,6 +793,13 @@ final class InterpolateWindowFunctionFrame(
       previous(i) = null
       next(i) = null
       nextSource(i) = -1
+      // An ahead iterator often stops before the end of its partition. When the partition has
+      // spilled, it is closed here, so that its spill readers are released at the partition
+      // boundary instead of at the end of the task.
+      aheadIterators(i) match {
+        case c: Closeable => c.close()
+        case _ =>
+      }
       aheadIterators(i) = null
       aheadIndex(i) = 0
       i += 1

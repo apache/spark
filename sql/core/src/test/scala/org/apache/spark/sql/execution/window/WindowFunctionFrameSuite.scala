@@ -17,9 +17,14 @@
 
 package org.apache.spark.sql.execution.window
 
-import org.apache.spark.{SparkException, SparkFunSuite}
+import java.lang.management.ManagementFactory
+
+import com.sun.management.UnixOperatingSystemMXBean
+
+import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite}
+import org.apache.spark.internal.config.UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{DataType, IntegerType}
@@ -34,7 +39,8 @@ import org.apache.spark.sql.types.{DataType, IntegerType}
  * All frames here are real frames, so the tests read each frame's actual
  * `supportsLargePartition` rather than a value a stub was told to return.
  */
-class WindowFunctionFrameSuite extends SparkFunSuite {
+class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
+  import WindowFunctionFrameSuite._
 
   /** Minimal factory exposing the protected partition-size guard for testing. */
   private class TestFactory extends WindowEvaluatorFactoryBase {
@@ -164,6 +170,97 @@ class WindowFunctionFrameSuite extends SparkFunSuite {
       frame.write(i, InternalRow.empty)
       assert(!result.isNullAt(0), s"write $i returned the default value")
       assert(result.getInt(0) == expected, s"write $i")
+    }
+  }
+
+  test("an INTERPOLATE frame writes its results from its position in the result row") {
+    val v = AttributeReference("v", IntegerType)()
+    val t = AttributeReference("t", IntegerType)()
+    val rows = new ExternalAppendOnlyUnsafeRowArray(
+      null, null, null, null, 1024, 1L, 100, Long.MaxValue, 100, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
+    val values = Seq[Integer](null, 10, null, 30, null)
+    values.zipWithIndex.foreach { case (value, i) =>
+      rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](value, i))))
+    }
+    // The first position belongs to another frame of the same window.
+    val result = new SpecificInternalRow(Seq(IntegerType, IntegerType, IntegerType))
+    val frame = new InterpolateWindowFunctionFrame(result, 1,
+      Array[InterpolateFunction](InterpolateFFill(v, Seq(t)), InterpolateBFill(v, Seq(t))),
+      Seq(v, t), newProjection)
+    frame.prepare(rows)
+    val fills = (0 until rows.length.toInt).map { i =>
+      result.setInt(0, -1)
+      frame.write(i, toUnsafeRow(new GenericInternalRow(Array[Any](values(i), i))))
+      assert(result.getInt(0) == -1, s"row $i")
+      (Option(result.get(1, IntegerType)), Option(result.get(2, IntegerType)))
+    }
+    assert(fills == Seq((None, Some(10)), (Some(10), Some(10)), (Some(10), Some(30)),
+      (Some(30), Some(30)), (Some(30), None)))
+  }
+
+  test("an INTERPOLATE frame closes the spill readers of a partition it leaves early") {
+    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    // Without read-ahead, each spill reader holds one open file and no extra thread.
+    sc = new SparkContext("local", "WindowFunctionFrameSuite",
+      new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
+    // One task, since a task closes the spill readers that are still open only when it ends.
+    val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(spilledBFill()))
+      .collect().head
+    // The only NULL value of each partition, in its first row, gets the value of the second row.
+    assert(fills.forall(_ == (1 +: (1 until spilledRows))))
+    // Each partition spills into several files, and the BFILL scan stops in the first one. Readers
+    // left open would keep those files open until the task ended.
+    assert(openedFiles < spilledPartitions, s"the frame left $openedFiles more files open")
+  }
+}
+
+object WindowFunctionFrameSuite {
+  val spilledPartitions = 20
+  val spilledRows = 50
+
+  def openFileCount(): Option[Long] = ManagementFactory.getOperatingSystemMXBean match {
+    case unix: UnixOperatingSystemMXBean => Some(unix.getOpenFileDescriptorCount)
+    case _ => None
+  }
+
+  /**
+   * Fills `spilledPartitions` partitions of `spilledRows` rows with an INTERPOLATE_BFILL frame,
+   * in one buffer that spills every 10 rows. Only the first row of each partition has a NULL
+   * value. Returns the result of each partition, and how many more files the JVM has open after
+   * the frame moved past the last partition than before the first one, while the task still runs.
+   */
+  def spilledBFill(): (Seq[Seq[Int]], Long) = {
+    val v = AttributeReference("v", IntegerType)()
+    val t = AttributeReference("t", IntegerType)()
+    val result = new SpecificInternalRow(Seq(IntegerType))
+    val frame = new InterpolateWindowFunctionFrame(result, 0,
+      Array[InterpolateFunction](InterpolateBFill(v, Seq(t))), Seq(v, t),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
+    val before = openFileCount().get
+    try {
+      val fills = (0 until spilledPartitions).map { _ =>
+        rows.clear()
+        (0 until spilledRows).foreach { i =>
+          val value = if (i == 0) null else Integer.valueOf(i)
+          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](value, i))))
+        }
+        frame.prepare(rows)
+        val iterator = rows.generateIterator()
+        (0 until spilledRows).map { i =>
+          frame.write(i, iterator.next())
+          result.getInt(0)
+        }
+      }
+      // Move the frame past the last partition, as the window operator does for the next one.
+      rows.clear()
+      frame.prepare(rows)
+      (fills, openFileCount().get - before)
+    } finally {
+      rows.clear()
     }
   }
 }
