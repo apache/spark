@@ -803,9 +803,11 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
               case min: aggregate.Min =>
                 agg.copy(aggregateFunction = min.copy(child = aggAttribute))
               case sum: aggregate.Sum =>
-                // `aggAttribute` is already widened once (see `Sum.resultType`), so
-                // re-deriving the local re-aggregation `Sum`'s type from it would widen it
-                // a second time, past `sum.dataType`.
+                // For a SUM over a decimal of precision 27 or less, `aggAttribute` already has
+                // the widened `sum.dataType`, so the re-aggregation `Sum` over it re-derives a
+                // type up to 10 digits wider still, and `CheckOverflow.ifNeeded` narrows the
+                // total back to `sum.dataType`; every other SUM re-derives `sum.dataType` and
+                // passes through unchanged.
                 val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
                 CheckOverflow.ifNeeded(newSum, sum.dataType, sum.evalContext.evalMode)
               case _: aggregate.Count =>
