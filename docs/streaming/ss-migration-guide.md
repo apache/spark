@@ -25,14 +25,16 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
-- Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as one
-  join. Previously, the optimizer pushed a left semi join, and with
-  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` an inner or left outer join whose right
-  side is small enough to broadcast, below the union, one join per union input. Each of these
-  joins keeps its own state, so the query could fail with `CANNOT_LOAD_STATE_STORE` when the
-  number of joins changed between micro-batches or restarts, for example when an input had no
-  data in a micro-batch. Checkpoints from earlier Spark versions keep the join plan they were
-  written with.
+- Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as
+  one join. Earlier versions planned one join per union input for a left semi join, and, with
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
+  right side is broadcast. Each of those joins keeps its own state, so the query could fail
+  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
+  restarts, for example when an input had no data in a micro-batch. The one join applies the
+  watermark of the union's event time column to the rows of every union input, so late rows of
+  an input without its own watermark are now dropped. Queries restarted from checkpoints
+  written by earlier Spark versions keep the earlier behavior. For them, changing
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change the number of joins.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

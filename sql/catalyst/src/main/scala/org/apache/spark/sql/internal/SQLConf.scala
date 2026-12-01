@@ -7283,8 +7283,8 @@ object SQLConf {
       .internal()
       .doc("Allow PushDownLeftSemiAntiJoin and PushDownJoinThroughUnion to push a stream-stream " +
         "join below a streaming Union, which plans one stateful join per Union child. This " +
-        "flag is to restore prior behavior for streaming queries whose checkpoint was written " +
-        "with it.")
+        "flag restores the prior behavior for streaming queries restarted from a checkpoint " +
+        "written before this flag existed.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
