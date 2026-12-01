@@ -130,4 +130,30 @@ class ChunkedByteBufferOutputStreamSuite extends SparkFunSuite {
     assert(o.size > 0L) // make sure it is not overflowing
     assert(o.size == ref.length.toLong * writeTimes)
   }
+
+  test("SPARK-62048: dispose does not allocate") {
+    var allocations = 0
+    val allocator = (size: Int) => {
+      allocations += 1
+      ByteBuffer.allocate(size)
+    }
+    val o = new ChunkedByteBufferOutputStream(10, allocator)
+    o.write(new Array[Byte](15))
+    assert(allocations === 2)
+    o.dispose()
+    o.dispose()
+    assert(allocations === 2)
+    intercept[IllegalArgumentException](o.toChunkedByteBuffer)
+
+    // dispose() still works when toChunkedByteBuffer fails to allocate the trimmed last chunk.
+    val failingAllocator = (size: Int) => {
+      if (size != 10) throw new IllegalStateException("allocation failed")
+      ByteBuffer.allocate(size)
+    }
+    val o2 = new ChunkedByteBufferOutputStream(10, failingAllocator)
+    o2.write(new Array[Byte](15))
+    o2.close()
+    intercept[IllegalStateException](o2.toChunkedByteBuffer)
+    o2.dispose()
+  }
 }

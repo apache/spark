@@ -762,7 +762,14 @@ private class SerializedValuesHolder[T](
     // Optionally fold a content checksum over the serialized+compressed plaintext (composed above
     // the sink, below compression).
     val sink = serializerManager.wrapForChecksum(checksum, redirectableStream)
-    ser.serializeStream(serializerManager.wrapForCompression(blockId, sink))
+    val compressedStream = serializerManager.wrapForCompression(blockId, sink)
+    Utils.tryWithSafeFailureCallback {
+      ser.serializeStream(compressedStream)
+    } {
+      // No holder reaches the caller to clean up, so close the compressed stream here.
+      redirectableStream.setOutputStream(OutputStream.nullOutputStream())
+      try compressedStream.close() finally bbos.dispose()
+    }
   }
 
   override def storeValue(value: T): Unit = {
@@ -776,8 +783,6 @@ private class SerializedValuesHolder[T](
   // Whether `serializationStream` has been closed, so that `closeOnFailure()` does not close it
   // again after `getBuilder()` did.
   private[this] var serializationStreamClosed = false
-  // Whether the buffers in `bbos` have been handed to a memory entry or disposed of.
-  private[this] var buffersReleased = false
 
   override def getBuilder(): MemoryEntryBuilder[T] = new MemoryEntryBuilder[T] {
     // We successfully unrolled the entirety of this block
@@ -786,10 +791,8 @@ private class SerializedValuesHolder[T](
 
     override def preciseSize: Long = bbos.size
 
-    override def build(): MemoryEntry[T] = {
-      buffersReleased = true
+    override def build(): MemoryEntry[T] =
       SerializedMemoryEntry[T](bbos.toChunkedByteBuffer, memoryMode, classTag)
-    }
   }
 
   /**
@@ -808,11 +811,8 @@ private class SerializedValuesHolder[T](
         serializationStream.close()
       }
     } finally {
-      if (!buffersReleased) {
-        buffersReleased = true
-        bbos.close()
-        bbos.toChunkedByteBuffer.dispose()
-      }
+      // This does not allocate, and it is a no-op if `build()` handed the buffers to an entry.
+      bbos.dispose()
     }
   }
 }

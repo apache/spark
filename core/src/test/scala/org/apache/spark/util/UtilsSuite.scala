@@ -1447,11 +1447,16 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     // A throwable from the callback is suppressed into the original one.
     val blockError = new Error("Block")
     val callbackError = new Error("Callback")
-    val e2 = intercept[Error] {
-      Utils.tryWithSafeFailureCallback(throw blockError)(throw callbackError)
+    val logAppender = new LogAppender("suppressed callback error")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      val e2 = intercept[Error] {
+        Utils.tryWithSafeFailureCallback(throw blockError)(throw callbackError)
+      }
+      assert(e2 eq blockError)
+      assert(e2.getSuppressed.toSeq === Seq(callbackError))
     }
-    assert(e2 eq blockError)
-    assert(e2.getSuppressed.toSeq === Seq(callbackError))
+    // The suppressed error is logged, since callers might not log suppressed errors.
+    assert(logAppender.loggingEvents.exists(_.getThrown eq callbackError))
 
     // If the callback rethrows the original throwable, it is not added to itself as suppressed,
     // which would throw an IllegalArgumentException.
