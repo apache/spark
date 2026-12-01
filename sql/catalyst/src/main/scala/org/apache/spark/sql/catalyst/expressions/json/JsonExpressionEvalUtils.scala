@@ -658,6 +658,11 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
    * are buffered until that check passes, so that a valid prefix followed by trailing content
    * yields `None` before any row is produced, as a fully malformed input does. The cost is that
    * every row's column results are held at once; [[streamRows]] avoids that.
+   *
+   * A value that fails only when it is read, such as a string over Jackson's length limit or a
+   * number whose exponent is beyond BigDecimal's range, is reached by [[streamRows]] only once its
+   * row is pulled. Such a document is therefore handed over to [[streamRows]], dropping the rows
+   * buffered here, so that both readers return the same rows and errors.
    */
   final def evaluateRows(
       json: UTF8String,
@@ -668,7 +673,10 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
     try {
       resolveRows(parser, trie, numColumns)
     } catch {
-      case _: JsonProcessingException => None
+      // Without `[*]`, streamRows reads the one row within the same catch, so it returns None too.
+      case _: JsonProcessingException if !explodeRoot => None
+      case _: JsonProcessingException | _: NumberFormatException =>
+        streamRows(json, trie, numColumns)
     } finally {
       parser.close()
     }
@@ -1218,8 +1226,9 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
       parser.currentToken match {
         case JsonToken.START_OBJECT | JsonToken.START_ARRAY if trie.needsValue =>
           // Serialize the value once for the terminals, then parse that fragment to resolve the
-          // deeper columns -- this rare prefix overlap is the only place a value is parsed more
-          // than once, and even then the deeper columns are resolved in a single sub-traversal.
+          // deeper columns -- this rare prefix overlap is the only place within a single traversal
+          // that a value is parsed more than once, and even then the deeper columns are resolved
+          // in a single sub-traversal.
           val result = JsonPathResult.Found(serializeCurrentValue(parser))
           trie.terminals.foreach(out(_) = result)
           Utils.tryWithResource(CreateJacksonParser.utf8String(jsonFactory, result.text)) { sub =>

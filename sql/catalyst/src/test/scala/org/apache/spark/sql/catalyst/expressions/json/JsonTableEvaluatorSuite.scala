@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.catalyst.expressions.json
 
+import com.fasterxml.jackson.core.StreamReadConstraints
+import com.fasterxml.jackson.core.exc.StreamConstraintsException
+
 import org.apache.spark.{SparkFunSuite, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, JsonTable, JsonTableColumn, JsonTableColumnKind, JsonTableErrorMode}
@@ -62,6 +65,27 @@ class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
         assert(rows.next().getInt(0) == 1)
         // Only reading the rows one at a time keeps the document's parser open after a row.
         assert(jsonTable.rowEvaluator.hasOpenRowParser == streamRows, s"streamRows=$streamRows")
+      }
+    }
+  }
+
+  test("SPARK-62413: both settings return the rows before a value that fails only when read") {
+    // Skipping a string over Jackson's length limit does not fail, so the document passes the
+    // well-formedness check, and only reading the second row's value fails.
+    val longString = "x" * (StreamReadConstraints.DEFAULT_MAX_STRING_LEN + 1)
+    val input = InternalRow(UTF8String.fromString(s"""[{"v":"a"},{"v":"$longString"}]"""))
+    val columns = Seq(JsonTableColumn("v", StringType, Some("$.v"), JsonTableColumnKind.Value))
+    for {
+      streamRows <- Seq(true, false)
+      errorMode <- Seq(JsonTableErrorMode.NullOnError, JsonTableErrorMode.ErrorOnError)
+    } {
+      withSQLConf(SQLConf.JSON_TABLE_STREAM_ROWS.key -> streamRows.toString) {
+        val jsonTable = JsonTable(BoundReference(0, StringType, nullable = true), "$[*]", columns,
+          errorMode, Some("UTC"))
+        val clue = s"streamRows=$streamRows, $errorMode"
+        // A consumer that stops after the first row, such as a LIMIT 1, gets it.
+        assert(jsonTable.eval(input).iterator.next().getUTF8String(0).toString == "a", clue)
+        intercept[StreamConstraintsException](jsonTable.eval(input).iterator.toList)
       }
     }
   }

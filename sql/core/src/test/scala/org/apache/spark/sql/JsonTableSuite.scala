@@ -253,6 +253,17 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
         |) AS t
       """.stripMargin)
     checkAnswer(df, Seq(Row(1L), Row(2L), Row(3L)))
+    // An object or array element is skipped whole, so it still yields exactly one row.
+    checkAnswer(
+      sql(
+        """
+          |SELECT * FROM json_table(
+          |  '{"items":[{"a":1},[2,3],{"b":{"c":4}}]}',
+          |  '$.items[*]'
+          |  COLUMNS (seq FOR ORDINALITY)
+          |) AS t
+        """.stripMargin),
+      Seq(Row(1L), Row(2L), Row(3L)))
   }
 
   test("column alias list from the table alias") {
@@ -833,7 +844,10 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
         """[{"id":"x"},""" -> "$[*]",
         """{"items":[{"id":"x"}]""" -> "$.items[*]",
         """{"id":"x"} garbage""" -> "$",
-        """{"id":"x"} garbage""" -> "$.absent[*]").foreach { case (json, rowPath) =>
+        """{"id":"x"} garbage""" -> "$.absent[*]",
+        // An exponent beyond BigDecimal's range fails only when it is read.
+        """{"id":1e9999999999} garbage""" -> "$",
+        """[{"id":1e9999999999}] garbage""" -> "$[*]").foreach { case (json, rowPath) =>
         checkAnswer(
           sql(s"SELECT * FROM json_table('$json', '$rowPath' COLUMNS (id INT PATH '$$.id')) t"),
           Seq.empty)
@@ -919,6 +933,21 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
       val conditions = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
         .collect { case t: SparkThrowable => t.getCondition }.toSeq
       assert(conditions.contains("CAST_INVALID_INPUT"), conditions)
+    }
+  }
+
+  test("SPARK-62413: LIMIT returns the rows before a value that fails only when read") {
+    // The document is well-formed, but reading the second row's exponent, which is beyond
+    // BigDecimal's range, fails.
+    Seq("", " ERROR ON ERROR").foreach { onError =>
+      checkAnswer(
+        sql(
+          s"""
+             |SELECT * FROM json_table('[{"v":1},{"v":1e9999999999}]', '$$[*]'
+             |  COLUMNS (v STRING PATH '$$.v')$onError) t
+             |LIMIT 1
+           """.stripMargin),
+        Row("1"))
     }
   }
 }
