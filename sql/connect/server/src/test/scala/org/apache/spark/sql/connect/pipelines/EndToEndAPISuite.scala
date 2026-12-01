@@ -80,6 +80,9 @@ class EndToEndAPISuite extends PipelineTest with APITest with SparkConnectServer
 
     val processBuilder = new ProcessBuilder(cliCommand: _*)
     processBuilder.environment().put("PYTHONPATH", pythonPath)
+    // cli.py runs without the spark-pipelines launcher, so pass the server the way
+    // `spark-pipelines --remote` does: spark-submit hands --remote to cli.py as SPARK_REMOTE.
+    processBuilder.environment().put("SPARK_REMOTE", s"sc://localhost:$serverPort")
     val process = processBuilder.start()
 
     PipelineReferenceImpl(process)
@@ -165,7 +168,6 @@ class EndToEndAPISuite extends PipelineTest with APITest with SparkConnectServer
       |${spec.database.map(database => s"""database: "$database"""").getOrElse("")}
       |storage: "file://${projectDir.resolve("storage").toAbsolutePath}"
       |configuration:
-      |  "spark.remote": "sc://localhost:$serverPort"
       |  "${SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key}": "false"
       |libraries:
       |$libraries
