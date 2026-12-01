@@ -285,17 +285,6 @@ def change_dir(path: Path) -> Generator[None, None, None]:
         os.chdir(prev)
 
 
-def connects_to_remote_server(configuration: Mapping[str, str]) -> bool:
-    """Returns whether the command was given a Spark Connect server to run against.
-
-    `spark-pipelines` hands its `--remote` argument to spark-submit, which passes it to this process
-    as the SPARK_REMOTE environment variable; without `--remote` the value is `local`, which names
-    no server. A spec may also name the server with `spark.remote` in its configuration.
-    """
-    url = configuration.get("spark.remote", os.environ.get("SPARK_REMOTE"))
-    return url is not None and url.startswith("sc://")
-
-
 def apply_configuration_to_remote_session(
     spark: SparkSession, configuration: Mapping[str, str]
 ) -> Dict[str, str]:
@@ -367,8 +356,8 @@ def run(
 ) -> None:
     """Run the pipeline defined with the given spec.
 
-    A run needs a Spark Connect server; without one it fails before a session is created, so
-    no local Spark Connect server is started and no pipeline storage is written.
+    A run needs a Spark Connect server, given with `--remote`; `spark-pipelines` refuses `run` and
+    `dry-run` without one before this process starts, so no pipeline storage is written.
 
     :param spec_path: Path to the pipeline specification file.
     :param full_refresh: List of datasets to reset and recompute.
@@ -396,22 +385,22 @@ def run(
     log_with_curr_timestamp(f"Loading pipeline spec from {spec_path}...")
     spec = load_pipeline_spec(spec_path)
 
-    if not connects_to_remote_server(spec.configuration):
-        raise PySparkException(
-            errorClass="PIPELINE_SPARK_CONNECT_SERVER_REQUIRED", messageParameters={}
+    # The session connects to the server given with --remote, which spark-submit passes to this
+    # process as SPARK_REMOTE. The spec's spark.remote is not passed to the builder, so it cannot
+    # point the run at another server. The rest of the spec's configuration is set once the
+    # session exists, so that the settings the server cannot apply are reported in one place.
+    if "spark.remote" in spec.configuration:
+        print(
+            f"The pipeline spec sets spark.remote to {spec.configuration['spark.remote']}, which is "
+            f"ignored; the run uses the Spark Connect server given with --remote, "
+            f"{os.environ.get('SPARK_REMOTE')}.",
+            file=sys.stderr,
         )
 
     log_with_curr_timestamp("Creating Spark session...")
-    spark_builder = SparkSession.builder.config(
+    spark = SparkSession.builder.config(
         "spark.sql.connect.serverStacktrace.enabled", "false"
-    )
-    # The builder takes only the server's address from the spec. The rest of the spec's
-    # configuration is set once the session exists, so that the settings the server cannot apply
-    # are reported in one place.
-    if "spark.remote" in spec.configuration:
-        spark_builder = spark_builder.config("spark.remote", spec.configuration["spark.remote"])
-
-    spark = spark_builder.getOrCreate()
+    ).getOrCreate()
     # Stop the session even if graph creation, registration, or the run itself fails, so a failure
     # after the session is created does not leak it.
     try:

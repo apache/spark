@@ -109,7 +109,7 @@ The `spark-pipelines` command line interface (CLI) is the primary way to manage 
 
 `spark-pipelines` is built on top of `spark-submit`. It supports all `spark-submit` arguments except for `--class`.
 
-`spark-pipelines run` and `spark-pipelines dry-run` require a Spark Connect server. Start one, for example with `sbin/start-connect-server.sh`, and pass its address with `--remote sc://host:port`; a server started on the same machine listens on `sc://localhost:15002` by default. Without a server address, the two commands exit with the error `PIPELINE_SPARK_CONNECT_SERVER_REQUIRED` before they start a session or write anything. `spark-pipelines init` only writes the project files and needs no server.
+`spark-pipelines run` and `spark-pipelines dry-run` require a Spark Connect server. Start one, for example with `sbin/start-connect-server.sh`, and pass its address with `--remote sc://host:port`; a server started on the same machine listens on `sc://localhost:15002` by default. Without `--remote sc://host:port`, the two commands exit with an error that asks for it before the Python process starts, so nothing is written. A `spark.remote` setting in the pipeline spec is ignored, since the server is always the one `--remote` names. `spark-pipelines init` only writes the project files and needs no server.
 
 ### `spark-pipelines init`
 

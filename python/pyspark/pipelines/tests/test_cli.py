@@ -41,7 +41,6 @@ if should_test_connect and have_yaml:
         PipelineSpec,
         apply_configuration_to_remote_session,
         change_dir,
-        connects_to_remote_server,
         find_pipeline_spec,
         load_pipeline_spec,
         register_definitions,
@@ -461,8 +460,6 @@ class CLIUtilityTests(ReusedConnectTestCase):
                 context.exception.getCondition(), "CONFLICTING_PIPELINE_REFRESH_OPTIONS"
             )
 
-    SERVER_REQUIRED = "PIPELINE_SPARK_CONNECT_SERVER_REQUIRED"
-
     @unittest.skipIf("SPARK_HOME" not in os.environ, "SPARK_HOME is not set")
     def test_run_without_spark_connect_server_is_refused(self):
         self.check_refused_without_spark_connect_server("run")
@@ -472,8 +469,9 @@ class CLIUtilityTests(ReusedConnectTestCase):
         self.check_refused_without_spark_connect_server("dry-run")
 
     def check_refused_without_spark_connect_server(self, command):
-        # SPARK-61826: without --remote the command has no Spark Connect server to run against. It
-        # exits with an error that names the argument, and leaves the project as it found it.
+        # SPARK-61826: without --remote the command has no Spark Connect server to run against.
+        # spark-pipelines exits with an error that names the argument before the Python process
+        # starts, and leaves the project as it found it.
         with tempfile.TemporaryDirectory() as temp_dir:
             project = Path(temp_dir)
             storage = project / "pipeline-storage"
@@ -504,37 +502,56 @@ class CLIUtilityTests(ReusedConnectTestCase):
             )
 
             self.assertNotEqual(result.returncode, 0, result.stdout)
-            self.assertIn(self.SERVER_REQUIRED, result.stdout)
-            self.assertIn("requires a Spark Connect server", result.stdout)
-            self.assertIn("--remote sc://host:port", result.stdout)
+            # The launcher logs the refusal; under SPARK_TESTING its JVM logs to
+            # target/unit-tests.log in the current directory instead of the console.
+            test_log_file = project / "target" / "unit-tests.log"
+            output = result.stdout
+            if test_log_file.exists():
+                output += test_log_file.read_text()
+            self.assertIn("A pipeline run needs a Spark Connect server", output)
+            self.assertIn("sbin/start-connect-server.sh", output)
+            self.assertIn("--remote sc://host:port", output)
             self.assertFalse(storage.exists())
-            # Under SPARK_TESTING the JVM that spark-pipelines starts logs to target/unit-tests.log
-            # in the current directory, so that one file is left out.
-            test_log = {project / "target", project / "target" / "unit-tests.log"}
+            # That log file is the one file the command leaves.
+            test_log = {project / "target", test_log_file}
             written = [path for path in sorted(project.rglob("*")) if path not in test_log]
             self.assertEqual(written, files)
 
-    def test_spark_connect_server_is_required_before_a_session_is_created(self):
-        # SPARK-61826: the refusal comes before the session, since creating a session without a
-        # server address is what starts a local server.
+    def test_remote_flag_wins_over_spark_remote_in_the_spec(self):
+        # SPARK-61826: --remote wins over spark.remote in the spec. The spec's value is not passed
+        # to the session builder, and one line says it is ignored, whatever the value is.
         with tempfile.TemporaryDirectory() as temp_dir:
             spec_path = Path(temp_dir) / "spark-pipeline.yaml"
-            spec_path.write_text('{"name": "test_pipeline", "storage": "storage_path"}')
-            for dry in [False, True]:
+            for spec_remote in ["local", "sc://a:15002"]:
+                spec_path.write_text(
+                    f'{{"name": "test_pipeline", "storage": "storage_path", '
+                    f'"configuration": {{"spark.remote": "{spec_remote}"}}}}'
+                )
+                stderr = io.StringIO()
+                # SparkSession is patched so the builder's options can be read without connecting
+                # to the two servers, which do not exist.
                 with (
-                    patch.dict(os.environ, {"SPARK_REMOTE": "local"}),
+                    patch.dict(os.environ, {"SPARK_REMOTE": "sc://b:15002"}),
                     patch("pyspark.pipelines.cli.SparkSession") as session,
-                    self.assertRaises(PySparkException) as context,
+                    patch("pyspark.pipelines.cli.run_in_session") as run_in_session_mock,
+                    redirect_stderr(stderr),
                 ):
                     run(
                         spec_path=spec_path,
                         full_refresh=[],
                         full_refresh_all=False,
                         refresh=[],
-                        dry=dry,
+                        dry=False,
                     )
-                self.assertEqual(context.exception.getCondition(), self.SERVER_REQUIRED)
-                self.assertEqual(session.mock_calls, [])
+                for _, args, kwargs in session.mock_calls:
+                    self.assertNotIn("spark.remote", args)
+                    self.assertNotIn("spark.remote", kwargs.get("map", {}))
+                run_in_session_mock.assert_called_once()
+                ignored = (
+                    f"The pipeline spec sets spark.remote to {spec_remote}, which is ignored; the "
+                    "run uses the Spark Connect server given with --remote, sc://b:15002."
+                )
+                self.assertEqual(stderr.getvalue().count(ignored), 1, stderr.getvalue())
 
     IN_MEMORY_CATALOG_MESSAGE = "spark.sql.catalogImplementation is in-memory"
     SERVER_ADVICE = "kept only while this Spark Connect server runs"
@@ -602,20 +619,6 @@ class CLIUtilityTests(ReusedConnectTestCase):
         with redirect_stderr(stderr):
             warn_if_tables_are_not_kept(spark, catalog)
         return stderr.getvalue()
-
-    def test_connects_to_remote_server(self):
-        # SPARK-61826: spark-pipelines hands --remote to this process as SPARK_REMOTE; without
-        # --remote the value is local, which names no server. A spec may also name the server with
-        # spark.remote.
-        environ = {key: value for key, value in os.environ.items() if key != "SPARK_REMOTE"}
-        with patch.dict(os.environ, environ, clear=True):
-            self.assertFalse(connects_to_remote_server({}))
-            self.assertTrue(connects_to_remote_server({"spark.remote": "sc://localhost:15002"}))
-        with patch.dict(os.environ, {"SPARK_REMOTE": "local"}):
-            self.assertFalse(connects_to_remote_server({}))
-            self.assertTrue(connects_to_remote_server({"spark.remote": "sc://localhost:15002"}))
-        with patch.dict(os.environ, {"SPARK_REMOTE": "sc://localhost:15002"}):
-            self.assertTrue(connects_to_remote_server({}))
 
     STATIC_SETTING_MESSAGE = "cannot be applied to a running Spark Connect server"
 

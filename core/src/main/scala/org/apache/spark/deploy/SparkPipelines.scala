@@ -50,9 +50,17 @@ object SparkPipelines extends Logging {
     sparkSubmitArgs ++ Seq(pipelinesCliFile) ++ pipelinesArgs
   }
 
+  /** The pipeline commands that run a pipeline, and so need a Spark Connect server. */
+  private val commandsThatNeedServer = Set("run", "dry-run")
+
   /**
    * Split the arguments into spark-submit args (--master, --remote, etc.) and pipeline args
    * (run, --spec, etc.).
+   *
+   * `run` and `dry-run` are refused unless `--remote sc://host:port` names a Spark Connect server.
+   * Without one, spark-submit would start a local server that ends with the command, and its
+   * in-memory catalog would forget the tables while their storage stays. `init` and help need no
+   * server and still get `--remote local`.
    */
   private def splitArgs(args: Array[String]): (Seq[String], Seq[String]) = {
     val sparkSubmitArgs = new ArrayBuffer[String]()
@@ -103,11 +111,33 @@ object SparkPipelines extends Logging {
       }
     }
 
+    if (pipelineCommand(pipelinesArgs.toSeq).exists(commandsThatNeedServer.contains) &&
+        !pipelinesArgs.exists(Seq("-h", "--help").contains) &&
+        !remote.startsWith("sc://")) {
+      logError(
+        log"A pipeline run needs a Spark Connect server. Start one, for example with " +
+          log"sbin/start-connect-server.sh, and pass its address with --remote sc://host:port.")
+      throw SparkUserAppException(SparkExitCode.EXIT_FAILURE)
+    }
+
     sparkSubmitArgs += "--conf"
     sparkSubmitArgs += s"$SPARK_API_MODE=connect"
     sparkSubmitArgs += "--remote"
     sparkSubmitArgs += remote
     (sparkSubmitArgs.toSeq, pipelinesArgs.toSeq)
+  }
+
+  /**
+   * Returns the pipeline command, which the Python CLI's argument parser takes from the first
+   * positional argument. `--name` is the one pipeline option routed here with a separate value,
+   * so its value is skipped.
+   */
+  @scala.annotation.tailrec
+  private def pipelineCommand(pipelinesArgs: Seq[String]): Option[String] = pipelinesArgs match {
+    case "--name" +: rest => pipelineCommand(rest.drop(1))
+    case arg +: rest if arg.startsWith("-") => pipelineCommand(rest)
+    case arg +: _ => Some(arg)
+    case _ => None
   }
 
 }
