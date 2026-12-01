@@ -30,11 +30,14 @@ import org.apache.spark.unsafe.types.UTF8String
  * Golden file of ICU collation behavior, to make an icu4j or CLDR upgrade visible in review.
  *
  * The golden has two sections:
- *  1. Sort-key bytes per (collation, input). These bytes feed `hash()`, `xxhash64()` and
- *     sketch aggregates on collated strings, so a change here changes user-visible values.
- *  2. Per collation, the cell inputs sorted by `comparator`, which is what `ORDER BY` uses.
- *     Section 1 can change without any change here (a weight shift); a change here is a
- *     reorder.
+ *  1. Sort-key bytes per (collation, input). `approx_count_distinct()` and the sketch
+ *     aggregates hash these bytes on collated strings, so a change here can change their
+ *     results. `hash()` and `xxhash64()` depend on them only when
+ *     `spark.sql.legacy.collationAwareHashFunctions` is true, through the ICU key's hash code.
+ *  2. Per collation, the cell inputs sorted by `comparator`, with `=` between inputs that
+ *     compare equal. Equality predicates, `GROUP BY`, `DISTINCT`, joins and `ORDER BY` use
+ *     this order and equality. Section 1 can change without any change here (a weight
+ *     shift); a change here is a reorder or a change in which inputs are equal.
  *
  * To re-generate the golden file, run:
  * {{{
@@ -133,9 +136,11 @@ object ICUCollationSortKeyGoldenSuite {
   private val REGEN_HINT: String = "regenerate with SPARK_GENERATE_GOLDEN_FILES=1"
 
   private[sql] val GOLDEN_DISCLAIMER: String =
-    "<!-- Review trigger for ICU upgrades. Section 1 bytes feed hash(), xxhash64() and " +
-      "sketch aggregates on collated strings; section 2 is the ORDER BY order. A change " +
-      "here changes user-visible values. Not a promise that they stay fixed. -->"
+    "<!-- Review trigger for ICU upgrades. Section 1 bytes feed approx_count_distinct() " +
+      "and the sketch aggregates on collated strings (hash() and xxhash64() only through " +
+      "spark.sql.legacy.collationAwareHashFunctions); section 2 is the order and equality " +
+      "used by =, GROUP BY, DISTINCT, joins and ORDER BY. A change here can change " +
+      "user-visible results. Not a promise that they stay fixed. -->"
 
   /** A single golden cell: a collation name and an input string. */
   private[sql] case class GoldenCell(collation: String, input: String)
@@ -236,7 +241,7 @@ object ICUCollationSortKeyGoldenSuite {
     (Seq(GOLDEN_DISCLAIMER, "", icuVersionLine, "",
       "## 1. Sort keys", "",
       "| collation | input | code points | sort key (hex) |", "|---|---|---|---|") ++ keyRows ++
-      Seq("", "## 2. Comparator order (ORDER BY)", "",
+      Seq("", "## 2. Collation order and equality", "",
         "| collation | order |", "|---|---|") ++ orderRows).mkString("", "\n", "\n")
   }
 }

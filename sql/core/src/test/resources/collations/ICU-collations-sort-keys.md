@@ -1,4 +1,4 @@
-<!-- Review trigger for ICU upgrades. Section 1 bytes feed hash(), xxhash64() and sketch aggregates on collated strings; section 2 is the ORDER BY order. A change here changes user-visible values. Not a promise that they stay fixed. -->
+<!-- Review trigger for ICU upgrades. Section 1 bytes feed approx_count_distinct() and the sketch aggregates on collated strings (hash() and xxhash64() only through spark.sql.legacy.collationAwareHashFunctions); section 2 is the order and equality used by =, GROUP BY, DISTINCT, joins and ORDER BY. A change here can change user-visible results. Not a promise that they stay fixed. -->
 
 ICU 78.3
 
@@ -72,7 +72,7 @@ ICU 78.3
 | hi | ढ | U+0922 | 28 62 01 05 01 05 00 |
 | ko | 郎 | U+90CE | a4 95 0e 01 05 01 05 00 |
 
-## 2. Comparator order (ORDER BY)
+## 2. Collation order and equality
 
 | collation | order |
 |---|---|
