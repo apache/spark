@@ -405,18 +405,31 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
     getRawType(attr.metadata).map { dt =>
-      if (SQLConf.get.charVarcharStandardSemantics) {
-        // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
-        processStringForCharVarchar(
-          attr,
-          dt,
-          charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
-          varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK))
-      } else {
-        processStringForCharVarchar(
-          attr, dt, charFuncName = Some(READ_SIDE_PADDING), varcharFuncName = None)
-      }
+      addPaddingForScan(attr, dt, SQLConf.get.charVarcharStandardSemantics)
     }.getOrElse(attr)
+  }
+
+  /**
+   * Returns the read-side normalization of `expr`, a value of the raw type `rawType`, with the
+   * given semantics: the read-side CHAR padding when `standardSemantics` is off, and the
+   * read-side CHAR/VARCHAR checks when it is on. Unlike [[addPaddingForScan]] it does not read
+   * the session configs, so a scan can apply it at execution time.
+   */
+  private[sql] def addPaddingForScan(
+      expr: Expression,
+      rawType: DataType,
+      standardSemantics: Boolean): Expression = {
+    if (standardSemantics) {
+      // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
+      processStringForCharVarchar(
+        expr,
+        rawType,
+        charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
+        varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK))
+    } else {
+      processStringForCharVarchar(
+        expr, rawType, charFuncName = Some(READ_SIDE_PADDING), varcharFuncName = None)
+    }
   }
 
   /**
