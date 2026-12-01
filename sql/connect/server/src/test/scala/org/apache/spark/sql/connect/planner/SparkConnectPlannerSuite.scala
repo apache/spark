@@ -32,7 +32,7 @@ import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, Unres
 import org.apache.spark.sql.{AnalysisException, IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, PythonUDF, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, PythonUDF, PythonUDTF, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.catalyst.streaming.{Unassigned, UserProvided}
@@ -1636,6 +1636,116 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
         assert(evalTypes === Seq(PythonEvalType.SQL_BATCHED_UDF))
       } finally {
         spark.sessionState.catalog.dropTempFunction("f", ignoreIfNotExists = true)
+      }
+    }
+  }
+
+  // The same check for Arrow-optimized Python UDTFs.
+
+  private def pythonUdtf(evalType: Int): proto.CommonInlineUserDefinedTableFunction =
+    proto.CommonInlineUserDefinedTableFunction
+      .newBuilder()
+      .setFunctionName("t")
+      .setPythonUdtf(
+        proto.PythonUDTF
+          .newBuilder()
+          .setEvalType(evalType)
+          .setReturnType(DataTypeProtoConverter.toConnectProtoType(
+            StructType(Seq(StructField("i", IntegerType)))))
+          .setPythonVer(IntegratedUDFTestUtils.pythonVer))
+      .addArguments(proto.Expression.newBuilder().setLiteral(toLiteralProto(1)))
+      .build()
+
+  private def udtfEvalTypes(plan: LogicalPlan): Seq[Int] =
+    plan.flatMap(_.expressions.flatMap(_.collect { case udtf: PythonUDTF => udtf.evalType }))
+
+  private def plannedUdtfEvalType(evalType: Int, sessionHolder: SessionHolder): Int = {
+    val relation = proto.Relation
+      .newBuilder()
+      .setCommonInlineUserDefinedTableFunction(pythonUdtf(evalType))
+      .build()
+    val evalTypes = udtfEvalTypes(
+      new SparkConnectPlanner(sessionHolder).transformRelation(relation))
+    assert(evalTypes.size === 1)
+    evalTypes.head
+  }
+
+  test("SPARK-60828: Arrow-optimized Python UDTF falls back without PyArrow") {
+    assume(IntegratedUDFTestUtils.shouldTestPythonUDFs)
+    withPythonModules("pyarrow" -> notInstalled("pyarrow")) { _ =>
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      assert(
+        plannedUdtfEvalType(PythonEvalType.SQL_ARROW_TABLE_UDF, sessionHolder) ===
+          PythonEvalType.SQL_TABLE_UDF)
+    }
+  }
+
+  test("SPARK-60828: other Python UDTFs are left alone without PyArrow") {
+    assume(IntegratedUDFTestUtils.shouldTestPythonUDFs)
+    withPythonModules("pyarrow" -> notInstalled("pyarrow")) { _ =>
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      Seq(PythonEvalType.SQL_TABLE_UDF, PythonEvalType.SQL_ARROW_UDTF).foreach { evalType =>
+        assert(plannedUdtfEvalType(evalType, sessionHolder) === evalType)
+      }
+    }
+  }
+
+  test("SPARK-60828: Arrow-optimized Python UDTF falls back without pandas in legacy mode") {
+    assume(IntegratedUDFTestUtils.shouldTestPandasUDFs)
+    withPythonModules("pandas" -> notInstalled("pandas")) { _ =>
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      assert(
+        plannedUdtfEvalType(PythonEvalType.SQL_ARROW_TABLE_UDF, sessionHolder) ===
+          PythonEvalType.SQL_ARROW_TABLE_UDF)
+      // The legacy conversion for Python UDFs does not apply to UDTFs.
+      withSQLConf(SQLConf.PYTHON_UDF_LEGACY_PANDAS_CONVERSION_ENABLED.key -> "true") {
+        assert(
+          plannedUdtfEvalType(PythonEvalType.SQL_ARROW_TABLE_UDF, sessionHolder) ===
+            PythonEvalType.SQL_ARROW_TABLE_UDF)
+      }
+      withSQLConf(SQLConf.PYTHON_TABLE_UDF_LEGACY_PANDAS_CONVERSION_ENABLED.key -> "true") {
+        assert(
+          plannedUdtfEvalType(PythonEvalType.SQL_ARROW_TABLE_UDF, sessionHolder) ===
+            PythonEvalType.SQL_TABLE_UDF)
+      }
+    }
+  }
+
+  test("SPARK-60828: Python UDFs and UDTFs share the check of the session") {
+    assume(IntegratedUDFTestUtils.shouldTestPythonUDFs)
+    withPythonModules("pyarrow" -> notInstalled("pyarrow")) { _ =>
+      val logAppender = new LogAppender("Arrow optimization fallback warning")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+        assert(
+          plannedEvalType(PythonEvalType.SQL_ARROW_BATCHED_UDF, sessionHolder) ===
+            PythonEvalType.SQL_BATCHED_UDF)
+        assert(
+          plannedUdtfEvalType(PythonEvalType.SQL_ARROW_TABLE_UDF, sessionHolder) ===
+            PythonEvalType.SQL_TABLE_UDF)
+        assert(sessionHolder.arrowOptimizationChecks.size === 1)
+      }
+      val warnings = logAppender.loggingEvents
+        .map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("Arrow optimization failed to enable"))
+      assert(warnings.size === 1)
+    }
+  }
+
+  test("SPARK-60828: registered Arrow-optimized Python UDTF falls back without PyArrow") {
+    assume(IntegratedUDFTestUtils.shouldTestPythonUDFs)
+    withPythonModules("pyarrow" -> notInstalled("pyarrow")) { _ =>
+      try {
+        transform(
+          proto.Command
+            .newBuilder()
+            .setRegisterTableFunction(pythonUdtf(PythonEvalType.SQL_ARROW_TABLE_UDF))
+            .build())
+        assert(
+          udtfEvalTypes(spark.sql("SELECT * FROM t(1)").queryExecution.analyzed) ===
+            Seq(PythonEvalType.SQL_TABLE_UDF))
+      } finally {
+        spark.sessionState.catalog.dropTempFunction("t", ignoreIfNotExists = true)
       }
     }
   }

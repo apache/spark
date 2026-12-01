@@ -26,10 +26,11 @@ import org.apache.spark.api.python.{PythonFunction, PythonWorkerUtils, SpecialLe
 import org.apache.spark.internal.LogKeys.{PYTHON_EXEC, REASON}
 
 /**
- * Checks in the Python of `func`, launched the way the Python UDF runners launch it, whether it
- * can run Arrow-optimized Python UDFs: whether it has PyArrow at the version PySpark requires,
- * and pandas too if `requirePandas`, which the legacy pandas conversion needs. A Python client
- * runs the same check before it creates such a UDF, see `_create_py_udf` in `pyspark.sql.udf`.
+ * Checks in the Python of `func`, launched the way the Python UDF and UDTF runners launch it,
+ * whether it can run Arrow-optimized Python UDFs and UDTFs: whether it has PyArrow at the version
+ * PySpark requires, and pandas too if `requirePandas`, which the legacy pandas conversion needs.
+ * A Python client runs the same check before it creates such a function, see `_create_py_udf`
+ * in `pyspark.sql.udf` and `_create_py_udtf` in `pyspark.sql.udtf`.
  *
  * `runInPython` returns whether it can, and logs why not when it cannot. It throws if the check
  * cannot run.
@@ -47,13 +48,14 @@ class ArrowOptimizationCheckRunner(func: PythonFunction, requirePandas: Boolean)
     dataIn.readInt() match {
       case SpecialLengths.PYTHON_EXCEPTION_THROWN =>
         val msg = PythonWorkerUtils.readUTF(dataIn)
-        throw new SparkException(
-          s"Failed to check whether ${func.pythonExec} can run Arrow-optimized Python UDFs: $msg")
+        throw new SparkException(s"Failed to check whether ${func.pythonExec} can run " +
+          s"Arrow-optimized Python UDFs and UDTFs: $msg")
       case 0 =>
         val reason = PythonWorkerUtils.readUTF(dataIn)
         logWarning(log"Arrow optimization failed to enable because the Python that runs Python " +
-          log"UDFs, ${MDC(PYTHON_EXEC, func.pythonExec)}, does not have the required packages " +
-          log"installed. Falling back to non-Arrow-optimized UDFs. ${MDC(REASON, reason)}")
+          log"UDFs and UDTFs, ${MDC(PYTHON_EXEC, func.pythonExec)}, does not have the required " +
+          log"packages installed. Falling back to non-Arrow-optimized UDFs and UDTFs. " +
+          log"${MDC(REASON, reason)}")
         false
       case 1 => true
       case other =>

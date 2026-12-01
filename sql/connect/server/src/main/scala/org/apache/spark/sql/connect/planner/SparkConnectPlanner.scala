@@ -2396,32 +2396,39 @@ class SparkConnectPlanner(
   }
 
   /**
-   * Falls back to a regular Python UDF when the Python that runs an Arrow-optimized one cannot
-   * run it, as a Python client does before it creates the UDF, see `_create_py_udf` in
-   * `pyspark.sql.udf`. A Spark Connect client checks its own Python rather than the one that runs
-   * the UDF, so the server checks again. It checks once per session for each Python executable,
-   * environment and pandas requirement, and keeps the UDF Arrow-optimized if the check cannot
-   * run.
+   * Falls back to a regular Python UDF or UDTF when the Python that runs an Arrow-optimized one
+   * cannot run it, as a Python client does before it creates the function, see `_create_py_udf`
+   * in `pyspark.sql.udf` and `_create_py_udtf` in `pyspark.sql.udtf`. A Spark Connect client
+   * checks its own Python rather than the one that runs the function, so the server checks again.
+   * It checks once per session for each Python executable, environment and pandas requirement,
+   * and keeps the function Arrow-optimized if the check cannot run.
    */
   private def correctPythonEvalType(evalType: Int, function: SimplePythonFunction): Int = {
-    if (evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF) {
-      val conf = session.sessionState.conf
-      // The executable and environment that the Python UDF runners launch workers with.
-      val pythonExec = conf.pysparkWorkerPythonExecutable.getOrElse(function.pythonExec)
-      // Arrow-optimized Python UDFs need pandas only with the legacy pandas conversion.
-      val requirePandas = conf.legacyPandasConversionUDF
-      // An invalid environment fails the worker launch with the reason, so it is left to that.
-      val canRunArrow = Try(PythonWorkerEnvironment.mergeValidated(function.envVars, conf))
-        .map(_.asScala.toMap)
-        .toOption
-        .forall { envVars =>
-          sessionHolder.arrowOptimizationChecks.computeIfAbsent(
-            (pythonExec, envVars, requirePandas),
-            _ => canRunArrowOptimization(pythonExec, function, requirePandas))
-        }
-      if (canRunArrow) evalType else PythonEvalType.SQL_BATCHED_UDF
-    } else {
-      evalType
+    val conf = session.sessionState.conf
+    // The regular eval type, and whether the Arrow-optimized one needs pandas, which it does only
+    // with the legacy pandas conversion.
+    val fallback = evalType match {
+      case PythonEvalType.SQL_ARROW_BATCHED_UDF =>
+        Some((PythonEvalType.SQL_BATCHED_UDF, conf.legacyPandasConversionUDF))
+      case PythonEvalType.SQL_ARROW_TABLE_UDF =>
+        Some((PythonEvalType.SQL_TABLE_UDF, conf.legacyPandasConversion))
+      case _ => None
+    }
+    fallback match {
+      case Some((regularEvalType, requirePandas)) =>
+        // The executable and environment that the Python UDF and UDTF runners launch workers with.
+        val pythonExec = conf.pysparkWorkerPythonExecutable.getOrElse(function.pythonExec)
+        // An invalid environment fails the worker launch with the reason, so it is left to that.
+        val canRunArrow = Try(PythonWorkerEnvironment.mergeValidated(function.envVars, conf))
+          .map(_.asScala.toMap)
+          .toOption
+          .forall { envVars =>
+            sessionHolder.arrowOptimizationChecks.computeIfAbsent(
+              (pythonExec, envVars, requirePandas),
+              _ => canRunArrowOptimization(pythonExec, function, requirePandas))
+          }
+        if (canRunArrow) evalType else regularEvalType
+      case None => evalType
     }
   }
 
@@ -2441,8 +2448,8 @@ class SparkConnectPlanner(
     } catch {
       case NonFatal(e) =>
         logWarning(
-          log"Failed to check whether the server-side Python can run Arrow-optimized UDFs, so " +
-            log"they stay Arrow-optimized. (session ${MDC(SESSION_ID, sessionId)}, " +
+          log"Failed to check whether the server-side Python can run Arrow-optimized UDFs and " +
+            log"UDTFs, so they stay Arrow-optimized. (session ${MDC(SESSION_ID, sessionId)}, " +
             log"Python ${MDC(PYTHON_EXEC, pythonExec)})",
           e)
         true
@@ -3531,11 +3538,12 @@ class SparkConnectPlanner(
       None
     }
 
+    val function = transformPythonTableFunction(udtf)
     UserDefinedPythonTableFunction(
       name = fun.getFunctionName,
-      func = transformPythonTableFunction(udtf),
+      func = function,
       returnType = returnType,
-      pythonEvalType = udtf.getEvalType,
+      pythonEvalType = correctPythonEvalType(udtf.getEvalType, function),
       udfDeterministic = fun.getDeterministic)
   }
 

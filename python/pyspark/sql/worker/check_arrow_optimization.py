@@ -28,12 +28,13 @@ from pyspark.worker_util import get_sock_file_to_executor
 
 def _main(infile: IO, outfile: IO) -> None:
     """
-    Main method for checking whether this Python can run Arrow-optimized Python UDFs.
+    Main method for checking whether this Python can run Arrow-optimized Python UDFs and UDTFs.
 
     This process is invoked from `ArrowOptimizationCheckRunner.runInPython`, which a Spark
-    Connect server runs before it plans an Arrow-optimized Python UDF. A Python client runs the
-    same check on its own Python before it creates such a UDF, see `_create_py_udf` in
-    `pyspark.sql.udf`, but a Spark Connect client's Python is not the one that runs the UDF.
+    Connect server runs before it plans an Arrow-optimized Python UDF or UDTF. A Python client
+    runs the same check on its own Python before it creates such a function, see `_create_py_udf`
+    in `pyspark.sql.udf` and `_create_py_udtf` in `pyspark.sql.udtf`, but a Spark Connect
+    client's Python is not the one that runs the function.
 
     It writes 1 if PyArrow, and pandas too if the JVM asks for it, are installed at the versions
     PySpark requires. Otherwise it writes 0 and the reason. Any other failure is raised.
