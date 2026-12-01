@@ -253,9 +253,12 @@ class ModuleDefinitionsTests(unittest.TestCase):
 
     def test_scala_changes_do_not_select_lint_python_module(self):
         changed_modules = determine_modules_for_files(
-            ["core/src/main/scala/org/apache/spark/SparkContext.scala"]
+            ["sql/core/src/main/scala/org/apache/spark/sql/classic/Dataset.scala"]
         )
+        modules_to_test = determine_modules_to_test(changed_modules)
         self.assertNotIn(modules.lint_python, changed_modules)
+        self.assertNotIn(modules.lint_python, modules_to_test)
+        self.assertNotIn(modules.root, modules_to_test)
 
     def test_test_infrastructure_python_files_select_build(self):
         for filename in (
