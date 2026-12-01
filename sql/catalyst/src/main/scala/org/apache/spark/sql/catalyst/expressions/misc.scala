@@ -360,14 +360,10 @@ case class Uuid(randomSeed: Option[Long] = None) extends LeafExpression with Non
        019535d9-3df7-72b2-b68a-040d375a4171
   """,
   note = """
-    The function is non-deterministic. Values that one uuidv7() call generates within one
-    partition increase strictly, as UUIDs and as strings, even when the clock stalls or moves
-    back; values from different partitions, tasks, or executors have no guaranteed order, and an
-    operation such as coalesce that reads several partitions in one task does not keep its output
-    in order. Because each value embeds the wall-clock timestamp at generation time, a retried
-    task, a recomputed stage or cache block, a range-partitioning sample, or a reused DataFrame
-    branch generates new values; materialize results (for example with a write, checkpoint, or
-    localCheckpoint) before sorting, shuffling, or reusing them.
+    The function is non-deterministic. Generated UUIDs are time-ordered and monotonically
+    increasing within each partition, with no global ordering guarantee across partitions.
+    Because each value embeds the wall-clock timestamp at generation time, re-evaluating the
+    expression may produce different values; materialize results before reusing them.
   """,
   since = "4.5.0",
   group = "misc_funcs")

@@ -15313,18 +15313,11 @@ def uuidv7() -> Column:
 
     Notes
     -----
-    The function is non-deterministic. Values that one ``uuidv7()`` call generates within
-    one partition increase strictly, as UUIDs and as strings, even when the clock stalls or
-    moves back; values from different partitions, tasks, or executors have no guaranteed
-    order, and an operation such as ``coalesce`` that reads several partitions in one task
-    does not keep its output in order.
-
-    Because each value embeds the wall-clock timestamp at generation time, a retried task,
-    a recomputed stage or cache block, a range-partitioning sample, or a reused DataFrame
-    branch generates new values. Materialize results (for example with a write,
-    ``checkpoint``, or ``localCheckpoint``) before sorting, shuffling, or reusing them.
-    Using one ``uuidv7()`` ``Column`` object in several places of a query does not
-    guarantee identical values; select it once and reference that column.
+    The function is non-deterministic. Generated UUIDs are time-ordered and monotonically
+    increasing within each partition, with no global ordering guarantee across partitions.
+    Because each value embeds the wall-clock timestamp at generation time, re-evaluating the
+    expression may produce different values; materialize results before reusing them. Call
+    ``uuidv7()`` separately for each column or DataFrame that needs independent IDs.
 
     Returns
     -------
