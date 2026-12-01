@@ -371,7 +371,8 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
       }
     }
 
-    test(s"a split that a runtime filter prunes is read with no bloom filter (AQE $adaptive)") {
+    test(s"a split that a runtime filter prunes reads nothing and builds no bloom filter " +
+        s"(AQE $adaptive)") {
       // The filter on `id` holds a scalar subquery, of the id 9, so it reaches the scan of `fact`
       // as a runtime filter. The test catalog prunes the splits of buckets 0 and 2 by it, and the
       // scan pads their places with empty splits. An empty split computes no aggregate partition
@@ -404,6 +405,11 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
           val skipped = storageFilterScans(measured.queryExecution.executedPlan)
             .map(_.metrics("numSkippedSplits").value)
           assert(skipped == Seq(0L), s"no split is skipped by its bloom filter: $skipped")
+          // The aggregate reads the rows of `dim` in buckets 1 and 3 only, the ids 1, 5, 9 and 3.
+          val dimRows = storageFilterScans(measured.queryExecution.executedPlan)
+            .flatMap(s => collect(s.bloomFilterAggregate.get) { case d: BatchScanExec => d })
+            .map(_.metrics("numOutputRows").value)
+          assert(dimRows == Seq(4L), s"the rows the aggregate reads of `dim`: $dimRows")
         }
       }
     }
