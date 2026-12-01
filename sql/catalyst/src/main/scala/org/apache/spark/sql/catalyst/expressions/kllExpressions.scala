@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLExpr, toSQLId, toSQL
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData}
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AbstractDataType, ArrayType, BinaryType, DataType, DoubleType, FloatType, LongType, StringType, TypeCollection}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -399,8 +400,14 @@ abstract class KllSketchMergeBase
   """,
   group = "sketch_funcs",
   since = "4.1.0")
-case class KllSketchGetQuantileBigint(left: Expression, right: Expression)
+case class KllSketchGetQuantileBigint(
+    left: Expression,
+    right: Expression,
+    failOnEmptySketch: Boolean)
     extends KllSketchGetQuantileBase {
+  def this(left: Expression, right: Expression) =
+    this(left, right, SQLConf.get.legacyKllSketchGetQuantileFailOnEmptySketch)
+
   override def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Expression =
     copy(left = newLeft, right = newRight)
   override def prettyName: String = "kll_sketch_get_quantile_bigint"
@@ -408,13 +415,17 @@ case class KllSketchGetQuantileBigint(left: Expression, right: Expression)
   override def kllSketchGetQuantile(memory: Memory, rank: Double): Any = {
     withQuantileErrorHandling(rank) {
       val sketch = KllLongsSketch.wrap(memory)
-      if (sketch.isEmpty) emptySketchResult(Array(rank)) else sketch.getQuantile(rank)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(Array(rank))
+      } else {
+        sketch.getQuantile(rank)
+      }
     }
   }
   override def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any] = {
     withQuantileErrorHandling(if (ranks.length > 0) ranks(0) else 0.0) {
       val sketch = KllLongsSketch.wrap(memory)
-      if (sketch.isEmpty) {
+      if (!failOnEmptySketch && sketch.isEmpty) {
         emptySketchResult(ranks)
       } else {
         sketch.getQuantiles(ranks).map(_.asInstanceOf[Any])
@@ -450,8 +461,14 @@ case class KllSketchGetQuantileBigint(left: Expression, right: Expression)
   """,
   group = "sketch_funcs",
   since = "4.1.0")
-case class KllSketchGetQuantileFloat(left: Expression, right: Expression)
+case class KllSketchGetQuantileFloat(
+    left: Expression,
+    right: Expression,
+    failOnEmptySketch: Boolean)
     extends KllSketchGetQuantileBase {
+  def this(left: Expression, right: Expression) =
+    this(left, right, SQLConf.get.legacyKllSketchGetQuantileFailOnEmptySketch)
+
   override def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Expression =
     copy(left = newLeft, right = newRight)
   override def prettyName: String = "kll_sketch_get_quantile_float"
@@ -459,13 +476,17 @@ case class KllSketchGetQuantileFloat(left: Expression, right: Expression)
   override def kllSketchGetQuantile(memory: Memory, rank: Double): Any = {
     withQuantileErrorHandling(rank) {
       val sketch = KllFloatsSketch.wrap(memory)
-      if (sketch.isEmpty) emptySketchResult(Array(rank)) else sketch.getQuantile(rank)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(Array(rank))
+      } else {
+        sketch.getQuantile(rank)
+      }
     }
   }
   override def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any] = {
     withQuantileErrorHandling(if (ranks.length > 0) ranks(0) else 0.0) {
       val sketch = KllFloatsSketch.wrap(memory)
-      if (sketch.isEmpty) {
+      if (!failOnEmptySketch && sketch.isEmpty) {
         emptySketchResult(ranks)
       } else {
         sketch.getQuantiles(ranks).map(_.asInstanceOf[Any])
@@ -501,8 +522,14 @@ case class KllSketchGetQuantileFloat(left: Expression, right: Expression)
   """,
   group = "sketch_funcs",
   since = "4.1.0")
-case class KllSketchGetQuantileDouble(left: Expression, right: Expression)
+case class KllSketchGetQuantileDouble(
+    left: Expression,
+    right: Expression,
+    failOnEmptySketch: Boolean)
     extends KllSketchGetQuantileBase {
+  def this(left: Expression, right: Expression) =
+    this(left, right, SQLConf.get.legacyKllSketchGetQuantileFailOnEmptySketch)
+
   override def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Expression =
     copy(left = newLeft, right = newRight)
   override def prettyName: String = "kll_sketch_get_quantile_double"
@@ -510,13 +537,17 @@ case class KllSketchGetQuantileDouble(left: Expression, right: Expression)
   override def kllSketchGetQuantile(memory: Memory, rank: Double): Any = {
     withQuantileErrorHandling(rank) {
       val sketch = KllDoublesSketch.wrap(memory)
-      if (sketch.isEmpty) emptySketchResult(Array(rank)) else sketch.getQuantile(rank)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(Array(rank))
+      } else {
+        sketch.getQuantile(rank)
+      }
     }
   }
   override def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any] = {
     withQuantileErrorHandling(if (ranks.length > 0) ranks(0) else 0.0) {
       val sketch = KllDoublesSketch.wrap(memory)
-      if (sketch.isEmpty) {
+      if (!failOnEmptySketch && sketch.isEmpty) {
         emptySketchResult(ranks)
       } else {
         sketch.getQuantiles(ranks).map(_.asInstanceOf[Any])
@@ -535,12 +566,14 @@ abstract class KllSketchGetQuantileBase
     extends BinaryExpression
         with CodegenFallback
         with ImplicitCastInputTypes {
+  protected def failOnEmptySketch: Boolean
+
   /**
    * This method accepts a KLL quantiles Memory segment, wraps it with the corresponding
    * Kll*Sketch.wrap method, and then calls getQuantile on the result.
    * @param memory The input KLL quantiles sketch buffer to extract the quantile from
    * @param rank The input rank to use to compute the quantile
-   * @return The result quantile, or null if the sketch is empty
+   * @return The result quantile, or null for an empty sketch under the default policy
    */
   protected def kllSketchGetQuantile(memory: Memory, rank: Double): Any
 
@@ -549,7 +582,7 @@ abstract class KllSketchGetQuantileBase
    * Kll*Sketch.wrap method, and then calls getQuantiles on the result (batch API).
    * @param memory The input KLL quantiles sketch buffer to extract the quantiles from
    * @param ranks The input ranks array to use to compute the quantiles
-   * @return The result quantiles as an array, or null if the sketch is empty
+   * @return The result quantiles as an array, or null for an empty sketch under the default policy
    */
   protected def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any]
 
@@ -604,8 +637,8 @@ abstract class KllSketchGetQuantileBase
   }
 
   override def nullIntolerant: Boolean = true
-  // The result for an empty sketch is NULL, so it can be NULL even if the inputs are not.
-  override def nullable: Boolean = true
+  // The default policy returns NULL for an empty sketch even when both inputs are non-NULL.
+  override def nullable: Boolean = !failOnEmptySketch || super.nullable
   override def inputTypes: Seq[AbstractDataType] =
     Seq(
       BinaryType,
@@ -762,9 +795,9 @@ case class KllSketchGetRankDouble(left: Expression, right: Expression)
  *
  * TODO: On a valid empty sketch, these rank getters still fail with KLL_INVALID_INPUT_SKETCH_BUFFER
  * for scalar or nonempty-array requests; a typed empty quantile array returns an empty array.
- * The quantile getters (see KllSketchGetQuantileBase.emptySketchResult) return NULL for an empty
- * sketch. The rank getters' behavior is deliberately left unchanged for now, because their result
- * for an empty sketch has not been decided.
+ * By default, the quantile getters return NULL for an empty sketch (see
+ * KllSketchGetQuantileBase.emptySketchResult). The rank getters' behavior is deliberately left
+ * unchanged for now, because their result for an empty sketch has not been decided.
  */
 abstract class KllSketchGetRankBase
     extends BinaryExpression

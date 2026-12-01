@@ -26,11 +26,16 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
 - Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
-  and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs. A query using a
-  checkpoint created before Spark 4.3 can fail to restart with
-  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` if a previously non-nullable result is used as a state
-  key. To recover, use a new checkpoint location, or set
-  `spark.sql.streaming.stateStore.stateSchemaCheck` to `false` to bypass the schema check.
+  and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs by default. A query
+  can fail to restart if its checkpoint records a previously non-nullable result in its state,
+  as can happen with checkpoints created before Spark 4.3. The query can report
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` for a state key, such as a grouping key, or
+  `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` for a state value, such as an input column retained
+  by a stream-stream join. To restore the previous nullability and the error when a getter
+  evaluates an empty sketch, set `spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch` to
+  `true` before analyzing the query on each restart. You can also use a new checkpoint location
+  to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
+  to bypass these schema compatibility errors for the query.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
