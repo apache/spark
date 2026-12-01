@@ -2777,23 +2777,28 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       ("""{"uri": null}""", "CAST_TO_FILE_TYPE.NULL_URI", Map("sourceType" -> "\"VARIANT\"")),
       ("""{"uri": "a", "URI": "b"}""", "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
         Map("sourceType" -> "\"VARIANT\"", "fieldName" -> "`uri`")))
-    for ((json, condition, parameters) <- invalid) {
-      checkEvaluation(tryVariantGet(json, "$", FileType()), null)
-      checkErrorInExpression[SparkRuntimeException](
-        variantGet(json, "$", FileType()), condition, parameters)
-      checkError(
-        exception = intercept[SparkRuntimeException](
-          evalInUtc(variantGet(json, "$", FileType()))),
-        condition = condition,
-        sqlState = "22023",
-        parameters = parameters)
-    }
-
     def checkFile(value: Any): InternalRow = {
       assert(value != null)
       val row = value.asInstanceOf[InternalRow]
       assert(row.getUTF8String(FileType.URI_INDEX).toString == "a")
       row
+    }
+    // Keys match the FILE fields case-insensitively, whatever spark.sql.caseSensitive says.
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        for ((json, condition, parameters) <- invalid) {
+          checkEvaluation(tryVariantGet(json, "$", FileType()), null)
+          checkErrorInExpression[SparkRuntimeException](
+            variantGet(json, "$", FileType()), condition, parameters)
+          checkError(
+            exception = intercept[SparkRuntimeException](
+              evalInUtc(variantGet(json, "$", FileType()))),
+            condition = condition,
+            sqlState = "22023",
+            parameters = parameters)
+        }
+        checkFile(evalInUtc(variantGet("""{"URI": "a"}""", "$", FileType())))
+      }
     }
     checkFile(evalInUtc(variantGet("""{"uri": "a"}""", "$", FileType())))
     checkFile(evalInUtc(tryVariantGet("""{"uri": "a"}""", "$", FileType())))

@@ -153,7 +153,8 @@ object Cast extends QueryErrorsBase {
     case (BooleanType, _: NumericType) => true
     case (TimestampType, _: NumericType) => true
 
-    case (VariantType, _) => variant.VariantGet.checkDataType(to, allowFileType = true)
+    case (VariantType, _) =>
+      !variantFileInNotNullSlot(to) && variant.VariantGet.checkDataType(to, allowFileType = true)
     // Structs and Maps can't be cast to Variants since the Variant spec does not yet contain
     // lossless equivalents for these types. The `to_variant_object` expression can be used instead
     // to convert data of these types to Variant Objects.
@@ -179,7 +180,8 @@ object Cast extends QueryErrorsBase {
 
     // non-null variants can generate nulls even in ANSI mode
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-      canAnsiCast(fromKey, toKey) && canAnsiCast(fromValue, toValue) &&
+      !castsToFile(fromKey, toKey) &&
+        canAnsiCast(fromKey, toKey) && canAnsiCast(fromValue, toValue) &&
         resolvableNullability(fn || (fromValue == VariantType), tn)
 
     // non-null variants can generate nulls even in ANSI mode
@@ -221,7 +223,8 @@ object Cast extends QueryErrorsBase {
 
   // Under TRY, a struct without a uri casts to a NULL FILE, so a FILE cast from a struct cannot
   // fill a slot that is not nullable, at any depth. `forceNullable` does not say so, as the other
-  // modes fail on such a struct instead of returning NULL.
+  // modes fail on such a struct instead of returning NULL. A map key cannot be a FILE in any
+  // mode, see `castsToFile`.
   private def tryCastPutsFileInNotNullSlot(from: DataType, to: DataType): Boolean = {
     def structToFile(from: DataType, to: DataType): Boolean =
       from.isInstanceOf[StructType] && to.isInstanceOf[FileType]
@@ -229,9 +232,8 @@ object Cast extends QueryErrorsBase {
       case (ArrayType(fromType, _), ArrayType(toType, toNull)) =>
         (!toNull && structToFile(fromType, toType)) ||
           tryCastPutsFileInNotNullSlot(fromType, toType)
-      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, toNull)) =>
-        structToFile(fromKey, toKey) || (!toNull && structToFile(fromValue, toValue)) ||
-          tryCastPutsFileInNotNullSlot(fromKey, toKey) ||
+      case (MapType(_, fromValue, _), MapType(_, toValue, toNull)) =>
+        (!toNull && structToFile(fromValue, toValue)) ||
           tryCastPutsFileInNotNullSlot(fromValue, toValue)
       case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
         fromFields.zip(toFields).exists { case (fromField, toField) =>
@@ -242,13 +244,47 @@ object Cast extends QueryErrorsBase {
     }
   }
 
+  // A cast from a VARIANT leaves a missing key as NULL in every mode, and under TRY also an
+  // invalid FILE object, so it cannot fill a FILE slot that is not nullable, at any depth.
+  private def variantFileInNotNullSlot(to: DataType): Boolean = to match {
+    case ArrayType(elementType, containsNull) =>
+      (!containsNull && elementType.isInstanceOf[FileType]) ||
+        variantFileInNotNullSlot(elementType)
+    case MapType(keyType, valueType, valueContainsNull) =>
+      (!valueContainsNull && valueType.isInstanceOf[FileType]) ||
+        variantFileInNotNullSlot(keyType) || variantFileInNotNullSlot(valueType)
+    case StructType(fields) =>
+      fields.exists { field =>
+        (!field.nullable && field.dataType.isInstanceOf[FileType]) ||
+          variantFileInNotNullSlot(field.dataType)
+      }
+    case _ => false
+  }
+
+  // Whether the cast turns a value that is not a FILE into a FILE, at any depth. A map key cannot
+  // be a FILE, so a cast does not build a map with such keys, as the map constructors do not; a
+  // map that already has FILE keys still casts.
+  private def castsToFile(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: FileType, _) => false
+    case (_, _: FileType) => true
+    case (ArrayType(fromType, _), ArrayType(toType, _)) => castsToFile(fromType, toType)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      castsToFile(fromKey, toKey) || castsToFile(fromValue, toValue)
+    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+      fromFields.zip(toFields).exists { case (fromField, toField) =>
+        castsToFile(fromField.dataType, toField.dataType)
+      }
+    case _ => to.existsRecursively(_.isInstanceOf[FileType])
+  }
+
   private def canTryCastInternal(from: DataType, to: DataType): Boolean = (from, to) match {
     case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
       canCast(fromType, toType) &&
         resolvableNullability(fn || forceNullable(fromType, toType), tn)
 
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-      canCast(fromKey, toKey) &&
+      !castsToFile(fromKey, toKey) &&
+        canCast(fromKey, toKey) &&
         (!forceNullable(fromKey, toKey)) &&
         canCast(fromValue, toValue) &&
         resolvableNullability(fn || forceNullable(fromValue, toValue), tn)
@@ -370,7 +406,8 @@ object Cast extends QueryErrorsBase {
     case (TimestampType, _: NumericType) => true
     case (_: NumericType, _: NumericType) => true
 
-    case (VariantType, _) => variant.VariantGet.checkDataType(to, allowFileType = true)
+    case (VariantType, _) =>
+      !variantFileInNotNullSlot(to) && variant.VariantGet.checkDataType(to, allowFileType = true)
     // Structs and Maps can't be cast to Variants since the Variant spec does not yet contain
     // lossless equivalents for these types. The `to_variant_object` expression can be used instead
     // to convert data of these types to Variant Objects.
@@ -395,7 +432,8 @@ object Cast extends QueryErrorsBase {
         resolvableNullability(fn || forceNullable(fromType, toType), tn)
 
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-      canCast(fromKey, toKey) &&
+      !castsToFile(fromKey, toKey) &&
+        canCast(fromKey, toKey) &&
         (!forceNullable(fromKey, toKey)) &&
         canCast(fromValue, toValue) &&
         resolvableNullability(fn || forceNullable(fromValue, toValue), tn)
@@ -711,11 +749,13 @@ object Cast extends QueryErrorsBase {
   }
 
   // Whether the source type has a FLOAT or DOUBLE and the target type a STRING or VARIANT in it,
-  // so that the cast may keep the sign of a zero, e.g. -0.0 as '-0.0'. This is conservative: it
-  // does not match the fields of the types.
+  // so that the cast may keep the sign of a zero, e.g. -0.0 as '-0.0'. A FILE counts as holding a
+  // STRING, as its uri, content_type and checksum are. This is conservative: it does not match
+  // the fields of the types.
   private def tellsSignedZeros(from: DataType, to: DataType): Boolean =
     from.existsRecursively(t => t == FloatType || t == DoubleType) &&
-      to.existsRecursively(t => t.isInstanceOf[StringType] || t == VariantType)
+      to.existsRecursively(t =>
+        t.isInstanceOf[StringType] || t == VariantType || t.isInstanceOf[FileType])
 
   // `existsRecursively` does not look inside a UDT, so neither does this.
   private def hasUserDefinedType(dt: DataType): Boolean =

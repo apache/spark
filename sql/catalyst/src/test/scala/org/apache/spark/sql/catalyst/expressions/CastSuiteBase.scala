@@ -3318,6 +3318,78 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("cast struct to FILE: a FLOAT or DOUBLE field makes the cast not total") {
+    def fileStruct(uriType: DataType): StructType =
+      StructType(StructField("uri", uriType) +: FileType.PUBLIC_FIELDS.drop(1))
+    // The uri renders -0.0 and 0.0, which are equal, as different strings.
+    Seq(FloatType, DoubleType).foreach { t =>
+      Seq(
+        fileStruct(t) -> FileType(),
+        ArrayType(fileStruct(t)) -> ArrayType(FileType()),
+        MapType(StringType, fileStruct(t)) -> MapType(StringType, FileType()),
+        new StructType().add("f", fileStruct(t)) -> new StructType().add("f", FileType())
+      ).foreach { case (from, to) =>
+        assert(!Cast.isTotalCast(from, to, evalMode), s"$from -> $to")
+      }
+    }
+    // A struct of STRING and BIGINT fields casts to a FILE without failing only under TRY.
+    assert(Cast.isTotalCast(StructType(FileType.PUBLIC_FIELDS), FileType(), evalMode) ==
+      (evalMode == EvalMode.TRY))
+  }
+
+  test("cast variant to FILE: a FILE in a slot that is not nullable is rejected") {
+    // A missing key, or under TRY an invalid FILE object, gives a NULL FILE, which the slot
+    // cannot hold.
+    val rejected = Seq(
+      new StructType().add("f", FileType(), nullable = false),
+      ArrayType(FileType(), containsNull = false),
+      MapType(StringType, FileType(), valueContainsNull = false),
+      new StructType().add("s", new StructType().add("f", FileType(), nullable = false)),
+      ArrayType(new StructType().add("f", FileType(), nullable = false)))
+    rejected.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isFailure, s"VARIANT -> $to: $result")
+    }
+    val accepted = Seq(
+      new StructType().add("f", FileType()),
+      ArrayType(FileType()),
+      MapType(StringType, FileType()),
+      new StructType().add("s", new StructType().add("a", IntegerType), nullable = false))
+    accepted.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isSuccess, s"VARIANT -> $to: $result")
+    }
+    checkEvaluation(
+      cast(parseVariant("""{"g": 1}"""), new StructType().add("f", FileType())),
+      InternalRow(null))
+  }
+
+  test("cast map to FILE keys: a FILE map key is rejected in every mode") {
+    // A map key cannot be a FILE, so a cast does not build one either.
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    Seq(true, false).foreach { valueContainsNull =>
+      Seq(
+        MapType(struct, IntegerType, valueContainsNull) ->
+          MapType(FileType(), IntegerType, valueContainsNull),
+        MapType(ArrayType(struct), IntegerType, valueContainsNull) ->
+          MapType(ArrayType(FileType()), IntegerType, valueContainsNull),
+        ArrayType(MapType(struct, IntegerType, valueContainsNull)) ->
+          ArrayType(MapType(FileType(), IntegerType, valueContainsNull))
+      ).foreach { case (from, to) =>
+        val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+        assert(result.isFailure, s"$from -> $to: $result")
+      }
+    }
+    // A map that already has FILE keys still casts, as do FILE map values.
+    Seq(
+      MapType(FileType.external, IntegerType) -> MapType(FileType(), IntegerType),
+      MapType(StringType, struct) -> MapType(StringType, FileType())
+    ).foreach { case (from, to) =>
+      val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+      assert(result.isSuccess, s"$from -> $to: $result")
+    }
+  }
+
   test("cast variant to FILE: returns the FILE value") {
     val variant = parseVariant(
       s"""{"uri":"$fileUri","offset":null,"size":5,""" +
@@ -3328,7 +3400,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("cast variant to FILE: case-insensitive field names") {
     val variant = parseVariant(
       s"""{"URI":"$fileUri","Size":5,"Content_Type":"text/plain","CHECKSUM":"v1"}""")
-    checkEvaluation(cast(variant, FileType()), fileRow())
+    // Keys match the FILE fields case-insensitively, whatever spark.sql.caseSensitive says.
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkEvaluation(cast(variant, FileType()), fileRow())
+      }
+    }
   }
 
   test("cast variant to FILE: other keys and inline are ignored") {
@@ -3354,15 +3431,19 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("cast variant to FILE: a field given twice fails with CAST_TO_FILE_TYPE.DUPLICATE_FIELD") {
-    checkErrorInExpression[SparkRuntimeException](
-      cast(parseVariant("""{"uri":"a","URI":"b","size":5}"""), FileType()),
-      "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
-      Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`uri`"))
-    // The error names the FILE field, not the key as the variant spells it.
-    checkErrorInExpression[SparkRuntimeException](
-      cast(parseVariant("""{"uri":"a","SIZE":1,"Size":2}"""), FileType()),
-      "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
-      Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`size`"))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant("""{"uri":"a","URI":"b","size":5}"""), FileType()),
+          "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+          Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`uri`"))
+        // The error names the FILE field, not the key as the variant spells it.
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant("""{"uri":"a","SIZE":1,"Size":2}"""), FileType()),
+          "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+          Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`size`"))
+      }
+    }
   }
 
   test("cast variant to nested FILE") {

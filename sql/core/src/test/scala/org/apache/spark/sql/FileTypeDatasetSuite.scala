@@ -344,11 +344,51 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
         }
       }
       // The FILE is read whole, with its mode, while the other fields of the element are pruned.
-      val plan = sql("SELECT transform(docs, d -> d.f.uri) FROM testcat.docs")
-        .queryExecution.optimizedPlan
-      val scanned = plan.collect { case s: DataSourceV2ScanRelation => s.schema }
-      assert(scanned == Seq(StructType(Seq(StructField("docs",
-        ArrayType(StructType(Seq(StructField("f", FileType.external)))))))), plan)
+      withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+        val plan = sql("SELECT transform(docs, d -> d.f.uri) FROM testcat.docs")
+          .queryExecution.optimizedPlan
+        val scanned = plan.collect { case s: DataSourceV2ScanRelation => s.schema }
+        assert(scanned == Seq(StructType(Seq(StructField("docs",
+          ArrayType(StructType(Seq(StructField("f", FileType.external)))))))), plan)
+      }
+    }
+  }
+
+  test("a TRY cast to FILE that renders a DOUBLE does not infer filters that drop rows") {
+    withTable("t") {
+      // A table rather than a local relation, so that the filters are not folded away.
+      sql("CREATE TABLE t (a DOUBLE, b DOUBLE) USING parquet")
+      sql("INSERT INTO t VALUES (-0.0D, 0.0D)")
+      // a = b holds, and the uri of a renders as '-0.0'; the same cast of b would render '0.0'.
+      checkAnswer(
+        sql("SELECT a, b FROM t WHERE a = b AND TRY_CAST(named_struct('uri', a, 'offset', 1L, " +
+          "'size', 1L, 'content_type', 'c', 'checksum', 'd') AS FILE).uri = '-0.0'"),
+        Row(-0.0D, 0.0D))
+    }
+  }
+
+  test("a cast from VARIANT does not put a FILE into a slot that is not nullable") {
+    Seq(
+      "CAST(parse_json('{\"g\": 1}') AS STRUCT<f: FILE NOT NULL>)",
+      "TRY_CAST(parse_json('{\"f\": {\"size\": 1}}') AS STRUCT<f: FILE NOT NULL>)"
+    ).foreach { expr =>
+      val e = intercept[AnalysisException](sql(s"SELECT $expr").collect())
+      assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e.getMessage)
+    }
+    checkAnswer(sql("SELECT CAST(parse_json('{\"g\": 1}') AS STRUCT<f: FILE>).f"), Row(null))
+  }
+
+  test("a cast does not build a map with FILE keys") {
+    val struct = "named_struct('uri', 'a', 'offset', 1L, 'size', 2L, 'content_type', 'c', " +
+      "'checksum', 'd')"
+    Seq("CAST", "TRY_CAST").foreach { castFn =>
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          val e = intercept[AnalysisException](
+            sql(s"SELECT $castFn(map($struct, 1) AS MAP<FILE, INT>)").collect())
+          assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e.getMessage)
+        }
+      }
     }
   }
 

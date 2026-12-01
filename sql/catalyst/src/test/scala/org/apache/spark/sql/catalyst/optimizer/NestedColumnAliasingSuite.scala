@@ -111,6 +111,21 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     val docsOptimized = Optimize.execute(docsQuery)
     assert(docsOptimized.resolved)
     assert(!docsOptimized.expressions.exists(_.exists(_.isInstanceOf[GetArrayStructFields])))
+
+    // A read of another field of that struct is still pushed into the generator.
+    val docsRelation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+    val nQuery = docsRelation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("n"))
+      .analyze
+    val nOptimized = Optimize.execute(nQuery)
+    val aliases = collectGeneratedAliases(nOptimized)
+    val nExpected = docsRelation
+      .select($"docs".getField("n").as(aliases(0)))
+      .generate(Explode($"${aliases(0)}"), unrequiredChildIndex = Seq(0), outputNames = Seq("d"))
+      .select($"d".as("d.n"))
+      .analyze
+    comparePlans(nOptimized, nExpected)
   }
 
   test("Pushing multiple nested field projection") {
