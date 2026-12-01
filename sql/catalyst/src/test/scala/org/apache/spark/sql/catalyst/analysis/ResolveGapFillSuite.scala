@@ -728,14 +728,13 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
       analyze(unresolved(LocalRelation(AttributeReference("k", keyType)(), $"ts".timestampNTZ))
         .copy(partitionColumns = Seq($"k")))
     }
-    // The message says what to do instead, and doing it works. A GEOMETRY has no cast to STRING,
-    // but st_asbinary converts it to BINARY.
+    // The whole message. A key converted to STRING or BINARY in a select before GAP FILL works. A
+    // GEOMETRY has no cast to STRING, but st_asbinary converts it to BINARY.
     val doubleKey = LocalRelation($"k".double, $"ts".timestampNTZ)
     val e = intercept[AnalysisException](
       analyze(unresolved(doubleKey).copy(partitionColumns = Seq($"k"))))
     assert(e.getMessage == "[UNSUPPORTED_FEATURE.GAP_FILL_PARTITION_KEY_TYPE] The feature is not " +
-      "supported: GAP FILL with PARTITION BY column `k` of type \"DOUBLE\". Convert the column " +
-      "to a supported type, such as STRING or BINARY, in a select before GAP FILL. SQLSTATE: 0A000")
+      "supported: GAP FILL with PARTITION BY column `k` of type \"DOUBLE\". SQLSTATE: 0A000")
     val geometry = LocalRelation(AttributeReference("g", GeometryType(4326))(), $"ts".timestampNTZ)
     Seq(
       doubleKey.select(Cast($"k", StringType).as("k"), $"ts"),
@@ -751,12 +750,11 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
         expectError(plan, "UNSUPPORTED_FEATURE.GAP_FILL_TIMESTAMP_NANOS",
           Map("columnName" -> "`ts`", "columnType" -> toSQLType(timeType)))
       }
-    // The message says what to do instead, and doing it works.
+    // The whole message. A time column cast to TIMESTAMP or TIMESTAMP_NTZ before GAP FILL works.
     val e = intercept[AnalysisException](
       analyze(unresolved(LocalRelation(AttributeReference("ts", TimestampNTZNanosType(9))()))))
     assert(e.getMessage == "[UNSUPPORTED_FEATURE.GAP_FILL_TIMESTAMP_NANOS] The feature is not " +
-      "supported: GAP FILL with time column `ts` of type \"TIMESTAMP_NTZ(9)\". Cast the time " +
-      "column to TIMESTAMP or TIMESTAMP_NTZ before GAP FILL. SQLSTATE: 0A000")
+      "supported: GAP FILL with time column `ts` of type \"TIMESTAMP_NTZ(9)\". SQLSTATE: 0A000")
     Seq(TimestampNTZNanosType(9) -> TimestampNTZType, TimestampLTZNanosType(9) -> TimestampType)
       .foreach { case (nanosType, microsType) =>
         val nanos = LocalRelation(AttributeReference("t", nanosType)())
