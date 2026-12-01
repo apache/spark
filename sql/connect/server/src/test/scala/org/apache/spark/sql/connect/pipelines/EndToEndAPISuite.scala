@@ -80,8 +80,8 @@ class EndToEndAPISuite extends PipelineTest with APITest with SparkConnectServer
 
     val processBuilder = new ProcessBuilder(cliCommand: _*)
     processBuilder.environment().put("PYTHONPATH", pythonPath)
-    // cli.py runs without the spark-pipelines launcher, so pass the server the way
-    // `spark-pipelines --remote` does: spark-submit hands --remote to cli.py as SPARK_REMOTE.
+    // cli.py is started directly, without spark-submit, so set the server as SPARK_REMOTE, which
+    // `spark-pipelines --remote` sets through spark.remote.
     processBuilder.environment().put("SPARK_REMOTE", s"sc://localhost:$serverPort")
     val process = processBuilder.start()
 
