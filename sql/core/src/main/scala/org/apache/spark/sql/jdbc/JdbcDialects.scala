@@ -399,7 +399,7 @@ abstract class JdbcDialect extends Serializable with Logging {
       val timestampFormatter = TimestampFormatter.getFractionFormatter(
         DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
       s"'${timestampFormatter.format(timestampValue)}'"
-    case timestampValue: Instant if SQLConf.get.legacyJdbcSessionZoneTimestampLiteral =>
+    case timestampValue: Instant if JdbcUtils.legacySessionZoneTimestampLiteral =>
       compileInstantInSessionZone(timestampValue)
     case timestampValue: Instant =>
       // JVM-zone wall clock, the zone JDBC drivers use for zoneless values (as with java8API off).
@@ -474,14 +474,19 @@ abstract class JdbcDialect extends Serializable with Logging {
         cannotPushCast(exprDataType, dataType, "the dialect doesn't declare that the database " +
           "converts datetimes to numbers like Spark (JdbcDialect.castsDatetimeToNumericLikeSpark)")
       }
-      val fromWallClock = fromElement match {
-        case _: StringType | DateType | TimestampNTZType => true
+      def isSessionZoned(t: DataType): Boolean =
+        t == TimestampType || t.isInstanceOf[TimestampLTZNanosType]
+      def isWallClock(t: DataType): Boolean = t match {
+        case _: StringType | DateType | TimestampNTZType | _: TimestampNTZNanosType => true
         case _ => false
       }
-      if (fromWallClock && toElement == TimestampType &&
+      // TODO: session-zone literals beside such casts would keep them pushed. Also, the planning
+      // zone decides, not the one a cast was analyzed in, which the V2 Cast doesn't carry.
+      if ((isSessionZoned(fromElement) && isWallClock(toElement) ||
+          isWallClock(fromElement) && isSessionZoned(toElement)) &&
           !JdbcUtils.wallClockToTimestampCastPushdown) {
-        cannotPushCast(exprDataType, dataType, "Spark reads the value in the session time zone, " +
-          "but the database's cast reads it in no time zone")
+        cannotPushCast(exprDataType, dataType, "Spark evaluates the cast in the session time " +
+          "zone, but the database's cast uses no time zone")
       }
       if (!legacyIntegralCastPushdown && isFractionalToIntegral(exprDataType, dataType)) {
         val databaseTypeDefinition = mappedType.getOrElse(dataType match {

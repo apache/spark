@@ -1331,26 +1331,39 @@ object JdbcUtils extends Logging with SQLConfHelper {
   private[sql] def legacyIntegralCastPushdown: Boolean =
     scopedLegacyIntegralCastPushdown.get.getOrElse(conf.legacyJdbcRoundIntegralCastPushdown)
 
+  private val scopedLegacySessionZoneTimestampLiteral = new ThreadLocal[Option[Boolean]] {
+    override def initialValue: Option[Boolean] = None
+  }
+
+  // Whether pushed TIMESTAMP literals use the legacy session-zone text. Inside
+  // `withPushdownConfs`, the value of the options passed there instead of the conf.
+  private[sql] def legacySessionZoneTimestampLiteral: Boolean =
+    scopedLegacySessionZoneTimestampLiteral.get.getOrElse(
+      conf.legacyJdbcSessionZoneTimestampLiteral)
+
   private val scopedWallClockToTimestampCastPushdown = new ThreadLocal[Option[Boolean]] {
     override def initialValue: Option[Boolean] = None
   }
 
-  // Whether casts of STRING, DATE and TIMESTAMP_NTZ values to TIMESTAMP are pushed: Spark reads
-  // such a value in the session time zone, but the database's cast reads it in no time zone.
+  // Whether casts between TIMESTAMP and STRING, DATE or TIMESTAMP_NTZ values are pushed: Spark
+  // evaluates them in the session time zone, but the database's cast uses no time zone.
   private[sql] def wallClockToTimestampCastPushdown: Boolean =
     scopedWallClockToTimestampCastPushdown.get.getOrElse(
-      conf.legacyJdbcSessionZoneTimestampLiteral ||
-        getZoneId(conf.sessionLocalTimeZone) == ZoneId.systemDefault())
+      legacySessionZoneTimestampLiteral ||
+        getZoneId(conf.sessionLocalTimeZone).getRules == ZoneId.systemDefault().getRules)
 
   // Tasks compile pushed predicates under the values pushdown used, so none drops out of the
   // WHERE clause.
   private[sql] def withPushdownConfs[T](options: JDBCOptions)(f: => T): T = {
     val oldIntegral = scopedLegacyIntegralCastPushdown.get
+    val oldLiteral = scopedLegacySessionZoneTimestampLiteral.get
     val oldTimestamp = scopedWallClockToTimestampCastPushdown.get
     scopedLegacyIntegralCastPushdown.set(Some(options.legacyIntegralCastPushdown))
+    scopedLegacySessionZoneTimestampLiteral.set(Some(options.legacySessionZoneTimestampLiteral))
     scopedWallClockToTimestampCastPushdown.set(Some(options.wallClockToTimestampCastPushdown))
     try f finally {
       scopedLegacyIntegralCastPushdown.set(oldIntegral)
+      scopedLegacySessionZoneTimestampLiteral.set(oldLiteral)
       scopedWallClockToTimestampCastPushdown.set(oldTimestamp)
     }
   }

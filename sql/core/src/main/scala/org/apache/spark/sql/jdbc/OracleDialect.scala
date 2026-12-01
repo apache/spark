@@ -270,7 +270,7 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
     case stringValue: String => s"'${escapeSql(stringValue)}'"
     case timestampValue: Timestamp => "{ts '" + timestampValue + "'}"
     case localDateTimeValue: LocalDateTime => "{ts '" + Timestamp.valueOf(localDateTimeValue) + "'}"
-    case instantValue: Instant if !conf.legacyJdbcSessionZoneTimestampLiteral =>
+    case instantValue: Instant if !JdbcUtils.legacySessionZoneTimestampLiteral =>
       s"{ts ${super.compileValue(instantValue)}}"
     case dateValue: Date => "{d '" + dateValue + "'}"
     case arrayValue: Array[Any] => arrayValue.map(compileValue).mkString(", ")

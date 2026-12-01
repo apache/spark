@@ -285,6 +285,7 @@ class JDBCOptions(
 
   // Resolved once, so tasks compile pushed predicates under the values pushdown used.
   val legacyIntegralCastPushdown: Boolean = SQLConf.get.legacyJdbcRoundIntegralCastPushdown
+  val legacySessionZoneTimestampLiteral: Boolean = JdbcUtils.legacySessionZoneTimestampLiteral
   val wallClockToTimestampCastPushdown: Boolean = JdbcUtils.wallClockToTimestampCastPushdown
 
   val hint = parameters.get(JDBC_HINT_STRING).map(value => {
