@@ -505,6 +505,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
    * rendered by `Literal.sql`.
    */
   def existenceDefaultSQL(value: Expression): String = value match {
+    case l: ExprLiteral if l.value == null || !containsLocalTimestamp(l.dataType) => l.sql
     case ExprLiteral(v, dataType) => existenceDefaultSQL(v, dataType)
     case other => other.sql
   }
