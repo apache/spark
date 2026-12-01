@@ -116,6 +116,36 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("the schema of a scan has the metadata of the schema of the projection") {
+    withRawTable {
+      val off = withSQLConf(scanOff) { sql("SELECT * FROM t").schema }
+      val on = withSQLConf(scanOn) { sql("SELECT * FROM t").schema }
+      assert(on === off)
+    }
+  }
+
+  test("a cache built with read-side padding is not used without it") {
+    withRawTable {
+      val query = "SELECT c FROM t"
+      withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        val df = sql(query)
+        df.cache()
+        assert(df.collect().toSeq.contains(Row("a    ")))
+      }
+      try {
+        val unpadded = withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        val expected = withSQLConf(scanOff, SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(unpadded === expected)
+      } finally {
+        spark.catalog.clearCache()
+      }
+    }
+  }
+
   test("scans that normalize under different modes are different plans") {
     withRawTable {
       val padded = withSQLConf(scanOn, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
