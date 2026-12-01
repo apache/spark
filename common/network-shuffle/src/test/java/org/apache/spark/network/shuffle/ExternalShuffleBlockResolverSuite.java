@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.Set;
@@ -211,6 +212,33 @@ public class ExternalShuffleBlockResolverSuite {
     assertEquals(0, resolver.getRegisteredExecutorsSize());
   }
 
+  /**
+   * A registration that replaces an earlier one of the same executor drops the pins of the dirs
+   * that only the earlier one referenced, with verifyBlockPathsAtRead on and off.
+   */
+  @Test
+  public void canonicalLocalDirsEvictedOnReRegistration() throws IOException {
+    TransportConf noReadVerification = new TransportConf("shuffle", new MapConfigProvider(
+      Map.of(Constants.SHUFFLE_SERVICE_VERIFY_BLOCK_PATHS_AT_READ, "false")));
+    String root = new File(System.getProperty("java.io.tmpdir"), UUID.randomUUID().toString())
+      .getAbsolutePath();
+    String sharedDir = root + "/shared";
+    for (TransportConf resolverConf : new TransportConf[] { conf, noReadVerification }) {
+      ExternalShuffleBlockResolver resolver =
+        new ExternalShuffleBlockResolver(resolverConf, null, Runnable::run);
+      resolver.registerExecutor("app0", "exec0",
+        new ExecutorShuffleInfo(new String[] { root + "/first", sharedDir }, 64, SORT_MANAGER));
+      resolver.registerExecutor("app0", "exec1",
+        new ExecutorShuffleInfo(new String[] { sharedDir }, 64, SORT_MANAGER));
+      resolver.registerExecutor("app0", "exec0",
+        new ExecutorShuffleInfo(new String[] { root + "/second" }, 64, SORT_MANAGER));
+      assertEquals(Set.of(root + "/second", sharedDir), resolver.canonicalLocalDirs.keySet());
+
+      resolver.applicationRemoved("app0", false);
+      assertTrue(resolver.canonicalLocalDirs.isEmpty());
+    }
+  }
+
   @Test
   public void jsonSerializationOfExecutorRegistration() throws IOException {
     ObjectMapper mapper = new ObjectMapper();
@@ -386,7 +414,8 @@ public class ExternalShuffleBlockResolverSuite {
 
   /**
    * Executors reloaded from the state store are validated like a registration, and the ones the
-   * validator rejects are dropped, also from the state store.
+   * validator rejects are dropped. Their state store rows stay until their application is removed,
+   * so a restart after the local dirs are fixed brings them back.
    */
   @Test
   public void reloadDropsExecutorsWithInvalidLocalDirs() throws Exception {
@@ -407,16 +436,34 @@ public class ExternalShuffleBlockResolverSuite {
         writer.close();
       }
 
+      AppExecId kept = new AppExecId("app0", "exec0");
+      AppExecId dropped = new AppExecId("app0", "exec1");
       LocalDirValidator validator = new LocalDirValidator(new String[] { root.getPath() }, false);
       ExternalShuffleBlockResolver reader =
         new ExternalShuffleBlockResolver(conf, dbFile, Runnable::run, validator);
       try {
-        AppExecId kept = new AppExecId("app0", "exec0");
         assertEquals(Set.of(kept), reader.executors.keySet());
-        assertEquals(Set.of(kept),
+        assertEquals(Set.of(kept, dropped),
           ExternalShuffleBlockResolver.reloadRegisteredExecutors(reader.db).keySet());
       } finally {
         reader.close();
+      }
+
+      // A restart that accepts the dir again, as after the local dirs are fixed.
+      ExternalShuffleBlockResolver fixed = new ExternalShuffleBlockResolver(conf, dbFile);
+      try {
+        assertEquals(Set.of(kept, dropped), fixed.executors.keySet());
+      } finally {
+        fixed.close();
+      }
+
+      ExternalShuffleBlockResolver removing =
+        new ExternalShuffleBlockResolver(conf, dbFile, Runnable::run, validator);
+      try {
+        removing.applicationRemoved("app0", false);
+        assertTrue(ExternalShuffleBlockResolver.reloadRegisteredExecutors(removing.db).isEmpty());
+      } finally {
+        removing.close();
       }
     } finally {
       JavaUtils.deleteRecursively(root);
@@ -425,8 +472,37 @@ public class ExternalShuffleBlockResolverSuite {
   }
 
   /**
+   * A stored executor that the reload cannot even resolve is dropped as well, instead of failing
+   * the shuffle service's start.
+   */
+  @Test
+  public void reloadDropsExecutorWithUnresolvableLocalDir() throws Exception {
+    File dbDir = Files.createTempDirectory("ess-db").toFile();
+    try {
+      File dbFile = new File(dbDir, "registeredExecutors.rdb");
+      ExternalShuffleBlockResolver writer = new ExternalShuffleBlockResolver(conf, dbFile);
+      try {
+        // Registration stores the row before it pins the dirs, which fails on a null entry.
+        assertThrows(NullPointerException.class, () -> writer.registerExecutor("app0", "exec0",
+          new ExecutorShuffleInfo(new String[] { null }, 64, SORT_MANAGER)));
+      } finally {
+        writer.close();
+      }
+
+      ExternalShuffleBlockResolver reader = new ExternalShuffleBlockResolver(conf, dbFile);
+      try {
+        assertTrue(reader.executors.isEmpty());
+      } finally {
+        reader.close();
+      }
+    } finally {
+      JavaUtils.deleteRecursively(dbDir);
+    }
+  }
+
+  /**
    * With app scoping, the reload checks each executor against its own application, so an executor
-   * whose local dir is in another application's directory is dropped, also from the state store.
+   * whose local dir is in another application's directory is dropped.
    */
   @Test
   public void reloadDropsExecutorsWithLocalDirsOfAnotherApplication() throws Exception {
@@ -451,10 +527,7 @@ public class ExternalShuffleBlockResolverSuite {
       ExternalShuffleBlockResolver reader =
         new ExternalShuffleBlockResolver(conf, dbFile, Runnable::run, validator);
       try {
-        AppExecId kept = new AppExecId("app1", "exec1");
-        assertEquals(Set.of(kept), reader.executors.keySet());
-        assertEquals(Set.of(kept),
-          ExternalShuffleBlockResolver.reloadRegisteredExecutors(reader.db).keySet());
+        assertEquals(Set.of(new AppExecId("app1", "exec1")), reader.executors.keySet());
       } finally {
         reader.close();
       }
@@ -551,6 +624,34 @@ public class ExternalShuffleBlockResolverSuite {
       JavaUtils.deleteRecursively(root);
       JavaUtils.deleteRecursively(outsideDir);
       JavaUtils.deleteRecursively(dbDir);
+    }
+  }
+
+  /**
+   * A block file that is itself a link is removed, since File.delete() removes the link and not
+   * its target.
+   */
+  @Test
+  public void removeBlocksRemovesLinkedBlockFile() throws Exception {
+    TestShuffleDataContext context = new TestShuffleDataContext(1, 5);
+    context.create();
+    File outsideDir = Files.createTempDirectory("outside").toFile();
+    try {
+      String blockId = "rdd_7_0";
+      File blockFile = new File(ExecutorDiskUtils.getFilePath(
+        context.localDirs, context.subDirsPerLocalDir, blockId));
+      File target = new File(outsideDir, "target");
+      Files.writeString(target.toPath(), "should not be deleted", StandardCharsets.UTF_8);
+      createSymbolicLinkOrSkip(blockFile, target);
+      ExternalShuffleBlockResolver resolver = new ExternalShuffleBlockResolver(conf, null);
+      resolver.registerExecutor("app0", "0", context.createExecutorInfo(SORT_MANAGER));
+
+      assertEquals(1, resolver.removeBlocks("app0", "0", new String[] { blockId }));
+      assertFalse(Files.exists(blockFile.toPath(), LinkOption.NOFOLLOW_LINKS));
+      assertTrue(target.exists(), "The target of the link must not be removed");
+    } finally {
+      context.cleanup();
+      JavaUtils.deleteRecursively(outsideDir);
     }
   }
 
