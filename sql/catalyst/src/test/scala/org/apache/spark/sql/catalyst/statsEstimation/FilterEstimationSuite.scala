@@ -668,6 +668,25 @@ class FilterEstimationSuite extends StatsEstimationTestBase {
     }
   }
 
+  test("cstring IS NOT NULL AND startsWith / endsWith / contains counts the nulls once") {
+    // InferFiltersFromConstraints adds IsNotNull to a null-intolerant predicate, so this is the
+    // condition an optimized plan has. Both conjuncts are bounded by the non-null fraction (0.5),
+    // and whichever comes first sets nullCount to 0, so the bound is not applied a second time:
+    // 5 rows, not 0.5 * 0.5 * 10 rounded up to 3.
+    val colStatNullableString = colStatString.copy(nullCount = Some(5))
+    Seq(StartsWith(attrString, Literal("A")), EndsWith(attrString, Literal("A")),
+        Contains(attrString, Literal("A"))).foreach { cond =>
+      Seq(And(IsNotNull(attrString), cond), And(cond, IsNotNull(attrString))).foreach {
+        condition =>
+          validateEstimatedStats(
+            Filter(condition, childStatsTestPlan(Seq(attrString), tableRowCount = 10L,
+              attributeMap = AttributeMap(Seq(attrString -> colStatNullableString)))),
+            Seq(attrString -> colStatString.copy(distinctCount = Some(5))),
+            expectedRowCount = 5)
+      }
+    }
+  }
+
   test("string predicates are estimated only under binary-equality collations") {
     // CHAR/VARCHAR use binary equality, so the maxLen bound applies to an operand typed like the
     // column (as LikeSimplification creates it).
@@ -1186,6 +1205,44 @@ class FilterEstimationSuite extends StatsEstimationTestBase {
     val intChild = childStatsTestPlan(Seq(attrInt), tableRowCount = 10L)
     assert(Filter(EqualTo(Cast(attrInt, StringType), Literal("1")), intChild).stats.rowCount
       .contains(BigInt(10)))
+  }
+
+  test("string predicates on a padded CHAR read use at least the CHAR length as maxLen") {
+    // colStatString describes values of at most 2 characters, as statistics collected without the
+    // read-side padding, or reported by a connector, can for a CHAR(5) column. A read pads the
+    // values to 5 characters, so an operand of up to 5 characters can match: 'A0   ' starts with
+    // 'A0 '. colStatString has no nulls over 10 rows, so the bound is then every row.
+    val child = childStatsTestPlan(Seq(attrString), tableRowCount = 10L)
+    val charColumn = charAttr("cstring", 5).withExprId(attrString.exprId)
+    val paddedReads = Seq(
+      CharVarcharUtils.addPaddingForScan(charColumn),
+      firstClassRead(charColumn, standardSemantics = false),
+      firstClassRead(charColumn, standardSemantics = true))
+    paddedReads.foreach { read =>
+      assert(read match {
+        case CharVarcharUtils.ReadSidePaddingOrCheck(_: Attribute, 5, true) => true
+        case _ => false
+      }, s"expected a read padding cstring to 5 characters, got $read")
+    }
+    // A comparison with a STRING casts a first-class CHAR read to it.
+    paddedReads.flatMap(read => Seq(read, Cast(read, StringType))).foreach { read =>
+      Seq(
+        StartsWith(read, Literal("A0 ")) -> 10,
+        EndsWith(read, Literal("   ")) -> 10,
+        Contains(read, Literal("0  ")) -> 10,
+        StartsWith(read, Literal("A0   ")) -> 10,
+        // The padded values are no longer than 5 characters either.
+        StartsWith(read, Literal("A0    ")) -> 0).foreach { case (condition, expectedRows) =>
+        assert(Filter(condition, child).stats.rowCount.contains(BigInt(expectedRows)), condition)
+      }
+    }
+    // The VARCHAR check never makes a value longer, and a VARCHAR column is otherwise read as it
+    // is, so no value is longer than maxLen.
+    val varcharColumn = varcharAttr("cstring", 5).withExprId(attrString.exprId)
+    Seq(true, false).map(firstClassRead(varcharColumn, _)).foreach { read =>
+      assert(Filter(StartsWith(read, Literal("A0 ")), child).stats.rowCount.contains(BigInt(0)),
+        read)
+    }
   }
 
   test("SPARK-60810: equality on a string or binary column with a reported histogram") {

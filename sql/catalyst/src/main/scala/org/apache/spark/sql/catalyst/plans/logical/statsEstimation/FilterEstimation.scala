@@ -257,13 +257,14 @@ case class FilterEstimation(
       // StartsWith/EndsWith/Contains can be bounded from `maxLen` and `nullCount` even without
       // distribution statistics; see evaluateStringPredicate for when each bound applies. `Like`
       // still falls through (its common prefix/suffix/infix forms are already rewritten to the
-      // operators below).
+      // operators below). The `maxLen` bound depends on the length of the values compared, so
+      // the length a read pads the column to is passed on (see `paddedCharLength`).
       case StartsWith(ar: Attribute, l: Literal) =>
-        evaluateStringPredicate(ar, l, update)
+        evaluateStringPredicate(ar, l, paddedCharLength(condition.children.head), update)
       case EndsWith(ar: Attribute, l: Literal) =>
-        evaluateStringPredicate(ar, l, update)
+        evaluateStringPredicate(ar, l, paddedCharLength(condition.children.head), update)
       case Contains(ar: Attribute, l: Literal) =>
-        evaluateStringPredicate(ar, l, update)
+        evaluateStringPredicate(ar, l, paddedCharLength(condition.children.head), update)
 
       case _ =>
         // TODO: it's difficult to support string operators without advanced statistics.
@@ -284,6 +285,19 @@ case class FilterEstimation(
       case CharVarcharUtils.ReadSidePaddingOrCheck(attr: Attribute, _, _) => attr
       case attr: Attribute => attr
       case _ => e
+    }
+  }
+
+  /**
+   * Returns the length that a read pads the values of a column to, if `e` is the read-side
+   * padding or CHAR check of a column that `unwrapCharVarcharRead` unwraps. The read then returns
+   * values of at least that length, which statistics collected otherwise do not describe (see
+   * `EstimationUtils.padToCharLength`). The VARCHAR check never makes a value longer.
+   */
+  private def paddedCharLength(e: Expression): Option[Int] = {
+    CharVarcharUtils.stripCastToPlainString(e) match {
+      case CharVarcharUtils.ReadSidePaddingOrCheck(_: Attribute, n, true) => Some(n)
+      case _ => None
     }
   }
 
@@ -351,13 +365,17 @@ case class FilterEstimation(
    *    contain it, so if the operand is longer than the column's `maxLen` no row can match. This
    *    requires binary equality: under other collations (e.g. case-insensitive or RTRIM) a value
    *    can match a longer operand, so they are not estimated. `maxLen` remains an upper bound of
-   *    the value length above any child, so this bound applies to a non-leaf child too.
+   *    the value length above any child, so this bound applies to a non-leaf child too. A read
+   *    that pads a CHAR column returns values of at least the CHAR length, so `maxLen` is raised
+   *    to that length first, as `EstimationUtils.getAliasStats` does above the read-side Project.
    *  - A null input never matches, so at most the non-null rows can match: `1 - nullPercent`, or
    *    0 if an earlier `IsNull` conjunct left no non-null value. As for IsNull / IsNotNull, this
    *    is only used when the child is a leaf node, whose `nullCount` is accurate.
    *
    * @param attr an Attribute (or a column)
    * @param literal the literal operand
+   * @param paddedLength the length that the read compared pads the values of the column to, if
+   *                     it pads them (see `paddedCharLength`)
    * @param update a boolean flag to specify if we need to update ColumnStat of a given column
    *               for subsequent conditions
    * @return an optional double value to show an upper bound of the percentage of rows meeting a
@@ -366,6 +384,7 @@ case class FilterEstimation(
   def evaluateStringPredicate(
       attr: Attribute,
       literal: Literal,
+      paddedLength: Option[Int],
       update: Boolean): Option[Double] = {
     val operandLength = (attr.dataType, literal.value) match {
       case (st: StringType, v: UTF8String) if st.supportsBinaryEquality => v.numChars()
@@ -379,14 +398,16 @@ case class FilterEstimation(
     }
     val colStat = colStatsMap(attr)
 
-    // `maxLen` is the maximum code-point length of the values.
-    if (colStat.maxLen.exists(_ < operandLength)) {
+    // `maxLen` is the maximum code-point length of the values. The values of a padded read are
+    // at least `paddedLength` long, whichever lengths the statistics describe.
+    val maxLen = paddedLength.map(padToCharLength(colStat, _)).getOrElse(colStat).maxLen
+    if (maxLen.exists(_ < operandLength)) {
       return Some(0.0)
     }
 
     // Some operators can't estimate `nullCount` accurately, e.g. Aggregate keeps the child's
     // `nullCount` while reducing the row count to the number of groups. See IsNull / IsNotNull.
-    if (!plan.child.isInstanceOf[LeafNode] || colStat.nullCount.isEmpty) {
+    if (!childIsLeaf || colStat.nullCount.isEmpty) {
       logDebug("[CBO] No accurate null count for " + attr)
       return None
     }
