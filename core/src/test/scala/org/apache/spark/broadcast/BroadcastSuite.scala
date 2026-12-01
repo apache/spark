@@ -31,7 +31,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.security.EncryptionFunSuite
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.storage._
-import org.apache.spark.util.io.ChunkedByteBuffer
+import org.apache.spark.util.io.{BroadcastBufferSize, ChunkedByteBuffer}
 
 // Dummy class that creates a broadcast variable but doesn't use it
 class DummyBroadcastClass(rdd: RDD[Int]) extends Serializable {
@@ -73,7 +73,7 @@ class BroadcastSuite extends SparkFunSuite with LocalSparkContext with Encryptio
     conf.set(config.BROADCAST_COMPRESS, true)
     conf.set(config.BROADCAST_CHECKSUM, true)
     // Force one logical piece to span multiple physical buffers on this driver.
-    val chunkSize = TorrentBroadcast.maxChunkSize
+    val chunkSize = BroadcastBufferSize.next(Int.MaxValue)
     conf.set("spark.broadcast.blockSize", s"${chunkSize / 1024 + 128}k")
     sc = new SparkContext("local-cluster[%d, 1, 1024]".format(numWorkers), "test", conf)
     val list = List[Int](1, 2, 3, 4)
@@ -88,6 +88,27 @@ class BroadcastSuite extends SparkFunSuite with LocalSparkContext with Encryptio
     assert(hashes.collect().toSet === Set(java.util.Arrays.hashCode(bytes)))
   }
 
+  test("SPARK-62497: bound full and half-region arrays including a piece remainder") {
+    val mib = 1024 * 1024
+    val region = 8 * mib
+    val half = region / 2
+    def layout(bytes: Int): List[Int] = {
+      if (bytes == 0) {
+        Nil
+      } else {
+        val size = BroadcastBufferSize.next(bytes, Some(region))
+        size :: layout(bytes - size)
+      }
+    }
+
+    assert(layout(half - 1024) === List(half - 1024))
+    assert(layout(half) === List(half - 1024, 1024))
+    assert(layout(half + 1024) === List(half - 1024, 2048))
+    assert(layout(region) === List(region - 1024, 1024))
+    assert(layout(region + half) === List(region - 1024, half - 1024, 2048))
+    assert(BroadcastBufferSize.next(region, None) === 4 * mib)
+  }
+
   Seq(4096, 1025).foreach { sizeKiB =>
     test(s"SPARK-62497: bound physical buffers inside $sizeKiB KiB broadcast pieces") {
       val conf = new SparkConf(false)
@@ -95,7 +116,7 @@ class BroadcastSuite extends SparkFunSuite with LocalSparkContext with Encryptio
         .set(config.BROADCAST_COMPRESS, false)
       sc = new SparkContext("local", "test", conf)
       val pieceSize = sizeKiB * 1024
-      val maxChunkSize = TorrentBroadcast.maxChunkSize
+      val maxChunkSize = BroadcastBufferSize.next(Int.MaxValue)
       val data = new Array[Byte](pieceSize * 2 + 42)
       new Random(42).nextBytes(data)
       val expected = TorrentBroadcast.blockifyObject(data, pieceSize, sc.env.serializer, None)
@@ -108,7 +129,8 @@ class BroadcastSuite extends SparkFunSuite with LocalSparkContext with Encryptio
           try {
             val chunks = block.buffer.getChunks()
             if (serializedOnly) {
-              assert(chunks.head.remaining() === math.min(expected(i).remaining(), maxChunkSize))
+              val first = BroadcastBufferSize.next(pieceSize)
+              assert(chunks.head.remaining() === math.min(expected(i).remaining(), first))
               assert(chunks.forall(_.array().length <= maxChunkSize))
               assert(chunks.forall(c => c.remaining() == c.array().length))
             } else {
@@ -129,7 +151,7 @@ class BroadcastSuite extends SparkFunSuite with LocalSparkContext with Encryptio
       .set("spark.broadcast.blockSize", "512m")
       .set(config.BROADCAST_COMPRESS, false)
     sc = new SparkContext("local", "test", conf)
-    val maxChunkSize = TorrentBroadcast.maxChunkSize
+    val maxChunkSize = BroadcastBufferSize.next(Int.MaxValue)
     val data = new Array[Byte](maxChunkSize + 1024)
     val broadcast = sc.broadcastInternal(data, serializedOnly = true)
     val id = BroadcastBlockId(broadcast.id, "piece0")

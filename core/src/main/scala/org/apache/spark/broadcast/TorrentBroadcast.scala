@@ -33,7 +33,7 @@ import org.apache.spark.io.CompressionCodec
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.storage._
 import org.apache.spark.util.{KeyLock, Utils}
-import org.apache.spark.util.io.{ChunkedByteBuffer, ChunkedByteBufferOutputStream}
+import org.apache.spark.util.io.{BroadcastBufferSize, ChunkedByteBuffer, ChunkedByteBufferOutputStream}
 
 /**
  * A BitTorrent-like implementation of [[org.apache.spark.broadcast.Broadcast]].
@@ -353,31 +353,29 @@ private object TorrentBroadcast extends Logging {
    */
   private val torrentBroadcastLock = new KeyLock[BroadcastBlockId]
 
-  // Leave space for the array header and alignment. Filling one G1 region avoids both
-  // padding across regions and copying a long-lived full chunk during young collections.
-  private[broadcast] lazy val maxChunkSize: Int = {
-    val region = if (Utils.isG1GC) {
-      Utils.getVMOptionValue("G1HeapRegionSize").flatMap(_.toIntOption)
-    } else {
-      None
-    }
-    region.filter(_ >= 1024 * 1024).map(_ - 1024).getOrElse(4 * 1024 * 1024)
-  }
-
   private def serializePieces[T: ClassTag](
       obj: T,
       blockSize: Int,
       serializer: Serializer,
       compressionCodec: Option[CompressionCodec]): Array[ChunkedByteBuffer] = {
-    val chunksPerPiece = (blockSize - 1) / maxChunkSize + 1
-    val stream = new ChunkedByteBufferOutputStream(maxChunkSize, ByteBuffer.allocate) {
-      override protected def nextChunkSize(index: Int): Int = {
-        val offset = (index % chunksPerPiece) * maxChunkSize
-        math.min(maxChunkSize, blockSize - offset)
-      }
+    require(blockSize > 0, "Broadcast piece size must be positive")
+    val sizes = Array.newBuilder[Int]
+    var remaining = blockSize
+    while (remaining > 0) {
+      val size = BroadcastBufferSize.next(remaining)
+      sizes += size
+      remaining -= size
+    }
+    val layout = sizes.result()
+    if (layout.length == 1) {
+      return blockifyObject(obj, blockSize, serializer, compressionCodec)
+        .map(new ChunkedByteBuffer(_))
+    }
+    val stream = new ChunkedByteBufferOutputStream(layout.head, ByteBuffer.allocate) {
+      override protected def nextChunkSize(index: Int): Int = layout(index % layout.length)
     }
     serialize(obj, stream, serializer, compressionCodec)
-      .grouped(chunksPerPiece).map(new ChunkedByteBuffer(_)).toArray
+      .grouped(layout.length).map(new ChunkedByteBuffer(_)).toArray
   }
 
   def blockifyObject[T: ClassTag](
