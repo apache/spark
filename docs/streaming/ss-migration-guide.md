@@ -23,6 +23,30 @@ Note that this migration guide describes the items specific to Structured Stream
 Many items of SQL migration can be applied when migrating Structured Streaming to higher versions.
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
 
+## Upgrading from Structured Streaming 4.4 to 4.5
+
+- Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as
+  one join. Earlier versions planned one join per union input for a left semi join, and, with
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
+  right side is broadcast. Each of those joins keeps its own state, so the query could fail
+  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
+  restarts, for example when an input had no data in a micro-batch.
+  - Watermarks: as for other stateful operators over a union, the union's columns carry the
+    watermark definition of the first union input only. So when the first input has a watermark,
+    the join drops late rows of every union input by the query's watermark, even rows of an input
+    without its own watermark. When the first input has no watermark, late rows are not dropped,
+    and unless the watermark of the other side is on a join key, the join evicts no state, even
+    for inputs that have a watermark. To bound the state, put an input that has a watermark
+    first in the union. A watermark on the union itself works only when no union input has one.
+  - Shuffles: union inputs that are already partitioned on the join keys, for example because
+    they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
+  - To keep one join per union input for a new query, set
+    `spark.sql.optimizer.canPushStatefulJoinThroughStreamingUnion` to `true` before starting it.
+  - Queries restarted from checkpoints written by earlier Spark versions keep their previous
+    behavior, including the cases above in which the number of joins can change, and
+    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
+    the single join for such a query, start it from a new checkpoint location.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
