@@ -111,6 +111,22 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62467: EXECUTE IMMEDIATE accepts assigned complex variables") {
+    Seq(
+      ("ARRAY<INT>", "array(1, 2)", Seq(1, 2)),
+      ("STRUCT<a: INT>", "named_struct('a', 1)", Row(1)),
+      ("MAP<STRING, INT>", "map('a', 1)", Map("a" -> 1))
+    ).foreach { case (dataType, value, expected) =>
+      val script = s"""
+        |BEGIN
+        |  DECLARE v $dataType;
+        |  SET v = (SELECT $value);
+        |  EXECUTE IMMEDIATE 'SELECT :p' USING v AS p;
+        |END""".stripMargin
+      verifySqlScriptResult(script, Seq(Row(expected)))
+    }
+  }
+
   test("Scripting with exit exception handlers") {
     val sqlScript =
       """
