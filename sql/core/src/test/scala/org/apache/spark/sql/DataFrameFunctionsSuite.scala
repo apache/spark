@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.WholeStageCodegenExec
+import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -392,6 +392,48 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           assert(result.schema.head.dataType == IntegerType)
         }
       }
+    }
+  }
+
+  test("SPARK-62540: nullifzero evaluates a nondeterministic input once") {
+    // Reading the input twice, once to compare it with zero and once to return it, gave each read
+    // its own identically seeded generator. The second read skips a draw on every row where the
+    // first is zero, so the two fall out of step and 0 comes back. A single partition makes both
+    // queries draw the same sequence, and `id` is selected alongside because `checkAnswer` compares
+    // rows as a bag. The interpreted path and both code generation paths have code of their own.
+    Seq(("false", "NO_CODEGEN"), ("false", "CODEGEN_ONLY"), ("true", "CODEGEN_ONLY")).foreach {
+      case (wholeStage, factoryMode) =>
+        withSQLConf(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode) {
+          val df = spark.range(0, 20, 1, 1)
+          val draws = df.selectExpr("id", "CAST(rand(0) * 2 AS INT)").collect()
+          checkAnswer(
+            df.selectExpr("id", "nullifzero(CAST(rand(0) * 2 AS INT))"),
+            draws.map(r => Row(r.getLong(0), if (r.getInt(1) == 0) null else r.getInt(1))).toSeq)
+          // Two calls on inputs of one type compare them alike, which subexpression elimination
+          // must not share, and an input that reads a lambda variable is read once too.
+          val calls = df.selectExpr(
+            "nullifzero(CAST(rand(1) * 2 AS INT))",
+            "nullifzero(CAST(rand(2) * 2 AS INT))",
+            "transform(sequence(1, 20), x -> nullifzero(CAST(rand(3) * 2 AS INT) + x * 0))")
+          calls.collect().foreach { r =>
+            assert(r.get(0) != 0 && r.get(1) != 0 && !r.getSeq[Any](2).contains(0), r)
+          }
+        }
+    }
+  }
+
+  test("SPARK-62540: nullifzero on a nondeterministic input keeps the other filters pushed down") {
+    // The input is read where the function is evaluated. Evaluating it in a projection under the
+    // filter instead would make that projection nondeterministic, and `p = 1` would no longer
+    // reach the scan as a partition filter.
+    withTable("t") {
+      sql("CREATE TABLE t (v INT, p INT) USING parquet PARTITIONED BY (p)")
+      val df = sql(
+        "SELECT v FROM t WHERE p = 1 AND nullifzero(CAST(rand(0) * 2 AS INT)) IS NOT NULL")
+      val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
+      assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
     }
   }
 
