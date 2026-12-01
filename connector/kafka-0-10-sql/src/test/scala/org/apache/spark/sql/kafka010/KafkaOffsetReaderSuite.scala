@@ -60,8 +60,10 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
     }
   }
 
-  private def createKafkaReader(topic: String, minPartitions: Option[Int]): KafkaOffsetReader = {
-    KafkaOffsetReader.build(
+  private def withKafkaReader[T](
+      topic: String,
+      minPartitions: Option[Int])(f: KafkaOffsetReader => T): T = {
+    val reader = KafkaOffsetReader.build(
       SubscribeStrategy(Seq(topic)),
       KafkaSourceProvider.kafkaParamsForDriver(
         Map(
@@ -72,6 +74,11 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
         minPartitions.map(m => Map("minPartitions" -> m.toString)).getOrElse(Map.empty)),
       UUID.randomUUID().toString
     )
+    try {
+      f(reader)
+    } finally {
+      reader.close()
+    }
   }
 
   test("isolationLevel must give back default isolation level when not set") {
@@ -102,7 +109,11 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
       CaseInsensitiveMap(Map.empty),
       ""
     )
-    assert(reader.isolationLevel === isolationLevel)
+    try {
+      assert(reader.isolationLevel === isolationLevel)
+    } finally {
+      reader.close()
+    }
   }
 
   testWithAllOffsetFetchingSQLConf("SPARK-30656: getOffsetRangesFromUnresolvedOffsets - " +
@@ -111,11 +122,11 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
     testUtils.createTopic(topic, partitions = 1)
     testUtils.sendMessages(topic, (0 until 10).map(_.toString).toArray, Some(0))
     val tp = new TopicPartition(topic, 0)
-    val reader = createKafkaReader(topic, minPartitions = Some(3))
     val startingOffsets = SpecificOffsetRangeLimit(Map(tp -> 1))
     val endingOffsets = SpecificOffsetRangeLimit(Map(tp -> 4))
-    val offsetRanges = reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets,
-      endingOffsets)
+    val offsetRanges = withKafkaReader(topic, minPartitions = Some(3)) { reader =>
+      reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+    }
     assert(offsetRanges.sortBy(_.topicPartition.toString) === Seq(
       KafkaOffsetRange(tp, 1, 2, None),
       KafkaOffsetRange(tp, 2, 3, None),
@@ -128,11 +139,11 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
     testUtils.createTopic(topic, partitions = 1)
     testUtils.sendMessages(topic, (0 until 4).map(_.toString).toArray, Some(0))
     val tp = new TopicPartition(topic, 0)
-    val reader = createKafkaReader(topic, minPartitions = Some(3))
     val startingOffsets = EarliestOffsetRangeLimit
     val endingOffsets = LatestOffsetRangeLimit
-    val offsetRanges = reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets,
-      endingOffsets)
+    val offsetRanges = withKafkaReader(topic, minPartitions = Some(3)) { reader =>
+      reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+    }
     assert(offsetRanges.sortBy(_.topicPartition.toString) === Seq(
       KafkaOffsetRange(tp, EARLIEST, 1, None),
       KafkaOffsetRange(tp, 1, 2, None),
@@ -144,16 +155,16 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
   ) {
     val topic = newTopic()
     testUtils.createTopic(topic, partitions = 3)
-    val reader = createKafkaReader(topic, minPartitions = Some(4))
-
     // There are three topic partitions, but we only include two in offsets.
     val tp1 = new TopicPartition(topic, 0)
     val tp2 = new TopicPartition(topic, 1)
     val startingOffsets = SpecificOffsetRangeLimit(Map(tp1 -> EARLIEST, tp2 -> EARLIEST))
     val endingOffsets = SpecificOffsetRangeLimit(Map(tp1 -> LATEST, tp2 -> 3))
 
-    val ex = intercept[KafkaIllegalStateException] {
-      reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+    val ex = withKafkaReader(topic, minPartitions = Some(4)) { reader =>
+      intercept[KafkaIllegalStateException] {
+        reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+      }
     }
     checkError(
       exception = ex,
@@ -172,12 +183,11 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
     testUtils.sendMessages(topic, (0 until 4).map(_.toString).toArray, Some(1))
     val tp1 = new TopicPartition(topic, 0)
     val tp2 = new TopicPartition(topic, 1)
-    val reader = createKafkaReader(topic, minPartitions = Some(4))
-
     val startingOffsets = SpecificOffsetRangeLimit(Map(tp1 -> EARLIEST, tp2 -> EARLIEST))
     val endingOffsets = SpecificOffsetRangeLimit(Map(tp1 -> LATEST, tp2 -> 3))
-    val offsetRanges = reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets,
-      endingOffsets)
+    val offsetRanges = withKafkaReader(topic, minPartitions = Some(4)) { reader =>
+      reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+    }
     assert(offsetRanges.sortBy(_.topicPartition.toString) === Seq(
       KafkaOffsetRange(tp2, EARLIEST, 3, None),
       KafkaOffsetRange(tp1, EARLIEST, 33, None),
@@ -192,14 +202,14 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
     testUtils.sendMessages(topic, (0 until 4).map(_.toString).toArray, Some(1))
     val tp1 = new TopicPartition(topic, 0)
     val tp2 = new TopicPartition(topic, 1)
-    val reader = createKafkaReader(topic, minPartitions = Some(4))
-
     val fromPartitionOffsets = Map(tp1 -> 0L, tp2 -> 0L)
     val untilPartitionOffsets = Map(tp1 -> 100L, tp2 -> 3L)
-    val offsetRanges = reader.getOffsetRangesFromResolvedOffsets(
-      fromPartitionOffsets,
-      untilPartitionOffsets,
-      (_, _) => {})
+    val offsetRanges = withKafkaReader(topic, minPartitions = Some(4)) { reader =>
+      reader.getOffsetRangesFromResolvedOffsets(
+        fromPartitionOffsets,
+        untilPartitionOffsets,
+        (_, _) => {})
+    }
     assert(offsetRanges.sortBy(_.topicPartition.toString) === Seq(
       KafkaOffsetRange(tp1, 0, 33, None),
       KafkaOffsetRange(tp1, 33, 66, None),
@@ -214,8 +224,6 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
     ) {
       val topic = newTopic()
       testUtils.createTopic(topic, partitions = 3)
-      val reader = createKafkaReader(topic, minPartitions = Some(4))
-
       // Specify partitions
       val specifiedPartitions = (0 until numSpecifiedPartitions).map(new TopicPartition(topic, _))
       val startingOffsets = SpecificTimestampRangeLimit(
@@ -227,13 +235,15 @@ class KafkaOffsetReaderSuite extends SharedSparkSession with KafkaTest {
         StrategyOnNoMatchStartingOffset.ERROR
       )
 
-      val ex = if (reader.isInstanceOf[KafkaOffsetReaderConsumer]) {
-        intercept[SparkException] {
-          reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
-        }.getCause.asInstanceOf[KafkaIllegalStateException]
-      } else {
-        intercept[KafkaIllegalStateException] {
-          reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+      val ex = withKafkaReader(topic, minPartitions = Some(4)) { reader =>
+        if (reader.isInstanceOf[KafkaOffsetReaderConsumer]) {
+          intercept[SparkException] {
+            reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+          }.getCause.asInstanceOf[KafkaIllegalStateException]
+        } else {
+          intercept[KafkaIllegalStateException] {
+            reader.getOffsetRangesFromUnresolvedOffsets(startingOffsets, endingOffsets)
+          }
         }
       }
 
