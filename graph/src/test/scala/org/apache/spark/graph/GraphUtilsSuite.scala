@@ -70,6 +70,7 @@ class GraphUtilsSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
       assert(refs(col("DST.Age"), expr("Src.NAME")) ==
         Map("dst" -> Set("age"), "src" -> Set("name")))
+      assert(refs(to_json(col("SRC"))) == Map("src" -> Set("id", "age", "name", "address")))
     }
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       intercept[AnalysisException](refs(col("DST.age")))

@@ -20,12 +20,11 @@ package org.apache.spark.graph.lib
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.lib.AggregateMessages.{dst, edge, msg, src}
-import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.plans.logical.Join
-import org.apache.spark.sql.functions.{avg, col, count, lit, sum, to_json, when}
-import org.apache.spark.sql.graph.GraphConf
+import org.apache.spark.sql.functions.{array_sort, avg, col, collect_list, count, first, lit, raise_error, struct, sum, to_json, when}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DoubleType, IntegerType, LongType}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, LongType, StructType}
 import org.apache.spark.storage.StorageLevel
 
 class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
@@ -46,16 +45,12 @@ class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
     Seq((1, 30), (2, 40), (3, 50), (4, 60)).toDF("id", "att1"),
     Seq((1, 2, 4), (2, 3, 5), (1, 4, 6)).toDF("src", "dst", "att2"))
 
-  /** Runs `agg`, checks that it persists only its result, and unpersists the result. */
+  /** Runs `agg` and `check` on its result, and checks that neither persists anything. */
   private def withResult(agg: => DataFrame)(check: DataFrame => Unit): Unit = {
     assertNoPersistedDataLeak {
       val result = agg
-      try {
-        assert(result.storageLevel != StorageLevel.NONE)
-        check(result)
-      } finally {
-        result.unpersist(blocking = true)
-      }
+      assert(result.storageLevel == StorageLevel.NONE)
+      check(result)
     }
   }
 
@@ -133,6 +128,14 @@ class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
     } { result =>
       checkAnswer(result, friends.inDegrees)
     }
+    withResult {
+      friends.aggregateMessages
+        .sendToSrc(lit(100), lit(200))
+        .sendToSrc(lit(1))
+        .agg(sum(msg).cast(IntegerType).as("outDegree"))
+    } { result =>
+      checkAnswer(result, friends.outDegrees)
+    }
   }
 
   test("vertices are joined only to endpoints whose properties are referenced") {
@@ -159,10 +162,52 @@ class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
       friends.aggregateMessages
         .sendToSrc(dst("id"))
         .sendToDst(src("id"))
-        .agg(sum(lit(1)).as("degree"))
+        .agg(array_sort(collect_list(msg)).as("neighbors"))
     } { result =>
       assert(numJoins(result) == 0)
-      checkAnswer(result, friends.degrees.select(col("id"), col("degree").cast(LongType)))
+      checkAnswer(
+        result,
+        Seq(
+          Row("a", Seq("b", "c")),
+          Row("b", Seq("a", "c", "c")),
+          Row("c", Seq("a", "b", "b"))))
+    }
+  }
+
+  test("struct messages of the two directions are matched by field name") {
+    withResult {
+      numbers.aggregateMessages
+        .sendToDst(src("att1").as("att1"), edge("att2").as("att2"))
+        .sendToSrc(edge("att2").as("att2"), dst("att1").as("att1"))
+        .agg(sum(msg("att1")).as("sum_att1"), sum(msg("att2")).as("sum_att2"))
+    } { result =>
+      checkAnswer(
+        result,
+        Seq(Row(1, 100L, 10L), Row(2, 80L, 9L), Row(3, 40L, 5L), Row(4, 30L, 6L)))
+    }
+    // Different names, a field missing in the messages to dst, and an extra field in them.
+    val errors = Seq(
+      (Seq(src("att1").as("att1")), Seq(dst("att1").as("other"))),
+      (Seq(src("att1").as("att1")), Seq(dst("att1").as("att1"), edge("att2").as("att2"))),
+      (Seq(src("att1").as("att1"), edge("att2").as("att2")), Seq(dst("att1").as("att1"))))
+      .map { case (toDst, toSrc) =>
+        val am = numbers.aggregateMessages
+          .sendToDst(struct(toDst: _*))
+          .sendToSrc(struct(toSrc: _*))
+        intercept[AnalysisException](am.agg(count(msg))).getCondition
+      }
+    assert(errors == Seq("FIELD_NOT_FOUND", "FIELD_NOT_FOUND", "INCOMPATIBLE_COLUMN_TYPE"))
+  }
+
+  test("a star in a message expands to the triplet columns only") {
+    withResult {
+      numbers.aggregateMessages.sendToDst(struct(col("*"))).agg(first(msg).as("m"))
+    } { result =>
+      val fields = result.schema("m").dataType.asInstanceOf[StructType].fieldNames.toSeq
+      assert(fields == Seq("src", "edge", "dst"))
+      checkAnswer(
+        result.select(col("id"), col("m.src.id"), col("m.edge.att2")),
+        Seq(Row(2, 1, 4), Row(3, 2, 5), Row(4, 1, 6)))
     }
   }
 
@@ -196,21 +241,15 @@ class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
         "methods" -> "`sendToSrc`, `sendToDst`"))
   }
 
-  test("intermediate storage level: the setter takes precedence over the configuration") {
-    def run(am: AggregateMessages, expected: StorageLevel): Unit = {
-      assert(am.getIntermediateStorageLevel == expected)
-      withResult(am.sendToDst(lit(1)).agg(sum(msg))) { result =>
-        assert(result.storageLevel == expected)
-      }
-    }
-    withSQLConf(SQLConf.DEFAULT_CACHE_STORAGE_LEVEL.key -> "MEMORY_ONLY") {
-      run(friends.aggregateMessages, StorageLevel.MEMORY_ONLY)
-      withSQLConf(GraphConf.STORAGE_LEVEL.key -> "DISK_ONLY") {
-        run(friends.aggregateMessages, StorageLevel.DISK_ONLY)
-        run(
-          friends.aggregateMessages.setIntermediateStorageLevel(StorageLevel.MEMORY_AND_DISK),
-          StorageLevel.MEMORY_AND_DISK)
-      }
+  test("agg is lazy") {
+    withResult {
+      friends.aggregateMessages
+        .sendToDst(raise_error(lit("message failed")))
+        .agg(count(msg))
+    } { result =>
+      // The failing message is evaluated only by an action on the result.
+      val e = intercept[SparkRuntimeException](result.collect())
+      assert(e.getMessage.contains("message failed"))
     }
   }
 }

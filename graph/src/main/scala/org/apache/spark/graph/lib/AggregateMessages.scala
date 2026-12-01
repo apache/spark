@@ -18,12 +18,11 @@
 package org.apache.spark.graph.lib
 
 import scala.annotation.varargs
-import scala.util.control.NonFatal
 
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, EDGE, ID, SRC}
-import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
 import org.apache.spark.sql.functions.{col, expr, struct}
 import org.apache.spark.sql.types.{StructField, StructType}
@@ -49,19 +48,21 @@ import org.apache.spark.sql.types.{StructField, StructType}
  *   - `AggregateMessages.dst`: column for destination vertex of edge
  *   - `AggregateMessages.msg`: message sent to vertex (for aggregation function)
  *
- * Internally, this API builds triplets: it joins the vertices to the edges twice to get the
- * vertex state on both ends of each edge. An important internal optimization detects which vertex
- * columns the messages of each direction reference, and skips the join for an end of the edge
- * whose state is not referenced. The vertex ID alone does not need a join, because it is taken
- * from the edge. Without these joins this API is much faster, so avoid referencing vertex state
- * that the messages do not need. For example, `AggregateMessages.dst(GraphFrame.ID)` and
- * `AggregateMessages.edge(GraphFrame.DST)` are equally cheap, but `AggregateMessages.dst("age")`
- * needs a join. If you need bidirectional messages, you may consider to first transform the graph
- * to undirected (`GraphFrame.asUndirected`) and then use only `AggregateMessages.src` instead of
- * defining bidirectional messages.
+ * Internally, this API builds triplets for each direction that has messages: it joins the
+ * vertices to the edges up to twice to get the vertex state on both ends of each edge. An
+ * important internal optimization detects which vertex columns the messages of each direction
+ * reference, and skips the join for an end of the edge whose state is not referenced. The vertex
+ * ID alone does not need a join, because it is taken from the edge. Without these joins this API
+ * is much faster, so avoid referencing vertex state that the messages do not need. For example,
+ * `AggregateMessages.dst(GraphFrame.ID)` and `AggregateMessages.edge(GraphFrame.DST)` are equally
+ * cheap, but `AggregateMessages.dst("age")` needs a join. If you need bidirectional messages, you
+ * may consider first transforming the graph to undirected (`GraphFrame.asUndirected`) and then
+ * sending messages in one direction only, with `sendToDst()` and `AggregateMessages.src`, instead
+ * of sending messages in both directions.
  *
- * Note: If you use this operation to write an iterative algorithm, you may want to use
- * `checkpoint()` (`localCheckpoint()`) as a workaround for caching issues.
+ * The result is lazy, so persist it if you reuse it. If you use this operation to write an
+ * iterative algorithm, also checkpoint the results (`checkpoint()` or `localCheckpoint()`) to cut
+ * their growing lineage.
  *
  * We can use this function to compute the in-degree of each vertex:
  * {{{
@@ -73,8 +74,7 @@ import org.apache.spark.sql.types.{StructField, StructType}
  * @since 4.5.0
  */
 @Experimental
-class AggregateMessages private[graph] (private val graph: GraphFrame)
-    extends WithIntermediateStorageLevel {
+class AggregateMessages private[graph] (private val graph: GraphFrame) {
 
   import AggregateMessages.{DST_ID, MSG_COL_NAME, SRC_ID}
 
@@ -82,7 +82,7 @@ class AggregateMessages private[graph] (private val graph: GraphFrame)
 
   private var msgToDst: Seq[Column] = Nil
 
-  override protected def sparkSession: SparkSession = graph.vertices.sparkSession
+  private def sparkSession: SparkSession = graph.vertices.sparkSession
 
   /**
    * Sends messages to the source vertex of each edge. Calling it again replaces the messages that
@@ -161,9 +161,12 @@ class AggregateMessages private[graph] (private val graph: GraphFrame)
     sendToDst(expr(value), values.map(expr): _*)
 
   /**
-   * Runs the aggregation, returning the resulting DataFrame of aggregated messages. This is an
-   * eager operation: the result is persisted with the intermediate storage level and materialized
-   * before it is returned. Call `unpersist()` on it when it is no longer needed.
+   * Runs the aggregation, returning the resulting DataFrame of aggregated messages. This is a lazy
+   * operation: it runs no Spark job and persists nothing, so persist the result if you reuse it.
+   *
+   * When messages are sent in both directions, they must have the same structure: messages with
+   * several columns are matched by field name, not by position, so the fields may come in a
+   * different order but must have the same names.
    *
    * This returns a DataFrame with schema:
    *   - column "id": vertex ID
@@ -173,8 +176,10 @@ class AggregateMessages private[graph] (private val graph: GraphFrame)
    * To join this with the original `GraphFrame.vertices`, you can run an inner join of the form:
    * {{{
    *   val g: GraphFrame = ...
-   *   val aggResult = g.aggregateMessages.sendToSrc(msg).agg(aggFunc)
-   *   aggResult.join(g.vertices, ID)
+   *   val aggResult = g.aggregateMessages
+   *     .sendToSrc(AggregateMessages.dst("age"))
+   *     .agg(sum(AggregateMessages.msg).as("neighborAges"))
+   *   aggResult.join(g.vertices, GraphFrame.ID)
    * }}}
    *
    * @param aggCol
@@ -182,15 +187,19 @@ class AggregateMessages private[graph] (private val graph: GraphFrame)
    * @param aggCols
    *   more aggregations of the messages
    * @return
-   *   a persisted `DataFrame` in the form "| id | agg1 | agg2 | ... |", with one column for each
+   *   a lazy `DataFrame` in the form "| id | agg1 | agg2 | ... |", with one column for each
    *   aggregation
    * @throws org.apache.spark.SparkRuntimeException
    *   if messages are sent neither to src nor to dst; set them with `sendToSrc()` or
    *   `sendToDst()`
+   * @throws org.apache.spark.sql.AnalysisException
+   *   if the messages cannot be resolved, or the messages to src and to dst do not have the same
+   *   field names
    *
    * @since 4.5.0
    */
   @varargs
+  @throws[AnalysisException]
   def agg(aggCol: Column, aggCols: Column*): DataFrame = {
     if (msgToSrc.isEmpty && msgToDst.isEmpty) {
       throw GraphErrors.noMessagesError("aggregateMessages", Seq("sendToSrc", "sendToDst"))
@@ -202,26 +211,16 @@ class AggregateMessages private[graph] (private val graph: GraphFrame)
     }
 
     // The triplets are built for each direction, so that each one joins only the vertices that
-    // its own messages need.
-    val messages = Seq(SRC_ID -> msgToSrc, DST_ID -> msgToDst)
+    // its own messages need. The directions are unioned by name, so that the fields of struct
+    // messages are matched by name and not by position.
+    val messages = Seq(SRC -> msgToSrc, DST -> msgToDst)
       .collect {
-        case (idColumn, columns) if columns.nonEmpty =>
-          buildTriplets(columns).select(col(idColumn).as(ID), message(columns).as(MSG_COL_NAME))
+        case (side, columns) if columns.nonEmpty =>
+          buildTriplets(columns).select(col(side)(ID).as(ID), message(columns).as(MSG_COL_NAME))
       }
-      .reduce(_.union(_))
+      .reduce(_.unionByName(_))
 
-    val result = messages
-      .groupBy(ID)
-      .agg(aggCol, aggCols: _*)
-      .persist(getIntermediateStorageLevel)
-    try {
-      result.count()
-    } catch {
-      case NonFatal(e) =>
-        result.unpersist()
-        throw e
-    }
-    result
+    messages.groupBy(ID).agg(aggCol, aggCols: _*)
   }
 
   /**
@@ -234,23 +233,28 @@ class AggregateMessages private[graph] (private val graph: GraphFrame)
    * @param aggCols
    *   more aggregations of the messages, as SQL expressions
    * @return
-   *   a persisted `DataFrame` in the form "| id | agg1 | agg2 | ... |", with one column for each
+   *   a lazy `DataFrame` in the form "| id | agg1 | agg2 | ... |", with one column for each
    *   aggregation
    * @throws org.apache.spark.SparkRuntimeException
    *   if messages are sent neither to src nor to dst; set them with `sendToSrc()` or
    *   `sendToDst()`
+   * @throws org.apache.spark.sql.AnalysisException
+   *   if the messages cannot be resolved, or the messages to src and to dst do not have the same
+   *   field names
    *
    * @since 4.5.0
    */
   @varargs
+  @throws[AnalysisException]
   def agg(aggCol: String, aggCols: String*): DataFrame =
     agg(expr(aggCol), aggCols.map(expr): _*)
 
   /**
-   * The edges with the "src", "edge" and "dst" struct columns, plus the endpoint IDs in the
-   * `SRC_ID` and `DST_ID` columns. The structs have only the fields that `messages` reference.
-   * The vertices are joined only to the endpoints whose fields other than "id" are referenced;
-   * the other endpoints get a struct with the "id" from the edge.
+   * The edges as the "src", "edge" and "dst" struct columns, and no other columns, so that a star
+   * in a message expands to these three only. The structs have only the fields that `messages`
+   * reference, and the vertex structs always have the "id". The vertices are joined only to the
+   * endpoints whose fields other than "id" are referenced; the other endpoints get a struct with
+   * the "id" from the edge. The "edge" column is present only if `messages` reference it.
    */
   private def buildTriplets(messages: Seq[Column]): DataFrame = {
     val vertices = graph.vertices
@@ -276,10 +280,10 @@ class AggregateMessages private[graph] (private val graph: GraphFrame)
           df.withColumn(side, struct(col(idColumn).as(ID)))
         } else {
           df.join(
-            vertices.select(col(ID).as(idColumn), nest(vertices, fields).as(side)),
+            vertices.select(col(ID).as(idColumn), nest(vertices, fields + ID).as(side)),
             idColumn)
         }
-    }
+    }.select((Seq(SRC) ++ (if (edgeFields.isEmpty) Nil else Seq(EDGE)) :+ DST).map(col): _*)
   }
 }
 
