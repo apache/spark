@@ -309,6 +309,57 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("a descriptor derived before nested schema pruning does not apply to a pruned column") {
+    val unpruned = StructType(Seq(
+      StructField("a", CharType(2)),
+      StructField("b", CharType(3))))
+    def prunedTo(fieldName: String): StructType =
+      StructType(Seq(StructField(fieldName, StringType)))
+    def rejects(rawType: DataType, prunedType: DataType): Unit = {
+      val unprunedOutput = Seq(attr("c", rawType))
+      val descriptor =
+        CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, unprunedOutput).get
+      intercept[IllegalArgumentException] {
+        descriptor.normalizedExprs(Seq(AttributeReference("c", prunedType)()))
+      }
+    }
+    // The field that remains is not the one at the position that the descriptor recorded, and the
+    // number of fields differs.
+    rejects(unpruned, prunedTo("b"))
+    rejects(unpruned, prunedTo("a"))
+    rejects(ArrayType(unpruned), ArrayType(prunedTo("b")))
+    rejects(MapType(StringType, unpruned), MapType(StringType, prunedTo("b")))
+  }
+
+  test("nested nullability does not matter to the layout check") {
+    // The raw type comes from the catalog string, so it is always all-nullable.
+    def column(dataType: DataType, rawType: DataType): Attribute = {
+      AttributeReference("c", dataType, nullable = true, attr("c", rawType).metadata)()
+    }
+    def padded(output: Attribute, row: InternalRow): InternalRow = {
+      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(output)).get
+        .rowProjection(Seq(output))(row)
+    }
+
+    val struct = column(
+      StructType(Seq(StructField("f", StringType, nullable = false))),
+      StructType(Seq(StructField("f", CharType(3)))))
+    assert(padded(struct, InternalRow(InternalRow(utf8("x")))).getStruct(0, 1)
+      .getUTF8String(0) === utf8("x  "))
+
+    val array = column(ArrayType(StringType, containsNull = false), ArrayType(CharType(3)))
+    assert(padded(array, InternalRow(new GenericArrayData(Array(utf8("x")))))
+      .getArray(0).getUTF8String(0) === utf8("x  "))
+
+    val map = column(
+      MapType(StringType, StringType, valueContainsNull = false),
+      MapType(StringType, CharType(3)))
+    val mapRow = padded(map, InternalRow(new ArrayBasedMapData(
+      new GenericArrayData(Array(utf8("k"))), new GenericArrayData(Array(utf8("v"))))))
+    assert(mapRow.getMap(0).keyArray().getUTF8String(0) === utf8("k"))
+    assert(mapRow.getMap(0).valueArray().getUTF8String(0) === utf8("v  "))
+  }
+
   test("metadata that does not describe the column is an internal error") {
     val missingField = AttributeReference(
       "s",
