@@ -71,8 +71,6 @@ private object TreeNode {
     lookup.findVarHandle(classOf[TreeNode[_]], "heightCacheValue", classOf[Integer])
   val hashCodeCache =
     lookup.findVarHandle(classOf[TreeNode[_]], "hashCodeCacheValue", classOf[Integer])
-  val allChildrenCache = lookup.findVarHandle(
-    classOf[TreeNode[_]], "allChildrenCacheValue", classOf[IdentityHashMap[_, _]])
 }
 
 // A tag of a `TreeNode`, which defines name and type
@@ -1005,21 +1003,14 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    */
   protected def stringArgs: Iterator[Any] = productIterator
 
-  @volatile private var allChildrenCacheValue: IdentityHashMap[TreeNode[_], Any] = _
+  // Not cached: only plan strings use it, and a cached map stayed alive on every rendered node.
   private def allChildren: IdentityHashMap[TreeNode[_], Any] = {
-    var value = allChildrenCacheValue
-    if (value eq null) {
-      val computed = new IdentityHashMap[TreeNode[_], Any]()
-      (children ++ innerChildren).foreach {
-        computed.put(_, null)
-      }
-      if (TreeNode.allChildrenCache.compareAndSet(this, null, computed)) {
-        value = computed
-      } else {
-        value = allChildrenCacheValue
-      }
+    val all = children ++ innerChildren
+    val computed = new IdentityHashMap[TreeNode[_], Any](all.size)
+    all.foreach {
+      computed.put(_, null)
     }
-    value
+    computed
   }
 
   private def redactMapString[K, V](map: Map[K, V], maxFields: Int): List[String] = {
@@ -1046,7 +1037,10 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
   }
 
   /** Returns a string representing the arguments to this node, minus any children */
-  def argString(maxFields: Int): String = stringArgs.flatMap {
+  def argString(maxFields: Int): String = argString(maxFields, allChildren)
+
+  private def argString(
+      maxFields: Int, allChildren: IdentityHashMap[TreeNode[_], Any]): String = stringArgs.flatMap {
     case tn: TreeNode[_] if allChildren.containsKey(tn) => Nil
     case Some(tn: TreeNode[_]) if allChildren.containsKey(tn) => Nil
     case Some(tn: TreeNode[_]) => tn.simpleString(maxFields) :: Nil
