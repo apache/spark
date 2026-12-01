@@ -1318,7 +1318,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     test("SPARK-59268: re-materializing a streaming table with column comment changes " +
       s"(keepExistingColumnMetadata=$keepExisting)") {
       withKeepExistingColumnMetadata(keepExisting) {
-        withRecordingCatalog {
+        withRecordingCatalog() {
           materializeStreamingTable("t", commentedSchema("x1", "y1", "a1"), Map.empty)
           assert(recordingCatalog.recordedAlters.isEmpty)
 
@@ -1343,7 +1343,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     test("SPARK-59268: a comment change under consecutive arrays in a streaming table update " +
       s"(keepExistingColumnMetadata=$keepExisting)") {
       withKeepExistingColumnMetadata(keepExisting) {
-        withRecordingCatalog {
+        withRecordingCatalog() {
           materializeStreamingTable("t", nestedArrayCommentSchema("c1"), Map.empty)
           assert(recordingCatalog.recordedAlters.isEmpty)
 
@@ -1796,31 +1796,44 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     }
   }
 
-  test("SPARK-59269: streaming table applies a changed or dropped declared default") {
-    withRecordingCatalog() {
-      def schema(b: StructField): StructType = new StructType().add("a", IntegerType).add(b)
-      def currentDefaultOfB: Option[String] =
-        recordingTableSchema("st")("b").getCurrentDefaultValue()
+  Seq(false, true).foreach { keepExisting =>
+    test("SPARK-59269: streaming table applies a changed or dropped declared default " +
+      s"(keepExistingColumnMetadata=$keepExisting)") {
+      withKeepExistingColumnMetadata(keepExisting) {
+        withRecordingCatalog() {
+          def schema(b: StructField): StructType = new StructType().add("a", IntegerType).add(b)
+          def currentDefaultOfB: Option[String] =
+            recordingTableSchema("st")("b").getCurrentDefaultValue()
 
-      materializeStreamingTable("st", schema(intWithDeclaredDefault("b", "0")), Map.empty)
-      assert(currentDefaultOfB === Some("0"))
-      materializeStreamingTable("st", schema(intWithDeclaredDefault("b", "42")), Map.empty)
-      assert(currentDefaultOfB === Some("42"))
-      materializeStreamingTable("st", schema(StructField("b", IntegerType)), Map.empty)
-      assert(currentDefaultOfB.isEmpty)
+          materializeStreamingTable("st", schema(intWithDeclaredDefault("b", "0")), Map.empty)
+          assert(currentDefaultOfB === Some("0"))
+          // The legacy setting keeps the table's default, as it keeps its comments.
+          materializeStreamingTable("st", schema(intWithDeclaredDefault("b", "42")), Map.empty)
+          assert(currentDefaultOfB === (if (keepExisting) Some("0") else Some("42")))
+          materializeStreamingTable("st", schema(StructField("b", IntegerType)), Map.empty)
+          assert(currentDefaultOfB === (if (keepExisting) Some("0") else None))
+        }
+      }
     }
   }
 
-  /** Where defaults cannot be stored: a catalog without the capability, or the session conf. */
+  /**
+   * Where defaults cannot be stored: a catalog without the capability, or the session conf. Each
+   * case carries the error condition and parameters `ALTER TABLE` raises for a declared default.
+   */
   private val defaultsUnsupportedCases = Seq(
     ("catalog without SUPPORT_COLUMN_DEFAULT_VALUE",
-      classOf[NoColumnDefaultsRecordingCatalog], SQLConf.ENABLE_DEFAULT_COLUMNS.key -> "true"),
+      classOf[NoColumnDefaultsRecordingCatalog], SQLConf.ENABLE_DEFAULT_COLUMNS.key -> "true",
+      "UNSUPPORTED_FEATURE.TABLE_OPERATION", Map(
+        "tableName" -> s"`$recordingCatalogName`.`$recordingNamespace`.`mv`",
+        "operation" -> "column default value")),
     ("spark.sql.defaultColumn.enabled=false",
-      classOf[RecordingInMemoryTableCatalog], SQLConf.ENABLE_DEFAULT_COLUMNS.key -> "false"))
+      classOf[RecordingInMemoryTableCatalog], SQLConf.ENABLE_DEFAULT_COLUMNS.key -> "false",
+      "UNSUPPORTED_DEFAULT_VALUE.WITH_SUGGESTION", Map.empty[String, String]))
 
   test("SPARK-59269: an inherited default is not sent where defaults are not supported") {
     withSourceWithDefault { source =>
-      defaultsUnsupportedCases.foreach { case (caseName, catalogClass, conf) =>
+      defaultsUnsupportedCases.foreach { case (caseName, catalogClass, conf, _, _) =>
         withRecordingCatalog(catalogClass) {
           withSQLConf(conf) {
             materializeMaterializedView("mv", spark.sql(s"SELECT a FROM $source"))
@@ -1841,13 +1854,8 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   test("SPARK-59269: a declared default fails the run where defaults are not supported") {
     val withoutB = new StructType().add("a", IntegerType)
     val withB = withoutB.add(intWithDeclaredDefault("b", "7"))
-    val expectedErrors = Seq(
-      ("UNSUPPORTED_FEATURE.TABLE_OPERATION", Map(
-        "tableName" -> s"`$recordingCatalogName`.`$recordingNamespace`.`mv`",
-        "operation" -> "column default value")),
-      ("UNSUPPORTED_DEFAULT_VALUE.WITH_SUGGESTION", Map.empty[String, String]))
-    defaultsUnsupportedCases.zip(expectedErrors).foreach {
-      case ((caseName, catalogClass, conf), (condition, parameters)) =>
+    defaultsUnsupportedCases.foreach {
+      case (caseName, catalogClass, conf, condition, parameters) =>
         withRecordingCatalog(catalogClass) {
           withSQLConf(conf) {
             materializeMaterializedView("mv", allNullsDf(withoutB), Some(withoutB))

@@ -41,6 +41,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructTyp
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.CreateViewCommand
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.{
   PipelinesCatalogUtils,
@@ -420,13 +421,11 @@ object DatasetManager extends Logging {
           mergeWithDesiredMetadata =
             !context.spark.sessionState.conf.legacyPipelinesKeepStreamingTableColumnMetadata,
           defaultsDeclared = table.specifiedSchema.isDefined,
-          defaultColumnsEnabled = context.spark.sessionState.conf.enableDefaultColumns,
           caseSensitive = effectiveCaseSensitive
         )
       case None =>
-        // Known limitation: unlike `evolveTable`, creation passes the schema's defaults to the
-        // catalog without checking that the catalog and `spark.sql.defaultColumn.enabled` support
-        // them.
+        // Unlike `evolveTable`, creation passes the schema's defaults to the catalog without
+        // checking that the catalog and `spark.sql.defaultColumn.enabled` support them.
         createTable(
           catalog = catalog,
           tableIdentifier = identifier,
@@ -578,7 +577,6 @@ object DatasetManager extends Logging {
             // types that `diffSchemas` cannot evolve.
             mergeWithDesiredMetadata = false,
             defaultsDeclared = false,
-            defaultColumnsEnabled = context.spark.sessionState.conf.enableDefaultColumns,
             caseSensitive = caseSensitive
           )
         case None =>
@@ -716,7 +714,6 @@ object DatasetManager extends Logging {
    * @param defaultsDeclared        whether the desired schema's defaults are declared in the
    *                                pipeline rather than inherited from the flows' sources, see
    *                                [[withoutUnsupportedDefaults]].
-   * @param defaultColumnsEnabled   the session's `spark.sql.defaultColumn.enabled`.
    * @param caseSensitive           whether the additive schema merge treats field names differing
    *                                only in case as distinct columns. Callers should pass the
    *                                effective `spark.sql.caseSensitive` used to resolve the schema
@@ -736,7 +733,6 @@ object DatasetManager extends Logging {
       mergeWithExistingSchema: Boolean,
       mergeWithDesiredMetadata: Boolean,
       defaultsDeclared: Boolean,
-      defaultColumnsEnabled: Boolean,
       caseSensitive: Boolean): Unit = {
     val currentSchema = v2ColumnsToStructType(existingTable.columns())
     val targetSchema = if (mergeWithExistingSchema && mergeWithDesiredMetadata) {
@@ -757,8 +753,7 @@ object DatasetManager extends Logging {
       diffSchemas(currentSchema, targetSchema),
       catalog,
       tableIdentifier,
-      defaultsDeclared,
-      defaultColumnsEnabled)
+      defaultsDeclared)
     // A comment change can remove a comment that was set directly on the table, which the
     // pipeline cannot restore, so record which columns had theirs changed.
     val columnsWithCommentChange = columnChanges.collect {
@@ -816,14 +811,13 @@ object DatasetManager extends Logging {
       columnChanges: Seq[TableChange],
       catalog: TableCatalog,
       tableIdentifier: Identifier,
-      defaultsDeclared: Boolean,
-      defaultColumnsEnabled: Boolean): Seq[TableChange] = {
+      defaultsDeclared: Boolean): Seq[TableChange] = {
     def setsDefault(change: TableChange): Boolean = change match {
       case add: TableChange.AddColumn => add.defaultValue() != null
       case update: TableChange.UpdateColumnDefaultValue => update.newCurrentDefault() != null
       case _ => false
     }
-    val unsupported: Option[(String, () => Throwable)] = if (!defaultColumnsEnabled) {
+    val unsupported: Option[(String, () => Throwable)] = if (!SQLConf.get.enableDefaultColumns) {
       Some(("spark.sql.defaultColumn.enabled is false", () => new AnalysisException(
         errorClass = "UNSUPPORTED_DEFAULT_VALUE.WITH_SUGGESTION", messageParameters = Map.empty)))
     } else if (!catalog.capabilities().contains(
