@@ -17,9 +17,15 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+import java.nio.file.Files
+
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 
 class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   import testImplicits._
@@ -42,6 +48,84 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     }
     assert(e.getMessage.contains("without a watermark on the right input that bounds the " +
       "state of the left input"))
+  }
+
+  // The join of the test above, which loses matches.
+  private def joinWithoutRightWatermark(): (MemoryStream[(Int, Int)], DataFrame) = {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val left = leftInput.toDF().toDF("lk", "t")
+      .select($"lk", timestamp_seconds($"t").as("lt"))
+      .withWatermark("lt", "10 seconds")
+    val right = rightInput.toDF().toDF("rk", "t")
+      .select($"rk", timestamp_seconds($"t").as("rt"))
+    (leftInput, left.join(right, expr("lk = rk AND lt = rt"), "left_outer"))
+  }
+
+  private val directionWarning = "only logs this as a warning"
+
+  // Runs the join once with the correctness check off, so that it only logs a warning, and
+  // checks that warning.
+  private def writeCheckpoint(checkpoint: File): Unit = {
+    val (leftInput, joined) = joinWithoutRightWatermark()
+    val logAppender = new LogAppender("watermark direction warning")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(leftInput, (1, 5)),
+          CheckNewAnswer(),
+          StopStream)
+      }
+    }
+    assert(logAppender.loggingEvents.exists { event =>
+      val message = event.getMessage.getFormattedMessage
+      message.contains("STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE") &&
+        message.contains(directionWarning)
+    })
+  }
+
+  test("a checkpoint that records the watermark direction check fails at restart") {
+    withTempDir { checkpoint =>
+      writeCheckpoint(checkpoint)
+      val (leftInput, joined) = joinWithoutRightWatermark()
+      val e = intercept[AnalysisException] {
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(leftInput, (2, 6)),
+          CheckNewAnswer())
+      }
+      assert(e.getMessage.contains("STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE"))
+    }
+  }
+
+  test("a checkpoint written before the watermark direction check only warns at restart") {
+    withTempDir { checkpoint =>
+      writeCheckpoint(checkpoint)
+      // Remove the conf from the offset log, as in a checkpoint written before it existed.
+      val key = SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key
+      new File(checkpoint, "offsets").listFiles().foreach { file =>
+        if (file.getName.endsWith(".crc")) {
+          assert(file.delete())
+        } else {
+          val content = Files.readString(file.toPath)
+          val updated = content.replace(s""""$key":"true",""", "")
+            .replace(s""","$key":"true"""", "")
+          assert(!updated.contains(key))
+          Files.writeString(file.toPath, updated)
+        }
+      }
+      val (leftInput, joined) = joinWithoutRightWatermark()
+      val logAppender = new LogAppender("watermark direction warning at restart")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(leftInput, (2, 6)),
+          CheckNewAnswer())
+      }
+      assert(logAppender.loggingEvents.exists(
+        _.getMessage.getFormattedMessage.contains(directionWarning)))
+    }
   }
 
   private def watermarkedInputs(): (MemoryStream[(Int, Int, Int)], MemoryStream[(Int, Int, Int)],

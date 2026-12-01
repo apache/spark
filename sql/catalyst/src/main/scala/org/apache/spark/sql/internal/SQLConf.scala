@@ -4717,8 +4717,11 @@ object SQLConf {
         "constant, or through a range condition. " +
         "Otherwise, later rows of the other input can match rows that were already evicted, " +
         "or, in a full outer join without a watermarked equality key, the join never evicts " +
-        "that input, so its unmatched rows are never output. When false, only the check of " +
-        "earlier versions applies.")
+        "that input, so its unmatched rows are never output. A streaming query keeps the " +
+        "value recorded in its checkpoint, and one restarted from a checkpoint without it " +
+        "uses false. When false, or when " +
+        "spark.sql.streaming.statefulOperator.checkCorrectness.enabled is false, the check only " +
+        "logs a warning.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

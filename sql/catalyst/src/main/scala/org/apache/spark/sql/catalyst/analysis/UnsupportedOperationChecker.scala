@@ -736,8 +736,15 @@ object UnsupportedOperationChecker extends Logging {
           "the nullable side and an appropriate range condition")(join)
     }
 
-    if (SQLConf.get.getConf(SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED)) {
+    // A query restarted from a checkpoint written before this check reads the conf as false
+    // from its checkpoint, see StreamingQueryManager, so it only logs a warning.
+    val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled &&
+      SQLConf.get.getConf(SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED)
+    try {
       checkStreamStreamJoinWatermarkDirection(join)
+    } catch {
+      case e: AnalysisException if !failWhenDetected =>
+        logWarning(log"${MDC(ANALYSIS_ERROR, e.message)};\n${MDC(QUERY_PLAN, join)}", e)
     }
   }
 
@@ -755,6 +762,9 @@ object UnsupportedOperationChecker extends Logging {
    *  rt`; and, without a watermarked key, a range condition on a column other than the
    *  watermarked one, which eviction does not compare. It also reads the analyzed keys, so a
    *  later rewrite other than the removal of a no-op cast can still move the eviction ordinal.
+   * TODO: [SPARK-61989] When eviction picks a key per input, read that per-input ordinal here
+   *  under the same conditions, so the check accepts joins such as `la = ra AND lb = rb` with
+   *  watermarks on `la` and `rb`, whose inputs that eviction bounds by `lb` and `ra`.
    */
   private def checkStreamStreamJoinWatermarkDirection(join: Join): Unit = {
     val (leftKeys, rightKeys) = join match {
@@ -789,7 +799,9 @@ object UnsupportedOperationChecker extends Logging {
           "joinType" -> join.joinType.toString,
           "stateSide" -> stateSide,
           "otherSide" -> otherSide,
-          "config" -> toSQLConf(SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key))
+          "checkConfig" -> toSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key),
+          "directionConfig" ->
+            toSQLConf(SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key))
         // Without a watermarked equality key, only a range condition evicts this input.
         val (subClass, equality) = keyOrdinal match {
           case Some(ordinal) =>

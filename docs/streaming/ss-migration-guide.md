@@ -91,9 +91,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   a key shifted backward, such as `leftTime = rightTime - INTERVAL 10 SECONDS`, and on a key in
   any other form than the event-time column or the end of its window, optionally shifted forward
   by constants, such as a UDF of that column. A full outer join needs watermarks on both inputs.
-  As a result, existing queries with such joins fail to restart. To restore the earlier check, set
-  `spark.sql.streaming.join.checkWatermarkDirection.enabled` to `false`. The checkpoint does not
-  record this conf, so set it each time such a query restarts.
+  Queries restarted from checkpoints written by earlier versions only log a warning. To log a
+  warning instead of failing for a new query, set
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to `false`.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

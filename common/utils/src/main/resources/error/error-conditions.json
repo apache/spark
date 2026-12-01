@@ -8960,12 +8960,12 @@
     "subClass" : {
       "EQUALITY_KEY" : {
         "message" : [
-          "The join evicts the state by the equality <equality>, whose <otherSide> side must be the <otherSide> input's event-time column or the end of its window, optionally shifted forward by a constant. Otherwise, a later row of the <otherSide> input can match a <stateSide> row that the join already evicted. To skip this check, set <config> to false."
+          "The join evicts the state by the equality <equality>, whose <otherSide> side must be the <otherSide> input's event-time column or the end of its window, optionally shifted forward by a constant. Otherwise, a later row of the <otherSide> input can match a <stateSide> row that the join already evicted. The query fails on this only when <checkConfig> is true and its checkpoint records <directionConfig> as true, as a new checkpoint does; otherwise it only logs this as a warning."
         ]
       },
       "NO_EVICTION" : {
         "message" : [
-          "Add an equality on the <otherSide> input's event-time column, or a range condition that bounds the <stateSide> input by the <otherSide> input's watermark. Otherwise, the join never evicts the <stateSide> input's state, so its unmatched rows are never output. To skip this check, set <config> to false."
+          "Add an equality on the <otherSide> input's event-time column, or a range condition that bounds the <stateSide> input by the <otherSide> input's watermark. Otherwise, the join never evicts the <stateSide> input's state, so its unmatched rows are never output. The query fails on this only when <checkConfig> is true and its checkpoint records <directionConfig> as true, as a new checkpoint does; otherwise it only logs this as a warning."
         ]
       }
     },

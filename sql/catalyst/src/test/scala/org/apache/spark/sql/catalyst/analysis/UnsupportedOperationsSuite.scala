@@ -849,8 +849,33 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
           "stateSide" -> "left",
           "otherSide" -> "right",
           "equality" -> "\"(lt = rt)\"",
-          "config" -> "\"spark.sql.streaming.join.checkWatermarkDirection.enabled\""))
+          "checkConfig" -> "\"spark.sql.streaming.statefulOperator.checkCorrectness.enabled\"",
+          "directionConfig" -> "\"spark.sql.streaming.join.checkWatermarkDirection.enabled\""))
     }
+
+    // With the correctness check off, the same join only logs a warning.
+    assertSupportedInStreamingPlan("LeftOuter join on event time with left watermark only, " +
+        "correctness check disabled",
+      new TestStreamingRelation(Seq(leftKey, lt)).join(
+        new TestStreamingRelation(Seq(rightKey, rightTime)), joinType = LeftOuter,
+        condition = Some(leftKey === rightKey && lt === rightTime)),
+      OutputMode.Append(),
+      SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false")
+
+    // Eviction evicts both inputs by `la`, the first watermarked key, so a later right row with
+    // `rb` above the watermark can match an evicted left row. SPARK-61989, which evicts each
+    // input by the opposite input's watermarked key, makes this join sound.
+    val la = AttributeReference("la", TimestampType)().withMetadata(watermarkMetadata)
+    val lb = AttributeReference("lb", TimestampType)()
+    val ra = AttributeReference("ra", TimestampType)()
+    val rb = AttributeReference("rb", TimestampType)().withMetadata(watermarkMetadata)
+    assertNotSupportedInStreamingPlan(
+      "FullOuter join on two keys with watermarks on different ones",
+      new TestStreamingRelation(Seq(la, lb)).join(new TestStreamingRelation(Seq(ra, rb)),
+        joinType = FullOuter, condition = Some(la === ra && lb === rb)),
+      OutputMode.Append(),
+      Seq("without a watermark on the right input that bounds the state of the left input"),
+      condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
   }
 
   // multi-aggregations only supported in Append mode
