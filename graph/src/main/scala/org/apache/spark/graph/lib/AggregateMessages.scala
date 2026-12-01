@@ -22,7 +22,7 @@ import scala.annotation.varargs
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, EDGE, ID, SRC}
-import org.apache.spark.sql.{AnalysisException, Column, DataFrame, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
 import org.apache.spark.sql.functions.{col, expr, struct}
 import org.apache.spark.sql.types.{StructField, StructType}
@@ -166,7 +166,8 @@ class AggregateMessages private[graph] (private val graph: GraphFrame) {
    *
    * When messages are sent in both directions, they must have the same structure: messages with
    * several columns are matched by field name, not by position, so the fields may come in a
-   * different order but must have the same names.
+   * different order but must have the same names. Otherwise, or if the messages cannot be
+   * resolved, this throws an `AnalysisException`.
    *
    * This returns a DataFrame with schema:
    *   - column "id": vertex ID
@@ -192,14 +193,10 @@ class AggregateMessages private[graph] (private val graph: GraphFrame) {
    * @throws org.apache.spark.SparkRuntimeException
    *   if messages are sent neither to src nor to dst; set them with `sendToSrc()` or
    *   `sendToDst()`
-   * @throws org.apache.spark.sql.AnalysisException
-   *   if the messages cannot be resolved, or the messages to src and to dst do not have the same
-   *   field names
    *
    * @since 4.5.0
    */
   @varargs
-  @throws[AnalysisException]
   def agg(aggCol: Column, aggCols: Column*): DataFrame = {
     if (msgToSrc.isEmpty && msgToDst.isEmpty) {
       throw GraphErrors.noMessagesError("aggregateMessages", Seq("sendToSrc", "sendToDst"))
@@ -238,14 +235,10 @@ class AggregateMessages private[graph] (private val graph: GraphFrame) {
    * @throws org.apache.spark.SparkRuntimeException
    *   if messages are sent neither to src nor to dst; set them with `sendToSrc()` or
    *   `sendToDst()`
-   * @throws org.apache.spark.sql.AnalysisException
-   *   if the messages cannot be resolved, or the messages to src and to dst do not have the same
-   *   field names
    *
    * @since 4.5.0
    */
   @varargs
-  @throws[AnalysisException]
   def agg(aggCol: String, aggCols: String*): DataFrame =
     agg(expr(aggCol), aggCols.map(expr): _*)
 
