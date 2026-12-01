@@ -65,6 +65,19 @@ class IdentifyChangedFilesFromGitHistoryTests(unittest.TestCase):
     def test_unmatched_commit_selects_root_module(self):
         self.assertIn(modules.root, self.changed_modules("50a0496a43", "6765ef9"))
 
+    def test_renamed_file_lists_both_paths(self):
+        # 65bd338c62b moves getGpusResources.sh from resources/ to scripts/ with no other changes.
+        changed_files = identify_changed_files_from_git_commits(
+            "65bd338c62b", target_ref="c647f9011c2"
+        )
+        self.assertCountEqual(
+            changed_files,
+            [
+                "examples/src/main/resources/getGpusResources.sh",
+                "examples/src/main/scripts/getGpusResources.sh",
+            ],
+        )
+
 
 class DetermineModulesToTestTests(unittest.TestCase):
     def test_root_short_circuits_dependents(self):
