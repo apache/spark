@@ -574,6 +574,12 @@ class KeyGroupedPartitioningPackCatalystRuntimeFilterSuite
   override def sparkConf: SparkConf = PackV2ScanPartitionsSuite.withPacking(super.sparkConf)
 }
 
+/** Re-run per-partition runtime bloom filters, which the scan applies to each of its splits. */
+@DataSourceV2Test
+class PerPartitionRuntimeFilterPackScanPartitionsSuite extends PerPartitionRuntimeFilterSuite {
+  override def sparkConf: SparkConf = PackV2ScanPartitionsSuite.withPacking(super.sparkConf)
+}
+
 /** Re-run row-level operations, whose shuffled target scans can be packed. */
 @DataSourceV2Test
 class GroupBasedDeleteFromTablePackScanPartitionsSuite extends GroupBasedDeleteFromTableSuite {
