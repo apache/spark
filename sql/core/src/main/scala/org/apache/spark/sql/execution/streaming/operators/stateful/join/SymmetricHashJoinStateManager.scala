@@ -295,8 +295,6 @@ class SymmetricHashJoinStateManagerV4(
     }
   }
 
-  // TODO(SPARK-61986): A NULL window struct join key still throws a NullPointerException here;
-  //   SPARK-61986 keeps rows whose watermarked join key is NULL out of the state.
   private val extractEventTimeFnFromKey: UnsafeRow => Option[Long] = { row =>
     joinKeyOrdinalForWatermark.map { idx =>
       val attr = keyAttributes(idx)
@@ -2483,9 +2481,10 @@ object SymmetricHashJoinStateManager {
       case KeyToNumValuesType =>
         new NoopStatePartitionKeyExtractor(stateKeySchema)
       case KeyWithTsToValuesType | TsWithKeyType =>
-        // For v4 stores, the logical key schema in the schema file is just the join key
-        // (timestamp is managed by the encoder), so the state key IS the partition key.
-        new NoopStatePartitionKeyExtractor(stateKeySchema)
+        // For v4 stores, the key schema in the schema file is the join key followed by the
+        // event time (see `getSchemaForStateStores`). Drop the event time to get the partition
+        // key, as the join shuffles rows by the join key alone.
+        new DropLastNFieldsStatePartitionKeyExtractor(stateKeySchema, numLastColsToDrop = 1)
     }
   }
 
