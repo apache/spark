@@ -20,6 +20,7 @@ package org.apache.spark.network.shuffle;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -136,10 +137,11 @@ public class ExternalBlockHandler extends RpcHandler
    * Validates the local directories an executor reports against the service's configured roots.
    * Applied at the RPC boundary so both the block resolver and the merged-shuffle manager get
    * validated paths at registration. Throws {@link IllegalArgumentException} if an entry is not
-   * allowed.
+   * allowed. Returns the canonical path of each entry, so the block resolver can pin the form that
+   * was checked.
    */
-  public void validateLocalDirs(String[] localDirs, String appId) {
-    localDirValidator.validate(localDirs, appId);
+  public Map<String, Path> validateLocalDirs(String[] localDirs, String appId) {
+    return localDirValidator.validate(localDirs, appId);
   }
 
   /** Enables mocking out the StreamManager and BlockManager. */
@@ -239,8 +241,8 @@ public class ExternalBlockHandler extends RpcHandler
         checkAuth(client, msg.appId);
         // Validate executor-supplied localDirs once here, at the RPC boundary, so both the block
         // resolver and the merged-shuffle manager get validated paths at registration.
-        validateLocalDirs(msg.executorInfo.localDirs, msg.appId);
-        blockManager.registerExecutor(msg.appId, msg.execId, msg.executorInfo);
+        Map<String, Path> pinnedDirs = validateLocalDirs(msg.executorInfo.localDirs, msg.appId);
+        blockManager.registerExecutor(msg.appId, msg.execId, msg.executorInfo, pinnedDirs);
         mergeManager.registerExecutor(msg.appId, msg.executorInfo);
         callback.onSuccess(ByteBuffer.wrap(new byte[0]));
       } finally {

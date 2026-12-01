@@ -21,7 +21,10 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.spark.internal.SparkLogger;
 import org.apache.spark.internal.SparkLoggerFactory;
@@ -57,22 +60,29 @@ class LocalDirValidator {
     this.requireAppScopedLocalDirs = requireAppScopedLocalDirs;
   }
 
-  void validate(String[] localDirs, String appId) {
+  /**
+   * Validates {@code localDirs} and returns the canonical path of each entry, so a caller can pin
+   * exactly the form that was checked rather than resolving it again. Empty when no roots are
+   * configured, since then nothing is resolved.
+   */
+  Map<String, Path> validate(String[] localDirs, String appId) {
     if (allowedLocalDirRoots.isEmpty()) {
-      return;
+      return Collections.emptyMap();
     }
     if (localDirs == null) {
       throw new IllegalArgumentException("localDirs must not be null");
     }
+    Map<String, Path> canonicalDirs = new HashMap<>();
     for (String localDir : localDirs) {
       if (localDir == null || localDir.isEmpty()) {
         throw new IllegalArgumentException("localDirs entries must be non-null and non-empty");
       }
-      validateContained(localDir, appId);
+      canonicalDirs.put(localDir, validateContained(localDir, appId));
     }
+    return canonicalDirs;
   }
 
-  private void validateContained(String localDir, String appId) {
+  private Path validateContained(String localDir, String appId) {
     Path canonical;
     try {
       canonical = new File(localDir).getCanonicalFile().toPath();
@@ -95,6 +105,7 @@ class LocalDirValidator {
       throw new IllegalArgumentException(
         "localDirs entry is not within application " + appId + "'s directory: " + localDir);
     }
+    return canonical;
   }
 
   private static boolean pathContainsSegment(Path path, String segment) {

@@ -23,6 +23,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.Set;
@@ -498,6 +499,75 @@ public class ExternalShuffleBlockResolverSuite {
     } finally {
       JavaUtils.deleteRecursively(dbDir);
     }
+  }
+
+  /**
+   * With roots configured, a reloaded executor whose local dir cannot be canonicalized, as on a
+   * disk returning I/O errors, is dropped, and its row is kept. Without roots it is kept.
+   */
+  @Test
+  public void reloadDropsExecutorWithUnresolvableLocalDirUnderRoots() throws Exception {
+    File root = Files.createTempDirectory("ess-local-root").toFile();
+    File dbDir = Files.createTempDirectory("ess-db").toFile();
+    try {
+      File dbFile = new File(dbDir, "registeredExecutors.rdb");
+      File localDir = new File(root, "a/blockmgr-x");
+      assertTrue(localDir.mkdirs(), "precondition: directory created");
+
+      ExternalShuffleBlockResolver writer = new ExternalShuffleBlockResolver(conf, dbFile);
+      try {
+        writer.registerExecutor("app0", "exec0",
+          new ExecutorShuffleInfo(new String[] { localDir.getPath() }, 64, SORT_MANAGER));
+      } finally {
+        writer.close();
+      }
+
+      // Replace "a" with a symlink loop so getCanonicalFile throws an IOException.
+      JavaUtils.deleteRecursively(new File(root, "a"));
+      File a = new File(root, "a");
+      File b = new File(root, "b");
+      createSymbolicLinkOrSkip(a, b);
+      createSymbolicLinkOrSkip(b, a);
+
+      AppExecId exec0 = new AppExecId("app0", "exec0");
+      LocalDirValidator validator = new LocalDirValidator(new String[] { root.getPath() }, false);
+      ExternalShuffleBlockResolver reader =
+        new ExternalShuffleBlockResolver(conf, dbFile, Runnable::run, validator);
+      try {
+        assertTrue(reader.executors.isEmpty());
+        assertEquals(Set.of(exec0),
+          ExternalShuffleBlockResolver.reloadRegisteredExecutors(reader.db).keySet());
+      } finally {
+        reader.close();
+      }
+
+      // Without configured roots the dir is not resolved at reload, so the executor is kept.
+      ExternalShuffleBlockResolver noRoots = new ExternalShuffleBlockResolver(conf, dbFile);
+      try {
+        assertEquals(Set.of(exec0), noRoots.executors.keySet());
+      } finally {
+        noRoots.close();
+      }
+    } finally {
+      JavaUtils.deleteRecursively(root);
+      JavaUtils.deleteRecursively(dbDir);
+    }
+  }
+
+  /**
+   * registerExecutor pins the canonical path its caller validated, not a fresh resolution, so the
+   * pinned form is the one that was checked.
+   */
+  @Test
+  public void registerExecutorPinsTheValidatedCanonicalPath() throws IOException {
+    ExternalShuffleBlockResolver resolver =
+      new ExternalShuffleBlockResolver(conf, null, Runnable::run);
+    String localDir = new File(System.getProperty("java.io.tmpdir"), "ess-pin-x").getPath();
+    Path validated = new File(System.getProperty("java.io.tmpdir"), "ess-pin-validated").toPath();
+    resolver.registerExecutor("app0", "exec0",
+      new ExecutorShuffleInfo(new String[] { localDir }, 64, SORT_MANAGER),
+      Map.of(localDir, validated));
+    assertEquals(validated, resolver.canonicalLocalDirs.get(localDir));
   }
 
   /**
