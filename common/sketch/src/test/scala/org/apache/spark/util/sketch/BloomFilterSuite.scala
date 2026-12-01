@@ -17,7 +17,7 @@
 
 package org.apache.spark.util.sketch
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, EOFException, ObjectInputStream, ObjectOutputStream, ObjectStreamClass}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, EOFException, InputStream, ObjectInputStream, ObjectOutputStream, ObjectStreamClass}
 
 import scala.reflect.ClassTag
 import scala.util.Random
@@ -268,20 +268,46 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     }
   }
 
+  // A stream of `bytes` that returns at most 3 bytes for each read and supports no `mark`.
+  private class ShortReads(bytes: Array[Byte]) extends InputStream {
+    private var pos = 0
+
+    override def read(): Int = if (pos < bytes.length) {
+      pos += 1
+      bytes(pos - 1) & 0xff
+    } else {
+      -1
+    }
+
+    override def read(b: Array[Byte], off: Int, len: Int): Int = if (len == 0) {
+      0
+    } else if (pos >= bytes.length) {
+      -1
+    } else {
+      val n = math.min(math.min(len, 3), bytes.length - pos)
+      System.arraycopy(bytes, pos, b, off, n)
+      pos += n
+      n
+    }
+  }
+
   test("SPARK-62422: readFrom reads no further than its filter") {
-    // Each version, twice, one after the other in one stream.
+    // Two filters of each version, one after the other in one stream, and a byte after them. The
+    // stream returns at most 3 bytes for each read and supports no `mark`. The second filter of
+    // each version has more words than `readFrom` asks for in one read.
     val filters = BloomFilter.Version.values().toSeq.flatMap { version =>
-      Seq(1L, 2L).map { item =>
-        val filter = BloomFilter.create(version, 100L, 6400L, 0)
-        filter.putLong(item)
+      Seq(6400L, 64L * 1500).map { numBits =>
+        val filter = BloomFilter.create(version, 100L, numBits, 0)
+        filter.putLong(numBits)
         filter
       }
     }
     val out = new ByteArrayOutputStream()
     filters.foreach(_.writeTo(out))
-    val in = new ByteArrayInputStream(out.toByteArray)
+    out.write(42)
+    val in = new ShortReads(out.toByteArray)
     filters.foreach(filter => assert(BloomFilter.readFrom(in) == filter))
-    assert(in.available() == 0)
+    assert(in.read() == 42 && in.read() == -1)
   }
 
   test("SPARK-62422: readFrom fails with an EOFException on a stream shorter than the version") {
