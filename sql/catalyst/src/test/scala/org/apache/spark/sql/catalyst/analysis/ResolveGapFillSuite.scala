@@ -25,9 +25,9 @@ import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, Cast, CurrentDate, CurrentTimestamp, DayOfMonth, Exists, Expression, GapFillNeighbors, GapFillRows, If, IsNull, Literal, LocalTimestamp, MetadataAttribute, NullsFirst, OuterReference, OuterScopeReference, RowFrame, SortOrder, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, Cast, CreateArray, CreateStruct, CurrentDate, CurrentTimestamp, DateAdd, DayOfMonth, Exists, Expression, GapFillNeighbors, GapFillRows, If, IsNull, Literal, LocalTimestamp, MetadataAttribute, NullsFirst, OuterReference, OuterScopeReference, RowFrame, SortOrder, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.st.ST_AsBinary
-import org.apache.spark.sql.catalyst.optimizer.ComputeCurrentTime
+import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, EvalGapFillCurrentTimeValues, SpecialDatetimeValues}
 import org.apache.spark.sql.catalyst.plans.logical.{GapFillColumn, GapFillMethod, GapFillOutputColumn, Generate, LeafNode, LocalRelation, LogicalPlan, Project, UnresolvedGapFill, Window}
 import org.apache.spark.sql.catalyst.util.{DateTimeUtils, MetadataColumnHelper}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_HOUR
@@ -350,6 +350,10 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
   test("GAP_FILL_TIME_TYPE_MISMATCH") {
     expectError(gapFill(timeColumn = "v"), "GAP_FILL_TIME_TYPE_MISMATCH",
       Map("columnName" -> "`v`", "columnType" -> "\"INT\""))
+    // The message lists only the time types that GAP FILL supports.
+    val e = intercept[AnalysisException](analyze(gapFill(timeColumn = "v")))
+    assert(e.getMessage == "[GAP_FILL_TIME_TYPE_MISMATCH] The time column in GAP FILL must be " +
+      "TIMESTAMP, TIMESTAMP_NTZ, or DATE. Column `v` has type \"INT\". SQLSTATE: 42K09")
   }
 
   test("GAP_FILL_INVALID_PARTITION_COLUMN, INVALID_FILL_COLUMN and DUPLICATE_FILL_COLUMN") {
@@ -502,6 +506,35 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     }
   }
 
+  test("the window function gets the clause values that the optimizer evaluates") {
+    // The rules that change these values, in the order of the optimizer's Finish Analysis batch.
+    def finishAnalysis(plan: LogicalPlan): LogicalPlan =
+      EvalGapFillCurrentTimeValues(SpecialDatetimeValues(ComputeCurrentTime(analyze(plan))))
+    def check(plan: LogicalPlan): Unit = {
+      val optimized = finishAnalysis(plan)
+      val generator =
+        optimized.collectFirst { case Generate(g: GapFillRows, _, _, _, _, _) => g }.get
+      val Seq(neighbors) = optimized.collect { case w: Window =>
+        w.windowExpressions.flatMap(_.collect { case n: GapFillNeighbors => n })
+      }.flatten
+      val values = Seq(generator.binWidth, generator.alignTo) ++ generator.rangeStart ++
+        generator.rangeEnd ++ generator.maxGap
+      assert(values.forall(_.isInstanceOf[Literal]))
+      assert(Seq(neighbors.binWidth, neighbors.alignTo) ++ neighbors.rangeStart ++
+        neighbors.rangeEnd ++ neighbors.maxGap == values)
+    }
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      // ComputeCurrentTime leaves the date addition for later rules to fold.
+      check(gapFill(timeColumn = "day", binWidth = Literal(Duration.ofDays(1))).copy(
+        originExpr = Some(DateAdd(CurrentDate(), Literal(1)))))
+      // SpecialDatetimeValues reads the clock for each cast of 'now'.
+      val now = Cast(Literal("now"), TimestampNTZType)
+      check(gapFill().copy(
+        originExpr = Some(now), rangeStartExpr = Some(now), rangeEndExpr = Some(now),
+        maxGapExpr = Some(minutes(60))))
+    }
+  }
+
   test("GAP_FILL_INVALID_DATE_BIN_WIDTH") {
     expectError(gapFill(timeColumn = "day", binWidth = Literal(Duration.ofHours(36))),
       "GAP_FILL_INVALID_DATE_BIN_WIDTH",
@@ -605,6 +638,29 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
         })
       }
     }
+  }
+
+  test("a CONSTANT built with struct(... AS ...) is folded, also inside array(...)") {
+    // As the analyzer builds struct(0 AS a): the field name is a literal, and the value keeps
+    // its alias, which is never foldable.
+    def struct(value: Expression): Expression = CreateStruct(Seq(Alias(value, "a")()))
+    val structType = new StructType().add("a", IntegerType)
+    val arrayType = ArrayType(structType)
+    val input = LocalRelation($"ts".timestampNTZ, $"v".int,
+      AttributeReference("s", structType)(), AttributeReference("arr", arrayType)())
+    val plan = unresolved(input).copy(fillColumns = Seq(
+      GapFillColumn($"s", GapFillMethod.Constant(struct(Literal(0)))),
+      GapFillColumn($"arr", GapFillMethod.Constant(CreateArray(Seq(struct(Literal(0))))))))
+    assert(generatorOf(plan).fillMethods == Seq(
+      GapFillMethod.Null,
+      GapFillMethod.Constant(Literal.create(Row(0), structType)),
+      GapFillMethod.Constant(Literal.create(Seq(Row(0)), arrayType))))
+    // A value that reads an input column is still not foldable.
+    val readsColumn = unresolved(input).copy(fillColumns =
+      Seq(GapFillColumn($"s", GapFillMethod.Constant(struct($"v")))))
+    val e = intercept[AnalysisException](analyze(readsColumn))
+    assert(e.getCondition == "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT")
+    assert(e.getMessageParameters.get("inputName") == "`CONSTANT`")
   }
 
   test("a CONSTANT is cast without the ANSI checks when ANSI mode is off") {

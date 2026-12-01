@@ -3456,7 +3456,7 @@
   },
   "GAP_FILL_TIME_TYPE_MISMATCH" : {
     "message" : [
-      "The time column in GAP FILL must be TIMESTAMP, TIMESTAMP_NTZ, DATE, or TIMESTAMP(9). Column <columnName> has type <columnType>."
+      "The time column in GAP FILL must be TIMESTAMP, TIMESTAMP_NTZ, or DATE. Column <columnName> has type <columnType>."
     ],
     "sqlState" : "42K09"
   },

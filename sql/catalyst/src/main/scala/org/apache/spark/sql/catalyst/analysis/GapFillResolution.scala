@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.collection.mutable
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{Alias, AliasHelper, Ascending, Attribute, AttributeMap, AttributeReference, AttributeSet, Cast, EmptyRow, Expression, ExprId, GapFillNeighbors, GapFillRows, Literal, OuterReference, SortOrder, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, ReplaceExpressions, SpecialDatetimeValues}
@@ -291,6 +292,29 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
   }
 
   /**
+   * Gives the [[GapFillNeighbors]] in `window`, the child of a GapFillRows Generate, the clause
+   * values of `generator`. After [[evalCurrentTimeValues]], the two nodes then hold the same
+   * checked literal for each clause value. Without this, a cast such as CAST('now' AS
+   * TIMESTAMP_NTZ) could have another value in each node, because SpecialDatetimeValues
+   * evaluates each copy on its own.
+   */
+  def withClauseValuesOf(generator: GapFillRows, window: LogicalPlan): LogicalPlan =
+    window match {
+      case w: Window =>
+        w.transformExpressions {
+          case neighbors: GapFillNeighbors => neighbors.copy(
+            binWidth = generator.binWidth,
+            alignTo = generator.alignTo,
+            rangeStart = generator.rangeStart,
+            rangeEnd = generator.rangeEnd,
+            maxGap = generator.maxGap)
+        }
+      case other =>
+        throw SparkException.internalError(
+          s"The child of a GapFillRows Generate must be a Window, but it is ${other.nodeName}.")
+    }
+
+  /**
    * Returns the clause columns as input columns. It raises every column of one error kind before
    * the next kind, as the fixed-point analyzer reports an unresolved column only at the end.
    * A column of the outer query is not in the input, also when the clause names a nested field
@@ -314,7 +338,10 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
     }
   }
 
-  private def constantValue(value: Expression, column: Attribute): Expression = {
+  private def constantValue(constant: Expression, column: Attribute): Expression = {
+    // An alias inside the value, such as the field alias of struct(0 AS a), is never foldable.
+    // A struct keeps its field names in its own name literals, so the aliases are removed.
+    val value = trimAliases(constant)
     val replaced = replacedClauseValue("CONSTANT", value)
     // For a CHAR or VARCHAR column the value is cast to STRING, also with first-class CHAR and
     // VARCHAR types, and then padded and checked below.

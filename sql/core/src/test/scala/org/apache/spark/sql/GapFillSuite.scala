@@ -22,9 +22,9 @@ import java.time.{Duration, LocalDateTime}
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Alias, GapFillRows, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, GapFillNeighbors, GapFillRows, Literal}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{GapFillMethod, Generate, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{GapFillMethod, Generate, LogicalPlan, Project, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern.GAP_FILL_ROWS
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_MINUTE}
@@ -373,6 +373,30 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
                   today * MICROS_PER_DAY + 5 * MICROS_PER_MINUTE, TimestampNTZType))))
           }
         }
+      }
+    }
+  }
+
+  test("the window function and the generator hold the same evaluated clause values") {
+    withReadings {
+      // SpecialDatetimeValues reads the clock for each cast of 'now', and the optimizer gives
+      // the window function the values of the generator.
+      val now = "CAST('now' AS TIMESTAMP_NTZ)"
+      val query = "SELECT * FROM readings GAP FILL (PARTITION BY p ORDER BY ts " +
+        s"BIN WIDTH INTERVAL 15 MINUTES ALIGN TO $now RANGE BETWEEN $now AND $now)"
+      Seq(query, s"SELECT 1 WHERE EXISTS ($query)",
+          s"SELECT (SELECT count(*) FROM ($query)) AS n").foreach { sqlText =>
+        val plan = sql(sqlText).queryExecution.optimizedPlan
+        val Seq(generator) = plan.collectWithSubqueries {
+          case Generate(generator: GapFillRows, _, _, _, _, _) => generator
+        }
+        val Seq(neighbors) = plan.collectWithSubqueries { case w: Window =>
+          w.windowExpressions.flatMap(_.collect { case n: GapFillNeighbors => n })
+        }.flatten
+        val values = Seq(generator.alignTo) ++ generator.rangeStart ++ generator.rangeEnd
+        assert(values.forall(_.isInstanceOf[Literal]), sqlText)
+        assert(Seq(neighbors.alignTo) ++ neighbors.rangeStart ++ neighbors.rangeEnd == values,
+          sqlText)
       }
     }
   }
