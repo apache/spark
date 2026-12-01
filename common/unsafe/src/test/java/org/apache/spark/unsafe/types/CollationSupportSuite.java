@@ -2448,6 +2448,15 @@ public class CollationSupportSuite {
     assertStringLocate("asd", "", 100, UTF8_LCASE, 0);
     assertStringLocate("asd", "", 100, UNICODE, 0);
     assertStringLocate("asd", "", 100, UNICODE_CI, 0);
+    // A start inside a contraction finds the next match.
+    for (String collation : new String[] {UTF8_BINARY, "cs"}) {
+      assertStringLocate("ch", "xchch", 1, collation, 2);
+      assertStringLocate("ch", "xchch", 2, collation, 2);
+      assertStringLocate("ch", "xchch", 3, collation, 4);
+      assertStringLocate("ch", "xchch", 4, collation, 4);
+      assertStringLocate("ch", "xchch", 5, collation, 0);
+    }
+    assertStringLocate("dz", "xdzdz", 3, "hu", 4);
   }
 
   /**
@@ -4512,6 +4521,8 @@ public class CollationSupportSuite {
       assertStringInstrWithOccurrence("a😀😀😀", "😀😀", 1, 2, collation, 3);
       assertStringInstrWithOccurrence("😀😀😀😀", "😀😀", 1, 2, collation, 2);
       assertStringInstrWithOccurrence("😀a", "😀", 1, 2, collation, 0);
+      assertStringInstrWithOccurrence("a🔥🔥b🔥", "🔥", 1, 3, collation, 5);
+      assertStringInstrWithOccurrence("a🔥🔥b🔥", "🔥", -1, 3, collation, 2);
     }
     // Overlapping matches that start with a contraction.
     assertStringInstrWithOccurrence("chchch", "chch", -1, 1, "cs", 3);
@@ -4523,6 +4534,10 @@ public class CollationSupportSuite {
     // A forward search from inside a contraction finds no match that starts before it.
     assertStringInstrWithOccurrence("ch", "ch", 2, 1, "cs", 0);
     assertStringInstrWithOccurrence("xchchch", "chch", 3, 2, "cs", 0);
+    // A forward search from inside a contraction returns the next match.
+    assertStringInstrWithOccurrence("xchch", "ch", 3, 1, "cs", 4);
+    assertStringInstrWithOccurrence("xchchch", "chch", 3, 1, "cs", 4);
+    assertStringInstrWithOccurrence("xdzdz", "dz", 3, 1, "hu", 4);
     // A case-insensitive match of a pattern that ends in an accented character.
     assertStringInstrWithOccurrence("Zürich", "zü", -6, 1, UNICODE_CI, 1);
     // Backward search for a collation-ignorable pattern, which a forward search never matches.

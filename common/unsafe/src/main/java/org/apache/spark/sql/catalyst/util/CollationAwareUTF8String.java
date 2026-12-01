@@ -896,20 +896,12 @@ public class CollationAwareUTF8String {
     StringSearch stringSearch =
       CollationFactory.getStringSearch(targetStr, patternStr, collationId);
     stringSearch.setOverlapping(true);
-    // Start the search from `start`-th code point (NOT necessarily from the `start`-th character).
+    // Find the first match that starts at or after the `start`-th code point.
     int startIndex = targetStr.offsetByCodePoints(0, start);
-    stringSearch.setIndex(startIndex);
-    // Perform the search and return the next result, starting from the specified position.
-    int searchIndex = stringSearch.next();
-    if (searchIndex == StringSearch.DONE) {
-      return MATCH_NOT_FOUND;
-    }
+    int searchIndex = findIndex(stringSearch, targetStr, startIndex, 1);
+    if (searchIndex == MATCH_NOT_FOUND) return MATCH_NOT_FOUND;
     // Convert the search index from character count to code point count.
-    int indexOf = targetStr.codePointCount(0, searchIndex);
-    if (indexOf < start) {
-      return MATCH_NOT_FOUND;
-    }
-    return indexOf;
+    return targetStr.codePointCount(0, searchIndex);
   }
 
   /**
@@ -955,10 +947,10 @@ public class CollationAwareUTF8String {
     // Search for target index.
     int searchIndex;
     if (start > 0) {
-      searchIndex = findIndex(stringSearch, startIndex, occurrence);
+      searchIndex = findIndex(stringSearch, targetStr, startIndex, occurrence);
     } else {
       // Backward search: count the matches that start at or before the start character.
-      int[] match = findMatchReverse(stringSearch, occurrence, startIndex);
+      int[] match = findMatchReverse(stringSearch, targetStr, occurrence, startIndex);
       searchIndex = match == null ? MATCH_NOT_FOUND : match[0];
     }
 
@@ -975,11 +967,13 @@ public class CollationAwareUTF8String {
    */
   private static final class MatchIterator {
     private final StringSearch stringSearch;
+    private final String text;
     private int lastStart;
     private int resume;
 
-    MatchIterator(final StringSearch stringSearch, final int start) {
+    MatchIterator(final StringSearch stringSearch, final String text, final int start) {
       this.stringSearch = stringSearch;
+      this.text = text;
       this.lastStart = start - 1;
       this.resume = start - 1;
       stringSearch.setIndex(start);
@@ -991,7 +985,9 @@ public class CollationAwareUTF8String {
       while (index != StringSearch.DONE &&
           (index <= lastStart || stringSearch.getMatchLength() == 0)) {
         resume = Math.max(resume, index) + 1;
-        if (resume >= stringSearch.getTarget().getEndIndex()) return StringSearch.DONE;
+        // No match starts on a low surrogate, so step to the next code point.
+        if (resume < text.length() && Character.isLowSurrogate(text.charAt(resume))) resume++;
+        if (resume >= text.length()) return StringSearch.DONE;
         stringSearch.setIndex(resume);
         index = stringSearch.next();
       }
@@ -1004,9 +1000,10 @@ public class CollationAwareUTF8String {
    * Returns the start of the {@code count}-th match that starts at or after {@code start}, or
    * MATCH_NOT_FOUND if there are fewer.
    */
-  private static int findIndex(final StringSearch stringSearch, final int start, int count) {
+  private static int findIndex(final StringSearch stringSearch, final String text,
+      final int start, int count) {
     assert(count > 0);
-    MatchIterator matches = new MatchIterator(stringSearch, start);
+    MatchIterator matches = new MatchIterator(stringSearch, text, start);
     int index = MATCH_NOT_FOUND;
     while (count-- > 0) {
       index = matches.next();
@@ -1021,17 +1018,18 @@ public class CollationAwareUTF8String {
    * forwards from the start of the string, since ICU's {@code previous()} can skip or invent
    * matches.
    * TODO: scan from a window before maxStart that widens until it holds count matches, so the
-   * cost follows the distance to the match rather than maxStart.
+   * cost follows the distance to the match rather than maxStart. The last next() also reads
+   * past maxStart, to the next match or the end, which the window alone does not remove.
    */
-  private static int[] findMatchReverse(final StringSearch stringSearch, final long count,
-      final int maxStart) {
+  private static int[] findMatchReverse(final StringSearch stringSearch, final String text,
+      final long count, final int maxStart) {
     assert(count > 0);
     // At most maxStart + 1 matches start in [0, maxStart], so cap the buffer there.
     final int capacity = (int) Math.min(count, maxStart + 1L);
     int[] starts = new int[Math.min(capacity, 16)];
     int[] lengths = new int[starts.length];
     long total = 0;
-    MatchIterator matches = new MatchIterator(stringSearch, 0);
+    MatchIterator matches = new MatchIterator(stringSearch, text, 0);
     for (int index = matches.next(); index != StringSearch.DONE && index <= maxStart;
         index = matches.next()) {
       // The buffer grows only before it wraps, so the copies keep the matches in order.
@@ -1061,7 +1059,7 @@ public class CollationAwareUTF8String {
     stringSearch.setOverlapping(true);
     if (count > 0) {
       // If the count is positive, we search for the count-th delimiter from the left.
-      int searchIndex = findIndex(stringSearch, 0, count);
+      int searchIndex = findIndex(stringSearch, str, 0, count);
       if (searchIndex == MATCH_NOT_FOUND) {
         return string;
       } else if (searchIndex == 0) {
@@ -1072,7 +1070,7 @@ public class CollationAwareUTF8String {
     } else {
       // If the count is negative, we search for the count-th delimiter from the right.
       // The count is widened to a long because negating it overflows for Integer.MIN_VALUE.
-      int[] match = findMatchReverse(stringSearch, -(long) count, str.length());
+      int[] match = findMatchReverse(stringSearch, str, -(long) count, str.length());
       int searchIndex = match == null ? MATCH_NOT_FOUND : match[0] + match[1];
       if (searchIndex == MATCH_NOT_FOUND) {
           return string;
