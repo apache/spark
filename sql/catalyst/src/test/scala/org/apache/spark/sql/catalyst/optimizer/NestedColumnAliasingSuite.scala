@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, FileType, IntegerType, StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
@@ -597,6 +598,79 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .select($"${aliases(0)}".as("doc.a"), $"${aliases(1)}".as("doc.b"), $"x", $"y")
       .analyze
     comparePlans(rewritten, expected)
+  }
+
+  test("SPARK-62411: aliasing an unrequired struct keeps all of its aliases unrequired") {
+    val relation = LocalRelation(
+      $"doc".struct(StructType.fromDDL("a int, items array<int>, arr array<int>")),
+      $"id".int)
+    // `doc` is only read by the generator, so both of its aliases are unrequired.
+    val query = relation
+      .generate(
+        Unnest(Seq($"doc".getField("items"), $"doc".getField("arr")), withOrdinality = false),
+        unrequiredChildIndex = Seq(0),
+        outputNames = Seq("x", "y"))
+      .select($"id", $"x", $"y")
+      .analyze
+    val rewritten = GeneratorNestedColumnAliasing.unapply(query).get
+
+    val aliases = collectGeneratedAliases(rewritten)
+
+    val expected = relation
+      .select(
+        $"doc".getField("items").as(aliases(0)),
+        $"doc".getField("arr").as(aliases(1)),
+        $"id")
+      .generate(Unnest(Seq($"${aliases(0)}", $"${aliases(1)}"), withOrdinality = false),
+        unrequiredChildIndex = Seq(0, 1),
+        outputNames = Seq("x", "y"))
+      .select($"id", $"x", $"y")
+      .analyze
+    comparePlans(rewritten, expected)
+  }
+
+  test("SPARK-62411: UNNEST keeps a struct whose extraction can fail or is nondeterministic") {
+    val document = LocalRelation($"doc".struct(
+      StructType.fromDDL("a array<struct<x: int, y: int>>, b string, items array<int>")))
+    // Below the Generate, these would run once per input row instead of once per generated row.
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      Seq(Literal(1), Cast(Multiply(Rand(0), Literal(2.0)), IntegerType)).foreach { ordinal =>
+        // A new plan for each run, as a rule skips the nodes it left unchanged in an earlier run.
+        def query: LogicalPlan = document
+          .generate(Unnest(Seq($"doc".getField("items")), withOrdinality = false),
+            outputNames = Seq("item"))
+          .select($"doc".getField("a").getItem(ordinal).getField("x"), $"item")
+          .analyze
+        val unpruned = withSQLConf(
+            SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+            SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+          Optimize.execute(query)
+        }
+        comparePlans(Optimize.execute(query), unpruned)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST is not pruned with pruneNestedFieldsThroughUnnest off") {
+    val document = LocalRelation(
+      $"id".int,
+      $"doc".struct(StructType.fromDDL("ts string, extra string, items array<int>")))
+    def query(generator: Generator): LogicalPlan = document
+      .generate(generator, outputNames = Seq("item"))
+      .select($"id", $"doc".getField("ts"), $"item")
+      .analyze
+    // A new plan for each run, as a rule skips the nodes it left unchanged in an earlier run.
+    def unnest: LogicalPlan = query(Unnest(Seq($"doc".getField("items")), withOrdinality = false))
+    val unpruned = withSQLConf(
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "false",
+        SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "false") {
+      Optimize.execute(unnest)
+    }
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "false") {
+      comparePlans(Optimize.execute(unnest), unpruned)
+      val explode = Optimize.execute(query(Explode($"doc".getField("items"))))
+      assert(collectGeneratedAliases(explode).nonEmpty, explode)
+    }
   }
 
   test("Nested field pruning through RepartitionByExpression") {

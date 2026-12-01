@@ -7507,6 +7507,28 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val PRUNE_NESTED_FIELDS_THROUGH_UNNEST =
+    buildConf("spark.sql.optimizer.pruneNestedFieldsThroughUnnest")
+      .internal()
+      .doc("When true, nested column pruning applies to UNNEST, so struct fields that a query " +
+        "does not use after an UNNEST are not carried through it. Unlike for explode, a field " +
+        "read from the struct elements that UNNEST returns is never pushed into its input, so " +
+        "those elements keep all of their fields. A struct is still carried whole when the " +
+        "UNNEST and the rest of the query together read all of its fields, or when the query " +
+        "reads a field of it through an accessor that can fail or is nondeterministic. When " +
+        "UNNEST runs without whole-stage codegen, pruning through it writes the extracted " +
+        "fields into a new row for every input row, including rows whose array is empty or " +
+        "NULL, and the interpreted Generate can copy the columns kept after the UNNEST into " +
+        "another. On sources that do not prune nested fields, such as cached relations, a " +
+        "query can therefore run slower than with this setting off, for example when the " +
+        "fields read after the UNNEST make up most of the struct or when only the UNNEST reads " +
+        "the struct. A streaming query keeps the value recorded in its checkpoint, and a query " +
+        "restarted from a checkpoint without it uses false.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   object Deprecated {
     val MAPRED_REDUCE_TASKS = "mapred.reduce.tasks"
   }

@@ -255,6 +255,25 @@ object NestedColumnAliasing {
   }
 
   /**
+   * Returns the roots of the nested field accessors in `e` that can fail or are nondeterministic,
+   * which are those that do more than read struct fields and map keys or values.
+   */
+  def rootsOfUnsafeExtractValues(e: Expression): Seq[Attribute] = {
+    def readsFieldsOnly(e: Expression): Boolean = e match {
+      case _: Attribute => true
+      case g: GetStructField => readsFieldsOnly(g.child)
+      case g: GetArrayStructFields => readsFieldsOnly(g.child)
+      case m: MapKeys => readsFieldsOnly(m.child)
+      case m: MapValues => readsFieldsOnly(m.child)
+      case _ => false
+    }
+    collectRootReferenceAndExtractValue(e).flatMap {
+      case ev: ExtractValue if !readsFieldsOnly(ev) => ev.references.toSeq
+      case _ => Seq.empty
+    }
+  }
+
+  /**
    * Creates a map from root [[Attribute]]s to non-redundant nested [[ExtractValue]]s.
    * Nested field accessors of `exclusiveAttrs` are not considered in nested fields aliasing.
    */
@@ -376,8 +395,18 @@ object GeneratorNestedColumnAliasing {
         SQLConf.get.nestedSchemaPruningEnabled) && canPruneGenerator(g.generator) =>
       // On top on `Generate`, a `Project` that might have nested column accessors.
       // We try to get alias maps for both project list and generator's children expressions.
+      // TODO(SPARK-62419): A struct whose fields are all used, some only by the generator and the
+      // rest above it, is not aliased, so it is copied whole into every generated row.
+      // An aliased accessor runs below the Generate, once per input row. For UNNEST, keep the
+      // struct of one that can fail or is nondeterministic, so it still runs per generated row.
+      // TODO: other generators still alias such accessors. Changing them would change the plans
+      // of existing streaming queries.
+      val unsafeRoots = g.generator match {
+        case _: Unnest => projectList.flatMap(NestedColumnAliasing.rootsOfUnsafeExtractValues)
+        case _ => Seq.empty
+      }
       val attrToExtractValues = NestedColumnAliasing.getAttributeToExtractValues(
-        projectList ++ g.generator.children, Seq.empty)
+        projectList ++ g.generator.children, unsafeRoots)
       if (attrToExtractValues.isEmpty) {
         return None
       }
@@ -531,7 +560,7 @@ object GeneratorNestedColumnAliasing {
     case _: PosExplode => true
     case _: Inline => true
     // Unlike for ExplodeBase, fields read from the UNNEST output are not pushed into its input.
-    case _: Unnest => true
+    case _: Unnest => SQLConf.get.getConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST)
     case _ => false
   }
 }
