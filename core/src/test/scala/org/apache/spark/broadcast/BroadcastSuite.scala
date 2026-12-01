@@ -71,11 +71,75 @@ class BroadcastSuite extends SparkFunSuite with LocalSparkContext with Encryptio
     val numWorkers = 4
     conf.set(SERIALIZER, "org.apache.spark.serializer.KryoSerializer")
     conf.set(config.BROADCAST_COMPRESS, true)
+    conf.set(config.BROADCAST_CHECKSUM, true)
+    // Force one logical piece to span multiple physical buffers on this driver.
+    val chunkSize = TorrentBroadcast.maxChunkSize
+    conf.set("spark.broadcast.blockSize", s"${chunkSize / 1024 + 128}k")
     sc = new SparkContext("local-cluster[%d, 1, 1024]".format(numWorkers), "test", conf)
     val list = List[Int](1, 2, 3, 4)
     val broadcast = sc.broadcast(list)
     val results = sc.parallelize(1 to numWorkers).map(x => (x, broadcast.value.sum))
     assert(results.collect().toSet === (1 to numWorkers).map(x => (x, 10)).toSet)
+
+    val bytes = new Array[Byte](chunkSize + 64 * 1024)
+    new Random(42).nextBytes(bytes)
+    val internal = sc.broadcastInternal(bytes, serializedOnly = true)
+    val hashes = sc.parallelize(1 to numWorkers).map(_ => java.util.Arrays.hashCode(internal.value))
+    assert(hashes.collect().toSet === Set(java.util.Arrays.hashCode(bytes)))
+  }
+
+  Seq(4096, 1025).foreach { sizeKiB =>
+    test(s"SPARK-62497: bound physical buffers inside $sizeKiB KiB broadcast pieces") {
+      val conf = new SparkConf(false)
+        .set("spark.broadcast.blockSize", s"${sizeKiB}k")
+        .set(config.BROADCAST_COMPRESS, false)
+      sc = new SparkContext("local", "test", conf)
+      val pieceSize = sizeKiB * 1024
+      val maxChunkSize = TorrentBroadcast.maxChunkSize
+      val data = new Array[Byte](pieceSize * 2 + 42)
+      new Random(42).nextBytes(data)
+      val expected = TorrentBroadcast.blockifyObject(data, pieceSize, sc.env.serializer, None)
+      val manager = sc.env.blockManager
+      Seq(true, false).foreach { serializedOnly =>
+        val broadcast = sc.broadcastInternal(data, serializedOnly)
+        expected.indices.foreach { i =>
+          val id = BroadcastBlockId(broadcast.id, s"piece$i")
+          val block = manager.getLocalBytes(id).get.asInstanceOf[ByteBufferBlockData]
+          try {
+            val chunks = block.buffer.getChunks()
+            if (serializedOnly) {
+              assert(chunks.head.remaining() === math.min(expected(i).remaining(), maxChunkSize))
+              assert(chunks.forall(_.array().length <= maxChunkSize))
+              assert(chunks.forall(c => c.remaining() == c.array().length))
+            } else {
+              assert(chunks.length === 1)
+            }
+            assert(block.toByteBuffer() === expected(i))
+          } finally {
+            manager.releaseLock(id)
+          }
+        }
+        broadcast.destroy(blocking = true)
+      }
+    }
+  }
+
+  test("SPARK-62497: bound buffers for large configured broadcast pieces") {
+    val conf = new SparkConf(false)
+      .set("spark.broadcast.blockSize", "512m")
+      .set(config.BROADCAST_COMPRESS, false)
+    sc = new SparkContext("local", "test", conf)
+    val maxChunkSize = TorrentBroadcast.maxChunkSize
+    val data = new Array[Byte](maxChunkSize + 1024)
+    val broadcast = sc.broadcastInternal(data, serializedOnly = true)
+    val id = BroadcastBlockId(broadcast.id, "piece0")
+    val block = sc.env.blockManager.getLocalBytes(id).get.asInstanceOf[ByteBufferBlockData]
+    try {
+      assert(block.buffer.getChunks().head.remaining() === maxChunkSize)
+      assert(block.buffer.getChunks().forall(_.array().length <= maxChunkSize))
+    } finally {
+      sc.env.blockManager.releaseLock(id)
+    }
   }
 
   test("TorrentBroadcast's blockifyObject and unblockifyObject are inverses") {
