@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, CheckOverflow, EvalMode, Expression, ExpressionSet, ExprId, GetArrayStructFields, GetStructField, IntegerLiteral, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, CheckOverflow, Expression, ExpressionSet, ExprId, GetArrayStructFields, GetStructField, IntegerLiteral, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject}
 import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantIn
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -804,19 +804,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
                 agg.copy(aggregateFunction = min.copy(child = aggAttribute))
               case sum: aggregate.Sum =>
                 // `aggAttribute` is already widened once (see `SumBase.resultType`), so
-                // re-deriving the local re-aggregation `Sum`'s type from it would widen a
-                // second time, producing a wider decimal than the original (unpushed)
-                // aggregate's output type. `sum.dataType` already has enough headroom for
-                // the true cross-partition total, so narrow the locally-recombined value
-                // back down to it with an explicit overflow check, instead of casting
-                // `aggAttribute` itself down before summing (which could truncate a
-                // legitimately wide single-partition partial sum).
+                // re-deriving the local re-aggregation `Sum`'s type from it would widen it
+                // a second time, past `sum.dataType`.
                 val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
-                sum.dataType match {
-                  case decType: DecimalType if newSum.dataType != decType =>
-                    CheckOverflow(newSum, decType, sum.evalContext.evalMode != EvalMode.ANSI)
-                  case _ => newSum
-                }
+                CheckOverflow.ifNeeded(newSum, sum.dataType, sum.evalContext.evalMode)
               case _: aggregate.Count =>
                 agg.copy(aggregateFunction = aggregate.Sum(aggAttribute))
               case other =>

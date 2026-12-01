@@ -156,6 +156,21 @@ case class CheckOverflow(
   }
 }
 
+object CheckOverflow {
+  /**
+   * Narrows `child` down to `dataType` with an overflow check, unless `child` already has
+   * that exact type. Useful for pinning a recomputed decimal expression back to an
+   * already-known-correct output type instead of letting it re-derive (and potentially
+   * widen past) that type on its own.
+   */
+  def ifNeeded(child: Expression, dataType: DataType, evalMode: EvalMode.Value): Expression =
+    dataType match {
+      case decType: DecimalType if child.dataType != decType =>
+        CheckOverflow(child, decType, evalMode != EvalMode.ANSI)
+      case _ => child
+    }
+}
+
 // A variant `CheckOverflow`, which treats null as overflow. This is necessary in `Sum`.
 case class CheckOverflowInSum(
     child: Expression,
