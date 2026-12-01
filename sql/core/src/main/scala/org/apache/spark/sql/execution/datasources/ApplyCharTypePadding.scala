@@ -64,6 +64,10 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       warnReadSidePaddingOverride()
     }
 
+    // fromConf re-reads configs that the checks above already read, so that this rule decides
+    // through the same mode resolver as ResolveRowLevelCommandAssignments and the scan-side
+    // normalization. That costs up to two in-memory config lookups per analysis; do not inline
+    // the old condition to save them.
     if (CharVarcharReadMode.fromConf(conf).isDefined) {
       // A DELETE that is not rewritten as a row-level operation does not read its table, so the
       // table is not padded, and the condition gets the padding instead, see padDeleteConditions.

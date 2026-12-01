@@ -299,21 +299,25 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   def stringLengthCheck(expr: Expression, dt: DataType): Expression = {
+    lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
     processStringForCharVarchar(
       expr,
       dt,
       charFuncName = Some("charTypeWriteSideCheck"),
       varcharFuncName = Some("varcharTypeWriteSideCheck"),
-      firstClassTypes = SQLConf.get.charVarcharFirstClassTypes)
+      firstClassTypes = firstClassTypes)
   }
 
-  // `firstClassTypes` decides whether the checks return CHAR/VARCHAR or STRING.
+  // `firstClassTypes` decides whether the expressions it builds, the padding and the checks
+  // alike, return CHAR/VARCHAR or STRING, and the element type of the lambda variable for arrays
+  // and maps. It is by-name, so that it is only evaluated where an expression is built. Callers
+  // pass a lazy val, so that it is evaluated at most once.
   private def processStringForCharVarchar(
       expr: Expression,
       dt: DataType,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
-      firstClassTypes: Boolean): Expression = {
+      firstClassTypes: => Boolean): Expression = {
     dt match {
       case c: CharType if charFuncName.isDefined =>
         StaticInvoke(
@@ -396,7 +400,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       containsNull: Boolean,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
-      firstClassTypes: Boolean): Expression = {
+      firstClassTypes: => Boolean): Expression = {
     val elementType = if (firstClassTypes) et else replaceCharVarcharWithStringAlways(et)
     val param = NamedLambdaVariable("x", elementType, containsNull)
     val funcBody =
@@ -421,7 +425,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       } else {
         CharVarcharReadMode.Padding
       }
-      addPaddingForScan(attr, dt, mode, SQLConf.get.charVarcharFirstClassTypes)
+      lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
+      addPaddingForScan(attr, dt, mode, firstClassTypes)
     }.getOrElse(attr)
   }
 
@@ -429,15 +434,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * Returns the read-side normalization of `expr`, a value of the raw type `rawType`, in the
    * given mode: the read-side CHAR padding, or the read-side CHAR/VARCHAR checks. Unlike the
    * overload for an attribute, building the expression does not read the session configs, so a
-   * scan can build it when it executes. `firstClassTypes` decides whether the checks return
-   * CHAR/VARCHAR or STRING, and has to agree with the type of `expr`. Evaluating a map still reads
-   * the map key dedup policy, because padding can make keys equal.
+   * scan can build it when it executes. `firstClassTypes` decides whether the normalization, in
+   * either mode, returns CHAR/VARCHAR or STRING, and has to agree with the type of `expr`. It is
+   * by-name and only evaluated where an expression is built. Evaluating a map still reads the map
+   * key dedup policy, because padding can make keys equal.
    */
   private[sql] def addPaddingForScan(
       expr: Expression,
       rawType: DataType,
       mode: CharVarcharReadMode,
-      firstClassTypes: Boolean): Expression = mode match {
+      firstClassTypes: => Boolean): Expression = mode match {
     case CharVarcharReadMode.Check =>
       // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
       processStringForCharVarchar(

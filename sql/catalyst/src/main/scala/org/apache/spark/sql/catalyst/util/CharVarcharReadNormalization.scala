@@ -33,8 +33,10 @@ private[sql] object CharVarcharReadMode {
   case object Padding extends CharVarcharReadMode
 
   /**
-   * The read-side CHAR and VARCHAR checks, when standard semantics are on. They pad CHAR values
-   * and fail on values that are longer than their CHAR or VARCHAR length.
+   * The read-side CHAR and VARCHAR checks, when standard semantics are on. They pad a CHAR value
+   * that is shorter than its length, trim the trailing spaces of a CHAR or VARCHAR value that is
+   * longer than its length down to that length, and fail with EXCEED_LIMIT_LENGTH when the value
+   * is still longer.
    */
   case object Check extends CharVarcharReadMode
 
@@ -63,8 +65,11 @@ private[sql] object CharVarcharReadMode {
  *
  * @param ordinal the position of the column in the scan output
  * @param rawType the CHAR or VARCHAR type of the column, including the CHAR and VARCHAR types of
- *                its nested fields, elements, keys and values. It has exactly the fields that the
- *                data type of the column has, so it stays valid after nested schema pruning.
+ *                its nested fields, elements, keys and values, restricted to the fields that the
+ *                column has in the output the descriptor was derived from. A descriptor derived
+ *                after nested schema pruning normalizes only the remaining fields; a descriptor
+ *                derived before pruning fails in normalizedExprs for a column whose fields the
+ *                pruning removed.
  */
 private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
 
@@ -97,10 +102,14 @@ private[sql] case class CharVarcharReadNormalization(
    * Returns one expression per column of `input`, which must be the output that the descriptor
    * was derived from: the normalization of the columns in the descriptor, and a reference to the
    * other columns. A scan can fold them into its own projection, or evaluate the normalization of
-   * a single column. The checks return CHAR/VARCHAR or STRING as the type of the column does.
+   * a single column. The normalization returns CHAR/VARCHAR or STRING as the type of the column
+   * does.
    *
-   * It only checks the number of columns and the shape of their types, so it cannot tell apart
-   * two columns of the same shape. The caller has to pass the output the descriptor came from.
+   * It only checks that each column in the descriptor exists in `input` and has the shape of its
+   * raw type, ignoring nullability and reading CHAR and VARCHAR as STRING, and fails with an
+   * IllegalArgumentException otherwise. It does not compare the number of columns or the columns
+   * it does not normalize, and cannot tell apart two columns of the same shape, so the caller has
+   * to pass the output the descriptor came from.
    */
   def normalizedExprs(input: Seq[Attribute]): Seq[Expression] = {
     columns.foreach { column =>
@@ -118,8 +127,8 @@ private[sql] case class CharVarcharReadNormalization(
       val ref = BoundReference(ordinal, attr.dataType, attr.nullable)
       rawTypeByOrdinal.get(ordinal) match {
         case Some(rawType) =>
-          CharVarcharUtils.addPaddingForScan(
-            ref, rawType, mode, firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType))
+          lazy val firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType)
+          CharVarcharUtils.addPaddingForScan(ref, rawType, mode, firstClassTypes)
         case None =>
           ref
       }

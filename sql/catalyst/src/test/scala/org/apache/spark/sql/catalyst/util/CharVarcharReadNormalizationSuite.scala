@@ -157,6 +157,47 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
       .fromOutput(CharVarcharReadMode.Padding, Seq(noChar)).isEmpty)
   }
 
+  test("a raw type is restricted below the top level of struct, array and map columns") {
+    val unprunedStruct = StructType(Seq(
+      StructField("a", CharType(2)),
+      StructField("b", CharType(3))))
+    val prunedStruct = StructType(Seq(StructField("b", StringType)))
+    val keptStruct = StructType(Seq(StructField("b", CharType(3))))
+
+    def pruned(dataType: DataType, rawType: DataType): Attribute = {
+      AttributeReference("c", dataType, nullable = true, attr("c", rawType).metadata)()
+    }
+    def descriptor(column: Attribute): CharVarcharReadNormalization = {
+      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(column)).get
+    }
+
+    val nestedStruct = pruned(
+      StructType(Seq(StructField("t", prunedStruct))),
+      StructType(Seq(StructField("t", unprunedStruct))))
+    assert(descriptor(nestedStruct).columns ===
+      Seq(NormalizedColumn(0, StructType(Seq(StructField("t", keptStruct))))))
+    val structRow = descriptor(nestedStruct).rowProjection(Seq(nestedStruct))(
+      InternalRow(InternalRow(InternalRow(utf8("x")))))
+    assert(structRow.getStruct(0, 1).getStruct(0, 1).getUTF8String(0) === utf8("x  "))
+
+    val array = pruned(ArrayType(prunedStruct), ArrayType(unprunedStruct))
+    assert(descriptor(array).columns === Seq(NormalizedColumn(0, ArrayType(keptStruct))))
+    val arrayRow = descriptor(array).rowProjection(Seq(array))(
+      InternalRow(new GenericArrayData(Array[Any](InternalRow(utf8("x"))))))
+    assert(arrayRow.getArray(0).getStruct(0, 1).getUTF8String(0) === utf8("x  "))
+
+    // The key keeps its CHAR type, and only the value is restricted.
+    val map = pruned(
+      MapType(StringType, prunedStruct), MapType(CharType(2), unprunedStruct))
+    assert(descriptor(map).columns ===
+      Seq(NormalizedColumn(0, MapType(CharType(2), keptStruct))))
+    val mapRow = descriptor(map).rowProjection(Seq(map))(InternalRow(new ArrayBasedMapData(
+      new GenericArrayData(Array(utf8("k"))),
+      new GenericArrayData(Array[Any](InternalRow(utf8("x")))))))
+    assert(mapRow.getMap(0).keyArray().getUTF8String(0) === utf8("k "))
+    assert(mapRow.getMap(0).valueArray().getStruct(0, 1).getUTF8String(0) === utf8("x  "))
+  }
+
   test("padding pads CHAR values and tolerates values longer than the CHAR length") {
     val output = Seq(attr("c", CharType(5)), attr("long", CharType(3)), attr("v", VarcharType(3)))
     val row = normalize(CharVarcharReadMode.Padding, output,
@@ -284,7 +325,15 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
       IntegerType,
       nullable = true,
       attr("c", CharType(3)).metadata)()
-    Seq(missingField, shape, leaf).foreach { column =>
+    def mismatched(dataType: DataType, rawType: DataType): Attribute = {
+      AttributeReference("c", dataType, nullable = true, attr("c", rawType).metadata)()
+    }
+    val arrayOnString = mismatched(StringType, ArrayType(CharType(3)))
+    val intOverStruct = mismatched(
+      StructType(Seq(StructField("n", StructType(Seq(StructField("x", StringType)))))),
+      StructType(Seq(StructField("n", IntegerType))))
+    val mapKey = mismatched(MapType(IntegerType, StringType), MapType(CharType(2), StringType))
+    Seq(missingField, shape, leaf, arrayOnString, intOverStruct, mapKey).foreach { column =>
       intercept[SparkException] {
         CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(column))
       }
