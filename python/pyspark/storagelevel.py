@@ -83,6 +83,11 @@ class StorageLevel:
             and self.replication == other.replication
         )
 
+    def __hash__(self) -> int:
+        return hash(
+            (self.useDisk, self.useMemory, self.useOffHeap, self.deserialized, self.replication)
+        )
+
 
 StorageLevel.NONE = StorageLevel(False, False, False, False)
 StorageLevel.DISK_ONLY = StorageLevel(True, False, False, False)
