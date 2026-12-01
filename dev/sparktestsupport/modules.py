@@ -772,6 +772,7 @@ pyspark_core = Module(
         "pyspark.tests.test_shuffle",
         "pyspark.tests.test_spark_message_receiver",
         "pyspark.tests.test_statcounter",
+        "pyspark.tests.test_storagelevel",
         "pyspark.tests.test_taskcontext",
         "pyspark.tests.test_util",
         "pyspark.tests.test_worker",
