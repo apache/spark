@@ -154,8 +154,23 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
       val (rest, stayUp) = conjuncts.splitAt(conjuncts.lastIndexWhere { c =>
         !c.deterministic || !c.throwable || SubqueryExpression.hasInOrCorrelatedExistsSubquery(c)
       } + 1)
+      // When `child` has a non-deterministic or throwable condition of an inner join, or of a
+      // filter over one, below it (see `hasBarrierBelow`), the conjuncts are written after that
+      // condition. From the first subquery on, the subqueries and the conjuncts that may not move
+      // (see `splitMovable`) are then applied in their written order, each over the ones before
+      // it, so that none of them is evaluated on the rows that one written before it removes. The
+      // others go below the joins, including a UDF condition written after a subquery that
+      // `splitMovable`, which does not see the subqueries, lets move.
+      val hasSubquery = SubqueryExpression.hasInOrCorrelatedExistsSubquery _
+      val (beforeSubquery, fromSubquery) = rest.span(c => !hasSubquery(c))
       val (withSubquery, pushDown) =
-        rest.partition(SubqueryExpression.hasInOrCorrelatedExistsSubquery)
+        if (fromSubquery.nonEmpty && hasBarrierBelow(child, throughOuter = true)) {
+          val (movable, _) = splitMovable(fromSubquery.filterNot(hasSubquery), Seq(child),
+            afterBarrier = true, udfsCanMove = true)
+          (fromSubquery.filterNot(movable.contains), beforeSubquery ++ movable)
+        } else {
+          rest.partition(hasSubquery)
+        }
 
       // Construct the pruned filter condition.
       val newFilter: LogicalPlan = pushDown match {

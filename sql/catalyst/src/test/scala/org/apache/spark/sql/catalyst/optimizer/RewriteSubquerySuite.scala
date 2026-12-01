@@ -17,15 +17,16 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, CheckInvariant, Coalesce, EqualTo, Exists, Expression, InSubquery, IsNull, ListQuery, Literal, Not, Or}
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSemi, PlanTest}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, CheckInvariant, Coalesce, Divide, EqualTo, EvalMode, Exists, Expression, If, InSubquery, IsNull, ListQuery, Literal, Not, NumericEvalContext, Or, PythonUDF, RaiseError}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftAnti, LeftOuter, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{IntegerType, LongType}
 
 
 class RewriteSubquerySuite extends PlanTest {
@@ -221,5 +222,57 @@ class RewriteSubquerySuite extends PlanTest {
           relation.where(belowJoin).join(relInSubquery, LeftSemi, Some($"a" === $"x"))
         comparePlans(Optimize.execute(relation.where(condition).analyze), correctAnswer.analyze)
     }
+  }
+
+  test("SPARK-62515: keep a condition that can fail above the join of a predicate subquery " +
+    "over a throwable condition of an inner join below") {
+    // The division is built in ANSI mode, where it can fail. Over an inner join with a throwable
+    // condition, a condition written after the subquery that can fail stays above the join of
+    // the subquery, so it is not evaluated on the rows that the join removes. The ones that can
+    // not fail and the ones written before the subquery go below it, as without such a join.
+    val divide = Divide($"b", Literal(2), NumericEvalContext(EvalMode.ANSI)) > 1
+    val throwing = If($"a" > 0, $"b" > $"d", IsNull(RaiseError(Literal("boom"))))
+    val lower = LocalRelation($"a".int, $"b".int)
+      .join(LocalRelation($"d".int), condition = Some(throwing))
+    val relInSubquery = LocalRelation($"x".int)
+    val inSubquery = $"a".in(ListQuery(relInSubquery.select($"x")))
+    Seq(
+      inSubquery -> lower.where($"b" > 1 && $"a" > 1)
+        .join(relInSubquery, LeftSemi, Some($"a" === $"x")),
+      Not(inSubquery) -> lower.where($"b" > 1 && $"a" > 1)
+        .join(relInSubquery, LeftAnti, Some($"a" === $"x" || IsNull($"a" === $"x")))
+    ).foreach { case (subquery, join) =>
+      val query = lower.where($"b" > 1 && subquery && divide && $"a" > 1)
+      comparePlans(Optimize.execute(query.analyze), join.where(divide).analyze)
+    }
+
+    // With two subqueries, the division stays above both joins, and a condition that can fail
+    // written between them stays between them, so each one only sees the rows of the ones before.
+    val otherSubquery = LocalRelation($"y".int)
+    val secondIn = $"b".in(ListQuery(otherSubquery.select($"y")))
+    val divideA = Divide($"a", Literal(2), NumericEvalContext(EvalMode.ANSI)) > 1
+    val two = lower.where(inSubquery && divideA && secondIn && divide)
+    comparePlans(Optimize.execute(two.analyze),
+      lower.join(relInSubquery, LeftSemi, Some($"a" === $"x")).where(divideA)
+        .join(otherSubquery, LeftSemi, Some($"b" === $"y")).where(divide).analyze)
+
+    // Through the left outer join that a scalar subquery is rewritten to.
+    val outer = lower.join(LocalRelation($"m".int), LeftOuter, Some($"a" === $"m"))
+    comparePlans(Optimize.execute(outer.where(inSubquery && divide).analyze),
+      outer.join(relInSubquery, LeftSemi, Some($"a" === $"x")).where(divide).analyze)
+
+    // A Python UDF condition goes below the join of the subquery, as without such a join below.
+    val udf = PythonUDF("pythonUDF", null, IntegerType, Seq($"b"),
+      PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true) > 1
+    comparePlans(Optimize.execute(lower.where(inSubquery && udf && divide).analyze),
+      lower.where(udf).join(relInSubquery, LeftSemi, Some($"a" === $"x")).where(divide).analyze)
+    // Also with a condition that can fail written before the subquery, which goes below it too.
+    comparePlans(Optimize.execute(lower.where(divide && inSubquery && udf).analyze),
+      lower.where(divide && udf).join(relInSubquery, LeftSemi, Some($"a" === $"x")).analyze)
+
+    // Without such a join below, the division goes below the join of the subquery, as before.
+    val relation = LocalRelation($"a".int, $"b".int)
+    comparePlans(Optimize.execute(relation.where(inSubquery && divide).analyze),
+      relation.where(divide).join(relInSubquery, LeftSemi, Some($"a" === $"x")).analyze)
   }
 }

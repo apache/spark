@@ -101,16 +101,25 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
     // may not move (see `splitMovable`), so such conditions are only in the top join or filter.
     // They stay in a filter above all the joins, which takes the place of the top join or filter.
     // `CombineFilters` does not combine a condition that can fail from a filter above into it.
-    case p @ ExtractFiltersAndInnerJoins(input, conditions)
-        if input.size > 2 && conditions.nonEmpty =>
+    // Such a lower join or filter is the first plan, and the other conditions are written after
+    // its condition. So two plans are joined here too when the first one is such a join or
+    // filter, and the conditions that can fail move into the filter above, except the UDF
+    // conditions that `splitMovable` lets move, so none of them is a join key, and the join may be
+    // left without a condition.
+    case p @ ExtractFiltersAndInnerJoins(input, conditions) if conditions.nonEmpty &&
+        (input.size > 2 ||
+          input.size == 2 && ExtractFiltersAndInnerJoins.keepsAsOnePlan(input.head._1)) =>
       // The first join that covers the references of a condition can be below the filter or the
       // join that the condition is written in, where it would be evaluated on rows that a join
       // above removes. So the conditions that may not move (see `splitMovable`) stay in a filter
       // above all the joins. `conditions` are in their written order: the ones of a lower join or
       // filter before the ones above it. A movable condition written after a kept one can not
       // fail, so it goes into a join, and any filter that `createOrderedJoin` adds only has
-      // conditions written before the kept ones.
-      val (movable, keptAbove) = splitMovable(conditions, input.map(_._1))
+      // conditions written before the kept ones. The first plan may also have such a join or
+      // filter below a projection (see `hasBarrierBelow`), e.g. one that `ColumnPruning` adds.
+      val afterBarrier = hasBarrierBelow(input.head._1)
+      val (movable, keptAbove) = splitMovable(conditions, input.map(_._1), afterBarrier,
+        udfsCanMove = afterBarrier)
       val joined = if (conf.starSchemaDetection && !conf.cboEnabled) {
         val starJoinPlan = StarSchemaDetection.reorderStarJoins(input, conditions)
         if (starJoinPlan.nonEmpty) {
