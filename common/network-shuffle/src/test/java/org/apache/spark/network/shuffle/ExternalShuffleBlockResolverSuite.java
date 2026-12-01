@@ -541,7 +541,8 @@ public class ExternalShuffleBlockResolverSuite {
         reader.close();
       }
 
-      // Without configured roots the dir is not resolved at reload, so the executor is kept.
+      // Without configured roots a dir that cannot be resolved at reload is only logged, not
+      // a reason to drop, so the executor is kept.
       ExternalShuffleBlockResolver noRoots = new ExternalShuffleBlockResolver(conf, dbFile);
       try {
         assertEquals(Set.of(exec0), noRoots.executors.keySet());
@@ -726,11 +727,12 @@ public class ExternalShuffleBlockResolverSuite {
   }
 
   /**
-   * Only registration and reload pin a local dir. A block removed after its executor's pins were
-   * evicted resolves the dir for that check only, and does not pin it again.
+   * A block removal checks a dir against its pin only, so an executor whose pins were evicted, as
+   * by applicationRemoved during the batch, keeps its blocks instead of following a dir resolved
+   * again. The removal pins no dir either.
    */
   @Test
-  public void removeBlocksDoesNotPinEvictedLocalDirs() throws Exception {
+  public void removeBlocksSkipsBlockOfEvictedLocalDir() throws Exception {
     TestShuffleDataContext context = new TestShuffleDataContext(1, 5);
     context.create();
     try {
@@ -743,7 +745,8 @@ public class ExternalShuffleBlockResolverSuite {
       // As when applicationRemoved evicts them while a removal for the executor is still running.
       resolver.canonicalLocalDirs.clear();
 
-      assertEquals(1, resolver.removeBlocks("app0", "0", new String[] { blockId }));
+      assertEquals(0, resolver.removeBlocks("app0", "0", new String[] { blockId }));
+      assertTrue(blockFile.exists(), "A block of a dir with no pin must not be removed");
       assertTrue(resolver.canonicalLocalDirs.isEmpty(), "A block removal must not pin a local dir");
     } finally {
       context.cleanup();

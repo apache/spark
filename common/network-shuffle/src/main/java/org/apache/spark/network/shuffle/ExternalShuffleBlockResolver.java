@@ -492,16 +492,15 @@ public class ExternalShuffleBlockResolver {
 
   /**
    * Whether {@code file} resolves to a path under one of the executor's local dirs, compared with
-   * their pinned canonical form. A dir without a pin is resolved for this check only.
+   * the canonical form pinned at registration or reload. A dir with no pin is not resolved again
+   * here, so a block under it is treated as outside. A registered dir always has a pin, unless it
+   * was evicted or could not be resolved, so this only fails closed on such a dir.
    */
   private boolean isContained(ExecutorShuffleInfo executor, File file) throws IOException {
     Path canonicalFile = file.getCanonicalFile().toPath();
     for (String localDir : executor.localDirs) {
       Path canonicalDir = canonicalLocalDirs.get(localDir);
-      if (canonicalDir == null) {
-        canonicalDir = new File(localDir).getCanonicalFile().toPath();
-      }
-      if (canonicalFile.startsWith(canonicalDir)) {
+      if (canonicalDir != null && canonicalFile.startsWith(canonicalDir)) {
         return true;
       }
     }
@@ -580,8 +579,9 @@ public class ExternalShuffleBlockResolver {
         ExecutorDiskUtils.getFilePath(executor.localDirs, executor.subDirsPerLocalDir, blockId));
       // The parent dir is checked right before the delete, whatever verifyBlockPathsAtRead says.
       // Checking the parent is enough, since File.delete() removes a link in the last path
-      // component, not its target. It is checked per block, not cached, so a dir swapped during
-      // the batch is still caught.
+      // component, not its target. It is checked per block, not cached for the batch, so a dir
+      // swapped after an earlier block's check is still checked for a later block. A swap between
+      // this block's own check and delete is a narrow race that a path check cannot close.
       boolean contained;
       try {
         contained = isContained(executor, file.getParentFile());
