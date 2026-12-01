@@ -37,7 +37,8 @@ import org.apache.parquet.filter2.predicate.Operators.{Column => _, Eq, Gt, GtEq
 import org.apache.parquet.hadoop.{ParquetFileReader, ParquetInputFormat, ParquetOutputFormat}
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.hadoop.util.HadoopInputFile
-import org.apache.parquet.schema.{MessageType, MessageTypeParser}
+import org.apache.parquet.schema.{ColumnOrder, MessageType, MessageTypeParser, Types}
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{DOUBLE, FLOAT}
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql._
@@ -112,12 +113,81 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62495: record-level filtering retains all NaN encodings") {
+    val bits = Seq(
+      (0x3ff8000000000000L, 0x3fc00000), // 1.5
+      (0x7ff8000000000000L, 0x7fc00000), // canonical NaN
+      (0x7ff8000020000000L, 0x7fc00020), // NaN with a payload
+      (0xfff8000000000000L, 0xffc00000)) // negative NaN
+    val rows = spark.sparkContext.parallelize(bits, 1).map { case (d, f) =>
+      // Decode on the executor: Java object serialization can canonicalize NaNs.
+      Row(java.lang.Double.longBitsToDouble(d), java.lang.Float.intBitsToFloat(f))
+    }
+    val schema = new StructType().add("d", DoubleType).add("f", FloatType)
+    withSQLConf(
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+        SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        spark.createDataFrame(rows, schema).write.parquet(dir.getCanonicalPath)
+        val df = spark.read.parquet(dir.getCanonicalPath)
+        val readBits = df.collect().map { row =>
+          (java.lang.Double.doubleToRawLongBits(row.getDouble(0)),
+            java.lang.Float.floatToRawIntBits(row.getFloat(1)))
+        }.toSet
+        assert(readBits == bits.toSet)
+        Seq("d" -> "DOUBLE", "f" -> "FLOAT").foreach { case (name, dataType) =>
+          val nan = s"CAST('NaN' AS $dataType)"
+          assert(df.where(s"$name = $nan").count() == 3L)
+          val in = s"$name IN (CAST(1 AS $dataType), $nan)"
+          assert(df.where(in).count() == 3L)
+          withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "1") {
+            assert(df.where(in).count() == 3L)
+          }
+          assert(df.where(s"$name > CAST(1 AS $dataType)").count() == 4L)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62495: type-defined floating columns retain record-level filtering") {
+    val schema = Types.buildMessage()
+      .optional(FLOAT).columnOrder(ColumnOrder.typeDefined()).named("f")
+      .optional(DOUBLE).columnOrder(ColumnOrder.typeDefined()).named("d")
+      .named("m")
+    withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+      withTempPath { file =>
+        val writer = ExampleParquetWriter.builder(new Path(file.getCanonicalPath))
+          .withType(schema).build()
+        try {
+          (1 to 4).foreach { i =>
+            writer.write(new SimpleGroup(schema).append("f", i.toFloat).append("d", i.toDouble))
+          }
+        } finally {
+          writer.close()
+        }
+        val df = spark.read.parquet(file.getCanonicalPath)
+        checkAnswer(stripSparkFilter(df.where("f = 1")), Row(1.0f, 1.0d))
+        checkAnswer(stripSparkFilter(df.where("d >= 4")), Row(4.0f, 4.0d))
+      }
+    }
+  }
+
   def checkFilterPredicate(
       df: DataFrame,
       predicate: Predicate,
       filterClass: Class[_ <: FilterPredicate],
       checker: (DataFrame, Seq[Row]) => Unit,
       expected: Seq[Row]): Unit
+
+  protected def pushdownResult(query: DataFrame, predicate: Predicate): DataFrame = {
+    // The default floating-point fixtures have IEEE total order. Check their pushdown translation,
+    // but keep the Spark filter because parquet-mr can only prune these predicates by row group.
+    if (predicate.exists(e => e.dataType == FloatType || e.dataType == DoubleType)) {
+      query
+    } else {
+      stripSparkFilter(query)
+    }
+  }
 
   private def checkFilterPredicate
       (predicate: Predicate, filterClass: Class[_ <: FilterPredicate], expected: Seq[Row])
@@ -3365,7 +3435,7 @@ class ParquetV1FilterSuite extends ParquetFilterSuite {
           assert(pushedParquetFilters.exists(_.getClass === filterClass),
             s"${pushedParquetFilters.map(_.getClass).toList} did not contain ${filterClass}.")
 
-          checker(stripSparkFilter(query), expected)
+          checker(pushdownResult(query, predicate), expected)
         } else {
           assert(selectedFilters.isEmpty, "There is filter pushed down")
         }
@@ -3428,7 +3498,7 @@ class ParquetV2FilterSuite extends ParquetFilterSuite {
           assert(pushedParquetFilters.exists(_.getClass === filterClass),
             s"${pushedParquetFilters.map(_.getClass).toList} did not contain ${filterClass}.")
 
-          checker(stripSparkFilter(query), expected)
+          checker(pushdownResult(query, predicate), expected)
 
         case _ => assert(false, "Can not match ParquetTable in the query.")
       }
