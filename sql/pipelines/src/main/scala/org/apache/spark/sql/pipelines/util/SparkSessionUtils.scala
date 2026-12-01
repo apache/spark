@@ -17,11 +17,14 @@
 
 package org.apache.spark.sql.pipelines.util
 
+import scala.collection.mutable
 import scala.util.Try
+
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.internal.{SharedState, StaticSQLConf}
+import org.apache.spark.sql.internal.StaticSQLConf
 
 object SparkSessionUtils extends Logging {
 
@@ -29,45 +32,63 @@ object SparkSessionUtils extends Logging {
    * Sets all SQL configurations specified in `pairs`, calls `f`, and then restores all SQL
    * configurations.
    *
-   * Every pair that a running session cannot take is ignored. These are the pairs
-   * `spark.conf.set` rejects: static SQL configurations and, unless
-   * `spark.sql.legacy.setCommandRejectsSparkCoreConfs` is false, Spark core configurations.
-   * This applies to each pair the helper receives, whether it comes from a pipeline's
-   * `configuration` or from flow-level settings such as Python `spark_conf` and SQL `SET`
-   * statements in pipeline source files. Such settings belong to the Spark Connect server the
-   * pipeline runs on and are given when that server starts (for example
-   * `start-connect-server.sh --conf key=value`); a pipeline's `configuration` and a flow's
-   * `spark_conf` can only change settings a running session accepts. When the requested value
-   * differs from the session's value, a warning is logged on the driver, with the value redacted
-   * the same way the session redacts options.
+   * Every pair is set, so a pair the session cannot modify throws as `spark.conf.set` does. A
+   * pipeline's flows only pass pairs that were checked before analysis; see
+   * [[modifiablePipelineConfs]].
    */
   def withSqlConf[T](spark: SparkSession, pairs: (String, String)*)(f: => T): T = {
     val conf = spark.conf
-    // Each pair is checked with the rule `spark.conf.set` itself applies, right before it is set,
-    // so the skip cannot drift from what the session rejects.
-    val previousValues = pairs.flatMap { case (k, v) =>
-      if (Try(conf.requireNonStaticConf(k)).isSuccess) {
+    // Record each previous value as its pair is applied, so that a pair that fails to set (for
+    // example a value that does not parse) still restores the pairs applied before it.
+    val previousValues = mutable.ArrayBuffer.empty[(String, Option[String])]
+    try {
+      pairs.foreach { case (k, v) =>
         val previous = conf.getOption(k)
         conf.set(k, v)
-        Some(k -> previous)
-      } else {
-        if (!isInEffect(spark, k, v)) {
-          val (_, redacted) = spark.sessionState.conf.redactOptions(Seq(k -> v)).head
-          logWarning(log"Ignoring ${MDC(LogKeys.CONFIG, k)}=${MDC(LogKeys.VALUE, redacted)} " +
-            log"because it cannot be modified on a running session. It is a setting of the " +
-            log"Spark Connect server the pipeline runs on. Set it when that server starts, for " +
-            log"example with start-connect-server.sh --conf key=value.")
-        }
-        None
+        previousValues += k -> previous
       }
-    }
-    try f
-    finally {
-      previousValues.reverse.foreach {
+      f
+    } finally {
+      previousValues.reverseIterator.foreach {
         case (key, Some(value)) => conf.set(key, value)
         case (key, None) => conf.unset(key)
       }
     }
+  }
+
+  /**
+   * Returns the pairs of a pipeline's `configuration` that `spark` can modify on a running
+   * session, dropping the others.
+   *
+   * A pair is dropped when `spark.conf.set` would reject it: static SQL configurations and, while
+   * `spark.sql.legacy.setCommandRejectsSparkCoreConfs` is true, Spark core configurations. Every
+   * pair is decided against the session's conf as it is before any of `pairs` is applied, so the
+   * result does not depend on the order of `pairs`. Such settings are set when the session or
+   * application starts (for example `--conf key=value` when starting the application or the Spark
+   * Connect server). For each dropped pair whose value differs from the session's value, one
+   * warning is logged on the driver, with the value redacted the way the session redacts options.
+   * Values are compared as strings (after qualifying `spark.sql.warehouse.dir`), so an equivalent
+   * spelling such as `2048m` for `2g` is still reported.
+   *
+   * Flow-level settings are not filtered: a flow that sets a configuration the session cannot
+   * modify fails before it is analyzed (see `FlowAnalysis.createFlowFunctionFromLogicalPlan`).
+   */
+  def modifiablePipelineConfs(
+      spark: SparkSession,
+      pairs: Map[String, String]): Map[String, String] = {
+    val conf = spark.conf
+    val (modifiable, unmodifiable) = pairs.partition { case (k, _) =>
+      Try(conf.requireNonStaticConf(k)).isSuccess
+    }
+    val ignored = unmodifiable.filterNot { case (k, v) => isInEffect(spark, k, v) }
+    spark.sessionState.conf.redactOptions(ignored.toSeq).foreach { case (k, redacted) =>
+      logWarning(log"Ignoring pipeline configuration " +
+        log"${MDC(LogKeys.CONFIG, k)}=${MDC(LogKeys.VALUE, redacted)} because it cannot be " +
+        log"modified on a running session. Set it when the session or application starts, for " +
+        log"example with --conf key=value when starting the application or the Spark Connect " +
+        log"server.")
+    }
+    modifiable
   }
 
   /**
@@ -78,8 +99,10 @@ object SparkSessionUtils extends Logging {
     val requested = if (key == StaticSQLConf.WAREHOUSE_PATH.key) {
       // The session stores the warehouse directory qualified (see `SharedState`), so qualify the
       // requested directory the same way before comparing. Keep the raw value if that fails.
-      Try(SharedState.qualifyWarehousePath(spark.sessionState.newHadoopConf(), value))
-        .getOrElse(value)
+      Try {
+        val path = new Path(value)
+        path.getFileSystem(spark.sessionState.newHadoopConf()).makeQualified(path).toString
+      }.getOrElse(value)
     } else {
       value
     }

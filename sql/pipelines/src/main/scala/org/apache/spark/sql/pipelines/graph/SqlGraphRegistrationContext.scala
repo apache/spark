@@ -112,7 +112,7 @@ class SqlGraphRegistrationContext(
   private val context = new SqlGraphRegistrationContextState(
     initialCatalogOpt = Option(defaultCatalog),
     initialDatabaseOpt = Option(defaultDatabase),
-    initialSqlConf = graphRegistrationContext.defaultSqlConf
+    initialSqlConf = graphRegistrationContext.modifiableDefaultSqlConf
   )
 
   def processSqlFile(sqlText: String, sqlFilePath: String, spark: SparkSession): Unit = {

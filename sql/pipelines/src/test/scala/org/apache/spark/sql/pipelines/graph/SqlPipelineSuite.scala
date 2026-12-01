@@ -16,10 +16,14 @@
  */
 package org.apache.spark.sql.pipelines.graph
 
+import java.util.concurrent.ConcurrentLinkedQueue
+
+import scala.jdk.CollectionConverters._
+
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.connector.catalog.{Identifier, SharedTablesInMemoryRowLevelOperationTableCatalog, TableCatalog}
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.pipelines.autocdc.{ColumnSelection, ScdType}
 import org.apache.spark.sql.pipelines.utils.{PipelineTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -420,6 +424,40 @@ class SqlPipelineSuite extends PipelineTest with SharedSparkSession {
         "conf.test2" -> "c"
       )
     )
+  }
+
+  test("SPARK-61825: a pipeline-level static conf is skipped, the same key in a SET fails") {
+    val key = StaticSQLConf.GLOBAL_TEMP_DATABASE.key
+    val otherValue = "other_global_temp"
+    assert(spark.conf.get(key) != otherValue)
+
+    // Runs a pipeline with `key` in its configuration and returns its error messages.
+    def runWithPipelineConf(sqlText: String): Seq[String] = {
+      val ctx = new TestGraphRegistrationContext(spark, sqlConf = Map(key -> otherValue))
+      new SqlGraphRegistrationContext(ctx).processSqlFile(
+        sqlText = sqlText, sqlFilePath = "dataset.sql", spark = spark)
+      val errors = new ConcurrentLinkedQueue[String]()
+      val updateContext = new PipelineUpdateContextImpl(
+        ctx.toDataflowGraph,
+        eventCallback = e => if (e.error.nonEmpty) errors.add(e.messageWithError),
+        storageRoot = storageRoot)
+      updateContext.pipelineExecution.runPipeline()
+      updateContext.pipelineExecution.awaitCompletion()
+      errors.asScala.toSeq
+    }
+
+    val skipped = runWithPipelineConf("CREATE MATERIALIZED VIEW a AS SELECT id FROM range(1, 3);")
+    assert(skipped.isEmpty, skipped.mkString("\n"))
+    checkAnswer(spark.table(fullyQualifiedIdentifier("a").quotedString), Seq(Row(1), Row(2)))
+
+    val rejected = runWithPipelineConf(
+      s"""SET $key = $otherValue;
+         |CREATE MATERIALIZED VIEW b AS SELECT id FROM range(1, 3);""".stripMargin)
+    val flowErrors = rejected.filter(_.startsWith("Failed to resolve flow:"))
+    assert(flowErrors.nonEmpty, rejected.mkString("\n"))
+    assert(flowErrors.forall(e => e.contains("CANNOT_MODIFY_STATIC_CONFIG") && e.contains(key)),
+      rejected.mkString("\n"))
+    assert(!spark.catalog.tableExists(fullyQualifiedIdentifier("b").quotedString))
   }
 
   test("Setting dataset location is disallowed") {
