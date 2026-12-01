@@ -20,7 +20,7 @@ import java.sql.Timestamp
 import java.util.Collections
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{DataFrame, Observation, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.physical
@@ -37,7 +37,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
-import org.apache.spark.sql.functions.{col, max}
+import org.apache.spark.sql.functions.{col, count, lit, max}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.types._
@@ -5031,6 +5031,152 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         val splitPlan = splitNonDetDf.queryExecution.executedPlan
         assert(collectAllShuffles(splitPlan).isEmpty)
         assert(splitPlan.execute().getNumPartitions == 7)
+      }
+    }
+  }
+
+  test("SPARK-60579: partial clustering does not replicate a sampled or observed side") {
+    val xlCols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    createTable("xl", xlCols, Array(identity("id")))
+    val xlValues = ((1 to 12).map(i => s"(1, 'a$i')") ++
+      Seq("(2, 'a13')", "(2, 'a14')", "(3, 'a15')")).mkString(", ")
+    sql(s"INSERT INTO testcat.ns.xl VALUES $xlValues")
+
+    val xsCols = Array(Column.create("id", IntegerType), Column.create("v", StringType))
+    createTable("xs", xsCols, Array(identity("id")))
+    val xsValues = (for {
+      id <- 1 to 3
+      k <- 1 to 4
+    } yield s"($id, 'v$k')").mkString(", ")
+    sql(s"INSERT INTO testcat.ns.xs VALUES $xsValues")
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        Seq("LEFT JOIN", "JOIN").foreach { joinType =>
+          Seq("ORDER BY xl.id DESC", "ORDER BY xl.id", "").foreach { orderClause =>
+            val sampleDf = sql(
+              s"""
+                 |SELECT /*+ MERGE(xl, s) */ xl.id, xl.data, s.v
+                 |FROM testcat.ns.xl $joinType
+                 |  (SELECT id, v FROM testcat.ns.xs TABLESAMPLE (50 PERCENT) REPEATABLE (7)) s
+                 |ON xl.id = s.id
+                 |$orderClause
+                 |""".stripMargin)
+            val sampleRows = sampleDf.collect().toSeq
+            val id1SampledPerLeftRow = sampleRows
+              .filter(_.getInt(0) == 1)
+              .groupBy(_.getString(1))
+              .values
+              .map(_.map(r => Option(r.getString(2))).toSet)
+              .toSet
+            assert(id1SampledPerLeftRow.size <= 1,
+              s"expected every id=1 row to match the same sampled rows for $joinType " +
+                s"($orderClause), got $id1SampledPerLeftRow")
+            if (orderClause.endsWith("DESC")) {
+              assert(sampleRows.map(_.getInt(0)) == sampleRows.map(_.getInt(0)).sorted.reverse)
+            } else if (orderClause.nonEmpty) {
+              assert(sampleRows.map(_.getInt(0)) == sampleRows.map(_.getInt(0)).sorted)
+            }
+            val samplePlan = sampleDf.queryExecution.executedPlan
+            assert(collectAllShuffles(samplePlan).isEmpty)
+            assert(samplePlan.execute().getNumPartitions == 3)
+
+            val obs = Observation()
+            val xlDf = spark.table("testcat.ns.xl").as("xl")
+            val xsObservedDf = spark.table("testcat.ns.xs")
+              .observe(obs, count(lit(1)).as("cnt"))
+              .as("s")
+              .hint("merge")
+            val sparkJoinType = if (joinType == "LEFT JOIN") "left" else "inner"
+            val baseJoinDf = xlDf.join(xsObservedDf, col("xl.id") === col("s.id"), sparkJoinType)
+              .select(col("xl.id"), col("xl.data"), col("s.v"))
+            val observedJoinDf = if (orderClause.endsWith("DESC")) {
+              baseJoinDf.orderBy(col("xl.id").desc)
+            } else if (orderClause.nonEmpty) {
+              baseJoinDf.orderBy(col("xl.id").asc)
+            } else {
+              baseJoinDf
+            }
+            val observedRows = observedJoinDf.collect().toSeq
+            assert(observedRows.size == 15 * 4)
+            assert(obs.get == Map("cnt" -> 12L),
+              s"expected observed count 12 for $joinType ($orderClause), got ${obs.get}")
+            if (orderClause.endsWith("DESC")) {
+              assert(observedRows.map(_.getInt(0)) == observedRows.map(_.getInt(0)).sorted.reverse)
+            } else if (orderClause.nonEmpty) {
+              assert(observedRows.map(_.getInt(0)) == observedRows.map(_.getInt(0)).sorted)
+            }
+            val observedPlan = observedJoinDf.queryExecution.executedPlan
+            assert(collectAllShuffles(observedPlan).isEmpty)
+            assert(observedPlan.execute().getNumPartitions == 3)
+          }
+        }
+
+        // Same check when the sampled or observed side is on the left.
+        val rightSampleDf = sql(
+          """
+            |SELECT /*+ MERGE(s, xl) */ xl.id, xl.data, s.v
+            |FROM (SELECT id, v FROM testcat.ns.xs TABLESAMPLE (50 PERCENT) REPEATABLE (7)) s
+            |RIGHT JOIN testcat.ns.xl ON s.id = xl.id
+            |ORDER BY xl.id DESC
+            |""".stripMargin)
+        val rightSampleRows = rightSampleDf.collect().toSeq
+        val rightId1Sampled = rightSampleRows
+          .filter(_.getInt(0) == 1)
+          .groupBy(_.getString(1))
+          .values
+          .map(_.map(r => Option(r.getString(2))).toSet)
+          .toSet
+        assert(rightId1Sampled.size <= 1)
+        assert(collectAllShuffles(rightSampleDf.queryExecution.executedPlan).isEmpty)
+        assert(rightSampleDf.queryExecution.executedPlan.execute().getNumPartitions == 3)
+
+        val rightObs = Observation()
+        val rightObservedDf = spark.table("testcat.ns.xs")
+          .observe(rightObs, count(lit(1)).as("cnt"))
+          .as("s")
+          .hint("merge")
+          .join(spark.table("testcat.ns.xl").as("xl"), col("s.id") === col("xl.id"), "right")
+          .select(col("xl.id"), col("xl.data"), col("s.v"))
+          .orderBy(col("xl.id").desc)
+        assert(rightObservedDf.collect().length == 15 * 4)
+        assert(rightObs.get == Map("cnt" -> 12L))
+        assert(collectAllShuffles(rightObservedDf.queryExecution.executedPlan).isEmpty)
+        assert(rightObservedDf.queryExecution.executedPlan.execute().getNumPartitions == 3)
+
+        // Sampling or observing the split (non-replicated) side still allows replicating the
+        // deterministic side when the split side remains larger by stats.
+        val splitSampleDf = sql(
+          """
+            |SELECT /*+ MERGE(l, xs) */ l.id, l.data, xs.v
+            |FROM (SELECT id, data FROM testcat.ns.xl TABLESAMPLE (90 PERCENT) REPEATABLE (7)) l
+            |JOIN testcat.ns.xs ON l.id = xs.id
+            |ORDER BY l.id DESC
+            |""".stripMargin)
+        val splitSampleRows = splitSampleDf.collect().toSeq
+        assert(splitSampleRows.map(_.getInt(0)) == splitSampleRows.map(_.getInt(0)).sorted.reverse)
+        val splitSamplePlan = splitSampleDf.queryExecution.executedPlan
+        assert(collectAllShuffles(splitSamplePlan).isEmpty)
+        assert(splitSamplePlan.execute().getNumPartitions == 15)
+
+        val splitObs = Observation()
+        val splitObservedDf = spark.table("testcat.ns.xl")
+          .observe(splitObs, count(lit(1)).as("cnt"))
+          .as("l")
+          .join(spark.table("testcat.ns.xs").as("xs").hint("merge"), col("l.id") === col("xs.id"))
+          .select(col("l.id"), col("l.data"), col("xs.v"))
+          .orderBy(col("l.id").desc)
+        val splitObservedRows = splitObservedDf.collect().toSeq
+        assert(splitObservedRows.size == 15 * 4)
+        assert(splitObs.get == Map("cnt" -> 15L))
+        val splitObservedPlan = splitObservedDf.queryExecution.executedPlan
+        assert(collectAllShuffles(splitObservedPlan).isEmpty)
+        assert(splitObservedPlan.execute().getNumPartitions == 15)
       }
     }
   }
