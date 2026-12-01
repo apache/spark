@@ -88,6 +88,18 @@ public class ParquetFooterReader {
       Configuration hadoopConf,
       PartitionedFile file,
       boolean keepInputStreamOpen) throws IOException {
+    return openFileAndReadFooter(hadoopConf, file, keepInputStreamOpen, false);
+  }
+
+  /**
+   * When preserving column orders for row-level filtering, avoid parquet-mr's
+   * SKIP_ROW_GROUPS path, which does not retain the footer's column orders.
+   */
+  public static OpenedParquetFooter openFileAndReadFooter(
+      Configuration hadoopConf,
+      PartitionedFile file,
+      boolean keepInputStreamOpen,
+      boolean preserveColumnOrders) throws IOException {
     var readOptions = HadoopReadOptions.builder(hadoopConf, file.toPath())
         // `keepInputStreamOpen` is true only when parquet vectorized reader is used
         // on the caller side, in such a case, the footer will be resued later on
@@ -95,7 +107,8 @@ public class ParquetFooterReader {
         // when false, the caller uses parquet-mr to read the file, only file metadata
         // is required on planning phase, and parquet-mr will read the footer again
         // on reading row groups.
-        .withMetadataFilter(buildFilter(hadoopConf, file, !keepInputStreamOpen))
+        .withMetadataFilter(buildFilter(
+            hadoopConf, file, !keepInputStreamOpen && !preserveColumnOrders))
         .build();
     var inputFile = HadoopInputFile.fromPath(file.toPath(), hadoopConf);
     var inputStream = inputFile.newStream();

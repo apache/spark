@@ -102,7 +102,10 @@ case class ParquetPartitionReaderFactory(
       // 1. opening the file twice by transfering the SeekableInputStream
       // 2. reading the footer twice by reading all row groups in advance and filter row groups
       //    according to filters that require push down
-      ParquetFooterReader.openFileAndReadFooter(hadoopConf, file, enableVectorizedReader)
+      val preserveColumnOrders = !enableVectorizedReader && enableRecordFilter &&
+        enableParquetFilterPushDown && filters.nonEmpty
+      ParquetFooterReader.openFileAndReadFooter(
+        hadoopConf, file, enableVectorizedReader, preserveColumnOrders)
     }
   }
 
@@ -280,6 +283,11 @@ case class ParquetPartitionReaderFactory(
       pushed.foreach {
         ParquetInputFormat.setFilterPredicate(hadoopAttemptContext.getConfiguration, _)
       }
+      val recordFilter = if (enableRecordFilter && !enableVectorizedReader) {
+        pushed.filter(ParquetFileFormat.canUseRecordFilter(footerFileMetaData.getSchema, _))
+      } else {
+        None
+      }
       val int96RebaseSpec = DataSourceUtils.int96RebaseSpec(
         footerFileMetaData.getKeyValueMetaData.get,
         int96RebaseModeInRead)
@@ -287,7 +295,7 @@ case class ParquetPartitionReaderFactory(
         Utils.tryInitializeResource(
           buildReaderFunc(
             file.partitionValues,
-            pushed,
+            recordFilter,
             convertTz,
             datetimeRebaseSpec,
             int96RebaseSpec)
@@ -331,7 +339,7 @@ case class ParquetPartitionReaderFactory(
       enableVectorizedReader = false,
       datetimeRebaseSpec,
       int96RebaseSpec)
-    val reader = if (pushed.isDefined && enableRecordFilter) {
+    val reader = if (pushed.isDefined) {
       val parquetFilter = FilterCompat.get(pushed.get, null)
       new ParquetRecordReader[InternalRow](readSupport, parquetFilter)
     } else {
