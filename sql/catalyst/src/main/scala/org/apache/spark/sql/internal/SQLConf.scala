@@ -5073,7 +5073,8 @@ object SQLConf {
         "and dropDuplicatesWithinWatermark keeps a key until the end of its window plus the " +
         "delay. When false, both read the struct as a timestamp, which gives a meaningless " +
         "time. State eviction reads the end of the window either way. This flag is a kill " +
-        "switch for the fix: it does not move back a watermark that a query already advanced.")
+        "switch for the fix, to set before a query first runs with it: it does not move back " +
+        "a watermark that a query already advanced, and that watermark then stops advancing.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

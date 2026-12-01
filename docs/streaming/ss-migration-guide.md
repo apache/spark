@@ -45,9 +45,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   event time timers and timeouts fire. Keys that
   `dropDuplicatesWithinWatermark` kept before the upgrade expire at that point too, so a later
   duplicate of such a key is emitted once more. To keep the previous behavior, set
-  `spark.sql.streaming.watermark.readWindowEnd` to `false` before restarting. Setting it after the
-  watermark advanced does not move the watermark back, and `dropDuplicatesWithinWatermark` then
-  no longer drops duplicates across micro-batches.
+  `spark.sql.streaming.watermark.readWindowEnd` to `false` before restarting. The conf is not
+  recorded in the checkpoint. Setting it after the watermark advanced does not move the watermark
+  back, and the watermark then stops advancing: append mode aggregations stop emitting, event time
+  timers stop firing, and `dropDuplicatesWithinWatermark` no longer drops duplicates across
+  micro-batches.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
