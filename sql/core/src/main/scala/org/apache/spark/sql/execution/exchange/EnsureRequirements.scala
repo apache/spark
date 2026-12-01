@@ -677,7 +677,8 @@ case class EnsureRequirements(
           // satisfy some unrelated required distribution in its plan (for example, for an aggregate
           // or window function), as this will give incorrect results (for example, duplicate
           // row_number() values), or if the replicated side evaluates a non-deterministic
-          // expression. Otherwise, query result could be incorrect.
+          // expression, samples rows, or collects observed metrics. Otherwise, query result could
+          // be incorrect.
           val canReplicateLeft = canReplicateLeftSide(joinType) &&
             canApplyPartialClusteredDistribution(right) && isReplicable(left)
           val canReplicateRight = canReplicateRightSide(joinType) &&
@@ -808,9 +809,12 @@ case class EnsureRequirements(
   }
 
   // A replicated side is evaluated once per copy, so a non-deterministic expression in it would
-  // take a different value in each copy of the same row.
-  private def isReplicable(plan: SparkPlan): Boolean =
-    !plan.exists(_.expressions.exists(!_.deterministic))
+  // take a different value in each copy of the same row. A sample seeds itself with the partition
+  // index the same way, and observed metrics would count each row once per copy.
+  private def isReplicable(plan: SparkPlan): Boolean = !plan.exists {
+    case _: SampleExec | _: CollectMetricsExec => true
+    case p => p.expressions.exists(!_.deterministic)
+  }
 
   /**
    * Compose join-key positions from an outer SPJ with positions already pushed by an inner SPJ.
