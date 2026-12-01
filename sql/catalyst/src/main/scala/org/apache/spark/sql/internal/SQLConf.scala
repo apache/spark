@@ -1083,7 +1083,10 @@ object SQLConf {
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.maxNumItems")
-      .doc("The max allowed number of expected items for the runtime bloom filter")
+      .doc("A runtime bloom filter with a row count of at least this many items is sized for a " +
+        "false positive probability of 3%, and one with fewer for a proportionally lower one, " +
+        "within spark.sql.optimizer.runtime.bloomFilter.maxNumBits bits. A fully materialized " +
+        "creation side gets a runtime bloom filter only with at most this many rows.")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The max number of expected items must be positive.")
@@ -1114,7 +1117,9 @@ object SQLConf {
         "`DataFrameStatFunctions.bloomFilter` build. Version 3 keeps the expected false " +
         "positive probability of small filters. Spark versions before 4.5 cannot read it, Spark " +
         "Connect clients of those versions included. Spark 4.1 to 4.4 build and read version 2. " +
-        "Earlier versions read only version 1.")
+        "Earlier versions read only version 1. With version 2, a filter for more expected items " +
+        s"than ${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key} also gets the number of hash functions " +
+        "of that many items, as in Spark 4.1 to 4.4.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf

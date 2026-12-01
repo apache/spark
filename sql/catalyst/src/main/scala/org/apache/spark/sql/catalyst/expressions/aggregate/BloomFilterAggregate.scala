@@ -116,8 +116,6 @@ case class BloomFilterAggregate(
             )
           )
         } else {
-          require(estimatedNumItems <=
-            SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
           require(numBits <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
           TypeCheckSuccess
         }
@@ -142,13 +140,15 @@ case class BloomFilterAggregate(
 
   // Mark as lazy so that `estimatedNumItems` is not evaluated during tree transformation.
   private lazy val estimatedNumItems: Long =
-    Math.min(estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue,
-      SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
+    estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue
+
+  // Mark as lazy so that `requestedNumBits` is not evaluated during tree transformation.
+  private lazy val requestedNumBits: Long =
+    numBitsExpression.eval().asInstanceOf[Number].longValue
 
   // Mark as lazy so that `numBits` is not evaluated during tree transformation.
   private lazy val numBits: Long =
-    Math.min(numBitsExpression.eval().asInstanceOf[Number].longValue,
-      SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+    Math.min(requestedNumBits, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
 
   // Mark as lazy so that `updater` is not evaluated during tree transformation.
   private lazy val updater: BloomFilterUpdater = child.dataType match {
@@ -177,9 +177,26 @@ case class BloomFilterAggregate(
   private lazy val version: BloomFilter.Version = BloomFilter.Version.valueOf(
     "V" + SQLConf.get.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION))
 
+  // The number of items the filter gets its number of hash functions for. Up to the max number of
+  // items, it is the expected number. Past it, version 3 keeps the hash functions that the
+  // requested bits give the expected items. When the max number of bits cuts the bits, it scales
+  // the expected items down by as much. With fewer items than expected, the filter then does not
+  // get too few hash functions for its bits. It never gets more than the capped count gives.
+  // Earlier versions take the capped count, as Spark 4.1 to 4.4 do.
+  private lazy val numItemsForHashFunctions: Long = {
+    val cappedNumItems =
+      Math.min(estimatedNumItems, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
+    if (version.compareTo(BloomFilter.Version.V3) < 0) {
+      cappedNumItems
+    } else {
+      val scaled = Math.round(estimatedNumItems.toDouble * numBits / requestedNumBits)
+      Math.max(1L, Math.max(scaled, cappedNumItems))
+    }
+  }
+
   override def createAggregationBuffer(): BloomFilter = {
     // The seed `BloomFilter.create` uses without one.
-    BloomFilter.create(version, estimatedNumItems, numBits, 0)
+    BloomFilter.create(version, numItemsForHashFunctions, numBits, 0)
   }
 
   override def update(buffer: BloomFilter, inputRow: InternalRow): BloomFilter = {

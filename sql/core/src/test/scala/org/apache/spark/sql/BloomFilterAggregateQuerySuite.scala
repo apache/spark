@@ -358,6 +358,61 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62523: a bloom filter of more expected items than the max number of items gets " +
+      "the hash functions of its expected items") {
+    // 1000 items over a max of 100. With the capped count, the filter would get about 10 times the
+    // hash functions its bits need for 1000 items.
+    val numBits = BloomFilter.optimalNumOfBits(1000L, 0.03)
+    val expected = BloomFilter.create(BloomFilter.Version.V3, 1000L, numBits, 0)
+    (0L until 1000L).foreach(expected.putLong)
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "100",
+        SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3") {
+      val bytes = spark.sql(
+        s"SELECT bloom_filter_agg(CAST(id AS LONG), 1000L, ${numBits}L) FROM range(1000)")
+        .head().getAs[Array[Byte]](0)
+      assert(BloomFilter.readFrom(bytes) == expected)
+      assert(spark.range(1000).stat.bloomFilter("id", 1000, 0.03) == expected)
+    }
+  }
+
+  test("SPARK-62523: a bloom filter whose bits the max number of bits cuts keeps the hash " +
+      "functions of the size it was asked for, and version 2 those of the capped count") {
+    // 1000 expected items at 3% ask for 7298 bits, which give them 5 hash functions. The filter
+    // gets 4000 bits and holds the items 0 to 99, fewer than expected.
+    val requestedBits = BloomFilter.optimalNumOfBits(1000L, 0.03)
+    def filterOf(version: BloomFilter.Version, numItems: Long): BloomFilter = {
+      val filter = BloomFilter.create(version, numItems, 4000L, 0)
+      (0L until 100L).foreach(filter.putLong)
+      filter
+    }
+    // The filters of `bloom_filter_agg` and of `DataFrameStatFunctions.bloomFilter`.
+    def built(): Seq[BloomFilter] = Seq(
+      BloomFilter.readFrom(spark.sql(
+        s"SELECT bloom_filter_agg(CAST(id AS LONG), 1000L, ${requestedBits}L) FROM range(100)")
+        .head().getAs[Array[Byte]](0)),
+      spark.range(100).stat.bloomFilter("id", 1000, 0.03))
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "4000",
+        SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3") {
+      // Past the max number of items, 548 expected items give 4000 bits the 5 hash functions.
+      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "100") {
+        assert(built() == Seq.fill(2)(filterOf(BloomFilter.Version.V3, 548L)))
+      }
+      // Up to the max number of items, the filter keeps the hash functions of its expected items.
+      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "1000") {
+        assert(built() == Seq.fill(2)(filterOf(BloomFilter.Version.V3, 1000L)))
+      }
+    }
+    // Version 2 takes the capped count, as Spark 4.1 to 4.4 do.
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "4000",
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "100",
+        SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
+      assert(built() == Seq.fill(2)(filterOf(BloomFilter.Version.V2, 100L)))
+    }
+  }
+
   test("Test that bloom_filter_agg produces a NULL with empty input") {
     checkAnswer(
       spark.sql("""SELECT bloom_filter_agg(cast(id as long)) from range(1, 1)"""),
