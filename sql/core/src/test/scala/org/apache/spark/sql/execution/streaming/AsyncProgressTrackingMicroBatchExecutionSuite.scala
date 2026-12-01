@@ -18,8 +18,9 @@
 package org.apache.spark.sql.execution.streaming
 
 import java.io.File
+import java.net.SocketTimeoutException
 import java.util.concurrent.{CountDownLatch, ExecutionException, Semaphore, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.collection.mutable.ListBuffer
 
@@ -35,6 +36,7 @@ import org.apache.spark.sql.connector.read.streaming
 import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog, CommitMetadata, OffsetSeq}
 import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, LongOffset, MemoryStream, StreamExecution, StreamingQueryWrapper}
 import org.apache.spark.sql.execution.streaming.runtime.AsyncProgressTrackingMicroBatchExecution.{ASYNC_PROGRESS_TRACKING_CHECKPOINTING_INTERVAL_MS, ASYNC_PROGRESS_TRACKING_ENABLED, ASYNC_PROGRESS_TRACKING_OVERRIDE_SINK_SUPPORT_CHECK}
+import org.apache.spark.sql.execution.streaming.sources.ForeachUserFuncException
 import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager, FailureInjectionFileSystem}
 import org.apache.spark.sql.functions.{column, window}
 import org.apache.spark.sql.internal.SQLConf
@@ -88,22 +90,25 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
   class FailingMemoryStream(sparkSession: SparkSession)
     extends MemoryStreamCapture[Int](id = 0, sparkSession) {
 
-    val failCommit = new AtomicBoolean(false)
-    val failLatestOffset = new AtomicBoolean(false)
+    val commitError = new AtomicReference[Throwable]()
+    val latestOffsetError = new AtomicReference[Throwable]()
+    val blockCommit = new AtomicBoolean(false)
+    val commitBlocked = new CountDownLatch(1)
+    val unblockCommit = new CountDownLatch(1)
 
     override def latestOffset(
         startOffset: streaming.Offset,
         limit: streaming.ReadLimit): streaming.Offset = {
-      if (failLatestOffset.get) {
-        throw new IllegalStateException("latestOffset failed")
-      }
+      Option(latestOffsetError.get).foreach(e => throw e)
       super.latestOffset(startOffset, limit)
     }
 
     override def commit(end: streaming.Offset): Unit = {
-      if (failCommit.get) {
-        throw new IllegalStateException("source commit failed")
+      if (blockCommit.get) {
+        commitBlocked.countDown()
+        assert(unblockCommit.await(1, TimeUnit.MINUTES))
       }
+      Option(commitError.get).foreach(e => throw e)
       super.commit(end)
     }
   }
@@ -122,8 +127,9 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
         classOf[FailureInjectionCheckpointFileManager].getName) {
       val injectionState = FailureInjectionFileSystem.registerTempPath(checkpointDir.getPath)
       val semaphore = FailureInjectionFileSystem.createAtomicDelaySemaphore
+      var query: StreamingQuery = null
       try {
-        val query = startQuery()
+        query = startQuery()
         addData(0)
         query.processAllAvailable()
         injectionState.delayCreateAtomicRegex = Seq(".*/offsets/1")
@@ -138,10 +144,15 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
         body(query)
       } finally {
         injectionState.delayCreateAtomicRegex = Seq.empty
-        if (semaphore.hasQueuedThreads) {
-          semaphore.release()
+        // A writer can match the regex before it blocks, so leave a permit for it until the query
+        // stops, and drain it afterwards so that it does not open the shared gate for later tests.
+        semaphore.release()
+        try {
+          Option(query).foreach(_.stop())
+        } finally {
+          semaphore.drainPermits()
+          FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpointDir.getPath)
         }
-        FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpointDir.getPath)
       }
     }
   }
@@ -994,24 +1005,36 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
       .option("checkpointLocation", checkpointDir.getAbsolutePath)
       .start()
 
-  test("SPARK-60524: a source commit failure on stop fails the query and still terminates it") {
+  test("SPARK-60524: a source commit failure on stop is logged and the query still stops") {
     withTempDir { checkpointDir =>
       val inputData = new FailingMemoryStream(spark)
       val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
       withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
         assert(inputData.commits.isEmpty)
-        inputData.failCommit.set(true)
-        query.stop()
-        val e = intercept[StreamingQueryException](query.awaitTermination())
-        assert(e.cause.getMessage == "source commit failed")
+        inputData.commitError.set(new IllegalStateException("source commit failed"))
+        val logAppender = new LogAppender("source commit failure on stop")
+        logAppender.setThreshold(Level.WARN)
+        withLogAppender(logAppender) {
+          query.stop()
+        }
+        query.awaitTermination()
+        assert(query.exception.isEmpty)
         assert(!query.isActive)
         assert(!spark.streams.active.exists(_.id == query.id))
+        assert(logAppender.loggingEvents.exists { event =>
+          event.getMessage.getFormattedMessage.contains(
+            "Failed to commit the remaining source offsets") &&
+            event.getThrown.getMessage == "source commit failed"
+        })
 
-        inputData.failCommit.set(false)
+        inputData.commitError.set(null)
         val restartedQuery = startQuery()
-        inputData.addData(2)
-        restartedQuery.processAllAvailable()
-        restartedQuery.stop()
+        try {
+          inputData.addData(2)
+          restartedQuery.processAllAvailable()
+        } finally {
+          restartedQuery.stop()
+        }
         assert(restartedQuery.exception.isEmpty)
       }
     }
@@ -1022,11 +1045,90 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
       val inputData = new FailingMemoryStream(spark)
       val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
       withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
-        inputData.failCommit.set(true)
-        inputData.failLatestOffset.set(true)
+        inputData.commitError.set(new IllegalStateException("source commit failed"))
+        inputData.latestOffsetError.set(new IllegalStateException("latestOffset failed"))
         val e = intercept[StreamingQueryException](query.awaitTermination())
         assert(e.cause.getMessage == "latestOffset failed")
         assert(e.cause.getSuppressed.map(_.getMessage).toSeq == Seq("source commit failed"))
+        assert(!spark.streams.active.exists(_.id == query.id))
+      }
+    }
+  }
+
+  test("SPARK-60524: a query failure thrown again by the source commit is reported once") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        val sourceError = new IllegalStateException("offset service unavailable")
+        inputData.commitError.set(sourceError)
+        inputData.latestOffsetError.set(sourceError)
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause eq sourceError)
+        assert(sourceError.getSuppressed.isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-60524: a source commit failure is suppressed on the unwrapped foreach failure") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        val userError = new IllegalStateException("sink write failed")
+        inputData.commitError.set(new IllegalStateException("source commit failed"))
+        // Stands in for a failing ForeachWriter, whose wrapper runStream unwraps for users.
+        inputData.latestOffsetError.set(ForeachUserFuncException(userError))
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause eq userError)
+        assert(userError.getSuppressed.map(_.getMessage).toSeq == Seq("source commit failed"))
+      }
+    }
+  }
+
+  test("SPARK-60524: a fatal source commit error of a failed query reaches the handler") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        val queryThread =
+          query.asInstanceOf[StreamingQueryWrapper].streamingQuery.queryExecutionThread
+        val uncaught = new AtomicReference[Throwable]()
+        queryThread.setUncaughtExceptionHandler((_: Thread, e: Throwable) => uncaught.set(e))
+        val fatalError = new LinkageError("source commit failed")
+        inputData.commitError.set(fatalError)
+        inputData.latestOffsetError.set(new IllegalStateException("latestOffset failed"))
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause eq fatalError)
+        assert(fatalError.getSuppressed.map(_.getMessage).toSeq == Seq("latestOffset failed"))
+        queryThread.join(streamingTimeout.toMillis)
+        assert(uncaught.get eq fatalError)
+        assert(!spark.streams.active.exists(_.id == query.id))
+      }
+    }
+  }
+
+  test("SPARK-60524: a stop during the final source commit keeps the earlier query failure") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        inputData.blockCommit.set(true)
+        // A SocketTimeoutException is an InterruptedIOException, so it looks like a stop.
+        inputData.latestOffsetError.set(new SocketTimeoutException("latestOffset timed out"))
+        assert(inputData.commitBlocked.await(1, TimeUnit.MINUTES))
+        val stopThread = new Thread(() => query.stop())
+        try {
+          stopThread.start()
+          eventually(timeout(streamingTimeout)) {
+            assert(!query.isActive)
+          }
+        } finally {
+          inputData.unblockCommit.countDown()
+        }
+        stopThread.join()
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause.getMessage == "latestOffset timed out")
         assert(!spark.streams.active.exists(_.id == query.id))
       }
     }
