@@ -20,13 +20,14 @@ package org.apache.spark.graph.lib
 import scala.collection.mutable
 
 import org.apache.spark.annotation.Experimental
-import org.apache.spark.graph.{GraphErrors, GraphFrame}
+import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
 import org.apache.spark.sql.functions.{coalesce, col, lit, struct}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpointer, PersistCheckpointer}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.storage.StorageLevel
 
 /**
  * :: Experimental :: Multi-hop aggregation over the walks that start from the selected vertices.
@@ -86,11 +87,7 @@ import org.apache.spark.sql.internal.SQLConf
  * @since 4.5.0
  */
 @Experimental
-class AggregateNeighbors private[graph] (private val graph: GraphFrame)
-    extends WithIntermediateStorageLevel
-    with WithCheckpointInterval
-    with WithLocalCheckpoints
-    with WithJobDescriptionPrefix {
+class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
 
   import AggregateNeighbors._
 
@@ -116,9 +113,15 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
 
   private var removeLoops: Boolean = false
 
-  override protected def sparkSession: SparkSession = graph.vertices.sparkSession
+  private var intermediateStorageLevel: Option[StorageLevel] = None
 
-  override protected def defaultJobDescriptionPrefix: String = "AggregateNeighbors"
+  private var checkpointInterval: Option[Int] = None
+
+  private var useLocalCheckpoints: Option[Boolean] = None
+
+  private var jobDescriptionPrefix: Option[String] = None
+
+  private def sparkSession: SparkSession = graph.vertices.sparkSession
 
   /**
    * Selects the vertices where the walks start. The default is `lit(true)`: all vertices.
@@ -307,6 +310,124 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
   }
 
   /**
+   * Sets the storage level for intermediate datasets that require multiple passes (default: the
+   * "spark.graph.storageLevel" configuration or, if it is not set, the
+   * "spark.sql.defaultCacheStorageLevel" configuration).
+   *
+   * @param value
+   *   the storage level
+   * @return
+   *   this instance, for chaining
+   *
+   * @since 4.5.0
+   */
+  def setIntermediateStorageLevel(value: StorageLevel): this.type = {
+    intermediateStorageLevel = Some(value)
+    this
+  }
+
+  /**
+   * Gets the storage level for intermediate datasets that require multiple passes.
+   *
+   * @return
+   *   the storage level set with `setIntermediateStorageLevel`, or the default from the
+   *   configuration if it is not set
+   *
+   * @since 4.5.0
+   */
+  def getIntermediateStorageLevel: StorageLevel =
+    intermediateStorageLevel.getOrElse(GraphConf.storageLevel(sparkSession))
+
+  /**
+   * Sets the checkpoint interval in hops (default: the "spark.graph.checkpointInterval"
+   * configuration). Checkpoints cut the lineage of the iterative state: they are not free, but a
+   * growing lineage makes every hop slower. A non-positive value disables checkpoints.
+   *
+   * @param value
+   *   the number of hops between checkpoints
+   * @return
+   *   this instance, for chaining
+   *
+   * @since 4.5.0
+   */
+  def setCheckpointInterval(value: Int): this.type = {
+    checkpointInterval = Some(value)
+    this
+  }
+
+  /**
+   * Gets the checkpoint interval in hops.
+   *
+   * @return
+   *   the interval set with `setCheckpointInterval`, or the default from the configuration if it
+   *   is not set
+   *
+   * @since 4.5.0
+   */
+  def getCheckpointInterval: Int =
+    checkpointInterval.getOrElse(GraphConf.checkpointInterval(sparkSession))
+
+  /**
+   * Sets whether to use local checkpoints instead of reliable checkpoints (default: true if the
+   * "spark.graph.checkpointMode" configuration is LOCAL). Local checkpoints are faster and do not
+   * need the checkpoint directory of the `SparkContext`, but they are less reliable: the
+   * checkpointed data is lost together with the executors that store it, for example on executor
+   * failure or preemption, and the job fails.
+   *
+   * @param value
+   *   true for local checkpoints, false for reliable checkpoints
+   * @return
+   *   this instance, for chaining
+   *
+   * @since 4.5.0
+   */
+  def setUseLocalCheckpoints(value: Boolean): this.type = {
+    useLocalCheckpoints = Some(value)
+    this
+  }
+
+  /**
+   * Gets whether local checkpoints are used instead of reliable checkpoints.
+   *
+   * @return
+   *   the value set with `setUseLocalCheckpoints`, or the default from the configuration if it is
+   *   not set
+   *
+   * @since 4.5.0
+   */
+  def getUseLocalCheckpoints: Boolean = useLocalCheckpoints.getOrElse(
+    GraphConf.checkpointMode(sparkSession) == GraphConf.CheckpointMode.LOCAL)
+
+  /**
+   * Sets the prefix of the Spark job descriptions of this algorithm (default:
+   * "AggregateNeighbors"). The descriptions are shown in the Jobs and Stages pages of the Spark
+   * UI, so the progress of a long run is visible without reading the driver logs. Distinct
+   * prefixes tell apart concurrent runs in the same Spark application.
+   *
+   * @param value
+   *   the prefix
+   * @return
+   *   this instance, for chaining
+   *
+   * @since 4.5.0
+   */
+  def setJobDescriptionPrefix(value: String): this.type = {
+    jobDescriptionPrefix = Some(value)
+    this
+  }
+
+  /**
+   * Gets the prefix of the Spark job descriptions of this algorithm.
+   *
+   * @return
+   *   the prefix set with `setJobDescriptionPrefix`, or "AggregateNeighbors" if it is not set
+   *
+   * @since 4.5.0
+   */
+  def getJobDescriptionPrefix: String =
+    jobDescriptionPrefix.getOrElse(DEFAULT_JOB_DESCRIPTION_PREFIX)
+
+  /**
    * Runs the aggregation. This is an eager operation that runs several Spark jobs for every hop.
    * The jobs have descriptions such as "AggregateNeighbors: iteration 2 / 5" in the Spark UI,
    * with the prefix from `getJobDescriptionPrefix`. The job description of the caller is restored
@@ -344,7 +465,7 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
   @throws[AnalysisException]
   def run(): DataFrame = {
     validateParameters()
-    withRestoredJobDescription(runHops())
+    GraphUtils.withRestoredJobDescription(sparkSession)(runHops())
   }
 
   private def runHops(): DataFrame = {
@@ -403,8 +524,9 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
     }
 
     val staticDataMode = GraphConf.staticDataMode(spark)
-    val checkpointInterval = getCheckpointInterval
-    val useLocalCheckpoints = getUseLocalCheckpoints
+    val interval = getCheckpointInterval
+    val useLocal = getUseLocalCheckpoints
+    val prefix = getJobDescriptionPrefix
     val numPartitions = spark.conf.get(SQLConf.SHUFFLE_PARTITIONS.key).toInt
 
     // The stack of `state` is the triplets and the walks of the current hop. The stack of
@@ -413,7 +535,7 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
     try {
       val results = newCheckpointer(spark, staticDataMode)
       try {
-        setJobDescription("initialization")
+        GraphUtils.setJobDescription(spark, prefix, "initialization")
         val triplets = state.pushPartitioned(semiTriplets, "triplets", SRC)
         var walks = state.push(initialWalks, "hop-0")
         val collected = mutable.ArrayBuffer.empty[DataFrame]
@@ -422,11 +544,11 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
         var hasActive = !active.isEmpty
         while (hops < maxHops && hasActive) {
           hops += 1
-          setJobDescription(s"iteration $hops / $maxHops")
-          if (checkpointInterval > 0 && hops % checkpointInterval == 0) {
+          GraphUtils.setJobDescription(spark, prefix, s"iteration $hops / $maxHops")
+          if (interval > 0 && hops % interval == 0) {
             // The cuts live until `state` is closed: the persisted results read them again if
             // their blocks are lost.
-            active = state.cutLineage(active, useLocalCheckpoints)
+            active = state.cutLineage(active, useLocal)
           }
           walks = state.replaceLast(1, nextHop(active, triplets, hops), s"hop-$hops")
           collected += results.push(
@@ -437,11 +559,11 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
           hasActive = hops < maxHops && !active.isEmpty
         }
 
-        setJobDescription("materializing final result")
+        GraphUtils.setJobDescription(spark, prefix, "materializing final result")
         val result = collected
           .reduceOption(_.unionByName(_))
           .getOrElse(nextHop(active, triplets, 1).select(resultColumns: _*).where(lit(false)))
-        GraphCheckpointer.checkpointResult(result.coalesce(numPartitions), useLocalCheckpoints)
+        GraphCheckpointer.checkpointResult(result.coalesce(numPartitions), useLocal)
       } finally {
         results.close()
       }
@@ -500,6 +622,8 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame)
 object AggregateNeighbors {
 
   private val OPERATION: String = "aggregateNeighbors"
+
+  private val DEFAULT_JOB_DESCRIPTION_PREFIX: String = "AggregateNeighbors"
 
   private val HOP: String = "hop"
 
