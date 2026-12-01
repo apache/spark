@@ -46,6 +46,7 @@ if should_test_connect and have_yaml:
         load_pipeline_spec,
         register_definitions,
         run,
+        run_in_session,
         unpack_pipeline_spec,
         warn_if_tables_are_not_kept,
     )
@@ -57,6 +58,14 @@ if should_test_connect and have_yaml:
     connect_requirement_message or yaml_requirement_message,
 )
 class CLIUtilityTests(ReusedConnectTestCase):
+    @classmethod
+    def conf(cls):
+        # The catalog tests read the server's static catalog setting, so it is pinned here rather
+        # than left to the default.
+        conf = super().conf()
+        conf.set("spark.sql.catalogImplementation", "in-memory")
+        return conf
+
     def test_load_pipeline_spec(self):
         with tempfile.NamedTemporaryFile(mode="w") as tmpfile:
             tmpfile.write("""
@@ -454,9 +463,11 @@ class CLIUtilityTests(ReusedConnectTestCase):
 
     SERVER_REQUIRED = "PIPELINE_SPARK_CONNECT_SERVER_REQUIRED"
 
+    @unittest.skipIf("SPARK_HOME" not in os.environ, "SPARK_HOME is not set")
     def test_run_without_spark_connect_server_is_refused(self):
         self.check_refused_without_spark_connect_server("run")
 
+    @unittest.skipIf("SPARK_HOME" not in os.environ, "SPARK_HOME is not set")
     def test_dry_run_without_spark_connect_server_is_refused(self):
         self.check_refused_without_spark_connect_server("dry-run")
 
@@ -486,7 +497,7 @@ class CLIUtilityTests(ReusedConnectTestCase):
             result = subprocess.run(
                 [os.path.join(os.environ["SPARK_HOME"], "bin", "spark-pipelines"), command],
                 cwd=project,
-                env={"PYSPARK_PYTHON": sys.executable, **os.environ},
+                env={**os.environ, "PYSPARK_PYTHON": sys.executable},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -535,8 +546,18 @@ class CLIUtilityTests(ReusedConnectTestCase):
         spark = self.session_with(
             catalog_implementation="in-memory", current_catalog="spark_catalog"
         )
-        for catalog in [None, "spark_catalog"]:
-            output = self.catalog_message(spark, catalog)
+        # Spark resolves catalog names regardless of case.
+        mixed_case = self.session_with(
+            catalog_implementation="in-memory", current_catalog="Spark_Catalog"
+        )
+        cases = [
+            (spark, None),
+            (spark, "spark_catalog"),
+            (spark, "SPARK_CATALOG"),
+            (mixed_case, None),
+        ]
+        for session, catalog in cases:
+            output = self.catalog_message(session, catalog)
             self.assertEqual(output.count(self.IN_MEMORY_CATALOG_MESSAGE), 1, output)
             self.assertIn(self.SERVER_ADVICE, output)
             self.assertIn("--conf spark.sql.catalogImplementation=hive", output)
@@ -569,6 +590,8 @@ class CLIUtilityTests(ReusedConnectTestCase):
         self.assertEqual(self.catalog_message(spark, None), "")
 
     def session_with(self, catalog_implementation, current_catalog):
+        # Stands in for a Spark Connect session so a test can choose the server's catalog settings,
+        # which are static and cannot be changed on the running test server.
         spark = Mock()
         spark.conf.get.return_value = catalog_implementation
         spark.catalog.currentCatalog.return_value = current_catalog
@@ -601,7 +624,9 @@ class CLIUtilityTests(ReusedConnectTestCase):
         # run reports that once, in its own words rather than through the session builder's generic
         # warning, applies the other settings and goes on.
         configuration = {
+            "spark.remote": "sc://localhost:15002",
             "spark.sql.catalogImplementation": "hive",
+            "spark.sql.warehouse.dir": "/tmp/spark warehouse",
             "spark.sql.shuffle.partitions": "7",
             "spark.sql.catalog.lakehouse": "org.example.LakehouseCatalog",
         }
@@ -609,7 +634,14 @@ class CLIUtilityTests(ReusedConnectTestCase):
         with warnings.catch_warnings(record=True) as caught, redirect_stderr(stderr):
             warnings.simplefilter("always")
             try:
-                apply_configuration_to_remote_session(self.spark, configuration)
+                applied = apply_configuration_to_remote_session(self.spark, configuration)
+                self.assertEqual(
+                    applied,
+                    {
+                        "spark.sql.shuffle.partitions": "7",
+                        "spark.sql.catalog.lakehouse": "org.example.LakehouseCatalog",
+                    },
+                )
                 self.assertEqual(self.spark.conf.get("spark.sql.shuffle.partitions"), "7")
                 self.assertEqual(
                     self.spark.conf.get("spark.sql.catalog.lakehouse"),
@@ -625,7 +657,13 @@ class CLIUtilityTests(ReusedConnectTestCase):
         output = stderr.getvalue()
         self.assertEqual(output.count(self.STATIC_SETTING_MESSAGE), 1, output)
         self.assertIn("spark.sql.catalogImplementation: hive", output)
-        self.assertIn("--conf spark.sql.catalogImplementation=hive", output)
+        self.assertIn("spark.sql.warehouse.dir: /tmp/spark warehouse", output)
+        # One server start command lists every refused setting, each quoted for the shell.
+        self.assertIn(
+            "  sbin/start-connect-server.sh --conf spark.sql.catalogImplementation=hive "
+            "--conf 'spark.sql.warehouse.dir=/tmp/spark warehouse'\n",
+            output,
+        )
         self.assertNotIn("spark.sql.shuffle.partitions", output)
         self.assertNotIn("spark.sql.catalog.lakehouse", output)
 
@@ -637,6 +675,54 @@ class CLIUtilityTests(ReusedConnectTestCase):
                 self.spark, {"spark.sql.shuffle.partitions": "not a number"}
             )
         self.assertEqual(context.exception.getCondition(), "INVALID_CONF_VALUE.TYPE_MISMATCH")
+
+    def test_flows_run_without_the_settings_the_server_refuses(self):
+        # SPARK-61826: a setting the server refuses is left out of the graph's SQL configuration,
+        # which every flow sets again, so the flows run instead of failing with
+        # CANNOT_MODIFY_STATIC_CONFIG.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project = Path(temp_dir)
+            spec_path = project / "spark-pipeline.yml"
+            spec_path.write_text(
+                textwrap.dedent(
+                    f"""
+                    name: static_setting
+                    storage: file://{project / "pipeline-storage"}
+                    configuration:
+                      spark.sql.catalogImplementation: hive
+                      spark.sql.shuffle.partitions: "7"
+                    libraries:
+                      - glob:
+                          include: transformations/**
+                    """
+                )
+            )
+            (project / "transformations").mkdir()
+            (project / "transformations" / "one_row.sql").write_text(
+                "CREATE MATERIALIZED VIEW static_setting_one_row AS SELECT 1 AS id"
+            )
+            stderr = io.StringIO()
+            # The suite's server needs its authentication token, so the steps of `run` after the
+            # session is created are driven on the suite's session.
+            try:
+                with redirect_stderr(stderr):
+                    run_in_session(
+                        self.spark,
+                        spec_path,
+                        load_pipeline_spec(spec_path),
+                        full_refresh=[],
+                        full_refresh_all=False,
+                        refresh=[],
+                        dry=False,
+                    )
+                rows = self.spark.table("static_setting_one_row").collect()
+                self.assertEqual([row.id for row in rows], [1])
+            finally:
+                self.spark.sql("DROP TABLE IF EXISTS static_setting_one_row")
+                self.spark.conf.unset("spark.sql.shuffle.partitions")
+        output = stderr.getvalue()
+        self.assertEqual(output.count(self.STATIC_SETTING_MESSAGE), 1, output)
+        self.assertIn("spark.sql.catalogImplementation: hive", output)
 
     def test_parse_table_list_single_table(self):
         """Test parsing a single table name."""
