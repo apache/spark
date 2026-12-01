@@ -303,18 +303,17 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       expr,
       dt,
       charFuncName = Some("charTypeWriteSideCheck"),
-      varcharFuncName = Some("varcharTypeWriteSideCheck"))
+      varcharFuncName = Some("varcharTypeWriteSideCheck"),
+      firstClassTypes = SQLConf.get.charVarcharFirstClassTypes)
   }
 
-  // `firstClassTypes` decides whether the checks return CHAR/VARCHAR or STRING. It defaults to the
-  // session config, which is right while the plan is being analyzed. A scan that applies the
-  // normalization when it executes passes it explicitly.
+  // `firstClassTypes` decides whether the checks return CHAR/VARCHAR or STRING.
   private def processStringForCharVarchar(
       expr: Expression,
       dt: DataType,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
-      firstClassTypes: Boolean = SQLConf.get.charVarcharFirstClassTypes): Expression = {
+      firstClassTypes: Boolean): Expression = {
     dt match {
       case c: CharType if charFuncName.isDefined =>
         StaticInvoke(
@@ -398,7 +397,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       charFuncName: Option[String],
       varcharFuncName: Option[String],
       firstClassTypes: Boolean): Expression = {
-    val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
+    val elementType = if (firstClassTypes) et else replaceCharVarcharWithStringAlways(et)
+    val param = NamedLambdaVariable("x", elementType, containsNull)
     val funcBody =
       processStringForCharVarchar(param, et, charFuncName, varcharFuncName, firstClassTypes)
     if (funcBody.fastEquals(param)) {
@@ -428,8 +428,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   /**
    * Returns the read-side normalization of `expr`, a value of the raw type `rawType`, in the
    * given mode: the read-side CHAR padding, or the read-side CHAR/VARCHAR checks. Unlike the
-   * overload for an attribute, it does not read the session configs, so a scan can apply it when
-   * it executes. `firstClassTypes` decides whether the checks return CHAR/VARCHAR or STRING.
+   * overload for an attribute, building the expression does not read the session configs, so a
+   * scan can build it when it executes. `firstClassTypes` decides whether the checks return
+   * CHAR/VARCHAR or STRING, and has to agree with the type of `expr`. Evaluating a map still reads
+   * the map key dedup policy, because padding can make keys equal.
    */
   private[sql] def addPaddingForScan(
       expr: Expression,

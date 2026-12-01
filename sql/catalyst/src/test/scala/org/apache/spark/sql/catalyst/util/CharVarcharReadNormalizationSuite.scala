@@ -17,8 +17,8 @@
 
 package org.apache.spark.sql.catalyst.util
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BoundReference, CodegenObjectFactoryMode, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
@@ -34,7 +34,7 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     val dataType = if (firstClassTypes) {
       rawType
     } else {
-      CharVarcharUtils.replaceCharVarcharWithString(rawType)
+      CharVarcharUtils.replaceCharVarcharWithStringAlways(rawType)
     }
     AttributeReference(name, dataType, nullable = true, metadata)()
   }
@@ -44,9 +44,8 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
   private def normalize(
       mode: CharVarcharReadMode,
       output: Seq[Attribute],
-      row: InternalRow,
-      firstClassTypes: Boolean = false): InternalRow = {
-    CharVarcharReadNormalization.fromOutput(mode, output, firstClassTypes).get
+      row: InternalRow): InternalRow = {
+    CharVarcharReadNormalization.fromOutput(mode, output).get
       .rowProjection(output)(row)
   }
 
@@ -79,16 +78,16 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
 
   test("no normalization is derived for a plain output or for an unneeded type") {
     val plain = Seq(plainAttr("s"))
-    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, plain, false)
+    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, plain)
       .isEmpty)
-    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, plain, false)
+    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, plain)
       .isEmpty)
 
     // Padding applies to CHAR only, so a VARCHAR column alone needs no normalization there.
     val varcharOnly = Seq(attr("v", VarcharType(3)))
-    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, varcharOnly, false)
+    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, varcharOnly)
       .isEmpty)
-    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, varcharOnly, false)
+    assert(CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, varcharOnly)
       .isDefined)
   }
 
@@ -101,12 +100,12 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
       attr("s", structRawType))
 
     val padding =
-      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, output, false)
+      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, output)
     assert(padding.get.mode === CharVarcharReadMode.Padding)
     assert(padding.get.columns ===
       Seq(NormalizedColumn(1, CharType(5)), NormalizedColumn(3, structRawType)))
 
-    val check = CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, output, false)
+    val check = CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, output)
     assert(check.get.columns.map(_.ordinal) === Seq(1, 2, 3))
     assert(check.get.columns(1).rawType === VarcharType(3))
   }
@@ -115,7 +114,6 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     intercept[IllegalArgumentException] {
       CharVarcharReadNormalization(
         CharVarcharReadMode.Padding,
-        firstClassTypes = false,
         Seq(NormalizedColumn(1, CharType(2)), NormalizedColumn(0, CharType(2))))
     }
   }
@@ -123,7 +121,7 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
   test("normalizedExprs references the columns that are not normalized") {
     val output = Seq(plainAttr("a"), attr("c", CharType(5)))
     val exprs = CharVarcharReadNormalization
-      .fromOutput(CharVarcharReadMode.Padding, output, false).get.normalizedExprs(output)
+      .fromOutput(CharVarcharReadMode.Padding, output).get.normalizedExprs(output)
     assert(exprs.length === 2)
     assert(exprs.head === BoundReference(0, StringType, nullable = true))
     assert(!exprs(1).isInstanceOf[BoundReference])
@@ -141,7 +139,7 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
       attr("s", rawType).metadata)()
 
     val descriptor =
-      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(pruned), false)
+      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(pruned))
     assert(descriptor.get.columns ===
       Seq(NormalizedColumn(0, StructType(Seq(StructField("b", CharType(3)))))))
     val row = descriptor.get.rowProjection(Seq(pruned))(InternalRow(InternalRow(utf8("x"))))
@@ -156,7 +154,7 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
         StructField("n", IntegerType),
         StructField("b", CharType(3))))).metadata)()
     assert(CharVarcharReadNormalization
-      .fromOutput(CharVarcharReadMode.Padding, Seq(noChar), false).isEmpty)
+      .fromOutput(CharVarcharReadMode.Padding, Seq(noChar)).isEmpty)
   }
 
   test("padding pads CHAR values and tolerates values longer than the CHAR length") {
@@ -228,13 +226,64 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("first-class CHAR and VARCHAR columns are normalized the same way") {
-    val output = Seq(
-      attr("c", CharType(5), firstClassTypes = true),
-      attr("v", VarcharType(3), firstClassTypes = true))
-    val row = normalize(CharVarcharReadMode.Check, output,
-      InternalRow(utf8("hi"), utf8("abc  ")), firstClassTypes = true)
-    assert(row.getUTF8String(0) === utf8("hi   "))
-    assert(row.getUTF8String(1) === utf8("abc"))
+    val raw = Seq[DataType](
+      CharType(5),
+      VarcharType(3),
+      ArrayType(VarcharType(3)),
+      MapType(CharType(2), VarcharType(3)))
+    val output = raw.zipWithIndex.map { case (rawType, i) =>
+      attr(s"c$i", rawType, firstClassTypes = true)
+    }
+    // The session configs keep CHAR and VARCHAR as STRING, as when a scan runs on an executor.
+    withSQLConf(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      val descriptor =
+        CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, output).get
+      // The expressions keep the first-class types of the columns.
+      assert(descriptor.normalizedExprs(output).map(_.dataType) === raw)
+      val row = descriptor.rowProjection(output)(InternalRow(
+        utf8("hi"),
+        utf8("abc  "),
+        new GenericArrayData(Array(utf8("abc  "))),
+        new ArrayBasedMapData(
+          new GenericArrayData(Array(utf8("k"))), new GenericArrayData(Array(utf8("v    "))))))
+      assert(row.getUTF8String(0) === utf8("hi   "))
+      assert(row.getUTF8String(1) === utf8("abc"))
+      assert(row.getArray(2).getUTF8String(0) === utf8("abc"))
+      assert(row.getMap(3).keyArray().getUTF8String(0) === utf8("k "))
+      assert(row.getMap(3).valueArray().getUTF8String(0) === utf8("v  "))
+    }
+  }
+
+  test("a descriptor does not apply to an output of another layout") {
+    val output = Seq(plainAttr("a"), attr("c", CharType(5)))
+    val descriptor =
+      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, output).get
+    intercept[IllegalArgumentException] {
+      descriptor.normalizedExprs(Seq(plainAttr("a")))
+    }
+    intercept[IllegalArgumentException] {
+      descriptor.normalizedExprs(Seq(plainAttr("a"), AttributeReference("c", IntegerType)()))
+    }
+  }
+
+  test("metadata that does not describe the column is an internal error") {
+    val missingField = AttributeReference(
+      "s",
+      StructType(Seq(StructField("x", StringType))),
+      nullable = true,
+      attr("s", StructType(Seq(StructField("f", CharType(3))))).metadata)()
+    val shape = AttributeReference(
+      "s",
+      ArrayType(StringType),
+      nullable = true,
+      attr("s", CharType(3)).metadata)()
+    Seq(missingField, shape).foreach { column =>
+      intercept[SparkException] {
+        CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(column))
+      }
+    }
   }
 
   test("the normalization is the same with and without code generation") {
@@ -256,35 +305,40 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     val rawTypes: Seq[DataType] = Seq(
       CharType(5),
       VarcharType(3),
-      StructType(Seq(StructField("f", CharType(3)), StructField("g", VarcharType(4)))))
+      StructType(Seq(StructField("f", CharType(3)), StructField("g", VarcharType(4)))),
+      ArrayType(CharType(5)),
+      MapType(CharType(2), VarcharType(3)))
     val values = Seq("", "a", "ab ", "abc", "abc  ")
+    // The first-class types follow the standard semantics, as for the session of the analysis.
     Seq(
-      CharVarcharReadMode.Padding -> false,
-      CharVarcharReadMode.Check -> true).foreach { case (mode, standardSemantics) =>
+      (CharVarcharReadMode.Padding, false),
+      (CharVarcharReadMode.Check, true)).foreach { case (mode, standardSemantics) =>
       rawTypes.foreach { rawType =>
-        val column = attr("c", rawType)
+        val column = attr("c", rawType, firstClassTypes = standardSemantics)
         values.foreach { value =>
           val input = rawType match {
             case _: StructType => InternalRow(InternalRow(utf8(value), utf8(value)))
+            case _: ArrayType => InternalRow(new GenericArrayData(Array(utf8(value))))
+            case _: MapType => InternalRow(new ArrayBasedMapData(
+              new GenericArrayData(Array(utf8("k"))), new GenericArrayData(Array(utf8(value)))))
             case _ => InternalRow(utf8(value))
           }
-          val expected = withSQLConf(
+          val expectedExpr = withSQLConf(
             SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString) {
-            UnsafeProjection.create(
-              Seq(CharVarcharUtils.addPaddingForScan(column)), Seq(column))(input)
+            CharVarcharUtils.addPaddingForScan(column)
           }
+          val descriptor = CharVarcharReadNormalization.fromOutput(mode, Seq(column))
           // The existing path leaves a type that needs no normalization as it is.
-          val actual = CharVarcharReadNormalization.fromOutput(mode, Seq(column), false)
-            .map(_.rowProjection(Seq(column))(input)).getOrElse(input)
-          rawType match {
-            case _: StructType =>
-              assert(actual.getStruct(0, 2).getUTF8String(0) ===
-                expected.getStruct(0, 2).getUTF8String(0))
-              assert(actual.getStruct(0, 2).getUTF8String(1) ===
-                expected.getStruct(0, 2).getUTF8String(1))
-            case _ =>
-              assert(actual.getUTF8String(0) === expected.getUTF8String(0))
-          }
+          val actualExpr = descriptor.map(_.normalizedExprs(Seq(column)).head)
+            .getOrElse(BoundReference(0, column.dataType, nullable = true))
+          assert(actualExpr.dataType === expectedExpr.dataType, s"$mode $rawType")
+          val expected = UnsafeProjection.create(Seq(expectedExpr), Seq(column))(input)
+          val actual = UnsafeProjection.create(Seq(actualExpr))(input)
+          val dataType = CharVarcharUtils.replaceCharVarcharWithStringAlways(column.dataType)
+          assert(
+            CatalystTypeConverters.convertToScala(actual.get(0, dataType), dataType) ===
+              CatalystTypeConverters.convertToScala(expected.get(0, dataType), dataType),
+            s"$mode $rawType '$value'")
         }
       }
     }

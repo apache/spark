@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.util
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StructType}
@@ -71,21 +72,17 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  * The read-side normalization of a scan output: the columns whose values the scan must normalize,
  * with their raw types, and the mode that applies to them.
  *
- * A scan derives it from its output attributes. The logical plan then keeps ordinary attributes
- * and no normalization projection, and the scan applies the normalization to the rows or the
- * columnar batches it returns. The descriptor holds no attributes, so it does not depend on the
- * attribute IDs of the scan, and the scan passes its current output where the layout of its rows
- * matters.
+ * A scan derives it from its output attributes, and applies it to the rows or the columnar
+ * batches it returns. The scan then keeps ordinary attributes in the logical plan, without a
+ * normalization projection above it. The descriptor holds no attributes, so it does not depend on
+ * the attribute IDs of the scan. It is only valid for the output it was derived from, which a
+ * scan passes where the layout of its rows matters.
  *
  * @param mode the read-side normalization that applies to the columns
- * @param firstClassTypes whether the checks return CHAR/VARCHAR or STRING values. It is resolved
- *                        where the descriptor is derived, so applying the normalization does not
- *                        read the session configs.
  * @param columns the columns to normalize, in ascending order of ordinal
  */
 private[sql] case class CharVarcharReadNormalization(
     mode: CharVarcharReadMode,
-    firstClassTypes: Boolean,
     columns: Seq[NormalizedColumn]) {
 
   require(columns.map(_.ordinal).sliding(2).forall {
@@ -97,16 +94,29 @@ private[sql] case class CharVarcharReadNormalization(
     columns.map(column => column.ordinal -> column.rawType).toMap
 
   /**
-   * Returns one expression per column of `input`, the layout of the rows of the scan: the
-   * normalization of the columns in the descriptor, and a reference to the other columns. A scan
-   * can fold them into its own projection, or evaluate the normalization of a single column.
+   * Returns one expression per column of `input`, which must be the output that the descriptor
+   * was derived from: the normalization of the columns in the descriptor, and a reference to the
+   * other columns. A scan can fold them into its own projection, or evaluate the normalization of
+   * a single column. The checks return CHAR/VARCHAR or STRING as the type of the column does.
    */
   def normalizedExprs(input: Seq[Attribute]): Seq[Expression] = {
+    columns.foreach { column =>
+      require(column.ordinal < input.length,
+        s"The output has ${input.length} columns, but column ${column.ordinal} is normalized")
+      val dataType = input(column.ordinal).dataType
+      require(
+        DataType.equalsIgnoreNullability(
+          CharVarcharUtils.replaceCharVarcharWithStringAlways(column.rawType),
+          CharVarcharUtils.replaceCharVarcharWithStringAlways(dataType)),
+        s"The raw type ${column.rawType} does not match the type $dataType of column " +
+          s"${column.ordinal}")
+    }
     input.zipWithIndex.map { case (attr, ordinal) =>
       val ref = BoundReference(ordinal, attr.dataType, attr.nullable)
       rawTypeByOrdinal.get(ordinal) match {
         case Some(rawType) =>
-          CharVarcharUtils.addPaddingForScan(ref, rawType, mode, firstClassTypes)
+          CharVarcharUtils.addPaddingForScan(
+            ref, rawType, mode, firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType))
         case None =>
           ref
       }
@@ -114,8 +124,9 @@ private[sql] case class CharVarcharReadNormalization(
   }
 
   /**
-   * Returns a projection that normalizes the columns of rows laid out as `input`, and passes the
-   * other columns through. The projection is not thread-safe, so each caller creates its own.
+   * Returns a projection that normalizes the columns of rows laid out as `input`, which must be
+   * the output that the descriptor was derived from, and passes the other columns through. The
+   * projection is not thread-safe, so each caller creates its own.
    */
   def rowProjection(input: Seq[Attribute]): UnsafeProjection = {
     UnsafeProjection.create(normalizedExprs(input))
@@ -126,8 +137,8 @@ private[sql] object CharVarcharReadNormalization {
 
   /**
    * Derives the read-side normalization of a scan output under `mode`, or None if no column of the
-   * output needs it. A column needs it if the normalization changes its values, so that a column
-   * of only VARCHAR under the padding mode does not.
+   * output needs it. A column needs it if the normalization rewrites or checks its values, so that
+   * a column of only VARCHAR under the padding mode does not.
    *
    * The raw type of a column comes from its metadata, which describes the column as it was
    * declared. It is restricted to the fields that the column has in `output`, so a column with
@@ -135,8 +146,7 @@ private[sql] object CharVarcharReadNormalization {
    */
   def fromOutput(
       mode: CharVarcharReadMode,
-      output: Seq[Attribute],
-      firstClassTypes: Boolean): Option[CharVarcharReadNormalization] = {
+      output: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
     val columns = output.zipWithIndex.flatMap { case (attr, ordinal) =>
       CharVarcharUtils.getRawType(attr.metadata)
         .map(pruneRawType(_, attr.dataType))
@@ -146,7 +156,7 @@ private[sql] object CharVarcharReadNormalization {
     if (columns.isEmpty) {
       None
     } else {
-      Some(CharVarcharReadNormalization(mode, firstClassTypes, columns))
+      Some(CharVarcharReadNormalization(mode, columns))
     }
   }
 
@@ -159,27 +169,38 @@ private[sql] object CharVarcharReadNormalization {
     }
   }
 
-  // Keeps the CHAR and VARCHAR types of `rawType` and the structure of `dataType`, so that nested
-  // schema pruning, which keeps the metadata of the root field, does not leave the raw type with
-  // fields that the data type no longer has.
+  // Keeps `rawType`, with only the fields that `dataType` still has. Nested schema pruning keeps
+  // the metadata of the root field, so its raw type can have fields that the data type no longer
+  // has. Pruning only removes fields, so a field or a shape of `dataType` that `rawType` does not
+  // have means that the metadata does not describe the column. The nullability stays that of the
+  // raw type, as the normalization of an attribute has it.
   private def pruneRawType(rawType: DataType, dataType: DataType): DataType = {
     (rawType, dataType) match {
       case (StructType(rawFields), StructType(fields)) =>
         StructType(fields.map { field =>
-          rawFields.find(_.name == field.name) match {
-            case Some(rawField) =>
-              field.copy(dataType = pruneRawType(rawField.dataType, field.dataType))
-            case None => field
+          val rawField = rawFields.find(_.name == field.name).getOrElse {
+            throw mismatch(rawType, dataType)
           }
+          rawField.copy(dataType = pruneRawType(rawField.dataType, field.dataType))
         })
-      case (ArrayType(rawElementType, _), ArrayType(elementType, containsNull)) =>
-        ArrayType(pruneRawType(rawElementType, elementType), containsNull)
-      case (MapType(rawKeyType, rawValueType, _), MapType(keyType, valueType, valueContainsNull)) =>
+      case (ArrayType(rawElementType, rawContainsNull), ArrayType(elementType, _)) =>
+        ArrayType(pruneRawType(rawElementType, elementType), rawContainsNull)
+      case (MapType(rawKeyType, rawValueType, rawValueContainsNull),
+          MapType(keyType, valueType, _)) =>
         MapType(
           pruneRawType(rawKeyType, keyType),
           pruneRawType(rawValueType, valueType),
-          valueContainsNull)
+          rawValueContainsNull)
+      case (_: StructType | _: ArrayType | _: MapType, _) |
+          (_, _: StructType | _: ArrayType | _: MapType) =>
+        throw mismatch(rawType, dataType)
       case _ => rawType
     }
+  }
+
+  private def mismatch(rawType: DataType, dataType: DataType): Throwable = {
+    SparkException.internalError(
+      s"The CHAR/VARCHAR type ${rawType.catalogString} does not describe the type " +
+        s"${dataType.catalogString} of the column.")
   }
 }
