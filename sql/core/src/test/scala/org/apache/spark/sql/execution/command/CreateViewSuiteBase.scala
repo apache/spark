@@ -131,6 +131,34 @@ trait CreateViewSuiteBase extends QueryTest with DDLCommandTestUtils {
     }
   }
 
+  test("SPARK-62436: view over CHAR/VARCHAR columns keeps first-class CHAR/VARCHAR types") {
+    Seq(
+      ("preserve", "true", "false"),
+      ("standard", "false", "true")).foreach { case (mode, preserve, standard) =>
+      val view = s"$catalog.$namespace.v_create_char_$mode"
+      val src = s"spark_catalog.default.src_char_$mode"
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_AS_VARCHAR.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard) {
+        withTable(src) {
+          sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
+          sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
+          sql(s"CREATE VIEW $view AS SELECT c, v FROM $src")
+          val schema = spark.table(view).schema
+          assert(schema.map(_.dataType) === Seq(CharType(5), VarcharType(3)), mode)
+          checkAnswer(spark.table(view), Row("ab   ", "xy"))
+          // The two modes compare CHAR values differently, so compare with the source table.
+          Seq("c = 'ab'", "c = 'ab   '").foreach { cond =>
+            checkAnswer(sql(s"SELECT c FROM $view WHERE $cond"),
+              sql(s"SELECT c FROM $src WHERE $cond"))
+          }
+        }
+      }
+    }
+  }
+
   test("CREATE VIEW rejects too-few user-specified columns") {
     val view = s"$catalog.$namespace.v_create_few"
     withSourceTable(1) {
