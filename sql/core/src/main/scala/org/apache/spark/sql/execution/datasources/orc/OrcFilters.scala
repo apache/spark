@@ -26,7 +26,7 @@ import org.apache.hadoop.hive.ql.io.sarg.SearchArgument.Builder
 import org.apache.hadoop.hive.ql.io.sarg.SearchArgumentFactory.newBuilder
 import org.apache.hadoop.hive.serde2.io.HiveDecimalWritable
 
-import org.apache.spark.sql.catalyst.util.DateTimeUtils.{instantToMicros, localDateTimeToMicros, localDateToDays, toJavaDate, toJavaTimestamp}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils.{fromJavaDate, instantToMicros, localDateTimeToMicros, localDateToDays, toJavaDate, toJavaTimestamp}
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.orc.types.ops.OrcTypeOps
@@ -66,6 +66,8 @@ import org.apache.spark.sql.types._
  * known to be convertible.
  */
 private[sql] object OrcFilters extends OrcFiltersBase {
+  private val GregorianCutover = LocalDate.of(1582, 10, 15)
+  private val GregorianCutoverDay = localDateToDays(GregorianCutover)
 
   /**
    * Create ORC filter as a SearchArgument instance.
@@ -285,6 +287,19 @@ private[sql] object OrcFilters extends OrcFiltersBase {
 
     import org.apache.spark.sql.sources._
 
+    // ORC can probe a bloom filter with proleptic Gregorian days even when the writer put
+    // hybrid-calendar day numbers into it. A missing hash is then not proof of absence.
+    def safeForDateBloom(attribute: String, value: Any): Boolean = {
+      dataTypeMap(attribute).fieldType != DateType || {
+        value match {
+          case date: LocalDate => !date.isBefore(GregorianCutover)
+          // Legacy Date loses the days in the cutover gap. fromJavaDate also preserves the era.
+          case date: java.sql.Date => fromJavaDate(date) > GregorianCutoverDay
+          case _ => true
+        }
+      }
+    }
+
     // NOTE: For all case branches dealing with leaf predicates below, the additional `startAnd()`
     // call is mandatory. ORC `SearchArgument` builder requires that all leaf predicates must be
     // wrapped by a "parent" predicate (`And`, `Or`, or `Not`).
@@ -318,12 +333,12 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           b.between(dataTypeMap(name).fieldName, getType(name), lower, upper)
         }.end())
 
-      case EqualTo(name, value) if canPushValue(name) =>
+      case EqualTo(name, value) if canPushValue(name) && safeForDateBloom(name, value) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startAnd()
           .equals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
-      case EqualNullSafe(name, value) if canPushValue(name) =>
+      case EqualNullSafe(name, value) if canPushValue(name) && safeForDateBloom(name, value) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startAnd()
           .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
@@ -356,7 +371,7 @@ private[sql] object OrcFilters extends OrcFiltersBase {
         Some(builder.startNot()
           .isNull(dataTypeMap(name).fieldName, getType(name)).end())
 
-      case In(name, values) if canPushValue(name) =>
+      case In(name, values) if canPushValue(name) && values.forall(safeForDateBloom(name, _)) =>
         val castedValues = values.map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
         Some(builder.startAnd().in(dataTypeMap(name).fieldName, getType(name),
           castedValues.map(_.asInstanceOf[AnyRef]): _*).end())
