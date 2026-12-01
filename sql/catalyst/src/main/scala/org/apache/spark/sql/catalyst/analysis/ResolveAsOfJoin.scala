@@ -45,8 +45,8 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
       val (matchLeft, matchOp, matchRight) =
         (j.matchLeftOperand, j.matchOperator, j.matchRightOperand)
       val (joinBase, usingProjection) = j.usingColumns match {
-        case Some(cols) if condition.isEmpty =>
-          val (projectList, hiddenList, newCondition) =
+        case Some(cols) =>
+          val (projectList, hiddenList, usingCondition) =
             NaturalAndUsingJoinResolution.computeJoinOutputsAndNewCondition(
               left = left,
               leftOutput = left.output,
@@ -57,8 +57,10 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
               condition = None,
               resolveName = conf.resolver
             )
-          (j.copy(condition = newCondition, usingColumns = None), Some((projectList, hiddenList)))
-        case _ => (j, None)
+          // A condition here is the USING condition of an earlier pass, which can hold a cast.
+          (j.copy(condition = condition.orElse(usingCondition), usingColumns = None),
+            Some((projectList, hiddenList)))
+        case None => (j, None)
       }
       val resolvedJoin = (matchLeft, matchOp, matchRight) match {
         case (Some(leftExpr), Some(operator), Some(rightExpr)) =>
@@ -92,10 +94,10 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
         case _ => joinBase
       }
       usingProjection match {
-        // DeduplicateRelations does not update a Project above an unresolved join. If the right
-        // side then gets new IDs, as a CTE that reads another CTE can, the Project keeps the old
-        // ones. So build it only once the ASOF keys (MATCH_CONDITION or DataFrame keys) resolve.
+        // Either side can get new IDs a pass later, and a Project above an unresolved join keeps
+        // the old ones. So build it once the join resolves, keeping the USING list until then.
         case Some(_) if resolvedJoin.matchLeftOperand.isDefined => j
+        case Some(_) if !resolvedJoin.resolved => resolvedJoin.copy(usingColumns = j.usingColumns)
         case Some((projectList, hiddenList)) =>
           NaturalAndUsingJoinResolution.buildUsingJoinProject(
             projectList = projectList,

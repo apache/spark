@@ -832,4 +832,124 @@ class AsOfJoinSQLSuite extends QueryTest with SharedSparkSession {
         s"Expected prev.ts to read the right side in:\n$analyzed")
     }
   }
+
+  // Both INSERTs of a multi-insert read one parsed FROM, so one copy gets new column IDs a pass
+  // later. Checks that each target table gets the rows of the plain query.
+  private def checkMultiInsertRows(
+      from: String,
+      select: String,
+      targetSchema: String,
+      expected: Seq[Row]): Unit = {
+    withTable("o1", "o2") {
+      sql(s"CREATE TABLE o1 ($targetSchema) USING parquet")
+      sql(s"CREATE TABLE o2 ($targetSchema) USING parquet")
+      checkRows(s"SELECT $select FROM $from", expected)
+      sql(s"FROM $from INSERT INTO o1 SELECT $select INSERT INTO o2 SELECT $select")
+      checkAnswer(spark.table("o1"), expected)
+      checkAnswer(spark.table("o2"), expected)
+    }
+  }
+
+  private def timestampAt(day: Int, hour: Int): Timestamp =
+    Timestamp.valueOf(s"2024-01-0$day $hour:00:00")
+
+  private def createMultiInsertSource(): Unit = {
+    sql("CREATE TABLE src (k INT, ts TIMESTAMP) USING parquet")
+    sql(
+      """INSERT INTO src VALUES (1, TIMESTAMP '2024-01-01 10:00:00'),
+        |  (1, TIMESTAMP '2024-01-03 10:00:00'), (2, TIMESTAMP '2024-01-02 10:00:00'),
+        |  (NULL, TIMESTAMP '2024-01-03 10:00:00')
+        |""".stripMargin)
+  }
+
+  test("ASOF JOIN USING in a multi-insert writes the query rows when the USING keys need a cast") {
+    // The single-pass analyzer does not support INSERT INTO yet.
+    withAsOfJoinAnalyzer(singlePass = false) {
+      withTable("src", "s_big") {
+        createMultiInsertSource()
+        sql("CREATE TABLE s_big (k BIGINT, ts TIMESTAMP) USING parquet")
+        sql(
+          """INSERT INTO s_big VALUES (1, TIMESTAMP '2024-01-02 09:00:00'),
+            |  (2, TIMESTAMP '2024-01-03 09:00:00')
+            |""".stripMargin)
+        val expected = Seq(Row(1, timestampAt(1, 10), null),
+          Row(1, timestampAt(3, 10), timestampAt(2, 9)), Row(2, timestampAt(2, 10), null),
+          Row(null, timestampAt(3, 10), null))
+        checkMultiInsertRows(
+          from = "src a LEFT ASOF JOIN (SELECT k, ts AS ts2 FROM s_big) b " +
+            "MATCH_CONDITION (a.ts > b.ts2) USING (k)",
+          select = "k, a.ts, b.ts2",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 TIMESTAMP",
+          expected = expected)
+        // An aliased key gets new IDs a pass later, so the kept USING condition must follow it.
+        checkMultiInsertRows(
+          from = "src a LEFT ASOF JOIN (SELECT CAST(k AS BIGINT) AS k, ts AS ts2 FROM s_big) b " +
+            "MATCH_CONDITION (a.ts > b.ts2) USING (k)",
+          select = "k, a.ts, b.ts2",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 TIMESTAMP",
+          expected = expected)
+        checkMultiInsertRows(
+          from = "(SELECT k + 0 AS k, ts FROM src) a LEFT ASOF JOIN s_big b " +
+            "MATCH_CONDITION (a.ts > b.ts) USING (k)",
+          select = "k, a.ts, b.ts",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 TIMESTAMP",
+          expected = expected)
+      }
+    }
+  }
+
+  test("ASOF JOIN USING in a multi-insert writes the query rows when an operand needs a cast") {
+    // The single-pass analyzer does not support INSERT INTO yet.
+    withAsOfJoinAnalyzer(singlePass = false) {
+      withTable("src", "s_date") {
+        createMultiInsertSource()
+        sql("CREATE TABLE s_date (k INT, ts DATE) USING parquet")
+        sql("INSERT INTO s_date VALUES (1, DATE '2024-01-02'), (2, DATE '2024-01-03')")
+        checkMultiInsertRows(
+          from = "src a LEFT ASOF JOIN (SELECT k, ts AS ts2 FROM s_date) b " +
+            "MATCH_CONDITION (a.ts > b.ts2) USING (k)",
+          select = "k, a.ts, b.ts2",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 DATE",
+          expected = Seq(Row(1, timestampAt(1, 10), null),
+            Row(1, timestampAt(3, 10), java.sql.Date.valueOf("2024-01-02")),
+            Row(2, timestampAt(2, 10), null), Row(null, timestampAt(3, 10), null)))
+        // The aliased column is on the left side, so the left side gets new IDs a pass later.
+        checkMultiInsertRows(
+          from = "(SELECT k, CAST(ts AS DATE) AS d FROM src) a LEFT ASOF JOIN src b " +
+            "MATCH_CONDITION (a.d > b.ts) USING (k)",
+          select = "k, a.d, b.ts",
+          targetSchema = "k INT, d DATE, ts TIMESTAMP",
+          expected = Seq(Row(1, java.sql.Date.valueOf("2024-01-01"), null),
+            Row(1, java.sql.Date.valueOf("2024-01-03"), timestampAt(1, 10)),
+            Row(2, java.sql.Date.valueOf("2024-01-02"), null),
+            Row(null, java.sql.Date.valueOf("2024-01-03"), null)))
+      }
+    }
+  }
+
+  gridTest("ASOF JOIN USING fails with a type mismatch when the USING keys cannot be cast")(
+    Seq(false, true)) { singlePass =>
+    // The rule keeps the USING list on a join that cannot resolve. The error must stay the same.
+    Seq("ASOF JOIN", "LEFT ASOF JOIN").foreach { joinType =>
+      val join = s"$joinType VALUES (array(1), TIMESTAMP '2024-01-01 09:00:00') AS r(k, ts) " +
+        "MATCH_CONDITION (l.ts > r.ts) USING (k)"
+      val sqlText = s"SELECT * FROM VALUES (1, TIMESTAMP '2024-01-01 10:00:00') AS l(k, ts) $join"
+      withClue(s"$joinType: ") {
+        withAsOfJoinAnalyzer(singlePass) {
+          checkError(
+            exception = intercept[AnalysisException](sql(sqlText)),
+            condition = "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+            sqlState = Some("42K09"),
+            parameters = Map(
+              "left" -> "\"INT\"",
+              "right" -> "\"ARRAY<INT>\"",
+              "sqlExpr" -> "\"(k = k)\""),
+            queryContext = Array(ExpectedContext(
+              fragment = join,
+              start = sqlText.indexOf(join),
+              stop = sqlText.indexOf(join) + join.length - 1)))
+        }
+      }
+    }
+  }
 }

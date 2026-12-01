@@ -293,6 +293,25 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
       }
   }
 
+  // Fails if the join on INT and BIGINT keys loses its USING output, or the rows differ from SQL.
+  gridTest("usingColumns whose keys need a cast gives the rows of SQL ASOF JOIN USING")(
+    asOfConfs) { case (singlePass, sortMerge, ansi) =>
+    withTempView("l", "r") {
+      val left = Seq((1, 10), (1, 30), (2, 20)).toDF("k", "ts").asInstanceOf[classic.DataFrame]
+      val right = Seq((1L, 5), (1L, 25), (2L, 25)).toDF("k", "ts").asInstanceOf[classic.DataFrame]
+      left.createOrReplaceTempView("l")
+      right.createOrReplaceTempView("r")
+      withAsOfConf(singlePass, sortMerge, ansi) {
+        val df = usingJoin(left, right, Seq("k"), "left")
+        val sqlDf = sql("SELECT * FROM l LEFT ASOF JOIN r MATCH_CONDITION (l.ts >= r.ts) USING (k)")
+        assert(df.columns.toSeq == Seq("k", "ts", "ts"))
+        assert(df.schema == sqlDf.schema)
+        assert(sortedRows(df) == sortedRows(sqlDf))
+        assert(sortedRows(df) == sortedRows(Seq(Row(1, 10, 5), Row(1, 30, 25), Row(2, 20, null))))
+      }
+    }
+  }
+
   // Fails if the legacy flag no longer gives the old output: the key column of both sides.
   gridTest("usingColumns with the legacy flag equals the join on key equality")(asOfConfs) {
     case (singlePass, sortMerge, ansi) =>
