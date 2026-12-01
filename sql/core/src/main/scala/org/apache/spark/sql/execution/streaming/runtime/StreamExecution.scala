@@ -366,15 +366,7 @@ abstract class StreamExecution(
         getLatestExecutionContext().updateStatusMessage("Stopped")
       case e: Throwable =>
         val message = if (e.getMessage == null) "" else e.getMessage
-        val cause = if (e.isInstanceOf[ForeachBatchUserFuncException] ||
-          e.isInstanceOf[ForeachUserFuncException]) {
-          // We want to maintain the current way users get the causing exception
-          // from the StreamingQueryException.
-          // Hence the ForeachBatch/Foreach exception is unwrapped here.
-          e.getCause
-        } else {
-          e
-        }
+        val cause = StreamExecution.queryFailureCause(e)
 
         try {
           streamDeathCause = new StreamingQueryException(
@@ -855,6 +847,12 @@ object StreamExecution {
   val PROXY_ERROR = (
     "py4j.protocol.Py4JJavaError: An error occurred while calling" +
       s"((.|\\r\\n|\\r|\\n)*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
+
+  def queryFailureCause(e: Throwable): Throwable = e match {
+    // Unwrapped so that users keep getting the exception their foreach function threw.
+    case _: ForeachBatchUserFuncException | _: ForeachUserFuncException => e.getCause
+    case _ => e
+  }
 
   @scala.annotation.tailrec
   def isInterruptionException(e: Throwable, sc: SparkContext): Boolean = {
