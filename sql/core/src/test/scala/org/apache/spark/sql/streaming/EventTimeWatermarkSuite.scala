@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.functions.{count, expr, struct, timestamp_seconds, to_timestamp, when, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode._
-import org.apache.spark.sql.types.{StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{DateType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.util.Utils
 
@@ -877,11 +877,54 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
   test("SPARK-62479: the end of a window struct is its first field named end") {
     def ordinal(fieldNames: String*): Int = WatermarkSupport.windowEndOrdinal(
       StructType(fieldNames.map(StructField(_, TimestampType))))
-    assert(ordinal("start", "end") === 1)
-    assert(ordinal("end", "start") === 0)
-    assert(ordinal("end") === 0)
-    // A struct set as the event time column by transformWithState need not have an end field.
-    assert(ordinal("from", "until") === 1)
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      assert(ordinal("start", "end") === 1)
+      assert(ordinal("end", "start") === 0)
+      assert(ordinal("end") === 0)
+      // A struct set as the event time column by transformWithState need not have an end field.
+      assert(ordinal("from", "until") === 1)
+      Seq(DateType, TimestampNTZType, StringType).foreach { endType =>
+        val window = StructType(Seq(
+          StructField("end", endType),
+          StructField("time", TimestampType)))
+        assert(WatermarkSupport.windowEndOrdinal(window) === 1)
+      }
+      val window = StructType(Seq(
+        StructField("time", TimestampType),
+        StructField("other", TimestampType),
+        StructField("end", StringType)))
+      assert(WatermarkSupport.windowEndOrdinal(window) === 1)
+    }
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false") {
+      assert(ordinal("end", "start") === 1)
+      assert(ordinal("start", "end") === 1)
+    }
+  }
+
+  test("SPARK-62479: stateful eviction uses an end-first window struct") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val input = MemoryStream[Int]
+      val windowed = input.toDF()
+        .select(window(timestamp_seconds($"value"), "10 seconds").as("rawWindow"))
+        .select(struct($"rawWindow.end".as("end"), $"rawWindow.start".as("start")).as("w"))
+        .withWatermark("w", "15 seconds")
+        .groupBy($"w")
+        .agg(count("*").as("count"))
+        .select($"w.start".cast("long").as[Long], $"count".as[Long])
+
+      testStream(windowed)(
+        AddData(input, 100001, 100002),
+        CheckNewAnswer(),
+        AddData(input, 100012),
+        CheckNewAnswer(),
+        AddData(input, 100003),
+        CheckNewAnswer(),
+        AddData(input, 100022),
+        CheckNewAnswer((100000L, 3L)),
+        AddData(input, 100004),
+        CheckNewAnswer(),
+        assertNumRowsDroppedByWatermark(1))
+    }
   }
 
   test("SPARK-62479: a watermark on a struct column reads its field named end") {

@@ -698,16 +698,33 @@ object WatermarkSupport {
     }
 
   /**
-   * The ordinal of the end of the window in a window struct used as an event time column. As in
-   * the analysis check of `withWatermark`, it is the first field named `end`.
+   * The ordinal of the event time in a window struct. With the fix enabled, use the first
+   * field named `end` if it is a timestamp, as required by `withWatermark`. Otherwise use the
+   * second-field ordinal 1, preserving state eviction's old choice and V4's old row read.
    */
-  def windowEndOrdinal(window: StructType): Int =
-    window.fields.indexWhere(_.name == "end") match {
-      // transformWithState sets an event time column without the check of withWatermark, so
-      // keep reading the second field there, as before.
-      case -1 => 1
-      case ordinal => ordinal
+  def windowEndOrdinal(window: StructType): Int = windowEndField(window).ordinal
+
+  private[sql] case class WindowEventTimeRead(
+      numFields: Int,
+      ordinal: Int,
+      readsWindowEnd: Boolean)
+
+  /**
+   * The field count and ordinal for reading a window struct from an UnsafeRow in join state V4.
+   * The old reader used two fields even for a wider struct. Its bitmap offset differs from the
+   * real layout once the struct has more than 64 fields, so the kill switch must preserve both
+   * arguments to the old read.
+   */
+  private[sql] def windowEndField(window: StructType): WindowEventTimeRead = {
+    val ordinal = window.fields.indexWhere(_.name == "end")
+    if (SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END) &&
+        ordinal >= 0 && window.fields(ordinal).dataType == TimestampType) {
+      WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
+    } else {
+      // transformWithState can set an event time column without the withWatermark type check.
+      WindowEventTimeRead(2, 1, readsWindowEnd = false)
     }
+  }
 
   /**
    * Find the column which is marked as "event time" column.

@@ -131,9 +131,9 @@ object EventTimeWatermarkExec {
    * `readWindowEnd`, the value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]], it is the end
    * of the window for a window struct column, as for state eviction in [[WatermarkSupport]].
    * dropDuplicatesWithinWatermark reads here the event time from which it computes the expiry it
-   * stores, so that its expiries move with the conf as the watermark does. The stream-stream join
-   * state manager for state format V4 reads the end of the window directly, as it did before this
-   * conf existed. Eviction predicates on the column itself always read the end of the window.
+   * stores, so that its expiries move with the conf as the watermark does. State eviction,
+   * late-row predicates and stream-stream join state format V4 also follow the conf through
+   * [[WatermarkSupport.windowEndOrdinal]] and [[WatermarkSupport.windowEndField]].
    */
   def eventTimeValue(eventTime: Attribute, readWindowEnd: Boolean): Expression =
     if (readWindowEnd) WatermarkSupport.eventTimeValue(eventTime) else eventTime

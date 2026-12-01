@@ -272,26 +272,39 @@ class SymmetricHashJoinStateManagerV4(
 
   private val random = new scala.util.Random(System.currentTimeMillis())
   private val bucketCountForNoEventTime = 1024
-  // The field count and the ordinal of the end of the window, for a window struct event time.
-  private def windowEnd(dataType: DataType): Option[(Int, Int)] = dataType match {
-    case window: StructType => Some((window.length, WatermarkSupport.windowEndOrdinal(window)))
-    case _ => None
-  }
-  private val eventTimeColWindowEnd: Option[(Int, Int)] =
+  // The field count and ordinal used to read a window struct event time.
+  private def windowEnd(dataType: DataType): Option[WatermarkSupport.WindowEventTimeRead] =
+    dataType match {
+      case window: StructType => Some(WatermarkSupport.windowEndField(window))
+      case _ => None
+    }
+  private val eventTimeColWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
     eventTimeColIdxOpt.flatMap(idx => windowEnd(inputValueAttributes(idx).dataType))
-  private val joinKeyWindowEnd: Option[(Int, Int)] =
+  private val joinKeyWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
     joinKeyOrdinalForWatermark.flatMap(idx => windowEnd(keyAttributes(idx).dataType))
+
+  private def windowTime(
+      row: UnsafeRow,
+      idx: Int,
+      field: WatermarkSupport.WindowEventTimeRead): Long = {
+    val window = row.getStruct(idx, field.numFields)
+    if (field.readsWindowEnd && window.isNullAt(field.ordinal)) {
+      Long.MaxValue
+    } else {
+      window.getLong(field.ordinal)
+    }
+  }
 
   private val extractEventTimeFn: UnsafeRow => Long = { row =>
     eventTimeColIdxOpt match {
       case Some(idx) =>
         if (eventTimeColWindowEnd.isDefined) {
           // A NULL window is never evicted, as in state formats V2 and V3, where its end is NULL.
-          val (numFields, endOrdinal) = eventTimeColWindowEnd.get
+          val field = eventTimeColWindowEnd.get
           if (row.isNullAt(idx)) {
             Long.MaxValue
           } else {
-            row.getStruct(idx, numFields).getLong(endOrdinal)
+            windowTime(row, idx, field)
           }
         } else {
           // A NULL timestamp is read as time 0.
@@ -310,8 +323,8 @@ class SymmetricHashJoinStateManagerV4(
   private val extractEventTimeFnFromKey: UnsafeRow => Option[Long] = { row =>
     joinKeyOrdinalForWatermark.map { idx =>
       if (joinKeyWindowEnd.isDefined) {
-        val (numFields, endOrdinal) = joinKeyWindowEnd.get
-        row.getStruct(idx, numFields).getLong(endOrdinal)
+        val field = joinKeyWindowEnd.get
+        windowTime(row, idx, field)
       } else {
         row.getLong(idx)
       }
