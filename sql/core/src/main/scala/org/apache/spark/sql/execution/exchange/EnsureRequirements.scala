@@ -676,12 +676,12 @@ case class EnsureRequirements(
           // partially clustered side must use the scan's key-grouped partitioning to
           // satisfy some unrelated required distribution in its plan (for example, for an aggregate
           // or window function), as this will give incorrect results (for example, duplicate
-          // row_number() values).
-          // Otherwise, query result could be incorrect.
+          // row_number() values), or if the replicated side evaluates a non-deterministic
+          // expression. Otherwise, query result could be incorrect.
           val canReplicateLeft = canReplicateLeftSide(joinType) &&
-            canApplyPartialClusteredDistribution(right)
+            canApplyPartialClusteredDistribution(right) && isReplicable(left)
           val canReplicateRight = canReplicateRightSide(joinType) &&
-            canApplyPartialClusteredDistribution(left)
+            canApplyPartialClusteredDistribution(left) && isReplicable(right)
 
           if (!canReplicateLeft && !canReplicateRight) {
             logInfo(log"Skipping partially clustered distribution as it cannot be applied for " +
@@ -806,6 +806,11 @@ case class EnsureRequirements(
     joinType == Inner || joinType == Cross || joinType == LeftSemi ||
         joinType == LeftAnti || joinType == LeftOuter
   }
+
+  // A replicated side is evaluated once per copy, so a non-deterministic expression in it would
+  // take a different value in each copy of the same row.
+  private def isReplicable(plan: SparkPlan): Boolean =
+    !plan.exists(_.expressions.exists(!_.deterministic))
 
   /**
    * Compose join-key positions from an outer SPJ with positions already pushed by an inner SPJ.

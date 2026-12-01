@@ -4958,6 +4958,83 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
     }
   }
 
+  test("SPARK-60579: partial clustering does not replicate a side with non-deterministic " +
+    "expressions") {
+    val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    createTable("xl", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.xl VALUES " +
+      "(1, 'a1'), (1, 'a2'), (1, 'a3'), (1, 'a4'), (2, 'a5'), (2, 'a6'), (3, 'a7')")
+    createTable("xs", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.xs VALUES (1, 'b1'), (2, 'b2'), (3, 'b3')")
+
+    val expectedXlRows = Set(
+      (1, "a1"), (1, "a2"), (1, "a3"), (1, "a4"), (2, "a5"), (2, "a6"), (3, "a7"))
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        Seq("LEFT JOIN", "JOIN").foreach { joinType =>
+          Seq("ORDER BY xl.id DESC", "ORDER BY xl.id", "").foreach { orderClause =>
+            val df = sql(
+              s"""
+                 |SELECT /*+ MERGE(xl, l) */ xl.id, l.r, xl.data
+                 |FROM testcat.ns.xl $joinType (SELECT id, rand(7) AS r FROM testcat.ns.xs) l
+                 |ON l.id = xl.id
+                 |$orderClause
+                 |""".stripMargin)
+            val rows = df.collect().toSeq
+            assert(rows.map(r => (r.getInt(0), r.getString(2))).toSet == expectedXlRows)
+            if (orderClause.endsWith("DESC")) {
+              assert(rows.map(_.getInt(0)) == Seq(3, 2, 2, 1, 1, 1, 1))
+            } else if (orderClause.nonEmpty) {
+              assert(rows.map(_.getInt(0)) == Seq(1, 1, 1, 1, 2, 2, 3))
+            }
+            assert(
+              rows.groupBy(_.getInt(0)).values.forall(_.map(_.getDouble(1)).distinct.size == 1),
+              s"expected one rand value per id for $joinType ($orderClause), got $rows")
+            val plan = df.queryExecution.executedPlan
+            assert(collectAllShuffles(plan).isEmpty)
+            assert(plan.execute().getNumPartitions == 3)
+          }
+        }
+
+        // Same check when the non-deterministic side is on the left.
+        val rightJoinDf = sql(
+          """
+            |SELECT /*+ MERGE(l, xl) */ xl.id, l.r, xl.data
+            |FROM (SELECT id, rand(7) AS r FROM testcat.ns.xs) l
+            |RIGHT JOIN testcat.ns.xl ON l.id = xl.id
+            |ORDER BY xl.id DESC
+            |""".stripMargin)
+        val rightRows = rightJoinDf.collect().toSeq
+        assert(rightRows.map(_.getInt(0)) == Seq(3, 2, 2, 1, 1, 1, 1))
+        assert(
+          rightRows.groupBy(_.getInt(0)).values.forall(_.map(_.getDouble(1)).distinct.size == 1))
+        assert(collectAllShuffles(rightJoinDf.queryExecution.executedPlan).isEmpty)
+        assert(rightJoinDf.queryExecution.executedPlan.execute().getNumPartitions == 3)
+
+        // A non-deterministic expression on the split (non-replicated) side still allows
+        // replicating the deterministic side.
+        val splitNonDetDf = sql(
+          """
+            |SELECT /*+ MERGE(l, xs) */ l.id, l.r, xs.data
+            |FROM (SELECT id, rand(7) AS r, data FROM testcat.ns.xl) l
+            |JOIN testcat.ns.xs ON l.id = xs.id
+            |ORDER BY l.id DESC
+            |""".stripMargin)
+        val splitRows = splitNonDetDf.collect().toSeq
+        assert(splitRows.map(_.getInt(0)) == Seq(3, 2, 2, 1, 1, 1, 1))
+        val splitPlan = splitNonDetDf.queryExecution.executedPlan
+        assert(collectAllShuffles(splitPlan).isEmpty)
+        assert(splitPlan.execute().getNumPartitions == 7)
+      }
+    }
+  }
+
   test("SPARK-48012: one-side shuffle with partition transforms") {
     val items_partitions = Array(bucket(2, "id"), identity("arrive_time"))
     val items_partitions2 = Array(identity("arrive_time"), bucket(2, "id"))
