@@ -614,6 +614,8 @@ object ResolveDefaultColumns extends QueryErrorsBase
    * Runs the finish-analysis rules on the plan of a default value and constant-folds it. A `With`,
    * which NULLIF and BETWEEN build, is not foldable, so it is folded first by `foldWiths`.
    */
+  // TODO(SPARK-62491): A runtime error from folding escapes without the column name, here and in
+  // V2 DDL, which folds a default in the optimizer. Wrap it in INVALID_DEFAULT_VALUE.
   private[sql] def finishAnalysisAndFold(plan: LogicalPlan): LogicalPlan =
     ConstantFolding(DefaultColumnOptimizer.FinishAnalysis(plan).mapExpressions(foldWiths))
 
@@ -622,12 +624,12 @@ object ResolveDefaultColumns extends QueryErrorsBase
    * evaluated, and replaced by its value if that succeeds, so no definition is copied. When every
    * definition has a value, the values are substituted at the references, and a child that is then
    * foldable is evaluated to a literal. Whatever does not fold, or fails to evaluate, is left to
-   * `ConstantFolding`.
+   * `ConstantFolding`, which evaluates a failing child's foldable parts again.
    */
   private def foldWiths(e: Expression): Expression = e match {
     // `ConstantFolding` evaluates a foldable expression whole, and `typeof` reads only the type of
     // its argument, so a `With` under a foldable expression is left to it.
-    case _ if e.foldable || !e.containsPattern(WITH_EXPRESSION) => e
+    case _ if !e.containsPattern(WITH_EXPRESSION) || e.foldable => e
     case w: With => foldWith(w.mapChildren(foldWiths).asInstanceOf[With])
     case _ => e.mapChildren(foldWiths)
   }
@@ -635,7 +637,8 @@ object ResolveDefaultColumns extends QueryErrorsBase
   private def foldWith(w: With): Expression = {
     val defs = w.defs.map {
       case d if d.child.foldable && !d.child.isInstanceOf[ExprLiteral] =>
-        Try(evalToLiteral(d.child)).map(v => d.withNewChildren(Seq(v))).getOrElse(d)
+        Try(ConstantFolding.evalToLiteral(d.child)).map(v => d.withNewChildren(Seq(v)))
+          .getOrElse(d)
       case d => d
     }
     val values = defs.collect { case CommonExpressionDef(v: ExprLiteral, id) => id -> v }.toMap
@@ -643,14 +646,11 @@ object ResolveDefaultColumns extends QueryErrorsBase
       val child = w.child.transformWithPruning(_.containsPattern(COMMON_EXPR_REF)) {
         case ref: CommonExpressionRef if values.contains(ref.id) => values(ref.id)
       }
-      if (child.foldable) Try(evalToLiteral(child)).toOption else None
+      if (child.foldable) Try(ConstantFolding.evalToLiteral(child)).toOption else None
     }
     // `withNewChildren` rebuilds the references of a definition whose nullability changed.
     folded.getOrElse(w.withNewChildren(w.child +: defs))
   }
-
-  private def evalToLiteral(e: Expression): ExprLiteral =
-    ExprLiteral.create(e.freshCopyIfContainsStatefulExpression().eval(EmptyRow), e.dataType)
 
   /**
    * This is a FunctionCatalog for performing analysis using built-in functions only. It is a helper

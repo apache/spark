@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import scala.util.Try
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Between, Divide, Expression, LeafExpression, Literal, NullIf, Rand, TypeOf}
@@ -561,6 +561,30 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
             parameters = Map("statement" -> "CREATE TABLE", "colName" -> "`c`",
               "defaultValue" -> "nullif(1, 1 / 0)"))
         }
+      }
+    }
+  }
+
+  test("SPARK-60029: BETWEEN in a default short-circuits, and NULLIF fails as 1 / 0 does") {
+    // ALWAYS_INLINE_COMMON_EXPR pins the `With` form of NULLIF and BETWEEN.
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      // `1 / 0` is not evaluated, as in `1 >= 5 AND 1 <= 1 / 0`.
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, b BOOLEAN DEFAULT 1 BETWEEN 5 AND 1 / 0) USING parquet")
+        sql("INSERT INTO t (id) VALUES (1)")
+        checkAnswer(spark.table("t"), Row(1, false))
+      }
+      // The division fails as `DEFAULT 1 / 0` does.
+      val ddl = "CREATE TABLE t (id INT, c DOUBLE DEFAULT nullif(1, 2) / 0) USING parquet"
+      val fragment = "nullif(1, 2) / 0"
+      val start = ddl.indexOf(fragment)
+      withTable("t") {
+        checkError(
+          exception = intercept[SparkArithmeticException](sql(ddl)),
+          condition = "DIVIDE_BY_ZERO",
+          parameters = Map("config" -> "\"spark.sql.ansi.enabled\""),
+          context = ExpectedContext(fragment, start, start + fragment.length - 1))
       }
     }
   }
