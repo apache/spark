@@ -746,8 +746,11 @@ case class StreamingSymmetricHashJoinExec(
         case _ => false
       }
     }
+    // Without the setting, only a NULL watermarked key is skipped, as before Spark 4.5.
     private[this] val hasNullKey: UnsafeRow => Boolean =
-      if (nullCheckedOrdinals.size == joinKeys.size) {
+      if (!conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)) {
+        key => joinKeyOrdinalForWatermark.exists(key.isNullAt)
+      } else if (nullCheckedOrdinals.size == joinKeys.size) {
         _.anyNull
       } else {
         key => nullCheckedOrdinals.exists(key.isNullAt)

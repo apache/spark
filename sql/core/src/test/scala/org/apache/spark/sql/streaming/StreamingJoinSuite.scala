@@ -2660,6 +2660,24 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
     }
   }
 
+  test("SPARK-61382: NULL equality keys match each other when the setting is disabled") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = nullableKeyed(leftInput, "l").join(nullableKeyed(rightInput, "r"),
+        expr(s"lk = rk AND $timeRange"), "full_outer")
+      .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key -> "false") {
+      testStream(joined)(
+        MultiAddData(leftInput, (1, 5), (-1, 5))(rightInput, (1, 6), (-1, 6)),
+        CheckNewAnswer(Row(1, 5L, 1, 6L), Row(null, 5L, null, 6L)),
+        // Every row is stored, including the two with a NULL key.
+        AssertOnQuery { q =>
+          q.lastProgress.stateOperators.head.numRowsTotal == 4
+        })
+    }
+  }
+
   // coalesce is not null intolerant, so the optimizer infers no IS NOT NULL filter on its inputs,
   // and the NULL keys reach the join of every join type.
   Seq("inner", "left_outer").foreach { joinType =>
