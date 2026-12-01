@@ -558,9 +558,15 @@ case class KllSketchGetQuantileDouble(
 
 /**
  * This is a base class for the above expressions to reduce boilerplate.
- * Each implementor is expected to define three methods: one to specify the output data type,
+ * Each implementor is expected to define four members: one to specify the output data type,
  * one to compute the quantile of an input sketch buffer given a single input rank,
- * and one to compute multiple quantiles given an array of ranks (batch API for performance).
+ * one to compute multiple quantiles given an array of ranks (batch API for performance),
+ * and failOnEmptySketch, the empty-sketch policy, which each implementor's two-argument
+ * constructor reads from spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch when the
+ * function is built. When failOnEmptySketch is false, the result is always nullable and both
+ * quantile methods must return emptySketchResult for an empty sketch. When it is true, the
+ * result is nullable only when the sketch or the rank is, and both quantile methods call the
+ * DataSketches getters directly, which fail on an empty sketch.
  */
 abstract class KllSketchGetQuantileBase
     extends BinaryExpression
