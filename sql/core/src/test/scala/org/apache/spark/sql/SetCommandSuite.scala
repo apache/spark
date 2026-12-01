@@ -17,7 +17,11 @@
 
 package org.apache.spark.sql
 
+import scala.collection.mutable.ArrayBuffer
+
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, TestSQLContext}
 import org.apache.spark.util.ResetSystemProperties
@@ -141,6 +145,40 @@ class SetCommandSuite extends SharedSparkSession with ResetSystemProperties  {
         intercept[ParseException](sql("SET ${test.password}")),
         condition = "INVALID_SET_SYNTAX"
       )
+    }
+  }
+
+  test("SET key=value should redact the value in the plan description") {
+    val key = "spark.sql.test.token"
+    val value = "test.secret.value"
+    val descriptions = ArrayBuffer.empty[String]
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case e: SparkListenerSQLExecutionStart => descriptions.synchronized {
+          descriptions += e.physicalPlanDescription
+        }
+        case _ =>
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      // The codegen mode does not print the command.
+      val modes = Seq("simple", "extended", "cost", "formatted")
+      modes.foreach { mode =>
+        withSQLConf(SQLConf.UI_EXPLAIN_MODE.key -> mode) {
+          sql(s"SET $key=$value")
+        }
+      }
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+      val setDescriptions = descriptions.synchronized(descriptions.filter(_.contains(key)).toSeq)
+      assert(setDescriptions.length == modes.length)
+      setDescriptions.foreach { description =>
+        assert(!description.contains(value), description)
+        assert(description.contains("*********(redacted)"), description)
+      }
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+      spark.conf.unset(key)
     }
   }
 }
