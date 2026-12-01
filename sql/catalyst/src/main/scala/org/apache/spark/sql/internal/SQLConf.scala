@@ -3868,10 +3868,14 @@ object SQLConf {
         s"${V2_BUCKETING_SHUFFLE_ENABLED.key} puts above an operator clustered on the same " +
         "keys, such as an aggregate or a window, replaces the hash shuffle that feeds that " +
         "operator during physical preparation, so one shuffle serves both. The operator then " +
-        "runs on the keyed shuffle at its partition count. A hash shuffle that the plan reuses " +
-        "elsewhere is kept. In an adaptive plan, removing the stage above the operator, which " +
-        "reports the operator's output size, can cost the join AQE's adaptive broadcast or " +
-        "shuffled hash join conversion, or its empty-output pruning. Requires " +
+        "runs on the keyed shuffle at its partition count. Its input is then written at that " +
+        "count by every map task and read in a stage AQE does not coalesce, and the keyed " +
+        "partitioner evaluates the layout's expressions per row, so many map tasks, a wide " +
+        "layout or partial aggregation that leaves each key in many tasks can cost more than " +
+        "the removed shuffle. A hash shuffle that the plan reuses elsewhere is kept. In an " +
+        "adaptive plan, removing the stage above the operator, which reports the operator's " +
+        "output size, can cost the join AQE's adaptive broadcast or shuffled hash join " +
+        "conversion, or its empty-output pruning. Requires " +
         s"${V2_BUCKETING_SHUFFLE_ENABLED.key} to be enabled and " +
         s"${V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key} to be disabled.")
       .version("4.5.0")

@@ -850,9 +850,10 @@ case class KeyedPartitioning(
    * its partition expressions exist because `createPartitioning` rewrites the layout onto another
    * child's keys, which a caller that reuses the layout as it stands does not do.
    *
-   * The grouped clause is not locally redundant: `EnsureRequirements` wraps a child whose
-   * `KeyedPartitioning` does not satisfy the distribution in a `GroupPartitionsExec` before it
-   * builds a spec, so no planned tree reaches an ungrouped layout here.
+   * The grouped clause is the local gate. No planned tree reaches an ungrouped layout here, but
+   * only for a non-local reason: `EnsureRequirements` wraps a child whose `KeyedPartitioning`
+   * does not satisfy the distribution in a `GroupPartitionsExec` before it builds a spec.
+   * So do not read the clause as redundant.
    */
   private[sql] def canTemplateShuffle: Boolean =
     isGrouped && unknownKeysRouted && expressionsDescribeKeys

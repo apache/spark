@@ -258,7 +258,8 @@ class PushDownKeyedShuffleExchangeSuite extends KeyGroupedPartitioningSuiteBase 
     // aggregate above needs none of its own.
     assert(collect(plan) { case s: SortExec => s }.size == 1, plan)
     assert(isPushedDown(plan), plan)
-    // The same rows come from a hash shuffle over the whole grouping.
+    // With the rewrite off, the same rows come from the hash shuffle on `item_id` that feeds
+    // the session merge and the keyed shuffle above the final aggregate.
     check(query, expected, expectedShuffles = 2,
       SQLConf.PUSH_DOWN_KEYED_SHUFFLE_ENABLED.key -> "false")
   }
@@ -1063,6 +1064,32 @@ class PushDownKeyedShuffleExchangeSuite extends KeyGroupedPartitioningSuiteBase 
     withPushDownConf() {
       val plan = run(s"$aggregateJoin UNION ALL $other", aggregateJoinAnswer ++ otherAnswer)
       assert(shuffles(plan).size == 2, plan)
+    }
+  }
+
+  test("SPARK-61860: the retry keeps every rewrite it accepts") {
+    loadData()
+    // Three branches with different aggregates, so no exchange is shared. The third carries a
+    // REPARTITION hint on the join key that union shuffle push-down records: the first pass
+    // rewrites all three, the whole-plan check refuses that plan, and the retry has to keep the
+    // first two rewrites while it refuses the third.
+    val maxBranch =
+      s"""SELECT i.id, p.total FROM testcat.ns.$items i
+         |JOIN (
+         |  SELECT item_id, max(price) AS total
+         |  FROM testcat.ns.$purchases GROUP BY item_id
+         |) p ON i.id = p.item_id""".stripMargin
+    val minBranch =
+      s"""SELECT i.id, p.total FROM testcat.ns.$items i
+         |JOIN (
+         |  SELECT /*+ REPARTITION(item_id) */ item_id, min(price) AS total
+         |  FROM testcat.ns.$purchases GROUP BY item_id
+         |) p ON i.id = p.item_id""".stripMargin
+    val answer = Seq(Row(1L, 40.0f), Row(1L, 40.0f), Row(2L, 10.0f), Row(3L, 25.5f))
+    withPushDownConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true") {
+      val plan = run(s"$aggregateJoin UNION ALL $maxBranch UNION ALL $minBranch",
+        aggregateJoinAnswer ++ answer ++ answer)
+      assert(shuffles(plan).size == 4, plan)
     }
   }
 
