@@ -128,9 +128,9 @@ object SparkPipelines extends Logging {
   }
 
   /**
-   * Returns the pipeline command, which the Python CLI's argument parser takes from the first
-   * positional argument. `--name` is the one pipeline option routed here with a separate value,
-   * so its value is skipped.
+   * Returns the first positional pipeline argument, which the Python CLI's parser takes as the
+   * command. `--name` is the only option the parser accepts before the command whose value
+   * arrives as a separate argument, so its value is skipped.
    */
   @scala.annotation.tailrec
   private def pipelineCommand(pipelinesArgs: Seq[String]): Option[String] = pipelinesArgs match {

@@ -548,8 +548,8 @@ class CLIUtilityTests(ReusedConnectTestCase):
                     self.assertNotIn("spark.remote", kwargs.get("map", {}))
                 run_in_session_mock.assert_called_once()
                 ignored = (
-                    f"The pipeline spec sets spark.remote to {spec_remote}, which is ignored; the "
-                    "run uses the Spark Connect server given with --remote, sc://b:15002."
+                    "The pipeline spec sets spark.remote, which is ignored; the run uses the Spark "
+                    "Connect server given with --remote."
                 )
                 self.assertEqual(stderr.getvalue().count(ignored), 1, stderr.getvalue())
 

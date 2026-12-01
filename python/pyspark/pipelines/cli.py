@@ -356,8 +356,8 @@ def run(
 ) -> None:
     """Run the pipeline defined with the given spec.
 
-    A run needs a Spark Connect server, given with `--remote`; `spark-pipelines` refuses `run` and
-    `dry-run` without one before this process starts, so no pipeline storage is written.
+    The session connects to the Spark Connect server given with `--remote`; `SparkPipelines`
+    refuses `run` and `dry-run` without one.
 
     :param spec_path: Path to the pipeline specification file.
     :param full_refresh: List of datasets to reset and recompute.
@@ -391,9 +391,8 @@ def run(
     # session exists, so that the settings the server cannot apply are reported in one place.
     if "spark.remote" in spec.configuration:
         print(
-            f"The pipeline spec sets spark.remote to {spec.configuration['spark.remote']}, which is "
-            f"ignored; the run uses the Spark Connect server given with --remote, "
-            f"{os.environ.get('SPARK_REMOTE')}.",
+            "The pipeline spec sets spark.remote, which is ignored; the run uses the Spark Connect "
+            "server given with --remote.",
             file=sys.stderr,
         )
 
