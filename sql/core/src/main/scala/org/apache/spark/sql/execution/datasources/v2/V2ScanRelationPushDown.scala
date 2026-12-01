@@ -115,7 +115,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
     // update the scan builder with filter push down and return a new plan with filter pushed
     case Filter(condition, sHolder: ScanBuilderHolder) =>
-      val normalizedFilters = if (conf.getConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER)) {
+      val normalizedFilters = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
         // Normalize before splitting to retain grouping and nondeterministic occurrence identity.
         val normalizedCondition =
           DataSourceStrategy.normalizeExprs(Seq(condition), sHolder.relation.output).head
@@ -1098,7 +1098,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       } else {
         None
       }
-      val inferredConditions = if (conf.getConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER)) {
+      val inferredConditions = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
         inferredAdjustmentFilters.reduceLeftOption(And).toSeq
       } else {
         inferredAdjustmentFilters
@@ -1340,7 +1340,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   private def getOriginalCondition(
       sHolder: ScanBuilderHolder,
       filtersPushDown: Seq[Expression]): Option[Expression] = {
-    if (conf.getConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER)) {
+    if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
       sHolder.originalFilterCondition.flatMap { condition =>
         removeFullyPushedFilters(condition, ExpressionSet(sHolder.pushedFilterExpressions))
       }.filter { condition =>

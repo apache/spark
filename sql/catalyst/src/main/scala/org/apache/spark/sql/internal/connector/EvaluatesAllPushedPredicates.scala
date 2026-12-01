@@ -23,6 +23,6 @@ import org.apache.spark.sql.connector.read.SupportsPushDownV2Filters
  * An internal mix-in for a [[SupportsPushDownV2Filters]] scan builder that returns all the
  * predicates that it gets from `pushPredicates`, such as one that only uses them to skip data, so
  * that Spark evaluates all of them after the scan. Their query order is retained even when
- * `spark.sql.optimizer.preserveDataSourceV2FilterOrder.enabled` is disabled.
+ * `spark.sql.optimizer.preserveQueryFilterOrder.enabled` is disabled.
  */
 trait EvaluatesAllPushedPredicates extends SupportsPushDownV2Filters
