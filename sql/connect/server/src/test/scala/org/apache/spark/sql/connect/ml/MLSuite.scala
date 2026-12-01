@@ -19,6 +19,7 @@ package org.apache.spark.sql.connect.ml
 
 import scala.jdk.CollectionConverters.ListHasAsScala
 
+import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.connect.proto
 import org.apache.spark.ml.classification.LogisticRegressionModel
 import org.apache.spark.ml.linalg.{Vectors, VectorUDT}
@@ -579,6 +580,23 @@ class MLSuite extends MLHelper {
     assert(mlCache3.hasCreatedMLDirs.get())
     mlCache3.close()
     assert(mlCache3.cachedModel.isEmpty)
+  }
+
+  test("SPARK-62546: Reject a negative MLCache offloading timeout") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark.newSession())
+    val key = Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        sessionHolder.session.conf.set(key, "-1")
+      },
+      condition = "INVALID_CONF_VALUE.REQUIREMENT",
+      parameters = Map(
+        "confName" -> key,
+        "confValue" -> "-60000ms",
+        "confRequirement" -> "The offloading timeout must be non-negative."))
+    // Zero, which offloads models at once, is still allowed.
+    sessionHolder.session.conf.set(key, "0")
+    assert(sessionHolder.mlCache.getOffloadingTimeoutMinute === 0)
   }
 
   def trainTreeModel(
