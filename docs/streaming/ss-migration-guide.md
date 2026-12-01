@@ -25,10 +25,121 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
+- Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
+  can retain watermarked timestamp columns even when they are not selected. This applies when
+  the optimizer sees no unexpanded CTEs, the join condition contains only equality keys after
+  predicate pushdown, and each input has at most one watermarked column, which must be a
+  timestamp. Eligible joins use the timestamps to filter late input rows and store them in join
+  state. Checkpoints from earlier Spark versions keep their previous behavior.
+  To keep the previous behavior for a new query, set
+  `spark.sql.streaming.join.preserveEventTimeColumns.enabled` to `false` before starting it.
+  On restart, editing the join condition or a filter that compares the two inputs can change
+  whether the join qualifies and which columns it stores. An incompatible schema can fail
+  with `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` or
+  `STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED`.
+
 - Since Spark 4.4, streaming queries using `EXCEPT` with a streaming left input are rejected
   because their optimizer rewrites introduce streaming aggregations after the initial
   unsupported-operation checks. Existing queries can still restart from their persistent
   checkpoints using the compatibility value recorded in the offset log.
+
+- Since Spark 4.4, `DataStreamWriter.toTable` writes to an existing V1 table with the partitioning
+  of the table. A query whose `partitionBy` does not match the partitioning of the table, including
+  the order of the columns, fails to start. A query that already committed files to the table in
+  another layout, for example without `partitionBy` to a partitioned table, fails to start with
+  `STREAMING_FILE_SINK_PARTITIONING_MISMATCH`. As a result, such existing queries fail to restart.
+  To recover, write to a new table location with a new checkpoint location, or rewrite the
+  committed files with the partition columns of the table.
+
+- Since Spark 4.4, a DataFrame as-of join with a streaming left side, such as PySpark
+  `DataFrame._joinAsOf` on a streaming DataFrame, runs with the stateless sort-merge as-of join.
+  Previously, its rewrite added a streaming aggregation and a stream-stream join. Without a
+  watermark, such a query failed at its first micro-batch. With a watermark on the as-of column, it
+  ran, but held back rows for the watermark, dropped late rows, and never emitted some rows, such as
+  the unmatched rows of a left join. Now it emits each row in the micro-batch that reads the row,
+  including late rows. As a result, an existing query with a watermark fails to restart with
+  `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. To recover, use a new checkpoint
+  location, or set `spark.sql.legacy.asOfJoin.rewriteStreamingLeftToSubquery` to `true` before
+  building the query to restore the previous behavior. The join keys are also checked during
+  analysis as for the sort-merge as-of join. For example, a key that does not reference its own
+  input fails with `AS_OF_JOIN.KEY_REFERENCE`.
+
+- Since Spark 4.4, a DataFrame as-of join on column names, such as PySpark `DataFrame._joinAsOf`
+  with `on` set to column names, returns one column per name when both of its sides are batch
+  DataFrames. A join with a streaming side keeps the key column of both sides, as before. When a
+  streaming query restarts from a checkpoint of an earlier version, a batch join used inside it,
+  such as the static side of a stream-static join on a condition or a cross join, gets both key
+  columns back where a deduplication of the query, such as `dropDuplicates()`, keeps them in its
+  state, so the state of the query keeps its schema. The output of the query keeps the columns of
+  the DataFrame. The key columns reach the stateful step only up to the first step with its own
+  column list, such as `select`, `withColumn`, `drop`, `withColumnRenamed`, `toDF`, `selectExpr`
+  or a regular join on column names. A stream-stream join above the join can still store its rows
+  with one key column. When two steps above the join, one above the other, each name a key of the
+  right side through the right DataFrame, such as two filters on `quotes("sym")` where `quotes` is
+  the right DataFrame, or one on `quotes("sym")` and one above it on `quotes("ex")`, the join still
+  keeps one column for the key that the upper step names. When one batch join on column names in
+  the query is under a union, `INTERSECT`, `EXCEPT` or CTE, no join in the query gets both key
+  columns back. In these cases an existing query whose state holds the key columns of the join
+  fails to restart with a state schema error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To
+  recover, set
+  `spark.sql.legacy.asOfJoin.keepBothUsingColumns` to `true` before building the query, or use a
+  new checkpoint location. The config is read when the DataFrame is built. A new query also
+  records the value it starts with in its checkpoint, and when that value is `true`, the query
+  start gives the key columns back where a deduplication keeps them. The config helps with a
+  checkpoint of an earlier version, or one written with the config on. With a checkpoint that
+  Spark 4.4 wrote with the config off, a DataFrame built with the config keeps both key columns,
+  so a query whose state holds the key columns of the join fails to restart with a state schema
+  error such as `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`, and any other query restarts with the
+  output of the DataFrame as built. A restarted query keeps the value of the config from its
+  checkpoint, also in the session of its `foreachBatch` function. A positional rename with `toDF`
+  that lists both key columns of a batch join fails with `ASSIGNMENT_ARITY_MISMATCH` when the
+  DataFrame is built, before the query starts. To fix it, set the config before building the
+  DataFrame, or list the columns of the new output.
+
+- Since Spark 4.4, a column derived from a typed Scala UDF with a primitive parameter is nullable
+  when the input of the parameter can be null, as the UDF returns NULL for a NULL input.
+  Previously, some of these columns, for example the output of a generator such as `explode` over
+  an array of the UDF results, were non-nullable. As a result, an existing query started before
+  Spark 4.3 that keeps such a column in its state, for example as a grouping key of a streaming
+  aggregation, fails to restart with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new
+  checkpoint location, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note
+  that the state of such a query can hold wrong keys, such as `-1` or `0`, for NULL inputs. The
+  same holds for a query started on Spark 4.3 or later, which restarts and then puts new NULL
+  inputs under a separate NULL key. To drop such keys, use a new checkpoint location.
+
+- Since Spark 4.4, a column that `unpivot` (or `melt`) or `groupingSets` of the Dataset API
+  computes from a column that an outer join makes nullable, for example the value column of
+  `unpivot`, is nullable. Previously, such a column was non-nullable and returned a wrong value,
+  such as `-1` or `0`, instead of NULL. As a result, an existing query started before Spark 4.3
+  that keeps such a column in its state, for example as a grouping key of a streaming aggregation,
+  fails to restart with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new checkpoint
+  location, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note that the
+  state of such a query can hold the wrong keys. The same holds for a query started on Spark 4.3 or
+  later, which restarts and then puts new NULL values under a separate NULL key. To drop such keys,
+  use a new checkpoint location.
+
+- Since Spark 4.4, a struct field, an array element, or a map value that `unpivot` (or `melt`),
+  `rollup`, `cube`, or `groupingSets` of the Dataset API computes from a column that an outer join
+  makes nullable, for example the field of a struct value of `unpivot`, is nullable. Previously,
+  it was non-nullable and returned a wrong value, such as `0`, instead of NULL. As a result, an
+  existing query started before Spark 4.3 that keeps such a struct, array, or map in its state, for
+  example as a grouping key of a streaming aggregation, fails to restart with
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new checkpoint location, or set
+  `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note that the state of such a query
+  can hold the wrong keys.
+
+- Since Spark 4.4, the output column of a generator such as `explode` in the Dataset API, or a
+  struct field or an array element in it, is nullable when the input of the generator is computed
+  from a column that an outer join makes nullable, for example `explode(array(right("b")))` or
+  `explode(array(struct(right("b").as("x"))))` after a left outer join with `right`. Previously,
+  it was non-nullable and returned a wrong value, such as `-1` or `0`, instead of NULL. As a
+  result, an existing query started before Spark 4.3 that keeps such a value in its state, for
+  example as a grouping key of a streaming aggregation, fails to restart with
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To recover, use a new checkpoint location, or set
+  `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`. Note that the state of such a
+  query can hold the wrong keys. The same holds for a query started on Spark 4.3 or later, which
+  restarts and then puts new NULL values under a separate NULL key. To drop such keys, use a new
+  checkpoint location.
 
 ## Upgrading from Structured Streaming 4.2 to 4.3
 

@@ -72,6 +72,7 @@ Spark SQL and DataFrames support the following data types:
   - `TimestampNTZNanosType(precision)` / `TimestampLTZNanosType(precision)`: Preview nanosecond-capable variants of `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ` with fractional seconds precision `precision` in `[7, 9]`. Unparameterized `TIMESTAMP`, `TIMESTAMP_NTZ`, and `TIMESTAMP_LTZ` remain microsecond types. In schema-driven Dataset/DataFrame conversion, Spark maps `TimestampNTZNanosType` to `java.time.LocalDateTime` and `TimestampLTZNanosType` to `java.time.Instant`; values with more sub-micro digits than declared by `precision` are floor-truncated to that precision. Enable the preview feature with `SET spark.sql.timestampNanosTypes.enabled=true;` before using these types in schemas or SQL.
     - Note: Nanosecond precision is only available through the schema-driven APIs above. Typed encoders derived from `java.time.Instant`/`java.time.LocalDateTime` (for example `ds.as[T]` for a case class and `spark.createDataFrame(Seq(...))` without an explicit schema) bind these types to the microsecond `TIMESTAMP_LTZ`/`TIMESTAMP_NTZ` types, and typed Scala/Java UDFs such as `udf((i: java.time.Instant) => ...)` take microsecond inputs, so a nanosecond argument needs an explicit `CAST` to the microsecond type. Kryo encoders bypass the SQL type system entirely and likewise do not preserve nanoseconds. To retain nanoseconds, use a schema that declares `TimestampLTZNanosType`/`TimestampNTZNanosType` together with the schema-driven `Row`/`Encoders.row(schema)` path.
     - Note: The supported range is `0001-01-01` to `9999-12-31`, as for the microsecond types. Adding an interval (`+ INTERVAL`, `timestampadd`) past the internal limit of about years -290308 to +294247 (epoch microseconds in a 64-bit long) raises `DATETIME_OVERFLOW`, and casting a string past it returns `NULL`, or raises `CAST_INVALID_INPUT` under ANSI mode. Parquet `TIMESTAMP(NANOS)` and Avro `timestamp-nanos`/`local-timestamp-nanos` store a 64-bit count of epoch nanoseconds, so they only hold `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC. Arrow `timestamp[ns]`, as used by pandas conversion and Spark Connect, starts one nanosecond later, at `1677-09-21 00:12:43.145224193` UTC, because pandas reserves the 64-bit minimum for `NaT`. Writing a value outside these ranges raises `DATETIME_OVERFLOW`.
+    - Note: Subtracting timestamps when either operand has nanosecond precision is not supported yet, because the interval result has microsecond precision. Cast both operands to `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ` to subtract at microsecond precision, or cast them to `TIMESTAMP_LTZ(9)` or `TIMESTAMP_NTZ(9)` and use `unix_nanos(end) - unix_nanos(start)` for the elapsed time in nanoseconds.
 
 * Interval types
   - `YearMonthIntervalType(startField, endField)`: Represents a year-month interval which is made up of a contiguous subset of the following fields:
@@ -242,32 +243,6 @@ please use factory methods provided in
 |**MapType**|java.util.Map|DataTypes.createMapType(*keyType*, *valueType*)<br/>**Note:** The value of *valueContainsNull* will be true.<br/>DataTypes.createMapType(*keyType*, *valueType*, *valueContainsNull*)|
 |**StructType**|org.apache.spark.sql.Row|DataTypes.createStructType(*fields*)<br/>**Note:** *fields* is a List or an array of StructFields.Also, two fields with the same name are not allowed.|
 |**StructField**|The value type in Java of the data type of this field (For example, int for a StructField with the data type IntegerType)|DataTypes.createStructField(*name*, *dataType*, *nullable*)| 
-
-</div>
-
-<div data-lang="r"  markdown="1">
-
-|Data type|Value type in R|API to access or create a data type|
-|---------|---------------|-----------------------------------|
-|**ByteType**|integer <br/>**Note:** Numbers will be converted to 1-byte signed integer numbers at runtime.  Please make sure that numbers are within the range of -128 to 127.|"byte"|
-|**ShortType**|integer <br/>**Note:** Numbers will be converted to 2-byte signed integer numbers at runtime.  Please make sure that numbers are within the range of -32768 to 32767.|"short"|
-|**IntegerType**|integer|"integer"|
-|**LongType**|integer <br/>**Note:** Numbers will be converted to 8-byte signed integer numbers at runtime.  Please make sure that numbers are within the range of -9223372036854775808 to 9223372036854775807.  Otherwise, please convert data to decimal.Decimal and use DecimalType.|"long"|
-|**FloatType**|numeric <br/>**Note:** Numbers will be converted to 4-byte single-precision floating point numbers at runtime.|"float"|
-|**DoubleType**|numeric|"double"|
-|**DecimalType**|Not supported|Not supported|
-|**StringType**|character|"string"|
-|**BinaryType**|raw|"binary"|
-|**BooleanType**|logical|"bool"|
-|**TimestampType**|POSIXct|"timestamp"|
-|**DateType**|Date|"date"|
-|**TimeType**|Not supported|Not supported|
-|**GeometryType**|Not supported|Not supported|
-|**GeographyType**|Not supported|Not supported|
-|**ArrayType**|vector or list|list(type="array", elementType=*elementType*, containsNull=[*containsNull*])<br/>**Note:** The default value of *containsNull* is TRUE.|
-|**MapType**|environment|list(type="map", keyType=*keyType*, valueType=*valueType*, valueContainsNull=[*valueContainsNull*])<br/> **Note:** The default value of *valueContainsNull* is TRUE.|
-|**StructType**|named list|list(type="struct", fields=*fields*)<br/> **Note:** *fields* is a Seq of StructFields. Also, two fields with the same name are not allowed.|
-|**StructField**|The value type in R of the data type of this field (For example, integer for a StructField with the data type IntegerType)|list(name=*name*, type=*dataType*, nullable=[*nullable*])<br/> **Note:** The default value of *nullable* is TRUE.|
 
 </div>
 

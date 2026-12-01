@@ -31,7 +31,14 @@ from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueEr
 from pyspark.eval_handlers._base import get_eval_type_handler
 from pyspark.eval_handlers._typing import UDF
 from pyspark.sql.pandas.serializers import ArrowStreamSerializer
-from pyspark.sql.types import ArrayType, LongType, StringType, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    IntegerType,
+    LongType,
+    StringType,
+    StructField,
+    StructType,
+)
 from pyspark.testing.utils import (
     PySparkBaseTestCase,
     have_pandas,
@@ -79,6 +86,12 @@ class ElementwiseEvalTypeHandlerTestCase(PySparkBaseTestCase):
     _B_PLUS_ONE = [[[2], [3, 4]], None, [[], None], [[5]]]
     _A_TIMES_C = [[10, 40], [], None, [90]]
 
+    # A runner conf with spark.sql.execution.pandas.convertToArrowArraySafely off.
+    _UNSAFE_PANDAS_CONF = {
+        "spark.sql.session.timeZone": "UTC",
+        "spark.sql.execution.pandas.convertToArrowArraySafely": "false",
+    }
+
     @classmethod
     def _batch(cls, a=None, b=None, c=None, large_list=False):
         """A RecordBatch of the ``a`` / ``b`` / ``c`` columns, defaulting to ``_A`` / ``_B`` /
@@ -93,22 +106,22 @@ class ElementwiseEvalTypeHandlerTestCase(PySparkBaseTestCase):
             ["a", "b", "c"],
         )
 
-    def _handler(self, handler_cls, *udfs, nesting=None, input_type=None, runner_conf=None):
+    def _handler(self, handler_cls, *udf_descs, nesting=None, input_type=None, runner_conf=None):
         """Build ``handler_cls`` from ``(func, args_offsets, kwargs_offsets, return_type)``
         tuples, with ``nesting`` as the per-UDF ``elementwise_nesting``."""
         eval_conf = {"input_type": (input_type or self._INPUT_TYPE).json()}
         if nesting is not None:
             eval_conf["elementwise_nesting"] = ",".join(map(str, nesting))
         return handler_cls(
-            udfs=[
+            udf_descs=[
                 UDF(
-                    raw_func=func,
+                    funcs=[func],
                     args_offsets=args_offsets,
                     kwargs_offsets=kwargs_offsets,
                     return_type=return_type,
                     result_id=0,
                 )
-                for func, args_offsets, kwargs_offsets, return_type in udfs
+                for func, args_offsets, kwargs_offsets, return_type in udf_descs
             ],
             runner_conf=RunnerConf(runner_conf or {"spark.sql.session.timeZone": "UTC"}),
             eval_conf=EvalConf(eval_conf),
@@ -341,6 +354,17 @@ class ArrowScalarElementwiseUDFHandlerTests(
         self.assertEqual(out[0].schema.field(0).type, pa.list_(pa.int64()))
         self.assertEqual(self._column(out), self._A)
 
+    def test_result_cast_is_safe(self):
+        # The result is cast to the declared type safely, as in the base SQL_SCALAR_ARROW_UDF
+        # path, even with spark.sql.execution.pandas.convertToArrowArraySafely off.
+        handler = self._handler(
+            self.handler_cls,
+            (lambda x: pc.add(x, 2**31 - 1), [0], {}, IntegerType()),
+            runner_conf=self._UNSAFE_PANDAS_CONF,
+        )
+        with self.assertRaisesRegex(PySparkRuntimeError, "RESULT_COLUMN_TYPES_MISMATCH"):
+            list(handler.run(0, iter([self._batch()])))
+
 
 @unittest.skipIf(
     not (have_pandas and have_pyarrow), pandas_requirement_message or pyarrow_requirement_message
@@ -492,6 +516,15 @@ class ScalarIterElementwiseUDFHandlerTestsMixin:
                 )
             )
 
+    def test_stop_iteration_in_udf_call_raises_runtime_error(self):
+        # A non-generator UDF that eagerly reads an empty input raises StopIteration from the
+        # call itself.
+        def eager(batches):
+            return iter([next(batches)])
+
+        with self.assertRaisesRegex(PySparkRuntimeError, "STOP_ITERATION_OCCURRED"):
+            list(self._iter_handler(eager).run(0, iter([])))
+
     def test_rejects_non_iterator_result(self):
         with self.assertRaisesRegex(PySparkTypeError, "UDF_RETURN_TYPE"):
             list(self._iter_handler(lambda batches: [1]).run(0, iter([self._batch()])))
@@ -529,6 +562,21 @@ class ArrowScalarIterElementwiseUDFHandlerTests(
         out = list(self._iter_handler(udf).run(0, iter([self._batch()])))
         self.assertEqual(out[0].schema.field(0).type, pa.list_(pa.int64()))
         self.assertEqual(self._column(out), self._A)
+
+    def test_result_cast_is_safe(self):
+        # The result is cast to the declared type safely, as in the base SQL_SCALAR_ARROW_ITER_UDF
+        # path, even with spark.sql.execution.pandas.convertToArrowArraySafely off.
+        def udf(batches):
+            for x in batches:
+                yield pc.add(x, 2**31 - 1)
+
+        handler = self._handler(
+            self.handler_cls,
+            (udf, [0], {}, IntegerType()),
+            runner_conf=self._UNSAFE_PANDAS_CONF,
+        )
+        with self.assertRaisesRegex(PySparkRuntimeError, "RESULT_COLUMN_TYPES_MISMATCH"):
+            list(handler.run(0, iter([self._batch()])))
 
 
 @unittest.skipIf(
