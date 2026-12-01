@@ -173,7 +173,9 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) return plan
     if (plan.exists(p => p.isInstanceOf[DataWritingCommandExec] ||
-        p.logicalLink.exists(l => l.isStreaming || l.isInstanceOf[Command]))) return plan
+        p.logicalLink.exists(l => l.isStreaming || l.isInstanceOf[Command]))) {
+      return plan
+    }
 
     if (conf.adaptiveExecutionEnabled) {
       if (aqeWarned.compareAndSet(false, true)) {
