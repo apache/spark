@@ -283,8 +283,9 @@ class JDBCOptions(
       .map(_.toBoolean)
       .getOrElse(dialectTimestampNTZAsWallClock)
 
-  // Resolved once, so tasks compile pushed predicates under the value pushdown used.
+  // Resolved once, so tasks compile pushed predicates under the values pushdown used.
   val legacyIntegralCastPushdown: Boolean = SQLConf.get.legacyJdbcRoundIntegralCastPushdown
+  val wallClockToTimestampCastPushdown: Boolean = JdbcUtils.wallClockToTimestampCastPushdown
 
   val hint = parameters.get(JDBC_HINT_STRING).map(value => {
     require(value.matches("(?s)^/\\*\\+ .* \\*/$"),

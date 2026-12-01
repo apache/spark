@@ -8068,7 +8068,9 @@ object SQLConf {
         "time zone (the legacy behavior), and the Oracle dialect leaves it unformatted. When " +
         "false, it is written in the JVM default time zone, the same as with " +
         s"${DATETIME_JAVA8API_ENABLED.key}=false. The SQL Server dialect writes such a " +
-        "literal in the session time zone either way.")
+        "literal in the session time zone either way. When false and the session and JVM time " +
+        "zones differ, a cast of a STRING, DATE or TIMESTAMP_NTZ value to TIMESTAMP is not " +
+        "pushed down; when true, it is pushed down as before.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

@@ -81,9 +81,9 @@ case class JDBCScanBuilder(
     }
   }
 
-  // Compiles under the legacy cast conf value the scan's tasks use.
+  // Compiles under the cast pushdown conf values the scan's tasks use.
   private def compile(expr: Expression): Option[String] =
-    JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
+    JdbcUtils.withPushdownConfs(jdbcOptions) {
       dialect.compileExpression(expr)
     }
 
@@ -302,7 +302,7 @@ case class JDBCScanBuilder(
     val quotedAliases = columnsWithAliases
       .map(col => Option(col.alias()).map(dialect.quoteIdentifier))
 
-    val builder = JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
+    val builder = JdbcUtils.withPushdownConfs(jdbcOptions) {
       dialect
         .getJdbcSQLQueryBuilder(jdbcOptions)
         .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))

@@ -474,6 +474,15 @@ abstract class JdbcDialect extends Serializable with Logging {
         cannotPushCast(exprDataType, dataType, "the dialect doesn't declare that the database " +
           "converts datetimes to numbers like Spark (JdbcDialect.castsDatetimeToNumericLikeSpark)")
       }
+      val fromWallClock = fromElement match {
+        case _: StringType | DateType | TimestampNTZType => true
+        case _ => false
+      }
+      if (fromWallClock && toElement == TimestampType &&
+          !JdbcUtils.wallClockToTimestampCastPushdown) {
+        cannotPushCast(exprDataType, dataType, "Spark reads the value in the session time zone, " +
+          "but the database's cast reads it in no time zone")
+      }
       if (!legacyIntegralCastPushdown && isFractionalToIntegral(exprDataType, dataType)) {
         val databaseTypeDefinition = mappedType.getOrElse(dataType match {
           // Spark's names `short` and `long` aren't valid SQL types. TINYINT isn't portable either,

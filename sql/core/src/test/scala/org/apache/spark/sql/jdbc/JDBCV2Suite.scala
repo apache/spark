@@ -1685,6 +1685,43 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
+  test("SPARK-61543: casts of wall-clock values to TIMESTAMP are pushed only in the JVM zone") {
+    withTable("h2.test.ts_cast") {
+      sql("CREATE TABLE h2.test.ts_cast (id INT, s VARCHAR(32), d DATE)")
+      sql("INSERT INTO h2.test.ts_cast VALUES (1, '2026-06-25 18:00:00', DATE '2026-06-25'), " +
+        "(2, '2026-06-26 01:00:00', DATE '2026-06-26')")
+      val filters = Seq(
+        "s >= TIMESTAMP '2026-06-26 00:00:00'",
+        "d IN (TIMESTAMP '2026-06-26 00:00:00', TIMESTAMP '2026-06-27 00:00:00')")
+      // The test JVM zone is America/Los_Angeles.
+      for (sessionTz <- Seq("UTC", "America/Los_Angeles"); java8Api <- Seq(true, false);
+           filter <- filters) {
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz,
+            SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          val df = sql(s"SELECT id FROM h2.test.ts_cast WHERE $filter")
+          withClue(s"session=$sessionTz java8API=$java8Api filter=$filter") {
+            checkFiltersRemoved(df, removed = sessionTz == "America/Los_Angeles")
+            checkAnswer(df, Seq(Row(2)))
+          }
+        }
+      }
+
+      // Tasks running in another session time zone must not drop the cast the scan pushed.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          val df = sql(s"SELECT id FROM h2.test.ts_cast WHERE ${filters.head}")
+          checkFiltersRemoved(df)
+          df
+        }
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          checkAnswer(df, Seq(Row(2)))
+        }
+      }
+    }
+  }
+
   test("scan with filter push-down with date time functions") {
     val df1 = sql("SELECT name FROM h2.test.datetime WHERE " +
       "dayofyear(date1) > 100 AND dayofmonth(date1) > 10 ")

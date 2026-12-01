@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.datasources.jdbc
 
 import java.sql.{Connection, JDBCType, PreparedStatement, ResultSet, ResultSetMetaData, SQLException}
-import java.time.{Instant, LocalDate}
+import java.time.{Instant, LocalDate, ZoneId}
 import java.util
 
 import scala.annotation.tailrec
@@ -1326,16 +1326,32 @@ object JdbcUtils extends Logging with SQLConfHelper {
     override def initialValue: Option[Boolean] = None
   }
 
-  // Whether pushed casts compile to the SQL Spark 4.4 sent. Inside
-  // `withLegacyIntegralCastPushdown`, the value passed there instead of the conf.
+  // Whether pushed casts compile to the SQL Spark 4.4 sent. Inside `withPushdownConfs`, the
+  // value of the options passed there instead of the conf.
   private[sql] def legacyIntegralCastPushdown: Boolean =
     scopedLegacyIntegralCastPushdown.get.getOrElse(conf.legacyJdbcRoundIntegralCastPushdown)
 
-  // Tasks compile pushed predicates under the value pushdown used, so none drops out of the
+  private val scopedWallClockToTimestampCastPushdown = new ThreadLocal[Option[Boolean]] {
+    override def initialValue: Option[Boolean] = None
+  }
+
+  // Whether casts of STRING, DATE and TIMESTAMP_NTZ values to TIMESTAMP are pushed: Spark reads
+  // such a value in the session time zone, but the database's cast reads it in no time zone.
+  private[sql] def wallClockToTimestampCastPushdown: Boolean =
+    scopedWallClockToTimestampCastPushdown.get.getOrElse(
+      conf.legacyJdbcSessionZoneTimestampLiteral ||
+        getZoneId(conf.sessionLocalTimeZone) == ZoneId.systemDefault())
+
+  // Tasks compile pushed predicates under the values pushdown used, so none drops out of the
   // WHERE clause.
-  private[sql] def withLegacyIntegralCastPushdown[T](value: Boolean)(f: => T): T = {
-    val old = scopedLegacyIntegralCastPushdown.get
-    scopedLegacyIntegralCastPushdown.set(Some(value))
-    try f finally scopedLegacyIntegralCastPushdown.set(old)
+  private[sql] def withPushdownConfs[T](options: JDBCOptions)(f: => T): T = {
+    val oldIntegral = scopedLegacyIntegralCastPushdown.get
+    val oldTimestamp = scopedWallClockToTimestampCastPushdown.get
+    scopedLegacyIntegralCastPushdown.set(Some(options.legacyIntegralCastPushdown))
+    scopedWallClockToTimestampCastPushdown.set(Some(options.wallClockToTimestampCastPushdown))
+    try f finally {
+      scopedLegacyIntegralCastPushdown.set(oldIntegral)
+      scopedWallClockToTimestampCastPushdown.set(oldTimestamp)
+    }
   }
 }

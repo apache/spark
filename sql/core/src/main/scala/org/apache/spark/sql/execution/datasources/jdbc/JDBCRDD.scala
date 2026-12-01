@@ -236,7 +236,7 @@ class JDBCRDD(
     // H2's JDBC driver does not support the setSchema() method.  We pass a
     // fully-qualified table name in the SELECT statement.  I don't know how to
     // talk about a table in a completely portable way.
-    var builder = JdbcUtils.withLegacyIntegralCastPushdown(options.legacyIntegralCastPushdown) {
+    var builder = JdbcUtils.withPushdownConfs(options) {
       dialect
         .getJdbcSQLQueryBuilder(options)
         .withPredicates(predicates, partition.getOrElse(JDBCPartition(whereClause = null, idx = 1)))
