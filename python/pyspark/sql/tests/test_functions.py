@@ -4047,6 +4047,7 @@ class FunctionsTestsMixin:
 
     def test_uuidv7(self):
         import uuid as stdlib_uuid
+
         from pyspark import StorageLevel
 
         df = self.spark.range(0, 10, 1, 1).select(F.uuidv7())
