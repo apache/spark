@@ -5134,6 +5134,20 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val ENABLE_UNNEST_CODEGEN =
+    buildConf("spark.sql.codegen.unnest.enabled")
+      .internal()
+      .doc("When true, UNNEST runs in whole-stage code generation, which is several times " +
+        "faster. Like explode, the generated code builds all output rows of an input row before " +
+        "it passes any on: a LIMIT above the stage cannot stop it early, so an expression can " +
+        "fail on a row that the LIMIT does not return, and rows that leave the stage are held in " +
+        "a buffer that is not tracked or spilled. When false, UNNEST runs " +
+        "interpreted and builds the rows lazily, one at a time.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val MAX_NESTED_VIEW_DEPTH =
     buildConf("spark.sql.view.maxNestedViewDepth")
       .internal()

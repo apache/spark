@@ -400,7 +400,22 @@ class WholeStageCodegenSuite extends SharedSparkSession
     checkAnswer(df, expected)
   }
 
-  testWithWholeStageCodegenOnAndOff("SPARK-62412: UNNEST should be included in " +
+  // Runs the query once and returns the numOutputRows metric of its GenerateExec.
+  private def generateNumOutputRows(df: DataFrame): Long = {
+    df.collect()
+    df.queryExecution.executedPlan.collectFirst { case g: GenerateExec => g }.get
+      .metrics("numOutputRows").value
+  }
+
+  private def testUnnestWithCodegenOnAndOff(testName: String)(f: String => Unit): Unit = {
+    testWithWholeStageCodegenOnAndOff(testName) { codegenEnabled =>
+      withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "true") {
+        f(codegenEnabled)
+      }
+    }
+  }
+
+  testUnnestWithCodegenOnAndOff("SPARK-62412: UNNEST should be included in " +
     "WholeStageCodegen") { codegenEnabled =>
     withTempView("t") {
       // An empty array, a NULL array, NULL elements, and arrays of different lengths.
@@ -439,7 +454,39 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  testWithWholeStageCodegenOnAndOff("SPARK-62412: UNNEST in an outer Generate") { codegenEnabled =>
+  testUnnestWithCodegenOnAndOff("SPARK-62412: UNNEST of three arrays") { codegenEnabled =>
+    withTempView("t") {
+      // The longest array is first, in the middle, then last. The others are shorter, empty or
+      // NULL.
+      spark.range(4).selectExpr(
+        "id",
+        "CASE id WHEN 0 THEN array(1, 2, 3) WHEN 1 THEN array(1) " +
+          "WHEN 3 THEN CAST(array() AS ARRAY<INT>) END AS xs",
+        "CASE id WHEN 0 THEN array('a') WHEN 1 THEN array('a', NULL, 'c') " +
+          "WHEN 2 THEN CAST(array() AS ARRAY<STRING>) END AS ys",
+        "CASE id WHEN 0 THEN array(true, false) WHEN 2 THEN array(false, true) " +
+          "WHEN 3 THEN CAST(array() AS ARRAY<BOOLEAN>) END AS zs")
+        .createOrReplaceTempView("t")
+
+      checkGenerateCodegen(
+        sql("SELECT id, x, y, z, o FROM t, " +
+          "LATERAL UNNEST(xs, ys, zs) WITH ORDINALITY AS u(x, y, z, o)"),
+        codegenEnabled,
+        Seq(
+          Row(0L, 1, "a", true, 1L), Row(0L, 2, null, false, 2L), Row(0L, 3, null, null, 3L),
+          Row(1L, 1, "a", null, 1L), Row(1L, null, null, null, 2L), Row(1L, null, "c", null, 3L),
+          Row(2L, null, null, false, 1L), Row(2L, null, null, true, 2L)))
+    }
+  }
+
+  testUnnestWithCodegenOnAndOff("SPARK-62412: UNNEST counts its output rows") { _ =>
+    // 3 input rows give 1 + 2 + 3 output rows, also when a shorter array is padded.
+    Seq("UNNEST(sequence(1, id))", "UNNEST(array(0), sequence(1, id))").foreach { unnest =>
+      assert(generateNumOutputRows(sql(s"SELECT * FROM range(1, 4), LATERAL $unnest")) == 6)
+    }
+  }
+
+  testUnnestWithCodegenOnAndOff("SPARK-62412: UNNEST in an outer Generate") { codegenEnabled =>
     // SQL does not produce an outer Generate for UNNEST yet, so build the plan directly.
     val child = spark.range(4).selectExpr(
       "id",
@@ -463,6 +510,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
       Row(1L, 1L, "a", 1L),
       Row(2L, 1L, null, 1L), Row(2L, 2L, null, 2L),
       Row(3L, null, null, null)))
+    // The NULL row of the outer Generate counts as an output row.
+    assert(generateNumOutputRows(classic.Dataset.ofRows(spark, generate)) == 5)
 
     // The ordinality read in split aggregate functions.
     withSQLConf(
@@ -476,6 +525,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-62412: UNNEST ordinality read in split aggregate functions") {
     withSQLConf(
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_UNNEST_CODEGEN.key -> "true",
         // Pass the ordinality to the aggregate as generated, not as a consume function parameter.
         SQLConf.WHOLESTAGE_SPLIT_CONSUME_FUNC_BY_OPERATOR.key -> "false",
         SQLConf.CODEGEN_SPLIT_AGGREGATE_FUNC.key -> "true",
@@ -483,6 +533,47 @@ class WholeStageCodegenSuite extends SharedSparkSession
       val df = sql("SELECT count(o), sum(o) FROM range(3), " +
         "LATERAL UNNEST(sequence(0, id)) WITH ORDINALITY AS u(x, o)")
       checkAnswer(df, Row(6L, 10L))
+    }
+  }
+
+  test("SPARK-62412: a LIMIT over generated UNNEST evaluates rows that it does not return") {
+    val query =
+      "SELECT 10 DIV (x - 5) FROM range(1), LATERAL UNNEST(sequence(1, 5)) AS u(x) LIMIT 3"
+    val fragment = "10 DIV (x - 5)"
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_UNNEST_CODEGEN.key -> "true") {
+      // The generated loop runs the division for x = 5 as well.
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql(query).collect()
+        },
+        condition = "DIVIDE_BY_ZERO",
+        parameters = Map("config" -> toSQLConf(SQLConf.ANSI_ENABLED.key)),
+        context = ExpectedContext(
+          fragment = fragment,
+          start = query.indexOf(fragment),
+          stop = query.indexOf(fragment) + fragment.length - 1))
+      withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
+        checkAnswer(sql(query), Seq(Row(-2L), Row(-3L), Row(-5L)))
+      }
+    }
+  }
+
+  test("SPARK-62412: UNNEST code generation can be turned off on its own") {
+    withSQLConf(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
+      checkGenerateCodegen(
+        sql("SELECT id, x, o FROM range(1, 3), " +
+          "LATERAL UNNEST(sequence(1, id)) WITH ORDINALITY AS u(x, o)"),
+        codegenEnabled = "false",
+        Seq(Row(1L, 1L, 1L), Row(2L, 1L, 1L), Row(2L, 2L, 2L)))
+      checkGenerateCodegen(
+        spark.range(1, 3).selectExpr("id", "explode(sequence(1, id))"),
+        codegenEnabled = "true",
+        Seq(Row(1L, 1L), Row(2L, 1L), Row(2L, 2L)))
     }
   }
 
