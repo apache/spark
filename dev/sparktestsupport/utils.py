@@ -33,7 +33,7 @@ from sparktestsupport.toposort import toposort_flatten
 def determine_modules_for_files(filenames):
     """
     Given a list of filenames, return the set of modules that contain those files.
-    If a file is not associated with a more specific submodule, then this method will consider that
+    If a file is not explicitly associated with any module, then this method will consider that
     file to belong to the 'root' module. `.github` directory is counted only in GitHub Actions.
 
     >>> sorted(x.name for x in determine_modules_for_files(["python/pyspark/a.py", "sql/core/foo"]))
