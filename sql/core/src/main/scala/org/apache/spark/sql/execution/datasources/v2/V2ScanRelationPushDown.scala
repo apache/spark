@@ -115,12 +115,16 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
     // update the scan builder with filter push down and return a new plan with filter pushed
     case Filter(condition, sHolder: ScanBuilderHolder) =>
-      // Normalize the whole condition before splitting it so post-scan filters can retain
-      // its grouping, including the identity of each non-deterministic predicate occurrence.
-      val normalizedCondition =
-        DataSourceStrategy.normalizeExprs(Seq(condition), sHolder.relation.output).head
-      sHolder.originalFilterCondition = Some(normalizedCondition)
-      val normalizedFilters = splitConjunctivePredicates(normalizedCondition)
+      val normalizedFilters = if (conf.getConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER)) {
+        // Normalize before splitting to retain grouping and nondeterministic occurrence identity.
+        val normalizedCondition =
+          DataSourceStrategy.normalizeExprs(Seq(condition), sHolder.relation.output).head
+        sHolder.originalFilterCondition = Some(normalizedCondition)
+        splitConjunctivePredicates(normalizedCondition)
+      } else {
+        DataSourceStrategy.normalizeExprs(
+          splitConjunctivePredicates(condition), sHolder.relation.output)
+      }
       val (normalizedFiltersWithSubquery, normalizedFiltersWithoutSubquery) =
         normalizedFilters.partition(SubqueryExpression.hasSubquery)
 
@@ -1014,13 +1018,9 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         Alias(realAttr, expectedAttr.name)(expectedAttr.exprId)
       }
 
-      // Rewrite filter expressions using the variant transformation
-      val rewrittenFilters = if (filters.nonEmpty) {
-        val rewrittenFilterExprs = filters.map(variants.rewriteExpr(_, attributeMap))
-        Some(rewrittenFilterExprs.reduce(And))
-      } else {
-        None
-      }
+      val filterCondition = getOriginalCondition(holder, filters)
+        .orElse(filters.reduceLeftOption(And))
+      val rewrittenFilters = filterCondition.map(variants.rewriteExpr(_, attributeMap))
 
       // Rewrite project list expressions using the variant transformation
       val rewrittenProjectList = projectList.map { e =>
@@ -1092,10 +1092,19 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         } else {
           Nil
         }
-      val originalCondition = getOriginalCondition(
-        scanRelation, sHolder, filtersStayUp, filtersPushDown, remapFilter)
+      // Preserve separate filter levels when ScanOperation collects an outer nondeterministic one.
+      val originalCondition = if (filtersStayUp.isEmpty) {
+        getOriginalCondition(sHolder, filtersPushDown).flatMap(remapFilter)
+      } else {
+        None
+      }
+      val inferredConditions = if (conf.getConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER)) {
+        inferredAdjustmentFilters.reduceLeftOption(And).toSeq
+      } else {
+        inferredAdjustmentFilters
+      }
       // A rejected candidate falls back to the current residuals, including source rewrites.
-      val finalFilters = inferredAdjustmentFilters.reduceLeftOption(And).toSeq ++
+      val finalFilters = inferredConditions ++
         originalCondition.map(Seq(_)).getOrElse(normalizedFilters.map(projectionFunc))
       // bottom-most filters are put in the left of the list.
       val withFilter = finalFilters.foldLeft[LogicalPlan](scanRelation)((plan, cond) => {
@@ -1113,11 +1122,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // Otherwise, when CBO is enabled, estimate original predicates (including residuals) and
       // inferred predicates separately from the same unadjusted scan statistics, then use the
       // smaller row count to avoid counting their effect twice.
-      val withAdjustmentFilters = if (originalCondition.isDefined) {
-        withFilter
-      } else {
+      val withAdjustmentFilters =
         withPostPushdownAdjustmentFilters(withFilter, scanRelation.outputBoundPushedFilters)
-      }
 
       if (withAdjustmentFilters.output != project) {
         val newProjects = normalizedProjects
@@ -1330,36 +1336,24 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     }
   }
 
-  // Preserve the original AND grouping, retaining fully pushed conjuncts only for adjustment.
+  // Restore user order and grouping after removing fully pushed conjuncts.
   private def getOriginalCondition(
-      scanRelation: DataSourceV2ScanRelation,
       sHolder: ScanBuilderHolder,
-      filtersStayUp: Seq[Expression],
-      filtersPushDown: Seq[Expression],
-      remapFilter: Expression => Option[Expression]): Option[Expression] = {
-    // Preserve the separate filter levels required by ScanOperation.
-    if (filtersStayUp.isEmpty) {
-      val needsAdjustment = shouldAddPostPushdownAdjustmentFilters(scanRelation)
-      // Fully pushed predicates remain in Spark only when needed for statistics adjustment.
-      val adjustmentFilters = if (needsAdjustment) sHolder.pushedFilterExpressions else Nil
-      // Modify only the saved tree; validate the candidate against the current residuals below.
+      filtersPushDown: Seq[Expression]): Option[Expression] = {
+    if (conf.getConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER)) {
       sHolder.originalFilterCondition.flatMap { condition =>
-        if (needsAdjustment) {
-          Some(condition)
-        } else {
-          removeFullyPushedFilters(condition, ExpressionSet(sHolder.pushedFilterExpressions))
-        }
+        removeFullyPushedFilters(condition, ExpressionSet(sHolder.pushedFilterExpressions))
       }.filter { condition =>
         // Reject the candidate if pushdown rewrote filters or another rule added residuals.
         val (deterministic, nonDeterministic) =
           splitConjunctivePredicates(condition).partition(_.deterministic)
         val (currentDeterministic, currentNonDeterministic) =
-          (filtersPushDown ++ adjustmentFilters).partition(_.deterministic)
-        // Compare deterministic predicates by meaning, ignoring order and duplicates.
+          filtersPushDown.partition(_.deterministic)
+        // Restore written order even when the source returned deterministic residuals out of order.
         // Non-deterministic occurrences must match by identity, order and count.
         ExpressionSet(deterministic) == ExpressionSet(currentDeterministic) &&
           nonDeterministic.corresponds(currentNonDeterministic)(_ eq _)
-      }.flatMap(remapFilter)
+      }
     } else {
       None
     }
