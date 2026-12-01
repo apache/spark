@@ -30,6 +30,7 @@ import org.json4s.jackson.JsonMethods.parse
 
 import org.apache.spark.sql.{ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
+import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode}
 import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
@@ -40,7 +41,7 @@ import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMi
 import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager, FailureInjectionFileSystem}
 import org.apache.spark.sql.functions.broadcast
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
+import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.{ManualClock, UninterruptibleThread}
@@ -136,9 +137,43 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     source
   }
 
+  Seq(false, true).foreach { admissionControl =>
+    test(s"restored RTM progress is available before planning - admission=$admissionControl") {
+      val parameters = if (admissionControl) "self, start, limit" else "self"
+      registerSource(sourceScript.replace("    def read(self, partition):", s"""
+        |    def latestOffset($parameters):
+        |        raise AssertionError("RTM uses the restored start offset")
+        |    def read(self, partition):""".stripMargin))
+      val ds = new PythonDataSourceV2
+      ds.setShortName(sourceName)
+      val stream = new PythonScan(ds, sourceName, StructType.fromDDL("id INT"),
+        CaseInsensitiveStringMap.empty(), Array.empty).toMicroBatchStream("")
+      try {
+        assert(stream.isInstanceOf[SupportsAdmissionControl] == admissionControl)
+        stream.asInstanceOf[SupportsRealTimeMode].prepareForRealTimeMode()
+        val restored = stream.deserializeOffset("""{"0": 2}""")
+        stream.asInstanceOf[AcceptsLatestSeenOffset].setLatestSeenOffset(restored)
+        assert(parse(stream.latestOffset().json()) == parse(restored.json()))
+        if (admissionControl) {
+          val admission = stream.asInstanceOf[SupportsAdmissionControl]
+          val nextStart = stream.deserializeOffset("""{"0": 3}""")
+          assert(admission.latestOffset(nextStart, ReadLimit.allAvailable()) == nextStart)
+        }
+        val realTime = stream.asInstanceOf[SupportsRealTimeMode]
+        assert(realTime.planInputPartitions(restored).length == 1)
+        val advanced = realTime.mergeOffsets(Array(
+          PythonStreamingSourcePartitionOffset("""{"partition":0,"offset":5}""")))
+        assert(parse(stream.latestOffset().json()) == parse(advanced.json()))
+      } finally stream.stop()
+    }
+  }
+
   Seq(false, true).foreach { codegen =>
     test(s"finite poll reaches sink and checkpoint after deadline - codegen=$codegen") {
-      registerSource()
+      registerSource(sourceScript.replace("    def read(self, partition):", """
+        |    def latestOffset(self):
+        |        raise AssertionError("RTM uses the restored start offset")
+        |    def read(self, partition):""".stripMargin))
       withSQLConf(
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
@@ -178,6 +213,20 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                     }
                     override def close(errorOrNull: Throwable): Unit = {}
                   }).trigger(RealTimeTrigger("1 second")).start()
+                val firstProgress = new AtomicReference[StreamingQueryProgress]()
+                val listener = new StreamingQueryListener {
+                  override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent)
+                      : Unit = {}
+                  override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent)
+                      : Unit = {
+                    if (event.progress.runId == query.runId) {
+                      firstProgress.compareAndSet(null, event.progress)
+                    }
+                  }
+                  override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent)
+                      : Unit = {}
+                }
+                spark.streams.addListener(listener)
                 try {
                   assert(PythonRealTimeSinkGate.firstRow.await(30, TimeUnit.SECONDS))
                   assert(commits.getLatest().map(_._1) == committedBefore)
@@ -187,10 +236,18 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                     assert(seen.value.asScala.map(_.intValue()).toVector ==
                       Vector(start + 1, start + 2, start + 3))
                     assert(commits.getLatest().map(_._1) != committedBefore)
+                    if (start > 0) {
+                      val progress = firstProgress.get()
+                      assert(progress != null)
+                      assert(parse(progress.sources.head.endOffset) ==
+                        parse(s"""{"0":$end}"""))
+                      assert(parse(progress.sources.head.latestOffset) ==
+                        parse(s"""{"0":$start}"""))
+                    }
                   }
                 } finally {
                   PythonRealTimeSinkGate.release.countDown()
-                  query.stop()
+                  try query.stop() finally spark.streams.removeListener(listener)
                 }
               }
             }

@@ -44,6 +44,7 @@ abstract class PythonMicroBatchStreamBase(
     options: CaseInsensitiveStringMap,
     protected val runner: PythonStreamingSourceRunner)
   extends MicroBatchStream
+  with AcceptsLatestSeenOffset
   with Logging {
 
   private val batchDelayNs = SQLConf.get.getConf(SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY)
@@ -52,6 +53,8 @@ abstract class PythonMicroBatchStreamBase(
     ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema)).dataSource)
   private val workerEnvVars = PythonWorkerEnvironment
     .mergeValidated(dataSourceFunction.envVars, SQLConf.get).asScala.toMap
+
+  protected var restoredRealTimeOffset: Option[Offset] = None
 
   private val streamId = nextStreamId
   private var nextBlockId = 0L
@@ -63,7 +66,12 @@ abstract class PythonMicroBatchStreamBase(
 
   override def initialOffset(): Offset = PythonStreamingSourceOffset(runner.initialOffset())
 
-  override def latestOffset(): Offset = PythonStreamingSourceOffset(runner.latestOffset())
+  override def setLatestSeenOffset(offset: Offset): Unit = {
+    if (runner.isRealTimeMode) restoredRealTimeOffset = Some(offset)
+  }
+
+  override def latestOffset(): Offset =
+    restoredRealTimeOffset.getOrElse(PythonStreamingSourceOffset(runner.latestOffset()))
 
   override def planInputPartitions(start: Offset, end: Offset): Array[InputPartition] = {
     val startOffsetJson = start.asInstanceOf[PythonStreamingSourceOffset].json
@@ -129,7 +137,11 @@ class PythonMicroBatchStream(
   override def setLatestSeenOffset(offset: Offset): Unit = {
     // Call planPartition on python with an empty offset range to initialize the start offset
     // for the prefetching of simple reader.
-    if (!runner.isRealTimeMode) runner.partitions(offset.json(), offset.json())
+    if (runner.isRealTimeMode) {
+      super.setLatestSeenOffset(offset)
+    } else {
+      runner.partitions(offset.json(), offset.json())
+    }
   }
 }
 
@@ -149,7 +161,8 @@ class PythonMicroBatchStreamWithAdmissionControl(
   }
 
   override def latestOffset(startOffset: Offset, limit: ReadLimit): Offset = {
-    PythonStreamingSourceOffset(runner.latestOffset(startOffset, limit))
+    if (runner.isRealTimeMode) startOffset
+    else PythonStreamingSourceOffset(runner.latestOffset(startOffset, limit))
   }
 
   override def getDefaultReadLimit: ReadLimit = {
@@ -193,10 +206,13 @@ private[sql] trait PythonMicroBatchStreamWithRealTimeMode extends SupportsRealTi
 
   override def planInputPartitions(start: Offset): Array[InputPartition] = {
     plannedStart = start
-    runner.planRealTimePartitions(start.json()).zipWithIndex.map {
-      case ((partition, position), index) =>
-        PythonRealTimeInputPartition(index, partition, position)
-    }
+    val partitions: Array[InputPartition] =
+      runner.planRealTimePartitions(start.json()).zipWithIndex.map {
+        case ((partition, position), index) =>
+          PythonRealTimeInputPartition(index, partition, position)
+      }
+    restoredRealTimeOffset = None
+    partitions
   }
 
   override def mergeOffsets(offsets: Array[PartitionOffset]): Offset = {
