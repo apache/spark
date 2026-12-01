@@ -1,0 +1,393 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+import io
+import json
+import os
+import sys
+import unittest
+from unittest.mock import patch
+
+from pyspark.serializers import SpecialLengths, read_int, write_int, write_long, write_with_length
+from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+from pyspark.sql.pandas.serializers import ArrowStreamSerializer
+from pyspark.sql.streaming.datasource import SupportsRealTimeMode
+from pyspark.sql.streaming.real_time_source import _RealTimePartitionReader
+from pyspark.sql.types import LongType, StructField, StructType
+
+# Worker protocol tests import these modules in their required worker runtime context.
+with patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+    from pyspark.sql.streaming import python_streaming_source_runner as worker
+    from pyspark.sql.streaming.python_streaming_source_runner import poll_func
+    from pyspark.worker_util import pickleSer
+
+
+class RealTimeSourceTests(unittest.TestCase):
+    class Reader(SupportsRealTimeMode):
+        def __init__(self, results):
+            self.results = iter(results)
+            self.calls = []
+            self.closed = False
+
+        def planInputPartitions(self, start):
+            return [(InputPartition(start), start)]
+
+        def open(self, partition, start):
+            self.start = start
+            self.partition = partition
+
+        def poll(self, timeout):
+            self.calls.append(timeout)
+            return next(self.results)
+
+        def close(self):
+            self.closed = True
+
+    def test_zero_delay_admits_one_complete_poll(self):
+        reader = self.Reader([(iter([(1,), (2,), (3,)]), 3)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
+        rows, offset = helper.pollBatch(1000, 1, lambda: 0)
+        self.assertEqual(list(rows), [(1,), (2,), (3,)])
+        self.assertEqual(offset, 3)
+        self.assertEqual(len(reader.calls), 1)
+        helper.close()
+        self.assertTrue(reader.closed)
+
+    def test_deadline_checked_before_each_additional_poll(self):
+        reader = self.Reader([(iter([(1,)]), 1)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        # A deterministic clock makes the first admitted poll exceed the admission budget.
+        with patch(
+            "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.020]
+        ):
+            rows, offset = helper.pollBatch(5, 100, lambda: 0)
+        self.assertEqual(list(rows), [(1,)])
+        self.assertEqual(offset, 1)
+        self.assertEqual(reader.calls, [5.0 / 1000])
+
+    def test_completed_null_replaces_start_and_empty_poll_is_valid(self):
+        reader = self.Reader([(iter([]), None)])
+        helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+        rows, offset = helper.pollBatch(100, 1, lambda: 0)
+        self.assertEqual(list(rows), [])
+        self.assertIsNone(offset)
+        self.assertEqual(reader.start, 17)
+
+    def test_submillisecond_delay_is_preserved(self):
+        reader = self.Reader([(iter([(1,)]), 1)])
+        helper = _RealTimePartitionReader(reader, InputPartition(None), None, 500000)
+        self.assertEqual(helper.batch_delay_seconds, 0.0005)
+        with patch(
+            "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.001]
+        ):
+            rows, _ = helper.pollBatch(1000, 100, lambda: 0)
+        self.assertEqual(list(rows), [(1,)])
+        self.assertEqual(reader.calls, [0.0005])
+
+    def test_invalid_poll_result_fails(self):
+        for result in [iter([]), ([], 1), (iter([]), 1, 2)]:
+            with self.subTest(result=result):
+                reader = self.Reader([result])
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
+                with self.assertRaises(TypeError):
+                    helper.pollBatch(100, 1, lambda: 0)
+
+    def test_poll_response_finishes_arrow_before_success_status(self):
+        position = {"id": "A", "position": None}
+        reader = self.Reader([(iter([(1,), (2,)]), position)])
+        helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+        request = io.BytesIO()
+        write_long(1000, request)
+        request.seek(0)
+        response = io.BytesIO()
+        schema = StructType([StructField("id", LongType())])
+        poll_func(helper, DataSource({}), schema, 1, request, response)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        size = read_int(response)
+        self.assertEqual(json.loads(response.read(size)), position)
+        self.assertEqual(read_int(response), 1)
+        self.assertEqual(read_int(response), SpecialLengths.START_ARROW_STREAM)
+        batches = list(ArrowStreamSerializer().load_stream(response))
+        self.assertEqual([batch.to_pydict() for batch in batches], [{"id": [1]}, {"id": [2]}])
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(response.read(), b"")
+
+    def test_delayed_dispatch_preserves_one_admitted_poll_and_denies_the_next(self):
+        engine_deadline = 1.000
+        engine_receipt_time = 1.003
+        for position in (1, None):
+            with self.subTest(position=position):
+                reader = self.Reader([(iter([(1,)]), position), (iter([(2,)]), 2)])
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+                permissions = []
+
+                def authorize():
+                    permissions.append(engine_receipt_time)
+                    return int(max(0, engine_deadline - engine_receipt_time) * 1000)
+
+                # The Python monotonic origin is unrelated to the engine clock.
+                with patch(
+                    "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=9000.0
+                ):
+                    rows, offset = helper.pollBatch(2, 2, authorize)
+                self.assertEqual(list(rows), [(1,)])
+                self.assertEqual(offset, position)
+                self.assertEqual(len(reader.calls), 1)
+                self.assertEqual(len(permissions), 1)
+
+    def test_additional_poll_requires_one_grant_and_can_complete_with_none(self):
+        reader = self.Reader([(iter([(1,)]), 1), (iter([(2,)]), None)])
+        helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+        permissions = []
+
+        def authorize():
+            permissions.append(3)
+            return 3
+
+        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
+            rows, offset = helper.pollBatch(1000, 2, authorize)
+        self.assertEqual(list(rows), [(1,), (2,)])
+        self.assertIsNone(offset)
+        self.assertEqual(permissions, [3])
+        self.assertEqual(reader.calls, [0.01, 0.003])
+
+    def test_positive_grant_delayed_past_local_window_still_admits_one_poll(self):
+        reader = self.Reader([(iter([(1,)]), 1), (iter([(2,)]), 2)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        permissions = []
+
+        def authorize():
+            permissions.append(6)
+            return 6
+
+        with patch(
+            "pyspark.sql.streaming.real_time_source.time.monotonic",
+            side_effect=[0.0, 0.0, 0.002, 0.012],
+        ):
+            rows, offset = helper.pollBatch(10, 2, authorize)
+        self.assertEqual(list(rows), [(1,), (2,)])
+        self.assertEqual(offset, 2)
+        self.assertEqual(permissions, [6])
+        self.assertEqual(reader.calls, [0.01, 0.0])
+
+    def test_expired_local_window_and_zero_delay_do_not_request_permission(self):
+        for delay, last_time in [(0, 0.0), (10_000_000, 0.01)]:
+            with self.subTest(delay=delay):
+                reader = self.Reader([(iter([(1,)]), 1)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 0, delay)
+                permissions = []
+
+                def authorize():
+                    permissions.append(True)
+                    return 1000
+
+                with patch(
+                    "pyspark.sql.streaming.real_time_source.time.monotonic",
+                    side_effect=[0.0, 0.0, last_time],
+                ):
+                    rows, offset = helper.pollBatch(1000, 100, authorize)
+                self.assertEqual(list(rows), [(1,)])
+                self.assertEqual(offset, 1)
+                self.assertEqual(permissions, [])
+
+    def test_permission_frame_and_success_footer_are_unambiguous(self):
+        reader = self.Reader([(iter([(1,)]), 1)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        request = io.BytesIO()
+        write_long(2, request)
+        write_long(0, request)
+        request.seek(0)
+        response = io.BytesIO()
+        schema = StructType([StructField("id", LongType())])
+        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
+            poll_func(helper, DataSource({}), schema, 2, request, response)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.REQUEST_POLL_PERMISSION)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        self.assertEqual(json.loads(response.read(read_int(response))), 1)
+        self.assertEqual(read_int(response), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(read_int(response), SpecialLengths.START_ARROW_STREAM)
+        self.assertEqual(
+            [batch.to_pydict() for batch in ArrowStreamSerializer().load_stream(response)],
+            [{"id": [1]}],
+        )
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(response.read(), b"")
+        self.assertEqual(request.read(), b"")
+        self.assertEqual(len(reader.calls), 1)
+
+    def _driver_request(self, data_source, plan=True):
+        request = io.BytesIO()
+        write_with_length(f"{sys.version_info.major}.{sys.version_info.minor}".encode(), request)
+        write_with_length(b"", request)
+        write_int(0, request)
+        pickleSer._write_with_length(data_source, request)
+        write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
+        write_int(1, request)
+        write_int(worker.PREPARE_FOR_REAL_TIME_MODE_FUNC_ID, request)
+        if plan:
+            write_int(worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, request)
+            write_with_length(b'{"A":17,"B":29}', request)
+        return request
+
+    def test_driver_pairs_opaque_starts_and_merges_reordered_mixed_progress(self):
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def read(self, partition):
+                raise AssertionError("The driver must not read records")
+
+            def planInputPartitions(self, start):
+                return [
+                    (InputPartition(key), {"id": key, "position": start[key]}) for key in ("B", "A")
+                ]
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+            def mergeOffsets(self, reports):
+                return {r["offset"]["id"]: r["offset"]["position"] for r in reports}
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        request = self._driver_request(Source({}))
+        write_int(worker.MERGE_OFFSETS_FUNC_ID, request)
+        reports = [
+            {"partition": 0, "offset": {"id": "B", "position": None}},
+            {"partition": 1, "offset": {"id": "A", "position": 17}},
+        ]
+        write_with_length(json.dumps(reports).encode(), request)
+        write_int(worker.STOP_FUNC_ID, request)
+        write_int(SpecialLengths.END_OF_STREAM, request)
+        request.seek(0)
+        response = io.BytesIO()
+        # The worker startup changes SparkFiles state; preserve the test process's state.
+        from pyspark.core.files import SparkFiles
+
+        old_root, old_path = SparkFiles._root_directory, sys.path[:]
+        try:
+            with patch.object(worker, "_WORKER_ROLE", "driver"):
+                worker.main(request, response)
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+        response.seek(0)
+        self.assertEqual([read_int(response), read_int(response), read_int(response)], [0, 0, 2])
+        for key, position in [("B", 29), ("A", 17)]:
+            self.assertEqual(pickleSer._read_with_length(response).value, key)
+            self.assertEqual(
+                json.loads(response.read(read_int(response))), {"id": key, "position": position}
+            )
+        self.assertEqual(json.loads(response.read(read_int(response))), {"B": None, "A": 17})
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+
+    def test_driver_rejects_malformed_planning_pairs_before_partition_transport(self):
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def read(self, partition):
+                raise AssertionError("The driver must not read records")
+
+            def planInputPartitions(self, start):
+                return [InputPartition(17)]
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        request = self._driver_request(Source({}))
+        request.seek(0)
+        response = io.BytesIO()
+        from pyspark.core.files import SparkFiles
+
+        old_root, old_path = SparkFiles._root_directory, sys.path[:]
+        try:
+            with patch.object(worker, "_WORKER_ROLE", "driver"):
+                with self.assertRaises(SystemExit):
+                    worker.main(request, response)
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+        response.seek(0)
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+        message = response.read(read_int(response)).decode()
+        self.assertIn("DATA_SOURCE_TYPE_MISMATCH", message)
+        self.assertIn("InputPartition, start", message)
+
+    def test_invalid_global_initial_and_merged_offsets_fail_before_success(self):
+        from pyspark.core.files import SparkFiles
+
+        for action in ("initial", "merge"):
+            for invalid in (None, [], {"position": float("nan")}):
+                with self.subTest(action=action, invalid=invalid):
+
+                    class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+                        def read(self, partition):
+                            raise AssertionError("The driver must not read records")
+
+                        def initialOffset(self):
+                            return invalid
+
+                        def planInputPartitions(self, start):
+                            return []
+
+                        def poll(self, timeout):
+                            raise AssertionError("The driver must not poll")
+
+                        def mergeOffsets(self, offsets):
+                            return invalid
+
+                    class Source(DataSource):
+                        def streamReader(self, schema):
+                            return Reader()
+
+                    request = self._driver_request(Source({}), plan=action == "merge")
+                    if action == "initial":
+                        write_int(worker.INITIAL_OFFSET_FUNC_ID, request)
+                    else:
+                        write_int(worker.MERGE_OFFSETS_FUNC_ID, request)
+                        write_with_length(b'[{"partition":0,"offset":null}]', request)
+                    request.seek(0)
+                    response = io.BytesIO()
+                    old_root, old_path = SparkFiles._root_directory, sys.path[:]
+                    try:
+                        with patch.object(worker, "_WORKER_ROLE", "driver"):
+                            with self.assertRaises(SystemExit):
+                                worker.main(request, response)
+                    finally:
+                        SparkFiles._root_directory = old_root
+                        sys.path[:] = old_path
+                    response.seek(0)
+                    self.assertEqual(read_int(response), 0)
+                    self.assertEqual(read_int(response), 0)
+                    if action == "merge":
+                        self.assertEqual(read_int(response), 0)
+                    self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+                    message = response.read(read_int(response)).decode()
+                    self.assertIn(
+                        "JSON" if isinstance(invalid, dict) else "DATA_SOURCE_TYPE_MISMATCH",
+                        message,
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()

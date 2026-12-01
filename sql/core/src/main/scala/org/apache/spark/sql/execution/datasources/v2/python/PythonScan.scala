@@ -46,7 +46,18 @@ class PythonScan(
 
     val supportedFeatures = runner.checkSupportedFeatures()
 
-    if (supportedFeatures.triggerAvailableNow) {
+    if (runner.supportsRealTimeMode) {
+      if (supportedFeatures.triggerAvailableNow) {
+        new PythonMicroBatchStreamWithTriggerAvailableNow(
+          ds, shortName, outputSchema, options, runner) with PythonMicroBatchStreamWithRealTimeMode
+      } else if (supportedFeatures.admissionControl) {
+        new PythonMicroBatchStreamWithAdmissionControl(
+          ds, shortName, outputSchema, options, runner) with PythonMicroBatchStreamWithRealTimeMode
+      } else {
+        new PythonMicroBatchStream(ds, shortName, outputSchema, options, runner)
+          with PythonMicroBatchStreamWithRealTimeMode
+      }
+    } else if (supportedFeatures.triggerAvailableNow) {
       new PythonMicroBatchStreamWithTriggerAvailableNow(
         ds, shortName, outputSchema, options, runner)
     } else if (supportedFeatures.admissionControl) {

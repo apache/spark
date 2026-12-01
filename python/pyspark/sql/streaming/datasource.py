@@ -17,6 +17,10 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Iterator, Sequence, Tuple
+
+if TYPE_CHECKING:
+    from pyspark.sql.datasource import InputPartition
 
 
 class ReadLimit:
@@ -117,3 +121,90 @@ class SupportsTriggerAvailableNow(ABC):
         completed at some point.
         """
         pass
+
+
+class SupportsRealTimeMode(ABC):
+    """A mixin for streaming data source readers that support Real-Time Mode.
+
+    .. versionadded:: 4.5.0
+
+    Driver callbacks finish their complete request and response before a normal stop. During stop,
+    each active driver exchange has a ten-second grace before Spark closes its channel and requests
+    worker termination. A shorter
+    positive ``spark.sql.streaming.stopTimeout`` aborts an active exchange when that timeout
+    expires.
+    This grace does not bound total query shutdown or waiting on other components. A callback whose
+    acknowledgement is interrupted has an unknown outcome; its channel cannot be reused for pending
+    commits.
+
+    Each executor task creates its own reader by calling ``streamReader(schema)``.
+    Queries must consume each admitted finite poll completely. Python real-time sources
+    support projections, filters, unions and conforming row V2 sinks. Iterator callbacks
+    such as ``mapPartitions`` are rejected before polling because they can stop early.
+    """
+
+    @abstractmethod
+    def planInputPartitions(self, start: dict) -> Sequence[Tuple["InputPartition", Any]]:
+        """
+        Plan input partitions for the trigger interval.
+
+        ``start`` is the stream offset at the beginning of the interval. Use it to set the
+        starting position paired with each input partition. The position must be JSON-compatible.
+        Each ordinal identifies a partition in this plan only.
+
+        Note: Invoked on the driver once per trigger interval.
+        """
+        ...
+
+    def open(self, partition: "InputPartition", start: Any) -> None:
+        """
+        Prepare the reader to poll the input partition from its paired starting position.
+
+        Note: Invoked on an executor once before polling starts.
+        """
+        pass
+
+    @abstractmethod
+    def poll(self, timeout: float) -> Tuple[Iterator[Tuple], Any]:
+        """
+        Return records available within the timeout and their source-defined resume position.
+
+        The iterator must be finite and may be empty. The offset is a source-defined resume
+        position corresponding to consumption of the entire batch. For a source without offsets,
+        return ``None``.
+
+        The timeout is measured in seconds and is capped by
+        ``spark.sql.streaming.pythonSource.realTimeMode.maxBatchDelay``, including the first poll
+        in each response. With zero delay, every poll has zero timeout and idle partitions can
+        busy-poll. Spark finishes an admitted poll batch before
+        normally ending the trigger interval, even if the timeout or trigger deadline passes.
+        Implementers must bound the batch size and work to keep that overrun acceptable.
+        Cancellation and failures can interrupt the batch.
+
+        Note: Invoked repeatedly on an executor during the trigger interval.
+        """
+        ...
+
+    def close(self) -> None:
+        """
+        Release resources created by open().
+
+        Spark allows ten seconds for the worker stop exchange, including this method, before
+        requesting worker termination.
+
+        Note: Invoked on the executors after polling finishes.
+        """
+        pass
+
+    def mergeOffsets(self, offsets: Sequence[dict]) -> dict:
+        """
+        Combine the effective positions of all planned partitions into one stream offset.
+
+        Entries contain ``partition`` as the current plan ordinal and ``offset`` as the
+        completed poll position, or planned start when no poll completed. A completed
+        ``None`` replaces the start. Override this default for source partition reordering
+        or changes in partition count, using durable source identities in the tokens.
+
+        Note: Invoked on the driver at the end of each trigger interval.
+        """
+        return {str(item["partition"]): item["offset"] for item in offsets}
