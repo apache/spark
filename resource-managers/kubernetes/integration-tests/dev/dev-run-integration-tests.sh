@@ -29,7 +29,6 @@ JAVA_IMAGE_TAG=
 BASE_IMAGE_NAME=
 JVM_IMAGE_NAME=
 PYTHON_IMAGE_NAME=
-R_IMAGE_NAME=
 DOCKER_FILE=
 SPARK_MASTER=
 NAMESPACE=
@@ -38,7 +37,7 @@ CONTEXT=
 INCLUDE_TAGS="k8s"
 EXCLUDE_TAGS=
 DEFAULT_EXCLUDE_TAGS="N/A"
-JAVA_VERSION="17"
+JAVA_VERSION="21"
 BUILD_DEPENDENCIES_MVN_FLAG="-am"
 HADOOP_PROFILE="hadoop-3"
 MVN="$TEST_ROOT_DIR/build/mvn"
@@ -118,10 +117,6 @@ while (( "$#" )); do
       PYTHON_IMAGE_NAME="$2"
       shift
       ;;
-    --r-image-name)
-      R_IMAGE_NAME="$2"
-      shift
-      ;;
     --java-version)
       JAVA_VERSION="$2"
       shift
@@ -193,12 +188,10 @@ fi
 BASE_IMAGE_NAME=${BASE_IMAGE_NAME:-spark}
 JVM_IMAGE_NAME=${JVM_IMAGE_NAME:-${BASE_IMAGE_NAME}}
 PYTHON_IMAGE_NAME=${PYTHON_IMAGE_NAME:-${BASE_IMAGE_NAME}-py}
-R_IMAGE_NAME=${R_IMAGE_NAME:-${BASE_IMAGE_NAME}-r}
 
 properties+=(
   -Dspark.kubernetes.test.jvmImage=$JVM_IMAGE_NAME
   -Dspark.kubernetes.test.pythonImage=$PYTHON_IMAGE_NAME
-  -Dspark.kubernetes.test.rImage=$R_IMAGE_NAME
 )
 
 (
