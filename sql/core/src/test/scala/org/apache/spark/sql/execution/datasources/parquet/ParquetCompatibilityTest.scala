@@ -28,7 +28,7 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetWriter
 import org.apache.parquet.hadoop.api.WriteSupport
 import org.apache.parquet.hadoop.api.WriteSupport.WriteContext
-import org.apache.parquet.hadoop.util.{HadoopInputFile, HadoopOutputFile}
+import org.apache.parquet.hadoop.util.HadoopOutputFile
 import org.apache.parquet.io.OutputFile
 import org.apache.parquet.io.api.Binary
 import org.apache.parquet.io.api.RecordConsumer
@@ -54,8 +54,7 @@ private[sql] abstract class ParquetCompatibilityTest extends QueryTest with Parq
     }).toSeq
 
     val footers = parquetFiles.map { status =>
-      ParquetFooterReader.readFooter(
-        HadoopInputFile.fromStatus(status, hadoopConf), ParquetMetadataConverter.SKIP_ROW_GROUPS)
+      readFileFooter(status, hadoopConf, ParquetMetadataConverter.SKIP_ROW_GROUPS)
     }
     footers.head.getFileMetaData.getSchema
   }

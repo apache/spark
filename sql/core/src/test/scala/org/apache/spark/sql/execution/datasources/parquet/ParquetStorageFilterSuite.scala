@@ -1309,7 +1309,9 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       writer.startBlock(block.size)
       schema.getColumns.asScala.zipWithIndex.foreach { case (cd, colIdx) =>
         val pageStore = new MemPageStore(block.size)
-        // The store gets a schema of this one column, as it writes every column it is given.
+        // The store writes every column of its schema, so it gets this column alone. A nested
+        // column would come out at the top level with a different path.
+        assert(cd.getPath.length == 1, s"$cd is not a top-level column")
         val columnSchema = new MessageType(schema.getName, schema.getType(cd.getPath: _*))
         val writeStore = new ColumnWriteStoreV1(columnSchema, pageStore,
           // The row-count check is what decides when a page is flushed, so without lowering it a
