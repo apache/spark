@@ -272,15 +272,27 @@ class SymmetricHashJoinStateManagerV4(
 
   private val random = new scala.util.Random(System.currentTimeMillis())
   private val bucketCountForNoEventTime = 1024
+  // The field count and the ordinal of the end of the window, for a window struct event time.
+  private def windowEnd(dataType: DataType): Option[(Int, Int)] = dataType match {
+    case window: StructType => Some((window.length, WatermarkSupport.windowEndOrdinal(window)))
+    case _ => None
+  }
+  private val eventTimeColWindowEnd: Option[(Int, Int)] =
+    eventTimeColIdxOpt.flatMap(idx => windowEnd(inputValueAttributes(idx).dataType))
+  private val joinKeyWindowEnd: Option[(Int, Int)] =
+    joinKeyOrdinalForWatermark.flatMap(idx => windowEnd(keyAttributes(idx).dataType))
+
   private val extractEventTimeFn: UnsafeRow => Long = { row =>
     eventTimeColIdxOpt match {
       case Some(idx) =>
-        val attr = inputValueAttributes(idx)
-
-        if (attr.dataType.isInstanceOf[StructType]) {
-          // NOTE: We assume this is window struct, as same as WatermarkSupport.watermarkExpression
+        if (eventTimeColWindowEnd.isDefined) {
           // A NULL window is never evicted, as in state formats V2 and V3, where its end is NULL.
-          if (row.isNullAt(idx)) Long.MaxValue else row.getStruct(idx, 2).getLong(1)
+          val (numFields, endOrdinal) = eventTimeColWindowEnd.get
+          if (row.isNullAt(idx)) {
+            Long.MaxValue
+          } else {
+            row.getStruct(idx, numFields).getLong(endOrdinal)
+          }
         } else {
           // A NULL timestamp is read as time 0.
           row.getLong(idx)
@@ -297,10 +309,9 @@ class SymmetricHashJoinStateManagerV4(
 
   private val extractEventTimeFnFromKey: UnsafeRow => Option[Long] = { row =>
     joinKeyOrdinalForWatermark.map { idx =>
-      val attr = keyAttributes(idx)
-      if (attr.dataType.isInstanceOf[StructType]) {
-        // NOTE: We assume this is window struct, as same as WatermarkSupport.watermarkExpression
-        row.getStruct(idx, 2).getLong(1)
+      if (joinKeyWindowEnd.isDefined) {
+        val (numFields, endOrdinal) = joinKeyWindowEnd.get
+        row.getStruct(idx, numFields).getLong(endOrdinal)
       } else {
         row.getLong(idx)
       }

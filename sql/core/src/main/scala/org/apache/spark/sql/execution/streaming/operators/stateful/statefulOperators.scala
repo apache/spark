@@ -692,12 +692,16 @@ object WatermarkSupport {
    * timestamp, or the end of the window for a window struct.
    */
   def eventTimeValue(eventTimeColumn: Expression): Expression =
-    if (eventTimeColumn.dataType.isInstanceOf[StructType]) {
-      // NOTE: We assume this is a window struct, whose second field is the end.
-      GetStructField(eventTimeColumn, 1)
-    } else {
-      eventTimeColumn
+    eventTimeColumn.dataType match {
+      case window: StructType => GetStructField(eventTimeColumn, windowEndOrdinal(window))
+      case _ => eventTimeColumn
     }
+
+  /**
+   * The ordinal of the end of the window in a window struct used as an event time column. As in
+   * the analysis check of `withWatermark`, it is the first field named `end`.
+   */
+  def windowEndOrdinal(window: StructType): Int = window.fields.indexWhere(_.name == "end")
 
   /**
    * Find the column which is marked as "event time" column.

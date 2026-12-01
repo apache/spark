@@ -28,13 +28,21 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 - Since Spark 4.5, a watermark defined on a window column, such as
   `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks
   the end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its
-  window plus the delay. Previously, both used the internal layout of the window struct instead of
-  its end, which reads as a time on 1970-01-01, so the watermark and the event time statistics in
-  `StreamingQueryProgress` stayed near 1970: state was not evicted, append mode aggregations did
-  not emit, and late rows were not dropped. Existing queries use the end of the window after a
-  restart, so at their first micro-batch with data the watermark moves to the latest window end
-  minus the delay. Rows older than that are then dropped as late, windows kept in state are
-  emitted and evicted, and event time timers and timeouts fire. Keys that
+  window plus the delay. The end of the window is the first field named `end`, which
+  `withWatermark` requires of a struct column; state eviction now also reads that field instead
+  of the second field of the struct. Previously, the watermark and the expiry used the internal
+  layout of the window struct instead of its end, which reads as a time on 1970-01-01, so the
+  watermark and the event time statistics in `StreamingQueryProgress` stayed near 1970: state was
+  not evicted, append mode aggregations did not emit, and late rows were not dropped. With the
+  `max` multiple watermark policy and another watermarked input, the window input's watermark now
+  counts, so the global watermark can move ahead by up to the window length, and more rows of the
+  other inputs can be dropped as late. For `dropDuplicatesWithinWatermark` on a window column
+  derived from a watermarked timestamp column, keys were removed at the end of each micro-batch,
+  so duplicates in later micro-batches were emitted; they are now dropped. Existing queries use
+  the end of the window after a restart: the first micro-batch after the restart computes the
+  watermark from the latest window end minus the delay, and the next micro-batch uses it. Rows
+  older than that are then dropped as late, windows kept in state are emitted and evicted, and
+  event time timers and timeouts fire. Keys that
   `dropDuplicatesWithinWatermark` kept before the upgrade expire at that point too, so a later
   duplicate of such a key is emitted once more. To keep the previous behavior, set
   `spark.sql.streaming.watermark.readWindowEnd` to `false` before restarting. Setting it after the

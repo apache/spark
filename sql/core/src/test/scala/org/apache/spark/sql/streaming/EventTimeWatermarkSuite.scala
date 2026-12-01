@@ -798,20 +798,22 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
       .select($"w".getField("start").cast("long").as[Long], $"count".as[Long])
 
   test("SPARK-62479: a watermark on a window column tracks the end of the window") {
-    val input = MemoryStream[Int]
-    testStream(countPerWatermarkedWindow(input))(
-      AddData(input, 100001, 100002, 100003),
-      CheckNewAnswer(),
-      // The event time of window [100000, 100010) is its end.
-      assertEventStats(min = 100010, max = 100010, avg = 100010, wtrmark = 0),
-      AddData(input, 100025),
-      // The watermark is 100030 - 10 seconds, past the end of the first window.
-      CheckNewAnswer((100000, 3)),
-      assertEventStats(min = 100030, max = 100030, avg = 100030, wtrmark = 100000),
-      // Window [100000, 100010) ends before the watermark, so its row is late.
-      AddData(input, 100005),
-      CheckNewAnswer(),
-      assertNumRowsDroppedByWatermark(1))
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val input = MemoryStream[Int]
+      testStream(countPerWatermarkedWindow(input))(
+        AddData(input, 100001, 100002, 100003),
+        CheckNewAnswer(),
+        // The event time of window [100000, 100010) is its end.
+        assertEventStats(min = 100010, max = 100010, avg = 100010, wtrmark = 0),
+        AddData(input, 100025),
+        // The watermark is 100030 - 10 seconds, past the end of the first window.
+        CheckNewAnswer((100000, 3)),
+        assertEventStats(min = 100030, max = 100030, avg = 100030, wtrmark = 100000),
+        // Window [100000, 100010) ends before the watermark, so its row is late.
+        AddData(input, 100005),
+        CheckNewAnswer(),
+        assertNumRowsDroppedByWatermark(1))
+    }
   }
 
   test("SPARK-62479: a NULL window does not move the watermark") {
@@ -822,17 +824,29 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
         struct(time.as("start"), (time + expr("INTERVAL 10 SECONDS")).as("end"))).as("w"))
       .withWatermark("w", "10 seconds")
       .select($"w.end".cast("long").as[Option[Long]])
-    testStream(windowed)(
-      AddData(input, -1, 100001),
-      CheckNewAnswer(None, Some(100011L)),
-      assertEventStats { e =>
-        assert(e.get("max") === formatTimestamp(100011))
-      },
-      AddData(input, 100002),
-      CheckNewAnswer(Some(100012L)),
-      assertEventStats { e =>
-        assert(e.get("watermark") === formatTimestamp(100001))
-      })
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      testStream(windowed)(
+        AddData(input, -1, 100001),
+        CheckNewAnswer(None, Some(100011L)),
+        // A NULL window reads as time 0, as a NULL timestamp does.
+        assertEventStats { e =>
+          assert(e.get("min") === formatTimestamp(0))
+          assert(e.get("max") === formatTimestamp(100011))
+        },
+        AddData(input, 100002),
+        CheckNewAnswer(Some(100012L)),
+        assertEventStats { e =>
+          assert(e.get("watermark") === formatTimestamp(100001))
+        },
+        // A batch with only NULL windows leaves the watermark at 100012 - 10 seconds.
+        AddData(input, -2),
+        CheckNewAnswer(Option.empty[Long]),
+        AddData(input, 100003),
+        CheckNewAnswer(Some(100013L)),
+        assertEventStats { e =>
+          assert(e.get("watermark") === formatTimestamp(100002))
+        })
+    }
   }
 
   test("SPARK-62479: an existing query tracks the end of the window after a restart") {
@@ -852,9 +866,39 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
       // The conf is not in the offset log, so the restarted query reads the window end and
       // emits the window it kept in state.
       testStream(aggregated)(
-        StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+        StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true")),
         AddData(input, 100026),
         CheckNewAnswer((100000, 3)))
+    }
+  }
+
+  test("SPARK-62479: a watermark on a struct column reads its field named end") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      // The end comes first, as in a schema that Spark infers from JSON, which sorts the fields.
+      val input = MemoryStream[Int]
+      val time = timestamp_seconds($"value")
+      val endFirst = input.toDF()
+        .select(struct(time.as("end"), (time - expr("INTERVAL 10 SECONDS")).as("start")).as("w"))
+        .withWatermark("w", "10 seconds")
+        .select($"w.end".cast("long").as[Long])
+      testStream(endFirst)(
+        AddData(input, 100010),
+        CheckNewAnswer(100010L),
+        assertEventStats(min = 100010, max = 100010, avg = 100010, wtrmark = 0))
+
+      // A struct with only the end, which withWatermark also accepts.
+      val endOnlyInput = MemoryStream[Int]
+      val endOnly = endOnlyInput.toDF()
+        .select(struct(timestamp_seconds($"value").as("end")).as("w"))
+        .withWatermark("w", "10 seconds")
+        .select($"w.end".cast("long").as[Long])
+      testStream(endOnly)(
+        AddData(endOnlyInput, 100010),
+        CheckNewAnswer(100010L),
+        AddData(endOnlyInput, 100020),
+        CheckNewAnswer(100020L),
+        assertEventStats(min = 100020, max = 100020, avg = 100020, wtrmark = 100000))
     }
   }
 

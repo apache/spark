@@ -5070,10 +5070,10 @@ object SQLConf {
     buildConf("spark.sql.streaming.watermark.readWindowEnd")
       .internal()
       .doc("When true, a watermark on a window struct column tracks the end of the window, " +
-        "and dropDuplicatesWithinWatermark expires a key at the end of its window. When false, " +
-        "both read the struct as a timestamp, which gives a meaningless time. State eviction " +
-        "reads the end of the window either way. This flag is a kill switch for the fix: it " +
-        "does not move back a watermark that a query already advanced.")
+        "and dropDuplicatesWithinWatermark keeps a key until the end of its window plus the " +
+        "delay. When false, both read the struct as a timestamp, which gives a meaningless " +
+        "time. State eviction reads the end of the window either way. This flag is a kill " +
+        "switch for the fix: it does not move back a watermark that a query already advanced.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
