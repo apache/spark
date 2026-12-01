@@ -151,10 +151,10 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     .set("spark.sql.catalog.h2.pushDownJoin", "true")
     // A `pushDownAggregate=false` catalog, since a catalog's push-down options are fixed
     // the first time it is initialized and do not react to later `withSQLConf` changes.
-    .set("spark.sql.catalog.h2NoAggPushdown", classOf[JDBCTableCatalog].getName)
-    .set("spark.sql.catalog.h2NoAggPushdown.url", url)
-    .set("spark.sql.catalog.h2NoAggPushdown.driver", "org.h2.Driver")
-    .set("spark.sql.catalog.h2NoAggPushdown.pushDownAggregate", "false")
+    .set("spark.sql.catalog.h2NoAggPushDown", classOf[JDBCTableCatalog].getName)
+    .set("spark.sql.catalog.h2NoAggPushDown.url", url)
+    .set("spark.sql.catalog.h2NoAggPushDown.driver", "org.h2.Driver")
+    .set("spark.sql.catalog.h2NoAggPushDown.pushDownAggregate", "false")
 
   private def withConnection[T](f: Connection => T): T = {
     val conn = DriverManager.getConnection(url, new Properties())
@@ -2650,6 +2650,9 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       .groupBy($"name")
       .agg(count($"name").as("cnt"))
     checkAggregateRemoved(df, false)
+    checkPushedInfo(df,
+      "PushedAggregates: [COUNT(NAME)]",
+      "PushedGroupByExpressions: [NAME]")
     checkAnswer(df, Seq(
       Row("amy", 1), Row("alex", 1), Row("cathy", 1), Row("david", 1), Row("jen", 1)))
   }
@@ -2668,6 +2671,9 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       .groupBy($"DEPT", when($"DEPT" > 1, $"SALARY").otherwise(0).as("key"))
       .agg(sum($"SALARY"))
     checkAggregateRemoved(df, false)
+    checkPushedInfo(df,
+      "PushedAggregates: [SUM(SALARY)]",
+      "PushedGroupByExpressions: [DEPT, CASE WHEN DEPT > 1 THEN SALARY ELSE 0.00 END]")
     checkAnswer(df, Seq(
       Row(1, 0, 19000), Row(2, 12000, 12000), Row(2, 10000, 10000), Row(6, 12000, 12000)))
   }
@@ -3373,12 +3379,12 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
 
   test("scan with aggregate push-down: partial push-down SUM does not overflow " +
     "when a single JDBC partition's own partial sum already needs extra precision") {
-    // `h2` pushes the aggregate down (partially, since numPartitions > 1); `h2NoAggPushdown`
+    // `h2` pushes the aggregate down (partially, since numPartitions > 1); `h2NoAggPushDown`
     // never pushes it down, so Spark computes the whole SUM itself. Both must agree on the
     // correct answer: only `h2`'s compensation path exercises the fix under test, but
     // cross-checking against the never-pushed-down catalog guards against the fix
     // accidentally changing the answer instead of just avoiding the overflow.
-    Seq("h2" -> true, "h2NoAggPushdown" -> false).foreach { case (catalog, pushedDown) =>
+    Seq("h2" -> true, "h2NoAggPushDown" -> false).foreach { case (catalog, pushedDown) =>
       val df = spark.read
         .option("partitionColumn", "id")
         .option("lowerBound", "0")
@@ -3399,12 +3405,12 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     "sum already needs extra precision") {
     // Unlike `item`'s DECIMAL(23, 3), `small_item`'s DECIMAL(7, 2) has a SUM result type,
     // DECIMAL(17, 2), within `Decimal.MAX_LONG_DIGITS`. So Spark's own SUM over it, which
-    // `h2NoAggPushdown` runs, takes the `DecimalAggregates` unscaled-Long path, while the
+    // `h2NoAggPushDown` runs, takes the `DecimalAggregates` unscaled-Long path, while the
     // partial push-down re-sums the DECIMAL(17, 2) partial sums in decimal and narrows the
     // total back to DECIMAL(17, 2).
     Seq(true, false).foreach { ansiEnabled =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
-        Seq("h2" -> true, "h2NoAggPushdown" -> false).foreach { case (catalog, pushedDown) =>
+        Seq("h2" -> true, "h2NoAggPushDown" -> false).foreach { case (catalog, pushedDown) =>
           val df = spark.read
             .option("partitionColumn", "id")
             .option("lowerBound", "0")

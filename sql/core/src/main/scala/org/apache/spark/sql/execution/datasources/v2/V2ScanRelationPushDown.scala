@@ -803,7 +803,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
               case min: aggregate.Min =>
                 agg.copy(aggregateFunction = min.copy(child = aggAttribute))
               case sum: aggregate.Sum =>
-                // `aggAttribute` is already widened once (see `SumBase.resultType`), so
+                // `aggAttribute` is already widened once (see `Sum.resultType`), so
                 // re-deriving the local re-aggregation `Sum`'s type from it would widen it
                 // a second time, past `sum.dataType`.
                 val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
