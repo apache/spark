@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.planmerging
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeSet, Expression, ExpressionSet, If, Literal, NamedExpression, Or, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeSet, Expression, ExpressionSet, If, Literal, NamedExpression, Or, SortOrder, UnevaluableAggregateFunc}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project}
@@ -1162,11 +1162,16 @@ class PlanMerger(
 
   // Only allow aggregates of the same implementation because merging different implementations
   // could cause performance regression.
-  private def supportedAggregateMerge(newPlan: Aggregate, cachedPlan: Aggregate) = {
+  private def supportedAggregateMerge(newPlan: Aggregate, cachedPlan: Aggregate): Boolean = {
     val aggregateExpressionsSeq = Seq(newPlan, cachedPlan).map { plan =>
       plan.aggregateExpressions.flatMap(_.collect {
         case a: AggregateExpression => a
       })
+    }
+    // Python aggregate UDFs have no Catalyst aggregation buffer to inspect or merge.
+    if (aggregateExpressionsSeq.flatten.exists(
+        _.aggregateFunction.isInstanceOf[UnevaluableAggregateFunc])) {
+      return false
     }
     val groupByExpressionSeq = Seq(newPlan, cachedPlan).map(_.groupingExpressions)
 
