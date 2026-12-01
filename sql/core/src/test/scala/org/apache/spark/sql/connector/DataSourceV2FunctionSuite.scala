@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode.{FALLBACK, NO_CODEGEN}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter}
-import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryCatalog, SupportsNamespaces}
+import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog, SupportsNamespaces}
 import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, _}
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
@@ -788,6 +788,55 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
           fragment = joinFragment,
           start = ndJoin.length - joinFragment.length,
           stop = ndJoin.length - 1)))
+    }
+  }
+
+  test("SPARK-62133: a row-level operation with a subquery that calls an aggregate function " +
+    "that is not deterministic") {
+    import testImplicits._
+    val s = "testcat.ns.s"
+    val t = "cat.ns1.t"
+    withSQLConf(
+        "spark.sql.catalog.cat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable(s, t) {
+        addFunction(Identifier.of(Array("ns"), "avg"), IntegralAverage)
+        addFunction(Identifier.of(Array("ns"), "nd_avg"), NondeterministicIntegralAverage)
+        (1 to 100).map(i => (i % 3, i)).toDF("g", "i").write.saveAsTable(s)
+        Seq("avg" -> true, "nd_avg" -> false).foreach { case (f, deterministic) =>
+          val merge = s"MERGE INTO $t USING (SELECT g, testcat.ns.$f(i) AS v FROM $s GROUP BY g) " +
+            s"src ON $t.pk = src.g WHEN MATCHED THEN UPDATE SET id = src.v"
+          // (statement, rows after it, whether it fails for a function that is not deterministic)
+          Seq(
+            (s"DELETE FROM $t WHERE id <= (SELECT testcat.ns.$f(i) FROM $s)",
+              Seq(Row(2, 60), Row(3, 51)), true),
+            (s"UPDATE $t SET id = 0 WHERE id IN (SELECT testcat.ns.$f(i) FROM $s GROUP BY g)",
+              Seq(Row(1, 10), Row(2, 60), Row(3, 0)), true),
+            (merge, Seq(Row(1, 50), Row(2, 50), Row(3, 51)), true),
+            // A MERGE with WHEN NOT MATCHED BY SOURCE gets no runtime group filter on its source.
+            (s"$merge WHEN NOT MATCHED BY SOURCE THEN DELETE", Seq(Row(1, 50), Row(2, 50)), false)
+          ).foreach { case (statement, expected, failsIfNondeterministic) =>
+            // A group-based table and a delta-based one.
+            Seq("", "TBLPROPERTIES ('supports-deltas' = 'true')").foreach { props =>
+              sql(s"DROP TABLE IF EXISTS $t")
+              sql(s"CREATE TABLE $t (pk INT NOT NULL, id INT, dep STRING) " +
+                s"PARTITIONED BY (dep) $props")
+              sql(s"INSERT INTO $t VALUES (1, 10, 'a'), (2, 60, 'b'), (3, 51, 'a')")
+              if (deterministic || !failsIfNondeterministic) {
+                sql(statement)
+                checkAnswer(sql(s"SELECT pk, id FROM $t"), expected)
+              } else {
+                checkError(
+                  exception = intercept[AnalysisException](sql(statement)),
+                  condition = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
+                  parameters = Map("sqlExprs" -> "(?s).*"),
+                  matchPVals = true,
+                  queryContext = Array(
+                    ExpectedContext(fragment = statement, start = 0, stop = statement.length - 1)))
+              }
+            }
+          }
+        }
+      }
     }
   }
 

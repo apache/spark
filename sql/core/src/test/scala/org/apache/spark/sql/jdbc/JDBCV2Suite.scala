@@ -41,7 +41,7 @@ import org.apache.spark.sql.connector.expressions.Expression
 import org.apache.spark.sql.execution.{FormattedMode, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCRDD}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, V1ScanWrapper}
-import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
+import org.apache.spark.sql.execution.datasources.v2.jdbc.{JDBCScan, JDBCTableCatalog}
 import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1080,6 +1080,21 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           s"HAVING h2.$f(id) > 0")
         checkAggregateRemoved(having, pushed)
         checkAnswer(having, Seq(Row("fred", 1), Row("mary", 2)))
+        // And for a call in the select list and an equal call in ORDER BY.
+        val orderBy = sql(s"SELECT name, h2.$f(id) FROM h2.test.people GROUP BY name " +
+          s"ORDER BY h2.$f(id)")
+        checkAggregateRemoved(orderBy, pushed)
+        checkAnswer(orderBy, Seq(Row("fred", 1), Row("mary", 2)))
+        // Equal calls within one HAVING condition are evaluated once, so they are pushed down.
+        val havingOnce = sql(s"SELECT name FROM h2.test.people GROUP BY name " +
+          s"HAVING h2.$f(id) > 0 AND h2.$f(id) < 2")
+        checkAggregateRemoved(havingOnce)
+        checkAnswer(havingOnce, Seq(Row("fred")))
+        // So are equal calls within one ORDER BY clause.
+        val orderByOnce = sql(s"SELECT name FROM h2.test.people GROUP BY name " +
+          s"ORDER BY h2.$f(id), h2.$f(id) + 1")
+        checkAggregateRemoved(orderByOnce)
+        checkAnswer(orderByOnce, Seq(Row("fred"), Row("mary")))
         // Different calls are pushed down.
         val different = sql(
           s"SELECT name, h2.$f(id), h2.$f(DISTINCT id) FROM h2.test.people GROUP BY name")
@@ -1092,6 +1107,15 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         checkAggregateRemoved(topN)
         checkSortRemoved(topN, pushed)
         checkLimitRemoved(topN, pushed)
+        // The data source does not get the top-N either.
+        val pushedLimits = topN.queryExecution.optimizedPlan.collect {
+          case r: DataSourceV2ScanRelation => r.scan match {
+            case v1: V1ScanWrapper => v1.v1Scan match {
+              case j: JDBCScan => j.pushedLimit
+            }
+          }
+        }
+        assert(pushedLimits == Seq(if (pushed) 1 else 0), f)
         checkAnswer(topN, Seq(Row("fred", 1)))
         // A sort key on a grouping key is pushed down.
         val topNOnKey = sql(

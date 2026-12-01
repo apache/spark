@@ -646,12 +646,12 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val aliasMap = getAliasMap(project)
       val actualResultExprs = agg.aggregateExpressions.map(replaceAliasButKeepName(_, aliasMap))
       val actualGroupExprs = agg.groupingExpressions.map(replaceAlias(_, aliasMap))
-      if (hasEqualNondeterministicAggregates(actualResultExprs)) {
-        return agg
-      }
 
       val aggExprToOutputOrdinal = mutable.HashMap.empty[Expression, Int]
-      val aggregates = collectAggregates(actualResultExprs, aggExprToOutputOrdinal)
+      val aggregates = collectAggregates(actualResultExprs, aggExprToOutputOrdinal) match {
+        case Some(aggregates) => aggregates
+        case None => return agg
+      }
       val normalizedAggExprs =
         normalizeExpressions(aggregates, holder).asInstanceOf[Seq[AggregateExpression]]
       val normalizedGroupingExpr = normalizeExpressions(actualGroupExprs, holder)
@@ -699,7 +699,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           // Because aggregate expressions changed, translate them again.
           aggExprToOutputOrdinal.clear()
           val newAggregates =
-            collectAggregates(newResultExpressions, aggExprToOutputOrdinal)
+            collectAggregates(newResultExpressions, aggExprToOutputOrdinal) match {
+              case Some(aggregates) => aggregates
+              case None => return agg
+            }
           val newNormalizedAggExprs =
             normalizeExpressions(newAggregates, holder).asInstanceOf[Seq[AggregateExpression]]
           val newTranslatedAggOpt = DataSourceStrategy.translateAggregation(
@@ -834,11 +837,15 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     case _ => agg
   }
 
+  // Returns the aggregate expressions to push down, or None if two of them are equal and not
+  // deterministic: Spark evaluates each of them, while only one of them would be pushed down.
   private def collectAggregates(
       resultExpressions: Seq[NamedExpression],
-      aggExprToOutputOrdinal: mutable.HashMap[Expression, Int]): Seq[AggregateExpression] = {
+      aggExprToOutputOrdinal: mutable.HashMap[Expression, Int])
+      : Option[Seq[AggregateExpression]] = {
     var ordinal = 0
-    resultExpressions.flatMap { expr =>
+    var hasNondeterministicDuplicate = false
+    val aggregates = resultExpressions.flatMap { expr =>
       expr.collect {
         // Do not push down duplicated aggregate expressions. For example,
         // `SELECT max(a) + 1, max(a) + 2 FROM ...`, we should only push down one
@@ -847,18 +854,13 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           if !aggExprToOutputOrdinal.contains(agg.canonicalized) =>
           aggExprToOutputOrdinal(agg.canonicalized) = ordinal
           ordinal += 1
-          agg
-      }
+          Some(agg)
+        case agg: AggregateExpression if !agg.deterministic =>
+          hasNondeterministicDuplicate = true
+          None
+      }.flatten
     }
-  }
-
-  // Whether two of the aggregate expressions are equal and not deterministic. Spark evaluates each
-  // of them, while only one of them would be pushed down.
-  private def hasEqualNondeterministicAggregates(resultExpressions: Seq[Expression]): Boolean = {
-    val nondeterministic = resultExpressions.flatMap(_.collect {
-      case agg: AggregateExpression if !agg.deterministic => agg.canonicalized
-    })
-    nondeterministic.distinct.length < nondeterministic.length
+    if (hasNondeterministicDuplicate) None else Some(aggregates)
   }
 
   private def supportPartialAggPushDown(agg: Aggregation): Boolean = {
