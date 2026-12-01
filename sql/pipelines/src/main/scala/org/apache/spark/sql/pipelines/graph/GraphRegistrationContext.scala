@@ -28,7 +28,8 @@ import org.apache.spark.sql.pipelines.util.SparkSessionUtils
  *
  * @param defaultCatalog The pipeline's default catalog.
  * @param defaultDatabase The pipeline's default schema.
- * @param defaultSqlConf The pipeline's `configuration`, applied to each of its flows.
+ * @param defaultSqlConf The pipeline's `configuration`. The pairs the session can modify are
+ *                       applied to each of its flows; see `modifiableDefaultSqlConf`.
  */
 class GraphRegistrationContext(
     val defaultCatalog: String,
