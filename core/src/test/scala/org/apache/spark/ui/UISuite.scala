@@ -488,6 +488,40 @@ class UISuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62535: attachAllHandlers does not run while a web UI filter is being added") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+      .set(UI.UI_ENABLED, false)
+
+    withSpark(new SparkContext(conf)) { sc =>
+      val sparkUI = SparkUI.create(Some(sc), sc.statusStore, sc.conf, sc.env.securityManager,
+        sc.appName, "", sc.startTime)
+      sparkUI.bind()
+      val attacher = new Thread(() => sparkUI.attachAllHandlers(), "attach-all-handlers")
+      try {
+        // YarnSchedulerBackend.addWebUIFilter holds the UI lock while it adds a filter to the
+        // handlers. Attaching and starting the handlers at the same time can leave a filter
+        // mapping without its filter, so it has to wait for the lock.
+        sparkUI.synchronized {
+          attacher.start()
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            assert(Set(Thread.State.BLOCKED, Thread.State.TERMINATED)
+              .contains(attacher.getState))
+          }
+          assert(attacher.getState === Thread.State.BLOCKED)
+        }
+        attacher.join(10000)
+        assert(!attacher.isAlive)
+        val url = new URI(sparkUI.webUrl + "/jobs").toURL
+        assert(TestUtils.httpResponseMessage(url).contains(sc.appName))
+      } finally {
+        attacher.join(10000)
+        sparkUI.stop()
+      }
+    }
+  }
+
   test("SPARK-54563: Jetty sanitizes newlines in CSP frame-ancestors header") {
     val valueWithNewlines = "example.com\nmalicious\nheader"
     val (conf, securityMgr, sslOptions) = sslDisabledConf()

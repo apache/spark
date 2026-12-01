@@ -78,8 +78,13 @@ private[spark] class SparkUI private (
 
   /**
    * Attach all existing handlers to ServerInfo.
+   *
+   * This takes the same lock as `attachHandler`, which is also the lock that
+   * `YarnSchedulerBackend.addWebUIFilter` holds while it adds a filter to the installed
+   * handlers. Without it, a filter registered while the handlers are being started can leave a
+   * filter mapping without its filter and make the start fail.
    */
-  def attachAllHandlers(): Unit = {
+  def attachAllHandlers(): Unit = synchronized {
     // Attach all handlers that have been added already, but not yet attached.
     serverInfo.foreach { server =>
       server.removeHandler(initHandler)
