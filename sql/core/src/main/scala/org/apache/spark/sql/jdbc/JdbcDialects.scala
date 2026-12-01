@@ -322,6 +322,19 @@ abstract class JdbcDialect extends Serializable with Logging {
   }
 
   /**
+   * The SQL query that checks whether the remote database accepts a pushed-down join.
+   *
+   * Spark runs it while planning; if it fails, the join runs in Spark instead. The query must
+   * return no rows and must make the database plan the join. Some databases skip planning under
+   * the default `WHERE 1=0`, so dialects should override this with a zero-row limit such as
+   * `LIMIT 0`.
+   * @param query The pushed-down join, as a parenthesized and aliased subquery.
+   * @return The SQL query to use for checking the join.
+   */
+  @Since("4.5.0")
+  def getJoinValidationQuery(query: String): String = getSchemaQuery(query)
+
+  /**
    * The SQL query that should be used to truncate a table. Dialects can override this method to
    * return a query that is suitable for a particular database. For PostgreSQL, for instance,
    * a different query is used to prevent "TRUNCATE" affecting other tables.
