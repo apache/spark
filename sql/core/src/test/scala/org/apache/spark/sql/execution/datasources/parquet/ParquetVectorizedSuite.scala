@@ -1142,6 +1142,12 @@ class ParquetVectorizedSuite extends ParquetTest with SharedSparkSession {
       values: Seq[Any],
       maxDefinitionLevel: Int,
       dictionaryEnabled: Boolean = false): Unit = {
+    // The store builds its writer from `schema`, not from `columnDesc`.
+    val schemaColumns = schema.getColumns
+    assert(schemaColumns.size == 1 && schemaColumns.get(0) == columnDesc &&
+      schemaColumns.get(0).getMaxRepetitionLevel == columnDesc.getMaxRepetitionLevel &&
+      schemaColumns.get(0).getMaxDefinitionLevel == columnDesc.getMaxDefinitionLevel,
+      s"$columnDesc must be the only column of $schema, with the same levels")
     val columnWriterStore = new ColumnWriteStoreV1(schema, pageWriteStore,
       ParquetProperties.builder()
           .withPageSize(4096)

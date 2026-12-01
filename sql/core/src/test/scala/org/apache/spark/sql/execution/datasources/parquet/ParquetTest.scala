@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import java.io.File
+import java.io.{File, IOException}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
@@ -30,7 +30,7 @@ import org.apache.parquet.column.ParquetProperties
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.{Footer, ParquetFileReader, ParquetFileWriter, ParquetOutputFormat}
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, FileMetaData, ParquetMetadata}
-import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.hadoop.util.{HadoopInputFile, HiddenFileFilter}
 import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.TestUtils
@@ -144,15 +144,25 @@ private[sql] trait ParquetTest extends FileBasedDataSourceTest {
       path: Path, configuration: Configuration): Seq[Footer] = {
     val fs = path.getFileSystem(configuration)
     def leafFiles(status: FileStatus): Seq[FileStatus] = if (status.isDirectory) {
-      fs.listStatus(status.getPath).toSeq
-        .filterNot(s => s.getPath.getName.startsWith(".") || s.getPath.getName.startsWith("_"))
-        .flatMap(leafFiles)
+      fs.listStatus(status.getPath, HiddenFileFilter.INSTANCE).toSeq.flatMap(leafFiles)
     } else {
       Seq(status)
     }
     leafFiles(fs.getFileStatus(path)).map { status =>
-      new Footer(status.getPath, ParquetFooterReader.readFooter(
-        HadoopInputFile.fromStatus(status, configuration), ParquetMetadataConverter.NO_FILTER))
+      new Footer(status.getPath,
+        readFileFooter(status, configuration, ParquetMetadataConverter.NO_FILTER))
+    }
+  }
+
+  /** Reads the footer of the Parquet file `status`, naming the file if the read fails. */
+  protected def readFileFooter(
+      status: FileStatus,
+      configuration: Configuration,
+      filter: ParquetMetadataConverter.MetadataFilter): ParquetMetadata = {
+    try {
+      ParquetFooterReader.readFooter(HadoopInputFile.fromStatus(status, configuration), filter)
+    } catch {
+      case e: IOException => throw new IOException(s"Could not read footer for file $status", e)
     }
   }
 
