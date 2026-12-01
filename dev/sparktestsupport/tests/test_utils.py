@@ -43,7 +43,11 @@ class DetermineModulesForFilesTests(unittest.TestCase):
         cases = {
             "docs/js/main.js": {modules.docs, modules.lint_js},
             "dev/lint-js": {modules.lint_js},
-            "dev/spark-test-image/lint/Dockerfile": {modules.lint_js, modules.lint_r},
+            "dev/spark-test-image/lint/Dockerfile": {
+                modules.lint_js,
+                modules.lint_r,
+                modules.lint_java,
+            },
             "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.lint_js},
             "ui-test/package.json": set(),
         }
@@ -66,6 +70,27 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/lint-r": {modules.lint_r},
             "dev/lint-r.R": {modules.lint_r},
             "examples/src/main/r/dataframe.R": {modules.examples},
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+
+    def test_lint_java_module_selection(self):
+        cases = {
+            "core/src/main/java/org/apache/spark/JobExecutionStatus.java": {
+                modules.core,
+                modules.lint_java,
+            },
+            "common/tags/src/main/scala/org/apache/spark/annotation/package-info.java": {
+                modules.tags,
+                modules.lint_java,
+            },
+            "core/src/main/scala/org/apache/spark/SparkContext.scala": {modules.core},
+            "sql/core/src/test/resources/log4j2.properties": {modules.sql, modules.lint_java},
+            "project/build.properties": {modules.build, modules.lint_java},
+            "dev/checkstyle.xml": {modules.lint_java},
+            "dev/lint-java": {modules.lint_java},
+            "pom.xml": {modules.build, modules.lint_java},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
