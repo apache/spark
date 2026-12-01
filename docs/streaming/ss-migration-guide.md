@@ -30,11 +30,20 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
   right side is broadcast. Each of those joins keeps its own state, so the query could fail
   with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
-  restarts, for example when an input had no data in a micro-batch. The one join applies the
-  watermark of the union's event time column to the rows of every union input, so late rows of
-  an input without its own watermark are now dropped. Queries restarted from checkpoints
-  written by earlier Spark versions keep the earlier behavior. For them, changing
-  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change the number of joins.
+  restarts, for example when an input had no data in a micro-batch. As for other stateful
+  operators over a union, the one join uses the watermark of the first union input for the rows
+  of every union input. When the first input has a watermark, late rows of the other inputs are
+  dropped by it, even for an input without its own watermark. When the first input has no
+  watermark, late rows of the other inputs are not dropped, and unless the watermark of the
+  other side is on a join key, the join evicts no state, even for inputs that have a watermark;
+  add the watermark to the first input or to the union to bound the state. Union inputs that are
+  already partitioned on the join keys, for example because they were aggregated or deduplicated
+  on those keys, are shuffled again with the other inputs. To keep one join per union input for
+  a new query, set `spark.sql.optimizer.canPushStatefulJoinThroughStreamingUnion` to `true`
+  before starting it. Queries restarted from checkpoints written by earlier Spark versions keep
+  their previous behavior, including the cases above in which the number of joins can change,
+  and `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
+  the single join for such a query, start it from a new checkpoint location.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

@@ -3515,7 +3515,8 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     (input1, input2, rightInput, joined)
   }
 
-  // Removes a conf set to true from every offset log entry of the checkpoint.
+  // Removes a conf set to true from every offset log entry of the checkpoint. The checksum
+  // files are deleted, as they no longer match the edited entries.
   private def removeConfFromOffsetLog(checkpointDir: File, key: String): Unit = {
     new File(checkpointDir, "offsets").listFiles().foreach { file =>
       if (file.getName.endsWith(".crc")) {
