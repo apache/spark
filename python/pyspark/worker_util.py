@@ -548,14 +548,15 @@ class RunnerConf(Conf):
 class EvalConf(Conf):
     @property
     def state_value_schema(self) -> Optional[StructType]:
-        schema = self.get("state_value_schema", None)
+        # JSON schema keys and field names are case-sensitive.
+        schema = self.get("state_value_schema", None, lower_str=False)
         if schema is None:
             return None
         return StructType.fromJson(json.loads(schema))
 
     @property
     def grouping_key_schema(self) -> Optional[StructType]:
-        schema = self.get("grouping_key_schema", None)
+        schema = self.get("grouping_key_schema", None, lower_str=False)
         if schema is None:
             return None
         return StructType.fromJson(json.loads(schema))
