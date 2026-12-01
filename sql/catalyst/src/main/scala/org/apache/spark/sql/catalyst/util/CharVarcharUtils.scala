@@ -306,16 +306,20 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       varcharFuncName = Some("varcharTypeWriteSideCheck"))
   }
 
+  // `firstClassTypes` decides whether the checks return CHAR/VARCHAR or STRING. It defaults to the
+  // session config, which is right while the plan is being analyzed. A scan that applies the
+  // normalization when it executes passes it explicitly.
   private def processStringForCharVarchar(
       expr: Expression,
       dt: DataType,
       charFuncName: Option[String],
-      varcharFuncName: Option[String]): Expression = {
+      varcharFuncName: Option[String],
+      firstClassTypes: Boolean = SQLConf.get.charVarcharFirstClassTypes): Expression = {
     dt match {
       case c: CharType if charFuncName.isDefined =>
         StaticInvoke(
           classOf[CharVarcharCodegenUtils],
-          if (SQLConf.get.charVarcharFirstClassTypes) {
+          if (firstClassTypes) {
             c
           } else {
             c.toStringType
@@ -327,7 +331,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case v: VarcharType if varcharFuncName.isDefined =>
         StaticInvoke(
           classOf[CharVarcharCodegenUtils],
-          if (SQLConf.get.charVarcharFirstClassTypes) {
+          if (firstClassTypes) {
             v
           } else {
             v.toStringType
@@ -339,7 +343,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case StructType(fields) =>
         val struct = CreateNamedStruct(fields.zipWithIndex.flatMap { case (f, i) =>
           Seq(Literal(f.name), processStringForCharVarchar(
-            GetStructField(expr, i, Some(f.name)), f.dataType, charFuncName, varcharFuncName))
+            GetStructField(expr, i, Some(f.name)),
+            f.dataType,
+            charFuncName,
+            varcharFuncName,
+            firstClassTypes))
         }.toImmutableArraySeq)
         if (struct.valExprs.forall(_.isInstanceOf[GetStructField])) {
           // No field needs char/varchar processing, just return the original expression.
@@ -349,15 +357,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         }
 
       case ArrayType(et, containsNull) =>
-        processStringForCharVarcharInArray(expr, et, containsNull, charFuncName, varcharFuncName)
+        processStringForCharVarcharInArray(
+          expr, et, containsNull, charFuncName, varcharFuncName, firstClassTypes)
 
       case MapType(kt, vt, valueContainsNull) =>
         val keys = MapKeys(expr)
         val newKeys = processStringForCharVarcharInArray(
-          keys, kt, containsNull = false, charFuncName, varcharFuncName)
+          keys, kt, containsNull = false, charFuncName, varcharFuncName, firstClassTypes)
         val values = MapValues(expr)
         val newValues = processStringForCharVarcharInArray(
-          values, vt, valueContainsNull, charFuncName, varcharFuncName)
+          values, vt, valueContainsNull, charFuncName, varcharFuncName, firstClassTypes)
         if (newKeys.fastEquals(keys) && newValues.fastEquals(values)) {
           // If map key/value does not need char/varchar processing, return the original expression.
           expr
@@ -387,9 +396,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       et: DataType,
       containsNull: Boolean,
       charFuncName: Option[String],
-      varcharFuncName: Option[String]): Expression = {
+      varcharFuncName: Option[String],
+      firstClassTypes: Boolean): Expression = {
     val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
-    val funcBody = processStringForCharVarchar(param, et, charFuncName, varcharFuncName)
+    val funcBody =
+      processStringForCharVarchar(param, et, charFuncName, varcharFuncName, firstClassTypes)
     if (funcBody.fastEquals(param)) {
       // If array element does not need char/varchar processing, return the original expression.
       arr
@@ -405,31 +416,41 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
     getRawType(attr.metadata).map { dt =>
-      addPaddingForScan(attr, dt, SQLConf.get.charVarcharStandardSemantics)
+      val mode = if (SQLConf.get.charVarcharStandardSemantics) {
+        CharVarcharReadMode.Check
+      } else {
+        CharVarcharReadMode.Padding
+      }
+      addPaddingForScan(attr, dt, mode, SQLConf.get.charVarcharFirstClassTypes)
     }.getOrElse(attr)
   }
 
   /**
-   * Returns the read-side normalization of `expr`, a value of the raw type `rawType`, with the
-   * given semantics: the read-side CHAR padding when `standardSemantics` is off, and the
-   * read-side CHAR/VARCHAR checks when it is on. Unlike [[addPaddingForScan]] it does not read
-   * the session configs, so a scan can apply it at execution time.
+   * Returns the read-side normalization of `expr`, a value of the raw type `rawType`, in the
+   * given mode: the read-side CHAR padding, or the read-side CHAR/VARCHAR checks. Unlike the
+   * overload for an attribute, it does not read the session configs, so a scan can apply it when
+   * it executes. `firstClassTypes` decides whether the checks return CHAR/VARCHAR or STRING.
    */
   private[sql] def addPaddingForScan(
       expr: Expression,
       rawType: DataType,
-      standardSemantics: Boolean): Expression = {
-    if (standardSemantics) {
+      mode: CharVarcharReadMode,
+      firstClassTypes: Boolean): Expression = mode match {
+    case CharVarcharReadMode.Check =>
       // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
       processStringForCharVarchar(
         expr,
         rawType,
         charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
-        varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK))
-    } else {
+        varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK),
+        firstClassTypes = firstClassTypes)
+    case CharVarcharReadMode.Padding =>
       processStringForCharVarchar(
-        expr, rawType, charFuncName = Some(READ_SIDE_PADDING), varcharFuncName = None)
-    }
+        expr,
+        rawType,
+        charFuncName = Some(READ_SIDE_PADDING),
+        varcharFuncName = None,
+        firstClassTypes = firstClassTypes)
   }
 
   /**

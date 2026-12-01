@@ -8736,17 +8736,6 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val CHAR_VARCHAR_READ_SIDE_IN_SCAN =
-    buildConf("spark.sql.charVarchar.readSideInScan.enabled")
-      .internal()
-      .doc("When true, the scans of tables apply the read-side CHAR/VARCHAR normalization to " +
-        "the values they return, instead of a projection inserted above the scan. This is a " +
-        "temporary escape hatch for the change that moves the normalization into the scans; " +
-        "it is removed once that change is complete.")
-      .version("4.5.0")
-      .booleanConf
-      .createWithDefault(false)
-
   val CLI_PRINT_HEADER =
     buildConf("spark.sql.cli.print.header")
      .doc("When set to true, spark-sql CLI prints the names of the columns in query output.")
