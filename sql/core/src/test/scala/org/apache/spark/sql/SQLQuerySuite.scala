@@ -5219,9 +5219,20 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(df, Row(1))
   }
 
+  // Same-name aliases of each `Union` branch in the optimized plan. These are the aliases the
+  // rule keeps to keep a branch's output distinct.
+  private def unionBranchAliasNames(plan: LogicalPlan): Seq[Seq[String]] = {
+    val union = plan.collectFirst { case u: Union => u }.get
+    union.children.map { branch =>
+      branch.collect { case p: Project => p.projectList }.flatten.collect {
+        case Alias(attr: Attribute, name) if attr.name == name => name
+      }
+    }
+  }
+
   test("SPARK-62383: identical Union branches that re-alias an output keep their exchange") {
-    // Both branches re-alias an output, so the base rule skipped both and already shared the
-    // exchange; this guards that the new arms keep that behavior, not a fix-specific regression.
+    // Both branches re-alias an output, so both are protected and already share the exchange;
+    // this guards that behavior, not a fix-specific regression.
     val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
     val query =
       s"""SELECT id, id AS id2 FROM ($repartitioned)
@@ -5279,36 +5290,38 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-62383: RemoveRedundantAliases keeps Union valid with barriers and double aliases") {
-    checkAnswer(
-      sql(
-        """SELECT 1L AS x, 2L AS id, 3L AS id
-          |UNION ALL
-          |(SELECT /*+ REPARTITION(2) */ 0L AS x, id, id AS id FROM range(10, 12))
-          |""".stripMargin),
-      Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
-    checkAnswer(
-      sql(
-        """SELECT 1L AS x, 2L AS id, 3L AS id
-          |UNION ALL
-          |(SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
-          |""".stripMargin),
-      Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
-    checkAnswer(
-      sql(
-        """SELECT 1L AS id, 2L AS id
-          |UNION ALL
-          |SELECT id AS id, id AS id FROM range(10, 12)
-          |""".stripMargin),
-      Seq(Row(1L, 2L), Row(10L, 10L), Row(11L, 11L)))
-    checkAnswer(
-      sql(
-        """SELECT *, x + 1L AS x1 FROM (
-          |  (SELECT /*+ REPARTITION(2) */ 1L AS x, id, id AS id FROM range(1, 2))
-          |  UNION ALL
-          |  (SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
-          |)
-          |""".stripMargin),
-      Seq(Row(1L, 1L, 1L, 2L), Row(0L, 10L, 10L, 1L), Row(0L, 11L, 11L, 1L)))
+    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT 1L AS x, 2L AS id, 3L AS id
+            |UNION ALL
+            |(SELECT /*+ REPARTITION(2) */ 0L AS x, id, id AS id FROM range(10, 12))
+            |""".stripMargin),
+        Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT 1L AS x, 2L AS id, 3L AS id
+            |UNION ALL
+            |(SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
+            |""".stripMargin),
+        Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT 1L AS id, 2L AS id
+            |UNION ALL
+            |SELECT id AS id, id AS id FROM range(10, 12)
+            |""".stripMargin),
+        Seq(Row(1L, 2L), Row(10L, 10L), Row(11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT *, x + 1L AS x1 FROM (
+            |  (SELECT /*+ REPARTITION(2) */ 1L AS x, id, id AS id FROM range(1, 2))
+            |  UNION ALL
+            |  (SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
+            |)
+            |""".stripMargin),
+        Seq(Row(1L, 1L, 1L, 2L), Row(0L, 10L, 10L, 1L), Row(0L, 11L, 11L, 1L)))
+    }
   }
 
   test("SPARK-62383: a plain Union branch after a re-aliasing first branch keeps the exchange") {
@@ -5385,7 +5398,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           |""".stripMargin)
       checkAnswer(ordered,
         (0L until 6L).map(i => Row(i + 1, i + 1)) ++ (0L until 3L).map(i => Row(i, i)))
-      // The protected branch keeps `id AS id`, as master did by skipping it.
+      // The protected branch keeps `id AS id`.
       assert(unionBranchAliasNames(ordered.queryExecution.optimizedPlan) ==
         Seq(Seq("id"), Seq("id")), ordered.queryExecution.optimizedPlan)
       val orderedPlan = ordered.queryExecution.executedPlan
@@ -5744,17 +5757,6 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           val rows = sql(query).collect().map(_.getLong(0))
           assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
         }
-      }
-    }
-  }
-
-  // Same-name aliases of each `Union` branch in the optimized plan. These are the aliases the
-  // rule keeps to keep a branch's output distinct.
-  private def unionBranchAliasNames(plan: LogicalPlan): Seq[Seq[String]] = {
-    val union = plan.collectFirst { case u: Union => u }.get
-    union.children.map { branch =>
-      branch.collect { case p: Project => p.projectList }.flatten.collect {
-        case Alias(attr: Attribute, name) if attr.name == name => name
       }
     }
   }

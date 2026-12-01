@@ -321,7 +321,7 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val reversedSecond = Project(Seq(a1, a), LocalRelation(a))
     val reversedUnion = Union(Seq(first, reversedSecond))
 
-    // 3-way colliding duplicate group: the retried branch keeps its whole output protected, so
+    // 3-way colliding duplicate group: the repaired branch keeps its whole output protected, so
     // every one of `a1`, `a2` and `a3` stays.
     val tripleFirst = Project(
       Seq(Alias(a, "a")(), Alias(a, "a")(), Alias(a, "a")()), LocalRelation(a))
@@ -340,8 +340,9 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val groups = Seq(
       (Alias(a, "a")(), Alias(a, "a")()), (Alias(b, "b")(), Alias(b, "b")()),
       (Alias(c, "c")(), Alias(c, "c")()), (Alias(d, "d")(), Alias(d, "d")()))
-    val groupsOperation = Project(groups.flatMap { case (kept, dropped) => Seq(kept, dropped) },
-      abcd)
+    val groupsOperation =
+      Project(groups.flatMap { case (firstAlias, secondAlias) => Seq(firstAlias, secondAlias) },
+        abcd)
 
     withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
       val optimized = Optimize.execute(union)
@@ -404,8 +405,8 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     }
   }
 
-  test("SPARK-62383: RemoveRedundantAliases converges when Join sits inside a non-first " +
-    "Union child") {
+  test("SPARK-62383: RemoveRedundantAliases repairs a collision when Join sits inside a " +
+    "non-first Union child") {
     val x = AttributeReference("x", IntegerType)()
     val leftAlias = Alias(x, "x")()
     val topAlias = Alias(leftAlias.toAttribute, "x")()
@@ -427,7 +428,7 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val barrierUnion = Union(Seq(first, Repartition(2, true, second)))
 
     // The same branch with a different output order. Stripping still repeats `x` in the output,
-    // so the retried branch is walked once more with its whole output protected and stays
+    // so the repaired branch is walked once more with its whole output protected and stays
     // unchanged, with every leg alias kept.
     val cascadeSecond = Project(
       Seq(topAlias, leftAlias.toAttribute, rightAlias1.toAttribute, rightAlias2.toAttribute),
@@ -648,6 +649,57 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
       assert(optimized.resolved)
       assert(optimized.exists {
         case p: Project => p.projectList.exists(_.exprId == innerBAlias.exprId)
+        case _ => false
+      })
+    }
+  }
+
+  test("SPARK-62383: protectOutput is forwarded through Join") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val c = AttributeReference("c", IntegerType)()
+    val innerBAlias = Alias(b, "b")()
+    // The alias sits on one side of a Join below the protected branch's output, so only the
+    // forwarded `protectOutput` keeps it.
+    val join = Join(
+      Project(Seq(a, innerBAlias), LocalRelation(a, b)), LocalRelation(c), Inner, None,
+      JoinHint.NONE)
+    val second = Project(Seq(a, Alias(a, "a")()), join)
+    val first = Project(Seq(Alias(a, "a")(), Alias(a, "a")()), LocalRelation(a, b))
+
+    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
+      val optimized = Optimize.execute(Union(Seq(first, second)))
+      assert(optimized.resolved)
+      assert(optimized.exists {
+        case p: Project => p.projectList.exists(_.exprId == innerBAlias.exprId)
+        case _ => false
+      })
+    }
+  }
+
+  test("SPARK-62383: the gate looks at plan nodes, not subquery expressions") {
+    val x = AttributeReference("x", IntegerType)()
+    val s1 = AttributeReference("s", IntegerType)()
+    val s2 = AttributeReference("s", IntegerType)()
+    val innerAlias = Alias(x, "x")()
+    // The only Union sits inside the IN subquery, which this rule never walks.
+    val filtered = Filter(
+      InSubquery(
+        Seq(innerAlias.toAttribute),
+        ListQuery(Union(Seq(LocalRelation(s1), LocalRelation(s2))), numCols = 1)),
+      Project(Seq(innerAlias), LocalRelation(x)))
+    val o = filtered.output.head
+    val later = Repartition(2, true,
+      Project(Seq(Alias(o, "x")(), Alias(o, "x")()), filtered))
+    val first = Project(Seq(Alias(x, "x")(), Alias(x, "x")()), LocalRelation(x))
+
+    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
+      val optimized = Optimize.execute(Union(Seq(first, later)))
+      assert(optimized.resolved)
+      // No plan-node Union, so the output-only repair strips the alias that does not produce the
+      // branch output instead of keeping every alias in the subtree.
+      assert(!optimized.exists {
+        case p: Project => p.projectList.exists(_.exprId == innerAlias.exprId)
         case _ => false
       })
     }

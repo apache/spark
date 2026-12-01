@@ -702,10 +702,9 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
   }
 
   /**
-   * A protected branch keeps every alias, as the rule did by skipping the branch. An ObjectType
-   * alias is still removed when `removeRedundantAlias` can remove it, i.e. when its attribute
-   * and its own exprId are not part of an excluded output, so an ObjectType projection does not
-   * reach execution.
+   * A protected branch keeps every alias. An ObjectType alias is still removed when
+   * `removeRedundantAlias` can remove it, i.e. when its attribute and its own exprId are not part
+   * of an excluded output, so an ObjectType projection does not reach execution.
    */
   private def protectedClean(e: Expression, excluded: AttributeSet): Expression = e match {
     case a @ Alias(attr: Attribute, _) if attr.dataType.isInstanceOf[ObjectType] =>
@@ -715,10 +714,10 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
 
   /**
    * Whether `plan`'s top node re-aliases an attribute that the same node also outputs, i.e. a
-   * branch that this rule used to skip as a whole. Only the top node is examined, so a
-   * re-aliasing `Project` below a barrier, below a `Sort` or below any other node is not detected
-   * and gets no protection. Removability is not checked either, so this can be true for an alias
-   * that `removeRedundantAlias` always keeps.
+   * branch that is walked in protected mode. Only the top node is examined, so a re-aliasing
+   * `Project` below a barrier, below a `Sort` or below any other node is not detected and gets no
+   * protection. Removability is not checked either, so this can be true for an alias that
+   * `removeRedundantAlias` always keeps.
    *
    * The `Window` arm can only match a hand-built plan: the analyzer puts only
    * `Alias(window: WindowExpression, _)` into `windowExpressions`, and `Window.output` already
@@ -747,11 +746,13 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
    * - attributes of a Union's first child
    *
    * `protectOutput` says that this node and every branch of every [[Union]] below it keep all
-   * of their aliases, except the ObjectType alias that EliminateSerialization inserts, so that a
-   * subtree stays identical to the same subtree in another branch and its exchanges still
-   * canonicalize. A protected branch is one this rule used to skip as a whole. A branch protected
-   * because its top node aliases its own output passes `true` down; the other branches inherit
-   * the flag, so the flag only makes two subtrees identical when both of them are protected.
+   * of their aliases, except an ObjectType alias that `removeRedundantAlias` can remove, so that
+   * a subtree stays identical to the same subtree in another branch and its exchanges still
+   * canonicalize. Two kinds of branch set it:
+   * - a branch whose top node re-aliases an attribute it also outputs,
+   * - a later branch that holds a nested [[Union]] and whose stripped output repeats an `ExprId`.
+   * Every [[Union]] below such a branch passes the flag to all of its branches, so the flag only
+   * makes two subtrees identical when both of them are protected.
    */
   private def removeRedundantAliases(
       plan: LogicalPlan,
@@ -784,8 +785,8 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
         Join(newLeft, newRight, joinType, newCondition, hint)
 
       case u: Union =>
-        // The first branch the rule used to walk gets the first child's exclusions. A protected
-        // branch is one the rule used to skip, so it does not consume the flag.
+        // The first branch that is not protected gets the first child's exclusions. A protected
+        // branch does not consume the flag.
         var first = true
         u.withNewChildren(u.children.map { child =>
           if (!child.containsPattern(ALIAS)) {
@@ -794,9 +795,8 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
           } else if (protectOutput || (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
               hasDuplicateTopAlias(child))) {
             // An enclosing protected branch, or a branch whose top node re-aliases an attribute
-            // it also outputs. The rule used to skip such a branch as a whole. Walk it, but keep
-            // every alias, so the branch stays identical to its copies in other branches; only
-            // the ObjectType alias is removed below.
+            // it also outputs. Keep every alias, so the branch stays identical to its copies in
+            // other branches; only the ObjectType alias is removed below.
             removeRedundantAliases(child, excluded ++ child.outputSet, protectOutput = true)
           } else if (first) {
             first = false
@@ -824,7 +824,7 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
               // alias in the subtree, so nested Unions are visited once and the cost stays
               // O(width * depth^2). Use it only when the branch contains a nested Union;
               // otherwise the output-only repair is linear in width and keeps the plan smaller.
-              if (child.containsPattern(UNION)) {
+              if (child.exists(_.isInstanceOf[Union])) {
                 removeRedundantAliases(
                   child, excluded ++ child.outputSet, protectOutput = true)
               } else {

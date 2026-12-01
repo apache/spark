@@ -3186,7 +3186,8 @@ class DatasetSuite extends SharedSparkSession
     ).foreach { case (factoryMode, wholeStage) =>
       withSQLConf(
         SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode.toString,
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+        SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
         checkAnswer(right.repartition(2).union(left), expected)
         checkAnswer(left.union(right.repartition(2)), expected)
         checkAnswer(left.union(rightBase.repartition(2).select($"a", $"a")), expected)
