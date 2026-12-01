@@ -5079,6 +5079,46 @@ object SQLConf {
       // percentile_approx).
       .createWithDefault(128)
 
+  val OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD =
+    buildConf("spark.sql.objectHashAggregate.sortBased.fallbackSizeThreshold")
+      .internal()
+      .doc("Threshold, in bytes, for the accounted size of the ObjectHashAggregateExec hash map, " +
+        "whose aggregation buffers are JVM objects that the memory manager does not track. " +
+        s"Complements the entry-count threshold ${OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key}: " +
+        "the operator falls back to the same sort-based aggregation when the entry-count " +
+        "threshold is reached or, once the map holds at least two groups, when its accounted " +
+        "size reaches this threshold. The accounted size is a lower bound, counted as rows are " +
+        "aggregated: the grouping keys plus the values kept by collect_list and collect_set " +
+        "buffers (in any aggregation mode) and the buffers' slots. Other aggregates' buffers " +
+        "count 0, so an operator without collect_list or collect_set keeps only the entry-count " +
+        "threshold. Values of every type count, apart from these, which count 0: booleans, " +
+        "bytes and other boxed integral values (short, int, long and the types stored as them) " +
+        "from -128 to 127 (the JVM shares them), nulls, values nested more than 16 levels deep, " +
+        "and the unused capacity of the buffers. In Partial or Complete mode, the binary, " +
+        "numeric, decimal, date, timestamp, time, interval, variant and nanosecond timestamp " +
+        "values that collect_list or collect_set keeps also count 0 unless every part of the " +
+        "input expression that can produce them reads them from the input, which makes them new " +
+        "for each row: an input column, a field of one, a cast of one between numeric, string, " +
+        "binary, boolean, date and timestamp types, or struct(...), array(...) or map(...) of " +
+        "those. With any other part (a literal, a user-defined function, array_repeat, " +
+        "arithmetic or any other function), which can return one object for many rows or array " +
+        "slots, they count 0. A value the accounting fails to size counts 0, as does every " +
+        "later value of its aggregate in the task; the query is unaffected. Strings, " +
+        "geometry and geography values, the binary, double and float values that collect_set " +
+        "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +
+        "or PartialMerge mode, the values merged from partial buffers always count. The " +
+        "accounted size depends only on the input, not on timing. It excludes transient copies, " +
+        "so leave headroom: a merged partial buffer while it is deserialized, the serialized " +
+        "copy of the largest buffer when the fallback writes the map out, and the unused part " +
+        "of the last JVM heap region of a very large array. Query results don't depend on the " +
+        "threshold, apart from what order-sensitive aggregates already leave unspecified (the " +
+        "element order of collect_list and collect_set, first and last, floating-point " +
+        "rounding). A non-positive value (the default -1) disables the size threshold.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(-1)
+
   val USE_OBJECT_HASH_AGG = buildConf("spark.sql.execution.useObjectHashAggregateExec")
     .internal()
     .doc("Decides if we use ObjectHashAggregateExec when possible.")
@@ -10915,6 +10955,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION_TO_SPILL)
 
   def objectAggSortBasedFallbackThreshold: Int = getConf(OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD)
+
+  def objectAggSortBasedFallbackSizeThreshold: Long =
+    getConf(OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD)
 
   def variableSubstituteEnabled: Boolean = getConf(VARIABLE_SUBSTITUTE_ENABLED)
 
