@@ -32,13 +32,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   `withWatermark` requires of a struct column; state eviction now also reads that field instead
   of the second field of the struct. With stream-stream join state format 4 and a watermark on a
   struct whose `end` field is not its second field, rows kept in state before the upgrade no
-  longer match; restart such a query from a new checkpoint. Previously, the watermark and the expiry used the internal
-  layout of the window struct instead of its end, which reads as a time on 1970-01-01, so the
+  longer match; restart such a query from a new checkpoint. Previously, the watermark and the
+  expiry used the internal layout of the window struct instead of its end, which reads as a
+  meaningless time near 1970, so the
   watermark and the event time statistics in `StreamingQueryProgress` stayed near 1970: state was
   not evicted, append mode aggregations did not emit, and late rows were not dropped. With the
   `max` multiple watermark policy and another watermarked input, the window input's watermark now
-  counts, so the global watermark can move ahead by up to the window length, and more rows of the
-  other inputs can be dropped as late. For `dropDuplicatesWithinWatermark` on a window column
+  counts, so the global watermark can move ahead and more rows of the other inputs can be dropped
+  as late. The shift is at most the window length only when the inputs have the same delay and
+  latest event time. For `dropDuplicatesWithinWatermark` on a window column
   derived from a watermarked timestamp column, keys were removed at the end of each micro-batch,
   so duplicates in later micro-batches were emitted; they are now dropped. Existing queries use
   the end of the window after a restart: the first micro-batch after the restart computes the
@@ -52,6 +54,28 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   back, and the watermark then stops advancing: append mode aggregations stop emitting, event time
   timers stop firing, and `dropDuplicatesWithinWatermark` no longer drops duplicates across
   micro-batches.
+
+- Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as
+  one join. Earlier versions planned one join per union input for a left semi join, and, with
+  `spark.sql.optimizer.pushDownJoinThroughUnion.enabled`, for an inner or left outer join whose
+  right side is broadcast. Each of those joins keeps its own state, so the query could fail
+  with `CANNOT_LOAD_STATE_STORE` when the number of joins changed between micro-batches or
+  restarts, for example when an input had no data in a micro-batch.
+  - Watermarks: as for other stateful operators over a union, the union's columns carry the
+    watermark definition of the first union input only. So when the first input has a watermark,
+    the join drops late rows of every union input by the query's watermark, even rows of an input
+    without its own watermark. When the first input has no watermark, late rows are not dropped,
+    and unless the watermark of the other side is on a join key, the join evicts no state, even
+    for inputs that have a watermark. To bound the state, put an input that has a watermark
+    first in the union. A watermark on the union itself works only when no union input has one.
+  - Shuffles: union inputs that are already partitioned on the join keys, for example because
+    they were aggregated or deduplicated on those keys, are shuffled again with the other inputs.
+  - To keep one join per union input for a new query, set
+    `spark.sql.optimizer.canPushStatefulJoinThroughStreamingUnion` to `true` before starting it.
+  - Queries restarted from checkpoints written by earlier Spark versions keep their previous
+    behavior, including the cases above in which the number of joins can change, and
+    `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
+    the single join for such a query, start it from a new checkpoint location.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

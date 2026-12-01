@@ -455,7 +455,7 @@ jobs:
       packages: write
     steps:
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -857,7 +857,10 @@ jobs:
       run: |
         python3.12 ./dev/structured_logging_style.py
     - name: Java linter
-      run: ./dev/lint-java
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-java
     - name: Spark connect jvm client mima check
       run: ./dev/connect-jvm-client-mima-check
     # The callers that pass `jobs` without `lint-python`, e.g. scheduled builds, run these steps.
