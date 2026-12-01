@@ -20,12 +20,12 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{And, GreaterThan, GreaterThanOrEqual, If, Literal, Rand, ReplicateRows}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, GreaterThan, GreaterThanOrEqual, If, Literal, Rand, ReplicateRows}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DecimalType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DecimalType}
 
 class SetOperationSuite extends PlanTest {
   object Optimize extends RuleExecutor[LogicalPlan] {
@@ -233,6 +233,23 @@ class SetOperationSuite extends PlanTest {
         true, true))
     val optimized3 = Optimize.execute(unionQuery3)
     comparePlans(unionQuery3, optimized3, false)
+  }
+
+  test("SPARK-62469: set operations group inputs with the union's element nullability") {
+    val nonNullArray = ArrayType(DecimalType(5, 0), containsNull = false)
+    val nullableArray = nonNullArray.copy(containsNull = true)
+    val left = LocalRelation(AttributeReference("a", nonNullArray)())
+    val right = LocalRelation(AttributeReference("a", nullableArray)())
+    val rewritten = Seq(
+      RewriteExceptAll(Except(left, right, isAll = true)),
+      RewriteIntersectAll(Intersect(left, right, isAll = true)))
+    rewritten.foreach { plan =>
+      val groupingTypes = plan.collect { case a: Aggregate =>
+        a.groupingExpressions.map(_.dataType)
+      }
+      assert(groupingTypes == Seq(Seq(nullableArray)))
+      assert(plan.output.head.dataType == nonNullArray)
+    }
   }
 
   test("EXCEPT ALL rewrite") {
