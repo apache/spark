@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.CollationStrength.{Default, Explicit, Implicit, Indeterminate}
 import org.apache.spark.sql.catalyst.analysis.TypeCoercion.haveSameType
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.ListAgg
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -86,10 +87,24 @@ object CollationTypeCoercion extends SQLConfHelper {
           getMap
       }
 
+    case listAgg: ListAgg =>
+      // The delimiter must match the value's collation, not that of ORDER BY expressions.
+      val inputs = collateToSingleType(listAgg, Seq(listAgg.child, listAgg.delimiter))
+      listAgg.withNewChildren(inputs ++ listAgg.orderExpressions)
+
+    case contains: MapContainsKey =>
+      contains.withNewChildren(Seq(contains.left,
+        collateMapKeyLiteral(contains.left.dataType, contains.right)))
+
+    case elementAt: ElementAt =>
+      elementAt.withNewChildren(Seq(elementAt.left,
+        collateMapKeyLiteral(elementAt.left.dataType, elementAt.right)))
+
     case otherExpr @ (_: In | _: InSubquery | _: CreateArray | _: ArrayJoin | _: Concat |
         _: Greatest | _: Least | _: Coalesce | _: ArrayContains | _: ArrayExcept | _: ConcatWs |
         _: Mask | _: StringReplace | _: StringTranslate | _: StringTrim | _: StringTrimLeft |
-        _: StringTrimRight | _: ArrayAppend | _: ArrayIntersect | _: ArrayPosition |
+        _: StringTrimRight | _: ArrayAppend | _: ArrayPrepend | _: ArrayInsert | _: MapConcat |
+        _: ArrayIntersect | _: ArrayPosition |
         _: ArrayRemove | _: ArrayUnion | _: ArraysOverlap | _: Contains | _: EndsWith |
         _: EqualNullSafe | _: EqualTo | _: FindInSet | _: GreaterThan | _: GreaterThanOrEqual |
         _: LessThan | _: LessThanOrEqual | _: StartsWith | _: StringInstr | _: ToNumber |
@@ -100,6 +115,15 @@ object CollationTypeCoercion extends SQLConfHelper {
       otherExpr.withNewChildren(newChildren)
 
     case other => other
+  }
+
+  private def collateMapKeyLiteral(mapType: DataType, key: Expression): Expression = {
+    (mapType, key) match {
+      case (MapType(keyType: StringType, _, _), lit @ Literal(_, _: StringType))
+          if lit.dataType != keyType =>
+        Cast(lit, keyType, timeZoneId = Some(conf.sessionLocalTimeZone))
+      case _ => key
+    }
   }
 
   /**
