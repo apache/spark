@@ -1792,7 +1792,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val condition = And(first, And(second, third))
 
     val pushedPlan = withSQLConf(
-        SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER.key -> preserveOrder.toString) {
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
       V2ScanRelationPushDown(Filter(condition, source))
     }
 
@@ -1985,7 +1985,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       val plan = Project(Seq(id, Alias(extracted, "a")()), Filter(condition, source))
 
       val pushedPlan = withSQLConf(
-          SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER.key -> preserveOrder.toString) {
+          SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
         V2ScanRelationPushDown(plan)
       }
       val conditions = filterConditions(pushedPlan)
@@ -2014,7 +2014,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       Seq(false, true)) { preserveOrder =>
     withSQLConf(
         SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
-        SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER.key -> preserveOrder.toString) {
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
       val schema = new StructType().add("id", LongType).add("v", VariantType)
       val source = DataSourceV2Relation.create(
         new VariantPushdownTable(schema, Literal.TrueLiteral), None, None)
@@ -2042,7 +2042,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val originalCondition = And(first, And(second, IsNotNull(value)))
     val holder = holderWithOriginalCondition(source, originalCondition)
     val rewritten = And(first, GreaterThan(value, Literal(3)))
-    val result = withSQLConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER.key -> "true") {
+    val result = withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "true") {
       V2ScanRelationPushDown.pruneColumns(Filter(rewritten, holder))
     }
     assert(filterConditions(result) == Seq(rewritten))
@@ -2065,7 +2065,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val current = (Seq(deterministic) ++ currentCalls).reduceLeft(And)
     // Model another rule changing residuals between filter pushdown and column pruning.
     val changed = Filter(current, holder)
-    val result = withSQLConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER.key -> "true") {
+    val result = withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "true") {
       V2ScanRelationPushDown.pruneColumns(changed)
     }
     val conditions = filterConditions(result)
@@ -2284,7 +2284,7 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
   private def pushDown(
       plan: LogicalPlan,
       preserveOrder: Boolean = true): (Seq[Expression], DataSourceV2ScanRelation) = {
-    withSQLConf(SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER.key -> preserveOrder.toString) {
+    withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
       val pushedPlan = V2ScanRelationPushDown(plan)
       (filterConditions(pushedPlan), findScan(pushedPlan))
     }

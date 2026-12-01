@@ -564,7 +564,7 @@ class DataSourceV2EnhancedPartitionFilterSuite
   gridTest("all eight pushdown cases: post-scan Filter order")(Seq(false, true)) { preserveOrder =>
     // ConstantPropagation moves equalities first before scan pushdown; isolate pushdown's ordering.
     withSQLConf(
-        SQLConf.PRESERVE_DATA_SOURCE_V2_FILTER_ORDER.key -> preserveOrder.toString,
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString,
         SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantPropagation.ruleName) {
       // Cases 1, 3, 6, 7 end in post-scan (accept-partition-predicates=false).
       withTable(partFilterTableName) {

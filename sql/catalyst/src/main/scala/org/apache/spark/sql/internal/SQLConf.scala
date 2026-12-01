@@ -2065,7 +2065,7 @@ object SQLConf {
         "seconds for 200 conjuncts. A predicate fully pushed down " +
         "to a DSv2 data source is still evaluated by the source before the residual predicates. " +
         "The post-scan order is controlled by " +
-        "spark.sql.optimizer.preserveDataSourceV2FilterOrder.enabled. In contrast, " +
+        "spark.sql.optimizer.preserveQueryFilterOrder.enabled. In contrast, " +
         "after the scan of a DSv1 source, a pushed predicate that the source does not handle " +
         "is evaluated after the ones that cannot be pushed down. When false, with whole-stage " +
         "codegen, a check is evaluated just before the first conjunct that references its " +
@@ -3005,14 +3005,12 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val PRESERVE_DATA_SOURCE_V2_FILTER_ORDER =
-    buildConf("spark.sql.optimizer.preserveDataSourceV2FilterOrder.enabled")
-      .internal()
-      .doc("When true, restores the original order and AND grouping of residual filters after " +
-        "Data Source V2 pushdown, removing fully pushed conjuncts, when the remaining predicates " +
-        "match the saved condition. This can change errors and seeded random values. Also " +
-        "groups inferred statistics-adjustment predicates in a single filter. When false, " +
-        "uses the previous filter reconstruction, including translated-first residual ordering.")
+  val PRESERVE_QUERY_FILTER_ORDER =
+    buildConf("spark.sql.optimizer.preserveQueryFilterOrder.enabled")
+      .doc("When true, preserves the order and grouping of filters in the query when planning " +
+        "Data Source V2 scans, excluding filters fully evaluated by the data source. Other " +
+        "optimizer rules may still rewrite filters. When false, Spark uses the previous " +
+        "filter ordering and grouping.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
