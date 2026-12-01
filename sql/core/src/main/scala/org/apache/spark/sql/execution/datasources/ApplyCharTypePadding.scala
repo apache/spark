@@ -22,11 +22,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.sql.catalyst.analysis.ApplyCharTypePaddingHelper
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeMap, AttributeReference, Expression, NamedExpression, OuterReference, SubExprUtils, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Expression, NamedExpression, OuterReference, SubExprUtils, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan, OverwriteByExpression, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils}
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
@@ -71,7 +71,16 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     if (CharVarcharReadMode.fromConf(conf).isDefined) {
       // A DELETE that is not rewritten as a row-level operation does not read its table, so the
       // table is not padded, and the condition gets the padding instead, see padDeleteConditions.
+      // A query without commands reads its file sources through the scan, which normalizes the
+      // values it returns. A command keeps the projection, as its write and DML rules expect
+      // relations without raw types.
+      val scanOwned = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED) &&
+        !plan.containsPattern(COMMAND)
       val newPlan = plan.transformUpWithNewOutput({
+        case r: LogicalRelation if scanOwned && r.relation.isInstanceOf[HadoopFsRelation] &&
+            CharVarcharReadNormalization.fromOutput(
+              CharVarcharReadMode.fromConf(conf).get, r.output).isDefined =>
+          scanOwnedRead(r, CharVarcharReadMode.fromConf(conf).get)
         case r: LogicalRelation =>
           ApplyCharTypePaddingHelper.readSidePadding(r, () =>
             r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
@@ -96,6 +105,21 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     } else {
       ApplyCharTypePaddingHelper.paddingForStringComparison(
         plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+    }
+  }
+
+  // The scan keeps the raw types and the read mode on its output, and normalizes the values it
+  // returns, so the relation needs no projection. Only a relation whose scan can normalize a
+  // column is handled here; the others keep the projection of readSidePadding.
+  private def scanOwnedRead(
+      relation: LogicalRelation,
+      mode: CharVarcharReadMode): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
+    val stamped = relation.output.map(CharVarcharUtils.stampReadMode(_, mode))
+    if (stamped == relation.output) {
+      relation -> Nil
+    } else {
+      val newRelation = relation.copy(output = stamped)
+      newRelation -> relation.output.zip(newRelation.output)
     }
   }
 

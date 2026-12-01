@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PLAN_EXPRESSION, SCALAR_SUBQUERY}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
@@ -199,8 +200,14 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       //  - filters that need to be evaluated again after the scan
       val filterSet = ExpressionSet(filters)
 
+      // A scan that normalizes a CHAR/VARCHAR column returns the normalized value, which a
+      // filter on the column must compare. The reader only sees the raw value, so such a filter
+      // stays above the scan and is not used for partition pruning, buckets, or pushdown.
+      val normalizedOutput =
+        AttributeSet(CharVarcharReadNormalization.normalizedAttributes(l.output))
+      val pushableFilters = filters.filterNot(_.references.exists(normalizedOutput.contains))
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
-        filters.filter(_.deterministic), l.output)
+        pushableFilters.filter(_.deterministic), l.output)
 
       val partitionColumns =
         l.resolve(
@@ -389,7 +396,10 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
           table.map(_.identifier),
           markedForSingleTaskExecution =
             l.getTagValue(MarkSingleTaskExecution.markTag).getOrElse(false),
-          storageFilters = storageFilters)
+          storageFilters = storageFilters,
+          normalization = CharVarcharReadNormalization.readModeOf(l.output).flatMap { mode =>
+            CharVarcharReadNormalization.fromScanOutput(mode, outputAttributes, l.output)
+          })
 
       // extra Project node: wrap flat metadata columns to a metadata struct
       val withMetadataProjections = metadataStructOpt.map { metadataStruct =>

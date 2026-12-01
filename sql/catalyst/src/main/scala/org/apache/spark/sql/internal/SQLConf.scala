@@ -8858,6 +8858,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
+    buildConf("spark.sql.charVarchar.readSideInScan.enabled")
+      .internal()
+      .doc("When true, a file source scan normalizes the CHAR and VARCHAR values it returns, " +
+        "instead of a projection above the scan. The read-side CHAR padding or checks apply " +
+        "as they do with the projection.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS =
     buildConf("spark.sql.legacy.readFileSourceTableCacheIgnoreOptions")
       .internal()

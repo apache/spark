@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap}
+import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution
@@ -756,7 +756,9 @@ case class FileSourceScanExec(
     override val tableIdentifier: Option[TableIdentifier],
     override val disableBucketedScan: Boolean = false,
     override val markedForSingleTaskExecution: Boolean = false,
-    override val storageFilters: Seq[Expression] = Nil)
+    override val storageFilters: Seq[Expression] = Nil,
+    // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
+    val normalization: Option[CharVarcharReadNormalization] = None)
   extends FileSourceScanLike {
 
   // Note that some vals referring the file-based relation are lazy intentionally
@@ -772,7 +774,8 @@ case class FileSourceScanExec(
       // Only output columnar if there is WSCG to read it.
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
-      val decision = requiredWholeStageCodegenSettings &&
+      // The normalization works on rows, so a scan that normalizes returns rows.
+      val decision = requiredWholeStageCodegenSettings && normalization.isEmpty &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
       decision
@@ -823,8 +826,18 @@ case class FileSourceScanExec(
     } else {
       createReadRDD(readFile, dynamicallySelectedPartitions)
     }
+    // The normalization is applied per partition, as its projection is not thread-safe.
+    val normalizedRDD: RDD[InternalRow] = normalization match {
+      case Some(norm) =>
+        readRDD.mapPartitionsWithIndexInternal { (index, iter) =>
+          val projection = norm.rowProjection(output)
+          projection.initialize(index)
+          iter.map(row => projection(row).copy(): InternalRow)
+        }
+      case None => readRDD
+    }
     sendDriverMetrics()
-    readRDD
+    normalizedRDD
   }
 
   // The storage filters with their scalar subqueries materialized, bound to `requiredSchema`.
@@ -1043,7 +1056,8 @@ case class FileSourceScanExec(
       None,
       disableBucketedScan,
       markedForSingleTaskExecution,
-      QueryPlan.normalizePredicates(storageFilters, output))
+      QueryPlan.normalizePredicates(storageFilters, output),
+      normalization)
   }
 
   override def getStream: Option[SparkDataStream] = stream

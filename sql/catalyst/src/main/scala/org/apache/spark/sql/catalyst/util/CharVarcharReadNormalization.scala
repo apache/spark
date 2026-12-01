@@ -174,6 +174,40 @@ private[sql] object CharVarcharReadNormalization {
     }
   }
 
+  /**
+   * The normalization of a scan whose output was stamped with a read mode by
+   * ApplyCharTypePadding, or None if it was not stamped or needs no normalization.
+   */
+  def fromStampedOutput(output: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    readModeOf(output).flatMap(fromOutput(_, output))
+  }
+
+  /**
+   * The normalization of a file scan with output attributes `scanOutput`, given the stamped
+   * `relationOutput` of its relation. The scan's attributes take their metadata from the file
+   * schema, which may lack the raw types that the relation output carries, so the raw types come
+   * from the relation attribute with the same exprId.
+   */
+  def fromScanOutput(
+      mode: CharVarcharReadMode,
+      scanOutput: Seq[Attribute],
+      relationOutput: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    val relationAttrs = relationOutput.map(attr => attr.exprId -> attr).toMap
+    fromOutput(mode, scanOutput.map { attr =>
+      relationAttrs.get(attr.exprId).fold(attr)(src => attr.withMetadata(src.metadata))
+    })
+  }
+
+  /** The read mode that ApplyCharTypePadding stamped on `output`, if any. */
+  def readModeOf(output: Seq[Attribute]): Option[CharVarcharReadMode] = {
+    output.flatMap(attr => CharVarcharUtils.getReadMode(attr.metadata)).headOption
+  }
+
+  /** The output attributes that the scan of a stamped `output` normalizes. */
+  def normalizedAttributes(output: Seq[Attribute]): Seq[Attribute] = {
+    fromStampedOutput(output).map(_.columns.map(column => output(column.ordinal))).getOrElse(Nil)
+  }
+
   // The padding applies to CHAR only, and the checks to CHAR and VARCHAR, wherever they are nested
   // in structs, arrays and maps, as CharVarcharUtils.addPaddingForScan applies them.
   private def needsNormalization(rawType: DataType, mode: CharVarcharReadMode): Boolean = {

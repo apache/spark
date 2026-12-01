@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.util
 
 import scala.collection.mutable
 
+import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
@@ -34,6 +35,34 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   // visible for testing
   private[sql] val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY = "__CHAR_VARCHAR_TYPE_STRING"
+
+  // The read-side normalization mode of an attribute of a relation whose file scan normalizes
+  // its output. ApplyCharTypePadding stamps it at analysis, and the scan reads it back.
+  private[sql] val CHAR_VARCHAR_READ_MODE_METADATA_KEY = "__CHAR_VARCHAR_READ_MODE"
+
+  private[sql] def stampReadMode(
+      attr: AttributeReference,
+      mode: CharVarcharReadMode): AttributeReference = {
+    val name = mode match {
+      case CharVarcharReadMode.Padding => "padding"
+      case CharVarcharReadMode.Check => "check"
+    }
+    val metadata = new MetadataBuilder().withMetadata(attr.metadata)
+      .putString(CHAR_VARCHAR_READ_MODE_METADATA_KEY, name).build()
+    attr.withMetadata(metadata)
+  }
+
+  private[sql] def getReadMode(metadata: Metadata): Option[CharVarcharReadMode] = {
+    if (metadata.contains(CHAR_VARCHAR_READ_MODE_METADATA_KEY)) {
+      metadata.getString(CHAR_VARCHAR_READ_MODE_METADATA_KEY) match {
+        case "padding" => Some(CharVarcharReadMode.Padding)
+        case "check" => Some(CharVarcharReadMode.Check)
+        case other => throw SparkException.internalError(s"Unknown read mode: $other")
+      }
+    } else {
+      None
+    }
+  }
 
   /** JVM method name used by [[addPaddingForScan]] when read-side CHAR padding is on. */
   private[sql] val READ_SIDE_PADDING = "readSidePadding"
