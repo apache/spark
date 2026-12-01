@@ -67,9 +67,9 @@ case class BatchScanExec(
   private def scanOutput: Seq[AttributeReference] =
     if (appendsCheckedColumn) output.init else output
 
-  // What this node plans from `scan`, see [[PlannedScan]]. `makeCopy` and `clone` hand it over to a
-  // copy over the same `Scan`. Any other new node plans its own, including one the case-class
-  // `copy` makes.
+  // What this node plans from `scan`, see [[PlannedScan]]. `makeCopy`, `clone` and
+  // `doCanonicalize` hand it over to a copy over the same `Scan`. Any other new node plans its
+  // own, including one the case-class `copy` makes.
   @transient private var plannedScan: PlannedScan =
     if (scan == null) null else new PlannedScan(scan)
 
@@ -155,7 +155,7 @@ case class BatchScanExec(
   // `TreeNode.clone` does not go through `makeCopy`.
   override def clone(): SparkPlan = sharePlanning(super.clone())
 
-  private def sharePlanning(node: SparkPlan): SparkPlan = {
+  private def sharePlanning[T <: SparkPlan](node: T): T = {
     node match {
       case c: BatchScanExec if c.scan eq scan => c.plannedScan = plannedScan
       case _ =>
@@ -164,7 +164,7 @@ case class BatchScanExec(
   }
 
   override def doCanonicalize(): BatchScanExec = {
-    this.copy(
+    sharePlanning(this.copy(
       output = output.map(QueryPlan.normalizeExpressions(_, output)),
       runtimeFilters = QueryPlan.normalizePredicates(
         runtimeFilters.filterNot(_ == DynamicPruningExpression(Literal.TrueLiteral)),
@@ -173,7 +173,7 @@ case class BatchScanExec(
         _.map(QueryPlan.normalizeExpressions(_, output))),
       // Storage filters change what the scan returns, so a scan carrying one must not be reused for
       // a plain scan of the same table.
-      storageFilters = QueryPlan.normalizePredicates(storageFilters, output))
+      storageFilters = QueryPlan.normalizePredicates(storageFilters, output)))
   }
 
   override def simpleString(maxFields: Int): String = {
@@ -207,15 +207,16 @@ case class BatchScanExec(
 
 /**
  * A `Scan`, with the `Batch` and the input partitions a [[BatchScanExec]] plans from it once, when
- * a node first asks for them. The node hands it over to the copies `makeCopy` and `clone` make of
- * it, so they read the partitions the first node planned, with a reader factory from the `Batch`
- * that planned them. The partitions have to be the planned ones, because the `Scan` can be shared
- * with another node whose runtime filter prunes it first, e.g. the build side of a DPP subquery
+ * a node first asks for them. The node hands it over to the copies `makeCopy`, `clone` and
+ * `doCanonicalize` make of it, so they read the partitions and `Batch` the first node planned,
+ * with a reader factory from that `Batch`. The partitions have to be the planned ones, because
+ * the `Scan` can be shared with another node whose runtime filter prunes it first, e.g. the build
+ * side of a DPP subquery
  * (SPARK-60752). A runtime filter replans them, through `planInputPartitionsWithRuntimeFilters` or
  * from a new `Batch` after a pushed `filter`, but keeps the planned `Batch`'s reader factory.
  *
  * A rule that rebuilds a node over the same `Scan` keeps the planned partitions through
- * `makeCopy`, e.g. with `transformExpressions`. The case-class `copy` plans them again.
+ * `makeCopy`, e.g. with `transformExpressions`. A direct case-class `copy` plans them again.
  */
 private[v2] final class PlannedScan(val scan: Scan) {
   lazy val batch: Batch = scan.toBatch
