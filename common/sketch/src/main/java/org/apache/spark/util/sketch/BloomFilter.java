@@ -208,7 +208,8 @@ public abstract class BloomFilter {
 
   /**
    * Reads in a {@link BloomFilter} from an input stream. It is the caller's responsibility to close
-   * the stream. It reads no further than the filter, so the caller can read on after it.
+   * the stream. When it returns, it has read no further than the filter, so the caller can read on
+   * after it. When it fails, it may have read part of the filter.
    */
   public static BloomFilter readFrom(InputStream in) throws IOException {
     // Peek at the version number, and push it back for the version's reader. Unlike a buffered

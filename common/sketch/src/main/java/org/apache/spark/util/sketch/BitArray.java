@@ -109,6 +109,10 @@ final class BitArray {
 
   static BitArray readFrom(DataInputStream in) throws IOException {
     int numWords = in.readInt();
+    // A bit array has one word at least.
+    if (numWords <= 0) {
+      throw new IOException("Invalid number of words in a bit array: " + numWords);
+    }
     long[] data = new long[numWords];
     // In chunks, since each read can cost much, as with a GZIPInputStream. The words end the
     // filter, so this reads no further than the filter.
