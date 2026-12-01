@@ -34,7 +34,7 @@ from pyspark.errors import (
     PythonException,
 )
 from pyspark.logger import PySparkLogger
-from pyspark.sql import Column, Row, SparkSession
+from pyspark.sql import Column, Row, SparkSession, functions
 from pyspark.sql.functions import assert_true, col, lit, rand, udf
 from pyspark.sql.types import (
     ArrayType,
@@ -76,6 +76,17 @@ from pyspark.util import PythonEvalType, is_remote_only
 
 
 class BaseUDFTestsMixin:
+    def test_udf_with_scalar_subquery_argument(self):
+        for use_evaluator in ("true", "false"):
+            with self.sql_conf({"spark.sql.execution.usePartitionEvaluator": use_evaluator}):
+                data = self.spark.range(3)
+                plus_one = udf(lambda x: x + 1, LongType(), useArrow=False)
+                add = udf(lambda x, y: x + y, LongType(), useArrow=False)
+                subquery = data.select(functions.max(plus_one("id"))).scalar()
+                result = data.select(add("id", subquery).alias("value"))
+                expected = [Row(value=i) for i in range(3, 6)]
+                self.assertEqual(result.orderBy("value").collect(), expected)
+
     def test_udf_with_callable(self):
         data = self.spark.createDataFrame([(i, i**2) for i in range(10)], ["number", "squared"])
 
