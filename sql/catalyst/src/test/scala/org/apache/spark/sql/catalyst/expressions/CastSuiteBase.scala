@@ -3353,9 +3353,15 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val accepted = Seq(
       new StructType().add("f", FileType()),
       ArrayType(FileType()),
-      MapType(StringType, FileType()),
-      new StructType().add("s", new StructType().add("a", IntegerType), nullable = false))
+      MapType(StringType, FileType()))
     accepted.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isSuccess, s"VARIANT -> $to: $result")
+    }
+    // Only a FILE slot falls under this rule. Any other non-nullable slot is rejected by default
+    // for the same reason (SPARK-61831), so check it with the legacy conf that allows it.
+    withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> "true") {
+      val to = new StructType().add("s", new StructType().add("a", IntegerType), nullable = false)
       val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
       assert(result.isSuccess, s"VARIANT -> $to: $result")
     }

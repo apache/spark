@@ -1792,6 +1792,8 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
               "STRUCT<user_id: BIGINT, c: STRUCT<x: INT NOT NULL>>",
               "ARRAY<STRUCT<user_id: BIGINT NOT NULL>>",
               "MAP<STRING, STRUCT<user_id: BIGINT NOT NULL>>",
+              // A nullable FILE field is a valid target, so the other field selects this error.
+              "STRUCT<f: FILE, user_id: BIGINT NOT NULL>",
               // A missing key leaves even a VARIANT field NULL.
               "STRUCT<user_id: VARIANT NOT NULL>").foreach { t =>
               assertRejected(sql(s"SELECT $castFn(payload AS $t) FROM events"))
