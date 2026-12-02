@@ -2268,7 +2268,7 @@ object SQLConf {
         "rows instead, which costs one extra read of the key columns. If the row ranges alone " +
         "still pass the limit, it reads the row group with no filter applied at all. That is " +
         "correct and pays the same extra read, so it is slower than not pushing the filter.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "must be positive")
@@ -2302,7 +2302,7 @@ object SQLConf {
         "row group at a time, up to " +
         s"${PARQUET_STORAGE_FILTER_PUSHDOWN_MAX_SPLICED_ROW_GROUP_BYTES.key}. Like the reader's " +
         "own column vectors, they are not tracked by Spark's memory manager.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
