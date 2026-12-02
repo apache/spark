@@ -3154,8 +3154,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // final plan outputs. Streaming aggregates keep the previous behavior, with conjuncts pushed
   // below them unnormalized: rules can still replace them with a Project of the raw keys (see
   // NormalizeFloatingNumbers.readsNormalizedKeys), and keeping a conjunct above one could separate
-  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator. The CTE
-  // rule PushdownPredicatesAndPruneColumnsForCTEDef uses this too, to find the filters it pushed.
+  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
   private[optimizer] def pushBelowAggregate(
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {
