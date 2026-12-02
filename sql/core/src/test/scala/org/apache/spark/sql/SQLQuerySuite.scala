@@ -3379,6 +3379,28 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-60418: subexpression elimination respects IN short-circuit") {
+    // `IN` evaluates the list elements until one matches, so an element past the match is never
+    // evaluated. `1 / id` is repeated inside such an element, so it is a common subexpression
+    // that only that element needs. For id = 0 the first element matches, so `1 / id` should
+    // never be computed; recursing into every child of the `IN` hoisted it out of the list and
+    // raised [DIVIDE_BY_ZERO]. The second query is the shape the JIRA reported, where two `IN`s
+    // share the element, so the element is common while neither `IN` is. ANSI mode is pinned on
+    // because that is what turns the extra evaluation into a failure: with it off the division
+    // returns null and both answers hold either way.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
+      val inQuery = "select id in (id, 1 / id + 1 / id) from range(0, 1, 1, 1)"
+      checkAnswer(sql(inQuery), Row(true))
+
+      val sharedQuery = "select id in (id, 1 / id), id in (id, 1 / id, 7) " +
+        "from range(0, 1, 1, 1)"
+      checkAnswer(sql(sharedQuery), Row(true, true))
+    }
+  }
+
   test("SPARK-29213: FilterExec should not throw NPE") {
     // Under ANSI mode, casting string '' as numeric will cause runtime error
     if (!conf.ansiEnabled) {
@@ -5398,6 +5420,27 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       checkAnswer(
         sql("SELECT * FROM (SELECT id FROM range(3) OFFSET 0) ORDER BY id"),
         Seq(Row(0), Row(1), Row(2)))
+    }
+  }
+
+  test("SPARK-62092: a limit pushed into an outer join keeps the top rows of ORDER BY LIMIT") {
+    // sorted_t has four files of 250 values each, in descending order, so no file starts with 0
+    // to 4. A local limit in place of LIMIT 5 would keep the first rows of each file.
+    withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTable("sorted_t", "join_r") {
+        sql("CREATE TABLE sorted_t USING parquet AS SELECT id AS a FROM range(999, -1, -1, 4)")
+        sql("CREATE TABLE join_r USING parquet AS SELECT id AS b FROM range(0, 1000, 1, 4)")
+        val top5 = "(SELECT a FROM sorted_t ORDER BY a LIMIT 5)"
+        Seq(
+          s"SELECT l.a FROM $top5 l LEFT JOIN join_r r ON l.a = r.b LIMIT 3",
+          s"SELECT l.a FROM join_r r RIGHT JOIN $top5 l ON l.a = r.b LIMIT 3").foreach { query =>
+          val rows = sql(query).collect().map(_.getLong(0))
+          assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
+        }
+      }
     }
   }
 }

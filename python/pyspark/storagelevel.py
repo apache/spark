@@ -17,7 +17,7 @@
 
 __all__ = ["StorageLevel"]
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Dict, Tuple
 
 
 class StorageLevel:
@@ -55,6 +55,57 @@ class StorageLevel:
         self.deserialized = deserialized
         self.replication = replication
 
+    @staticmethod
+    def fromString(name: str) -> "StorageLevel":
+        """
+        Create a storage level from its Scala name, including ``NONE``.
+
+        .. versionadded:: 4.5.0
+
+        Parameters
+        ----------
+        name : str
+            Case-sensitive storage level name accepted by Scala's ``StorageLevel.fromString``.
+
+        Returns
+        -------
+        :class:`StorageLevel`
+            Storage level with the corresponding memory, disk, serialization, and replication flags.
+
+        Notes
+        -----
+        As in Scala, ``MEMORY_ONLY``, ``MEMORY_ONLY_2``, ``MEMORY_AND_DISK`` and
+        ``MEMORY_AND_DISK_2`` use deserialized storage, so they differ from the Python constants
+        of the same name. For example, ``MEMORY_AND_DISK`` corresponds to
+        :attr:`StorageLevel.MEMORY_AND_DISK_DESER`, while ``MEMORY_AND_DISK_SER`` corresponds to
+        :attr:`StorageLevel.MEMORY_AND_DISK`.
+
+        Each call returns a new instance. Changing it does not affect predefined storage levels
+        or instances returned by other calls.
+
+        Examples
+        --------
+        >>> StorageLevel.fromString("DISK_ONLY") == StorageLevel.DISK_ONLY
+        True
+        >>> StorageLevel.fromString("MEMORY_AND_DISK") == StorageLevel.MEMORY_AND_DISK_DESER
+        True
+        >>> StorageLevel.fromString("NONE") == StorageLevel.NONE
+        True
+        """
+        from pyspark.errors import PySparkValueError
+
+        try:
+            flags = _STORAGE_LEVEL_FLAGS[name]
+        except KeyError:
+            raise PySparkValueError(
+                errorClass="VALUE_NOT_ALLOWED",
+                messageParameters={
+                    "arg_name": "name",
+                    "allowed_values": str(list(_STORAGE_LEVEL_FLAGS)),
+                },
+            ) from None
+        return StorageLevel(*flags)
+
     def __repr__(self) -> str:
         return "StorageLevel(%s, %s, %s, %s, %s)" % (
             self.useDisk,
@@ -83,6 +134,11 @@ class StorageLevel:
             and self.replication == other.replication
         )
 
+    def __hash__(self) -> int:
+        return hash(
+            (self.useDisk, self.useMemory, self.useOffHeap, self.deserialized, self.replication)
+        )
+
 
 StorageLevel.NONE = StorageLevel(False, False, False, False)
 StorageLevel.DISK_ONLY = StorageLevel(True, False, False, False)
@@ -94,3 +150,32 @@ StorageLevel.MEMORY_AND_DISK = StorageLevel(True, True, False, False)
 StorageLevel.MEMORY_AND_DISK_2 = StorageLevel(True, True, False, False, 2)
 StorageLevel.OFF_HEAP = StorageLevel(True, True, True, False, 1)
 StorageLevel.MEMORY_AND_DISK_DESER = StorageLevel(True, True, False, True)
+
+
+_STORAGE_LEVEL_FLAGS: Dict[str, Tuple[bool, bool, bool, bool, int]] = {
+    "NONE": (False, False, False, False, 1),
+    "DISK_ONLY": (True, False, False, False, 1),
+    "DISK_ONLY_2": (True, False, False, False, 2),
+    "DISK_ONLY_3": (True, False, False, False, 3),
+    "MEMORY_ONLY": (False, True, False, True, 1),
+    "MEMORY_ONLY_2": (False, True, False, True, 2),
+    "MEMORY_ONLY_SER": (False, True, False, False, 1),
+    "MEMORY_ONLY_SER_2": (False, True, False, False, 2),
+    "MEMORY_AND_DISK": (True, True, False, True, 1),
+    "MEMORY_AND_DISK_2": (True, True, False, True, 2),
+    "MEMORY_AND_DISK_SER": (True, True, False, False, 1),
+    "MEMORY_AND_DISK_SER_2": (True, True, False, False, 2),
+    "OFF_HEAP": (True, True, True, False, 1),
+}
+
+
+def _test() -> None:
+    import doctest
+    import sys
+
+    failures, _ = doctest.testmod()
+    sys.exit(-1 if failures else 0)
+
+
+if __name__ == "__main__":
+    _test()

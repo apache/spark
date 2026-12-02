@@ -72,7 +72,6 @@ ignored_file_patterns = (
     "/.github/workflows/build_python_pypy3.10.yml",
     "/.github/workflows/build_rockdb_as_ui_backend.yml",
     "/.github/workflows/build_scala213.yml",
-    "/.github/workflows/build_sparkr_window.yml",
     "/.github/workflows/build_uds.yml",
     "/.github/workflows/maven_test.yml",
     "/.github/workflows/python_hosted_runner_test.yml",
@@ -98,17 +97,11 @@ ignored_file_patterns = (
     "/dev/check_pyspark_custom_errors.py",
     "/dev/check-license",
     "/dev/check-protos.py",
-    "/dev/checkstyle-suppressions.xml",
-    "/dev/checkstyle.xml",
     "/dev/connect-jvm-client-mima-check",
-    "/dev/java-file-header",
-    "/dev/lint-java",
     "/dev/lint-python",
-    "/dev/lint-r*",
     "/dev/lint-scala",
     "/dev/mima",
     "/dev/reformat-python",
-    "/dev/sbt-checkstyle",
     "/dev/scalafmt",
     "/dev/scalastyle",
     "/dev/structured_logging_style.py",
@@ -137,7 +130,6 @@ ignored_file_patterns = (
     "/bin/beeline*",
     "/bin/spark-connect-shell",
     "/bin/spark-pipelines",
-    "/bin/sparkR*",
     # Default config templates. Some CI jobs copy log4j2.properties.template
     # only to reduce log noise; they do not test these templates.
     "/conf/",
@@ -245,7 +237,6 @@ class Module(object):
         shell_script_test_goals: Sequence[ShellScriptTestGoal] = (),
         excluded_python_implementations=(),
         test_tags=(),
-        should_run_r_tests=False,
     ):
         """
         Define a new module.
@@ -270,7 +261,6 @@ class Module(object):
             strings returned by Python's `platform.python_implementation()`.
         :param test_tags A set of tags that will be excluded when running unit tests if the module
             is not explicitly changed.
-        :param should_run_r_tests: If true, changes in this module will trigger all R tests.
         """
         if any(module.name == name for module in all_modules):
             raise ValueError(f"module name {name!r} is already in use")
@@ -292,7 +282,6 @@ class Module(object):
         self.shell_script_test_goals = shell_script_test_goals
         self.excluded_python_implementations = excluded_python_implementations
         self.test_tags = test_tags
-        self.should_run_r_tests = should_run_r_tests
 
         self.dependent_modules = set()
         for dep in dependencies:
@@ -758,6 +747,7 @@ pyspark_core = Module(
         "pyspark.serializers",
         "pyspark.profiler",
         "pyspark.shuffle",
+        "pyspark.storagelevel",
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
@@ -778,6 +768,7 @@ pyspark_core = Module(
         "pyspark.tests.test_shuffle",
         "pyspark.tests.test_spark_message_receiver",
         "pyspark.tests.test_statcounter",
+        "pyspark.tests.test_storagelevel",
         "pyspark.tests.test_taskcontext",
         "pyspark.tests.test_util",
         "pyspark.tests.test_worker",
@@ -1916,17 +1907,6 @@ pyspark_pipelines = Module(
     ],
 )
 
-sparkr = Module(
-    name="sparkr",
-    dependencies=[hive, mllib],
-    source_file_regexes=[
-        "R/",
-        "dev/spark-test-image/sparkr/",
-    ],
-    should_run_r_tests=True,
-)
-
-
 docs = Module(
     name="docs",
     dependencies=[],
@@ -1954,6 +1934,8 @@ build = Module(
     source_file_regexes=[
         ".*pom.xml",
         "dev/test-dependencies.sh",
+        # A new sbt version affects every test.
+        r"project/build\.properties$",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )
@@ -1977,6 +1959,29 @@ lint_js = Module(
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-js")],
+)
+
+lint_java = Module(
+    name="lint-java",
+    dependencies=[],
+    source_file_regexes=[
+        # This rule is broader than what the linter checks so that a `.java` path in any other
+        # directory still selects a module instead of being unclaimed.
+        r".*\.java$",
+        # `dev/lint-java` runs Maven `checkstyle:check`, whose default resource includes also feed
+        # each module's resource `.properties` files to `dev/checkstyle.xml`. This rule is broader
+        # than that, so that we don't have to track which directories checkstyle reads.
+        r".*\.properties$",
+        r"dev/checkstyle\.xml$",
+        r"dev/checkstyle-suppressions\.xml$",
+        r"dev/java-file-header$",
+        r"dev/lint-java$",
+        # Only the root pom.xml drives this linter's behavior.
+        r"pom\.xml$",
+        # The image `dev/lint-java` runs in, which `build/mvn` needs `curl` or `wget` in.
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-java")],
 )
 
 yarn = Module(
@@ -2048,7 +2053,6 @@ root = Module(
     shell_script_test_goals=list(
         itertools.chain.from_iterable(m.shell_script_test_goals for m in all_modules)
     ),
-    should_run_r_tests=True,
 )
 
 
