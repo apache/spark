@@ -28,7 +28,7 @@ import org.apache.spark._
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.TEST_USE_COMPRESSED_OOPS_KEY
 import org.apache.spark.memory.{MemoryMode, UnifiedMemoryManager}
-import org.apache.spark.serializer.{KryoSerializer, SerializerManager}
+import org.apache.spark.serializer.{JavaSerializer, KryoSerializer, SerializerManager}
 import org.apache.spark.storage.memory.{BlockEvictionHandler, MemoryStore, PartiallySerializedBlock, PartiallyUnrolledIterator}
 import org.apache.spark.util._
 import org.apache.spark.util.io.ChunkedByteBuffer
@@ -86,8 +86,11 @@ class MemoryStoreSuite
     reinitializeSizeEstimator(originalArch, originalCompressedOops)
   }
 
-  def makeMemoryStore(maxMem: Long): (MemoryStore, BlockInfoManager) = {
-    val memManager = new UnifiedMemoryManager(conf, maxMem, maxMem / 2, 1)
+  def makeMemoryStore(
+      maxMem: Long,
+      testConf: SparkConf = conf,
+      manager: SerializerManager = serializerManager): (MemoryStore, BlockInfoManager) = {
+    val memManager = new UnifiedMemoryManager(testConf, maxMem, maxMem / 2, 1)
     val blockInfoManager = new BlockInfoManager
     var memoryStore: MemoryStore = null
     val blockEvictionHandler = new BlockEvictionHandler {
@@ -99,7 +102,8 @@ class MemoryStoreSuite
       }
     }
     memoryStore =
-      new MemoryStore(conf, blockInfoManager, serializerManager, memManager, blockEvictionHandler)
+      new MemoryStore(
+        testConf, blockInfoManager, manager, memManager, blockEvictionHandler)
     memManager.setMemoryStore(memoryStore)
     (memoryStore, blockInfoManager)
   }
@@ -144,6 +148,34 @@ class MemoryStoreSuite
     assert(memoryStore.currentUnrollMemoryForThisTask === 4000)
     memoryStore.releaseUnrollMemoryForThisTask(MemoryMode.ON_HEAP) // release all
     assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+  }
+
+  test("SPARK-62543: a failed final reservation can return an already closed stream") {
+    // Native codec loading needs the runtime architecture, not the size-estimation fixture.
+    System.setProperty("os.arch", originalArch)
+    val testConf = conf.clone()
+      .set(RDD_COMPRESS, true)
+      .set(IO_COMPRESSION_CODEC, "zstd")
+    val manager = new SerializerManager(new JavaSerializer(testConf), testConf)
+    val (memoryStore, _) = makeMemoryStore(512, testConf, manager)
+    val payload = new Array[Byte](2048)
+    new scala.util.Random(0).nextBytes(payload)
+
+    def failedPut(blockId: RDDBlockId): PartiallySerializedBlock[Any] = {
+      // Zstd buffers the payload until close, so only the final reservation fails.
+      val result = memoryStore.putIteratorAsBytes(
+        blockId, Iterator.single[Any](payload), ClassTag.Any, MemoryMode.ON_HEAP)
+      assert(result.isLeft)
+      result.left.toOption.get
+    }
+
+    val values = failedPut(rdd(1, 0)).valuesIterator.toSeq
+    assert(values.size == 1)
+    assert(values.head.asInstanceOf[Array[Byte]].sameElements(payload))
+    assert(memoryStore.currentUnrollMemory == 0)
+
+    failedPut(rdd(1, 1)).discard()
+    assert(memoryStore.currentUnrollMemory == 0)
   }
 
   test("safely unroll blocks") {
