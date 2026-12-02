@@ -4510,6 +4510,71 @@ abstract class CSVSuite
       }
     }
   }
+
+  test("SPARK-46959: an empty escape reads an empty quoted value as empty in any column") {
+    val lines = Seq(
+      "\"a\";\"b\";\"c\";\"d\"",
+      "10;100,00;\"Some;String\";\"ok\"",
+      "20;200,00;\"\";\"still ok\"",
+      "30;300,00;\"also ok\";\"\"",
+      "40;400,00;\"\";\"\"")
+    // The empty quoted values in column `d` were read as `"`, unlike those in column `c`.
+    val expected = Seq(
+      Row("10", "100,00", "Some;String", "ok"),
+      Row("20", "200,00", null, "still ok"),
+      Row("30", "300,00", "also ok", null),
+      Row("40", "400,00", null, null))
+    // With `multiLine`, the last line without a line end, and lines that end with `\r\n`, were
+    // read wrongly. With `\r\n`, the last two records were read as one.
+    Seq("\n", "\r\n").foreach { lineEnd =>
+      Seq(true, false).foreach { lastLineEnd =>
+        withTempPath { path =>
+          val content = lines.mkString(lineEnd) + (if (lastLineEnd) lineEnd else "")
+          Files.write(path.toPath, content.getBytes(StandardCharsets.UTF_8))
+          Seq("", "\u0000").foreach { escape =>
+            Seq(false, true).foreach { multiLine =>
+              val df = spark.read
+                .option("header", "true")
+                .option("sep", ";")
+                .option("nullValue", "")
+                .option("quote", "\"")
+                .option("escape", escape)
+                .option("multiLine", multiLine.toString)
+                .csv(path.getCanonicalPath)
+              checkAnswer(df, expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-46959: an empty escape reads quoted values as an escape not in the data does") {
+    Seq("\"", "'").foreach { q =>
+      // Quoted values that start with two quotes: at the end and the start of a line, before a
+      // space, after a value with a doubled quote, and as a value of four quotes.
+      val lines = Seq(
+        s"$q$q",
+        s"a,$q$q",
+        s"$q$q,a",
+        s"$q$q ,a",
+        s"${q}x$q${q}y$q,$q$q",
+        s"$q$q$q$q,$q$q")
+      withTempPath { path =>
+        lines.toDF().repartition(1).write.text(path.getCanonicalPath)
+        Seq(false, true).foreach { multiLine =>
+          def read(escape: String): DataFrame = spark.read
+            .schema("c0 STRING, c1 STRING")
+            .option("quote", q)
+            .option("escape", escape)
+            .option("multiLine", multiLine.toString)
+            .csv(path.getCanonicalPath)
+          // The lines have no backslash, so the default escape does not change how they are read.
+          checkAnswer(read(""), read("\\").collect().toSeq)
+        }
+      }
+    }
+  }
 }
 
 class CSVv1Suite extends CSVSuite {

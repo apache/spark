@@ -139,6 +139,18 @@ class CSVOptions(
 
   val quote = getChar(QUOTE, '\"')
   val escape = getChar(ESCAPE, '\\')
+
+  // An empty `escape` becomes '\u0000', and univocity also uses '\u0000' to mean that there is no
+  // previous character in a quoted value. With '\u0000' as the escape, univocity then reads the
+  // quote right after an opening quote as an escaped quote, so a value such as `""` at the end of a
+  // line is read as `"`. For reading, use a noncharacter instead, according to the unicode
+  // specification, which should not appear in Java's strings, so that an empty `escape` means that
+  // there is no escape character. See also SPARK-38955 and
+  // https://www.unicode.org/charts/PDF/UFFF0.pdf.
+  // scalastyle:off nonascii
+  private val escapeInRead: Char = if (escape == '\u0000') '\uFFFF' else escape
+  // scalastyle:on nonascii
+
   val charToEscapeQuoteEscaping = parameters.get(CHAR_TO_ESCAPE_QUOTE_ESCAPING) match {
     case None => None
     case Some(null) => None
@@ -390,7 +402,7 @@ class CSVOptions(
     val format = settings.getFormat
     format.setDelimiter(delimiter)
     format.setQuote(quote)
-    format.setQuoteEscape(escape)
+    format.setQuoteEscape(escapeInRead)
     lineSeparator.foreach(format.setLineSeparator)
     charToEscapeQuoteEscaping.foreach(format.setCharToEscapeQuoteEscaping)
     if (isCommentSet) {
