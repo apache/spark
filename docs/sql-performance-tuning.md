@@ -198,24 +198,48 @@ for the final aggregation to merge. Once pass-through is active the map is froze
 always comes before the passed-through rows: rows that collide with the frozen map are held in a
 queue behind it and flushed only after it drains, so a duplicate of a key already in the map still
 merges after that key's accumulated rows, keeping an order-sensitive aggregate such as
-`first`/`last` consistent with a run that never bypasses. The ratio is evaluated periodically, and
-again right before the aggregation map would spill, in which case the spill is skipped entirely.
-Because pass-through cannot be reversed, the evaluation before a spill also waits until the current
-map has processed `minRows` rows, so a map that fills sooner spills as usual instead of committing
-the task on a small sample. The SQL UI counts the passed-through rows in
-`number of pass-through output rows`. They are not timed: `time in aggregation build` covers the
+`first`/`last` consistent with a run that never bypasses. The SQL UI counts the passed-through rows
+in `number of pass-through output rows`. They are not timed: `time in aggregation build` covers the
 aggregation up to the point where pass-through starts, and preparing the aggregated map for output,
 which in a task that has spilled also writes the map to disk and merges it with the spilled data.
 
-Both evaluations use the cumulative rows and keys of the current map epoch and, once triggered,
-pass-through is not reversed for the rest of the task, so a skewed prefix biases the outcome in
-either direction. A favorable prefix can mask a later distinct-heavy tail, keeping the aggregation
-on until a spill restarts the accounting; conversely, a distinct-heavy prefix can trip the
-pass-through early and keep it tripped even where the rest of the input would aggregate well. To
+The ratio is evaluated periodically, every `minRows` rows, over the rows and keys of the current map
+epoch, against `minCompaction`. It is evaluated again right before the aggregation map would spill,
+against the larger of `minCompaction` and `minCompactionToSpill`. Keeping the aggregation at that
+point means aggregating the rest of the input through spills, which pays off only if that input
+keeps repeating keys, so this evaluation measures the recent rows, at least `minRows` and fewer than
+twice that many: those processed since the periodic evaluation before last, against the keys they
+added. When keys repeat across the input, more of the recent rows find their key already in the map
+as it fills, so their ratio climbs above the epoch's; when each key's rows arrive together, the two
+ratios match. The recent rows still only show how often keys repeat within the map: with keys spread
+evenly over the task, their ratio reflects how much of the task's distinct keys the map holds rather
+than how often each key repeats, so at the default threshold the aggregation is kept only when the
+map holds about half of the task's keys or more. Before the current map's second periodic
+evaluation, or with `minRows` set to `0`, the evaluation measures the whole map epoch instead, whose
+ratio is lower because an epoch's early rows add most of its keys, so it passes through more
+readily. If the ratio is below the threshold, the map is not spilled and the rest of the input is
+passed through. In a task that has already spilled, the frozen map is still written out and merged
+with the spilled data at the end, but no later epoch spills. Because pass-through cannot be
+reversed, the evaluation before a spill also waits until the current map has processed `minRows`
+rows, so a map that fills sooner spills as usual instead of committing the task on a small sample.
+
+Once triggered, pass-through is not reversed for the rest of the task, so a skewed prefix biases the
+outcome in either direction. A favorable prefix can mask a later distinct-heavy tail, keeping the
+aggregation on until a spill restarts the accounting; conversely, a distinct-heavy prefix can trip
+the pass-through early and keep it tripped even where the rest of the input would aggregate well. To
 catch the former without waiting for a spill, raise `minCompaction` so the cumulative ratio trips
 the threshold on a weaker late turn (a higher threshold also bypasses more readily on other inputs).
-To avoid committing the task to pass-through on the latter, raise `minRows` so the evaluations
-start later.
+To avoid committing the task to pass-through on the latter, raise `minRows` so the evaluations start
+later, or, when the task commits at the evaluation before a spill, lower `minCompactionToSpill`.
+Raising `minRows` helps there only past the number of rows the map takes to fill, and also widens
+the sample of recent rows that the evaluation before a spill measures. Lowering
+`minCompactionToSpill` also keeps aggregating keys that repeat across a task whose map holds well
+under half of them; whether that pays off depends on how the cost of spilling the rest of the input
+compares with shuffling it. Pass-through also streams the later rows of keys the frozen map holds,
+so with a few hot keys each of them reaches the final aggregation row by row, on the one reducer
+that key hashes to. When one or two keys, such as a NULL or default value, hold a large share of the
+rows over many distinct ones, that reducer can receive a large share of all rows; setting
+`minCompactionToSpill` to `minCompaction` or below keeps such inputs aggregating through spills.
 
 <table class="spark-config">
   <thead><tr><th>Property Name</th><th>Default</th><th>Meaning</th><th>Since Version</th></tr></thead>
@@ -235,11 +259,14 @@ start later.
     <td>
       The number of rows between periodic compaction-ratio evaluations. The ratio is also evaluated
       when the aggregation map is about to spill, but only once the current map has processed at
-      least this many rows. Setting this to <code>0</code> disables the periodic evaluation, leaving
-      only the evaluation when the map is about to spill. A larger value also delays the
-      evaluations, so when one of them trips pass-through the frozen map tends to hold more rows;
-      the frozen map stays resident until its output is drained, so a larger value raises that
-      transient memory peak.
+      least this many rows, and over the rows since the periodic evaluation before last, so this
+      also sets how many recent rows that evaluation measures: at least this many and fewer than
+      twice that, or the whole map epoch when the map fills before its second periodic evaluation.
+      Setting this to <code>0</code> disables the periodic evaluation, leaving only the evaluation
+      when the map is about to spill, which then measures the whole map epoch. A larger value also
+      delays the evaluations, so when one of them trips pass-through the frozen map tends to hold
+      more rows; the frozen map stays resident until its output is drained, so a larger value raises
+      that transient memory peak.
     </td>
     <td>4.4.0</td>
   </tr>
@@ -247,10 +274,27 @@ start later.
     <td><code>spark.sql.execution.aggregate.adaptivePartialAggregation.minCompaction</code></td>
     <td>1.05</td>
     <td>
-      The minimum compaction ratio required to keep the partial aggregation. A ratio of 10 means the
-      partial aggregation collapses ten rows into one key; when an evaluation finds the ratio below
-      this value the partial aggregation is bypassed for the rest of the input. A larger value
-      bypasses more aggressively.
+      The minimum compaction ratio required to keep the partial aggregation at the periodic
+      evaluation. A ratio of 10 means the partial aggregation collapses ten rows into one key; when
+      the periodic evaluation finds the ratio below this value the partial aggregation is bypassed
+      for the rest of the input. A larger value bypasses more aggressively. The evaluation before a
+      spill demands at least this value too.
+    </td>
+    <td>4.4.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.execution.aggregate.adaptivePartialAggregation.minCompactionToSpill</code></td>
+    <td>2.0</td>
+    <td>
+      The minimum compaction ratio required to keep the partial aggregation when its map is about to
+      spill, measured over the rows processed since the periodic evaluation before last, or over the
+      whole map epoch before its second periodic evaluation. Keeping the aggregation then means
+      aggregating the rest of the input through spills, which pays off only if that input keeps
+      repeating keys. With keys spread evenly over the task, the default keeps aggregating only when
+      the map holds about half of the task's keys or more. When the ratio is below the larger of
+      this value and <code>minCompaction</code>, the map is not spilled and the rest of the input is
+      passed through. The evaluation runs only once the current map has processed
+      <code>minRows</code> rows.
     </td>
     <td>4.4.0</td>
   </tr>
@@ -314,13 +358,6 @@ spark.table("src").join(spark.table("records").hint("broadcast"), "key").show()
 <div data-lang="java" markdown="1">
 ```java
 spark.table("src").join(spark.table("records").hint("broadcast"), "key").show();
-```
-</div>
-<div data-lang="r" markdown="1">
-```r
-src <- sql("SELECT * FROM src")
-records <- sql("SELECT * FROM records")
-head(join(src, hint(records, "broadcast"), src$key == records$key))
 ```
 </div>
 <div data-lang="SQL" markdown="1">
@@ -406,6 +443,27 @@ spark.sql.optimizer.excludedRules=org.apache.spark.sql.execution.planmerging.Mer
 ```
 
 Use exactly that name: the rule was called `MergeScalarSubqueries` before Spark 4.2 and sat in a different package before Spark 4.3, and unknown names in `spark.sql.optimizer.excludedRules` are silently ignored, so an older name carried over from a previous version does not turn the rule off. See the [SQL migration guide](sql-migration-guide.html) for the old names.
+
+## Whole-Stage Code Generation
+
+Whole-stage code generation combines operators into generated Java methods. On HotSpot JVMs with
+`-XX:+DontCompileHugeMethods` enabled (the default), methods larger than 8000 bytes are not JIT
+compiled. Spark logs `Generated method too long to be JIT compiled` when it encounters such a
+method.
+
+As an advanced tuning option, consider setting `spark.sql.codegen.hugeMethodLimit` to `8000`.
+This internal setting has no compatibility guarantee and may change in future releases. It limits
+the bytecode size of a compiled method generated by whole-stage code generation. If a method exceeds
+this limit, Spark runs that codegen stage without whole-stage code generation; stages above and
+below it can still use generated code. This setting does not change the JVM's JIT compilation limit.
+
+The default, `65535`, is the JVM's maximum valid method size, so this check only takes effect when
+the limit is lowered. A method beyond the JVM limit cannot be compiled into a class; compilation
+failure is handled separately by `spark.sql.codegen.fallback`.
+
+Compare performance on your workload before retaining a lower limit. Disabling whole-stage code
+generation can reduce performance, even when a generated method is too large for HotSpot to JIT
+compile.
 
 ## Adaptive Query Execution
 Adaptive Query Execution (AQE) is an optimization technique in Spark SQL that makes use of the runtime statistics to choose the most efficient query execution plan, which is enabled by default since Apache Spark 3.2.0. Spark SQL can turn on and off AQE by `spark.sql.adaptive.enabled` as an umbrella configuration.
@@ -628,6 +686,112 @@ You can control the details of how AQE works by providing your own cost evaluato
       <td>3.2.0</td>
     </tr>
   </table>
+
+## DataSource V2 Scan Partition Packing
+
+A DataSource V2 batch scan runs one task per input partition the connector plans, and AQE cannot
+resize a scan stage, since it works from shuffle statistics. With
+`spark.sql.sources.v2.scanPartitionPacking.enabled`, Spark packs adjacent inputs of a scan into
+fewer tasks, by the sizes they report, where a shuffle reads the scan through projections, filters,
+sorts, partial aggregations or the streamed side of a broadcast hash join. It applies to keyed and
+unkeyed scans, with or without V2 bucketing. Other scans are left unchanged, for example: a scan
+that no shuffle reads, such as one that is collected, written, cached or checkpointed; a scan that a
+storage-partitioned join or an aggregation on its keys uses; a scan that reaches the shuffle through
+another operator, such as a union, a coalesce, the build side of a broadcast hash join, or an
+expand; and scans of file-based V2 sources, which `spark.sql.files.*` already sizes. Spark packs at
+the lowest point between the scan and the shuffle where no operator above relies on the scan's
+partitioning or ordering, or has a non-deterministic expression. That is directly above the scan,
+unless an operator on the path relies on the order or the partitioning the scan reports, such as a
+sort aggregation with no sort of its own or a global sort that a keyed scan's layout satisfies, or
+has a non-deterministic expression, such as `monotonically_increasing_id()` or a seeded `rand()`.
+Spark then packs above the highest such operator.
+
+When every input of a scan reports a non-negative `HasPartitionStatistics.sizeInBytes()`, Spark
+packs consecutive inputs into tasks as it packs files: a file joins the current task unless its size
+would take the task past the target, and an input joins only if all of the files it reports would.
+Each input adds its size plus an opening cost for each file it reports through
+`HasPartitionStatistics.filesCount()`, and at least one. Unlike files, which Spark sorts by size
+before packing, the inputs keep the order the scan reads them in. The suggested minimum count helps
+retain parallelism for small scans. Packing never divides a connector input, however large. Reported
+sizes are estimates, so this is not a bound on runtime memory or CPU. As with
+`spark.sql.files.maxPartitionNum`, when packing by size gives more tasks than
+`spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum`, Spark packs the inputs again with a
+target of the scan's total size divided by that cap, ignoring
+`spark.sql.sources.v2.scanPartitionPacking.maxPartitionBytes`. Unlike for files, it packs them again
+only when that target is larger than the first one, since a target no larger could only give as many
+tasks or more. If any input of a scan reports no valid size, Spark leaves the scan's inputs as they
+are, unless `spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum` is set. Then it groups all
+of the scan's inputs by count into at most that many tasks, which balances input counts, not bytes.
+This applies to any eligible V2 scan with such an input, such as a scan of a Python data source or
+of a connector whose inputs do not implement `HasPartitionStatistics`, but not to file-based V2
+sources. With `spark.python.worker.reuse` set to false, a task that packs the inputs of a Python
+data source keeps a Python worker for each of them until it ends. Spark plans the packing for every
+eligible scan before any input reports a size, so EXPLAIN shows its `PackScanPartitions` node, and a
+local shuffle read over the shuffle reports no keyed layout, even when no input gets packed.
+
+Spark decides the tasks when the shuffle's map stage runs, from the inputs that runtime filtering,
+such as dynamic partition pruning, leaves. An input that runtime filtering emptied joins the task of
+the input before it, or the first task when no input precedes it, even when Spark leaves the other
+inputs as they are. EXPLAIN shows a `PackScanPartitions` node between the scan and the shuffle, and
+its SQL metrics show the number of input partitions, the number of partitions it packed them into,
+and the largest number of input partitions in one partition. The operators above the node run once
+per packed task, so a partial aggregation there emits its rows per task. The operators below the
+node, if any, run as they do without packing, once per input. Built-in expressions that take the
+partition index, such as `spark_partition_id()`, `monotonically_increasing_id()` or a seeded
+`rand()`, are non-deterministic, so they stay below the node and see the input's index, as in other
+plans of the same scan. Code that reads `TaskContext.partitionId()`, such as a UDF, sees the packed
+task's index wherever it runs, and so does the shuffle, so a round-robin repartition can place rows
+differently. A task that packs several inputs prefers the host that more of them prefer than any
+other host or, when no host is ahead, the hosts of the first of them that reports any, so inputs
+that prefer other hosts can be read remotely. Packing can reduce useful parallelism, and fewer map
+tasks limit how finely AQE can split a skewed shuffle partition, for skew joins and rebalances
+alike. Under AQE, a local shuffle read with one mapper per task over a packed shuffle no longer
+reports the scan's keyed layout, so where an operator needs that layout, AQE keeps the full shuffle
+read. The default is off; connectors that already size their inputs need not enable it.
+
+<table class="spark-config">
+  <thead><tr><th>Property Name</th><th>Default</th><th>Meaning</th><th>Since Version</th></tr></thead>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.enabled</code></td>
+    <td>false</td>
+    <td>
+      When true, pack the inputs of batch V2 scans that a shuffle reads into fewer tasks, by their
+      reported sizes.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.maxPartitionBytes</code></td>
+    <td>128MB</td>
+    <td>
+      The maximum number of bytes to pack into a single task, as
+      <code>spark.sql.files.maxPartitionBytes</code> does for files. Spark never splits an input.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.minPartitionNum</code></td>
+    <td>(none)</td>
+    <td>
+      Suggested minimum count of size-packed tasks. If not set, the default value is
+      <code>spark.sql.leafNodeDefaultParallelism</code>. The count is not guaranteed.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td><code>spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum</code></td>
+    <td>(none)</td>
+    <td>
+      Suggested maximum count of packed tasks for a scan. As with
+      <code>spark.sql.files.maxPartitionNum</code>, if packing by size gives more tasks, Spark packs
+      the inputs again with a target of the scan's total size divided by this value, but unlike
+      for files only when that target is larger than the first. A scan with an input that reports
+      no valid size is grouped by count into at most this many tasks. Never applies to scans of
+      file-based V2 sources.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+</table>
 
 ## Storage Partition Join
 

@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions.variant
 
 import java.time.ZoneId
+import java.util.ArrayDeque
 
 import scala.util.matching.Regex
 import scala.util.parsing.combinator.RegexParsers
@@ -577,7 +578,7 @@ case class VariantGet(
     val check = super.checkInputDataTypes()
     if (check.isFailure) {
       check
-    } else if (!VariantGet.checkDataType(targetType)) {
+    } else if (!VariantGet.checkDataType(targetType, allowFileType = true)) {
       DataTypeMismatch(
         errorSubClass = "CAST_WITHOUT_SUGGESTION",
         messageParameters =
@@ -682,19 +683,27 @@ case object VariantGet {
   /**
    * Returns whether a data type can be cast into/from variant. For scalar types, we allow a subset
    * of them. For nested types, we reject map types with a non-string key type.
+   *
+   * With `allowFileType`, for a cast from a variant, a FILE of unknown mode is accepted as well,
+   * also nested. A FILE cannot be cast to a variant yet.
    */
-  def checkDataType(dataType: DataType, allowStructsAndMaps: Boolean = true): Boolean =
+  def checkDataType(
+      dataType: DataType,
+      allowStructsAndMaps: Boolean = true,
+      allowFileType: Boolean = false): Boolean =
     dataType match {
     case _: CharType | _: VarcharType => false
     case _: NumericType | BooleanType | _: StringType | BinaryType | _: DatetimeType |
         VariantType =>
       true
-    case ArrayType(elementType, _) => checkDataType(elementType, allowStructsAndMaps)
+    case ArrayType(elementType, _) =>
+      checkDataType(elementType, allowStructsAndMaps, allowFileType)
     case MapType(_: CharType | _: VarcharType, _, _) => false
     case MapType(_: StringType, valueType, _) if allowStructsAndMaps =>
-        checkDataType(valueType, allowStructsAndMaps)
+        checkDataType(valueType, allowStructsAndMaps, allowFileType)
     case StructType(fields) if allowStructsAndMaps =>
-        fields.forall(f => checkDataType(f.dataType, allowStructsAndMaps))
+        fields.forall(f => checkDataType(f.dataType, allowStructsAndMaps, allowFileType))
+    case FileType(FileTypeMode.UNKNOWN) => allowFileType && allowStructsAndMaps
     case _ => false
   }
 
@@ -870,6 +879,40 @@ case object VariantGet {
             }
           }
           row
+        } else {
+          invalidCast()
+        }
+      // An object casts to a FILE by the names of its public fields, matched case-insensitively.
+      // A missing field is NULL, and other keys, including `inline`, are ignored: a string in a
+      // variant does not hold the bytes of `inline`, and the internal field cannot be set this
+      // way. A field given twice is an error, and so is a value that is not a valid FILE; both
+      // are NULL when `failOnError` is false, like any other failed cast.
+      case _: FileType =>
+        if (variantType == Type.OBJECT) {
+          val row = new GenericInternalRow(FileType.FIELDS.length)
+          val seen = new Array[Boolean](FileType.PUBLIC_FIELDS.length)
+          var i = 0
+          while (i < v.objectSize()) {
+            val field = v.getFieldAtIndex(i)
+            val idx = FileType.PUBLIC_FIELDS.indexWhere(_.name.equalsIgnoreCase(field.key))
+            if (idx >= 0) {
+              if (seen(idx)) {
+                if (!castArgs.failOnError) return null
+                throw QueryExecutionErrors.castToFileTypeDuplicateFieldError(
+                  VariantType, FileType.PUBLIC_FIELDS(idx).name)
+              }
+              seen(idx) = true
+              row.update(idx, cast(field.value, FileType.PUBLIC_FIELDS(idx).dataType, castArgs))
+            }
+            i += 1
+          }
+          if (castArgs.failOnError) {
+            FileTypeCastUtils.validateFileTypeRow(row, VariantType)
+          } else if (FileTypeCastUtils.isValidFileTypeRow(row)) {
+            row
+          } else {
+            null
+          }
         } else {
           invalidCast()
         }
@@ -1934,33 +1977,76 @@ object VariantStripNullsExpressionBuilder extends ExpressionBuilder {
   }
 }
 
-case class VariantExplode(child: Expression) extends UnaryExpression with Generator
-  with ExpectsInputTypes {
-  override def inputTypes: Seq[AbstractDataType] = Seq(VariantType)
+case class VariantExplode(child: Expression, recursive: Expression)
+  extends BinaryExpression with Generator
+  with ExpectsInputTypes
+  with QueryErrorsBase {
+  override def left: Expression = child
+  override def right: Expression = recursive
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(VariantType, BooleanType)
+
+  override def checkInputDataTypes(): TypeCheckResult = {
+    val check = super.checkInputDataTypes()
+    if (check.isFailure) {
+      check
+    } else if (!recursive.foldable) {
+      DataTypeMismatch(
+        errorSubClass = "NON_FOLDABLE_INPUT",
+        messageParameters = Map(
+          "inputName" -> toSQLId("recursive"),
+          "inputType" -> toSQLType(recursive.dataType),
+          "inputExpr" -> toSQLExpr(recursive)))
+    } else if (recursive.eval() == null) {
+      DataTypeMismatch(
+        errorSubClass = "UNEXPECTED_NULL",
+        messageParameters = Map("exprName" -> "recursive"))
+    } else {
+      TypeCheckResult.TypeCheckSuccess
+    }
+  }
+
+  private lazy val isRecursive = recursive.foldable && (recursive.eval() match {
+    case value: Boolean => value
+    case _ => false
+  })
 
   override def prettyName: String = "variant_explode"
 
-  override protected def withNewChildInternal(newChild: Expression): VariantExplode =
-    copy(child = newChild)
+  override protected def withNewChildrenInternal(
+      newLeft: Expression,
+      newRight: Expression): VariantExplode =
+    copy(child = newLeft, recursive = newRight)
 
   override def eval(input: InternalRow): IterableOnce[InternalRow] = {
     val inputVariant = child.eval(input).asInstanceOf[VariantVal]
-    VariantExplode.variantExplode(inputVariant, inputVariant == null)
+    if (isRecursive) {
+      VariantExplode.variantExplodeRecursive(inputVariant, inputVariant == null)
+    } else {
+      VariantExplode.variantExplode(inputVariant, inputVariant == null)
+    }
   }
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val childCode = child.genCode(ctx)
     val cls = classOf[VariantExplode].getName
+    val method = if (isRecursive) "variantExplodeRecursive" else "variantExplode"
     val code = code"""
       ${childCode.code}
-      scala.collection.Seq<InternalRow> ${ev.value} = $cls.variantExplode(
+      scala.collection.IterableOnce<InternalRow> ${ev.value} = $cls.$method(
           ${childCode.value}, ${childCode.isNull});
     """
     ev.copy(code = code, isNull = FalseLiteral)
   }
 
   override def elementSchema: StructType = {
-    new StructType()
+    val schema = new StructType()
+    val schemaWithPath = if (isRecursive) {
+      schema.add("path", StringType, nullable = false)
+    } else {
+      schema
+    }
+    schemaWithPath
       .add("pos", IntegerType, nullable = false)
       .add("key", StringType, nullable = true)
       .add("value", VariantType, nullable = false)
@@ -1968,17 +2054,19 @@ case class VariantExplode(child: Expression) extends UnaryExpression with Genera
 }
 
 trait VariantExplodeGeneratorBuilderBase extends GeneratorBuilder {
-  override def functionSignature: Option[FunctionSignature] =
-    Some(FunctionSignature(Seq(InputParameter("input"))))
+  override def functionSignature: Option[FunctionSignature] = Some(FunctionSignature(Seq(
+    InputParameter("input"),
+    InputParameter("recursive", Some(Literal.create(false, BooleanType))))))
+
   override def buildGenerator(funcName: String, expressions: Seq[Expression]): Generator = {
-    assert(expressions.size == 1)
-    VariantExplode(expressions(0))
+    assert(expressions.size == 2)
+    VariantExplode(expressions(0), expressions(1))
   }
 }
 
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. It ignores any input that is not a variant array/object, including SQL NULL, variant null, and any other variant values.",
+  usage = "_FUNC_(expr[, recursive]) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. When `recursive` is true, it also emits all nested descendants and adds a leading `path string` column containing each field/element's JSONPath. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. It ignores any input that is not a variant array/object, including SQL NULL, variant null, and any other variant values.",
   examples = """
     Examples:
       > SELECT * from _FUNC_(parse_json('["hello", "world"]'));
@@ -1987,6 +2075,10 @@ trait VariantExplodeGeneratorBuilderBase extends GeneratorBuilder {
       > SELECT * from _FUNC_(input => parse_json('{"a": true, "b": 3.14}'));
        0	a	true
        1	b	3.14
+      > SELECT * from _FUNC_(parse_json('{"a": [1, 2]}'), true);
+       $.a	0	a	[1,2]
+       $.a[0]	0	NULL	1
+       $.a[1]	1	NULL	2
   """,
   since = "4.0.0",
   group = "variant_funcs")
@@ -1997,7 +2089,7 @@ object VariantExplodeGeneratorBuilder extends VariantExplodeGeneratorBuilderBase
 
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. It ignores any input that is not a variant array/object, including SQL NULL, variant null, and any other variant values.",
+  usage = "_FUNC_(expr[, recursive]) - It separates a variant object/array into multiple rows containing its fields/elements. Its result schema is `struct<pos int, key string, value variant>`. When `recursive` is true, it also emits all nested descendants and adds a leading `path string` column containing each field/element's JSONPath. `pos` is the position of the field/element in its parent object/array, and `value` is the field/element value. `key` is the field name when exploding a variant object, or is NULL when exploding a variant array. Unlike variant_explode, if the given variant is not a variant array/object, including SQL NULL, variant null, and any other variant values, then a single NULL row is produced.",
   examples = """
     Examples:
       > SELECT * from _FUNC_(parse_json('["hello", "world"]'));
@@ -2006,6 +2098,10 @@ object VariantExplodeGeneratorBuilder extends VariantExplodeGeneratorBuilderBase
       > SELECT * from _FUNC_(input => parse_json('{"a": true, "b": 3.14}'));
        0	a	true
        1	b	3.14
+      > SELECT * from _FUNC_(parse_json('{"a": [1, 2]}'), true);
+       $.a	0	a	[1,2]
+       $.a[0]	0	NULL	1
+       $.a[1]	1	NULL	2
   """,
   since = "4.0.0",
   group = "variant_funcs")
@@ -2045,6 +2141,78 @@ object VariantExplode {
         result
       case _ => Nil
     }
+  }
+
+  private case class ExplodeEntry(path: String, pos: Int, key: UTF8String, value: Variant)
+
+  def variantExplodeRecursive(
+      input: VariantVal,
+      isNull: Boolean): Iterator[InternalRow] = {
+    if (isNull) {
+      return Iterator.empty
+    }
+
+    val stack = new ArrayDeque[ExplodeEntry]()
+    pushChildren(new Variant(input.getValue, input.getMetadata), "$", stack)
+    new Iterator[InternalRow] {
+      override def hasNext: Boolean = !stack.isEmpty
+
+      override def next(): InternalRow = {
+        val entry = stack.pop()
+        pushChildren(entry.value, entry.path, stack)
+        InternalRow(
+          UTF8String.fromString(entry.path),
+          entry.pos,
+          entry.key,
+          new VariantVal(entry.value.getValue, entry.value.getMetadata))
+      }
+    }
+  }
+
+  private def pushChildren(
+      v: Variant,
+      parentPath: String,
+      stack: ArrayDeque[ExplodeEntry]): Unit = {
+    v.getType match {
+      case Type.OBJECT =>
+        for (i <- v.objectSize() - 1 to 0 by -1) {
+          val field = v.getFieldAtIndex(i)
+          stack.push(ExplodeEntry(
+            appendObjectPath(parentPath, field.key),
+            i,
+            UTF8String.fromString(field.key),
+            field.value))
+        }
+      case Type.ARRAY =>
+        for (i <- v.arraySize() - 1 to 0 by -1) {
+          stack.push(ExplodeEntry(
+            s"$parentPath[$i]",
+            i,
+            null,
+            v.getElementAtIndex(i)))
+        }
+      case _ =>
+    }
+  }
+
+  // Use dot notation for dot-safe keys and single-quoted bracket notation for other keys.
+  // Emitted paths target the default escaped-path parser, regardless of the legacy parser setting.
+  private def appendObjectPath(parentPath: String, key: String): String = {
+    if (isDotSafeKey(key)) {
+      s"$parentPath.$key"
+    } else {
+      s"$parentPath${VariantPathParser.quoteKey(key, '\'')}"
+    }
+  }
+
+  // Dot-safe keys are non-empty and identifier-like: an ASCII letter, `_`, or non-ASCII character
+  // first, then those or ASCII digits. All other keys use bracket notation.
+  private def isDotSafeKey(key: String): Boolean = {
+    def isStart(c: Char): Boolean =
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+    def isPart(c: Char): Boolean = isStart(c) || (c >= '0' && c <= '9')
+    key.nonEmpty && isStart(key.charAt(0)) &&
+      (1 until key.length).forall(i => isPart(key.charAt(i)))
   }
 }
 
@@ -2209,6 +2377,9 @@ case class SchemaOfVariantAgg(
 
   override def nullable: Boolean = false
 
+  override def defaultResult: Option[Literal] =
+    Option(Literal.create(eval(createAggregationBuffer()), dataType))
+
   override def createAggregationBuffer(): DataType = NullType
 
   override def update(buffer: DataType, input: InternalRow): DataType = {
@@ -2278,6 +2449,36 @@ case class IsValidVariant(child: Expression) extends UnaryExpression
   override def prettyName: String = "is_valid_variant"
 
   override protected def withNewChildInternal(newChild: Expression): IsValidVariant =
+    copy(child = newChild)
+}
+
+/**
+ * Internal expression. It returns the canonical encoding of a variant, so that values which are
+ * equal under the variant equality rules have identical bytes. It is not registered as a SQL
+ * function; it is meant to be inserted before operators that compare variants bytewise, such as
+ * GROUP BY and DISTINCT. Already canonical inputs are returned unchanged. The rebuild can exceed
+ * the variant size limit for an input that itself fits, for example when container offsets share
+ * one payload, and then fails with `VARIANT_CONSTRUCTOR_SIZE_LIMIT`.
+ */
+case class CanonicalizeVariant(child: Expression)
+    extends UnaryExpression with ExpectsInputTypes {
+  override def nullIntolerant: Boolean = true
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(VariantType)
+
+  override def dataType: DataType = VariantType
+
+  override def prettyName: String = "canonicalize_variant"
+
+  override protected def nullSafeEval(input: Any): Any =
+    VariantExpressionEvalUtils.canonicalizeVariant(input.asInstanceOf[VariantVal])
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val helperClass = VariantExpressionEvalUtils.getClass.getName.stripSuffix("$")
+    defineCodeGen(ctx, ev, input => s"$helperClass.canonicalizeVariant($input)")
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): CanonicalizeVariant =
     copy(child = newChild)
 }
 
