@@ -1092,20 +1092,17 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         } else {
           Nil
         }
-      // Preserve separate filter levels when ScanOperation collects an outer nondeterministic one.
-      val originalCondition = if (filtersStayUp.isEmpty) {
-        getOriginalCondition(sHolder, filtersPushDown).flatMap(remapFilter)
-      } else {
-        None
-      }
+      val originalCondition = getOriginalCondition(sHolder, filtersPushDown).flatMap(remapFilter)
       val inferredConditions = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
         inferredAdjustmentFilters.reduceLeftOption(And).toSeq
       } else {
         inferredAdjustmentFilters
       }
       // A rejected candidate falls back to the current residuals, including source rewrites.
-      val finalFilters = inferredConditions ++
-        originalCondition.map(Seq(_)).getOrElse(normalizedFilters.map(projectionFunc))
+      val finalFilters = inferredConditions ++ originalCondition.map { condition =>
+        // Keep each stay-up filter as a separate level above the restored pushed condition.
+        Seq(condition) ++ normalizedFilters.takeRight(filtersStayUp.length).map(projectionFunc)
+      }.getOrElse(normalizedFilters.map(projectionFunc))
       // bottom-most filters are put in the left of the list.
       val withFilter = finalFilters.foldLeft[LogicalPlan](scanRelation)((plan, cond) => {
         Filter(cond, plan)
@@ -1324,7 +1321,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       sHolder.joinedRelationsPushedDownOperators, optRelationName)
   }
 
-  // Drop adjustment conditions whose columns or nested fields did not survive pruning.
+  // Remap a filter to the pruned output, or return None if its columns or nested fields did not
+  // survive pruning.
   private def remapToOutput(
       outputSet: AttributeSet,
       projectionFunc: Expression => Expression)(

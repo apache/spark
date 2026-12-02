@@ -1698,17 +1698,19 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(scan.output.map(_.name) == Seq("value"))
   }
 
-  test("SPARK-62453: keep matching predicates inside OR") {
+  gridTest("SPARK-62453: keep matching predicates inside OR")(
+      Seq(false, true)) { preserveOrder =>
     val source = newFilterGroupingRelation(equalityPushdown, adjustStatistics = false)
     val value = queryColumn(source, "value")
     val pushed = EqualTo(value, Literal(2))
     val disjunction = Or(pushed, IsNull(value))
     val random = newRandomPredicate()
-    val condition = And(pushed, And(disjunction, random))
+    val condition = And(pushed, And(random, disjunction))
 
-    val (conditions, scan) = pushDown(Filter(condition, source))
+    val (conditions, scan) = pushDown(Filter(condition, source), preserveOrder)
 
-    assert(conditions == Seq(And(disjunction, random)))
+    val expected = if (preserveOrder) And(random, disjunction) else And(disjunction, random)
+    assert(conditions == Seq(expected))
     assert(scan.pushedFilters == Seq(pushed))
   }
 
@@ -2023,14 +2025,17 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
   }
 
   gridTest("SPARK-62453: retain an outer nondeterministic filter over a fully pushed filter")(
-      Seq(false, true)) { adjustStatistics =>
+      for {
+        adjustStatistics <- Seq(false, true)
+        preserveOrder <- Seq(false, true)
+      } yield (adjustStatistics, preserveOrder)) { case (adjustStatistics, preserveOrder) =>
     val source = newFilterGroupingRelation(fullPushdown, adjustStatistics = adjustStatistics)
     val value = queryColumn(source, "value")
     val originalCondition = GreaterThan(value, Literal(1))
     val randomCondition = newRandomPredicate()
     val plan = Filter(randomCondition, Filter(originalCondition, source))
     assert(CombineFilters(plan) == plan)
-    val (conditions, scan) = pushDown(plan)
+    val (conditions, scan) = pushDown(plan, preserveOrder)
 
     val expected = if (adjustStatistics) {
       And(randomCondition, originalCondition)
@@ -2042,16 +2047,60 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
   }
 
   gridTest("SPARK-62453: retain an outer nondeterministic filter over a residual filter")(
-      Seq(false, true)) { adjustStatistics =>
+      for {
+        adjustStatistics <- Seq(false, true)
+        preserveOrder <- Seq(false, true)
+      } yield (adjustStatistics, preserveOrder)) { case (adjustStatistics, preserveOrder) =>
     val source = newFilterGroupingRelation(adjustStatistics = adjustStatistics)
     val condition = GreaterThan(queryColumn(source, "value"), Literal(1))
     val random = newRandomPredicate()
 
-    val (conditions, scan) = pushDown(Filter(random, Filter(condition, source)))
+    val (conditions, scan) = pushDown(Filter(random, Filter(condition, source)), preserveOrder)
 
     assert(conditions == Seq(random, condition))
     assert(conditions.head eq random)
     assert(scan.pushedFilters.isEmpty)
+  }
+
+  gridTest("SPARK-62453: restore the pushed filter under an outer nondeterministic filter")(
+      Seq(false, true)) { preserveOrder =>
+    val source = DataSourceV2Relation.create(new ResidualFilterTable("V1"), None, None)
+    val value = source.output.head
+    val udf = ScalaUDF(() => true, BooleanType, Nil)
+    val comparison = EqualTo(value, Literal("12"))
+    val notNull = IsNotNull(value)
+    val condition = And(udf, And(comparison, notNull))
+    val random = newRandomPredicate()
+
+    val (conditions, scan) = pushDown(Filter(random, Filter(condition, source)), preserveOrder)
+
+    val expected = if (preserveOrder) condition else And(And(comparison, notNull), udf)
+    assert(conditions == Seq(random, expected))
+    assert(conditions.head eq random)
+    assert(scan.pushedFilters.isEmpty)
+  }
+
+  gridTest("SPARK-62453: restore the pushed filter under an outer deterministic filter")(
+      for {
+        adjustStatistics <- Seq(false, true)
+        preserveOrder <- Seq(false, true)
+      } yield (adjustStatistics, preserveOrder)) { case (adjustStatistics, preserveOrder) =>
+    val source = newFilterGroupingRelation(equalityPushdown, adjustStatistics = adjustStatistics)
+    val value = queryColumn(source, "value")
+    val random = newRandomPredicate()
+    val comparison = GreaterThan(value, Literal(1))
+    val pushed = EqualTo(value, Literal(3))
+    val condition = And(random, And(comparison, pushed))
+    val outer = GreaterThan(value, Literal(2))
+
+    val (conditions, scan) = pushDown(Filter(outer, Filter(condition, source)), preserveOrder)
+
+    val residual = if (preserveOrder) And(random, comparison) else And(comparison, random)
+    val expected = if (adjustStatistics) And(residual, pushed) else residual
+    assert(conditions == Seq(outer, expected))
+    val remainingRandom = splitConjunctivePredicates(conditions.last).filterNot(_.deterministic)
+    assert(remainingRandom.size == 1 && (remainingRandom.head eq random))
+    assert(scan.pushedFilters == Seq(pushed))
   }
 
   gridTest("SPARK-62453: retain grouping through nested schema pruning")(
