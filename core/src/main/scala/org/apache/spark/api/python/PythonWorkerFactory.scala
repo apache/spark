@@ -34,8 +34,8 @@ import org.apache.spark._
 import org.apache.spark.errors.SparkCoreErrors
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
+import org.apache.spark.internal.config.{JARS, SUBMIT_PYTHON_FILES}
 import org.apache.spark.internal.config.Python.{PYTHON_FACTORY_IDLE_WORKER_MAX_POOL_SIZE, PYTHON_ISOLATED_SESSION_GLOBAL_PY_FILES_ENABLED}
-import org.apache.spark.internal.config.SUBMIT_PYTHON_FILES
 import org.apache.spark.security.SocketAuthHelper
 import org.apache.spark.util.{RedirectThread, Utils}
 
@@ -167,8 +167,10 @@ private[spark] class PythonWorkerFactory(
    * It takes the copies of these files in the default files directory, so that it works on every
    * host that has them; the core migration guide lists the deployments that do. It adds only the
    * modules and the archives with PySpark's extensions, not the rest of that directory, which
-   * PySpark puts on its path. It leaves out an archive that the PYTHONPATH the workers start
-   * with already names, as YARN's does on its executors, so that the workers read it once.
+   * PySpark puts on its path. It leaves out a `.jar` that is also a JVM jar of the application
+   * (`spark.jars`), which is almost always for the JVM only and would cost each worker the time
+   * and memory to read its index. It also leaves out an archive that the PYTHONPATH the workers
+   * start with already names, as YARN's does on its executors, so that the workers read it once.
    */
   private def globalPythonFilesPath: String = {
     val jobArtifactUUID = envVars.getOrElse("SPARK_JOB_ARTIFACT_UUID", "default")
@@ -176,22 +178,21 @@ private[spark] class PythonWorkerFactory(
         !conf.get(PYTHON_ISOLATED_SESSION_GLOBAL_PY_FILES_ENABLED)) {
       ""
     } else {
-      val rootDir = new File(SparkFiles.getRootDirectory()).getAbsoluteFile
-      val files = conf.get(SUBMIT_PYTHON_FILES)
-        .map(path => new File(rootDir, new File(Utils.resolveURI(path).getPath).getName))
-        .distinct
-        .filter(_.isFile)
-      val modules = files.filter(_.getName.endsWith(".py"))
+      val files = globalPythonFiles(conf, new File(SparkFiles.getRootDirectory()))
       val startPath = pythonPath.split(File.pathSeparator).map(new File(_))
         .filter(_.isAbsolute).map(_.getCanonicalPath).toSet
+      // Such as the jars that --packages resolves for the Spark Connect server.
+      val jvmJars = conf.get(JARS).map(fileName).toSet
       val packages = files.filter { file =>
-        Seq(".zip", ".egg", ".jar").exists(file.getName.toLowerCase(Locale.ROOT).endsWith) &&
+        val name = file.getName.toLowerCase(Locale.ROOT)
+        Seq(".zip", ".egg", ".jar").exists(name.endsWith) &&
+          !(name.endsWith(".jar") && jvmJars.contains(file.getName)) &&
           !startPath.contains(file.getCanonicalPath)
       }
       // A package is imported from its archive, and a module from a directory, which holds
       // only the modules.
-      PythonUtils.mergePythonPaths(packages.map(_.getPath) ++
-        Option.when(modules.nonEmpty)(globalPythonModulesDirectory(conf, modules).getPath): _*)
+      PythonUtils.mergePythonPaths(
+        packages.map(_.getPath) ++ SparkEnv.get.globalPythonModulesDirectory.map(_.getPath): _*)
     }
   }
 
@@ -624,46 +625,33 @@ private[spark] object PythonWorkerFactory {
 
   private[spark] val defaultDaemonModule = "pyspark.daemon"
 
-  // The directory that holds copies of the application's Python modules, and their paths.
-  @GuardedBy("this")
-  private var globalPythonModules: Option[(Seq[String], File)] = None
+  private def fileName(path: String): String = new File(Utils.resolveURI(path).getPath).getName
 
   /**
-   * Deletes the directory of copies of the application's Python modules, when the `SparkEnv`
-   * whose worker factories use it stops, so that it does not outlive its `SparkContext`.
+   * The copies in the default files directory `rootDir` of the Python files that the application
+   * was started with (`spark.submit.pyFiles`), for those that have one.
    */
-  private[spark] def clearGlobalPythonModulesDirectory(): Unit = synchronized {
-    try {
-      globalPythonModules.foreach { case (_, dir) => Utils.deleteRecursively(dir) }
-    } finally {
-      globalPythonModules = None
-    }
+  private[spark] def globalPythonFiles(conf: SparkConf, rootDir: File): Seq[File] = {
+    val dir = rootDir.getAbsoluteFile
+    conf.get(SUBMIT_PYTHON_FILES).map(path => new File(dir, fileName(path))).distinct
+      .filter(_.isFile)
   }
 
   /**
-   * Returns a directory under the local directory that holds copies of `modules`, the
-   * application's Python modules, and nothing else, like `__pyfiles__` on YARN. It is created
-   * once for each set of modules, which does not change while an application runs.
+   * Creates a directory under the local directory that holds copies of `modules`, the
+   * application's Python modules, and nothing else, like `__pyfiles__` on YARN.
    */
-  private[python] def globalPythonModulesDirectory(conf: SparkConf, modules: Seq[File]): File =
-    synchronized {
-      val paths = modules.map(_.getPath)
-      globalPythonModules.collect {
-        case (cachedPaths, dir) if cachedPaths == paths && dir.isDirectory => dir
-      }.getOrElse {
-        val dir = Utils.createTempDir(Utils.getLocalDir(conf), "pyfiles")
-        try {
-          modules.foreach { module =>
-            Files.copy(module.toPath, dir.toPath.resolve(module.getName))
-          }
-        } catch {
-          case e: Throwable =>
-            // Not cached yet, so nothing else would delete it.
-            try Utils.deleteRecursively(dir) catch { case d: Throwable => e.addSuppressed(d) }
-            throw e
-        }
-        globalPythonModules = Some((paths, dir))
-        dir
+  private[spark] def copyGlobalPythonModules(conf: SparkConf, modules: Seq[File]): File = {
+    val dir = Utils.createTempDir(Utils.getLocalDir(conf), "pyfiles")
+    try {
+      modules.foreach { module =>
+        Files.copy(module.toPath, dir.toPath.resolve(module.getName))
       }
+    } catch {
+      case e: Throwable =>
+        try Utils.deleteRecursively(dir) catch { case d: Throwable => e.addSuppressed(d) }
+        throw e
     }
+    dir
+  }
 }

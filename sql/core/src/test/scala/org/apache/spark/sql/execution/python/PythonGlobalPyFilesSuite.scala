@@ -81,12 +81,18 @@ class PythonGlobalPyFilesSuite extends QueryTest with SharedSparkSession {
       shadowOut.close()
     }
     // Packages in archives of each kind that PySpark adds, one with an upper-case extension.
+    // The jar is only one of the application's Python files.
     val egg = writePackage(new File(dir, "global_py_files_egg.egg"), "global_py_files_egg", "egg")
     val jar = writePackage(new File(dir, "global_py_files_jar.jar"), "global_py_files_jar", "jar")
     val upper = writePackage(
       new File(dir, "GLOBAL_PY_FILES_UPPER.ZIP"), "global_py_files_upper", "upper")
-    Seq(module, clash, pkg, token, shadow, egg, jar, upper).map(_.getAbsolutePath)
+    Seq(module, clash, pkg, token, shadow, egg, jar, upper, jvmJar).map(_.getAbsolutePath)
   }
+
+  // A jar that is also a JVM jar of the application, as spark-submit makes the jars that
+  // --packages resolves for the Spark Connect server.
+  private lazy val jvmJar: File = writePackage(
+    new File(filesDir, "global_py_files_jvm_jar.jar"), "global_py_files_jvm_jar", "jvm jar")
 
   // Another file of the application: a module that is not one of its Python files.
   private lazy val otherFiles: Seq[String] = {
@@ -101,6 +107,7 @@ class PythonGlobalPyFilesSuite extends QueryTest with SharedSparkSession {
   // module that has no copy in that directory, as on YARN.
   override protected def sparkConf: SparkConf = super.sparkConf
     .set("spark.files", (globalPyFiles ++ otherFiles).mkString(","))
+    .set("spark.jars", jvmJar.getAbsolutePath)
     .set("spark.submit.pyFiles",
       (globalPyFiles :+ globalPyFiles.head :+ "global_py_files_without_copy.py")
         .map(f => new File("/nonexistent", new File(f).getName).getPath).mkString(","))
@@ -123,6 +130,11 @@ class PythonGlobalPyFilesSuite extends QueryTest with SharedSparkSession {
        |        global_py_files_egg, global_py_files_jar, global_py_files_upper]]
        |    if values != ["egg", "jar", "upper"]:
        |        raise Exception(f"Unexpected archive values {values}")
+       |    try:
+       |        import global_py_files_jvm_jar
+       |        raise Exception("Imported a jar that is also a JVM jar of the application")
+       |    except ModuleNotFoundError:
+       |        pass
        |
        |def check_start_path():
        |    # The application's Python files are added after the worker has started.

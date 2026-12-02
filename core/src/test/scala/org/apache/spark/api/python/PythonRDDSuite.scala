@@ -57,14 +57,22 @@ class PythonRDDSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
-  test("SPARK-62000: Stopping a SparkContext deletes the copies of the application's modules") {
-    sc = new SparkContext("local", "test")
+  test("SPARK-62000: The copies of the application's Python modules are made once and are " +
+      "deleted when the SparkContext stops") {
     val dir = Utils.createTempDir()
     try {
       val module = new File(dir, "stop_module.py")
       Files.writeString(module.toPath, "value = 'stop'")
-      val copies = PythonWorkerFactory.globalPythonModulesDirectory(sc.getConf, Seq(module))
-      assert(new File(copies, module.getName).isFile)
+      val archive = new File(dir, "stop_archive.zip")
+      Files.writeString(archive.toPath, "")
+      // As spark-submit does with --py-files outside YARN.
+      val files = Seq(module, archive).map(_.getAbsolutePath).mkString(",")
+      sc = new SparkContext(new SparkConf().setMaster("local").setAppName("test")
+        .set("spark.files", files).set("spark.submit.pyFiles", files))
+      val copies = sc.env.globalPythonModulesDirectory.get
+      // Only the modules: the workers import a package from its archive.
+      assert(copies.list().toSeq === Seq(module.getName))
+      assert(sc.env.globalPythonModulesDirectory.get === copies)
       sc.stop()
       assert(!copies.exists())
     } finally {

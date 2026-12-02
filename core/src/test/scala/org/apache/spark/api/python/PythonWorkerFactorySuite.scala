@@ -36,37 +36,8 @@ import org.apache.spark.util.{ThreadUtils, Utils}
 // Tests for PythonWorkerFactory.
 class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
 
-  test("SPARK-62000: Copies of the application's Python modules are cached and cleared") {
-    val conf = sc.getConf
-    val dir = Utils.createTempDir()
-    def module(name: String): File = {
-      val file = new File(dir, name)
-      Files.writeString(file.toPath, s"value = '$name'")
-      file
-    }
-    val first = module("cache_first.py")
-    val second = module("cache_second.py")
-    try {
-      val copies = PythonWorkerFactory.globalPythonModulesDirectory(conf, Seq(first))
-      val copy = new File(copies, first.getName)
-      assert(Files.readString(copy.toPath) === "value = 'cache_first.py'")
-      // The same modules share their copies.
-      assert(PythonWorkerFactory.globalPythonModulesDirectory(conf, Seq(first)) === copies)
-      // Other modules get a directory of their own.
-      val others = PythonWorkerFactory.globalPythonModulesDirectory(conf, Seq(first, second))
-      assert(others !== copies)
-      assert(new File(others, second.getName).isFile)
-      // A removed directory is made again.
-      Utils.deleteRecursively(others)
-      val again = PythonWorkerFactory.globalPythonModulesDirectory(conf, Seq(first, second))
-      assert(new File(again, second.getName).isFile)
-      // Clearing, as SparkEnv.stop does, deletes the directory.
-      PythonWorkerFactory.clearGlobalPythonModulesDirectory()
-      assert(!again.exists())
-    } finally {
-      PythonWorkerFactory.clearGlobalPythonModulesDirectory()
-      Utils.deleteRecursively(dir)
-    }
+  test("SPARK-62000: No copies are made for an application without Python modules") {
+    assert(sc.env.globalPythonModulesDirectory.isEmpty)
   }
 
   test("SPARK-62000: A failed copy of the application's Python modules leaves no directory") {
@@ -76,18 +47,15 @@ class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
     Files.writeString(module.toPath, "value = 'ok'")
     val missing = new File(dir, "copy_missing.py")
     try {
-      val cached = PythonWorkerFactory.globalPythonModulesDirectory(conf, Seq(module))
+      val localDir = new File(Utils.getLocalDir(conf))
       def copyDirs: Set[String] =
-        cached.getParentFile.listFiles().map(_.getName).filter(_.startsWith("pyfiles")).toSet
+        localDir.listFiles().map(_.getName).filter(_.startsWith("pyfiles")).toSet
       val before = copyDirs
       intercept[NoSuchFileException] {
-        PythonWorkerFactory.globalPythonModulesDirectory(conf, Seq(module, missing))
+        PythonWorkerFactory.copyGlobalPythonModules(conf, Seq(module, missing))
       }
       assert(copyDirs === before)
-      // The cached copies of another module list stay.
-      assert(PythonWorkerFactory.globalPythonModulesDirectory(conf, Seq(module)) === cached)
     } finally {
-      PythonWorkerFactory.clearGlobalPythonModulesDirectory()
       Utils.deleteRecursively(dir)
     }
   }
