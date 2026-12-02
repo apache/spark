@@ -42,7 +42,7 @@ import org.apache.spark.util.Utils
  *
  * If star schema detection is enabled, reorder the star join plans based on heuristics.
  */
-object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
+object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with ConstraintHelper {
   /**
    * Join a list of plans together and push down the conditions into them.
    *
@@ -80,17 +80,11 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
       }
     } else {
       val (left, _) :: rest = input.toList
-      // Evaluate constraints only when a literal binding can affect the choice. On recursive
-      // calls, use the constraints carried from the previous join instead of computing the
-      // constraints of the newly built join, which itself runs constraint inference.
+      // Evaluate constraints only when a literal binding can affect the choice.
       val needConstraints = preferEffectiveJoinConditions && conf.constraintPropagationEnabled &&
         (knownConstraints.exists(_.nonEmpty) || hasLiteralBinding(conditions) ||
           input.exists { case (plan, _) => hasLiteralBinding(plan) })
-      val leftConstraints = if (needConstraints) {
-        knownConstraints.getOrElse(left.constraints)
-      } else {
-        ExpressionSet()
-      }
+      lazy val leftConstraints = knownConstraints.getOrElse(left.constraints)
       // A link that only lets constraint inference derive a new candidate-to-literal binding
       // does not restrict the rows of the joined prefix: it acts as a candidate-side filter
       // rather than a relation between the two inputs. Prefer a candidate with a link
@@ -147,8 +141,8 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
    *
    * The plan constraints already include Catalyst's constraint inference. Local conditions still
    * in `conditions` count as constraints too, since movable filters may have been extracted from
-   * either input. Only the existing bindings are read; conditions are never rewritten. The
-   * caller disables this preference when constraint propagation is disabled.
+   * either input. Conditions are never rewritten. The caller disables this preference when
+   * constraint propagation is disabled.
    */
   private def hasEffectiveJoinCondition(
       left: LogicalPlan,
@@ -163,46 +157,29 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
         c.references.nonEmpty && (canEvaluate(c, left) || canEvaluate(c, candidate))
       }
       val constraints = leftConstraints ++ candidate.constraints ++ ExpressionSet(localConditions)
-      val bindings = literalBindings(constraints)
-      if (bindings.isEmpty) {
-        true
-      } else {
-        def bindsCandidate(candidateAttr: Attribute, otherAttr: Attribute): Boolean =
-          candidate.outputSet.contains(candidateAttr) && bindings.contains(otherAttr) &&
-            !bindings.contains(candidateAttr)
+      val equalityConstraints = constraints.filter {
+        case EqualTo(_: Attribute, _: Attribute) => true
+        case EqualTo(_: Attribute, _: Literal) => true
+        case EqualTo(_: Literal, _: Attribute) => true
+        case _ => false
+      }
+      val bindings = AttributeMap((equalityConstraints ++
+        inferAdditionalConstraints(equalityConstraints)).collect {
+        case EqualTo(a: Attribute, l: Literal) if UnsafeRowUtils.isBinaryStable(a.dataType) =>
+          a -> l
+        case EqualTo(l: Literal, a: Attribute) if UnsafeRowUtils.isBinaryStable(a.dataType) =>
+          a -> l
+      }.toMap)
+      def bindsCandidate(candidateAttr: Attribute, otherAttr: Attribute): Boolean =
+        candidate.outputSet.contains(candidateAttr) && bindings.contains(otherAttr) &&
+          !bindings.contains(candidateAttr)
 
-        links.exists {
-          case EqualTo(a: Attribute, b: Attribute) =>
-            !bindsCandidate(a, b) && !bindsCandidate(b, a)
-          case _ => true
-        }
+      links.exists {
+        case EqualTo(a: Attribute, b: Attribute) =>
+          !bindsCandidate(a, b) && !bindsCandidate(b, a)
+        case _ => true
       }
     }
-  }
-
-  /**
-   * Literal bindings in `constraints`, with one round of propagation over attribute equalities,
-   * matching the granularity of the existing constraint inference. Unlike evaluating the
-   * constraints of a newly built join, this only walks the equality predicates needed here.
-   */
-  private def literalBindings(constraints: ExpressionSet): AttributeMap[Literal] = {
-    val directBindings = AttributeMap(constraints.collect {
-      case EqualTo(a: Attribute, l: Literal) if UnsafeRowUtils.isBinaryStable(a.dataType) => a -> l
-      case EqualTo(l: Literal, a: Attribute) if UnsafeRowUtils.isBinaryStable(a.dataType) => a -> l
-    }.toMap)
-    var bindings = directBindings
-    constraints.foreach {
-      case EqualTo(a: Attribute, b: Attribute)
-          if UnsafeRowUtils.isBinaryStable(a.dataType) &&
-            UnsafeRowUtils.isBinaryStable(b.dataType) =>
-        (directBindings.get(a), directBindings.get(b)) match {
-          case (Some(literal), None) => bindings = bindings + (b -> literal)
-          case (None, Some(literal)) => bindings = bindings + (a -> literal)
-          case _ =>
-        }
-      case _ =>
-    }
-    bindings
   }
 
   /**
