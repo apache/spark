@@ -873,7 +873,8 @@ case class FileSourceScanExec(
   // their raw values, so that they are not normalized, nor checked.
   lazy val inputRDD: RDD[InternalRow] = normalization match {
     case Some(norm) if supportsColumnar =>
-      val offHeap = conf.offHeapColumnVectorEnabled
+      // The reader and `vectorTypes` take the conf of the relation's session, as must this.
+      val offHeap = getSqlConf(relation.sparkSession).offHeapColumnVectorEnabled
       fileRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsWithIndexInternal { (_, batches) =>
         val columns = norm.columnarFunctions.toArray
         // The vectors of the normalized columns, reused from one batch to the next. They are
@@ -945,23 +946,19 @@ case class FileSourceScanExec(
     new ColumnarBatch(result, numRows)
   }
 
-  // The vector for the data column at `k` of the batch, which is reused if it is of the right kind.
+  // The vector for the data column at `k` of the batch, allocated for the first batch.
   private def dataVector(
       vectors: Array[WritableColumnVector],
       k: Int,
       dataType: DataType,
       numRows: Int,
       offHeap: Boolean): WritableColumnVector = {
-    val reusable = vectors(k) != null && (vectors(k) match {
-      case _: OffHeapColumnVector => offHeap
-      case _ => !offHeap
-    })
-    if (!reusable) {
-      if (vectors(k) != null) vectors(k).close()
+    if (vectors(k) == null) {
+      val capacity = math.max(numRows, 1)
       vectors(k) = if (offHeap) {
-        new OffHeapColumnVector(math.max(numRows, 1), dataType)
+        new OffHeapColumnVector(capacity, dataType)
       } else {
-        new OnHeapColumnVector(math.max(numRows, 1), dataType)
+        new OnHeapColumnVector(capacity, dataType)
       }
     }
     vectors(k).reset()

@@ -686,6 +686,54 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("a batch ORC scan normalizes data and partition CHAR values as the projection does") {
+    // ORC declares no vector types, and its partition values come as constant vectors.
+    withSQLConf(SQLConf.ORC_VECTORIZED_READER_BATCH_SIZE.key -> "4") {
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        (0 until 20).map(i => (i, Seq(null, "", "a", "abcd")(i % 4), Seq("a", "ab", "abc")(i % 3)))
+          .toDF("id", "c", "p").write.partitionBy("p").orc(path)
+        withTable("o") {
+          sql(s"CREATE TABLE o (id INT, c CHAR(4), p CHAR(3)) USING orc PARTITIONED BY (p) " +
+            s"LOCATION '$path'")
+          sql("ALTER TABLE o RECOVER PARTITIONS")
+          val query = "SELECT id, c, p FROM o"
+          val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+          withSQLConf(scanOn) {
+            val df = sql(query)
+            assert(scanOf(df).supportsColumnar)
+            checkAnswer(df, expected)
+          }
+        }
+      }
+    }
+  }
+
+  test("a batch scan read from another session uses the vector types of the relation") {
+    for ((offHeapA, offHeapB) <- Seq(("false", "true"), ("true", "false"))) {
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, c CHAR(4)) USING parquet")
+        sql("INSERT INTO t SELECT id, repeat('a', CAST(id % 4 AS INT)) FROM range(20)")
+        withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.COLUMN_VECTOR_OFFHEAP_ENABLED.key -> offHeapA) {
+          spark.table("t").createOrReplaceGlobalTempView("gv")
+          try {
+            val expected = sql("SELECT id, c FROM global_temp.gv").collect().toSeq
+            val other = spark.newSession()
+            other.conf.set(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key, "true")
+            other.conf.set(SQLConf.READ_SIDE_CHAR_PADDING.key, "true")
+            other.conf.set(SQLConf.COLUMN_VECTOR_OFFHEAP_ENABLED.key, offHeapB)
+            val df = other.sql("SELECT id, c FROM global_temp.gv")
+            assert(scanOf(df).supportsColumnar, s"$offHeapA $offHeapB")
+            checkAnswer(df, expected)
+          } finally {
+            spark.catalog.dropGlobalTempView("gv")
+          }
+        }
+      }
+    }
+  }
+
   test("standard semantics: a filter on another column discards a row before the scan checks it") {
     // With the projection, the optimizer pushes a filter on another column below the check, so
     // only the rows that it keeps are checked. The scan evaluates such a filter before it checks,
