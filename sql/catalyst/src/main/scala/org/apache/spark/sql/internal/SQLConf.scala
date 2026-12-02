@@ -2907,6 +2907,7 @@ object SQLConf {
   val DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION =
     buildConf("spark.sql.optimizer.datasourceV2JoinPushdown.validation.enabled")
       .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .version("4.5.0")
       .doc("When true, Spark runs each pushed-down JDBC join as a zero-row query first and " +
         "runs the join in Spark if the remote database rejects it.")
