@@ -23,12 +23,13 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.sql.catalyst.analysis.ApplyCharTypePaddingHelper
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Expression, NamedExpression, OuterReference, SubExprUtils, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CacheTable, Command, DeleteFromTable, LogicalPlan,
-  OverwriteByExpression, Project, ReplaceData, UncacheTable, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{CacheTable, Command, DeleteFromTable,
+  LogicalPlan, OverwriteByExpression, Project, ReplaceData, UncacheTable, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils}
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
+import org.apache.spark.sql.execution.command.CreateDataSourceTableAsSelectCommand
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
@@ -75,43 +76,64 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       // A query without commands reads its file sources through the scan, which normalizes the
       // values it returns. A write command keeps the projection, as its write and DML rules expect
       // relations without raw types. CACHE and UNCACHE TABLE read like a query, so that their
-      // cache entries match the scans of the queries.
-      val scanOwned = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED) &&
-        !plan.exists {
-          case _: CacheTable | _: UncacheTable => false
-          case _: Command => true
-          case _ => false
-        }
-      val newPlan = plan.transformUpWithNewOutput({
-        case r: LogicalRelation if scanOwned && r.relation.isInstanceOf[HadoopFsRelation] &&
-            CharVarcharReadNormalization.fromOutput(
-              CharVarcharReadMode.fromConf(conf).get, r.output).isDefined =>
-          scanOwnedRead(r, CharVarcharReadMode.fromConf(conf).get)
-        case r: LogicalRelation =>
-          ApplyCharTypePaddingHelper.readSidePadding(r, () =>
-            r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
-        case r: DataSourceV2Relation =>
-          ApplyCharTypePaddingHelper.readSidePadding(r, () =>
-            r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
-        // A lookup-only table is read through an external lookup join, which evaluates the
-        // padding projection on the lookup results.
-        case r: ExternalLookupRelation =>
-          ApplyCharTypePaddingHelper.readSidePadding(r, () =>
-            r.copy(relation = r.relation.copy(
-              output = r.relation.output.map(CharVarcharUtils.cleanAttrMetadata))))
-        case r: HiveTableRelation =>
-          ApplyCharTypePaddingHelper.readSidePadding(r, () => {
-            val cleanedDataCols = r.dataCols.map(CharVarcharUtils.cleanAttrMetadata)
-            val cleanedPartCols = r.partitionCols.map(CharVarcharUtils.cleanAttrMetadata)
-            r.copy(dataCols = cleanedDataCols, partitionCols = cleanedPartCols)
-          })
-      }, skipCond = p => p.analyzed || p.isInstanceOf[DeleteFromTable], canGetOutput = _.resolved)
+      // cache entries match the scans of the queries. The source query of an INSERT reads like a
+      // query too, so a query that a command reads is scanned the same way; the target of the
+      // INSERT keeps the projection. Otherwise a command that reads a cached table would not hit
+      // the cache entry, which the scan of the query created.
+      val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
+      val newPlan = plan match {
+        case c: InsertIntoHadoopFsRelationCommand if flagOn && !hasWriteCommand(c.query) =>
+          c.copy(query = padRelations(c.query, scanOwned = true))
+        case c: InsertIntoDataSourceCommand if flagOn && !hasWriteCommand(c.query) =>
+          c.copy(query = padRelations(c.query, scanOwned = true))
+        case c: CreateDataSourceTableAsSelectCommand if flagOn && !hasWriteCommand(c.query) =>
+          c.copy(query = padRelations(c.query, scanOwned = true))
+        case _ =>
+          padRelations(plan, scanOwned = flagOn && !hasWriteCommand(plan))
+      }
       padRowLevelConditions(padDeleteConditions(
         ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol = false)))
     } else {
       ApplyCharTypePaddingHelper.paddingForStringComparison(
         plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
     }
+  }
+
+  // Whether the plan contains a command that writes or changes data. CACHE and UNCACHE TABLE are
+  // commands too, but they read like a query.
+  private def hasWriteCommand(plan: LogicalPlan): Boolean = plan.exists {
+    case _: CacheTable | _: UncacheTable => false
+    case _: Command => true
+    case _ => false
+  }
+
+  // Pads the relations of `plan`. A scan-owned file relation is read through the scan, see
+  // scanOwnedRead; the other relations keep the projection of readSidePadding.
+  private def padRelations(plan: LogicalPlan, scanOwned: Boolean): LogicalPlan = {
+    val mode = CharVarcharReadMode.fromConf(conf).get
+    plan.transformUpWithNewOutput({
+      case r: LogicalRelation if scanOwned && r.relation.isInstanceOf[HadoopFsRelation] &&
+          CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
+        scanOwnedRead(r, mode)
+      case r: LogicalRelation =>
+        ApplyCharTypePaddingHelper.readSidePadding(r, () =>
+          r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+      case r: DataSourceV2Relation =>
+        ApplyCharTypePaddingHelper.readSidePadding(r, () =>
+          r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+      // A lookup-only table is read through an external lookup join, which evaluates the
+      // padding projection on the lookup results.
+      case r: ExternalLookupRelation =>
+        ApplyCharTypePaddingHelper.readSidePadding(r, () =>
+          r.copy(relation = r.relation.copy(
+            output = r.relation.output.map(CharVarcharUtils.cleanAttrMetadata))))
+      case r: HiveTableRelation =>
+        ApplyCharTypePaddingHelper.readSidePadding(r, () => {
+          val cleanedDataCols = r.dataCols.map(CharVarcharUtils.cleanAttrMetadata)
+          val cleanedPartCols = r.partitionCols.map(CharVarcharUtils.cleanAttrMetadata)
+          r.copy(dataCols = cleanedDataCols, partitionCols = cleanedPartCols)
+        })
+    }, skipCond = p => p.analyzed || p.isInstanceOf[DeleteFromTable], canGetOutput = _.resolved)
   }
 
   // The scan reads the mode from the relation and normalizes the values it returns, so the

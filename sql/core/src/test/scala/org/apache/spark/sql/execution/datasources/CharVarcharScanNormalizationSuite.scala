@@ -350,6 +350,25 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("an INSERT that reads a cached table hits the cache entry under the flag") {
+    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTempDir { dir =>
+        // Cache a table, then remove its files so that only a cache hit can answer the INSERT.
+        val path = new File(dir, "data").getAbsolutePath
+        Seq("ab", "a").toDF("c").write.parquet(path)
+        withTable("t", "t2") {
+          sql(s"CREATE TABLE t (c CHAR(5)) USING parquet LOCATION '$path'")
+          sql("CREATE TABLE t2 (c STRING) USING parquet")
+          sql("CACHE TABLE t")
+          val expected = sql("SELECT c FROM t").collect().map(r => Row(r.getString(0)))
+          new File(path).listFiles().filter(_.getName.endsWith(".parquet")).foreach(_.delete())
+          sql("INSERT INTO t2 SELECT c FROM t")
+          checkAnswer(sql("SELECT c FROM t2"), expected.toSeq)
+        }
+      }
+    }
+  }
+
   test("a scan without CHAR or VARCHAR columns is not normalized") {
     withSQLConf(scanOn) {
       withTempDir { dir =>
