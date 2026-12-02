@@ -24,7 +24,9 @@ import java.util.Arrays
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.{UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{LeftSide, RightSide}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.SymmetricHashJoinStateManager
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.{HDFSBackedStateStoreProvider, RocksDBStateStoreProvider, StateRepartitionUnsupportedProviderError, StateStore}
 import org.apache.spark.sql.functions.{col, count, sum, timestamp_seconds}
@@ -803,6 +805,33 @@ class StatePartitionAllColumnFamiliesReaderSuite extends StateDataSourceTestBase
               keyWithIndexValueSchema,
               partitionKeyExtractor = Some(compositeKey =>
                 Row(compositeKey.getInt(0))))
+          }
+        }
+      }
+    }
+
+    testWithChangelogConfig("SPARK-62480: stream-stream joinV4 partition key is the join key") {
+      withSQLConf(
+        SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> "4"
+      ) {
+        withTempDir { tempDir =>
+          runStreamStreamJoinQuery(tempDir.getAbsolutePath)
+          val stateBytesDf = getBytesReadDf(tempDir.getAbsolutePath)
+          validateBytesReadDfSchema(stateBytesDf)
+
+          // The key of both V4 column families is the join key followed by the event time. The
+          // join shuffles its input by the join key alone, so that is the partition key.
+          val partitionKeyType =
+            stateBytesDf.schema("partition_key").dataType.asInstanceOf[StructType]
+          assert(partitionKeyType.fieldNames.toSeq === Seq("field0"))
+          val rows = stateBytesDf.collect()
+          assert(rows.map(_.getAs[String]("column_family_name")).toSet ===
+            SymmetricHashJoinStateManager.allStateStoreNamesV4(LeftSide, RightSide).toSet)
+          rows.foreach { row =>
+            val keyBytes = row.getAs[Array[Byte]]("key_bytes")
+            val key = new UnsafeRow(2)
+            key.pointTo(keyBytes, keyBytes.length)
+            assert(row.getStruct(0).toSeq === Seq(key.getInt(0)))
           }
         }
       }
