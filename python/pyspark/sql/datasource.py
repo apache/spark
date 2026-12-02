@@ -306,10 +306,9 @@ class DataSource(ABC):
         Spark pushes the filters into the scan of a lookup before it tells the scan that it serves
         a lookup. So for a data source that also implements :meth:`reader`, while
         `spark.sql.python.filterPushdown.enabled` is true and there is a filter to push, a planning
-        of a lookup first plans a batch read, as for any batch read: Spark creates a batch reader
-        with :meth:`reader`, calls its :meth:`DataSourceReader.pushFilters` and, while
-        `spark.sql.python.limitPushdown.enabled` is false, its :meth:`DataSourceReader.partitions`,
-        and then discards that plan.
+        of a lookup first creates a batch reader with :meth:`reader` and calls its
+        :meth:`DataSourceReader.pushFilters`, as for any batch read, and then discards it. It plans
+        no batch read.
 
         .. versionadded:: 4.5.0
 
@@ -1603,25 +1602,6 @@ class DataSourceLookupReader(ABC):
         allow one, and a DECIMAL must fit its precision and scale. The results may omit a row
         that fails a pushed filter. Do not keep `parameters` after the generator ends.
 
-        Spark fails the task with a :class:`PythonException` (`PYTHON_EXCEPTION`) for an
-        exception that this method raises, and for these errors, which the Python worker
-        reports: `DATA_SOURCE_INVALID_RETURN_TYPE`, for a result that is not an iterator, an
-        item that is not an `(ordinal, row)` pair, or an ordinal that is not an `int`; and
-        `DATA_SOURCE_RETURN_SCHEMA_MISMATCH` or `DATA_SOURCE_INVALID_RETURN_TYPE`, for a row
-        that does not fit the read schema. It fails the task with
-        `DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_INPUT_ORDINAL` for an ordinal out of range,
-        and with `NULL_IN_NOT_NULL_FIELD` or `DECIMAL_OUT_OF_RANGE` for a value that does not
-        fit.
-
-        Spark may stop reading the result early, for example when a semi join has decided every
-        stream row. It then closes the generator, so `try`/`finally` and `with` blocks run. The
-        stop takes effect at the end of a batch: Python reads the pairs in batches of
-        `spark.sql.execution.arrow.maxRecordsPerBatch`, so the generator may run up to one batch
-        further. If the generator does not stop within `spark.python.task.killTimeout`, Spark
-        ends the Python worker: neither the generator's `finally` blocks nor :meth:`close` run
-        on that copy of the reader, and a later request of the task runs on a new copy of the
-        planned reader.
-
         Examples
         --------
         >>> def lookup(self, parameters):
@@ -1636,16 +1616,8 @@ class DataSourceLookupReader(ABC):
         Releases the resources of this reader, such as connections.
 
         Spark calls this method on an executor at most once on each copy of the reader, after
-        its last :meth:`lookup` call, when the task ends, also when it fails. This method must
-        return within `spark.python.task.killTimeout`; otherwise, Spark ends the Python worker
-        and fails the task. An exception from this method fails the task too. When the task has
-        failed already, that failure stays the task's error, and Spark adds the failure of this
-        method, a timeout or an exception, to it as suppressed.
-
-        Spark does not call this method, and ends the Python worker instead, when the task is
-        killed, when another thread closes the reader, when the Python worker has failed, as it
-        does after :meth:`lookup` raises an exception, and for a copy whose :meth:`lookup` does
-        not stop within `spark.python.task.killTimeout`. So do not rely on it for correctness.
+        its last :meth:`lookup` call, when the task ends. Spark may not call it, for example when
+        the task is killed, so do not rely on it for correctness.
         """
         ...
 

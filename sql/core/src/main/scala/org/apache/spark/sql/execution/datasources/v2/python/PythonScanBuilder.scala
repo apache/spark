@@ -28,13 +28,16 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 /**
  * @param lookupOnly Whether the data source serves lookups but no batch reads, so that the
  *                   builder never builds a batch scan, only lookup and micro-batch scans.
+ * @param servesLookups Whether the data source serves lookups, so that the filter pushdown pass
+ *                      plans no batch read that a lookup scan would discard.
  */
 class PythonScanBuilder(
     ds: PythonDataSourceV2,
     shortName: String,
     outputSchema: StructType,
     options: CaseInsensitiveStringMap,
-    lookupOnly: Boolean = false)
+    lookupOnly: Boolean = false,
+    servesLookups: Boolean = false)
     extends ScanBuilder
     with SupportsPushDownFilters
     with SupportsPushDownLimit
@@ -92,7 +95,11 @@ class PythonScanBuilder(
     }
 
     val dataSource = ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema))
-    ds.source.pushdownFiltersInPython(dataSource, outputSchema, filters) match {
+    // Spark pushes the filters before it tells the builder that the scan is a lookup, so for a
+    // table that serves lookups, this pass plans no batch read: a lookup scan would discard it.
+    // A batch scan then plans in `build()`, with the filter replay, as with limit pushdown on.
+    ds.source.pushdownFiltersInPython(
+      dataSource, outputSchema, filters, planReadInfo = !servesLookups) match {
       case None => filters // No filters are supported.
       case Some(result) =>
         // Filter pushdown may also return the read function and partitions. It defers that
@@ -163,7 +170,7 @@ class PythonScanBuilder(
   // Called by Spark only on the builder of a lookup scan, after `pushFilters` and at most once.
   // Spark pushes the filters into the scan before it calls this method, which is where the builder
   // learns that the scan is a lookup, so for a data source that also serves batch reads, a filter
-  // that reached Python was pushed into the batch reader. The lookup
+  // that reached Python was pushed into the batch reader, which planned no read. The lookup
   // plan replays them into the lookup reader instead, whose answer only decides which rows the
   // reader may omit, and which filters the scan reports as pushed: Spark evaluates every filter
   // of a lookup scan again on the returned rows. Spark calls no `pushLimit` on a lookup builder.

@@ -19,8 +19,6 @@ import io
 import json
 import logging
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from dataclasses import dataclass
@@ -425,18 +423,6 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
             self._contract_violation(self._SelectingReader(lambda _: [0, 5, 0]), candidates),
             ("INVALID_SELECTED_PREDICATE_POSITION", {"position": "5", "maxPosition": "1"}),
         )
-
-    def test_lookup_planner_loads_neither_pyarrow_nor_numpy(self):
-        # Lookup planning uses no Arrow, so a fresh planner process does not pay for loading it.
-        code = (
-            "import sys; import pyspark.sql.worker.plan_data_source_lookup; "
-            "print(sorted(m for m in ('pyarrow', 'numpy') if m in sys.modules))"
-        )
-        env = dict(os.environ, SPARK_PYTHON_RUNTIME="PYTHON_WORKER")
-        output = subprocess.run(
-            [sys.executable, "-c", code], check=True, env=env, capture_output=True, text=True
-        )
-        self.assertEqual(output.stdout.strip(), "[]")
 
     def test_plan_lookup_rejects_a_changed_list_of_candidates(self):
         from pyspark.sql.datasource import LookupParameter

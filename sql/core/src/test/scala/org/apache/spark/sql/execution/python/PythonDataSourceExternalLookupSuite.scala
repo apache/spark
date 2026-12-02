@@ -283,6 +283,46 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
     }
   }
 
+  test("planning a lookup of a data source that also serves batch reads plans no batch read") {
+    assume(shouldTestPandasUDFs)
+    val tierZeroPushingBatchReader =
+      """
+        |    def pushFilters(self, filters):
+        |        for f in filters:
+        |            if f != EqualTo(("tier",), 0):
+        |                yield f
+        |""".stripMargin
+    // The batch reader cannot plan a read, so a lookup planning that planned one would fail.
+    registerLookupSource(lookupSourceScript(batchReader = Some(tierZeroPushingBatchReader +
+      """
+        |    def partitions(self):
+        |        raise ValueError("a batch read was planned")
+        |
+        |    def read(self, partition):
+        |        yield (1, 0, "one")
+        |""".stripMargin)))
+    withExternalLookup(
+        SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "true",
+        SQLConf.PYTHON_LIMIT_PUSHDOWN_ENABLED.key -> "false") {
+      assert(preparedLookupJoin(
+        joinWithStream(lookupTable().hint("EXTERNAL_LOOKUP").filter("tier = 0"))).isDefined)
+    }
+    // A batch read of such a data source plans its read when the scan is built, after the
+    // filters are replayed, and keeps its pushed filters.
+    registerLookupSource(lookupSourceScript(
+      batchReader = Some(tierZeroPushingBatchReader + batchReaderMethods)))
+    withExternalLookup(
+        SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "true",
+        SQLConf.PYTHON_LIMIT_PUSHDOWN_ENABLED.key -> "false") {
+      val filtered = lookupTable().filter("tier = 0")
+      val metadata = collectFirst(filtered.queryExecution.executedPlan) {
+        case scan: BatchScanExec => scan.scan.asInstanceOf[PythonScan].getMetaData()
+      }.get
+      assert(metadata("PushedFilters") === "[EqualTo(tier,0)]")
+      checkAnswer(filtered, Row(1L, 0, "one"))
+    }
+  }
+
   test("the lookup reader's selection keeps its positions and its order") {
     assume(shouldTestPandasUDFs)
     registerLookupSource(lookupSourceScript(batchReader = None))

@@ -86,12 +86,14 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
 
   /**
    * (Driver-side) Run Python process to push down filters, get the updated
-   * data source instance and the filter pushdown result.
+   * data source instance and the filter pushdown result. `planReadInfo` false defers the
+   * planning of the read to a later pass, as when the scan may turn out to be a lookup.
    */
   def pushdownFiltersInPython(
       pythonResult: PythonDataSourceCreationResult,
       outputSchema: StructType,
-      filters: Array[Filter]): Option[PythonFilterPushdownResult] = {
+      filters: Array[Filter],
+      planReadInfo: Boolean = true): Option[PythonFilterPushdownResult] = {
     val runner = new UserDefinedPythonDataSourceFilterPushdownRunner(
       createPythonFunction(pythonResult.dataSource),
       outputSchema,
@@ -99,7 +101,7 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
       limit = None,
       // Defer planning while limit pushdown is enabled: a later limit pass, or build(), plans
       // once it is known whether a limit is pushed. Plan here only when limit pushdown is off.
-      planReadInfo = !SQLConf.get.pythonLimitPushDown
+      planReadInfo = planReadInfo && !SQLConf.get.pythonLimitPushDown
     )
     if (runner.isAnyFilterSupported) {
       Some(runner.runInPython())
@@ -725,12 +727,12 @@ private[python] class PythonDataSourceFilters(
  *                                   checks to be positive, or 0 for a selection that Spark
  *                                   rejects.
  */
-case class PythonDataSourceLookupPlan(
-    reader: Array[Byte],
-    pushedFilterIndexes: Seq[Int],
-    selectedIndexes: Seq[Int],
-    parameterTypes: Seq[DataType],
-    maxParameterRowsPerRequest: Int)
+class PythonDataSourceLookupPlan(
+    val reader: Array[Byte],
+    val pushedFilterIndexes: Seq[Int],
+    val selectedIndexes: Seq[Int],
+    val parameterTypes: Seq[DataType],
+    val maxParameterRowsPerRequest: Int)
 
 /**
  * Plan a lookup on a Python data source.
@@ -826,7 +828,7 @@ private class UserDefinedPythonDataSourceLookupPlanRunner(
     // Receive the maximum number of parameter rows per request.
     val maxParameterRowsPerRequest = dataIn.readInt()
 
-    PythonDataSourceLookupPlan(
+    new PythonDataSourceLookupPlan(
       reader = reader,
       pushedFilterIndexes = pushedFilterIndexes,
       selectedIndexes = selectedIndexes,
