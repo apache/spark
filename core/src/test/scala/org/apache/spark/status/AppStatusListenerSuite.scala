@@ -1854,31 +1854,6 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     }
   }
 
-  test("clean up used memory when BlockManager added") {
-    val listener = new AppStatusListener(store, conf, true)
-    // Add block manager at the first time
-    val driver = BlockManagerId(SparkContext.DRIVER_IDENTIFIER, "localhost", 42)
-    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(
-      time, driver, 42L, Some(43L), Some(44L)))
-    // Update the memory metrics
-    listener.updateExecutorMemoryDiskInfo(
-      listener.liveExecutors(SparkContext.DRIVER_IDENTIFIER),
-      StorageLevel.MEMORY_AND_DISK,
-      10L,
-      10L
-    )
-    // Re-add the same block manager again
-    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(
-      time, driver, 42L, Some(43L), Some(44L)))
-
-    check[ExecutorSummaryWrapper](SparkContext.DRIVER_IDENTIFIER) { d =>
-      val memoryMetrics = d.info.memoryMetrics.get
-      assert(memoryMetrics.usedOffHeapStorageMemory == 0)
-      assert(memoryMetrics.usedOnHeapStorageMemory == 0)
-      assert(memoryMetrics.totalOffHeapStorageMemory == 0)
-    }
-  }
-
   test("SPARK-62374: Driver without tasks reports no off-heap memory") {
     // A non-local driver, live or replayed from an event log written before SPARK-57867,
     // has no SparkListenerExecutorAdded event and no off-heap memory to use.
@@ -1909,6 +1884,31 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
       BlockManagerId(SparkContext.DRIVER_IDENTIFIER, "localhost", 42), 87L, Some(43L), Some(44L)))
     check[ExecutorSummaryWrapper](SparkContext.DRIVER_IDENTIFIER) { d =>
       assert(d.info.memoryMetrics.get.totalOffHeapStorageMemory === 44L)
+    }
+  }
+
+  test("clean up used memory when BlockManager added") {
+    val listener = new AppStatusListener(store, conf, true)
+    // Add block manager at the first time
+    val driver = BlockManagerId(SparkContext.DRIVER_IDENTIFIER, "localhost", 42)
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(
+      time, driver, 42L, Some(43L), Some(44L)))
+    // Update the memory metrics
+    listener.updateExecutorMemoryDiskInfo(
+      listener.liveExecutors(SparkContext.DRIVER_IDENTIFIER),
+      StorageLevel.MEMORY_AND_DISK,
+      10L,
+      10L
+    )
+    // Re-add the same block manager again
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(
+      time, driver, 42L, Some(43L), Some(44L)))
+
+    check[ExecutorSummaryWrapper](SparkContext.DRIVER_IDENTIFIER) { d =>
+      val memoryMetrics = d.info.memoryMetrics.get
+      assert(memoryMetrics.usedOffHeapStorageMemory == 0)
+      assert(memoryMetrics.usedOnHeapStorageMemory == 0)
+      assert(memoryMetrics.totalOffHeapStorageMemory == 0)
     }
   }
 
