@@ -21,7 +21,7 @@ import socket
 import sys
 import time
 from datetime import timezone
-from itertools import chain, islice
+from itertools import chain
 from typing import IO, Any, Iterator, List
 
 import pyarrow as pa
