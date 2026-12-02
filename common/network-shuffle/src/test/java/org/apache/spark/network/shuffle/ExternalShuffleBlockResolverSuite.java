@@ -23,7 +23,6 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
-import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.Set;
@@ -211,33 +210,6 @@ public class ExternalShuffleBlockResolverSuite {
     resolver.applicationRemoved("app2", false);
     assertTrue(resolver.canonicalLocalDirs.isEmpty());
     assertEquals(0, resolver.getRegisteredExecutorsSize());
-  }
-
-  /**
-   * A registration that replaces an earlier one of the same executor drops the pins of the dirs
-   * that only the earlier one referenced, with verifyBlockPathsAtRead on and off.
-   */
-  @Test
-  public void canonicalLocalDirsEvictedOnReRegistration() throws IOException {
-    TransportConf noReadVerification = new TransportConf("shuffle", new MapConfigProvider(
-      Map.of(Constants.SHUFFLE_SERVICE_VERIFY_BLOCK_PATHS_AT_READ, "false")));
-    String root = new File(System.getProperty("java.io.tmpdir"), UUID.randomUUID().toString())
-      .getAbsolutePath();
-    String sharedDir = root + "/shared";
-    for (TransportConf resolverConf : new TransportConf[] { conf, noReadVerification }) {
-      ExternalShuffleBlockResolver resolver =
-        new ExternalShuffleBlockResolver(resolverConf, null, Runnable::run);
-      resolver.registerExecutor("app0", "exec0",
-        new ExecutorShuffleInfo(new String[] { root + "/first", sharedDir }, 64, SORT_MANAGER));
-      resolver.registerExecutor("app0", "exec1",
-        new ExecutorShuffleInfo(new String[] { sharedDir }, 64, SORT_MANAGER));
-      resolver.registerExecutor("app0", "exec0",
-        new ExecutorShuffleInfo(new String[] { root + "/second" }, 64, SORT_MANAGER));
-      assertEquals(Set.of(root + "/second", sharedDir), resolver.canonicalLocalDirs.keySet());
-
-      resolver.applicationRemoved("app0", false);
-      assertTrue(resolver.canonicalLocalDirs.isEmpty());
-    }
   }
 
   @Test
@@ -556,22 +528,6 @@ public class ExternalShuffleBlockResolverSuite {
   }
 
   /**
-   * registerExecutor pins the canonical path its caller validated, not a fresh resolution, so the
-   * pinned form is the one that was checked.
-   */
-  @Test
-  public void registerExecutorPinsTheValidatedCanonicalPath() throws IOException {
-    ExternalShuffleBlockResolver resolver =
-      new ExternalShuffleBlockResolver(conf, null, Runnable::run);
-    String localDir = new File(System.getProperty("java.io.tmpdir"), "ess-pin-x").getPath();
-    Path validated = new File(System.getProperty("java.io.tmpdir"), "ess-pin-validated").toPath();
-    resolver.registerExecutor("app0", "exec0",
-      new ExecutorShuffleInfo(new String[] { localDir }, 64, SORT_MANAGER),
-      Map.of(localDir, validated));
-    assertEquals(validated, resolver.canonicalLocalDirs.get(localDir));
-  }
-
-  /**
    * With app scoping, the reload checks each executor against its own application, so an executor
    * whose local dir is in another application's directory is dropped.
    */
@@ -723,33 +679,6 @@ public class ExternalShuffleBlockResolverSuite {
     } finally {
       context.cleanup();
       JavaUtils.deleteRecursively(outsideDir);
-    }
-  }
-
-  /**
-   * A block removal checks a dir against its pin only, so an executor whose pins were evicted, as
-   * by applicationRemoved during the batch, keeps its blocks instead of following a dir resolved
-   * again. The removal pins no dir either.
-   */
-  @Test
-  public void removeBlocksSkipsBlockOfEvictedLocalDir() throws Exception {
-    TestShuffleDataContext context = new TestShuffleDataContext(1, 5);
-    context.create();
-    try {
-      String blockId = "rdd_7_0";
-      File blockFile = new File(ExecutorDiskUtils.getFilePath(
-        context.localDirs, context.subDirsPerLocalDir, blockId));
-      Files.writeString(blockFile.toPath(), "block", StandardCharsets.UTF_8);
-      ExternalShuffleBlockResolver resolver = new ExternalShuffleBlockResolver(conf, null);
-      resolver.registerExecutor("app0", "0", context.createExecutorInfo(SORT_MANAGER));
-      // As when applicationRemoved evicts them while a removal for the executor is still running.
-      resolver.canonicalLocalDirs.clear();
-
-      assertEquals(0, resolver.removeBlocks("app0", "0", new String[] { blockId }));
-      assertTrue(blockFile.exists(), "A block of a dir with no pin must not be removed");
-      assertTrue(resolver.canonicalLocalDirs.isEmpty(), "A block removal must not pin a local dir");
-    } finally {
-      context.cleanup();
     }
   }
 

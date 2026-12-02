@@ -19,8 +19,6 @@ package org.apache.spark.network.shuffle;
 
 import java.io.*;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.zip.CheckedInputStream;
@@ -36,7 +34,6 @@ import org.roaringbitmap.RoaringBitmap;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 import org.apache.spark.network.buffer.ManagedBuffer;
@@ -91,7 +88,7 @@ public class ExternalBlockHandlerSuite {
     ExecutorShuffleInfo config = new ExecutorShuffleInfo(localDirs, 16, "sort");
     ByteBuffer registerMessage = new RegisterExecutor("app0", "exec1", config).toByteBuffer();
     handler.receive(client, registerMessage, callback);
-    verify(blockResolver, times(1)).registerExecutor(eq("app0"), eq("exec1"), eq(config), any());
+    verify(blockResolver, times(1)).registerExecutor("app0", "exec1", config);
     verify(mergedShuffleManager, times(1)).registerExecutor("app0", config);
 
     verify(callback, times(1)).onSuccess(any(ByteBuffer.class));
@@ -102,25 +99,6 @@ public class ExternalBlockHandlerSuite {
         .getMetrics()
         .get("registerExecutorRequestLatencyMillis");
     assertEquals(1, registerExecutorRequestLatencyMillis.getCount());
-  }
-
-  @Test
-  public void testRegisterExecutorPassesValidatedLocalDirs() throws IOException {
-    Path root = Files.createTempDirectory("ess-handler-root");
-    try {
-      String localDir = new File(root.toFile(), "app0/blockmgr-x").getPath();
-      LocalDirValidator validator = new LocalDirValidator(new String[] { root.toString() }, false);
-      RpcHandler rootHandler =
-        new ExternalBlockHandler(streamManager, blockResolver, mergedShuffleManager, validator);
-      ExecutorShuffleInfo config = new ExecutorShuffleInfo(new String[] { localDir }, 16, "sort");
-      Map<String, Path> validated = validator.validate(new String[] { localDir }, "app0");
-      ByteBuffer msg = new RegisterExecutor("app0", "exec1", config).toByteBuffer();
-      rootHandler.receive(client, msg, mock(RpcResponseCallback.class));
-      verify(blockResolver, times(1))
-        .registerExecutor(eq("app0"), eq("exec1"), eq(config), eq(validated));
-    } finally {
-      Files.deleteIfExists(root);
-    }
   }
 
   @Test
