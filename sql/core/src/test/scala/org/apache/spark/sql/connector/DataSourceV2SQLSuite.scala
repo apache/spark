@@ -4652,13 +4652,16 @@ class DataSourceV2SQLSuiteV1Filter
         // The references of the rest of the query share one evaluation by reusing its exchange.
         withSQLConf(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
           Seq(
-            s"WITH $countedCutoff SELECT * FROM t $asOfCutoff" -> 1,
+            (s"WITH $countedCutoff SELECT * FROM t $asOfCutoff", rowsAsOfTs2, 1),
             (s"WITH $countedCutoff SELECT tt.id FROM t $asOfCutoff AS tt, cutoff AS c1, " +
-              "cutoff AS c2 WHERE c1.ts = c2.ts") -> 2
-          ).foreach { case (query, evaluations) =>
+              "cutoff AS c2 WHERE c1.ts = c2.ts", rowsAsOfTs2, 2),
+            // The time travel is in a subquery expression, evaluated by the query around it.
+            (s"WITH $countedCutoff SELECT id FROM VALUES (6), (7) AS v(id) WHERE EXISTS " +
+              s"(SELECT 1 FROM t $asOfCutoff AS tt WHERE tt.id = v.id)", Seq(Row(7)), 1)
+          ).foreach { case (query, rows, evaluations) =>
             countAcc.setValue(0)
             // Run the query only once, as each run evaluates the CTE again.
-            QueryTest.checkAnswer(sql(query), rowsAsOfTs2, checkToRDD = false)
+            QueryTest.checkAnswer(sql(query), rows, checkToRDD = false)
             assert(countAcc.value == evaluations)
           }
         }
