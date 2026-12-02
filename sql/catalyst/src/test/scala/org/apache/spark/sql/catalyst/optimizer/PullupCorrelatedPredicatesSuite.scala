@@ -510,6 +510,10 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
       .toAggregateExpression()
     assert(countBugResult(negZeroKey.groupBy($"t")($"t", pandasUdaf.as("u")),
       Seq(first($"t"))).isEmpty)
+    // A key of another type still is.
+    val intKey = lowerMax.select(Cast(coalesce($"s", Literal(1.0)), IntegerType).as("t"))
+    assert(countBugResult(intKey.groupBy($"t")($"t", pandasUdaf.as("u")), Seq(first($"t"))) ==
+      Some("1"))
     // A grouped aggregate below returns no row on empty input, so the MAX over it is NULL, not
     // the MAX over a row with its COUNT of 0.
     val groupedBelow = testRelation2.where($"a" === $"c").groupBy($"d")(count(Literal(1)).as("n"))
