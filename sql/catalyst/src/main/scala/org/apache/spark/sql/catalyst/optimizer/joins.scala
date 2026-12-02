@@ -42,7 +42,7 @@ import org.apache.spark.util.Utils
  *
  * If star schema detection is enabled, reorder the star join plans based on heuristics.
  */
-object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
+object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with ConstraintHelper {
   /**
    * Join a list of plans together and push down the conditions into them.
    *
@@ -72,15 +72,32 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
       }
     } else {
       val (left, _) :: rest = input.toList
-      // find out the first join that have at least one join condition
-      val conditionalJoin = rest.find { planJoinPair =>
+      // Classify, for each candidate, the conditions that link it to `left`: not local to either
+      // side, with references covered by the two. A link that the constraints of the two fold
+      // into a predicate of one side alone, e.g. `u.pt = v.pt` with `v.pt = 1` a constraint of
+      // `left`, pairs no rows selectively: it holds exactly where `u.pt = 1` does. Joining on it
+      // alone is close to a cross join, so a candidate that only such links connect is joined
+      // after one that a real condition links. The link itself is never removed or rewritten; it
+      // stays in `conditions` until the join or the filter that covers its references, so this
+      // changes the join order at most.
+      val linked = rest.map { planJoinPair =>
         val plan = planJoinPair._1
         val refs = left.outputSet ++ plan.outputSet
-        conditions
+        val links = conditions
           .filterNot(l => l.references.nonEmpty && canEvaluate(l, left))
           .filterNot(r => r.references.nonEmpty && canEvaluate(r, plan))
-          .exists(_.references.subsetOf(refs))
+          .filter(_.references.subsetOf(refs))
+        (planJoinPair, links)
       }
+      // find out the first join that has a condition that the constraints do not fold into a
+      // predicate of one side alone, falling back to the first one that has one at all
+      val conditionalJoin = linked
+        .find { case ((plan, _), links) =>
+          lazy val bindings = constantBindings(left, plan)
+          links.exists(!foldsToLocalPredicate(_, bindings))
+        }
+        .orElse(linked.find(_._2.nonEmpty))
+        .map(_._1)
       // pick the next one if no condition left
       val (right, innerJoinType) = conditionalJoin.getOrElse(rest.head)
 
@@ -93,6 +110,38 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
       // should not have reference to same logical plan
       createOrderedJoin(Seq((joined, Inner)) ++ rest.filterNot(_._1 eq right), others)
     }
+  }
+
+  /**
+   * Whether `condition`, a conjunct that links `left` and a candidate plan, is implied by the
+   * constraints that hold for the rows of the two to be a predicate over the output of one of
+   * them alone. This is the case for an equality `a = b` between an attribute of each side where
+   * a constraint binds `a` or `b` to a literal: the equality then holds exactly where the bound
+   * attribute's `attr = literal` predicate does. EqualNullSafe and cast-wrapped equalities are
+   * deliberately not folded, which keeps the check conservative.
+   */
+  private def foldsToLocalPredicate(
+      condition: Expression,
+      literalBindings: Map[Attribute, Literal]): Boolean = condition match {
+    case EqualTo(a: Attribute, b: Attribute) =>
+      literalBindings.contains(a) || literalBindings.contains(b)
+    case _ => false
+  }
+
+  /**
+   * The literal that the constraints of `left` and of `plan`, closed under one round of
+   * `inferAdditionalConstraints`, bind each attribute to, if any. The constraints of a plan are
+   * closed over one round of inference only, so a longer chain of equalities can miss a binding;
+   * the round here closes the common cases. Both sets are empty when constraint propagation is
+   * disabled, which makes the check above a no-op.
+   */
+  private def constantBindings(left: LogicalPlan, plan: LogicalPlan): Map[Attribute, Literal] = {
+    val constraints = left.constraints ++ plan.constraints
+    val inferred = constraints ++ inferAdditionalConstraints(constraints)
+    inferred.collect {
+      case EqualTo(a: Attribute, l: Literal) if UnsafeRowUtils.isBinaryStable(a.dataType) => (a, l)
+      case EqualTo(l: Literal, a: Attribute) if UnsafeRowUtils.isBinaryStable(a.dataType) => (a, l)
+    }.toMap
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(

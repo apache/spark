@@ -25,6 +25,8 @@ import org.apache.spark.sql.catalyst.planning.ExtractFiltersAndInnerJoins
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, InnerLike, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.LongType
 
 class JoinOptimizationSuite extends PlanTest {
 
@@ -213,6 +215,106 @@ class JoinOptimizationSuite extends PlanTest {
       .join(testRelation1, condition = Some($"f" === $"d"))
       .where(throwing)
       .select($"a", $"b", $"c", $"d", $"e", $"f")
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  // Relations of the tests below, with unique column names, for a query in which the only
+  // condition that joins an earlier relation is one that the constraints of the joined plans
+  // fold into a predicate of one side alone.
+  private val factA = LocalRelation($"spu_id".int)
+  private val factB = LocalRelation($"b_id".int, $"b_category_id".int, $"b_pt".int)
+  private val dimLv1 = LocalRelation($"lv1_id".int, $"lv1_pt".int)
+  private val dimLv2 = LocalRelation($"lv2_id".int, $"lv2_pt".int)
+  private val dimLv3 = LocalRelation($"lv3_id".int, $"lv3_root_id".int, $"lv3_pid".int,
+    $"lv3_pt".int)
+
+  // The query of the tests below: `lv1` and `lv2` are joined to `b` only by `lv1.pt = b.pt` and
+  // `lv2.pt = b.pt`, which the constraint `b.pt = 1` of `a JOIN b` folds into the predicates
+  // `lv1.pt = 1` and `lv2.pt = 1` of the dimensions alone, while `lv3` is joined to `b` by the
+  // real condition `b.category_id = lv3.id`. In the order the plans are written, `lv1` and `lv2`
+  // come before `lv3`.
+  private def degenerateKeyQuery(
+      lv1ToB: (Expression, Expression) => Expression,
+      lv2ToB: (Expression, Expression) => Expression,
+      lv3ToB: (Expression, Expression) => Expression): LogicalPlan =
+    factA.join(factB, Cross).join(dimLv1, Cross).join(dimLv2, Cross).join(dimLv3, Cross)
+      .where($"spu_id" === $"b_id" && $"b_pt" === 1 && $"b_category_id" === $"lv3_id" &&
+        lv1ToB($"lv1_pt", $"b_pt") && lv2ToB($"lv2_pt", $"b_pt") &&
+        lv3ToB($"lv3_pt", $"b_pt") &&
+        $"lv1_id" === $"lv3_root_id" && $"lv2_id" === $"lv3_pid")
+
+  private val degenerateKeyOutput = Seq($"spu_id", $"b_id", $"b_category_id", $"b_pt", $"lv1_id",
+    $"lv1_pt", $"lv2_id", $"lv2_pt", $"lv3_id", $"lv3_root_id", $"lv3_pid", $"lv3_pt")
+
+  test("SPARK-62558: reorder inner joins with a join condition that the constraints of the " +
+    "joined plans fold into a predicate of one side alone") {
+    // Only a condition that joins `lv3` really selects rows, so `lv3` joins before `lv1` and
+    // `lv2`, in the order the plans are written. Only ReorderJoin runs.
+    val query = degenerateKeyQuery(_ === _, _ === _, _ === _)
+    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
+      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt"))
+      .join(dimLv1, Cross, Some($"lv1_pt" === $"b_pt" && $"lv1_id" === $"lv3_root_id"))
+      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt" && $"lv2_id" === $"lv3_pid"))
+      .select(degenerateKeyOutput: _*)
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: reorder inner joins as written with a join condition that the constraints " +
+    "of the joined plans fold into a predicate of one side alone, if no other candidate has a " +
+    "join condition") {
+    // No candidate has a condition that joins it to `factA JOIN factB` besides one that the
+    // constraints fold into a predicate of one side alone, so the first such candidate joins, as
+    // without the folding. The order of the plans is unchanged, so no projection is injected.
+    val query = factA.join(factB, Cross).join(dimLv1, Cross)
+      .where($"spu_id" === $"b_id" && $"b_pt" === 1 && $"lv1_pt" === $"b_pt")
+    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
+      .join(dimLv1, Cross, Some($"lv1_pt" === $"b_pt"))
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: reorder inner joins as written with a join condition that the constraints " +
+    "of the joined plans fold into a predicate of one side alone, if constraint propagation is " +
+    "disabled") {
+    // Without constraint propagation, the constraints of the joined plans are empty, so no
+    // condition folds. The order of the plans is unchanged, so no projection is injected.
+    val query = degenerateKeyQuery(_ === _, _ === _, _ === _)
+    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
+      .join(dimLv1, Cross, Some($"lv1_pt" === $"b_pt"))
+      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt"))
+      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt" &&
+        $"lv1_id" === $"lv3_root_id" && $"lv2_id" === $"lv3_pid"))
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      comparePlans(ReorderJoin(query.analyze), answer.analyze)
+    }
+  }
+
+  test("SPARK-62558: reorder inner joins as written with a join condition that is null-safe, " +
+    "which the constraints of the joined plans do not fold") {
+    // A null-safe equality of two attributes does not imply a predicate of one side alone: it
+    // also holds for two nulls, which `lv1.pt = 1` does not select. So `lv1` joins as written,
+    // before `lv3`. `lv2`, joined by a plain equality, still joins after it.
+    val query = degenerateKeyQuery(_ <=> _, _ === _, _ === _)
+    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
+      .join(dimLv1, Cross, Some($"lv1_pt" <=> $"b_pt"))
+      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt" &&
+        $"lv1_id" === $"lv3_root_id"))
+      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt" && $"lv2_id" === $"lv3_pid"))
+      .select(degenerateKeyOutput: _*)
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: reorder inner joins as written with a join condition over casts, which the " +
+    "constraints of the joined plans do not fold") {
+    // An equality of two cast attributes does not imply a predicate of one side alone, so `lv1`
+    // joins as written, before `lv3`. `lv2`, joined by a plain equality, still joins after it.
+    val query = degenerateKeyQuery(
+      (l, r) => l.cast(LongType) === r.cast(LongType), _ === _, _ === _)
+    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
+      .join(dimLv1, Cross, Some($"lv1_pt".cast(LongType) === $"b_pt".cast(LongType)))
+      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt" &&
+        $"lv1_id" === $"lv3_root_id"))
+      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt" && $"lv2_id" === $"lv3_pid"))
+      .select(degenerateKeyOutput: _*)
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
   }
 }
