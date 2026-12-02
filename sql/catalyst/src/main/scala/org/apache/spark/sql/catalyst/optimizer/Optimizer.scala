@@ -2928,10 +2928,6 @@ object PushDownPredicates extends Rule[LogicalPlan] {
  * 2) the predicate is deterministic and the operator will not change any of rows.
  * 3) We don't add double evaluation OR double evaluation would be cheap OR we're configured to.
  *
- * Note: if a new push-through case is added here, or the translation applied to pushed
- * conditions changes (e.g. how aliases are substituted), also update
- * `removePushedDownFilter` in [[PushdownPredicatesAndPruneColumnsForCTEDef]], which mirrors
- * this rule's cases to locate and remove filters previously pushed into CTE definitions.
  */
 object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan transform applyLocally
@@ -3157,8 +3153,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // final plan outputs. Streaming aggregates keep the previous behavior, with conjuncts pushed
   // below them unnormalized: rules can still replace them with a Project of the raw keys (see
   // NormalizeFloatingNumbers.readsNormalizedKeys), and keeping a conjunct above one could separate
-  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator. The CTE
-  // rule PushdownPredicatesAndPruneColumnsForCTEDef uses this too, to find the filters it pushed.
+  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
   private[optimizer] def pushBelowAggregate(
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {
