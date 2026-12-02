@@ -969,13 +969,14 @@ public class CollationAwareUTF8String {
     private final StringSearch stringSearch;
     private final String text;
     private int lastStart;
-    private int resume;
+    // The last position ICU searched from.
+    private int searchedFrom;
 
     MatchIterator(final StringSearch stringSearch, final String text, final int start) {
       this.stringSearch = stringSearch;
       this.text = text;
       this.lastStart = start - 1;
-      this.resume = start - 1;
+      this.searchedFrom = start;
       stringSearch.setIndex(start);
     }
 
@@ -984,14 +985,20 @@ public class CollationAwareUTF8String {
       int index = stringSearch.next();
       while (index != StringSearch.DONE &&
           (index <= lastStart || stringSearch.getMatchLength() == 0)) {
-        resume = Math.max(resume, index) + 1;
+        searchedFrom = Math.max(searchedFrom, index) + 1;
         // No match starts on a low surrogate, so step to the next code point.
-        if (resume < text.length() && Character.isLowSurrogate(text.charAt(resume))) resume++;
-        if (resume >= text.length()) return StringSearch.DONE;
-        stringSearch.setIndex(resume);
+        if (searchedFrom < text.length() && Character.isLowSurrogate(text.charAt(searchedFrom))) {
+          searchedFrom++;
+        }
+        if (searchedFrom >= text.length()) return StringSearch.DONE;
+        stringSearch.setIndex(searchedFrom);
         index = stringSearch.next();
       }
-      if (index != StringSearch.DONE) lastStart = index;
+      if (index != StringSearch.DONE) {
+        lastStart = index;
+        // ICU's overlapping next() searches on from index + 1.
+        searchedFrom = Math.max(searchedFrom, index + 1);
+      }
       return index;
     }
   }
