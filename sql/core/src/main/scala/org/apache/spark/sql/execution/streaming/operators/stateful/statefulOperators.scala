@@ -682,20 +682,48 @@ object WatermarkSupport {
       optionalWatermarkMs: Option[Long]): Option[Expression] = {
     if (optionalWatermarkExpression.isEmpty || optionalWatermarkMs.isEmpty) return None
 
-    val watermarkAttribute = optionalWatermarkExpression.get
-    // If we are evicting based on a window, use the end of the window. Otherwise just
-    // use the attribute itself.
-    val evictionExpression =
-      if (watermarkAttribute.dataType.isInstanceOf[StructType]) {
-        LessThanOrEqual(
-          GetStructField(watermarkAttribute, 1),
-          Literal(optionalWatermarkMs.get * 1000))
-      } else {
-        LessThanOrEqual(
-          watermarkAttribute,
-          Literal(optionalWatermarkMs.get * 1000))
-      }
-    Some(evictionExpression)
+    Some(LessThanOrEqual(
+      eventTimeValue(optionalWatermarkExpression.get),
+      Literal(optionalWatermarkMs.get * 1000)))
+  }
+
+  /**
+   * The event time, in microseconds, that a watermark column carries: the column itself for a
+   * timestamp, or the end of the window for a window struct.
+   */
+  def eventTimeValue(eventTimeColumn: Expression): Expression =
+    eventTimeColumn.dataType match {
+      case window: StructType => GetStructField(eventTimeColumn, windowEndOrdinal(window))
+      case _ => eventTimeColumn
+    }
+
+  /**
+   * The ordinal of the event time in a window struct. With the fix enabled, use the first
+   * field named `end` if it is a timestamp, as required by `withWatermark`. Otherwise use the
+   * second-field ordinal 1, preserving state eviction's old choice and V4's old row read.
+   */
+  def windowEndOrdinal(window: StructType): Int = windowEndField(window).ordinal
+
+  private[sql] case class WindowEventTimeRead(
+      numFields: Int,
+      ordinal: Int,
+      readsWindowEnd: Boolean)
+
+  /**
+   * The field count and ordinal for reading a window struct from an UnsafeRow in join state V4.
+   * The old reader used two fields even for a wider struct. Its bitmap offset differs from the
+   * real layout once the struct has more than 64 fields, so the kill switch must preserve both
+   * arguments to the old read.
+   */
+  private[sql] def windowEndField(window: StructType): WindowEventTimeRead = {
+    val ordinal = window.fields.indexWhere(_.name == "end")
+    if (SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END) &&
+        ordinal >= 0 && window.fields(ordinal).dataType == TimestampType) {
+      WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
+    } else {
+      // transformWithState can set an event time column without the withWatermark type check.
+      WindowEventTimeRead(2, 1, readsWindowEnd = false)
+    }
   }
 
   /**
@@ -1674,7 +1702,11 @@ case class StreamingDeduplicateWithinWatermarkExec(
 
   protected val extraOptionOnStateStore: Map[String, String] = Map.empty
 
-  // Below three variables are defined as lazy, as evaluating these variables does not work with
+  // Read when the plan is built, so that rows expire on the same scale as the watermark.
+  private val watermarkReadsWindowEnd: Boolean =
+    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
+  // Below variables are defined as lazy, as evaluating these variables does not work with
   // canonicalized plan. Specifically, attributes in child won't have an event time column in
   // the canonicalized plan. These variables are NOT referenced in canonicalized plan, hence
   // defining these variables as lazy would avoid such error.
@@ -1682,6 +1714,15 @@ case class StreamingDeduplicateWithinWatermarkExec(
     allowMultipleEventTimeColumns = false).get
   private lazy val delayThresholdMs = eventTimeCol.metadata.getLong(EventTimeWatermark.delayKey)
   private lazy val eventTimeColOrdinal: Int = child.output.indexOf(eventTimeCol)
+  // The event time of a row, in microseconds, as the watermark reads it: the end of the window
+  // for a window struct column.
+  @transient private lazy val eventTimeMicros: UnsafeRow => Long =
+    EventTimeWatermarkExec.eventTimeValue(eventTimeCol, watermarkReadsWindowEnd) match {
+      case _: Attribute => row => row.getLong(eventTimeColOrdinal)
+      case value =>
+        val projection = UnsafeProjection.create(value :: Nil, child.output)
+        row => projection(row).getLong(0)
+    }
 
   protected def initializeReusedDupInfoRow(): Option[UnsafeRow] = {
     val timeoutToUnsafeRow = UnsafeProjection.create(schemaForValueRow)
@@ -1697,9 +1738,7 @@ case class StreamingDeduplicateWithinWatermarkExec(
     assert(reusedDupInfoRow.isDefined, "This should have reused row.")
     val timeoutRow = reusedDupInfoRow.get
 
-    // We expect data type of event time column to be TimestampType or TimestampNTZType which both
-    // are internally represented as Long.
-    val timestamp = data.getLong(eventTimeColOrdinal)
+    val timestamp = eventTimeMicros(data)
     // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
     val expiresAt = timestamp + DateTimeUtils.millisToMicros(delayThresholdMs)
 
