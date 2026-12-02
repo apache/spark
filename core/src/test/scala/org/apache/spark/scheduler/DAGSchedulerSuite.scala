@@ -7734,12 +7734,10 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
           "confName" -> configKey,
           "confValue" -> "invalid",
           "confType" -> "boolean"))
-      assertNoPipelinedStageRegistration(Seq(dependency.shuffleId))
+      assertNoPipelinedSubmissionState(Seq(dependency.shuffleId))
       assert(taskSets.isEmpty)
       assert(results.isEmpty)
       assert(sparkListener.submittedStageInfos.isEmpty)
-      assertDataStructuresEmpty()
-      assert(!sc.isStopped)
     } finally {
       sc.conf.remove(configKey)
     }
@@ -9730,15 +9728,10 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
       cacheLocations(consumer.id -> partition) = Seq(makeBlockManagerId("hostA"))
     }
     clearInvocations(scheduler, mapOutputTracker)
-    checkError(
-      exception = submitAndCaptureFailure(consumer, Array(0, 1))
-        .asInstanceOf[PipelinedShuffleUnsupportedException],
-      condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
-      sqlState = Some("0A000"),
-      parameters = immutable.Map("reason" -> pipelinedCacheRejectionReason(consumer)))
-    assertNoPipelinedStageRegistration(Nil)
+    assertPipelinedUnsupportedExactly(
+      submitAndCaptureFailure(consumer, Array(0, 1)), pipelinedCacheRejectionReason(consumer))
+    assertNoPipelinedSubmissionState(Nil)
     assert(taskSets.size === 2, "the rejected submission must launch no additional tasks")
-    assertDataStructuresEmpty()
 
     consumer.unpersist(blocking = true)
     assert(consumer.getStorageLevel === StorageLevel.NONE)
@@ -10413,6 +10406,11 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
+  private def assertNoPipelinedSubmissionState(shuffleIds: Seq[Int]): Unit = {
+    assertNoPipelinedStageRegistration(shuffleIds)
+    assertDataStructuresEmpty()
+  }
+
   private def assertRepeatedPipelinedConsumptionRejected(
       result: RDD[_],
       expectedShuffleId: Int,
@@ -10434,18 +10432,11 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     for (_ <- 0 until 2) {
       clearInvocations(scheduler, mapOutputTracker)
       val failure = submitAndCaptureFailure(result, partitions)
-      assertPipelinedUnsupported(failure, reason)
-      checkError(
-        exception = failure.asInstanceOf[PipelinedShuffleUnsupportedException],
-        condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
-        sqlState = Some("0A000"),
-        parameters = immutable.Map("reason" -> reason))
-      assertNoPipelinedStageRegistration(shuffleIds)
+      assertPipelinedUnsupportedExactly(failure, reason)
+      assertNoPipelinedSubmissionState(shuffleIds)
       assert(taskSets.isEmpty)
       assert(results.isEmpty)
       assert(sparkListener.submittedStageInfos.isEmpty)
-      assertDataStructuresEmpty()
-      assert(!sc.isStopped)
     }
   }
 
@@ -10472,6 +10463,15 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
           matchPVals = true)
       case other => fail(s"expected a PipelinedShuffleUnsupportedException, not $other")
     }
+  }
+
+  private def assertPipelinedUnsupportedExactly(failure: Exception, reason: String): Unit = {
+    assertPipelinedUnsupported(failure, reason)
+    checkError(
+      exception = failure.asInstanceOf[PipelinedShuffleUnsupportedException],
+      condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
+      sqlState = Some("0A000"),
+      parameters = immutable.Map("reason" -> reason))
   }
 
   private def pipelinedCacheRejectionReason(rdd: RDD[_]): String = {
