@@ -306,6 +306,16 @@ private[sql] object BufferElementSizer extends Logging {
   private def referenceArrayBytes(length: Int): Long = referenceArrays.size(length)
 
   /**
+   * Whether a decimal keeps a BigDecimal, rather than being compact (a long). One that keeps it
+   * returns it from `toJavaBigDecimal` and `toBigDecimal`, and a compact one makes a new one each
+   * time: always from `toBigDecimal`, and from `toJavaBigDecimal` apart from the JVM's constants
+   * (0, and 1 to 10 at scale 0). So two reads of each that return one object show that it keeps
+   * it. `toJavaBigDecimal` goes first because a compact decimal's is a single object.
+   */
+  private def keepsBigDecimal(d: Decimal): Boolean =
+    (d.toJavaBigDecimal eq d.toJavaBigDecimal) && (d.toBigDecimal eq d.toBigDecimal)
+
+  /**
    * A decimal's bytes: its object and, when it keeps a BigDecimal (not compact), the scala and
    * java BigDecimal objects and the BigInteger the java one keeps, if it keeps one. The decimals
    * that UnsafeRow and UnsafeArrayData getters return for more than 18 digits keep a new
@@ -316,11 +326,10 @@ private[sql] object BufferElementSizer extends Logging {
    * bit length.
    */
   private def decimalBytes(d: Decimal): Long = {
-    val scalaDecimal = d.keptBigDecimalOrNull
-    if (scalaDecimal == null) {
+    if (!keepsBigDecimal(d)) {
       decimalShell
     } else {
-      val javaDecimal = scalaDecimal.bigDecimal
+      val javaDecimal = d.toJavaBigDecimal
       val unscaled = javaDecimal.unscaledValue
       val bits = unscaled.bitLength
       val bigInteger = if (bits > 5 && (unscaled eq javaDecimal.unscaledValue)) {

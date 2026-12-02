@@ -206,9 +206,6 @@ final class Decimal extends Ordered[Decimal] with Serializable {
     }
   }
 
-  /** The BigDecimal this decimal keeps, or null when it is compact (a long); never a new one. */
-  private[sql] def keptBigDecimalOrNull: BigDecimal = decimalVal
-
   def toScalaBigInt: BigInt = {
     if (decimalVal.ne(null)) {
       decimalVal.toBigInt

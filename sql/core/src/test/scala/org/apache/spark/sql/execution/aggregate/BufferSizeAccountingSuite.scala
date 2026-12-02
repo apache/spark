@@ -569,6 +569,20 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62487: a compact decimal counts its object alone, whatever its precision") {
+    // Decimal(BigInteger) and Decimal(Long) make compact decimals of precision 38 and 20, and the
+    // BigDecimal toJavaBigDecimal returns for 0 to 10 at scale 0 is a JVM-wide constant: none of
+    // them keeps a BigDecimal, so counting one for them would exceed the real size.
+    for ((name, value) <- Seq[(String, Int => Decimal)](
+        ("precision 38, values 0 to 10", i => Decimal(java.math.BigInteger.valueOf(i % 11))),
+        ("precision 20", i => Decimal(1000000L * (i + 1))))) {
+      check(s"collect_list of compact decimals, $name", collectList(DecimalType(38, 0)),
+          primitiveFloor) {
+        update(_, _, (0 until 10000).map(value))
+      }
+    }
+  }
+
   test("SPARK-62487: collect_set counts the box of each double or float it keeps") {
     // collect_set keeps a double's or float's bits in a new box, even when the input is shared.
     for (literal <- Seq(Literal(1000.5), Literal(1000.5f))) {
