@@ -3009,8 +3009,10 @@ object SQLConf {
     buildConf("spark.sql.optimizer.preserveQueryFilterOrder.enabled")
       .doc("When true, preserves the order and grouping of filters in the query when planning " +
         "Data Source V2 scans, excluding filters fully evaluated by the data source. Other " +
-        "optimizer rules may still rewrite filters. When false, Spark uses the previous " +
-        "filter ordering and grouping.")
+        "optimizer rules may still rewrite filters. When false, Spark evaluates post-scan " +
+        "filters in the order returned by filter pushdown and combines them with " +
+        "left-associated ANDs. This can place filters translated for the data source before " +
+        "filters Spark cannot translate.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
