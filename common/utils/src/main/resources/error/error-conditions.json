@@ -3440,6 +3440,12 @@
     },
     "sqlState" : "23000"
   },
+  "GRAPH_NO_MESSAGES" : {
+    "message" : [
+      "<operation> needs at least one message. Set messages with <methods>."
+    ],
+    "sqlState" : "42K0E"
+  },
   "GRAPH_NULL_DATAFRAME" : {
     "message" : [
       "The <dataFrameKind> DataFrame must not be null."
