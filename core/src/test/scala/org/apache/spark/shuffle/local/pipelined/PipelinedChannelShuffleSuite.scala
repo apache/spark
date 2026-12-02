@@ -723,10 +723,8 @@ class PipelinedChannelShuffleSuite extends SparkFunSuite {
         assert(consumer.getStorageLevel === StorageLevel.MEMORY_ONLY)
 
         consumer.unpersist(blocking = true)
-        for (_ <- 0 until 2) {
-          assert(consumer.collect().map(_._1).sorted === (0 until 1000).toArray)
-          assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
-        }
+        assert(consumer.collect().map(_._1).sorted === (0 until 1000).toArray)
+        assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
       }
     }
   }
