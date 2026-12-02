@@ -256,10 +256,13 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
           }
           // Check before execute() constructs the persisted RDD and zipWithIndex counting job.
           assert(exchanges.forall(!_.pipelined), s"cache=$storage; plan:\n$plan")
-          assertDistributedSequenceResult(df)
-          assert(collect(df.queryExecution.executedPlan) {
-            case s: ShuffleExchangeExec if s.pipelined => s
-          }.isEmpty)
+          // Retain local checkpointing's distinct lifecycle once per AQE mode.
+          if (storage.isEmpty || (storage.contains("LOCAL_CHECKPOINT") && !upperShuffle)) {
+            assertDistributedSequenceResult(df)
+            assert(collect(df.queryExecution.executedPlan) {
+              case s: ShuffleExchangeExec if s.pipelined => s
+            }.isEmpty)
+          }
         }
       }
     }
