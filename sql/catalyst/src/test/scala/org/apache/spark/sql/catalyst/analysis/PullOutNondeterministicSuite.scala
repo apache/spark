@@ -78,12 +78,62 @@ class PullOutNondeterministicSuite extends AnalysisTest {
     checkPullOutSubquery(Exists(ndPlan))
   }
 
+  test("SPARK-62351: aggregate with a nondeterministic subquery inside a grouping expression") {
+    val pulled = ScalarSubquery(ndPlan).as("_nondeterministic")
+    checkAnalysis(
+      r.groupBy(ScalarSubquery(ndPlan) + 1)(count(b).as("cnt")),
+      r.select(a, b, pulled).groupBy(pulled.toAttribute + 1)(count(b).as("cnt"))
+    )
+  }
+
+  test("SPARK-62351: aggregate with a deterministic subquery next to a nondeterministic leaf") {
+    val subquery = ScalarSubquery(LocalRelation($"c".int))
+    checkAnalysis(
+      r.groupBy(Rand(10), subquery)(count(b).as("cnt")),
+      r.select(a, b, rnd).groupBy(rndref, subquery)(count(b).as("cnt"))
+    )
+  }
+
   test("SPARK-62351: aggregate with a nondeterministic leaf and subquery in grouping") {
     val subquery = ScalarSubquery(ndPlan)
     val pulled = subquery.as("_nondeterministic")
     checkAnalysis(
       r.groupBy(Rand(10), subquery)(count(b).as("cnt")),
-      r.select(a, b, rnd, pulled).groupBy(rndref, pulled.toAttribute)(count(b).as("cnt"))
+      r.select(a, b, rnd).select(a, b, rndref, pulled)
+        .groupBy(rndref, pulled.toAttribute)(count(b).as("cnt"))
+    )
+  }
+
+  test("SPARK-62351: nondeterministic IN subquery whose values have a nondeterministic leaf") {
+    val query = ListQuery(LocalRelation($"d".boolean).where(Rand(20) > Literal(0.5)), numCols = 1)
+    // The IN reads the pulled-out leaf, so the leaf is evaluated once.
+    val pulled = InSubquery(Seq(rndref < Literal(0.5)), query).as("_nondeterministic")
+    checkAnalysis(
+      r.groupBy(InSubquery(Seq(Rand(10) < Literal(0.5)), query))(count(b).as("cnt")),
+      r.select(a, b, rnd).select(a, b, rndref, pulled)
+        .groupBy(pulled.toAttribute)(count(b).as("cnt"))
+    )
+  }
+
+  test("SPARK-62351: nondeterministic subquery in the values of a deterministic IN subquery") {
+    val subquery = ScalarSubquery(ndPlan)
+    val query = ListQuery(LocalRelation($"d".int), numCols = 1)
+    val pulled = subquery.as("_nondeterministic")
+    checkAnalysis(
+      r.groupBy(InSubquery(Seq(subquery), query))(count(b).as("cnt")),
+      r.select(a, b, pulled)
+        .groupBy(InSubquery(Seq(pulled.toAttribute), query))(count(b).as("cnt"))
+    )
+  }
+
+  test("SPARK-62351: subquery inside a pulled-out nondeterministic expression") {
+    val subquery = ScalarSubquery(ndPlan)
+    val shuffled = Shuffle(CreateArray(Seq(subquery)), Some(1L))
+    val pulled = shuffled.as("_nondeterministic")
+    // The subquery in the select list is not grouped, and stays as it is.
+    checkAnalysis(
+      r.groupBy(shuffled)(subquery.as("s"), count(b).as("cnt")),
+      r.select(a, b, pulled).groupBy(pulled.toAttribute)(subquery.as("s"), count(b).as("cnt"))
     )
   }
 

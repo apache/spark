@@ -50,8 +50,9 @@ object NondeterministicExpressionCollection {
   /**
    * Collects the nondeterministic scalar and EXISTS subqueries in `expressions`, and the IN
    * subqueries whose subquery plan is nondeterministic. [[getNondeterministicToAttributes]] does
-   * not look into a subquery plan, so it cannot pull out what makes them nondeterministic. A
-   * subquery inside a collected one is not collected on its own.
+   * not look into a subquery plan, so it cannot pull them out. Call this after replacing what
+   * [[getNondeterministicToAttributes]] collects. Otherwise a subquery inside a collected
+   * expression is collected again.
    */
   def getNondeterministicSubqueriesToAttributes(
       expressions: Seq[Expression]): LinkedHashMap[Expression, NamedExpression] = {

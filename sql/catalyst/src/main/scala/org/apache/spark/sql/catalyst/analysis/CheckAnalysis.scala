@@ -816,9 +816,8 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               messageParameters = Map.empty)
 
           case a: Aggregate =>
-            // Validate first. PullOutNondeterministic leaves nondeterministic grouping expressions
-            // in place when one of them has an aggregate function, which fails here with
-            // GROUP_BY_AGGREGATE.
+            // Validate first. PullOutNondeterministic can leave nondeterministic grouping
+            // expressions next to an aggregate function, which fails here with GROUP_BY_AGGREGATE.
             ExprUtils.assertValidAggregation(a)
             a.groupingExpressions.foreach(
               expression =>

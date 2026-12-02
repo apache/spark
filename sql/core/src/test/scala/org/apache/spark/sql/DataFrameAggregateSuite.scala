@@ -1105,7 +1105,7 @@ class DataFrameAggregateSuite extends SharedSparkSession
     )
   }
 
-  test("SPARK-62351: nondeterministic aggregate function in GROUP BY") {
+  test("SPARK-62351: aggregate function and nondeterministic expression in GROUP BY") {
     val intSum = new Aggregator[Int, Int, Int] {
       override def zero: Int = 0
       override def reduce(b: Int, a: Int): Int = b + a
@@ -1124,6 +1124,13 @@ class DataFrameAggregateSuite extends SharedSparkSession
       context =
         ExpectedContext(fragment = "apply", callSitePattern = getCurrentClassCallSitePattern)
     )
+    // A deterministic aggregate function next to a nondeterministic expression fails the same
+    // way, without an internal alias in the error.
+    Seq(sum($"key") + rand(1), shuffle(array(sum($"key")))).foreach { groupBy =>
+      val e = intercept[AnalysisException](testData.groupBy(groupBy).count())
+      assert(e.getCondition == "GROUP_BY_AGGREGATE")
+      assert(!e.getMessage.contains("_nondeterministic"))
+    }
   }
 
   private def assertNoExceptions(c: Column): Unit = {
