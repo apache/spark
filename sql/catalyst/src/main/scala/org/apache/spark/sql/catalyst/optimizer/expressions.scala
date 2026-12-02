@@ -2049,7 +2049,11 @@ object FoldablePropagation extends Rule[LogicalPlan] with AliasHelper {
  * Removes [[Cast Casts]] that are unnecessary because the input is already the correct type.
  */
 object SimplifyCasts extends Rule[LogicalPlan] {
-  def apply(plan: LogicalPlan): LogicalPlan = plan.transformAllExpressionsWithPruning(
+  def apply(plan: LogicalPlan): LogicalPlan =
+    simplify(plan, SQLConf.get.getConf(SQLConf.LEGACY_SIMPLIFY_CASTS_DROP_LOSSY_INNER_CAST))
+
+  private def simplify(plan: LogicalPlan, dropLossyInnerCast: Boolean): LogicalPlan =
+    plan.transformAllExpressionsWithPruning(
     _.containsPattern(CAST), ruleId) {
     // Annotated STRING (flag off) is not unconstrained STRING. Dropping CAST(... AS STRING)
     // would hide the type change. First-class CHAR/VARCHAR already fail e.dataType == StringType.
@@ -2057,7 +2061,8 @@ object SimplifyCasts extends Rule[LogicalPlan] {
       if e.dataType == StringType && e.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) => c
     case Cast(e, dataType, _, _) if e.dataType == dataType => e
     case c @ Cast(Cast(e, dt1: NumericType, _, _), dt2: NumericType, _, _)
-        if isWiderCast(e.dataType, dt1) && isWiderCast(dt1, dt2) =>
+        if isWiderCast(e.dataType, dt1) && isWiderCast(dt1, dt2) &&
+          canDropInnerCast(e.dataType, dt1, dropLossyInnerCast) =>
       c.copy(child = e)
     case c @ Cast(e, dataType, _, _) => (e.dataType, dataType) match {
       case (ArrayType(from, false), ArrayType(to, true)) if from == to => e
@@ -2076,6 +2081,14 @@ object SimplifyCasts extends Rule[LogicalPlan] {
   // any precision or range.
   private def isWiderCast(from: DataType, to: NumericType): Boolean =
     from.isInstanceOf[NumericType] && Cast.canUpCast(from, to)
+
+  // INT/BIGINT -> FLOAT and BIGINT -> DOUBLE are up-casts that round, so dropping such an inner
+  // cast changes the result.
+  private def canDropInnerCast(
+      from: DataType, to: DataType, dropLossyInnerCast: Boolean): Boolean = (from, to) match {
+    case (IntegerType | LongType, FloatType) | (LongType, DoubleType) => dropLossyInnerCast
+    case _ => true
+  }
 }
 
 

@@ -10185,6 +10185,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_SIMPLIFY_CASTS_DROP_LOSSY_INNER_CAST =
+    buildConf("spark.sql.legacy.simplifyCasts.dropLossyInnerCast")
+      .internal()
+      .doc("When true, SimplifyCasts drops a rounding inner cast such as " +
+        "CAST(CAST(int AS FLOAT) AS DOUBLE), losing the FLOAT rounding, as in Spark 4.5 and " +
+        "earlier. When false, such inner casts are kept.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val TIME_TYPE_ENABLED =
     buildConf("spark.sql.timeType.enabled")
       .internal()
