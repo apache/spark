@@ -116,6 +116,14 @@ private[graph] object GraphErrors {
       messageParameters = Map("columnName" -> quoteIdentifier(columnName)))
   }
 
+  def noMessagesError(operation: String, methods: Seq[String]): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "GRAPH_NO_MESSAGES",
+      messageParameters = Map(
+        "operation" -> operation,
+        "methods" -> methods.map(m => s"`$m`").mkString(", ")))
+  }
+
   def duplicateAccumulatorNameError(name: String): AnalysisException = {
     new AnalysisException(
       errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.DUPLICATE",
