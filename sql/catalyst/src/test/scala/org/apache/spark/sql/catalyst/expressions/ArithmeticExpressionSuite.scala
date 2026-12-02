@@ -1177,7 +1177,9 @@ class ArithmeticExpressionSuite extends SparkFunSuite with ExpressionEvalHelper 
     }
 
     // try_divide / try_mod run Divide / Remainder in TRY mode, which return null on error.
-    Seq(DoubleType -> divide, IntegerType -> remainder).foreach { case (dt, op) =>
+    // IntegralDivide and Pmod stay nullable in TRY mode too, as before.
+    Seq(DoubleType -> divide, IntegerType -> remainder, LongType -> integralDivide,
+        IntegerType -> pmod, decimal -> pmod).foreach { case (dt, op) =>
       assert(op(ref(dt, nullable = false), ref(dt, nullable = false), EvalMode.TRY).nullable)
     }
   }
