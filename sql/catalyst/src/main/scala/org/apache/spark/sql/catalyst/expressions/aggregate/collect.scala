@@ -289,19 +289,30 @@ case class CollectSet(
     if (sizer == null) super.merge(buffer, other) else accountedMerge(buffer, other, sizer)
   }
 
-  // Out of line, so that `merge` stays as small as without accounting. Element by element, so
-  // that each value the set adds is counted: the same lookups and inserts as `++=`, which on
-  // Scala 2.13 reuses `other`'s hash codes (`add` computes them again) but doesn't grow the table
-  // as it adds, so its chains grow instead.
+  // Out of line, so that `merge` stays as small as without accounting. Into an empty buffer (a
+  // group's first partial) every value of `other` is new: `++=` adds them all, reusing the hash
+  // codes `other` keeps, and one pass counts them in the order the loop below would. Into a
+  // non-empty buffer, element by element, so that each value the set adds is counted: the same
+  // lookups and inserts as `++=`, which on Scala 2.13 reuses `other`'s hash codes (`add` computes
+  // them again) but doesn't grow the table as it adds, so its chains grow instead.
   private def accountedMerge(
       buffer: mutable.HashSet[Any],
       other: mutable.HashSet[Any],
       sizer: BufferElementSizer): mutable.HashSet[Any] = {
     val values = other.iterator
-    while (values.hasNext) {
-      val value = values.next()
-      if (buffer.add(value)) {
-        addAccountedBufferBytes(sizer.setMergedBytes(value, buffer.size))
+    if (buffer.isEmpty) {
+      buffer ++= other
+      var newSize = 0
+      while (values.hasNext) {
+        newSize += 1
+        addAccountedBufferBytes(sizer.setMergedBytes(values.next(), newSize))
+      }
+    } else {
+      while (values.hasNext) {
+        val value = values.next()
+        if (buffer.add(value)) {
+          addAccountedBufferBytes(sizer.setMergedBytes(value, buffer.size))
+        }
       }
     }
     buffer

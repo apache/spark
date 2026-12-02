@@ -24,7 +24,7 @@ import scala.util.Try
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AccountedSize, BufferElementSizer, BufferSizeAccountedAggregate, BufferValueSharing, CollectList, CollectSet, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
@@ -36,10 +36,15 @@ import org.apache.spark.util.{SizeEstimator, Utils}
  * Checks the buffer size accounting of collect_list and collect_set against ground truth: every
  * object the buffer references, counted once, at the size the running JVM gives it (read from
  * Unsafe field and array offsets, independently of SizeEstimator and of the sizer's own layout
- * model). The accounting must never exceed it (it is a lower bound), and must reach at least 95%
- * of it for strings and structs and 85% for boxed primitives, whose buffers' spare capacity it
- * can't see (90% and 80% with 8-byte pointers). It checks the layout the running JVM has: run it
- * with -XX:-UseCompressedOops to check the layout of heaps of 32 GB or more.
+ * model). The accounting must never exceed it (it is a lower bound), and must reach at least the
+ * floor each check states: usually 95% for strings, binary values and the structs, arrays and
+ * maps of them, and 85% for boxed primitives and the containers of decimals, timestamps or
+ * intervals, whose buffers' spare capacity it can't see (90% and 80% with 8-byte pointers).
+ * collect_set of decimals with a fraction has a floor of 65%, for the string JDK 17 caches in
+ * them. Values that count 0 by design (shared through a literal, a user-defined function or
+ * array_repeat, and booleans, bytes and nulls) are checked against the upper bound only. It
+ * checks the layout the running JVM has: run it with -XX:-UseCompressedOops to check the layout
+ * of heaps of 32 GB or more.
  */
 class BufferSizeAccountingSuite extends SparkFunSuite {
 
@@ -177,13 +182,15 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
 
   // Final mode: merges partial buffers that went through serialize, a copy of the bytes (as
   // UnsafeRow.getBinary makes) and deserialize, so their values are views into those bytes. The
-  // partials are built by a copy of the aggregate, without accounting, as by another task.
+  // partials are built without accounting, as by another task: by `producer`, or else by a copy
+  // of the aggregate.
   private def mergePartials[T](
       agg: TypedImperativeAggregate[T],
       buffer: T,
-      partials: Seq[Seq[Any]]): T = {
-    val partialAgg = agg.withNewMutableAggBufferOffset(0)
-      .asInstanceOf[TypedImperativeAggregate[T]]
+      partials: Seq[Seq[Any]],
+      producer: Option[TypedImperativeAggregate[T]] = None): T = {
+    val partialAgg = producer.getOrElse(agg.withNewMutableAggBufferOffset(0)
+      .asInstanceOf[TypedImperativeAggregate[T]])
     partials.foldLeft(buffer) { (b, values) =>
       val bytes = partialAgg.serialize(update(partialAgg, partialAgg.createAggregationBuffer(),
         values))
@@ -290,6 +297,29 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     check("structs, 500 partials x 20", collectList(structType), stringFloor) {
       mergePartials(_, _, (0 until 500).map(p => (0 until 20).map(i => toUnsafe(InternalRow(
         i.toLong, UTF8String.fromString(f"$p%06d-$i%05d-$pad"))).copy())))
+    }
+  }
+
+  test("SPARK-62487: merges count values when the child is unbound (Final and PartialMerge)") {
+    // AggregationIterator binds only Partial and Complete functions, so Final and PartialMerge
+    // ones keep an AttributeReference child. BufferValueSharing doesn't take it for an input
+    // column, so their sizers count 0 for the values `update` would keep uncopied; merges must
+    // count them anyway, since a partial buffer's bytes make them new. The partials are built
+    // with a bound column, as the Partial aggregate of another task builds them.
+    for ((dataType, floor) <- Seq[(DataType, Double)]((LongType, primitiveFloor),
+        (DecimalType(10, 2), primitiveFloor), (DecimalType(38, 0), primitiveFloor),
+        (BinaryType, stringFloor))) {
+      val unbound = AttributeReference("v", dataType)()
+      assert(BufferValueSharing.mayShareValues(unbound), dataType)
+      val partials = (0 until 500).map(p => (0 until 20).map(i => valueOf(dataType, p * 20 + i)))
+      check(s"collect_list of $dataType, unbound child, 500 partials x 20", CollectList(unbound),
+          floor) {
+        mergePartials(_, _, partials, Some(collectList(dataType)))
+      }
+      check(s"collect_set of $dataType, unbound child, 500 partials x 20", CollectSet(unbound),
+          floor) {
+        mergePartials(_, _, partials, Some(collectSet(dataType)))
+      }
     }
   }
 
@@ -409,6 +439,29 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       check(s"$dataType, 90% null, 512 partials x 16", respectNulls, floor) {
         mergePartials(_, _, (0 until 512).map(p => (0 until 16).map(i => value(p * 16 + i))))
       }
+    }
+  }
+
+  test("SPARK-62487: ints in the JVM's Integer cache count 0, wherever its top is") {
+    // -XX:AutoBoxCacheMax raises the top of the Integer cache, whose boxes all rows then share.
+    // The values repeat: with a cache that holds them (as with -XX:AutoBoxCacheMax=20000) the
+    // buffers keep a box for each distinct value only, which the checks hold to the upper bound;
+    // without one, every value has its own box and the checks have the usual floor.
+    val values = (0 until 10000).map(i => 128 + (i % 1000) * 19)
+    val cached = Integer.valueOf(values.max) eq Integer.valueOf(values.max)
+    val floor = if (cached) 0.0 else primitiveFloor
+    val partials = values.grouped(20).toSeq
+    check("collect_list of ints above 127, copied", collectList(IntegerType), floor) {
+      update(_, _, values)
+    }
+    check("collect_list of ints above 127, 500 partials x 20", collectList(IntegerType), floor) {
+      mergePartials(_, _, partials)
+    }
+    check("collect_set of ints above 127, copied", collectSet(IntegerType), floor) {
+      update(_, _, values)
+    }
+    check("collect_set of ints above 127, 500 partials x 20", collectSet(IntegerType), floor) {
+      mergePartials(_, _, partials)
     }
   }
 
@@ -546,9 +599,10 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
         TimestampNTZNanosType(), TimestampLTZNanosType())) {
       checkEveryMode(dataType, primitiveFloor)
     }
-    // Hashing a BigDecimal with a fraction (scala's BigDecimal.hashCode -> doubleValue ->
-    // toString) caches its string in it, about 80 bytes that collect_set's values then keep and
-    // the accounting leaves out (0.70-0.72 of the real size).
+    // On JDK 17, hashing a BigDecimal with a fraction (scala's BigDecimal.hashCode -> doubleValue
+    // -> toString) caches its string in it, about 80 bytes that collect_set's values then keep and
+    // the accounting leaves out (0.70-0.72 of the real size). JDK 21's doubleValue doesn't make
+    // the string, and the set's values reach the usual floor.
     for (dataType <- Seq(DecimalType(38, 18), DecimalType(19, 2))) {
       checkEveryMode(dataType, primitiveFloor, setFloor = Some(0.65))
     }
@@ -907,6 +961,20 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     set.stopBufferAccounting()
     assert(size.bytes == bytes)
     assert(listBuffer.last == 4000000L && setBuffer.contains(4000000L))
+  }
+
+  test("SPARK-62487: a value an update fails to size counts 0, as do the later ones") {
+    // Every Partial and Complete update sizes its value through listAppendedBytes or
+    // setAddedBytes. A value they can't size (a string on a long sizer, as a bug in the sizer
+    // would make) returns 0 instead of throwing, and so does every later value of the sizer.
+    for ((name, sizeOf) <- Seq[(String, (BufferElementSizer, Any) => Long)](
+        ("listAppendedBytes", (sizer, value) => sizer.listAppendedBytes(value, 20)),
+        ("setAddedBytes", (sizer, value) => sizer.setAddedBytes(value, 20)))) {
+      val sizer = new BufferElementSizer(LongType)
+      assert(sizeOf(sizer, 1000000L) > 0, name)
+      assert(sizeOf(sizer, UTF8String.fromString("not a long")) == 0, name)
+      assert(sizeOf(sizer, 2000000L) == 0, name)
+    }
   }
 }
 

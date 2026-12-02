@@ -6008,6 +6008,41 @@ class DataFrameAggregateSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62487: a hash map with exactly two groups falls back on size") {
+    // Two groups from the first rows on: the map reaches 64 KB with two entries and input left.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val df = spark.range(0, 20000, 1, 1)
+          .select(($"id" % 2).as("key"), concat(lit("v" * 50), $"id".cast("string")).as("value"))
+          .groupBy($"key")
+          .agg(size(collect_list($"value")).as("n"))
+        checkAnswer(df, Seq(Row(0L, 10000), Row(1L, 10000)))
+        val aggs = objectHashAggs(df)
+        assert(sizeFallbacks(aggs) == 1)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 1)
+      }
+    }
+  }
+
+  test("SPARK-62487: a group past the size threshold alone falls back on a second group's row") {
+    // Group 0's 2000 values (over 110 KB) pass 64 KB while the map holds that group alone, which
+    // can't fall back. Group 1 has 2 rows: only on its first does the map hold two groups with
+    // input left, so the fallback happens there, after all of group 0 was counted.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val df = spark.range(0, 2002, 1, 1)
+          .select(when($"id" < 2000, lit(0L)).otherwise(lit(1L)).as("key"),
+            concat(lit("v" * 50), $"id".cast("string")).as("value"))
+          .groupBy($"key")
+          .agg(size(collect_list($"value")).as("n"))
+        checkAnswer(df, Seq(Row(0L, 2000), Row(1L, 2)))
+        val aggs = objectHashAggs(df)
+        assert(sizeFallbacks(aggs) == 1)
+        assert(peakAccountedSize(aggs) > 2000L * 55)
+      }
+    }
+  }
+
   test("SPARK-62487: the size threshold needs grouping keys and an accounted aggregate") {
     withSizeFallbackConf {
       withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1") {

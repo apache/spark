@@ -162,8 +162,9 @@ class ObjectAggregationIterator(
    * also falls back to sort-based aggregation once the hash map holds at least two groups and its
    * accounted size reaches the threshold (a single group can't be split). The accounted size is a
    * lower bound on the map's heap size: the grouping keys plus what the accounted aggregates count
-   * (see [[BufferSizeAccountedAggregate]]); other aggregates' buffers count 0. It depends only on
-   * the input, never on timing.
+   * (see [[BufferSizeAccountedAggregate]]); other aggregates' buffers count 0. It uses no clock and
+   * no sampling: it follows the rows in the order the task reads them, the running JVM's object
+   * layout and, for a Final or PartialMerge collect_set, the order its partial buffers arrive in.
    */
   private def startSizeAccounting(): Unit = {
     val accounted: Array[BufferSizeAccountedAggregate] =

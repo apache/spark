@@ -45,7 +45,8 @@ import org.apache.spark.util.{SizeEstimator, Utils}
  *    timestamp counts its object.
  *  - A copied GenericInternalRow, GenericArrayData or ArrayBasedMapData (a struct, array or map
  *    built by an expression) counts its object, its value array and the values it owns.
- *  - Count 0: boxed values the JVM caches (small integers, booleans), values of classes not listed
+ *  - Count 0: boxed values the JVM caches (small integers, up to the Integer cache's top for ints,
+ *    and booleans), values of classes not listed
  *    in `shellBytes`, and values nested more than `MaxDepth` levels deep. With
  *    `sharedUpdateValues`, values added by `update` also count 0 for the objects the aggregate
  *    doesn't copy (boxed numbers, decimals, binary, variants, intervals, nanosecond timestamps),
@@ -53,9 +54,11 @@ import org.apache.spark.util.{SizeEstimator, Utils}
  *  - Containers: an ArrayBuffer's slot for each value beyond its first 16 (its spare capacity is
  *    not counted), and a hash set's node and 4/3 table slots for each value it adds beyond its
  *    initial table, which is the least that adding with `+=` or `add` leaves. While accounting,
- *    collect_set merges with `add`, so that it counts each value the set adds. (Scala 2.13's
- *    `++=` of a mutable.HashSet sizes the table for the added set alone and doesn't grow it as
- *    it adds; 2.12's adds with `+=`.) The empty buffer itself is not counted.
+ *    collect_set merges into a non-empty buffer with `add`, so that it counts each value the set
+ *    adds: Scala 2.13's `++=` of a mutable.HashSet sizes the table for the added set alone and
+ *    doesn't grow it as it adds. Into an empty buffer, where every value is new, it merges with
+ *    `++=`, which sizes the table for all of them (at least 4/3 slots per value), and counts each
+ *    value in one pass. The empty buffer itself is not counted.
  *  - It fails open: once sizing a value throws, that value and every later one count 0, and the
  *    aggregation goes on unaffected.
  */
@@ -156,17 +159,18 @@ private[sql] final class BufferElementSizer(
           val value = values(i)
           if (value != null) {
             val l = value.asInstanceOf[java.lang.Long].longValue
-            if (l < -128L || l > 127L) boxes += 1
+            if (l < BoxCacheLow || l > FixedBoxCacheHigh) boxes += 1
           }
           i += 1
         }
         slots * pointerSize + boxes * boxed8
       } else {
+        val cacheHigh = integerCacheHigh
         while (i < n) {
           val value = values(i)
           if (value != null) {
             val v = value.asInstanceOf[java.lang.Integer].intValue
-            if (v < -128 || v > 127) boxes += 1
+            if (v < BoxCacheLow || v > cacheHigh) boxes += 1
           }
           i += 1
         }
@@ -259,6 +263,22 @@ private[sql] object BufferElementSizer extends Logging {
   // grown by `+=` has (load factor 0.75 in Scala 2.13, 0.45 in 2.12), rounded down.
   private lazy val setTableShare: Long = pointerSize * 4 / 3
 
+  // The bounds of the boxes that Long.valueOf, Short.valueOf and Integer.valueOf share. The Long
+  // and Short caches are fixed. The Integer cache ends at FixedBoxCacheHigh unless
+  // -XX:AutoBoxCacheMax (or java.lang.Integer.IntegerCache.high) raises its top, so the top is
+  // found as the largest value whose box valueOf returns twice.
+  private final val BoxCacheLow = -128
+  private final val FixedBoxCacheHigh = 127
+  private lazy val integerCacheHigh: Int = {
+    var low = FixedBoxCacheHigh
+    var high = Int.MaxValue
+    while (low < high) {
+      val mid = low + (high - low + 1) / 2
+      if (Integer.valueOf(mid) eq Integer.valueOf(mid)) low = mid else high = mid - 1
+    }
+    low
+  }
+
   /**
    * Reads the JVM layout, once per JVM and before the first accounted row, and tells whether it
    * could: without it no buffer is accounted, and the operator keeps only its entry-count
@@ -283,7 +303,7 @@ private[sql] object BufferElementSizer extends Logging {
     javaBigDecimalShell + bigIntegerShell + variantShell + binaryViewShell +
     calendarIntervalShell + timestampNanosShell + boxed8 + boxed4 + boxed2 + boxedDouble +
     boxedFloat + genericRowShell + genericArrayShell + mapDataShell + collationKeyedShell +
-    setNodeSize + setTableShare
+    setNodeSize + setTableShare + integerCacheHigh
 
   // Every task that fails to size the same kind of value would log the same.
   private val sizingFailureLogged = new AtomicBoolean(false)
@@ -295,9 +315,10 @@ private[sql] object BufferElementSizer extends Logging {
     }
   }
 
-  // Long.valueOf and Integer.valueOf share the boxes of -128 to 127.
-  private def boxedLongBytes(l: Long): Long = if (l >= -128L && l <= 127L) 0L else boxed8
-  private def boxedIntBytes(i: Int): Long = if (i >= -128 && i <= 127) 0L else boxed4
+  private def boxedLongBytes(l: Long): Long =
+    if (l >= BoxCacheLow && l <= FixedBoxCacheHigh) 0L else boxed8
+  private def boxedIntBytes(i: Int): Long =
+    if (i >= BoxCacheLow && i <= integerCacheHigh) 0L else boxed4
 
   // Nesting deeper than this counts 0, which keeps the cost of sizing a value proportional to the
   // copy the aggregate made of it.
@@ -375,7 +396,7 @@ private[sql] object BufferElementSizer extends Logging {
     case bytes: Array[Byte] => arrayBytes(bytes)
     case l: java.lang.Long => boxedLongBytes(l)
     case i: java.lang.Integer => boxedIntBytes(i)
-    case s: java.lang.Short => if (s >= -128 && s <= 127) 0L else boxed2
+    case s: java.lang.Short => if (s >= BoxCacheLow && s <= FixedBoxCacheHigh) 0L else boxed2
     case _: java.lang.Double => boxedDouble
     case _: java.lang.Float => boxedFloat
     case d: Decimal => decimalBytes(d)
@@ -384,7 +405,8 @@ private[sql] object BufferElementSizer extends Logging {
     case _: CalendarInterval => calendarIntervalShell
     case _: TimestampNanosVal => timestampNanosShell
     case e: CollationKeyedElement =>
-      // CollectSet.complexNormalizer makes the wrapper and the key, and copies the value.
+      // CollectSet.convertToBufferElement makes the wrapper and its key (collationKeyBytes), and
+      // complexNormalizer copies the value.
       collationKeyedShell + arrayBytes(e.key) + ownedBytes(e.value, depth + 1, countUncopied)
     case _ if depth >= MaxDepth => 0L
     case r: GenericInternalRow =>

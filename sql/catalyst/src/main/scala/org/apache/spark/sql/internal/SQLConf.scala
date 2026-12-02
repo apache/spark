@@ -5093,8 +5093,9 @@ object SQLConf {
         "count 0, so an operator without collect_list or collect_set keeps only the entry-count " +
         "threshold. Values of every type count, apart from these, which count 0: booleans, " +
         "bytes and other boxed integral values (short, int, long and the types stored as them) " +
-        "from -128 to 127 (the JVM shares them), nulls, values nested more than 16 levels deep, " +
-        "and the unused capacity of the buffers. In Partial or Complete mode, the binary, " +
+        "in the range the JVM caches and shares (-128 to 127, which -XX:AutoBoxCacheMax can " +
+        "raise for ints), nulls, values nested more than 16 levels deep, and the unused " +
+        "capacity of the buffers. In Partial or Complete mode, the binary, " +
         "numeric, decimal, date, timestamp, time, interval, variant and nanosecond timestamp " +
         "values that collect_list or collect_set keeps also count 0 unless every part of the " +
         "input expression that can produce them reads them from the input, which makes them new " +
@@ -5107,8 +5108,15 @@ object SQLConf {
         "geometry and geography values, the binary, double and float values that collect_set " +
         "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +
         "or PartialMerge mode, the values merged from partial buffers always count. The " +
-        "accounted size depends only on the input, not on timing. It excludes transient copies, " +
-        "so leave headroom: a merged partial buffer while it is deserialized, the serialized " +
+        "accounted size uses no clock and no sampling: it follows the rows in the order the " +
+        "task reads them, the running JVM's object layout (pointer and header sizes) and, for a " +
+        "Final or PartialMerge collect_set, the order its partial buffers arrive in, which " +
+        "after a shuffle can differ between attempts of a task. While accounting, collect_set " +
+        "merges a partial buffer into a group's non-empty buffer value by value, so that it " +
+        "counts only the values it adds, computing each value's hash again: this can slow " +
+        "Final or PartialMerge merges of a few large partial buffers per group, while merges of " +
+        "many small ones can get faster. The accounted size excludes transient copies, so " +
+        "leave headroom: a merged partial buffer while it is deserialized, the serialized " +
         "copy of the largest buffer when the fallback writes the map out, and the unused part " +
         "of the last JVM heap region of a very large array. Query results don't depend on the " +
         "threshold, apart from what order-sensitive aggregates already leave unspecified (the " +
