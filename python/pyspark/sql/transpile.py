@@ -107,14 +107,17 @@ mirror image: it needs a fractional operand, or two int32 ones. ``min``,
 know whether NaN can arise. Bodies using any of those emit one option per
 kind, tagged ``"integral"`` or ``"fractional"``; everything else keeps the
 single ``"numeric"`` option, which matches every numeric column type except
-``FloatType`` and ``DecimalType``. Annotating ``int`` / ``float`` pins the
-kind to one option.
+``DecimalType``. Annotating ``int`` / ``float`` pins the kind to one option.
 
 A word on "float", which is unavoidably overloaded here: Python's ``float``
 *is* an IEEE binary64, so it corresponds to Spark's ``DoubleType``, and this
 docstring says "double" for that throughout. Spark's ``FloatType`` is
-single-precision and has no Python counterpart at all -- see the last
-fall-back below.
+single-precision with no Python counterpart. Python receives a float column's
+values as doubles, so ``ResolveTranspiledPythonUDFOptions`` casts each float
+argument to ``DoubleType`` and the option computes in double, matching
+CPython. Staying in ``FloatType`` would round differently at every step and
+overflow to infinity much sooner. A ``FloatType`` return type narrows the
+double result once at the end, as the interpreted path does.
 
 No exact lowering exists for these, so they fall back:
 
@@ -128,30 +131,7 @@ No exact lowering exists for these, so they fall back:
 * ``//``, ``**``, ``min()`` and ``max()`` on doubles -- the last two because
   Python's NaN comparisons are all False, so ``min`` / ``max`` return their
   first argument, while ``least`` / ``greatest`` order NaN highest either way.
-* Anything on a ``FloatType`` column. Python has no single-precision float:
-  the value arrives widened to a Python float (a double) and every step runs
-  in double, while an expression that stays in ``FloatType`` rounds to 24 bits
-  per step. Plain ANSI coercion promotes the expression to double for a literal
-  (``x + 4`` and ``x * 3.0`` are double, and so is ``x / y``), but two float
-  operands keep it there -- ``x + y``, ``x * y`` and ``x % y`` all diverge, on
-  398 of 398 sampled random pairs for ``(x + y) * y``. The promoting ``+``,
-  ``-`` and ``*`` are worse: they align an integral operand with a float one in
-  ``FloatType``, so ``x + 4`` would round too. Nor is it only trailing
-  digits: float32 overflows to infinity where Python has room to spare
-  (``-9.726323523430302e29 * -260872823898112.0`` is ``inf`` in FloatType and
-  ``2.5373334837038975e44`` in double). A FloatType *return* type would mask
-  the rounding for one operation but not for a chain, and not the overflow at
-  all. ``ResolveTranspiledPythonUDFOptions`` therefore excludes ``FloatType``
-  from every numeric category, next to ``DecimalType``.
-
-  That exclusion is deliberately coarser than exactness alone requires:
-  comparisons, ``abs`` and unary minus *are* exact on a float column (ANSI
-  coercion sends a float-vs-integral comparison to double, and comparing two
-  floats gives the same answer at either width). Refusing them too costs those
-  bodies a lowering, which is throughput rather than correctness, and buys a
-  boundary drawn per column type instead of per operator -- the same trade
-  ``DecimalType`` already takes. Making it per-operator is a reasonable
-  follow-up, not a prerequisite.
+  A ``FloatType`` column computes in double, so these apply to it as well.
 
 Three tiers of divergence
 -------------------------
@@ -285,8 +265,8 @@ if TYPE_CHECKING:
     from pyspark.sql._typing import DataTypeOrString
 
 # Input-type categories. "numeric" spans every numeric column type that has a
-# faithful Python counterpart -- Byte/Short/Integer/Long/DoubleType, so neither
-# DecimalType nor FloatType (see the module docstring); "integral" and
+# faithful Python counterpart -- Byte/Short/Integer/Long/DoubleType, plus FloatType
+# computed in double, but not DecimalType (see the module docstring); "integral" and
 # "fractional" narrow it for the lowerings that are only exact on one kind of
 # number, and "integral32" narrows "integral" further to the widths whose values
 # are all exactly representable as a double. The JVM side of this vocabulary

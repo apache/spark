@@ -32,9 +32,12 @@ from pyspark.sql.types import (
     BinaryType,
     BooleanType,
     DoubleType,
+    FloatType,
     IntegerType,
     LongType,
     StringType,
+    StructField,
+    StructType,
 )
 from pyspark.sql.udf import UserDefinedFunction
 from pyspark.testing.sqlutils import ReusedSQLTestCase
@@ -1387,6 +1390,54 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             df = self.spark.sql("SELECT CAST(1.0 AS DECIMAL(10,2)) AS d")
             with self.assertRaises(PythonException):
                 df.select(pudf("d")).collect()
+
+    def test_udf_transpile_float_input_computes_in_double(self):
+        # Python has no single-precision float: a FloatType value reaches the UDF
+        # widened to a double and every step runs in double. The lowering must do
+        # the same -- staying in FloatType rounds to 24 bits per step (0.1 + 0.2
+        # is already off) and overflows to infinity where Python has room.
+        import struct
+
+        def f32(v):
+            return struct.unpack("f", struct.pack("f", v))[0]
+
+        def chain(x, y):
+            return (x + y) * y
+
+        def mul(x, y):
+            return x * y
+
+        def div(x, y):
+            return x / y
+
+        def gt(x, y):
+            return x > y
+
+        schema = StructType([StructField("a", FloatType()), StructField("b", FloatType())])
+        pairs = [(0.1, 0.2), (1.0967034258749122e-15, 3.0), (-9.726323523430302e29, -2.6e14)]
+        rows = [(f32(x), f32(y)) for x, y in pairs]
+        for func, return_type in (
+            (chain, DoubleType()),
+            (mul, DoubleType()),
+            (div, DoubleType()),
+            (gt, BooleanType()),
+        ):
+            with self.subTest(func=func.__name__):
+                expected = [func(x, y) for x, y in rows]
+                self.assertEqual(expected, self._native_vals(func, return_type, schema, rows))
+
+        # Narrowed once at the end, the way EvaluatePython narrows the interpreted
+        # double: the overflow row saturates to inf only here, not mid-chain.
+        self.assertEqual(
+            [f32(chain(x, y)) for x, y in rows[:2]] + [float("inf")],
+            self._native_vals(chain, FloatType(), schema, rows),
+        )
+
+        with self.sql_conf(_TRANSPILE_ON):
+            u = self._transpiled_udf(chain, DoubleType())
+            df = self.spark.createDataFrame(rows, schema)
+            plan = self._optimized_plan(df.select(u("a", "b")))
+            self.assertIn("as double)", plan)
 
     def test_udf_transpile_collated_string_falls_back(self):
         # Under a non-binary collation Spark's `=` follows collation rules

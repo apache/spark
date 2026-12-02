@@ -24,8 +24,8 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.TRANSPILED_PYTHON_UDF
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{
-  BinaryType, BooleanType, ByteType, DataType, DoubleType, IntegerType, LongType, ShortType,
-  StringType}
+  BinaryType, BooleanType, ByteType, DataType, DoubleType, FloatType, IntegerType, LongType,
+  ShortType, StringType}
 import org.apache.spark.util.Utils
 
 /**
@@ -97,8 +97,16 @@ object ResolveTranspiledPythonUDFOptions extends Rule[LogicalPlan] {
       t
     } else {
       val argTypes = args.map(_.dataType)
+      val floatArgs = argTypes.indices.filter(argTypes(_) == FloatType).toSet
       val kept = t.transpiledOptions.zip(t.optionInputCategories).collect {
-        case (option, categories) if optionMatchesTypes(categories, argTypes) => option
+        // Only a numeric category admits FloatType, so every float argument a kept option
+        // reads is one it expects to compute on in double -- see optionMatchesTypes.
+        case (option, categories) if optionMatchesTypes(categories, argTypes) =>
+          if (categories.isEmpty) {
+            option
+          } else {
+            TranspiledUDFParameter.castReferences(option, floatArgs, DoubleType)
+          }
       }
       t.copy(transpiledOptions = kept, optionInputCategories = Nil)
     }
@@ -107,7 +115,7 @@ object ResolveTranspiledPythonUDFOptions extends Rule[LogicalPlan] {
   }
 
   // True when each declared category matches the corresponding argument type:
-  // "numeric" -> Byte/Short/Integer/Long/DoubleType, "string" -> StringType,
+  // "numeric" -> Byte/Short/Integer/Long/Float/DoubleType, "string" -> StringType,
   // "bool" -> BooleanType, "binary" -> BinaryType. "string" matches only StringType
   // (not BinaryType): a
   // bytes/BinaryType column is tagged "binary" instead, so the string lowerings
@@ -121,32 +129,31 @@ object ResolveTranspiledPythonUDFOptions extends Rule[LogicalPlan] {
   //   exactly representable as doubles, so the double division is correctly rounded and
   //   matches Python's int/int division. LongType doesn't (past 2^53 the cast to double
   //   rounds first), so bigint columns get no option and fall back.
-  // - "fractional" -> DoubleType, which lets `a / b` lower for a double operand
+  // - "fractional" -> Float/DoubleType, which lets `a / b` lower for a double operand
   //   since Python also converts to double before dividing. Python's `float` is an
-  //   IEEE binary64, so DoubleType is its counterpart; FloatType has none, which is
-  //   the second exclusion below.
+  //   IEEE binary64, so DoubleType is its counterpart; FloatType is admitted only
+  //   by computing in double, below.
   //
-  // Three deliberate exclusions keep the transpiled semantics faithful to Python:
+  // FloatType is admitted by "numeric" and "fractional" only because the caller widens it:
+  // Python has no single-precision float, so a FloatType value arrives in the UDF as a Python
+  // float (a double) and every operation on it runs in double precision. An expression left in
+  // FloatType rounds to 24 bits per step where Python rounds to 53 -- `(x + y) * y` on two float
+  // columns disagreed on every sampled pair -- and overflows to Infinity for operands Python
+  // handles comfortably (-9.726323523430302E29 * -260872823898112.0 is Infinity in FloatType and
+  // 2.5373334837038975E44 in double). `pruneByCategoryAndTypeParameters` therefore casts every
+  // float argument a kept option reads to DoubleType, which reproduces CPython exactly: each
+  // float32 value is exactly representable as a double, so the cast hands the option the very
+  // value the interpreted UDF receives. A FloatType return type narrows the double result once,
+  // as `EvaluatePython` narrows the interpreted one.
+  //
+  // Two deliberate exclusions keep the transpiled semantics faithful to Python:
   // - DecimalType is NOT "numeric" (nor "fractional", which it extends): Python
   //   receives decimal.Decimal objects, which raise TypeError when mixed with float
   //   literals and carry different precision semantics than Spark's decimal
   //   arithmetic, so decimal columns fall back to interpreted Python.
-  // - FloatType is NOT "numeric" (nor "fractional"): Python has no single-precision
-  //   float, so a FloatType value arrives in the UDF widened to a Python float (a
-  //   double) and every operation on it is evaluated in double precision. Where an
-  //   expression stays in FloatType -- which under ANSI coercion means both operands
-  //   are floats, since an int or double literal promotes the whole expression to
-  //   DoubleType -- Spark rounds to 24 bits per step where Python rounds to 53. So
-  //   `x + y`, `x * y` and `x % y` on two float columns diverge; sampling random
-  //   float pairs, `(x + y) * y` disagreed on 398 of 398 rows. It is not only a
-  //   trailing-digit difference: float32 overflows to Infinity for operands Python
-  //   handles comfortably (-9.726323523430302E29 * -260872823898112.0 is Infinity in
-  //   FloatType and 2.5373334837038975E44 in double). Declaring a FloatType return
-  //   type would hide the rounding for a single operation but not for a chain of
-  //   them, and not the overflow at all -- and the return type isn't visible from
-  //   here anyway. Float columns therefore fall back to interpreted Python.
   // The "integer" and "float" labels remain accepted for custom transpilers ("float" is
-  // DoubleType only, like "fractional"). The built-in transpiler uses the richer categories above.
+  // DoubleType only, so a custom option never sees the widening cast). The built-in
+  // transpiler uses the richer categories above.
   // - "string" requires the default UTF8_BINARY collation: under a non-binary
   //   collation (e.g. UTF8_LCASE) Spark's `=`/`<`/`concat` follow collation
   //   rules while Python compares codepoints, so `'abc' == 'ABC'` would return
@@ -163,10 +170,11 @@ object ResolveTranspiledPythonUDFOptions extends Rule[LogicalPlan] {
         // counterpart, and spelling that out means a numeric type added to Spark
         // later falls back until someone deliberately admits it, instead of being
         // silently swept in by an `isInstanceOf` and diverging.
-        case ("numeric", ByteType | ShortType | IntegerType | LongType | DoubleType) => true
+        case ("numeric", ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType) =>
+          true
         case ("integral", ByteType | ShortType | IntegerType | LongType) => true
         case ("integral32", ByteType | ShortType | IntegerType) => true
-        case ("fractional", DoubleType) => true
+        case ("fractional", FloatType | DoubleType) => true
         case ("integer", ByteType | ShortType | IntegerType | LongType) => true
         case ("float", DoubleType) => true
         case ("string", st: StringType) => st.isUTF8BinaryCollation

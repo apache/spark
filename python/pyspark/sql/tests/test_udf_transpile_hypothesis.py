@@ -734,9 +734,7 @@ if _have_hypothesis:
         (-5.0, float("inf")),  # Python's `-5.0 % inf` is inf, not -5.0
         (1e308, 1e-308),
     )
-    # A FloatType column has no faithful lowering at all (Python has no
-    # single-precision float), so these feed the fallback assertion rather than
-    # a differential.
+    # FloatType values, which the lowering computes on in double just as Python does.
     _float32_strategy = st.one_of(
         st.none(), st.floats(allow_nan=False, allow_infinity=False, width=32)
     )
@@ -1302,7 +1300,7 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
         only one of them is visible at construction time: an option can be
         refused by the transpiler (``transpiled`` is empty), emitted and then
         pruned during analysis when its declared categories don't match the
-        bound columns -- which is how bigint and FloatType columns drop out -- or
+        bound columns -- which is how bigint and decimal columns drop out -- or
         emitted, matched and then dropped by ``DropUnresolvedTranspiledPythonUDFOptions``
         because it never resolves.
 
@@ -2216,30 +2214,32 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
                 (1.0967034258749122e-15, 3.0),
             )
         )
-        def test_float_column_falls_back(self, x, y):
-            # A FloatType column has no faithful lowering at all: Python has no
-            # single-precision float, so the value arrives widened to a double and
-            # every step runs in double, while an expression that stays in
-            # FloatType rounds to 24 bits per step -- and saturates to infinity
-            # while Python still has 250 orders of magnitude of room. Sampled
-            # random float pairs disagreed on 398 of 398 rows for `(x + y) * y`.
-            #
-            # Options *are* emitted (the transpiler works off categories, not
-            # column types), so the fallback comes from
-            # ResolveTranspiledPythonUDFOptions declining FloatType -- hence
-            # `route="pruned"`. Reverting that exclusion turns this test red.
+        def test_float_column_matches_python(self, x, y):
+            # Python has no single-precision float, so a FloatType value arrives
+            # widened to a double and every step runs in double. The lowering casts
+            # each float column to double to match; left in FloatType it would
+            # round to 24 bits per step -- and saturate to infinity while Python
+            # still has 250 orders of magnitude of room. The plan check pins that
+            # the comparison ran in Catalyst rather than falling back.
             df = self._two_arg_df(x, y, FloatType())
-            for func in (add_pair, mul_pair, mod_pair):
-                with self.subTest(func=func.__name__):
-                    self._assert_falls_back_to_cpython(
-                        func,
-                        DoubleType(),
-                        df,
-                        ("a", "b"),
-                        (x, y),
-                        f"{func.__name__} on FloatType columns {x!r}, {y!r}",
-                        route="pruned",
-                    )
+            for func, return_type in (
+                (add_pair, DoubleType()),
+                (mul_pair, DoubleType()),
+                (mod_pair, DoubleType()),
+                (mul_pair, FloatType()),
+            ):
+                label = f"{func.__name__} -> {return_type.simpleString()} on floats {x!r}, {y!r}"
+                with self.subTest(label=label):
+                    with self.sql_conf(
+                        {
+                            "spark.sql.experimental.optimizer.transpilePyUDFs": True,
+                            "spark.sql.ansi.enabled": True,
+                        }
+                    ):
+                        plan = df.select(UserDefinedFunction(func, return_type)("a", "b"))
+                        self.assertEqual(0, self._eval_python_count(plan), label)
+                    transpiled, interpreted = self._run(func, return_type, df, "a", "b")
+                    self.assertSameValue(transpiled, interpreted, label)
 
         @_hyp_settings
         @given(cols=_integral_column(cap=1000))

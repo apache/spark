@@ -23,7 +23,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAlias, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Concat, Expression, Literal, PythonUDF, TranspiledPythonUDF}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Concat, Expression, Literal, PythonUDF, TranspiledPythonUDF, TranspiledUDFParameter}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LocalRelation, Project, Sort}
 import org.apache.spark.sql.internal.SQLConf
@@ -174,19 +174,15 @@ class ResolveTranspiledPythonUDFOptionsSuite extends PlanTest with AnalysisTest 
     ("integral32", LongType, false),
     ("integral32", DoubleType, false),
     ("fractional", DoubleType, true),
-    // Python has no single-precision float, so a float column's value arrives in the
-    // UDF as a double and every step runs in double precision, while an expression
-    // that stays in FloatType rounds to 24 bits per step (and overflows to Infinity
-    // far earlier). No numeric category admits it -- see the pair below.
-    ("fractional", FloatType, false),
-    ("numeric", FloatType, false),
     ("numeric", DoubleType, true),
     ("numeric", IntegerType, true),
     ("numeric", ShortType, true),
     ("numeric", ByteType, true),
-    // The legacy "float" label is DoubleType only, for the same reason.
+    // The legacy "float" label is DoubleType only, so a custom transpiler's option never
+    // sees a FloatType column it did not ask for.
     ("float", DoubleType, true),
     ("float", FloatType, false),
+    ("integral", FloatType, false),
     ("fractional", LongType, false)
   ).foreach { case (category, dataType, survives) =>
     val verb = if (survives) "keeps" else "drops"
@@ -197,6 +193,52 @@ class ResolveTranspiledPythonUDFOptionsSuite extends PlanTest with AnalysisTest 
       assert(pruned.transpiledOptions == (if (survives) List(opt) else Nil))
       assert(pruned.optionInputCategories.isEmpty)
     }
+  }
+
+  // Python has no single-precision float: a float column's value arrives in the UDF as a
+  // double and every step runs in double, while an expression left in FloatType rounds to
+  // 24 bits per step. So "numeric" and "fractional" keep the option for a float column only
+  // with each reference to it widened to DoubleType.
+  Seq("numeric", "fractional").foreach { category =>
+    test(s"keeps the $category option for a float column, computing in double") {
+      val a = AttributeReference("a", FloatType)()
+      val b = AttributeReference("b", LongType)()
+      val opt = Add(TranspiledUDFParameter(0), TranspiledUDFParameter(1))
+      val node = TranspiledPythonUDF("udf", pyUDF(Seq(a, b)), List(opt),
+        List(List(category, "numeric")))
+      val pruned = prune(node, LocalRelation(a, b))
+      assert(pruned.transpiledOptions == List(Add(
+        Cast(TranspiledUDFParameter(0, Some(FloatType)), DoubleType),
+        TranspiledUDFParameter(1, Some(LongType)))))
+    }
+  }
+
+  test("does not widen a float column for an option with no categories") {
+    // No categories means "no restriction" -- a hand-built option that asked for nothing --
+    // so it gets the argument exactly as bound.
+    val a = AttributeReference("a", FloatType)()
+    val opt = Add(TranspiledUDFParameter(0), Literal(1.0f))
+    val node = TranspiledPythonUDF("udf", pyUDF(Seq(a)), List(opt), Nil)
+    val pruned = prune(node, LocalRelation(a))
+    assert(pruned.transpiledOptions == List(
+      Add(TranspiledUDFParameter(0, Some(FloatType)), Literal(1.0f))))
+  }
+
+  test("full analysis resolves a float-column option in double") {
+    val a = AttributeReference("a", FloatType)()
+    val b = AttributeReference("b", FloatType)()
+    val opt = Add(TranspiledUDFParameter(0), TranspiledUDFParameter(1))
+    val node = TranspiledPythonUDF("udf", pyUDF(Seq(a, b)), List(opt),
+      List(List("numeric", "numeric")))
+    val plan = Project(Seq(Alias(node, "r")()), LocalRelation(a, b))
+    val analyzed = getAnalyzer.executeAndCheck(plan, new QueryPlanningTracker)
+    val out = analyzed.expressions.flatMap(_.collect { case t: TranspiledPythonUDF => t }).head
+    assert(out.transpiledOptions.length == 1)
+    assert(out.transpiledOptions.head.dataType == DoubleType)
+    val casts = out.transpiledOptions.head.collect {
+      case c @ Cast(_: TranspiledUDFParameter, DoubleType, _, _) => c
+    }
+    assert(casts.length == 2, "each float parameter must be widened to double")
   }
 
   test("matches a decimal column against no numeric category (interpreted Python only)") {

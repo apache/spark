@@ -406,6 +406,20 @@ object TranspiledUDFParameter {
     }
 
   /**
+   * Wraps every reference to one of `indexes` in a cast to `to`. The reference keeps its
+   * argument's type, so `substitute`'s type check still holds; only the option computes in `to`.
+   */
+  def castReferences(option: Expression, indexes: Set[Int], to: DataType): Expression =
+    if (indexes.isEmpty) {
+      option
+    } else {
+      mapRefs(option) {
+        case p if indexes.contains(p.index) => Cast(p, to)
+        case p => p
+      }
+    }
+
+  /**
    * Walks this call's references. A nested call's options are skipped -- those indexes count
    * against *its* arguments -- and the walk continues through
    * [[TranspiledPythonUDF.pythonUDFExpr]], whose children are in our index space and may hold
