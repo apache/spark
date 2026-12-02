@@ -25,6 +25,7 @@ import org.apache.spark.shuffle.local.pipelined.ChannelShuffleRendezvous
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.joins.ShuffledJoin
 import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.storage.{RDDBlockId, StorageLevel}
@@ -260,6 +261,42 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
             case s: ShuffleExchangeExec if s.pipelined => s
           }.isEmpty)
         }
+      }
+    }
+
+    test(s"distributed sequence cache keeps shuffled joins regular with AQE=$aqe") {
+      withPipelinedSession("pipelined-distributed-sequence-join", aqe) { spark =>
+        spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+        spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
+        val indexed = distributedSequence(
+          spark.range(0, 4000, 1, 2).repartition(4, col("id")).toDF(), cache = true)
+        val df = indexed.join(spark.range(0, 2000, 1, 2).toDF(), "id")
+        val plan = df.queryExecution.executedPlan
+        withClue(s"initial plan:\n$plan\n") {
+          val joins = collect(plan) { case j: ShuffledJoin => j }
+          assert(joins.size === 1)
+          val attach = collect(joins.head.left) { case a: AttachDistributedSequenceExec => a }
+          assert(attach.size === 1)
+          assert(attach.head.cache)
+          val leftExchanges = collect(joins.head.left) { case s: ShuffleExchangeExec => s }
+          assert(leftExchanges.size === 1)
+          // An exchange above Attach would hide it from the join-input eligibility check.
+          assert(attach.head.child eq leftExchanges.head)
+          assert(leftExchanges.head.outputPartitioning.numPartitions === 4)
+          val exchanges = collect(plan) { case s: ShuffleExchangeExec => s }
+          assert(exchanges.size === 2)
+          assertNotPipelined(df, "cached indexing below a shuffled join before collection")
+        }
+
+        val rows = df.collect()
+        assert(rows.map(_.getAs[Long]("id")).sorted === (0L until 2000L).toArray)
+        val indices = rows.map(_.getAs[Long]("index"))
+        assert(indices.distinct.length === 2000)
+        assert(indices.forall(i => i >= 0L && i < 4000L))
+        val finalPlan = df.queryExecution.executedPlan
+        val finalExchanges = collect(finalPlan) { case s: ShuffleExchangeExec => s }
+        assert(finalExchanges.size === 2, s"final plan:\n$finalPlan")
+        assertNotPipelined(df, "cached indexing below a shuffled join after collection")
       }
     }
 
