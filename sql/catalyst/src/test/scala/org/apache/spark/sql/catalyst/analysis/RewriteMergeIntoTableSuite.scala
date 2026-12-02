@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
@@ -100,19 +101,81 @@ class RewriteMergeIntoTableSuite extends PlanTest {
       val result = rewriteWithFallback(Seq(insert(key > Cast(Literal("5"), LongType), bad)))
       val rows = result.query.asInstanceOf[MergeRows]
       assert(rows.notMatchedInstructions.head.condition == TrueLiteral)
+      assert(rows.notMatchedInstructions.head.outputs.head.head == bad)
       comparePlans(rows.child.asInstanceOf[Join].left,
         Filter(key > Cast(Literal("5"), LongType), source))
     }
   }
 
-  gridTest("keep folds involving catalog and user functions in MergeRows")(for {
+  gridTest("preserve the projection and skip folding for lifted UDF values")(for {
+    enabled <- Seq(None, Some(false), Some(true))
+    conditionKind <- Seq("safe", "current user", "conjuncts", "null")
+    udfKind <- Seq("Python", "external")
+  } yield (enabled, conditionKind, udfKind)) { case (enabled, conditionKind, udfKind) =>
+    val settings = enabled.toSeq.map(value =>
+      SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> value.toString)
+    withSQLConf((Seq(SQLConf.ANSI_ENABLED.key -> "true") ++ settings): _*) {
+      val evaluations = new AtomicInteger()
+      val rejected = Cast(key, StringType) === Lower(CurrentUser())
+      val condition = conditionKind match {
+        case "safe" => key > 5L
+        case "current user" => rejected
+        case "conjuncts" => key > 5L && rejected
+        case "null" => Literal(null)
+      }
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val udf = udfKind match {
+        case "Python" => PythonUDF("udf", null, LongType, Seq(key), PythonEvalType.SQL_BATCHED_UDF,
+          udfDeterministic = true)
+        case "external" => ExternalUserDefinedFunction(Some("udf"), null, Array.emptyByteArray,
+          LongType, Seq(key), udfDeterministic = true, udfNullable = true)
+      }
+      val value = udf + (CountingConstant(evaluations) + bad)
+      val result = rewrite(Seq(insert(condition, value)))
+      val project = result.query.asInstanceOf[Project]
+      val booleanCond = if (condition.dataType == NullType) {
+        Cast(condition, BooleanType)
+      } else {
+        condition
+      }
+      comparePlans(project.child.asInstanceOf[Join].left, Filter(booleanCond, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == value)
+      assert(evaluations.get() == 0)
+    }
+  }
+
+  gridTest("push safe conjuncts of a condition that cannot be folded")(
+      Seq("current user", "conditional failure", "failure")) { rejectedKind =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val rejected = rejectedKind match {
+        case "current user" => Cast(key, StringType) === Lower(CurrentUser())
+        case "conditional failure" => If(key > 0L, bad === 1L, FalseLiteral)
+        case "failure" => bad === 1L
+      }
+      val lowerBound = key > Cast(Literal("5"), LongType)
+      val upperBound = key < 10L
+      val condition = lowerBound && rejected && upperBound
+      val result = rewriteWithFallback(Seq(insert(condition)))
+      val rows = result.query.asInstanceOf[MergeRows]
+      comparePlans(rows.child.asInstanceOf[Join].left,
+        Filter(lowerBound && upperBound, source))
+      assert(rows.notMatchedInstructions.head.condition == rejected)
+      assert(!rejected.exists(_.containsTag(ConstantFolding.FAILED_TO_EVALUATE)))
+    }
+  }
+
+  gridTest("keep folds of current catalog, database, path and user functions in MergeRows")(for {
     current <- Seq(CurrentDatabase(), CurrentCatalog(), CurrentUser(), CurrentPath())
     inCondition <- Seq(false, true)
   } yield (current, inCondition)) { case (current, inCondition) =>
     val value = Cast(current, LongType)
     val action = if (inCondition) insert(key > value) else insert(TrueLiteral, value)
     val result = rewriteWithFallback(Seq(action))
-    assert(result.query.isInstanceOf[MergeRows])
+    val rows = result.query.asInstanceOf[MergeRows]
+    if (inCondition) {
+      comparePlans(rows.child.asInstanceOf[Join].left, source)
+    }
   }
 
   gridTest("push conditions comparing a source column with a current function")(for {

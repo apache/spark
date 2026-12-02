@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, Exists, Expression, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, EvalOnlyWhen, Exists, Expression, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, ConstantFolding, ReplaceExpressions, SpecialDatetimeValues}
@@ -126,8 +126,10 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
    * Builds an append query, optionally keeping expressions with failing constants in MergeRows.
    *
    * A source filter evaluates the action condition even for matched rows, so deferred failures
-   * in the condition must stay above the anti join. Subqueries and window values require a
-   * Project and retain its eager folding behavior. Later optimizer rules may introduce failing
+   * in the condition must stay above the anti join. Conjuncts that pass the folding check can
+   * still filter the source. Subquery, window and lifted UDF values keep the Project and retain
+   * its eager folding behavior. Python and external UDFs are lifted below MergeRows, where they
+   * would run for rows the condition rejects. Later optimizer rules may introduce failing
    * constants that this check cannot see.
    */
   private def buildSingleInsertOnlyMergeQuery(
@@ -139,6 +141,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       !conf.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED) ||
       SubqueryExpression.hasSubquery(insertAction) ||
       insertAction.containsPattern(WINDOW_EXPRESSION) ||
+      insertAction.assignments.exists(a => EvalOnlyWhen.hasLiftedUDF(a.value)) ||
       conf.optimizerExcludedRules.exists(Utils.stringToSeq(_).contains(ConstantFolding.ruleName))
     val condition = insertAction.condition.getOrElse(TrueLiteral)
     val foldedCondition = if (skipFolding) {
@@ -154,8 +157,20 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       }
     }
 
-    // A condition that folds safely can filter the source even when a value needs MergeRows.
-    val filteredSource = insertAction.condition.flatMap(_ => foldedCondition).map { insertCond =>
+    val (pushedCondition, remainingCondition) = if (foldedCondition.isDefined) {
+      (insertAction.condition.flatMap(_ => foldedCondition), None)
+    } else {
+      val (pushable, remaining) = splitConjunctivePredicates(condition).map { conjunct =>
+        (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
+      }.partition(_._2.isDefined)
+      if (pushable.isEmpty) {
+        (None, insertAction.condition)
+      } else {
+        (pushable.flatMap(_._2).reduceLeftOption(And), remaining.map(_._1).reduceLeftOption(And))
+      }
+    }
+
+    val filteredSource = pushedCondition.map { insertCond =>
       // Filter requires BOOLEAN, while a NULL (VOID) action condition selects no rows.
       val booleanCond = if (insertCond.dataType == NullType) {
         Cast(insertCond, BooleanType)
@@ -169,14 +184,14 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       case (assignment, folded) => assignment.copy(value = folded.getOrElse(assignment.value))
     }
 
-    if (foldedCondition.isDefined && foldedValues.forall(_.isDefined)) {
+    if (remainingCondition.isEmpty && foldedValues.forall(_.isDefined)) {
       val projectList = assignments.map(_.value).zip(relation.output).map { case (expr, attr) =>
         Alias(expr, attr.name)()
       }
       Project(projectList, joinPlan)
     } else {
       val action = insertAction.copy(
-        condition = if (foldedCondition.isDefined) None else insertAction.condition,
+        condition = remainingCondition,
         assignments = assignments)
       buildInsertOnlyMergeRows(relation, joinPlan, Seq(action))
     }
@@ -238,7 +253,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
   private def hasFoldableCurrentLike(expression: Expression): Boolean = {
     var hasFoldable = false
-    // Probe foldability without evaluating or resolving catalog and user functions in analysis.
+    // Probe foldability without evaluating or resolving the current catalog, database, path
+    // and user functions in analysis.
     expression.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
       case current if current.children.isEmpty =>
         Literal.create(null, current.dataType)
