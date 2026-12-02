@@ -38,6 +38,8 @@ from pyspark.sql.types import (
     StringType,
     StructField,
     StructType,
+    TimestampNTZType,
+    TimestampType,
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import have_pyarrow, pyarrow_requirement_message
@@ -147,6 +149,17 @@ class SlowLookupReader(DataSourceLookupReader):
                 yielded += 1
         finally:
             events.append(f"finally {yielded}")
+
+
+class TimestampLookupReader(DataSourceLookupReader):
+    """Returns, for each parameter row, the instant of its TIMESTAMP and its TIMESTAMP_NTZ."""
+
+    def selectLookupPredicates(self, candidates):
+        return range(len(candidates))
+
+    def lookup(self, parameters):
+        for ordinal, (ts, ntz) in enumerate(parameters):
+            yield ordinal, (int(ts.timestamp()), f"{ts.tzinfo}|{ntz.isoformat()}|{ntz.tzinfo}")
 
 
 class ListLookupReader(DataSourceLookupReader):
@@ -390,6 +403,41 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         self.assertIsNone(client.error)
         self.assertEqual(events[-1], "close")
 
+    def test_timestamp_parameters_are_aware_utc_values(self):
+        # As the TIMESTAMP values of pushed filters: aware in UTC, so that the two instants of
+        # the hour that a daylight-saving change repeats stay apart, whatever the worker's time
+        # zone. A TIMESTAMP_NTZ stays naive.
+        import datetime
+
+        utc = datetime.timezone.utc
+        param_schema = StructType(
+            [StructField("param_0", TimestampType()), StructField("param_1", TimestampNTZType())]
+        )
+        ntz = datetime.datetime(2026, 11, 1, 1, 30, 0, 123456)
+        instants = [
+            datetime.datetime(2026, 11, 1, 5, 30, tzinfo=utc),
+            datetime.datetime(2026, 11, 1, 6, 30, tzinfo=utc),
+        ]
+        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+            time.tzset()
+            try:
+                client = self.client(TimestampLookupReader(), param_schema=param_schema)
+                batches = client.lookup(*[(instant, ntz) for instant in instants])
+            finally:
+                os.environ.pop("TZ", None)
+            time.tzset()
+        self.assertEqual(
+            self.rows(batches),
+            [
+                {
+                    "ordinal": i,
+                    "id": int(instant.timestamp()),
+                    "name": f"UTC|{ntz.isoformat()}|None",
+                }
+                for i, instant in enumerate(instants)
+            ],
+        )
+
     def test_tuple_form_passes_binary_as_bytearray_without_binary_as_bytes(self):
         param_schema = StructType(
             [StructField("param_0", LongType()), StructField("param_1", BinaryType())]
@@ -419,7 +467,9 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         for ordinal in rejected:
             with self.subTest(ordinal=ordinal):
                 events.clear()
-                client = self.client(OrdinalLookupReader(ordinal))
+                # Batches of one pair, so that the generator is still suspended at its `yield`
+                # when the worker rejects the ordinal.
+                client = self.client(OrdinalLookupReader(ordinal), max_arrow_batch_size=1)
                 error = client.lookup_error((1,))
                 self.assertEqual(error.getCondition(), "DATA_SOURCE_INVALID_RETURN_TYPE")
                 # The generator was closed on the failure.

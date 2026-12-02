@@ -319,8 +319,8 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
          |            row = dict(zip(self.columns, values))
          |            row["types"] = ",".join(sorted(
          |                f"{c}:{type(v).__name__}"
-         |                + ("-naive" if isinstance(v, datetime.datetime) and v.tzinfo is None
-         |                   else "")
+         |                + (("-naive" if v.tzinfo is None else f"-{v.tzinfo}")
+         |                   if isinstance(v, datetime.datetime) else "")
          |                for c, v in zip(self.columns, values)))
          |            yield ordinal, tuple(row.get(c) for c in COLUMNS)
          |
@@ -352,7 +352,7 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
         val binaryType = if (binaryAsBytes) "bytes" else "bytearray"
         checkStream(joined.select(lookup("types")), Seq(Row(
           s"b:bool,bin:$binaryType,d:date,dec:Decimal,i:int,ntz:datetime-naive,s:str," +
-            "ts:datetime-naive")))
+            "ts:datetime-UTC")))
       }
     }
   }

@@ -81,7 +81,8 @@ class PythonExternalLookup(
       source.createPythonFunction(plan.reader),
       plan.parameterTypes,
       readSchema,
-      conf.arrowMaxRecordsPerBatch,
+      // 0 or less means no limit, as for the Arrow UDF runners.
+      if (conf.arrowMaxRecordsPerBatch > 0) conf.arrowMaxRecordsPerBatch else Int.MaxValue,
       ArrowPythonRunner.getPythonRunnerConfMap(conf),
       jobArtifactUUID,
       sessionUUID)
@@ -122,8 +123,10 @@ class PythonExternalLookupReaderFactory(
  *
  * A cursor that Spark closes before the end of its response sends a cancel and reads the rest of
  * the response, which Python then ends early, as a read waits for its next batch: a lookup that
- * does not stop is left to the task kill. During the task's completion, the cursor leaves the rest
- * to the reader's close, which runs then and is bounded.
+ * does not stop is left to the task kill. During the task's completion, where no kill would end
+ * that read, the cursor reads the rest within the wait bound below, before the join reports its
+ * metrics, and its close fails on a timeout. The reader's close does the same for a cursor that
+ * another thread closed.
  *
  * Closing the reader on the thread that made its last call, while the task is not interrupted,
  * ends the worker gracefully: the rest of a cancelled response is read, Python calls `close()` on
@@ -227,18 +230,7 @@ private class PythonExternalLookupReader(factory: PythonExternalLookupReaderFact
         if (current != null && !current.isReleasedOrClosed) {
           if ((Thread.currentThread() eq ownerThread) && !context.isInterrupted()) {
             guarded(current) {
-              try {
-                Option(activeCursor).foreach(_.finish(waitTimeoutMs))
-              } catch {
-                case _: WorkerReadTimeoutException =>
-                  current.destroy()
-                  throw QueryExecutionErrors.pythonDataSourceExecutionError(
-                    action = "close",
-                    tpe = "lookup reader",
-                    msg = s"lookup() did not stop within $waitTimeoutMs ms after Spark stopped " +
-                      s"reading its result, the value of ${PYTHON_TASK_KILL_TIMEOUT.key}, or its " +
-                      "default when the value is not positive.")
-              }
+              Option(activeCursor).foreach(finishInTime)
               if (!current.isReleasedOrClosed) current.closeGracefully(waitTimeoutMs)
             }
           } else {
@@ -293,6 +285,25 @@ private class PythonExternalLookupReader(factory: PythonExternalLookupReaderFact
 
   private[python] def isClosed: Boolean = closed.get()
   private[python] def isTaskCompleting: Boolean = context.isCompleted()
+
+  /**
+   * Reads the rest of a cancelled response within the wait bound, holding `ioLock`, and fails on a
+   * timeout, as the reader's accumulator updates are then lost.
+   */
+  private[python] def finishInTime(cursor: PythonExternalLookupResultCursor): Unit = {
+    try {
+      cursor.finish(waitTimeoutMs)
+    } catch {
+      case _: WorkerReadTimeoutException =>
+        Option(worker).foreach(_.destroy())
+        throw QueryExecutionErrors.pythonDataSourceExecutionError(
+          action = "close",
+          tpe = "lookup reader",
+          msg = s"lookup() did not stop within $waitTimeoutMs ms after Spark stopped " +
+            s"reading its result, the value of ${PYTHON_TASK_KILL_TIMEOUT.key}, or its " +
+            "default when the value is not positive.")
+    }
+  }
   private[python] def readerAllocator = allocator
   private[python] def numValueColumns: Int = factory.readSchema.length
 
@@ -334,7 +345,12 @@ private class PythonExternalLookupReader(factory: PythonExternalLookupReaderFact
     // take long, as when Python loads the planned reader.
     worker = PythonExternalLookupWorker.start(
       factory.reader, context, factory.pythonRunnerConf, factory.sessionUUID,
-      factory.jobArtifactUUID, created => worker = created) { dataOut =>
+      factory.jobArtifactUUID, { created =>
+        worker = created
+        // A close from another thread that ran while the worker was created found none to destroy.
+        // It sets `closed` before it reads `worker`, so it finds this worker, or this finds it.
+        if (closed.get()) created.destroy()
+      }) { dataOut =>
       PythonWorkerUtils.writeUTF(parameterSchema.json, dataOut)
       PythonWorkerUtils.writeUTF(factory.readSchema.json, dataOut)
       dataOut.writeInt(factory.maxRecordsPerBatch)
@@ -444,9 +460,9 @@ private class PythonExternalLookupResultCursor(
   /**
    * On the thread that drives the reader, reads the rest of the response, which it cancels.
    * Another thread does no I/O on the worker: it marks the cursor closed, and the reader's next
-   * call, or its close, reads the rest or destroys the worker. So does a close during the task's
-   * completion, where no task kill would end a read that does not finish: the reader's close,
-   * which follows, reads the rest within its bound.
+   * call, or its close, reads the rest or destroys the worker. A close during the task's
+   * completion, where no task kill would end a read that does not finish, reads the rest within
+   * the reader's wait bound, so that the join's metrics, which it reports next, count those bytes.
    */
   override def close(): Unit = if (!closed) {
     closed = true
@@ -454,8 +470,8 @@ private class PythonExternalLookupResultCursor(
       try {
         if (reader.isClosed) {
           releaseArrow()
-        } else if (reader.isOwner && !reader.isTaskCompleting) {
-          finish()
+        } else if (reader.isOwner) {
+          if (reader.isTaskCompleting) reader.finishInTime(this) else finish()
         }
       } finally {
         reader.unlock()

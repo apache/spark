@@ -1604,17 +1604,9 @@ class DataSourceLookupReader(ABC):
         and it must then fit the column's precision. The results may omit a row
         that fails a pushed filter. Do not keep `parameters` after the generator ends.
 
-        Spark fails the task with a :class:`PythonException` (`PYTHON_EXCEPTION`) for an
-        exception that this method raises, and for these errors, which the Python worker
-        reports: `DATA_SOURCE_INVALID_RETURN_TYPE`, for a result that is not an iterator, an
-        item that is not an `(ordinal, row)` pair, or an ordinal that is not an `int`; and
-        `DATA_SOURCE_RETURN_SCHEMA_MISMATCH` or `DATA_SOURCE_INVALID_RETURN_TYPE`, for a row
-        that does not fit the read schema. It fails the task with
-        `DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_INPUT_ORDINAL` for an ordinal out of range,
-        and with `NULL_IN_NOT_NULL_FIELD` for a `None` in a top-level column that is not
-        nullable. The Python worker raises an exception, which fails the task with
-        `PYTHON_EXCEPTION`, for a DECIMAL with more digits than its precision allows, and for a
-        `None` in a nested field, an array element or a map value that is not nullable.
+        Spark fails the task when this method raises an exception, and when its result breaks
+        this contract, for example with an item that is not an `(ordinal, row)` pair, an
+        ordinal out of range, or a row that does not fit the read schema.
 
         Spark may stop reading the result early, for example when a semi join has decided every
         stream row or a limit has its rows. It then closes the generator, so `try`/`finally` and

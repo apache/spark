@@ -21,6 +21,7 @@ import socket
 import sys
 import time
 from typing import IO, Any, Iterator, List
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 
@@ -36,7 +37,7 @@ from pyspark.serializers import (
 from pyspark.sql import Row
 from pyspark.sql.conversion import ArrowTableToRowsConversion
 from pyspark.sql.datasource import DataSourceLookupReader
-from pyspark.sql.types import StructType, _parse_datatype_json_string
+from pyspark.sql.types import StructType, TimestampType, _parse_datatype_json_string
 from pyspark.sql.worker.plan_data_source_read import RowsToArrowConverter
 from pyspark.sql.worker.utils import worker_run
 from pyspark.taskcontext import TaskContext
@@ -63,10 +64,24 @@ LOOKUP_RESPONSE_END = 4
 INT_MIN = -(2**31)
 INT_MAX = 2**31 - 1
 
-# The longest time, in seconds of the reader's generator, that a batch of the tuple form fills
-# without a check for a cancel. A slow generator then stops within a few results of a cancel,
-# rather than after a whole batch. The check is a non-blocking poll.
+# The shortest time, in seconds of the reader's generator, between two checks for a cancel while
+# a batch of the tuple form fills. The worker checks after a result once this time has passed
+# since the batch started filling or since its last check, so a generator stops within this time,
+# plus the time it takes to return one result, after a cancel, rather than after a whole batch.
+# The check is a non-blocking poll.
 CANCEL_CHECK_SECONDS = 0.005
+
+
+# The time zone of a TIMESTAMP lookup parameter: UTC, as for the TIMESTAMP values of the filters
+# that `pushFilters` receives, which `VariantVal.toPython()` gives.
+_UTC = ZoneInfo("UTC")
+
+
+def _utc_timestamp(value: Any) -> Any:
+    """A TIMESTAMP parameter as an aware `datetime` in UTC, as for a pushed filter."""
+    if value is None:
+        return None
+    return value.astimezone(_UTC) if value.tzinfo is not None else value.replace(tzinfo=_UTC)
 
 
 def _clamp(value: int, low: int, high: int) -> int:
@@ -106,9 +121,13 @@ class LookupServer:
         self.max_arrow_batch_size = max_arrow_batch_size
         self.infile = infile
         self.outfile = outfile
-        # None for a type whose values need no conversion, such as an integral type.
+        # None for a type whose values need no conversion, such as an integral type. A TIMESTAMP
+        # is an aware UTC `datetime`, as in the filters of `pushFilters`, rather than the naive
+        # local value that the rows of a DataFrame give.
         self.param_converters = [
-            ArrowTableToRowsConversion._create_converter(
+            _utc_timestamp
+            if isinstance(field.dataType, TimestampType)
+            else ArrowTableToRowsConversion._create_converter(
                 field.dataType, none_on_identity=True, binary_as_bytes=binary_as_bytes
             )
             for field in param_schema.fields
@@ -227,6 +246,9 @@ class LookupServer:
 
     def ordinal(self, value: Any) -> int:
         """The ordinal of a result: an integer that is not a bool."""
+        # The common case first. An exact `int` is neither a bool nor any other subclass.
+        if type(value) is int:
+            return _clamp(value, INT_MIN, INT_MAX)
         if isinstance(value, pa.Scalar) and pa.types.is_integer(value.type):
             value = value.as_py()
         if value is None or isinstance(value, bool) or _is_numpy_bool(value):

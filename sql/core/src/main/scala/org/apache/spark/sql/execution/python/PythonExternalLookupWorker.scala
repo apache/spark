@@ -244,6 +244,11 @@ private[spark] class PythonExternalLookupWorker private (
 private[spark] object PythonExternalLookupWorker extends Logging {
   import PythonExternalLookupProtocol._
 
+  // A test-only hook, a no-op by default, that runs once a worker is created and before it is
+  // published to its reader. A test holds a start there to close the reader from another thread
+  // in that window, which no other way of slowing the start reaches.
+  @volatile private[python] var afterCreateForTest: () => Unit = () => ()
+
   /**
    * Starts a worker for a reader in the current task, and initializes it. `onCreate` receives the
    * worker before its initialization, so that the caller can destroy a worker that is starting.
@@ -318,6 +323,7 @@ private[spark] object PythonExternalLookupWorker extends Logging {
       sqlConf.pythonUDFWorkerIdleTimeoutSeconds, sqlConf.pythonUDFWorkerKillOnIdleTimeout,
       bufferSize)
     try {
+      afterCreateForTest()
       onCreate(lookupWorker)
       // As the worker does on its side, in `disable_nagle`. Otherwise a cancel that reaches the
       // worker after the end of its response, which the worker does not answer, would hold the

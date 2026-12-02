@@ -21,6 +21,7 @@ import java.io.File
 import java.net.{InetSocketAddress, StandardSocketOptions}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
@@ -432,6 +433,32 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     }
   }
 
+  test("a cursor closed at the task's completion reads the rest before the join's metrics") {
+    // The join closes its cursor, then reports the reader's metrics, then closes the reader. The
+    // rest of the cancelled response is read by the cursor's close, so the metrics count it.
+    withLookup("matches" -> "1000")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") {
+      (factory, markerDir) =>
+        inTask() { context =>
+          val reader = factory.createReader()
+          val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
+          context.addTaskCompletionListener[Unit] { _ =>
+            def received: Long = reader.currentMetricsValues()
+              .find(_.name() == "pythonDataReceived").get.value()
+            val before = received
+            cursor.close()
+            val after = received
+            reader.close()
+            if (after <= before) {
+              throw new IllegalStateException(
+                s"The cursor's close read nothing: $before bytes before it, $after after it")
+            }
+          }
+          assert(cursor.next())
+        }
+        assert(events(markerDir).map(_._2).last === "close")
+    }
+  }
+
   test("a slow lookup stops soon after a cancel at the task's completion") {
     // The first batch of 100 rows comes at once, and each later row takes 50 ms, so the next
     // batch would take 5 seconds, longer than the kill timeout of 2 seconds that bounds the
@@ -652,6 +679,40 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     }
   }
 
+  test("a close from another thread while the worker is created destroys that worker") {
+    // The test-only hook holds the start between the creation of the worker and its publication
+    // to the reader, where the close from another thread finds no worker to destroy.
+    withLookup("startSeconds" -> "30")() { (factory, markerDir) =>
+      // The latches are in the companion object, which the task reaches in the same JVM.
+      val latches = StartLatches(new CountDownLatch(1), new CountDownLatch(1))
+      startLatches = latches
+      PythonExternalLookupWorker.afterCreateForTest = () => {
+        latches.created.countDown()
+        latches.closed.await(60, TimeUnit.SECONDS)
+      }
+      try {
+        val start = System.nanoTime()
+        inTask() { _ =>
+          val reader = joinReader(factory)
+          val closing = Future {
+            startLatches.created.await(60, TimeUnit.SECONDS)
+            reader.close()
+            startLatches.closed.countDown()
+          }(ExecutionContext.global)
+          Try(reader.lookupBatch(parameterRows(Seq(1L))))
+          ThreadUtils.awaitResult(closing, 60.seconds)
+        }
+        // The worker was destroyed before it loaded the reader, which would take 30 seconds.
+        val millis = (System.nanoTime() - start) / 1000000
+        assert(millis < 20000, s"the task took $millis ms")
+        assert(events(markerDir).isEmpty, events(markerDir))
+      } finally {
+        PythonExternalLookupWorker.afterCreateForTest = () => ()
+        startLatches = null
+      }
+    }
+  }
+
   test("a close from another thread while a cancelled response drains frees the memory") {
     withLookup("matches" -> "2", "behavior" -> "block", "seconds" -> "30")(
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, _) =>
@@ -859,6 +920,21 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     }
   }
 
+  test("a maximum Arrow batch size of 0 or less means no limit") {
+    Seq("0", "-1").foreach { maxRecords =>
+      val batchSize = SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> maxRecords
+      withLookup("matches" -> "3")(batchSize) { (factory, _) =>
+        assert(factory.maxRecordsPerBatch === Int.MaxValue, maxRecords)
+        val rows = inTask() { _ =>
+          val reader = joinReader(factory)
+          try readAll(reader.lookupBatch(parameterRows(Seq(1L, 2L)))) finally reader.close()
+        }
+        assert(rows.map(r => (r.ordinal, r.id, r.matchIndex)) ===
+          Seq(0, 1).flatMap(o => (0 until 3).map(i => (o, o + 1L, i))), maxRecords)
+      }
+    }
+  }
+
   test("the logs of a lookup reader reach the Python worker logs of its session") {
     withLookup("behavior" -> "log")(SQLConf.PYTHON_WORKER_LOGGING_ENABLED.key -> "true") {
       (factory, _) =>
@@ -1039,6 +1115,10 @@ object PythonExternalLookupWorkerSuite {
   case class LookupResult(ordinal: Int, id: Long, pid: Int, partition: Int, matchIndex: Int)
 
   def parameterRows(keys: Seq[Long]): Array[InternalRow] = keys.map(InternalRow(_)).toArray
+
+  /** The latches of a test that holds a worker's start between its creation and publication. */
+  case class StartLatches(created: CountDownLatch, closed: CountDownLatch)
+  @volatile var startLatches: StartLatches = null
 
   /**
    * Creates a reader in the current task, which the task's completion closes, as the lookup join
