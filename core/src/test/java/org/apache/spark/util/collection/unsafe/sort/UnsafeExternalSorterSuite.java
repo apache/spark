@@ -648,8 +648,8 @@ public class UnsafeExternalSorterSuite {
 
   @Test
   public void testGetIteratorReleasesClosedSpillReaders() throws Exception {
-    // A real task context keeps every spill reader through its completion listener until the task
-    // ends, so a spill reader must drop its record buffer when it is closed.
+    // A real task context keeps a completion listener of every spill reader until the task ends.
+    // The record buffers of the spill readers that the iteration has finished must still be freed.
     TaskContext$.MODULE$.setTaskContext(TaskContext$.MODULE$.empty());
     final UnsafeExternalSorter sorter = newSorter();
     try {
@@ -669,6 +669,37 @@ public class UnsafeExternalSorterSuite {
       }
       assertEquals(0, buffers.stream().filter(b -> b.get() != null).count(),
         "Closed spill readers that still hold their record buffer");
+    } finally {
+      sorter.cleanupResources();
+      TaskContext$.MODULE$.unset();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorReleasesSpillReadersWithoutInMemoryRecords() throws Exception {
+    // With no records in memory, the last spill reader is never followed by another part, so the
+    // iterator does not close it. Once the caller drops the finished iterator, the completion
+    // listener of the task must not keep that reader's record buffer.
+    TaskContext$.MODULE$.setTaskContext(TaskContext$.MODULE$.empty());
+    final UnsafeExternalSorter sorter = newSorter();
+    try {
+      // Four spill files of 10 records each, and no records in memory.
+      for (int i = 0; i < 40; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      final List<WeakReference<Object>> buffers =
+        readAndTrackSpillBuffers(sorter.getIterator(0), 40, 40);
+      assertEquals(4, buffers.size());
+      for (int i = 0; i < 10 && buffers.stream().anyMatch(b -> b.get() != null); i++) {
+        System.gc();
+        Thread.sleep(10);
+      }
+      assertEquals(0, buffers.stream().filter(b -> b.get() != null).count(),
+        "Spill readers of a dropped iterator that still hold their record buffer");
     } finally {
       sorter.cleanupResources();
       TaskContext$.MODULE$.unset();

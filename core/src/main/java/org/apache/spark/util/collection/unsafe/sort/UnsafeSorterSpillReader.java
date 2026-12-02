@@ -44,6 +44,10 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
 
   private InputStream in;
   private DataInputStream din;
+  // The task completion listener closes the file through this holder, not through the reader, so
+  // a reader that its caller dropped can be garbage collected with its record buffer before the
+  // task ends.
+  private final StreamCloser streamCloser = new StreamCloser();
 
   // Variables that change with every record read:
   private int recordLength;
@@ -81,15 +85,17 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
         this.in = serializerManager.wrapStream(blockId, bs);
       }
       this.din = new DataInputStream(this.in);
+      streamCloser.in = this.in;
       numRecords = numRecordsRemaining = din.readInt();
     } catch (IOException e) {
       Closeables.close(bs, /* swallowIOException = */ true);
       throw e;
     }
     if (taskContext != null) {
+      final StreamCloser closer = streamCloser;
       taskContext.addTaskCompletionListener(context -> {
         try {
-          close();
+          closer.close();
         } catch (IOException e) {
           logger.info("error while closing UnsafeSorterSpillReader", e);
         }
@@ -158,8 +164,8 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
 
   /**
    * Closes the file and drops the record buffer, so the current record can no longer be read from
-   * this reader. The task completion listener keeps the reader until the task ends, so a closed
-   * reader must not keep its buffer.
+   * this reader. A caller that still holds a closed reader, such as a chain of spill readers, then
+   * does not keep its buffer.
    */
   @Override
   public void close() throws IOException {
@@ -172,13 +178,26 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
   }
 
   private void closeStream() throws IOException {
-   if (in != null) {
-     try {
-       in.close();
-     } finally {
-       in = null;
-       din = null;
-     }
-   }
+    try {
+      streamCloser.close();
+    } finally {
+      in = null;
+      din = null;
+    }
+  }
+
+  /** Closes the file stream of a reader at most once. */
+  private static final class StreamCloser {
+    private InputStream in;
+
+    void close() throws IOException {
+      if (in != null) {
+        try {
+          in.close();
+        } finally {
+          in = null;
+        }
+      }
+    }
   }
 }
