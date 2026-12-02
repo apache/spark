@@ -1623,8 +1623,9 @@ class DataSourceLookupReader(ABC):
         omit a row that fails a pushed filter. Do not keep `parameters` after the generator ends.
 
         Spark fails the task when this method raises an exception, and when its result breaks
-        this contract, for example with an item that is not an `(ordinal, row)` pair, an
-        ordinal out of range, or a row that does not fit the read schema.
+        this contract, for example with an item that is neither an `(ordinal, row)` pair nor a
+        `RecordBatch` of the ordinal and the read schema, an ordinal out of range, or a row that
+        does not fit the read schema.
 
         Spark may stop reading the result early, for example when a semi join has decided every
         stream row or a limit has its rows. It then closes the generator, so `try`/`finally` and
