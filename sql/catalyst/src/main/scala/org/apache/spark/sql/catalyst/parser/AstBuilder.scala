@@ -4820,7 +4820,11 @@ class AstBuilder extends DataTypeAstBuilder
         messageParameters = Map("error" -> s"'$field'", "hint" -> ""),
         ctx = ctx)
     }
-    val potentialAlias = parsedPath.get.collect { case ObjectExtraction(name) => name }.lastOption
+    // Before Spark 4.4, colon paths were named by the JSON path parser, which read a bracket key
+    // `'*'` as a wildcard, so the legacy mode still names the column after the last other key.
+    val potentialAlias = parsedPath.get.collect {
+      case ObjectExtraction(name) if !(legacyPathBackslashAsLiteral && name == "*") => name
+    }.lastOption
     val node = SemiStructuredExtract(expression(ctx.col), path, legacyPathBackslashAsLiteral)
     potentialAlias.map { colName => Alias(node, colName)() }.getOrElse(node)
   }

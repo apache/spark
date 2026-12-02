@@ -127,6 +127,25 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     }
   }
 
+  test("variant colon path names with a bracket key '*'") {
+    withTempView("star_v") {
+      Seq("""{"a":{"*":[1]}}""").toDF("json").select(parse_json($"json").as("v"))
+        .createOrReplaceTempView("star_v")
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> "false") {
+        assert(sql("SELECT v:a['*'], v:a['*'][0], v:['*'] FROM star_v").columns.toSeq ==
+          Seq("*", "*", "*"))
+        checkAnswer(sql("SELECT to_json(`*`) FROM (SELECT v:a['*'] FROM star_v)"), Row("[1]"))
+      }
+      // The legacy mode restores the names of the JSON path parser, which read `['*']` as a
+      // wildcard.
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> "true") {
+        assert(sql("SELECT v:a['*'], v:a['*'][0] FROM star_v").columns.toSeq == Seq("a", "a"))
+        checkAnswer(sql("SELECT to_json(a) FROM (SELECT v:a['*'] FROM star_v)"), Row("[1]"))
+        checkAnswer(sql("SELECT a::int FROM (SELECT v:a['*'][0] FROM star_v)"), Row(1))
+      }
+    }
+  }
+
   test("variant colon paths retain the parse-time legacy mode") {
     for (legacy <- Seq(false, true); singlePass <- Seq(false, true)) {
       val plan = withSQLConf(

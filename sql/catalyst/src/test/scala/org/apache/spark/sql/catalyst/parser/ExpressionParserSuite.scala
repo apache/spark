@@ -658,10 +658,20 @@ class ExpressionParserSuite extends AnalysisTest {
         Seq("['']", """[""]""").foreach { path =>
           assertEqual(s"c:$path", Alias(SemiStructuredExtract($"c", "$" + path, legacy), "")())
         }
+        // The legacy mode keeps the names of the JSON path parser, which read `['*']` as a
+        // wildcard.
+        val starAlias = if (legacy) "a" else "*"
         assertEqual("c:a['*']",
-          Alias(SemiStructuredExtract($"c", "$.a['*']", legacy), "*")())
-        assertEqual("c:['*']",
-          Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
+          Alias(SemiStructuredExtract($"c", "$.a['*']", legacy), starAlias)())
+        assertEqual("c:a['*'][0]",
+          Alias(SemiStructuredExtract($"c", "$.a['*'][0]", legacy), starAlias)())
+        assertEqual("c:a['*']['b']",
+          Alias(SemiStructuredExtract($"c", "$.a['*']['b']", legacy), "b")())
+        if (legacy) {
+          assertEqual("c:['*']", SemiStructuredExtract($"c", "$['*']", legacy))
+        } else {
+          assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
+        }
         val alias = if (legacy) """a\nb""" else "a\nb"
         assertEqual("""c:['a\nb']""",
           Alias(SemiStructuredExtract($"c", """$['a\nb']""", legacy), alias)())
