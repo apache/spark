@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.datasources.parquet;
 
 import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.filter2.columnindex.RowRanges;
+import org.apache.parquet.internal.filter2.columnindex.RowRanges;
 
 import java.util.ArrayList;
 import java.util.Iterator;

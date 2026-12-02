@@ -24,7 +24,7 @@ import java.util.PrimitiveIterator
 import scala.jdk.CollectionConverters._
 
 import org.apache.parquet.column.ColumnDescriptor
-import org.apache.parquet.filter2.columnindex.RowRanges
+import org.apache.parquet.internal.filter2.columnindex.RowRanges
 import org.apache.parquet.schema.LogicalTypeAnnotation
 
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector

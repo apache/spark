@@ -30,10 +30,10 @@ import java.util.Set;
 
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.page.PageReadStore;
-import org.apache.parquet.filter2.columnindex.RowRanges;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore.MissingOffsetIndexException;
+import org.apache.parquet.internal.filter2.columnindex.RowRanges;
 
 import org.apache.spark.internal.LogKeys;
 import org.apache.spark.internal.MDC;
@@ -499,7 +499,8 @@ public class LateMaterializationParquetRecordReader extends VectorizedParquetRec
       long blockRowCount = blocks.get(blockIdx).getRowCount();
 
       // Phase 0: rows the pushed data filter allows, by column index. The full projection goes back
-      // on first, because `getRowRanges` builds an unseen block's store over the current paths.
+      // on first, because `getColumnIndexStore` builds an unseen block's store over the current
+      // paths.
       fileReader.setRequestedSchema(requestedColumns);
       RowRanges pushedFilterRanges = pushedFilterRangesFor(blockIdx, blockRowCount);
       // RowRanges.rowCount() walks every range, so resolve each range set's count once.
@@ -645,9 +646,10 @@ public class LateMaterializationParquetRecordReader extends VectorizedParquetRec
    * The rows of a block the pushed data filter allows, at column-index granularity, or every row of
    * the block when {@link #pageIndexDisabled} says the page index must not be used.
    *
-   * <p>{@code getRowRanges} asks only whether a filter is pushed, not whether column-index
-   * filtering is still enabled, so this is where that conf is honoured. Every phase reads within
-   * these ranges, so narrowing them by an index the read may not trust would cost rows.
+   * <p>{@code ParquetRowRanges.ofBlock} asks only whether a filter is pushed, not whether
+   * column-index filtering is still enabled, so this is where that conf is honoured. Every phase
+   * reads within these ranges, so narrowing them by an index the read may not trust would cost
+   * rows.
    */
   private RowRanges pushedFilterRangesFor(int blockIdx, long blockRowCount) {
     if (blockRowCount == 0) {
@@ -658,7 +660,7 @@ public class LateMaterializationParquetRecordReader extends VectorizedParquetRec
     }
     return pageIndexDisabled
         ? RowRanges.createSingle(blockRowCount)
-        : fileReader.getRowRanges(blockIdx);
+        : ParquetRowRanges.ofBlock(fileReader, readOptions, blockIdx, requestedPaths);
   }
 
   /**
@@ -725,7 +727,7 @@ public class LateMaterializationParquetRecordReader extends VectorizedParquetRec
     }
 
     PrimitiveIterator.OfLong rowIndexIter = pushedFilterRanges.iterator();
-    RowRanges.Builder finalRangesBuilder = RowRanges.builder();
+    ParquetRowRanges.Builder finalRangesBuilder = ParquetRowRanges.builder();
     // What this row group keeps, which the budget below weighs, is the bytes buffered for splicing
     // and the ranges the surviving rows fall into.
     long splicedBytes = 0L;

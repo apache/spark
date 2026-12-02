@@ -25,7 +25,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.parquet.bytes.{ByteBufferInputStream, BytesInput, BytesUtils}
 import org.apache.parquet.column.ColumnDescriptor
-import org.apache.parquet.filter2.columnindex.RowRanges
+import org.apache.parquet.internal.filter2.columnindex.RowRanges
 import org.apache.parquet.io.ParquetDecodingException
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Type.Repetition
@@ -705,7 +705,7 @@ private object VectorizedRleValuesReaderSuite {
 
   /** The ranges the given ascending positions form, coalesced by the builder. */
   private def rowRangesOf(positions: Array[Int]): RowRanges = {
-    val builder = RowRanges.builder()
+    val builder = ParquetRowRanges.builder()
     positions.foreach(p => builder.addSelectedRow(p.toLong))
     builder.build()
   }
