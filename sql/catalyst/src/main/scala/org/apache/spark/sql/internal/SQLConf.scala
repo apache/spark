@@ -4963,6 +4963,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STREAMING_WATERMARK_READ_WINDOW_END =
+    buildConf("spark.sql.streaming.watermark.readWindowEnd")
+      .internal()
+      .doc("When true, a watermark on a window struct column tracks the end of the window, " +
+        "and dropDuplicatesWithinWatermark keeps a key until the end of its window plus the " +
+        "delay. When false, both read the struct as a timestamp, which gives a meaningless " +
+        "time. State eviction and late-row predicates use the second field when false; " +
+        "stream-stream join state format 4 keeps its old two-field row read. Set this kill " +
+        "switch before a query first runs with the fix: changing it later cannot move back " +
+        "an advanced watermark, and stored deduplication expiries do not change. A window " +
+        "input may stop advancing its watermark, but another input can still advance the " +
+        "global watermark under the max policy. A state format 4 join can need a new " +
+        "checkpoint when its indexed field changes.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD =
     buildConf("spark.sql.objectHashAggregate.sortBased.fallbackThreshold")
       .internal()
