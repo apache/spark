@@ -23,7 +23,7 @@ abstract class DeltaBasedMergeIntoTableSuiteBase extends MergeIntoTableSuiteBase
 
   import testImplicits._
 
-  override protected def deltaMerge = true
+  override protected def deltaBasedMerge = true
 
   test("merge into schema pruning with WHEN MATCHED clause (update)") {
     withTempView("source") {

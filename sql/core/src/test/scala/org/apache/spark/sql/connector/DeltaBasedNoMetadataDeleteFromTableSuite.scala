@@ -24,7 +24,7 @@ import org.apache.spark.tags.DataSourceV2Test
 @DataSourceV2Test
 class DeltaBasedNoMetadataDeleteFromTableSuite extends DeleteFromTableSuiteBase {
 
-  override protected def deltaDelete: Boolean = true
+  override protected def deltaBasedDelete: Boolean = true
 
   override protected def extraTableProps: java.util.Map[String, String] = {
     val props = new java.util.HashMap[String, String]()

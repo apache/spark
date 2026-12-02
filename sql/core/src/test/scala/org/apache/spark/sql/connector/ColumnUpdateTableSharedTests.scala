@@ -47,7 +47,7 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
   protected def scanMetadataColumns: String = ", _partition STRING, index INT"
 
   // the class name of the operation that `reqAttrsTableProps` builds
-  protected def columnUpdateOperationClass: String = if (deltaUpdate) {
+  protected def columnUpdateOperationClass: String = if (deltaBasedUpdate) {
     classOf[InMemoryRowLevelOperationTable#DeltaBasedColumnUpdateOperation].getName
   } else {
     classOf[InMemoryRowLevelOperationTable#PartitionBasedColumnUpdateOperation].getName
@@ -142,7 +142,10 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
         |{ "pk": 3, "salary": 300, "bonus": 30, "dep": "hr" }
         |""".stripMargin)
 
-    sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE dep = 'hr'")
+    validateUpdate(
+      sql(s"UPDATE $tableNameAsString SET salary = -1 WHERE dep = 'hr'"),
+      numUpdatedRows = 2,
+      numCopiedRows = 0)
 
     checkLastColumnUpdateSchema("pk", "dep", "salary")
     checkAnswer(
@@ -150,7 +153,6 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
       Row(1, -1, 10, "hr") ::
       Row(2, 200, 20, "software") ::
       Row(3, -1, 30, "hr") :: Nil)
-    checkUpdateMetrics(numUpdatedRows = 2, numCopiedRows = 0)
   }
 
   test("column-update: the plan writes the declared columns in declared order and scans the " +
@@ -165,7 +167,7 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
         s"pk INT, dep STRING, salary INT, bonus INT, extra INT$scanMetadataColumns")
     }
 
-    assert(write.nodeName == (if (deltaUpdate) "WriteDelta" else "ReplaceData"))
+    assert(write.nodeName == (if (deltaBasedUpdate) "WriteDelta" else "ReplaceData"))
     assert(!write.query.exists(_.isInstanceOf[Union]))
     checkColumnUpdateWrite(write, "salary", "pk")
     checkAnswer(
@@ -227,7 +229,7 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
         val operationTable = relation.table.asInstanceOf[RowLevelOperationTable]
         val t = operationTable.table.asInstanceOf[InMemoryRowLevelOperationTable]
         val pkAndDep = Seq(FieldReference("pk"), FieldReference("dep"))
-        val replacements: Seq[(RowLevelOperation, String)] = if (deltaUpdate) {
+        val replacements: Seq[(RowLevelOperation, String)] = if (deltaBasedUpdate) {
           Seq(
             t.DeltaBasedOperation(UPDATE, CaseInsensitiveStringMap.empty()) -> "[pk, salary, dep]",
             new t.DeltaBasedColumnUpdateOperation(UPDATE, pkAndDep) -> "[pk, dep]")
@@ -286,7 +288,8 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
 
   test("column-update: reassigning a declared row-ID column keeps the row's other columns") {
     // the copy-on-write fixture finds original rows by `pk`, so it falls back to full width
-    checkRowIdReassignmentKeepsOtherColumns(reqAttrsTableProps("pk,salary"), narrow = deltaUpdate)
+    checkRowIdReassignmentKeepsOtherColumns(
+      reqAttrsTableProps("pk,salary"), narrow = deltaBasedUpdate)
   }
 
   test("column-update: a CHAR self-assignment writes the padded value of an unpadded CHAR") {

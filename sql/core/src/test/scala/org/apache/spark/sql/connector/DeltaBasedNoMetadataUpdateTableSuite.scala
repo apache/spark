@@ -24,7 +24,7 @@ import org.apache.spark.tags.DataSourceV2Test
 @DataSourceV2Test
 class DeltaBasedNoMetadataUpdateTableSuite extends UpdateTableSuiteBase {
 
-  override protected def deltaUpdate: Boolean = true
+  override protected def deltaBasedUpdate: Boolean = true
 
   override protected def extraTableProps: java.util.Map[String, String] = {
     val props = new java.util.HashMap[String, String]()

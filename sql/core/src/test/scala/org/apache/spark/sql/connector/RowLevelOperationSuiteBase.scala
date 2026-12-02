@@ -290,36 +290,41 @@ abstract class RowLevelOperationSuiteBase
   }
 
   // the schemas of the scans of the target table, directly or through a row-level operation, in
-  // the main plan of the query, not in its subqueries such as the runtime group filter
-  private def executeAndCollectScanSchemas(query: String): Seq[StructType] = {
+  // the main plan of the query, not in its subqueries such as the runtime group filter, and the
+  // result of the query
+  private def executeAndCollectScanSchemas(query: String): (Seq[StructType], DataFrame) = {
+    var result: DataFrame = null
     val executedPlan = executeAndKeepPlan {
-      sql(query)
+      result = sql(query)
     }
     val targetName = table.name
     val schemas = collect(executedPlan) {
       case scan: BatchScanExec if scan.table.name == targetName => scan.schema
     }
     assert(schemas.nonEmpty, s"no scan of the target table for: $query")
-    schemas
+    (schemas, result)
   }
 
   /**
    * Executes the query and asserts the exact schema of its scans of the target table in the main
    * plan, not the scan of the runtime group filter, including the spelling of field names but
-   * ignoring nullability.
+   * ignoring nullability. Returns the result of the query.
    */
   protected def executeAndCheckScan(
       query: String,
-      expectedScanSchema: String): Unit = {
-    executeAndCollectScanSchemas(query).foreach { schema =>
+      expectedScanSchema: String): DataFrame = {
+    val (schemas, result) = executeAndCollectScanSchemas(query)
+    schemas.foreach { schema =>
       assert(DataTypeUtils.equalsIgnoreNullability(schema, StructType.fromDDL(expectedScanSchema)),
         s"scan read ${schema.toDDL} but expected $expectedScanSchema")
     }
+    result
   }
 
   /** Executes the query and asserts that its table scans read all of the given columns. */
   protected def executeAndCheckScanIncludes(query: String, includedNames: String*): Unit = {
-    executeAndCollectScanSchemas(query).foreach { schema =>
+    val (schemas, _) = executeAndCollectScanSchemas(query)
+    schemas.foreach { schema =>
       val missing = includedNames.toSet.diff(schema.fieldNames.toSet)
       assert(missing.isEmpty,
         s"scan must include ${missing.mkString("[", ", ", "]")} " +
@@ -330,10 +335,11 @@ abstract class RowLevelOperationSuiteBase
   protected def executeAndCheckScans(
       query: String,
       primaryScanSchema: String,
-      groupFilterScanSchema: Option[String]): Unit = {
+      groupFilterScanSchema: Option[String]): DataFrame = {
 
+    var result: DataFrame = null
     val executedPlan = executeAndKeepPlan {
-      sql(query)
+      result = sql(query)
     }
 
     val primaryScan = collect(executedPlan) {
@@ -361,6 +367,8 @@ abstract class RowLevelOperationSuiteBase
       case None =>
         assert(groupFilterScan.isEmpty, "should not be any group filter scans")
     }
+
+    result
   }
 
   protected def checkReplacedPartitions(expectedPartitions: Seq[Any]): Unit = {
