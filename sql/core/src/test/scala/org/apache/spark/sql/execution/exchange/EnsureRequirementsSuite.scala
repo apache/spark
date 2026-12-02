@@ -2051,6 +2051,30 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-50593: the key type error renders a literal parameter as SQL") {
+    val prefix = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, StringType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "prefix"
+      override def canonicalName(): String = "prefix"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))), Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF, true)
+    val cL = AttributeReference("cL", IntegerType)()
+    val cR = AttributeReference("cR", LongType)()
+    val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(prefix, Seq(cL, Literal("ab")))), (0 until 4).map(InternalRow(_))))
+    val cogroup = FlatMapCoGroupsInPandasExec(Seq(cL), Seq(cR), pythonUdf,
+      AttributeReference("value", IntegerType)() :: Nil, left,
+      DummySparkPlan(outputPartitioning = UnknownPartitioning(0)))
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      val e = intercept[SparkException](EnsureRequirements.apply(cogroup))
+      assert(e.getMessageParameters.get("transform") == "prefix('ab')")
+    }
+  }
+
   test("SPARK-50593: the key type error names the cogroup key, not a literal parameter") {
     // The key is stored like the column, so the storage check passes, but the transform rebuilt
     // over it cannot be evaluated: a nested decimal of more precision than the declared one. The

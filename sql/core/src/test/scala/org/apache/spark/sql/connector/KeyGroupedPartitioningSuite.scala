@@ -3075,6 +3075,20 @@ class KeyGroupedPartitioningSuite
         "FROM testcat.ns.td JOIN testcat.ns.tn ON td.data = tn.data")
       checkAnswer(df, Seq(Row(3, 1), Row(4, 2)))
       assert(collectShuffles(df.queryExecution.executedPlan).size == 2)
+      // The other order reaches the other arm of `isExpressionCompatible`.
+      val reversed = sql(s"${selectWithMergeJoinHint("tn", "td")} td.id, tn.id " +
+        "FROM testcat.ns.tn JOIN testcat.ns.td ON tn.data = td.data")
+      checkAnswer(reversed, Seq(Row(3, 1), Row(4, 2)))
+      assert(collectShuffles(reversed.queryExecution.executedPlan).size == 2)
+      // A complex literal parameter is refused too, which Spark could evaluate.
+      val id = AttributeReference("id", LongType)()
+      val dist = physical.ClusteredDistribution(Seq(id))
+      val idSpec = physical.KeyedShuffleSpec(physical.KeyedPartitioning(Seq(id), Seq.empty), dist)
+      val arraySpec = physical.KeyedShuffleSpec(physical.KeyedPartitioning(
+        Seq(TransformExpression(ArrayParamFunction,
+          Seq(Literal.create(Seq(1, 2), ArrayType(IntegerType)), id))), Seq.empty), dist)
+      assert(!idSpec.areKeysCompatible(arraySpec, allowReduce = true))
+      assert(!arraySpec.areKeysCompatible(idSpec, allowReduce = true))
     }
   }
 
@@ -10299,6 +10313,34 @@ class KeyGroupedPartitioningSuite
     assert(differ.nonEmpty)
     assert(differ.forall(_.contains(TruncateFunction.getClass.getName)), differ)
     assert(!differ.exists(_.contains(DaysFunction.getClass.getName)), differ)
+  }
+
+  test("SPARK-50593: a deprecated reducer counts only if the other direction answered") {
+    // Both declare a BIGINT count against the INT literal, so neither generalized overload is
+    // asked. `careless` answers through the deprecated overload with a gcd reducer for any pair;
+    // `silent` implements none. A gcd reducer is two-sided, so the pair must not reduce.
+    def bucketLike(canonical: String, reduce: Boolean): ScalarFunction[Int] =
+      new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+        override def inputTypes(): Array[DataType] = Array(LongType, LongType)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+        override def canonicalName(): String = canonical
+        override def produceResult(input: InternalRow): Int = 0
+        override def reducer(thisNumBuckets: Int, otherFunc: ReducibleFunction[_, _],
+            otherNumBuckets: Int): Reducer[Int, Int] =
+          if (!reduce) super.reducer(thisNumBuckets, otherFunc, otherNumBuckets)
+          else BucketFunction.gcdReducer(thisNumBuckets, otherNumBuckets)
+      }
+    val id = AttributeReference("id", LongType)()
+    def b(f: ScalarFunction[Int], n: Int): TransformExpression =
+      TransformExpression(f, Seq(Literal(n), id), fromBucketTransform = true)
+    val careless = b(bucketLike("bucket", reduce = true), 8)
+    val silent = b(bucketLike("other.bucket", reduce = false), 12)
+    assert(careless.reducers(silent).isDefined, "test setup: one direction alone reduces")
+    assert(careless.pairReducers(silent) == ((None, None)))
+    assert(!careless.isCompatible(silent))
+    assert(silent.pairReducers(careless) == ((None, None)))
+    assert(!silent.isCompatible(careless))
   }
 
   test("SPARK-50593: a reducer counts only if the other direction answered") {

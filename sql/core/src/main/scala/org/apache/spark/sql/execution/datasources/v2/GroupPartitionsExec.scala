@@ -645,7 +645,7 @@ private[sql] object GroupPartitionsExec {
 
   /**
    * What a node with this `grouping` over `child` reports. Derived once, at planning time, because
-   * this rebuilds every `KeyedPartitioning` of the child's on top of the grouping, and the planner
+   * this rebuilds the `KeyedPartitioning`s of the child's on top of the grouping, and the planner
    * asks a node for its partitioning many times. Reads no live config, or storing it would freeze
    * one.
    */
@@ -660,7 +660,8 @@ private[sql] object GroupPartitionsExec {
     // `PartitioningCollection`). So the grouping is computed once, and the layout it describes
     // is shared by the members below.
     // When reducers are applied, the stored reduced expressions are rebuilt over each
-    // `KeyedPartitioning`'s own argument and reported instead of the original ones. Their
+    // `KeyedPartitioning`'s own argument and reported instead of the original ones, except for a
+    // member whose argument at a reduced position reads no column, which is left out. Their
     // data types match the reduced partition keys for the identity-vs-transform and
     // single-side-transform reducers; for the both-sides-reduce shape no single transform
     // describes the keys, so the reduce marks it (see `KeyedShuffleSpec.reducersBothWays`).

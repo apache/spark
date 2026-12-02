@@ -49,9 +49,9 @@ import org.apache.spark.sql.connector.expressions.Literal;
  *
  *    <li>Date functions
  *    <ul>
- *        <li>f_source(x) = days(x)</li>
- *        <li>f_target(x) = hours(x)</li>
- *        <li>r(x) = x / 24</li>
+ *        <li>f_source(x) = hours(x)</li>
+ *        <li>f_target(x) = days(x)</li>
+ *        <li>r(x) = floorDiv(x, 24)</li>
  *     </ul>
  * </ul>
  * @param <I> reducer function input type
@@ -92,8 +92,9 @@ public interface ReducibleFunction<I, O> {
    * function answers, by returning {@code null}, and only with a reducer that satisfies
    * {@code r(f1(x)) = f2(x)}; if the other function implements no reducer for the pair, the pair
    * is not reducible. Dispatch order: Spark tries this generalized overload first, for every pair
-   * it asks about at all, which is a pair of different transforms that a join may reduce (see
-   * {@code spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled}).
+   * it asks about. It asks only when a join may reduce its keys (see
+   * {@code spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled}), and may also ask
+   * about a pair of the same transform, which needs no reducer.
    * Only if it is not implemented (throws {@link UnsupportedOperationException}) does Spark fall
    * back: to {@link #reducer(ReducibleFunction)} when neither side has a parameter, or to the
    * deprecated {@code reducer(int, ReducibleFunction, int)} overload when both sides are
@@ -163,14 +164,14 @@ public interface ReducibleFunction<I, O> {
    * This method is for a pair of transforms that have no literal parameters, such as
    * {@code days(x)} and {@code hours(x)}. Spark asks it only when neither side has a parameter and
    * the generalized {@link #reducer(Literal[], ReducibleFunction, Literal[])} is not implemented; a
-   * pair where either side has one is offered the generalized overload, which receives them.
+   * pair where either side has one is never offered this overload, see the generalized overload.
    *
    * If this function is 'reducible' on another function, return the {@link Reducer} function.
    * <p>
-   * Example of reducing f_source = days(x) on f_target = hours(x)
+   * Example of reducing f_source = hours(x) on f_target = days(x)
    * <ul>
-   *     <li>thisFunction = days</li>
-   *     <li>otherFunction = hours</li>
+   *     <li>thisFunction = hours</li>
+   *     <li>otherFunction = days</li>
    * </ul>
    *
    * @param otherFunction the other function

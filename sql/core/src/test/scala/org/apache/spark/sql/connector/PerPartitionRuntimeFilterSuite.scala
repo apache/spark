@@ -1158,6 +1158,11 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
           val plan = df.queryExecution.executedPlan
           assert(storageFilterScans(plan).map(tableOf) == Seq("fact"), plan)
           assert(executedShuffles(plan).isEmpty, plan)
+          // The readers of `fact` get the bloom filter of their split's key, and keep only the
+          // ids 1, 3, 5 and 9 of the 12 rows of the keys 0, 4 and 8 that the join reads.
+          val (rows, reads, _) = factReadsOf(join())
+          assert(rows == expectedRows.toSet)
+          assert(reads.map(_._3).sum == 4, s"the readers keep only the matching ids: $reads")
         }
       }
     }
