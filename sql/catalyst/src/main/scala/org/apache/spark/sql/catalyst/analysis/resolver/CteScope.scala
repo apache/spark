@@ -23,6 +23,7 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.UnresolvedSubqueryColumnAliases
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -343,7 +344,8 @@ class CteScope(
     val isRoot: Boolean,
     val isOpaque: Boolean,
     val recursiveCteParameters: Option[RecursiveCteParameters] = None,
-    val isInsideRecursiveCteScope: Boolean = false) {
+    val isInsideRecursiveCteScope: Boolean = false)
+    extends SQLConfHelper {
 
   /**
    * Known [[CTERelationDef]]s that were already resolved in this scope or in child scopes. This is
@@ -501,7 +503,7 @@ class CteScope(
    */
   def cteExists(name: String): Boolean = {
     visibleCtes.get(name).isDefined || {
-      recursiveCteParameters.exists(params => params.cteName == name)
+      recursiveCteParameters.exists(params => conf.resolver(params.cteName, name))
     }
   }
 
@@ -515,7 +517,7 @@ class CteScope(
     val cte = visibleCtes.get(name)
     cte.orElse {
       recursiveCteParameters match {
-        case Some(params) if params.cteName == name =>
+        case Some(params) if conf.resolver(params.cteName, name) =>
           recursiveCteState.foreach(_.referencedRecursively = true)
           val anchorOutput = recursiveCteState.flatMap(_.anchorOutput).getOrElse {
             throw new AnalysisException(

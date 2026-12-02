@@ -27,7 +27,9 @@ import org.apache.spark.sql.catalyst.analysis.{
   UnresolvedStarExceptOrReplace
 }
 import org.apache.spark.sql.catalyst.analysis.resolver.{
+  ExplicitlyUnsupportedResolverFeature,
   PlanPreprocessor,
+  ResolutionGap,
   Resolver,
   UnresolvedCteRelationRef
 }
@@ -497,12 +499,33 @@ class PlanPreprocessorSuite extends SharedSparkSession {
     assert(relation.multipartIdentifier == Seq("other"))
   }
 
-  test("CTE name inside a pipe SET replacement subquery is substituted with a CTE reference") {
+  test("Enclosing CTE referenced from a pipe SET replacement subquery is not supported") {
+    val substitutor = createPlanPreprocessor()
+
+    val unresolvedPlans = Seq(
+      "WITH other AS (SELECT 'abc' AS value) " +
+        "TABLE src |> SET value = (SELECT value FROM other LIMIT 1)",
+      "WITH other AS (SELECT 'abc' AS value) " +
+        "TABLE src |> SET value = (WITH nested AS (TABLE other) SELECT value FROM nested LIMIT 1)",
+      "WITH RECURSIVE other AS (SELECT 'abc' AS value UNION ALL " +
+        "(TABLE src |> SET value = (SELECT value FROM other LIMIT 1))) TABLE other"
+    ).map(spark.sessionState.sqlParser.parsePlan)
+
+    for (unresolvedPlan <- unresolvedPlans) {
+      val exception = intercept[ExplicitlyUnsupportedResolverFeature] {
+        substitutor.substitutePlan(unresolvedPlan)
+      }
+      assert(exception.resolutionGap == ResolutionGap.EnclosingCteReferencesInStarReplacements)
+    }
+  }
+
+  test("CTE defined inside a pipe SET replacement subquery is substituted with a CTE reference") {
     val substitutor = createPlanPreprocessor()
 
     val unresolvedPlan = spark.sessionState.sqlParser.parsePlan(
-      "WITH other AS (SELECT 'abc' AS value) " +
-        "TABLE src |> SET value = (SELECT value FROM other LIMIT 1)"
+      "WITH unused AS (SELECT 1) " +
+        "TABLE src |> SET value = (WITH other AS (SELECT 'abc' AS value) " +
+        "SELECT value FROM other LIMIT 1)"
     )
 
     val subqueryPlan = starReplacementSubqueryPlan(substitutor.substitutePlan(unresolvedPlan))

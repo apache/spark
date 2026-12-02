@@ -45,6 +45,8 @@ object ResolutionGap {
   case object NaNPivotValues extends ResolutionGap("NaN pivot values")
   case object MissingAttributesInsideAndOutsideLambdaFunctions
       extends ResolutionGap("hidden columns referenced both inside and outside lambda functions")
+  case object EnclosingCteReferencesInStarReplacements
+      extends ResolutionGap("references to an enclosing CTE from a pipe SET or EVAL assignment")
 
   /** An operator that single-pass does not resolve, named by its class. */
   final case class UnsupportedOperator(operatorClass: Class[_])

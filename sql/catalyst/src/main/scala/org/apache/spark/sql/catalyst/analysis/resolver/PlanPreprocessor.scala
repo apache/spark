@@ -75,6 +75,12 @@ class PlanPreprocessor(resolver: Resolver, resolveExpressionIdentifiersInRootSco
   private var cteRegistry = new CteRegistry
 
   /**
+   * The [[CteRegistry]]s that were current outside the star replacements being substituted,
+   * innermost first. See [[substituteStarExceptOrReplaceReplacements]].
+   */
+  private var cteRegistriesOutsideStarReplacements: List[CteRegistry] = Nil
+
+  /**
    * This is the main entry point to the substitution process. It takes `unresolvedPlan` and
    * substitutes CTEs and IDENTIFIERs that would otherwise confuse the metadata resolution process.
    *
@@ -84,6 +90,7 @@ class PlanPreprocessor(resolver: Resolver, resolveExpressionIdentifiersInRootSco
   def substitutePlan(unresolvedPlan: LogicalPlan): LogicalPlan = {
     recordProfile("substitutePlan") {
       cteRegistry = new CteRegistry
+      cteRegistriesOutsideStarReplacements = Nil
 
       substitute(unresolvedPlan)
     }
@@ -187,17 +194,24 @@ class PlanPreprocessor(resolver: Resolver, resolveExpressionIdentifiersInRootSco
   /**
    * Handle [[UnresolvedRelation]] operator, which could be a CTE reference. If that's the case, we
    * replace it with [[UnresolvedCteRelationRef]].
+   *
+   * Inside star replacements, a name that only matches a CTE defined outside of them throws
+   * [[ExplicitlyUnsupportedResolverFeature]] (see [[substituteStarExceptOrReplaceReplacements]]).
    */
   private def handleUnresolvedRelation(unresolvedRelation: UnresolvedRelation): LogicalPlan = {
-    if (unresolvedRelation.multipartIdentifier.size == 1 &&
-      cteRegistry.cteExists(unresolvedRelation.multipartIdentifier.head)) {
-      val result = withOrigin(unresolvedRelation.origin) {
-        UnresolvedCteRelationRef(unresolvedRelation.multipartIdentifier.head)
-      }
-      result.copyTagsFrom(unresolvedRelation)
-      result
-    } else {
-      unresolvedRelation
+    unresolvedRelation.multipartIdentifier match {
+      case Seq(name) if cteRegistry.cteExists(name) =>
+        val result = withOrigin(unresolvedRelation.origin) {
+          UnresolvedCteRelationRef(name)
+        }
+        result.copyTagsFrom(unresolvedRelation)
+        result
+      case Seq(name) if cteRegistriesOutsideStarReplacements.exists(_.cteExists(name)) =>
+        throw new ExplicitlyUnsupportedResolverFeature(
+          ResolutionGap.EnclosingCteReferencesInStarReplacements
+        )
+      case _ =>
+        unresolvedRelation
     }
   }
 
@@ -327,26 +341,39 @@ class PlanPreprocessor(resolver: Resolver, resolveExpressionIdentifiersInRootSco
 
   /**
    * Substitutes IDENTIFIERs and CTE references nested in the replacement expressions of an
-   * [[UnresolvedStarExceptOrReplace]] (e.g. a scalar subquery selecting from `IDENTIFIER(...)` or a
-   * CTE in a pipe `|> SET` target). These expressions are not children of the leaf star, so the
-   * operator's expression traversal does not reach them; they are transformed here explicitly with
-   * the same [[substituteExpression]] rule.
+   * [[UnresolvedStarExceptOrReplace]] (e.g. a scalar subquery selecting from `IDENTIFIER(...)` in a
+   * pipe `|> SET` target). These expressions are not children of the leaf star, so the operator's
+   * expression traversal does not reach them; they are transformed here explicitly with the same
+   * [[substituteExpression]] rule.
    *
-   * The replacements see the enclosing CTE scopes, so a CTE reference nested in a replacement
-   * subquery is rewritten to an [[UnresolvedCteRelationRef]]: an outer CTE takes precedence over
-   * a same-named table, per standard scoping. This intentionally diverges from the fixed-point
-   * analyzer, which does not make an enclosing WITH visible inside a star replacement (its CTE
-   * substitution runs before the star is expanded) and instead resolves such a name to the
-   * same-named table -- a known legacy limitation left unfixed here.
+   * The replacements are substituted with a fresh [[CteRegistry]], so only CTEs defined inside
+   * them are visible there. The fixed-point analyzer does not make an enclosing WITH visible inside
+   * a star replacement either: `CTESubstitution` does not traverse the replacements of the leaf
+   * star, so such a name later resolves to a same-named table. A replacement that names a CTE
+   * defined outside of it throws [[ExplicitlyUnsupportedResolverFeature]], so that the query falls
+   * back to the fixed-point analyzer instead of resolving to a different relation:
+   * {{{
+   * -- The fixed-point analyzer reads table `t` here, or fails if there is no such table.
+   * WITH t AS (SELECT 2 AS x) TABLE t2 |> SET c = (SELECT max(x) FROM t)
+   * }}}
    */
   private def substituteStarExceptOrReplaceReplacements(
       starExceptOrReplace: UnresolvedStarExceptOrReplace): UnresolvedStarExceptOrReplace = {
-    val substitutedReplacements = starExceptOrReplace.replacements.get.map { replacement =>
-      replacement
-        .transformDownWithPruning(
-          _.containsAnyPattern(PLAN_EXPRESSION, UNRESOLVED_IDENTIFIER)
-        )(substituteExpression)
-        .asInstanceOf[NamedExpression]
+    val outerCteRegistry = cteRegistry
+    cteRegistriesOutsideStarReplacements = outerCteRegistry :: cteRegistriesOutsideStarReplacements
+    cteRegistry = new CteRegistry
+
+    val substitutedReplacements = try {
+      starExceptOrReplace.replacements.get.map { replacement =>
+        replacement
+          .transformDownWithPruning(
+            _.containsAnyPattern(PLAN_EXPRESSION, UNRESOLVED_IDENTIFIER)
+          )(substituteExpression)
+          .asInstanceOf[NamedExpression]
+      }
+    } finally {
+      cteRegistry = outerCteRegistry
+      cteRegistriesOutsideStarReplacements = cteRegistriesOutsideStarReplacements.tail
     }
     val result = withOrigin(starExceptOrReplace.origin) {
       starExceptOrReplace.copy(replacements = Some(substitutedReplacements))

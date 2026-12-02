@@ -60,7 +60,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
  *     [[NamedParameter]]s in the context of [[NameParameterizedQuery]]. Lazily created only when
  *     parameters are present to avoid overhead for non-parameterized queries.
  * @param resolvingLimitAll flag that represents whether a LIMIT ALL should be considered in the
- *     current context. This is used for defining infinite recursive CTEs.
+ *     current context. This is used for defining infinite recursive CTEs. Resets to false when
+ *     entering new subquery scope unless the subquery root is itself a [[LimitAll]].
  * @param hasGroupingAnalytics Boolean flag indicating whether grouping analytics (i.e., ROLLUP,
  *     CUBE, GROUPING SETS) are present. Set to true when detected during resolution in
  *     [[GroupingAnalyticsResolver]].
@@ -177,13 +178,18 @@ class OperatorResolutionContextStack {
    * Returns whether Limit All should be applied to the current context according to the following
    * rules:
    * - [[LimitAll]] sets the flag to true
+   * - Subquery expression roots reset the flag to false
    * - Allow-listed operators (from [[ApplyLimitAll.propagatesLimitAll]]) propagate the flag from
    * the parent context
    * - All other operators reset the flag to false
    */
-  private def currentContextIsResolvingLimitAll(plan: LogicalPlan): Boolean = plan match {
+  private def currentContextIsResolvingLimitAll(
+      plan: LogicalPlan,
+      isSubqueryRoot: Boolean): Boolean = plan match {
     case _: LimitAll =>
       true
+    case _ if isSubqueryRoot =>
+      false
     case _ if propagatesLimitAll(plan) =>
       current.resolvingLimitAll
     case _ =>
@@ -227,7 +233,7 @@ class OperatorResolutionContextStack {
         isResolvingTreeUnderHaving = isResolvingTreeUnderHaving,
         isResolvingSetVariableSource = isResolvingSetVariableSource,
         parameterNamesToValues = current.parameterNamesToValues,
-        resolvingLimitAll = currentContextIsResolvingLimitAll(unresolvedPlan),
+        resolvingLimitAll = currentContextIsResolvingLimitAll(unresolvedPlan, isSubqueryRoot),
         enclosingHintApplicationContexts = enclosingHintApplicationContextsForChild(isSubqueryRoot),
         isSubqueryRoot = isSubqueryRoot
       )

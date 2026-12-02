@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.analysis.resolver
 
-import org.apache.spark.sql.Row
+import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -84,5 +85,117 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
         spark.sql("EXPLAIN SELECT ?", Array(1)).queryExecution.assertAnalyzed()
       }
     }
+  }
+
+  testDualRun("Recursive CTE self-reference whose case differs from the CTE name recurses") {
+    val recursiveQuery =
+      """
+        |WITH RECURSIVE R(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5)
+        |SELECT count(*), max(n) FROM R
+        |""".stripMargin
+    checkAnswer(sql(recursiveQuery), Row(5, 5))
+
+    // The self-reference recurses instead of binding a same-named outer CTE.
+    checkAnswer(
+      sql(
+        """
+          |WITH r AS (SELECT 100 AS n)
+          |SELECT count(*), max(n) FROM (
+          |  WITH RECURSIVE R(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5)
+          |  SELECT * FROM R
+          |) q
+          |""".stripMargin
+      ),
+      Row(5, 5)
+    )
+
+    // The self-reference recurses from a nested WITH inside the recursive step.
+    checkAnswer(
+      sql(
+        """
+          |WITH RECURSIVE R(n) AS (
+          |  SELECT 1
+          |  UNION ALL (
+          |    WITH s AS (SELECT n + 1 AS n FROM r WHERE n < 5)
+          |    SELECT * FROM s
+          |  )
+          |)
+          |SELECT count(*), max(n) FROM R
+          |""".stripMargin
+      ),
+      Row(5, 5)
+    )
+
+    // The self-reference recurses instead of reading a same-named table.
+    withTable("r") {
+      sql("CREATE TABLE r (n INT) USING PARQUET")
+      sql("INSERT INTO r VALUES (100)")
+      checkAnswer(sql(recursiveQuery), Row(5, 5))
+    }
+  }
+
+  testDualRun("LIMIT ALL does not lift the recursion row limit inside subquery expressions") {
+    withSQLConf(SQLConf.CTE_RECURSION_ROW_LIMIT.key -> "50") {
+      val recursiveCte =
+        """
+          |WITH RECURSIVE t MAX RECURSION LEVEL 100 AS (
+          |  SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 60
+          |)
+          |""".stripMargin
+
+      // An outer LIMIT ALL does not apply to a reference in a scalar subquery.
+      assertRecursionRowLimitExceeded(
+        recursiveCte + "SELECT (SELECT count(*) FROM t) AS c LIMIT ALL"
+      )
+
+      // An outer LIMIT ALL does not apply to a reference in an IN subquery.
+      assertRecursionRowLimitExceeded(
+        recursiveCte + "SELECT * FROM VALUES (1) AS v(c) WHERE c IN (SELECT n FROM t) LIMIT ALL"
+      )
+
+      // A LIMIT ALL inside the subquery applies to its own reference.
+      checkAnswer(sql(recursiveCte + "SELECT (SELECT count(*) FROM t LIMIT ALL) AS c"), Row(60))
+    }
+  }
+
+  testDualRun("Pipe SET replacement subquery does not see enclosing CTEs") {
+    withTable("t", "t2") {
+      sql("CREATE TABLE t2 (c INT) USING PARQUET")
+      sql("INSERT INTO t2 VALUES (0)")
+      val query = "WITH t AS (SELECT 2 AS x) TABLE t2 |> SET c = (SELECT max(x) FROM t)"
+
+      // Without a table `t`, the name does not resolve, as in the fixed-point Analyzer.
+      val error = intercept[AnalysisException](sql(query))
+      assert(error.getCondition == "TABLE_OR_VIEW_NOT_FOUND")
+
+      // With a table `t`, the replacement subquery reads the table, not the CTE.
+      sql("CREATE TABLE t (x INT) USING PARQUET")
+      sql("INSERT INTO t VALUES (1)")
+      checkAnswer(sql(query), Row(1))
+
+      // A CTE defined inside the replacement subquery is visible there.
+      checkAnswer(
+        sql("TABLE t2 |> SET c = (WITH u AS (SELECT 3 AS x) SELECT max(x) FROM u)"),
+        Row(3)
+      )
+    }
+  }
+
+  /**
+   * Runs `query` and checks that it fails with RECURSION_ROW_LIMIT_EXCEEDED. Subquery execution
+   * may wrap the error, so the first cause with an error condition is checked.
+   */
+  private def assertRecursionRowLimitExceeded(query: String): Unit = {
+    val exception = intercept[SparkException](sql(query).collect())
+    val error = Iterator
+      .iterate[Throwable](exception)(_.getCause)
+      .takeWhile(_ != null)
+      .collectFirst { case error: SparkThrowable if error.getCondition != null => error }
+      .getOrElse(fail(s"No error condition in the causes of $exception"))
+    checkError(
+      exception = error,
+      condition = "RECURSION_ROW_LIMIT_EXCEEDED",
+      parameters = Map("rowLimit" -> "50")
+    )
   }
 }
