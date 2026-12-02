@@ -717,11 +717,11 @@ abstract class StreamExecution(
   override def awaitTermination(timeoutMs: Long): Boolean = {
     assertAwaitThread()
     require(timeoutMs > 0, "Timeout has to be positive")
-    terminationLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+    val terminated = terminationLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
     if (streamDeathCause != null) {
       throw streamDeathCause
     } else {
-      !isActive
+      terminated
     }
   }
 
