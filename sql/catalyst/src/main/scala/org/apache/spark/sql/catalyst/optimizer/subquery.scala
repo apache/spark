@@ -1147,13 +1147,15 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
    * grouping expressions returns one row on empty input, of the results of its
    * aggregate functions over no rows (see evalAggregateFunctionOnEmptyInput), and an Aggregate
    * over that one row returns one row of its functions over it (see evalAggregateOnOneRow); a
-   * function that cannot be computed gives a NonLiteralValue. An outer reference in the chain
-   * does not change which rows it returns; a value or grouping key that depends on one is not a
-   * literal, and is not taken (see below), and a value that is not a literal is passed to the
-   * level above as a NonLiteralValue, so that the work stays linear in the size of the chain. A
-   * NULL result is a NULL Literal, unlike in `evalSubqueryOnZeroTups`, since None here means that
-   * the result cannot be computed. Only a literal is taken, so this needs `tryEvalExpr` to keep a
-   * value that fails as an expression instead of failing the query (SPARK-61444).
+   * function that cannot be computed gives a NonLiteralValue. As in execution, an Aggregate
+   * outputs its float and double grouping keys normalized, e.g. -0.0 as 0.0, and a grouping key
+   * with a map, whose entries execution outputs sorted, is not taken. An outer reference in the
+   * chain does not change which rows it returns; a value or grouping key that depends on one is
+   * not a literal, and is not taken (see below), and a value that is not a literal is passed to
+   * the level above as a NonLiteralValue, so that the work stays linear in the size of the chain.
+   * A NULL result is a NULL Literal, unlike in `evalSubqueryOnZeroTups`, since None here means
+   * that the result cannot be computed. Only a literal is taken, so this needs `tryEvalExpr` to
+   * keep a value that fails as an expression instead of failing the query (SPARK-61444).
    */
   private[optimizer] def evalSubqueryOnEmptyCorrelatedInput(
       plan: LogicalPlan): Option[Literal] = {
@@ -1163,7 +1165,9 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
       row.map { case (id, e) => id -> literalOrPlaceholder(e) }
     def rowsOf(lp: LogicalPlan): Option[Option[Map[ExprId, Expression]]] = lp match {
       case SubqueryAlias(_, child) => rowsOf(child)
-      // As the Aggregate that ReplaceDistinctWithAggregate turns it into later.
+      // Without columns it returns the row of its child, if any, as it is. Otherwise as the
+      // Aggregate that ReplaceDistinctWithAggregate turns it into later.
+      case Distinct(child) if child.output.isEmpty => rowsOf(child)
       case Distinct(child) => rowsOf(Aggregate(child.output, child.output, child))
       case Project(projectList, child) =>
         rowsOf(child).map(_.map(row => placeholders(projectList.map(ne =>
@@ -1185,6 +1189,10 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
           // such a key is not taken.
           case Some(_) if NormalizeFloatingNumbers.mayChangeKeyForm(a) && a.groupingExpressions
               .exists(g => NormalizeFloatingNumbers.needNormalize(g.dataType)) => None
+          // Nor is a key with a map, whose entries execution outputs sorted (see
+          // InsertMapSortInAggregate).
+          case Some(_) if a.groupingExpressions.exists(InsertMapSortExpression
+              .mapTypeExistsRecursively) => None
           case Some(row) =>
             val normalizedKeys = NormalizeFloatingNumbers.normalizedKeys(a)
             // The Aggregate returns one row over the row, so a function that cannot be computed

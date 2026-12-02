@@ -309,7 +309,8 @@ select a1, ( select count(*) from (select 10 / coalesce(max(b2), 0) d from t2
 from t1 order by a1;
 
 -- with a grouping key that fails on the value over no rows, which keeps the result of before,
--- unlike the uncorrelated form of the query, which fails, also as a DISTINCT column
+-- unlike the uncorrelated form of the query, which fails, and as a DISTINCT column, which keeps
+-- the result of before too
 select a1, ( select count(*) from (select max(b2) m from t2 where t1.a1 = t2.b1)
   group by 10 / coalesce(m, 0) ) a
 from t1 order by a1;
