@@ -31,8 +31,8 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.catalyst.util.truncatedString
@@ -253,13 +253,68 @@ class MicroBatchExecution(
     val dedupResolver = sparkSessionForStream.sessionState.analyzer.resolver
     // Recompute streaming subplans for checkpoint compatibility and static subplans so batch
     // deduplication keeps the same semantics when embedded in a streaming query.
-    val planWithDedupKeys = analyzedPlan.transformUp {
+    def withDedupKeys(plan: LogicalPlan): LogicalPlan = plan.transformUp {
       case d @ Deduplicate(keys, child, Some(spec)) =>
         d.copy(keys = ResolveDeduplicate.recomputeKeysPreservingMetadataBoundary(
           keys, child, spec, orderDeterministically, dedupResolver))
       case d @ DeduplicateWithinWatermark(keys, child, Some(spec)) =>
         d.copy(keys = ResolveDeduplicate.recomputeKeysPreservingMetadataBoundary(
           keys, child, spec, orderDeterministically, dedupResolver))
+    }
+    // SPARK-62246: a batch DataFrame as-of join on column names returns one key column. A query
+    // whose checkpoint keeps both key columns gets them back here, before the dedup keys are
+    // recomputed from the join output, so its state keeps its schema. The value comes from the
+    // offset log, and a new query uses the session value.
+    val keepBothAsOfJoinUsingColumns = initialLatestOffsetSeq.flatMap { case (_, offsetSeq) =>
+      offsetSeq.metadataOpt.flatMap { metadata =>
+        OffsetSeqMetadata.readValueOpt(
+          metadata, SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS).map(_.toBoolean)
+      }
+    }.getOrElse(streamConf.getConf(SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS))
+    // Only a streaming deduplication or Distinct takes the keys of its state from the columns of
+    // its input, so only they can store a key column that is given back: the other stateful
+    // operators read the columns that the analysis resolved. The restore neither adds nor
+    // removes one of them, so a query without one skips the restore.
+    def hasStreamingDedup: Boolean = analyzedPlan.exists {
+      case d: Deduplicate => d.isStreaming
+      case d: DeduplicateWithinWatermark => d.isStreaming
+      case d: Distinct => d.isStreaming
+      case _ => false
+    }
+    val planWithDedupKeys = if (keepBothAsOfJoinUsingColumns && hasStreamingDedup) {
+      AsOfJoin.keepBothUsingColumns(analyzedPlan) match {
+        case Right(restored) =>
+          // The keys of those operators are found with every join restored, as only there do
+          // they hold the columns given back. Then only the joins that give back one of those
+          // columns, the joins above them, and the joins that share with them a Project hiding
+          // keys named through their DataFrames are restored. Every other join, and every other
+          // query, keeps its plan, so that a cached static side of it still reads the cache.
+          val givenBack = AsOfJoin.keyColumnsGivenBack(analyzedPlan)
+          val stateKeys = if (givenBack.isEmpty) {
+            AttributeSet.empty
+          } else {
+            AttributeSet(withDedupKeys(restored).collect {
+              case d: Deduplicate if d.isStreaming => d.keys.filter(givenBack.contains)
+              case d: DeduplicateWithinWatermark if d.isStreaming =>
+                d.keys.filter(givenBack.contains)
+              case d: Distinct if d.isStreaming => d.child.output.filter(givenBack.contains)
+            }.flatten)
+          }
+          if (stateKeys.nonEmpty) {
+            withDedupKeys(
+              AsOfJoin.keepBothUsingColumns(analyzedPlan, stateKeys).getOrElse(restored))
+          } else {
+            withDedupKeys(analyzedPlan)
+          }
+        case Left(reason) =>
+          // The state schema check then fails the query only if its state has both key columns.
+          logWarning(log"The DataFrame as-of joins on column names in this query keep one key " +
+            log"column, since they cannot get the key column of both sides back: " +
+            log"${MDC(REASON, reason)}.")
+          withDedupKeys(analyzedPlan)
+      }
+    } else {
+      withDedupKeys(analyzedPlan)
     }
 
     // Before any source is created, so that a lookup join that cannot be planned stops the query
