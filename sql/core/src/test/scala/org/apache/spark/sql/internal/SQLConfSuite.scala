@@ -559,4 +559,25 @@ class SQLConfSuite extends QueryTest with SharedSparkSession {
         "confValue" -> "invalid",
         "confOptions" -> LegacyBehaviorPolicy.values.mkString(", ")))
   }
+
+  test("SPARK-62587: the sizing confs of runtime bloom filters must be positive") {
+    Seq(
+      SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS -> "The expected number of items",
+      SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS -> "The max number of expected items",
+      SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS -> "The number of bits",
+      SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS -> "The max number of bits").foreach {
+      case (entry, name) =>
+        Seq("0", "-1").foreach { value =>
+          checkError(
+            exception = intercept[SparkIllegalArgumentException] {
+              sql(s"SET ${entry.key}=$value")
+            },
+            condition = "INVALID_CONF_VALUE.REQUIREMENT",
+            parameters = Map(
+              "confName" -> entry.key,
+              "confValue" -> value,
+              "confRequirement" -> s"$name must be positive."))
+        }
+    }
+  }
 }
