@@ -617,6 +617,17 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62284: aggregate a metric view after LATERAL VIEW") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      val lateralView = "LATERAL VIEW explode(array(product, concat(product, '_copy'))) " +
+        "generated AS product_group GROUP BY product_group"
+      checkAnswer(
+        sql(s"SELECT product_group, measure(count_sum) FROM $testMetricViewName $lateralView"),
+        sql(s"SELECT product_group, sum(count) FROM $testTableName $lateralView"))
+    }
+  }
+
   test("test WHERE clause with OR conditions") {
     val metricView = MetricView(
       "0.1", AssetSource(testTableName), None, testMetricViewColumns)
