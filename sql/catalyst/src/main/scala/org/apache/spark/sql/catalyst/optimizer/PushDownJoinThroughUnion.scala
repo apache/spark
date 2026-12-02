@@ -58,6 +58,14 @@ case class PushDownJoinThroughUnion(override val conf: SQLConf)
 
     case join @ Join(u: Union, right, joinType, _, _)
       if (joinType == Inner || joinType == LeftOuter) &&
+        // A stream-stream join stays above a streaming Union: the rewrite would plan one
+        // stateful join per branch, each owning state keyed by its operator id, so a checkpoint
+        // only fits the plan with the number of joins it was written with.
+        // TODO: A stateless join whose streaming right side contains a stateful operator, such
+        // as an inner join of a batch Union with a deduplicated stream, is still pushed down, so
+        // that operator is planned once per branch, depending on the sizes of each micro-batch.
+        (!join.isStateful ||
+          conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION)) &&
         broadcastsRightForEveryBranch(u, join) &&
         // Exclude right subtrees containing subqueries, as DeduplicateRelations
         // may not correctly handle correlated references when cloning.
