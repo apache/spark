@@ -5035,7 +5035,8 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
     }
   }
 
-  test("SPARK-60579: partial clustering does not replicate a sampled or observed side") {
+  test("SPARK-60579: partial clustering does not replicate a sampled, observed, or " +
+    "sequence-indexed side") {
     val xlCols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
     createTable("xl", xlCols, Array(identity("id")))
     val xlValues = ((1 to 12).map(i => s"(1, 'a$i')") ++
@@ -5114,10 +5115,45 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             val observedPlan = observedJoinDf.queryExecution.executedPlan
             assert(collectAllShuffles(observedPlan).isEmpty)
             assert(observedPlan.execute().getNumPartitions == 3)
+
+            val xsSeqDf = spark.table("testcat.ns.xs")
+              .withSequenceColumn("idx")
+              .as("s")
+              .hint("merge")
+            val baseSeqJoinDf = xlDf.join(xsSeqDf, col("xl.id") === col("s.id"), sparkJoinType)
+              .select(col("xl.id"), col("xl.data"), col("s.v"), col("s.idx"))
+            val seqJoinDf = if (orderClause.endsWith("DESC")) {
+              baseSeqJoinDf.orderBy(col("xl.id").desc)
+            } else if (orderClause.nonEmpty) {
+              baseSeqJoinDf.orderBy(col("xl.id").asc)
+            } else {
+              baseSeqJoinDf
+            }
+            val seqRows = seqJoinDf.collect().toSeq
+            assert(seqRows.size == 15 * 4)
+            assert(seqRows.map(_.getLong(3)).toSet == (0L until 12L).toSet,
+              s"expected 12 distinct idx values for $joinType ($orderClause), got $seqRows")
+            assert(
+              seqRows.groupBy(r => (r.getInt(0), r.getString(2)))
+                .values.forall(_.map(_.getLong(3)).distinct.size == 1))
+            if (orderClause.endsWith("DESC")) {
+              assert(seqRows.map(_.getInt(0)) == seqRows.map(_.getInt(0)).sorted.reverse)
+            } else if (orderClause.nonEmpty) {
+              assert(seqRows.map(_.getInt(0)) == seqRows.map(_.getInt(0)).sorted)
+            }
+            val seqPlan = seqJoinDf.queryExecution.executedPlan
+            if (orderClause.endsWith("DESC")) {
+              // Finding 13: ordering descending cannot reorder `xs` below
+              // `AttachDistributedSequenceExec`, so it falls back to 1 range shuffle.
+              assert(collectAllShuffles(seqPlan).size == 1)
+            } else {
+              assert(collectAllShuffles(seqPlan).isEmpty)
+              assert(seqPlan.execute().getNumPartitions == 3)
+            }
           }
         }
 
-        // Same check when the sampled or observed side is on the left.
+        // Same check when the sampled, observed, or sequence-indexed side is on the left.
         val rightSampleDf = sql(
           """
             |SELECT /*+ MERGE(s, xl) */ xl.id, xl.data, s.v
@@ -5149,8 +5185,21 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         assert(collectAllShuffles(rightObservedDf.queryExecution.executedPlan).isEmpty)
         assert(rightObservedDf.queryExecution.executedPlan.execute().getNumPartitions == 3)
 
-        // Sampling or observing the split (non-replicated) side still allows replicating the
-        // deterministic side when the split side remains larger by stats.
+        val rightSeqDf = spark.table("testcat.ns.xs")
+          .withSequenceColumn("idx")
+          .as("s")
+          .hint("merge")
+          .join(spark.table("testcat.ns.xl").as("xl"), col("s.id") === col("xl.id"), "right")
+          .select(col("xl.id"), col("xl.data"), col("s.v"), col("s.idx"))
+          .orderBy(col("xl.id").asc)
+        val rightSeqRows = rightSeqDf.collect().toSeq
+        assert(rightSeqRows.size == 15 * 4)
+        assert(rightSeqRows.map(_.getLong(3)).toSet == (0L until 12L).toSet)
+        assert(collectAllShuffles(rightSeqDf.queryExecution.executedPlan).isEmpty)
+        assert(rightSeqDf.queryExecution.executedPlan.execute().getNumPartitions == 3)
+
+        // Sampling, observing, or indexing the split (non-replicated) side still allows
+        // replicating the deterministic side when the split side remains larger by stats.
         val splitSampleDf = sql(
           """
             |SELECT /*+ MERGE(l, xs) */ l.id, l.data, xs.v
@@ -5177,6 +5226,293 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         val splitObservedPlan = splitObservedDf.queryExecution.executedPlan
         assert(collectAllShuffles(splitObservedPlan).isEmpty)
         assert(splitObservedPlan.execute().getNumPartitions == 15)
+
+        val splitSeqDf = spark.table("testcat.ns.xl")
+          .withSequenceColumn("idx")
+          .as("l")
+          .join(spark.table("testcat.ns.xs").as("xs").hint("merge"), col("l.id") === col("xs.id"))
+          .select(col("l.id"), col("l.data"), col("xs.v"), col("l.idx"))
+          .orderBy(col("l.id").asc)
+        val splitSeqRows = splitSeqDf.collect().toSeq
+        assert(splitSeqRows.size == 15 * 4)
+        assert(splitSeqRows.map(_.getLong(3)).toSet == (0L until 15L).toSet)
+        val splitSeqPlan = splitSeqDf.queryExecution.executedPlan
+        assert(collectAllShuffles(splitSeqPlan).isEmpty)
+        assert(splitSeqPlan.execute().getNumPartitions == 15)
+      }
+    }
+  }
+
+  test("SPARK-60579: partial clustering keeps replicating when non-deterministic expression " +
+    "is behind broadcast") {
+    createTable(
+      "bl",
+      Array(Column.create("id", IntegerType), Column.create("data", StringType)),
+      Array(identity("id")))
+    val blValues = ((1 to 500).map(i => s"(1, 'a$i')") ++
+      Seq("(2, 'a501')", "(2, 'a502')", "(3, 'a503')")).mkString(", ")
+    sql(s"INSERT INTO testcat.ns.bl VALUES $blValues")
+
+    createTable(
+      "bs",
+      Array(
+        Column.create("id", IntegerType),
+        Column.create("k", IntegerType),
+        Column.create("v", StringType)),
+      Array(identity("id")))
+    sql("INSERT INTO testcat.ns.bs VALUES (1, 1, 'v1'), (2, 2, 'v2'), (3, 3, 'v3')")
+
+    createTable("dim", Array(Column.create("k", IntegerType)), Array.empty)
+    sql("INSERT INTO testcat.ns.dim VALUES (1), (2), (3)")
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        Seq("ORDER BY bl.id DESC", "ORDER BY bl.id", "").foreach { orderClause =>
+          val df = sql(
+            s"""
+               |SELECT /*+ MERGE(bl, s) */ bl.id, bl.data, s.v, s.r
+               |FROM testcat.ns.bl JOIN
+               |  (SELECT /*+ BROADCAST(d) */ bs.id, bs.v, d.r
+               |   FROM testcat.ns.bs JOIN (SELECT k, rand(7) AS r FROM testcat.ns.dim) d
+               |   ON bs.k = d.k) s
+               |ON bl.id = s.id
+               |$orderClause
+               |""".stripMargin)
+          val rows = df.collect().toSeq
+          assert(rows.size == 503)
+          assert(
+            rows.groupBy(_.getInt(0)).values.forall(_.map(_.getDouble(3)).distinct.size == 1),
+            s"expected one rand value per id ($orderClause), got $rows")
+          if (orderClause.endsWith("DESC")) {
+            assert(rows.map(_.getInt(0)) == Seq(3, 2, 2) ++ Seq.fill(500)(1))
+          } else if (orderClause.nonEmpty) {
+            assert(rows.map(_.getInt(0)) == Seq.fill(500)(1) ++ Seq(2, 2, 3))
+          }
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty)
+          assert(plan.execute().getNumPartitions == 503,
+            s"expected 503 partially clustered partitions ($orderClause, aqe=$aqe):\n$plan")
+        }
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY does not reorder scans below a distributed sequence") {
+    val cols = Array(Column.create("id", IntegerType), Column.create("data", StringType))
+    createTable("yb", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.yb VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    createTable("yc", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.yc VALUES (1, 'x'), (2, 'y'), (3, 'z')")
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        val seq = spark.table("testcat.ns.yb").withSequenceColumn("seq")
+
+        val descDf = seq.orderBy(col("id").desc)
+        assert(descDf.collect().toSeq == Seq(
+          Row(2L, 3, "c"),
+          Row(1L, 2, "b"),
+          Row(0L, 1, "a")))
+        assert(collectAllShuffles(descDf.queryExecution.executedPlan).size == 1)
+
+        val ascDf = seq.orderBy(col("id").asc)
+        assert(ascDf.collect().toSeq == Seq(
+          Row(0L, 1, "a"),
+          Row(1L, 2, "b"),
+          Row(2L, 3, "c")))
+        assert(collectAllShuffles(ascDf.queryExecution.executedPlan).isEmpty)
+
+        // PartitioningCollection layout from an inner SPJ below the sequence.
+        val joinSeqDescDf = sql(
+          "SELECT /*+ MERGE(yb, yc) */ yb.id AS a, yc.id AS b " +
+            "FROM testcat.ns.yb JOIN testcat.ns.yc ON yb.id = yc.id")
+          .withSequenceColumn("seq")
+          .orderBy(col("a").desc)
+        assert(joinSeqDescDf.collect().toSeq == Seq(
+          Row(2L, 3, 3),
+          Row(1L, 2, 2),
+          Row(0L, 1, 1)))
+        assert(collectAllShuffles(joinSeqDescDf.queryExecution.executedPlan).size == 1)
+      }
+    }
+  }
+
+  test("SPARK-58996: partially clustered join keeps its alignment when EnsureRequirements " +
+    "re-runs") {
+    val cols = Array(Column.create("id", LongType), Column.create("data", StringType))
+    createTable("ya", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.ya VALUES (1, 'aa'), (1, 'ab'), (2, 'bb'), (3, 'cc')")
+    createTable("yb", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.yb VALUES (1, 'p'), (2, 'q'), (3, 'r')")
+    createTable("yc", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.yc VALUES (1, 'u'), (2, 'v'), (3, 'w')")
+
+    createTable("sp_small", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.sp_small VALUES " +
+      "(1, 'a1'), (1, 'a2'), (1, 'a3'), (1, 'a4'), (1, 'a5'), (2, 'b')")
+    createTable("sp_large", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.sp_large VALUES " +
+      "(1, 'p'), (2, 'q1'), (2, 'q2'), (2, 'q3'), (2, 'q4'), (2, 'q5'), (3, 'r')")
+
+    createTable(
+      "multi_part",
+      Array(
+        Column.create("id", LongType),
+        Column.create("extra", LongType),
+        Column.create("data", StringType)),
+      Array(identity("extra"), identity("id")))
+    sql("INSERT INTO testcat.ns.multi_part VALUES " +
+      "(1, 10, 'x1'), (1, 11, 'x2'), (2, 20, 'y'), (3, 30, 'z')")
+
+    withTempView("skewData1", "skewData2") {
+      spark.range(0, 1000, 1, 10)
+        .selectExpr("id % 3 as key1", "id as value1")
+        .createOrReplaceTempView("skewData1")
+      spark.range(0, 1000, 1, 10)
+        .selectExpr("id % 1 as key2", "id as value2")
+        .createOrReplaceTempView("skewData2")
+      val skewQuery = "SELECT key1 AS k FROM skewData1 JOIN skewData2 ON key1 = key2 GROUP BY key1"
+      val skewRows = sql(skewQuery).collect().toSeq
+
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_OPTIMIZE_SKEWS_IN_REBALANCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.SKEW_JOIN_SKEWED_PARTITION_THRESHOLD.key -> "100",
+        SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "100",
+        SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM.key -> "1",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "10",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_JOIN_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        // Direct partially clustered SPJ with AQE + forceOptimizeSkewedJoin, with and without
+        // ORDER BY.
+        val expectedSet = Set(
+          Row(1L, "aa", "p"),
+          Row(1L, "ab", "p"),
+          Row(2L, "bb", "q"),
+          Row(3L, "cc", "r"))
+        Seq("ORDER BY ya.id", "ORDER BY ya.id DESC", "").foreach { orderClause =>
+          val df = sql(
+            s"""
+               |SELECT /*+ MERGE(ya, yb) */ ya.id, ya.data, yb.data
+               |FROM testcat.ns.ya JOIN testcat.ns.yb ON ya.id = yb.id
+               |$orderClause
+               |""".stripMargin)
+          val rows = df.collect().toSeq
+          assert(rows.size == 4, s"expected 4 rows ($orderClause), got $rows")
+          assert(rows.toSet == expectedSet)
+          if (orderClause.endsWith("DESC")) {
+            assert(rows.map(_.getLong(0)) == Seq(3L, 2L, 1L, 1L))
+          } else if (orderClause.nonEmpty) {
+            assert(rows.map(_.getLong(0)) == Seq(1L, 1L, 2L, 3L))
+          }
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty)
+          assert(plan.execute().getNumPartitions == 4)
+        }
+
+        // Smaller left side stays replicated alongside an optimized skewed shuffle join.
+        val unionDf = sql(
+          s"""
+             |$skewQuery
+             |UNION ALL
+             |SELECT /*+ MERGE(a, b) */ a.id AS k
+             |FROM testcat.ns.sp_small a JOIN testcat.ns.sp_large b ON a.id = b.id
+             |""".stripMargin)
+        checkAnswer(unionDf, skewRows ++ Seq.fill(5)(Row(1L)) ++ Seq.fill(5)(Row(2L)))
+        assert(collectAllShuffles(unionDf.queryExecution.executedPlan).size == 3)
+
+        // Subset-key partially clustered SPJ under ORDER BY DESC keeps its joinKeyPositions.
+        val subsetDf = sql(
+          """
+            |SELECT /*+ MERGE(a, b) */ a.id, a.extra, b.data
+            |FROM testcat.ns.multi_part a JOIN testcat.ns.yb b ON a.id = b.id
+            |ORDER BY a.id DESC
+            |""".stripMargin)
+        val subsetRows = subsetDf.collect().toSeq
+        assert(subsetRows.map(_.getLong(0)) == Seq(3L, 2L, 1L, 1L))
+        assert(subsetRows.toSet == Set(
+          Row(3L, 30L, "r"),
+          Row(2L, 20L, "q"),
+          Row(1L, 10L, "p"),
+          Row(1L, 11L, "p")))
+        val subsetPlan = subsetDf.queryExecution.executedPlan
+        assert(collectAllShuffles(subsetPlan).isEmpty)
+        assert(subsetPlan.execute().getNumPartitions == 4)
+
+        // Operators inside the replicated side (window over a replicated scan) stay unshuffled and
+        // un-duplicated when EnsureRequirements re-runs.
+        createTable("ya_big", cols, Array(identity("id")))
+        val yaBigValues = ((1 to 30).map(i => s"(1, 'a$i')") ++
+          Seq("(2, 'b1')", "(3, 'c1')")).mkString(", ")
+        sql(s"INSERT INTO testcat.ns.ya_big VALUES $yaBigValues")
+        createTable("yb_win", cols, Array(identity("id")))
+        sql("INSERT INTO testcat.ns.yb_win VALUES (1, 'p1'), (1, 'p2'), (2, 'q1'), (3, 'r1')")
+        val nestedRepDf = sql(
+          """
+            |SELECT /*+ MERGE(ya_big, sub) */ ya_big.id, ya_big.data, sub.rn
+            |FROM testcat.ns.ya_big
+            |JOIN (
+            |  SELECT id, row_number() OVER (PARTITION BY id ORDER BY data) AS rn
+            |  FROM testcat.ns.yb_win
+            |) sub ON ya_big.id = sub.id
+            |ORDER BY ya_big.id DESC, sub.rn ASC
+            |""".stripMargin)
+        val nestedRepRows = nestedRepDf.collect().toSeq
+        assert(nestedRepRows.size == 62)
+        assert(nestedRepRows.take(2).map(r => (r.getLong(0), r.getInt(2))) ==
+          Seq((3L, 1), (2L, 1)))
+        assert(nestedRepRows.drop(2).map(r => (r.getLong(0), r.getInt(2))) ==
+          Seq.fill(30)((1L, 1)) ++ Seq.fill(30)((1L, 2)) ||
+          nestedRepRows.drop(2).grouped(2).forall(_.map(_.getInt(2)) == Seq(1, 2)))
+        assert(nestedRepRows.count(r => r.getLong(0) == 1L && r.getInt(2) == 1) == 30)
+        assert(nestedRepRows.count(r => r.getLong(0) == 1L && r.getInt(2) == 2) == 30)
+        // ORDER BY ya_big.id DESC, sub.rn ASC requires a global sort on (id DESC, rn ASC), while
+        // the join without `sub.rn ASC` stays shuffle-free.
+        val nestedRepNoRnOrderDf = sql(
+          """
+            |SELECT /*+ MERGE(ya_big, sub) */ ya_big.id, ya_big.data, sub.rn
+            |FROM testcat.ns.ya_big
+            |JOIN (
+            |  SELECT id, row_number() OVER (PARTITION BY id ORDER BY data) AS rn
+            |  FROM testcat.ns.yb_win
+            |) sub ON ya_big.id = sub.id
+            |ORDER BY ya_big.id DESC
+            |""".stripMargin)
+        val nestedRepNoRnRows = nestedRepNoRnOrderDf.collect().toSeq
+        assert(nestedRepNoRnRows.size == 62)
+        assert(nestedRepNoRnRows.map(_.getLong(0)) == Seq(3L, 2L) ++ Seq.fill(60)(1L))
+        assert(nestedRepNoRnRows.count(r => r.getLong(0) == 1L && r.getInt(2) == 1) == 30)
+        assert(nestedRepNoRnRows.count(r => r.getLong(0) == 1L && r.getInt(2) == 2) == 30)
+        val nestedRepPlan = nestedRepNoRnOrderDf.queryExecution.executedPlan
+        assert(collectAllShuffles(nestedRepPlan).isEmpty)
+        assert(nestedRepPlan.execute().getNumPartitions == 32)
+
+        // An aggregate above a completed partially clustered join still shuffles the join output
+        // while keeping the join itself shuffle-free and un-duplicated.
+        val aggAboveDf = sql(
+          """
+            |SELECT id, count(*) AS cnt
+            |FROM (
+            |  SELECT /*+ MERGE(ya, yb) */ ya.id
+            |  FROM testcat.ns.ya JOIN testcat.ns.yb ON ya.id = yb.id
+            |)
+            |GROUP BY id
+            |""".stripMargin)
+        checkAnswer(aggAboveDf, Seq(Row(1L, 2L), Row(2L, 1L), Row(3L, 1L)))
+        assert(collectAllShuffles(aggAboveDf.queryExecution.executedPlan).size == 1)
       }
     }
   }
