@@ -42,7 +42,7 @@ import org.apache.spark.util.Utils
  *
  * If star schema detection is enabled, reorder the star join plans based on heuristics.
  */
-object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with ConstraintHelper {
+object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper {
   /**
    * Join a list of plans together and push down the conditions into them.
    *
@@ -53,12 +53,16 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with Constrain
    * @param preferEffectiveJoinConditions whether to prefer effective conditions over
    *                                      filter-like ones; disabled for star joins already
    *                                      ordered by cardinality.
+   * @param knownConstraints constraints collected from the input plans and join conditions of
+   *                         the joined prefix, used for literal bindings without re-evaluating
+   *                         the prefix plan's own constraints.
    */
   @tailrec
   final def createOrderedJoin(
       input: Seq[(LogicalPlan, InnerLike)],
       conditions: Seq[Expression],
-      preferEffectiveJoinConditions: Boolean = true): LogicalPlan = {
+      preferEffectiveJoinConditions: Boolean = true,
+      knownConstraints: Option[ExpressionSet] = None): LogicalPlan = {
     assert(input.size >= 2)
     if (input.size == 2) {
       val (joinConditions, others) = conditions.partition(canEvaluateWithinJoin)
@@ -76,6 +80,17 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with Constrain
       }
     } else {
       val (left, _) :: rest = input.toList
+      // Evaluate constraints only when a literal binding can affect the choice. On recursive
+      // calls, use the constraints carried from the previous join instead of computing the
+      // constraints of the newly built join, which itself runs constraint inference.
+      val needConstraints = preferEffectiveJoinConditions && conf.constraintPropagationEnabled &&
+        (knownConstraints.exists(_.nonEmpty) || hasLiteralBinding(conditions) ||
+          input.exists { case (plan, _) => hasLiteralBinding(plan) })
+      val leftConstraints = if (needConstraints) {
+        knownConstraints.getOrElse(left.constraints)
+      } else {
+        ExpressionSet()
+      }
       // A link that only lets constraint inference derive a new candidate-to-literal binding
       // does not restrict the rows of the joined prefix: it acts as a candidate-side filter
       // rather than a relation between the two inputs. Prefer a candidate with a link
@@ -93,11 +108,10 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with Constrain
       }
       // Find the first join that has an effective condition, falling back to the first one
       // that has a condition at all. A star join already ordered by cardinality keeps that order.
-      val conditionalJoin = if (preferEffectiveJoinConditions &&
-          conf.constraintPropagationEnabled) {
+      val conditionalJoin = if (needConstraints) {
         linked
           .find { case ((plan, _), links) =>
-            hasEffectiveJoinCondition(left, plan, links, conditions)
+            hasEffectiveJoinCondition(left, leftConstraints, plan, links, conditions)
           }
           .orElse(linked.find(_._2.nonEmpty))
           .map(_._1)
@@ -114,26 +128,31 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with Constrain
         joinConditions.reduceLeftOption(And), JoinHint.NONE)
 
       // should not have reference to same logical plan
+      val nextConstraints = if (needConstraints) {
+        Some(leftConstraints ++ right.constraints ++ ExpressionSet(joinConditions))
+      } else {
+        None
+      }
       createOrderedJoin(Seq((joined, Inner)) ++ rest.filterNot(_._1 eq right), others,
-        preferEffectiveJoinConditions)
+        preferEffectiveJoinConditions, nextConstraints)
     }
   }
 
   /**
-   * Whether any condition linking `left` and `candidate` does more than derive a new binding of
-   * a candidate attribute to a literal. For example, `u.pt = v.pt` with `v.pt = 1` a constraint
-   * lets the existing equality-constraint inference derive `u.pt = 1`: the link only binds the
-   * candidate to a constant, not the rows of the joined prefix. A binding already implied
-   * without the link does not make it filter-like, nor does a predicate inferred for `left`,
-   * which can restrict the joined prefix. Only a new candidate-to-literal binding is used, so
-   * other inferred predicates do not change the order.
+   * Whether any condition linking `left` and `candidate` does more than bind a candidate
+   * attribute to a literal already bound to an attribute of `left`. For example, `u.pt = v.pt`
+   * with `v.pt = 1` a constraint of `left` only gives `u.pt = 1`: it restricts the candidate,
+   * not the rows of the joined prefix. A candidate already bound to a literal, or a predicate
+   * inferred for `left` instead, keeps the condition effective.
    *
-   * Local conditions still in `conditions` count as constraints too, since movable filters may
-   * have been extracted from either input. Only the existing inference is used; conditions are
-   * never rewritten. The caller disables this preference when constraint propagation is disabled.
+   * The plan constraints already include Catalyst's constraint inference. Local conditions still
+   * in `conditions` count as constraints too, since movable filters may have been extracted from
+   * either input. Only the existing bindings are read; conditions are never rewritten. The
+   * caller disables this preference when constraint propagation is disabled.
    */
   private def hasEffectiveJoinCondition(
       left: LogicalPlan,
+      leftConstraints: ExpressionSet,
       candidate: LogicalPlan,
       links: Seq[Expression],
       conditions: Seq[Expression]): Boolean = {
@@ -143,23 +162,64 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with Constrain
       val localConditions = conditions.filter { c =>
         c.references.nonEmpty && (canEvaluate(c, left) || canEvaluate(c, candidate))
       }
-      val constraints = left.constraints ++ candidate.constraints ++ ExpressionSet(localConditions)
-      if (constraints.isEmpty) {
+      val constraints = leftConstraints ++ candidate.constraints ++ ExpressionSet(localConditions)
+      val bindings = literalBindings(constraints)
+      if (bindings.isEmpty) {
         true
       } else {
-        val inferredWithoutLink = inferAdditionalConstraints(constraints)
-        links.exists { link =>
-          val inferredWithLink = inferAdditionalConstraints(constraints + link)
-          val newPredicates = inferredWithLink -- inferredWithoutLink
-          !newPredicates.exists {
-            case EqualTo(a: Attribute, _: Literal) => candidate.outputSet.contains(a)
-            case EqualTo(_: Literal, a: Attribute) => candidate.outputSet.contains(a)
-            case _ => false
-          }
+        def bindsCandidate(candidateAttr: Attribute, otherAttr: Attribute): Boolean =
+          candidate.outputSet.contains(candidateAttr) && bindings.contains(otherAttr) &&
+            !bindings.contains(candidateAttr)
+
+        links.exists {
+          case EqualTo(a: Attribute, b: Attribute) =>
+            !bindsCandidate(a, b) && !bindsCandidate(b, a)
+          case _ => true
         }
       }
     }
   }
+
+  /**
+   * Literal bindings in `constraints`, with one round of propagation over attribute equalities,
+   * matching the granularity of the existing constraint inference. Unlike evaluating the
+   * constraints of a newly built join, this only walks the equality predicates needed here.
+   */
+  private def literalBindings(constraints: ExpressionSet): AttributeMap[Literal] = {
+    val directBindings = AttributeMap(constraints.collect {
+      case EqualTo(a: Attribute, l: Literal) if UnsafeRowUtils.isBinaryStable(a.dataType) => a -> l
+      case EqualTo(l: Literal, a: Attribute) if UnsafeRowUtils.isBinaryStable(a.dataType) => a -> l
+    }.toMap)
+    var bindings = directBindings
+    constraints.foreach {
+      case EqualTo(a: Attribute, b: Attribute)
+          if UnsafeRowUtils.isBinaryStable(a.dataType) &&
+            UnsafeRowUtils.isBinaryStable(b.dataType) =>
+        (directBindings.get(a), directBindings.get(b)) match {
+          case (Some(literal), None) => bindings = bindings + (b -> literal)
+          case (None, Some(literal)) => bindings = bindings + (a -> literal)
+          case _ =>
+        }
+      case _ =>
+    }
+    bindings
+  }
+
+  /**
+   * Whether an expression or a plan syntactically contains `attr = literal`. This cheap check
+   * avoids evaluating the potentially expensive constraints of a plan with no such binding.
+   */
+  private def hasLiteralBinding(expression: Expression): Boolean = expression.exists {
+    case EqualTo(_: Attribute, _: Literal) => true
+    case EqualTo(_: Literal, _: Attribute) => true
+    case _ => false
+  }
+
+  private def hasLiteralBinding(expressions: Seq[Expression]): Boolean =
+    expressions.exists(hasLiteralBinding)
+
+  private def hasLiteralBinding(plan: LogicalPlan): Boolean =
+    plan.exists(_.expressions.exists(hasLiteralBinding))
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(INNER_LIKE_JOIN), ruleId) {

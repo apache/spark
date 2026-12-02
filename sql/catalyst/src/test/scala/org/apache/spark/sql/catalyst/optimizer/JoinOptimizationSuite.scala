@@ -341,4 +341,45 @@ class JoinOptimizationSuite extends PlanTest {
       comparePlans(ReorderJoin(query.analyze), answer.analyze)
     }
   }
+
+  test("SPARK-62558: keep a wide join without literal bindings unchanged") {
+    // This also guards the planning-time fast path: without any literal binding, the rule must
+    // not run equality-constraint inference for every candidate.
+    val relations = (0 until 28).map(i => LocalRelation($"k$i".int))
+    val links = (1 until 28).map(i => $"k0" === $"k$i")
+    val query = relations.tail.foldLeft[LogicalPlan](relations.head) {
+      case (plan, relation) => plan.join(relation, Cross)
+    }.where(links.reduce(_ && _))
+    val joins = ReorderJoin(query.analyze).collect { case j: Join => j }
+    assert(joins.size == relations.size - 1)
+    assert(joins.map(_.right) == relations.tail.reverse)
+    assert(joins.forall(_.condition.nonEmpty))
+  }
+
+  test("SPARK-62558: use a literal binding inferred through an equality chain") {
+    // `d = 1` and `c = d` make `c = 1` visible in the constraints of `t0 JOIN t1`. Both
+    // `f = c` and `l = c` are therefore filter-like, while `b = i` is effective.
+    val query = t0.join(t1, Cross).join(t2, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"c" === $"d" && $"f" === $"c" &&
+        $"b" === $"i" && $"l" === $"c" && $"e" === $"j")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1 && $"c" === $"d"))
+      .join(t4, Cross, Some($"b" === $"i" && $"l" === $"c"))
+      .join(t2, Cross, Some($"f" === $"c" && $"e" === $"j"))
+      .select($"a", $"b", $"c", $"d", $"e", $"f", $"i", $"j", $"k", $"l")
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep a wide join with a literal binding in fallback order") {
+    // Every link only binds its candidate to the same literal. The written order is retained,
+    // and the binding lookup avoids full constraint inference on every candidate.
+    val relations = (0 until 28).map(i => LocalRelation($"k$i".int))
+    val predicates = Seq($"k0" === 1) ++ (1 until 28).map(i => $"k0" === $"k$i")
+    val query = relations.tail.foldLeft[LogicalPlan](relations.head) {
+      case (plan, relation) => plan.join(relation, Cross)
+    }.where(predicates.reduce(_ && _))
+    val joins = ReorderJoin(query.analyze).collect { case j: Join => j }
+    assert(joins.size == relations.size - 1)
+    assert(joins.map(_.right) == relations.tail.reverse)
+    assert(joins.forall(_.condition.nonEmpty))
+  }
 }
