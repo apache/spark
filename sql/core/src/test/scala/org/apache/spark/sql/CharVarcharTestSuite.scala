@@ -1093,6 +1093,63 @@ trait CharVarcharTestSuite extends QueryTest {
       }
     }
   }
+
+  test("SPARK-62573: a UNION of VARCHAR columns of different lengths has the widest length") {
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("t3", "t5", "t10", "u", "un") {
+        sql(s"CREATE TABLE t3 (v VARCHAR(3), a ARRAY<VARCHAR(3)>, m MAP<VARCHAR(2), VARCHAR(3)>, " +
+          s"s STRUCT<x: VARCHAR(3), i: INT>) USING $format")
+        sql(s"CREATE TABLE t5 (v VARCHAR(5)) USING $format")
+        sql(s"CREATE TABLE t10 (v VARCHAR(10), a ARRAY<VARCHAR(10)>, " +
+          s"m MAP<VARCHAR(4), VARCHAR(10)>, s STRUCT<x: VARCHAR(10), i: INT>) USING $format")
+        sql("INSERT INTO t3 VALUES ('xy', array('xy'), map('k', 'xy'), " +
+          "named_struct('x', 'xy', 'i', 1))")
+        sql("INSERT INTO t10 VALUES ('abcdefgh', array('abcdefgh'), map('kk', 'abcdefgh'), " +
+          "named_struct('x', 'abcdefgh', 'i', 2))")
+
+        def unionType(query: String): DataType = {
+          val field = sql(query).schema.head
+          CharVarcharUtils.getRawType(field.metadata).getOrElse(field.dataType)
+        }
+        // The widest length, whatever the order of the children.
+        assert(unionType("SELECT v FROM t3 UNION ALL SELECT v FROM t10") === VarcharType(10))
+        assert(unionType("SELECT v FROM t10 UNION ALL SELECT v FROM t3") === VarcharType(10))
+        assert(unionType("SELECT v FROM t3 UNION SELECT v FROM t10") === VarcharType(10))
+        assert(unionType(
+          "SELECT v FROM t3 UNION ALL SELECT v FROM t5 UNION ALL SELECT v FROM t10") ===
+          VarcharType(10))
+        assert(spark.table("t3").select("v").union(spark.table("t10").select("v"))
+          .schema.head.metadata
+          .getString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) === "varchar(10)")
+        // VARCHAR nested in arrays, maps and structs.
+        assert(unionType("SELECT a FROM t3 UNION ALL SELECT a FROM t10") ===
+          ArrayType(VarcharType(10)))
+        assert(unionType("SELECT m FROM t3 UNION ALL SELECT m FROM t10") ===
+          MapType(VarcharType(4), VarcharType(10)))
+        assert(unionType("SELECT s FROM t3 UNION ALL SELECT s FROM t10") ===
+          new StructType().add("x", VarcharType(10)).add("i", IntegerType))
+
+        // A table created from the union is declared with the widest length, so it can hold its
+        // own rows.
+        sql(s"CREATE TABLE u USING $format AS SELECT v FROM t3 UNION ALL SELECT v FROM t10")
+        assert(CharVarcharUtils.getRawType(spark.table("u").schema.head.metadata) ===
+          Some(VarcharType(10)))
+        sql("INSERT INTO u SELECT v FROM u")
+        checkAnswer(sql("SELECT count(*) FROM u"), Row(4))
+
+        // Unchanged: equal lengths, and a child that is not a VARCHAR, such as a NULL literal.
+        assert(unionType("SELECT v FROM t3 UNION ALL SELECT v FROM t3") === VarcharType(3))
+        assert(unionType("SELECT v FROM t3 UNION ALL SELECT NULL") === VarcharType(3))
+        sql(s"CREATE TABLE un USING $format AS SELECT v FROM t3 UNION ALL SELECT NULL")
+        assert(CharVarcharUtils.getRawType(spark.table("un").schema.head.metadata) ===
+          Some(VarcharType(3)))
+      }
+    }
+  }
 }
 
 // Some basic char/varchar tests which doesn't rely on table implementation.

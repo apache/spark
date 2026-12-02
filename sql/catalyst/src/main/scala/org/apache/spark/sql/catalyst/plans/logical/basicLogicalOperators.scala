@@ -510,13 +510,63 @@ object Union {
       val firstAttr = attrs.head
       val nullable = attrs.exists(_.nullable)
       val newDt = attrs.map(_.dataType).reduce(StructType.unionLikeMerge)
-      if (firstAttr.dataType == newDt) {
+      val merged = if (firstAttr.dataType == newDt) {
         firstAttr.withNullability(nullable)
       } else {
         AttributeReference(firstAttr.name, newDt, nullable, firstAttr.metadata)(
           firstAttr.exprId, firstAttr.qualifier)
       }
+      widerVarcharMetadata(attrs).map(merged.withMetadata).getOrElse(merged)
     }
+  }
+
+  /**
+   * A VARCHAR column is a string whose declared type is in its metadata, which the output of a
+   * union takes from its first child. When every child declares a VARCHAR type for the column,
+   * including VARCHAR nested in arrays, maps and structs, and the lengths differ, returns the
+   * metadata of the first child with the widest length at each position. Otherwise, for example
+   * when a child is a STRING, a NULL literal or a CHAR, returns None, and the output keeps the
+   * metadata of the first child as before.
+   */
+  private def widerVarcharMetadata(attrs: Seq[Attribute]): Option[Metadata] = {
+    val rawTypes = attrs.map(a => CharVarcharUtils.getRawType(a.metadata))
+    if (rawTypes.exists(_.isEmpty) || rawTypes.distinct.size <= 1) {
+      None
+    } else {
+      rawTypes.flatten.map(Option(_)).reduce { (a, b) =>
+        for (x <- a; y <- b; wider <- widerVarcharType(x, y)) yield wider
+      }.filter { wider =>
+        // The wider type must describe the same data type as the output of the union.
+        CharVarcharUtils.replaceCharVarcharWithString(wider) ==
+          CharVarcharUtils.replaceCharVarcharWithString(rawTypes.head.get)
+      }.map { wider =>
+        new MetadataBuilder().withMetadata(attrs.head.metadata)
+          .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, wider.catalogString)
+          .build()
+      }
+    }
+  }
+
+  /**
+   * The type with the widest VARCHAR length of two declared types that are the same but for their
+   * VARCHAR lengths, or None if they differ otherwise.
+   */
+  private def widerVarcharType(a: DataType, b: DataType): Option[DataType] = (a, b) match {
+    case (x: VarcharType, y: VarcharType) if x.collation == y.collation =>
+      Some(if (x.length >= y.length) x else y)
+    case (ArrayType(e1, n1), ArrayType(e2, n2)) =>
+      widerVarcharType(e1, e2).map(ArrayType(_, n1 || n2))
+    case (MapType(k1, v1, n1), MapType(k2, v2, n2)) =>
+      for (k <- widerVarcharType(k1, k2); v <- widerVarcharType(v1, v2))
+        yield MapType(k, v, n1 || n2)
+    case (StructType(f1), StructType(f2)) if f1.length == f2.length =>
+      val fields = f1.zip(f2).map { case (x, y) =>
+        widerVarcharType(x.dataType, y.dataType).map(dt =>
+          x.copy(dataType = dt, nullable = x.nullable || y.nullable))
+      }
+      if (fields.forall(_.isDefined)) Some(StructType(fields.flatten)) else None
+    case _ if a == b => Some(a)
+    case _ => None
   }
 }
 
