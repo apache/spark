@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.util
 
+import java.time.ZoneOffset
+
 import scala.collection.mutable.ArrayBuffer
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
@@ -40,6 +42,7 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.unsafe.types.TimestampNanosVal
 import org.apache.spark.util.Utils
 
 /**
@@ -288,6 +291,12 @@ object ResolveDefaultColumns extends QueryErrorsBase
       throw QueryCompilationErrors.defaultValuesMayNotContainSubQueryExpressions(
         statementType, colName, defaultSQL)
     }
+    // A DEFAULT clause of SQL text cannot have optional references, see
+    // `OptionalReferenceValidation`, and neither can a default from metadata.
+    OptionalReferences.unresolvedOptionalReference(defaultExpr).foreach { reference =>
+      throw QueryCompilationErrors.optionalReferenceInDdlNotSupportedError(
+        "DEFAULT", reference.origin)
+    }
 
     // Analyze the parse result.
     val plan = try {
@@ -485,31 +494,83 @@ object ResolveDefaultColumns extends QueryErrorsBase
   }
 
   /**
+   * Returns the SQL text to store as the EXISTS_DEFAULT metadata of a column whose constant-folded
+   * default value is `value`. [[getExistenceDefaultValue]] parses this text in the session of each
+   * reader, so it must denote the same value in every session. `Literal.sql` renders a TIMESTAMP
+   * value, which is an instant, as its wall clock in the session time zone without an offset: a
+   * session in another time zone reads it as another instant, and a wall clock that the end of
+   * daylight saving time repeats denotes two instants. So a TIMESTAMP or TIMESTAMP_LTZ(p) value,
+   * also in an array, a struct or a map, is rendered in UTC with the offset `Z`, which the parser
+   * keeps regardless of the session time zone and `spark.sql.timestampType`. Any other value is
+   * rendered by `Literal.sql`.
+   */
+  def existenceDefaultSQL(value: Expression): String = value match {
+    case l: ExprLiteral if l.value == null || !containsLocalTimestamp(l.dataType) => l.sql
+    case ExprLiteral(v, dataType) => existenceDefaultSQL(v, dataType)
+    case other => other.sql
+  }
+
+  private def existenceDefaultSQL(value: Any, dataType: DataType): String = {
+    (value, dataType) match {
+      case _ if value == null || !containsLocalTimestamp(dataType) =>
+        ExprLiteral(value, dataType).sql
+      case (micros: Long, TimestampType) =>
+        s"TIMESTAMP '${TimestampFormatter.getFractionFormatter(ZoneOffset.UTC).format(micros)}Z'"
+      case (nanos: TimestampNanosVal, t: TimestampLTZNanosType) =>
+        val formatted =
+          TimestampFormatter.getFractionFormatter(ZoneOffset.UTC).formatNanos(nanos, t.precision)
+        s"TIMESTAMP_LTZ '${ExprLiteral.padToNanosPrecision(formatted, t.precision)}Z'"
+      // Mirror Literal.sql's supported internal containers, but recurse through this
+      // renderer so timestamps nested inside them also retain an explicit offset.
+      case (array: GenericArrayData, ArrayType(elementType, _)) =>
+        array.array.map(existenceDefaultSQL(_, elementType)).mkString("ARRAY(", ", ", ")")
+      case (row: GenericInternalRow, structType: StructType) =>
+        row.values.zip(structType.fields).map { case (v, field) =>
+          s"'${field.name}', ${existenceDefaultSQL(v, field.dataType)}"
+        }.mkString("NAMED_STRUCT(", ", ", ")")
+      case (map: ArrayBasedMapData, MapType(keyType, valueType, _)) =>
+        (map.keyArray, map.valueArray) match {
+          case (keys: GenericArrayData, values: GenericArrayData) =>
+            keys.array.zip(values.array).map { case (k, v) =>
+              s"${existenceDefaultSQL(k, keyType)}, ${existenceDefaultSQL(v, valueType)}"
+            }.mkString("MAP(", ", ", ")")
+          case _ => ExprLiteral(value, dataType).sql
+        }
+      case _ => ExprLiteral(value, dataType).sql
+    }
+  }
+
+  private def containsLocalTimestamp(dataType: DataType): Boolean = dataType.existsRecursively {
+    case TimestampType | _: TimestampLTZNanosType => true
+    case _ => false
+  }
+
+  /**
    * Returns an array of boolean values equal in size to the result of [[getExistenceDefaultValues]]
    * above, for convenience.
    */
   def getExistenceDefaultsBitmask(schema: StructType): Array[Boolean] = {
-    Array.fill[Boolean](existenceDefaultValues(schema).length)(true)
+    Array.fill[Boolean](schema.length)(true)
   }
 
   /**
-   * Resets the elements of the array initially returned from [[getExistenceDefaultsBitmask]] above.
+   * Resets the elements of the array initially returned from [[getExistenceDefaultsBitmask]] above,
+   * given the result of [[existenceDefaultValues]] for the schema as `defaultValues`.
    * Afterwards, set element(s) to false before calling [[applyExistenceDefaultValuesToRow]] below.
    */
-  def resetExistenceDefaultsBitmask(schema: StructType, bitmask: Array[Boolean]): Unit = {
-    val defaultValues = existenceDefaultValues(schema)
+  def resetExistenceDefaultsBitmask(defaultValues: Array[Any], bitmask: Array[Boolean]): Unit = {
     for (i <- 0 until defaultValues.length) {
       bitmask(i) = (defaultValues(i) != null)
     }
   }
 
   /**
-   * Updates a subset of columns in the row with default values from the metadata in the schema.
+   * Updates a subset of columns in the row with default values from the metadata in the schema,
+   * given the result of [[existenceDefaultValues]] for the schema as `existingValues`.
    */
-  def applyExistenceDefaultValuesToRow(schema: StructType, row: InternalRow,
+  def applyExistenceDefaultValuesToRow(existingValues: Array[Any], row: InternalRow,
       bitmask: Array[Boolean]): Unit = {
-    val existingValues = existenceDefaultValues(schema)
-    if (hasExistenceDefaultValues(schema)) {
+    if (existingValues.exists(_ != null)) {
       for (i <- 0 until existingValues.length) {
         if (bitmask(i)) {
           row.update(i, existingValues(i))
@@ -549,8 +610,6 @@ object ResolveDefaultColumns extends QueryErrorsBase
     getExistenceDefaultValues(schema)
   def existenceDefaultsBitmask(schema: StructType): Array[Boolean] =
     getExistenceDefaultsBitmask(schema)
-  def hasExistenceDefaultValues(schema: StructType): Boolean =
-    existenceDefaultValues(schema).exists(_ != null)
 
   // Called to check default value expressions in the analyzed plan.
   def validateDefaultValueExpr(

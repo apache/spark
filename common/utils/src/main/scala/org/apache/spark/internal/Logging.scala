@@ -96,10 +96,10 @@ class LogEntry(messageWithContext: => MessageWithContext) {
 
   def context: java.util.Map[String, String] = cachedMessageWithContext.context
 
-  def +(other: LogEntry): LogEntry = {
-    val combined = cachedMessageWithContext + other.cachedMessageWithContext
-    new LogEntry(combined)
-  }
+  def +(other: LogEntry): LogEntry =
+    // Concatenation passed by name to LogEntry constructor, so that neither entry is evaluated
+    // unless the result is logged.
+    new LogEntry(cachedMessageWithContext + other.cachedMessageWithContext)
 }
 
 /**
@@ -383,8 +383,7 @@ trait Logging {
         if (replLevel != rootLogger.getLevel()) {
           if (!silent) {
             System.err.printf("Setting default log level to \"%s\".\n", replLevel)
-            System.err.println("To adjust logging level use sc.setLogLevel(newLevel). " +
-              "For SparkR, use setLogLevel(newLevel).")
+            System.err.println("To adjust logging level use sc.setLogLevel(newLevel).")
             Logging.setLogLevelPrinted = true
           }
           Logging.sparkShellThresholdLevel = replLevel
