@@ -2784,7 +2784,7 @@ case class Right(str: Expression, len: Expression) extends RuntimeReplaceable
  * is null.
  */
 private case class RightOnce(str: Expression, len: Expression)
-  extends BinaryExpression with NoThrow {
+  extends BinaryExpression {
   override def nullIntolerant: Boolean = true
   override def left: Expression = str
   override def right: Expression = len
