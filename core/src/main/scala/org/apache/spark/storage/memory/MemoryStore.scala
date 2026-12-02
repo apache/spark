@@ -211,89 +211,97 @@ private[spark] class MemoryStore(
     // Keep track of unroll memory used by this particular block / putIterator() operation
     var unrollMemoryUsedByThisBlock = 0L
 
-    // Request enough memory to begin unrolling
-    keepUnrolling =
-      reserveUnrollMemoryForThisTask(blockId, initialMemoryThreshold, memoryMode)
+    try {
+      // Request enough memory to begin unrolling
+      keepUnrolling =
+        reserveUnrollMemoryForThisTask(blockId, initialMemoryThreshold, memoryMode)
 
-    if (!keepUnrolling) {
-      logWarning(log"Failed to reserve initial memory threshold of " +
-        log"${MDC(NUM_BYTES, Utils.bytesToString(initialMemoryThreshold))} " +
-        log"for computing block ${MDC(BLOCK_ID, blockId)} in memory.")
-    } else {
-      unrollMemoryUsedByThisBlock += initialMemoryThreshold
-    }
+      if (!keepUnrolling) {
+        logWarning(log"Failed to reserve initial memory threshold of " +
+          log"${MDC(NUM_BYTES, Utils.bytesToString(initialMemoryThreshold))} " +
+          log"for computing block ${MDC(BLOCK_ID, blockId)} in memory.")
+      } else {
+        unrollMemoryUsedByThisBlock += initialMemoryThreshold
+      }
 
-    // Only do the thread interruption check on the executors.
-    val shouldCheckThreadInterruption = Option(TaskContext.get()).isDefined
+      // Only do the thread interruption check on the executors.
+      val shouldCheckThreadInterruption = Option(TaskContext.get()).isDefined
 
-    // Unroll this block safely, checking whether we have exceeded our threshold periodically
-    // and if no thread interrupts have been received.
-    while (values.hasNext && keepUnrolling &&
-      (!shouldCheckThreadInterruption || !Thread.currentThread().isInterrupted)) {
-      valuesHolder.storeValue(values.next())
-      if (elementsUnrolled % memoryCheckPeriod == 0) {
-        val currentSize = valuesHolder.estimatedSize()
-        // If our vector's size has exceeded the threshold, request more memory
-        if (currentSize >= memoryThreshold) {
-          val amountToRequest = (currentSize * memoryGrowthFactor - memoryThreshold).toLong
-          keepUnrolling =
-            reserveUnrollMemoryForThisTask(blockId, amountToRequest, memoryMode)
+      // Unroll this block safely, checking whether we have exceeded our threshold periodically
+      // and if no thread interrupts have been received.
+      while (values.hasNext && keepUnrolling &&
+        (!shouldCheckThreadInterruption || !Thread.currentThread().isInterrupted)) {
+        valuesHolder.storeValue(values.next())
+        if (elementsUnrolled % memoryCheckPeriod == 0) {
+          val currentSize = valuesHolder.estimatedSize()
+          // If our vector's size has exceeded the threshold, request more memory
+          if (currentSize >= memoryThreshold) {
+            val amountToRequest = (currentSize * memoryGrowthFactor - memoryThreshold).toLong
+            keepUnrolling =
+              reserveUnrollMemoryForThisTask(blockId, amountToRequest, memoryMode)
+            if (keepUnrolling) {
+              unrollMemoryUsedByThisBlock += amountToRequest
+            }
+            // New threshold is currentSize * memoryGrowthFactor
+            memoryThreshold += amountToRequest
+          }
+        }
+        elementsUnrolled += 1
+      }
+
+      // SPARK-45025 - if a thread interrupt was received, we log a warning and return used memory
+      // to avoid getting killed by task reaper eventually.
+      if (shouldCheckThreadInterruption && Thread.currentThread().isInterrupted) {
+        logInfo(
+          log"Failed to unroll block=${MDC(BLOCK_ID, blockId)} since thread interrupt was received")
+        Left(unrollMemoryUsedByThisBlock)
+      } else if (keepUnrolling) {
+        // Make sure that we have enough memory to store the block. Its actual memory usage can
+        // exceed the unroll memory by a small amount, so request the difference if necessary.
+        val entryBuilder = valuesHolder.getBuilder()
+        val size = entryBuilder.preciseSize
+        if (size > unrollMemoryUsedByThisBlock) {
+          val amountToRequest = size - unrollMemoryUsedByThisBlock
+          keepUnrolling = reserveUnrollMemoryForThisTask(blockId, amountToRequest, memoryMode)
           if (keepUnrolling) {
             unrollMemoryUsedByThisBlock += amountToRequest
           }
-          // New threshold is currentSize * memoryGrowthFactor
-          memoryThreshold += amountToRequest
         }
-      }
-      elementsUnrolled += 1
-    }
 
-    // SPARK-45025 - if a thread interrupt was received, we log a warning and return used memory
-    // to avoid getting killed by task reaper eventually.
-    if (shouldCheckThreadInterruption && Thread.currentThread().isInterrupted) {
-      logInfo(
-        log"Failed to unroll block=${MDC(BLOCK_ID, blockId)} since thread interrupt was received")
-      Left(unrollMemoryUsedByThisBlock)
-    } else if (keepUnrolling) {
-      // Make sure that we have enough memory to store the block. By this point, it is possible that
-      // the block's actual memory usage has exceeded the unroll memory by a small amount, so we
-      // perform one final call to attempt to allocate additional memory if necessary.
-      val entryBuilder = valuesHolder.getBuilder()
-      val size = entryBuilder.preciseSize
-      if (size > unrollMemoryUsedByThisBlock) {
-        val amountToRequest = size - unrollMemoryUsedByThisBlock
-        keepUnrolling = reserveUnrollMemoryForThisTask(blockId, amountToRequest, memoryMode)
         if (keepUnrolling) {
-          unrollMemoryUsedByThisBlock += amountToRequest
-        }
-      }
+          val entry = entryBuilder.build()
+          // Synchronize so that transfer is atomic
+          memoryManager.synchronized {
+            releaseUnrollMemoryForThisTask(memoryMode, unrollMemoryUsedByThisBlock)
+            unrollMemoryUsedByThisBlock = 0L
+            val success = memoryManager.acquireStorageMemory(blockId, entry.size, memoryMode)
+            assert(success, "transferring unroll memory to storage memory failed")
+          }
 
-      if (keepUnrolling) {
-        val entry = entryBuilder.build()
-        // Synchronize so that transfer is atomic
-        memoryManager.synchronized {
-          releaseUnrollMemoryForThisTask(memoryMode, unrollMemoryUsedByThisBlock)
-          val success = memoryManager.acquireStorageMemory(blockId, entry.size, memoryMode)
-          assert(success, "transferring unroll memory to storage memory failed")
-        }
+          entries.synchronized {
+            entries.put(blockId, entry)
+          }
 
-        entries.synchronized {
-          entries.put(blockId, entry)
+          logInfo(log"Block ${MDC(BLOCK_ID, blockId)} stored as values in memory " +
+            log"(estimated size ${MDC(MEMORY_SIZE, Utils.bytesToString(entry.size))}, free " +
+            log"${MDC(FREE_MEMORY_SIZE, Utils.bytesToString(maxMemory - blocksMemoryUsed))})")
+          Right(entry.size)
+        } else {
+          // We ran out of space while unrolling the values for this block
+          logUnrollFailureMessage(blockId, entryBuilder.preciseSize)
+          Left(unrollMemoryUsedByThisBlock)
         }
-
-        logInfo(log"Block ${MDC(BLOCK_ID, blockId)} stored as values in memory " +
-          log"(estimated size ${MDC(MEMORY_SIZE, Utils.bytesToString(entry.size))}, free " +
-          log"${MDC(FREE_MEMORY_SIZE, Utils.bytesToString(maxMemory - blocksMemoryUsed))})")
-        Right(entry.size)
       } else {
         // We ran out of space while unrolling the values for this block
-        logUnrollFailureMessage(blockId, entryBuilder.preciseSize)
+        logUnrollFailureMessage(blockId, valuesHolder.estimatedSize())
         Left(unrollMemoryUsedByThisBlock)
       }
-    } else {
-      // We ran out of space while unrolling the values for this block
-      logUnrollFailureMessage(blockId, valuesHolder.estimatedSize())
-      Left(unrollMemoryUsedByThisBlock)
+    } catch {
+      case error: Throwable =>
+        if (unrollMemoryUsedByThisBlock > 0) {
+          releaseUnrollMemoryForThisTask(memoryMode, unrollMemoryUsedByThisBlock)
+        }
+        throw error
     }
   }
 
