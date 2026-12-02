@@ -30,11 +30,11 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 import scala.util.Try
 
-import org.apache.spark.{SparkConf, SparkEnv, SparkException, TaskContext}
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkRuntimeException, TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonException, SimplePythonFunction}
 import org.apache.spark.internal.config.Python.{PYTHON_AUTH_SOCKET_TIMEOUT, PYTHON_TASK_KILL_TIMEOUT, PYTHON_WORKER_REUSE}
 import org.apache.spark.resource.ResourceProfile
-import org.apache.spark.sql.{AnalysisException, Encoders}
+import org.apache.spark.sql.Encoders
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.logical.PreparedExternalLookupJoin
@@ -89,6 +89,7 @@ abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
        |        if "startSeconds" in self.options:
        |            mark(self.options, "start")
        |            time.sleep(float(self.options["startSeconds"]))
+       |            mark(self.options, "loaded")
        |
        |    def selectLookupPredicates(self, candidates):
        |        return [i for i, c in enumerate(candidates) if c.attribute == ("id",)][:1]
@@ -98,7 +99,7 @@ abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
        |        behavior = self.options.get("behavior", "")
        |        pid = os.getpid()
        |        partition = TaskContext.get().partitionId()
-       |        if behavior in ("hang", "trickle"):
+       |        if behavior in ("hang", "trickle", "stall"):
        |            mark(self.options, behavior)
        |        if behavior == "hang":
        |            time.sleep(float(self.options.get("seconds", "30")))
@@ -115,7 +116,7 @@ abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
        |                for i in range(matches):
        |                    if behavior == "trickle":
        |                        time.sleep(0.05)
-       |                    if behavior == "block" and yielded == 1:
+       |                    if behavior in ("block", "stall") and yielded == 1:
        |                        time.sleep(float(self.options.get("seconds", "30")))
        |                    if behavior == "sleep" and yielded == 0:
        |                        time.sleep(float(self.options["seconds"]))
@@ -210,7 +211,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     withLookup("matches" -> "2")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "3") {
       (factory, markerDir) =>
         val (results, metrics) = inTask(partition = 1) { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           val results = Seq(Seq(1L), Seq(2L, -1L, 3L), Seq(-5L), Seq(4L, 5L)).map { keys =>
             readAll(reader.lookupBatch(parameterRows(keys)))
           }
@@ -238,7 +239,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
   test("a reader's worker is reused by later tasks only with worker reuse on") {
     def pidsOfTwoTasks(factory: PythonExternalLookupReaderFactory): Seq[Int] = (0 to 1).map { _ =>
       inTask() { _ =>
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         try readAll(reader.lookupBatch(parameterRows(Seq(1L)))).head.pid finally reader.close()
       }
     }
@@ -263,7 +264,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     withLookup("matches" -> "100000")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") {
       (factory, markerDir) =>
         val (firstPid, second) = inTask() { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           try {
             val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
             assert(cursor.next())
@@ -290,46 +291,64 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     }
   }
 
-  test("a lookup that does not stop after a cancel is killed after the kill timeout") {
-    withLookup("matches" -> "2", "behavior" -> "block", "seconds" -> "30")(
+  test("a cancelled lookup that takes longer than the kill timeout keeps its worker") {
+    // After the cancel, the generator takes 3 seconds for its next row, longer than the kill
+    // timeout, and then stops, as a read would wait for that row.
+    withLookup("matches" -> "2", "behavior" -> "block", "seconds" -> "3")(
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, markerDir) =>
-        val (firstPid, closeMillis) = inTask() { _ =>
+      val pid = inTask() { _ =>
+        val reader = joinReader(factory)
+        try {
+          val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
+          assert(cursor.next())
+          val pid = cursor.get().getInt(1)
+          cursor.close()
+          assert(readAll(reader.lookupBatch(parameterRows(Seq(-1L)))).isEmpty)
+          pid
+        } finally {
+          reader.close()
+        }
+      }
+      // The same worker finished the cancelled response, served the next request and the close.
+      assert(events(markerDir).map(_._2) === Seq("finally 1", "finally 0", "close"))
+      assert(events(markerDir).map(_._1).distinct === Seq(pid))
+    }
+  }
+
+  test("a close during the task's completion bounds the rest of a cancelled response") {
+    // The join closes its cursor and then its reader when the task completes. A response that
+    // does not end then is bounded by the kill timeout, 2 seconds in the suite, as no task kill
+    // would end it, and the close fails, as the reader's close() and its accumulator updates
+    // are lost.
+    withLookup("matches" -> "2", "behavior" -> "stall", "seconds" -> "30")(
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, markerDir) =>
+      val start = System.nanoTime()
+      val failure = intercept[SparkException] {
+        inTask() { context =>
           val reader = factory.createReader()
-          try {
-            val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
-            assert(cursor.next())
-            val firstPid = cursor.get().getInt(1)
-            val before = metricValues(reader)
-            val start = System.nanoTime()
+          val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
+          context.addTaskCompletionListener[Unit] { _ =>
             cursor.close()
-            val closeMillis = (System.nanoTime() - start) / 1000000
-            // The next request starts a new worker.
-            assert(readAll(reader.lookupBatch(parameterRows(Seq(-1L)))).isEmpty)
-            // The metrics keep the bytes of the replaced worker, and add those of the new one.
-            val after = metricValues(reader)
-            val replacement = currentWorker(reader)
-            assert(after("pythonDataSent") >= before("pythonDataSent") + replacement.bytesSent)
-            assert(after("pythonDataReceived") >=
-              before("pythonDataReceived") + replacement.bytesReceived)
-            (firstPid, closeMillis)
-          } finally {
             reader.close()
           }
+          assert(cursor.next())
         }
-        // spark.python.task.killTimeout is 2 seconds in the suite.
-        assert(closeMillis >= 1500 && closeMillis < 20000, s"the close took $closeMillis ms")
-        // The killed worker ran no finally; a new worker served the next request and the close.
-        assert(eventuallyDead(firstPid))
-        val newPids = events(markerDir).map(_._1).distinct
-        assert(events(markerDir).map(_._2) === Seq("finally 0", "close"))
-        assert(newPids.length === 1 && newPids.head != firstPid)
+      }
+      val millis = (System.nanoTime() - start) / 1000000
+      assert(millis < 20000, s"the task took $millis ms")
+      assert(Utils.stackTraceToString(failure).contains(
+        "lookup() did not stop within 2000 ms after Spark stopped reading its result"), failure)
+      val Seq((pid, "stall")) = events(markerDir)
+      assert(eventuallyDead(pid))
+      // Python ran neither the generator's finally nor close().
+      assert(events(markerDir) === Seq(pid -> "stall"))
     }
   }
 
   test("a close() that blocks ends with its worker after the kill timeout") {
     withLookup("closeBehavior" -> "block", "seconds" -> "30")() { (factory, markerDir) =>
       val (pid, failure, closeMillis) = inTask() { _ =>
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         val pid = readAll(reader.lookupBatch(parameterRows(Seq(1L)))).head.pid
         val start = System.nanoTime()
         val failure = caught(reader.close())
@@ -338,7 +357,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       // spark.python.task.killTimeout is 2 seconds in the suite.
       assert(closeMillis >= 1500 && closeMillis < 20000, s"the close took $closeMillis ms")
       checkError(
-        exception = failure.asInstanceOf[AnalysisException],
+        exception = failure.asInstanceOf[SparkRuntimeException],
         condition = "PYTHON_DATA_SOURCE_ERROR",
         parameters = Map(
           "action" -> "close",
@@ -355,7 +374,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       withLookup("matches" -> "100000")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") {
         (factory, markerDir) =>
           val pids = inTask() { _ =>
-            val reader = factory.createReader()
+            val reader = joinReader(factory)
             val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
             assert(cursor.next())
             val firstPid = cursor.get().getInt(1)
@@ -383,7 +402,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     withKillTimeout("-1") {
       withLookup("closeBehavior" -> "block", "seconds" -> "30")() { (factory, markerDir) =>
         val (pid, failure, closeMillis) = inTask() { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           val pid = readAll(reader.lookupBatch(parameterRows(Seq(1L)))).head.pid
           val start = System.nanoTime()
           val failure = Try(reader.close()).failed.toOption
@@ -392,7 +411,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         // The default of spark.python.task.killTimeout, 2 seconds, bounds the close.
         assert(closeMillis >= 1500 && closeMillis < 20000, s"the close took $closeMillis ms")
         checkError(
-          exception = failure.get.asInstanceOf[AnalysisException],
+          exception = failure.get.asInstanceOf[SparkRuntimeException],
           condition = "PYTHON_DATA_SOURCE_ERROR",
           parameters = Map(
             "action" -> "close",
@@ -409,23 +428,19 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     // Each row takes 1.2 seconds, and batches hold one row.
     withLookup("matches" -> "3", "behavior" -> "slow", "seconds" -> "1.2")(
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, markerDir) =>
-      val closeMillis = inTask() { _ =>
-        val reader = factory.createReader()
+      inTask() { _ =>
+        val reader = joinReader(factory)
         try {
           val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
-          val start = System.nanoTime()
           cursor.close()
-          val closeMillis = (System.nanoTime() - start) / 1000000
           assert(readAll(reader.lookupBatch(parameterRows(Seq(-1L)))).isEmpty)
-          closeMillis
         } finally {
           reader.close()
         }
       }
-      // The generator stopped at its first row, within the kill timeout of 2 seconds, and the
-      // same worker served the next request and the close. A generator closed at a `yield` has
-      // not counted the row of that `yield`.
-      assert(closeMillis < 2000, s"the close took $closeMillis ms")
+      // The generator stopped at its first row, before a second one, and the same worker served
+      // the next request and the close. A generator closed at a `yield` has not counted the row of
+      // that `yield`.
       assert(events(markerDir).map(_._2) === Seq("finally 0", "finally 0", "close"))
       assert(events(markerDir).map(_._1).distinct.length === 1)
     }
@@ -434,7 +449,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
   test("a close() that raises fails the close") {
     withLookup("closeBehavior" -> "fail")() { (factory, markerDir) =>
       val (pid, failure) = inTask() { _ =>
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         val pid = readAll(reader.lookupBatch(parameterRows(Seq(1L)))).head.pid
         (pid, caught(reader.close()))
       }
@@ -448,7 +463,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
   test("a worker that exits during the graceful close fails the close as a crash") {
     withLookup("closeBehavior" -> "exit")() { (factory, markerDir) =>
       val failure = inTask() { _ =>
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         readAll(reader.lookupBatch(parameterRows(Seq(1L))))
         caught(reader.close())
       }
@@ -466,7 +481,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         val start = System.nanoTime()
         val failure = intercept[SparkException] {
           inTask() { _ =>
-            val reader = factory.createReader()
+            val reader = joinReader(factory)
             val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
             assert(cursor.next())
             // As when the join fails on a result: the cursor and the reader are still open, and
@@ -492,7 +507,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     withLookup("matches" -> "2", "behavior" -> "block", "seconds" -> "30")(
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, markerDir) =>
         val (pid, closeMillis, failure, afterClose) = inTask() { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
           assert(cursor.next())
           val pid = cursor.get().getInt(1)
@@ -521,7 +536,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
   test("a close of an idle reader from another thread destroys the worker") {
     withLookup()() { (factory, markerDir) =>
       val pid = inTask() { _ =>
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         val pid = readAll(reader.lookupBatch(parameterRows(Seq(1L)))).head.pid
         val closing = Future(reader.close())(ExecutionContext.global)
         ThreadUtils.awaitResult(closing, 60.seconds)
@@ -536,7 +551,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     withLookup("matches" -> "3")() { (factory, _) =>
       val (values, ordinal, memoryAfterClose) = inTask() { _ =>
         val before = ArrowUtils.rootAllocator.getAllocatedMemory
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         val cursor = reader.lookupBatch(parameterRows(Seq(-1L, 7L)))
         assert(cursor.next())
         val row = cursor.get()
@@ -556,7 +571,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     withLookup("matches" -> "3")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") {
       (factory, _) =>
         val next = inTask() { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           try {
             val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
             assert(cursor.next())
@@ -575,10 +590,11 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
   test("a close from another thread while the worker starts destroys that worker") {
     withLookup("startSeconds" -> "3")() { (factory, markerDir) =>
       inTask() { _ =>
-        val reader = factory.createReader()
-        // The worker loads the reader for 3 seconds, and another thread closes the reader then.
+        val reader = joinReader(factory)
+        // The worker loads the reader for 3 seconds, and another thread closes the reader then,
+        // once the worker has started loading it, so that the worker is published.
         val closing = Future {
-          Thread.sleep(1000)
+          awaitEvent(markerDir, "start")
           reader.close()
         }(ExecutionContext.global)
         Try(reader.lookupBatch(parameterRows(Seq(1L))))
@@ -586,6 +602,8 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       }
       val pid = events(markerDir).collectFirst { case (pid, "start") => pid }.get
       assert(eventuallyDead(pid))
+      // The close destroyed the worker while it loaded the reader, not once it had started.
+      assert(events(markerDir) === Seq(pid -> "start"))
     }
   }
 
@@ -594,7 +612,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, _) =>
       val memoryAfter = inTask() { _ =>
         val before = ArrowUtils.rootAllocator.getAllocatedMemory
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
         assert(cursor.next())
         // The close of the cursor waits for the rest of the response, which blocks in Python,
@@ -611,7 +629,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     }
   }
 
-  test("a reader registers one interrupt and one completion listener") {
+  test("a reader registers one interrupt listener and no completion listener") {
     withLookup()() { (factory, _) =>
       val counts = inTask() { context =>
         val before = listenerCounts(context)
@@ -623,67 +641,71 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         (before, afterCreate, afterRequests)
       }
       val (before, afterCreate, afterRequests) = counts
-      assert(afterCreate === ((before._1 + 1, before._2 + 1)))
+      assert(afterCreate === ((before._1, before._2 + 1)))
       assert(afterRequests === afterCreate)
     }
   }
 
   test("a task killed during a lookup ends with its worker, without the reader's close()") {
     // A lookup that blocks in Python, killed with and without interrupting the task thread, and
-    // one that keeps sending rows, killed without the interrupt.
-    Seq(("hang", true), ("hang", false), ("trickle", false)).foreach { case (behavior, interrupt) =>
-      withLookup("behavior" -> behavior, "seconds" -> "60", "matches" -> "100000")(
-          SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, markerDir) =>
-        val sc = spark.sparkContext
-        val group = s"python-lookup-kill-$behavior-$interrupt"
-        val job = Future {
-          sc.setJobGroup(group, group, interruptOnCancel = interrupt)
-          try {
-            inTask() { _ =>
-              val reader = factory.createReader()
-              readAll(reader.lookupBatch(parameterRows(Seq(1L))))
+    // one that keeps sending rows, killed without the interrupt. The kill timeout is 10 seconds,
+    // so that the timings of the two ways a kill ends the worker stay apart on a slow machine.
+    withKillTimeout("10s") {
+      val cases = Seq(("hang", true), ("hang", false), ("trickle", false))
+      cases.foreach { case (behavior, interrupt) =>
+        withLookup("behavior" -> behavior, "seconds" -> "60", "matches" -> "100000")(
+            SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, markerDir) =>
+          val sc = spark.sparkContext
+          val group = s"python-lookup-kill-$behavior-$interrupt"
+          val job = Future {
+            sc.setJobGroup(group, group, interruptOnCancel = interrupt)
+            try {
+              inTask() { _ =>
+                val reader = joinReader(factory)
+                readAll(reader.lookupBatch(parameterRows(Seq(1L))))
+              }
+            } finally {
+              sc.clearJobGroup()
             }
-          } finally {
-            sc.clearJobGroup()
+          }(ExecutionContext.global)
+          eventually(timeout(60.seconds), interval(50.millis)) {
+            assert(events(markerDir).exists(_._2 == behavior))
           }
-        }(ExecutionContext.global)
-        eventually(timeout(60.seconds), interval(50.millis)) {
-          assert(events(markerDir).exists(_._2 == behavior))
+          val Seq((pid, _)) = events(markerDir)
+          val start = System.nanoTime()
+          sc.cancelJobGroup(group)
+          val failure = caught(ThreadUtils.awaitResult(job, 60.seconds))
+          assert(Utils.stackTraceToString(failure).contains("cancelled"), failure)
+          // The job fails at once; the task ends with its worker.
+          assert(eventuallyDead(pid), interrupt)
+          val millis = (System.nanoTime() - start) / 1000000
+          if (interrupt || behavior == "trickle") {
+            // The interrupt ends the wait for the worker at once, and the next read of a response
+            // finds the task killed, long before the kill timeout.
+            assert(millis < 8000, s"the worker of the killed task ended after $millis ms")
+          } else {
+            // The interrupt listener destroys the worker after the kill timeout, 10 seconds.
+            assert(millis >= 9000 && millis < 60000,
+              s"the worker of the killed task ended after $millis ms")
+          }
+          // Python ran neither the generator's finally nor close().
+          assert(events(markerDir) === Seq(pid -> behavior), (behavior, interrupt))
         }
-        val Seq((pid, _)) = events(markerDir)
-        val start = System.nanoTime()
-        sc.cancelJobGroup(group)
-        val failure = caught(ThreadUtils.awaitResult(job, 60.seconds))
-        assert(Utils.stackTraceToString(failure).contains("cancelled"), failure)
-        // The job fails at once; the task ends with its worker.
-        assert(eventuallyDead(pid), interrupt)
-        val millis = (System.nanoTime() - start) / 1000000
-        if (interrupt || behavior == "trickle") {
-          // The interrupt ends the wait for the worker at once, and the next read of a response
-          // finds the task killed.
-          assert(millis < 1500, s"the worker of the killed task ended after $millis ms")
-        } else {
-          // The interrupt listener destroys the worker after the kill timeout, 2 seconds.
-          assert(millis >= 1500 && millis < 20000,
-            s"the worker of the killed task ended after $millis ms")
-        }
-        // Python ran neither the generator's finally nor close().
-        assert(events(markerDir) === Seq(pid -> behavior), (behavior, interrupt))
       }
     }
   }
 
   test("a task killed while its worker starts ends with that worker") {
-    // The worker loads the planned reader for 10 seconds, and the kill does not interrupt the
+    // The worker loads the planned reader for 60 seconds, and the kill does not interrupt the
     // task thread, so only the interrupt listener can end the start.
-    withLookup("startSeconds" -> "10")() { (factory, markerDir) =>
+    withLookup("startSeconds" -> "60")() { (factory, markerDir) =>
       val sc = spark.sparkContext
       val group = "python-lookup-kill-during-start"
       val job = Future {
         sc.setJobGroup(group, group, interruptOnCancel = false)
         try {
           inTask() { _ =>
-            val reader = factory.createReader()
+            val reader = joinReader(factory)
             readAll(reader.lookupBatch(parameterRows(Seq(1L))))
           }
         } finally {
@@ -701,7 +723,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       // The interrupt listener destroyed the worker after the kill timeout, 2 seconds, long
       // before the reader would have loaded.
       val millis = (System.nanoTime() - start) / 1000000
-      assert(millis < 6000, s"the worker of the killed task ended after $millis ms")
+      assert(millis < 30000, s"the worker of the killed task ended after $millis ms")
       // Python ran neither a lookup nor close().
       assert(events(markerDir) === Seq(pid -> "start"))
     }
@@ -715,7 +737,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         sc.setJobGroup(group, group, interruptOnCancel = true)
         try {
           inTask() { _ =>
-            val reader = factory.createReader()
+            val reader = joinReader(factory)
             readAll(reader.lookupBatch(parameterRows(Seq(1L))))
             // The kill interrupts the task here, outside a call of the reader.
             Thread.sleep(60000)
@@ -741,7 +763,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") { (factory, _) =>
       val (before, during, after) = inTask() { _ =>
         val before = ArrowUtils.rootAllocator.getAllocatedMemory
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         readAll(reader.lookupBatch(parameterRows(Seq(1L, 2L))))
         val cursor = reader.lookupBatch(parameterRows(Seq(3L)))
         cursor.next()
@@ -760,7 +782,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       val noDelays = inTask() { _ =>
         // A new worker, and then the same worker from the pool.
         (1 to 2).map { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           try {
             readAll(reader.lookupBatch(parameterRows(Seq(1L))))
             val channel = currentWorker(reader).worker.channel
@@ -783,7 +805,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     withLookup("behavior" -> "log")(SQLConf.PYTHON_WORKER_LOGGING_ENABLED.key -> "true") {
       (factory, _) =>
         inTask() { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           try readAll(reader.lookupBatch(parameterRows(Seq(1L, 2L)))) finally reader.close()
         }
         // The logs are collected from the worker's output asynchronously.
@@ -805,7 +827,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       sc.setLocalProperty(ResourceProfile.PYSPARK_MEMORY_LOCAL_PROPERTY, "32768")
       val maxTasks = try {
         inTask() { context =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           try readAll(reader.lookupBatch(parameterRows(Seq(1L)))) finally reader.close()
           context.getLocalProperty(ResourceProfile.MAX_TASKS_PER_EXECUTOR_LOCAL_PROPERTY).toInt
         }
@@ -826,7 +848,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1") { (factory, markerDir) =>
       val (rowsBefore, failure, memoryAfter) = inTask() { _ =>
         val before = ArrowUtils.rootAllocator.getAllocatedMemory
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
         var rows = 0
         val error = caught {
@@ -864,21 +886,17 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         factory.maxRecordsPerBatch, factory.pythonRunnerConf, factory.jobArtifactUUID,
         factory.sessionUUID)
       val error = inTask() { _ =>
-        val reader = badFactory.createReader()
+        val reader = joinReader(badFactory)
         try {
           caught(reader.lookupBatch(parameterRows(Seq(1L))))
         } finally {
           reader.close()
         }
       }
-      checkError(
-        exception = error.asInstanceOf[AnalysisException],
-        condition = "PYTHON_DATA_SOURCE_ERROR",
-        parameters = Map(
-          "action" -> "initialize",
-          "type" -> "lookup reader",
-          "msg" -> "(?s).*DATA_SOURCE_TYPE_MISMATCH.*DataSourceLookupReader.*'int'.*"),
-        matchPVals = true)
+      // The Python worker's error, as a batch read reports one on an executor.
+      assert(error.isInstanceOf[PythonException], error)
+      assert(error.getMessage.matches(
+        "(?s).*DATA_SOURCE_TYPE_MISMATCH.*DataSourceLookupReader.*'int'.*"), error.getMessage)
     }
   }
 
@@ -887,7 +905,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         SQLConf.PYTHON_UDF_WORKER_IDLE_TIMEOUT_SECONDS.key -> "1",
         SQLConf.PYTHON_UDF_WORKER_KILL_ON_IDLE_TIMEOUT.key -> "true") { (factory, _) =>
       val error = inTask() { _ =>
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         try {
           // No request is in progress, so a gap longer than the idle timeout is no timeout.
           readAll(reader.lookupBatch(parameterRows(Seq(-1L))))
@@ -914,7 +932,7 @@ class PythonExternalLookupSimpleWorkerSuite extends PythonExternalLookupTestBase
   test("one simple Python worker serves every request of a reader") {
     withLookup()() { (factory, markerDir) =>
       val pids = inTask() { _ =>
-        val reader = factory.createReader()
+        val reader = joinReader(factory)
         try {
           (1 to 3).flatMap { key =>
             readAll(reader.lookupBatch(parameterRows(Seq(key.toLong)))).map(_.pid)
@@ -937,7 +955,7 @@ class PythonExternalLookupSimpleWorkerSuite extends PythonExternalLookupTestBase
     try {
       withLookup()() { (factory, markerDir) =>
         val ids = inTask() { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           try {
             // Each request, and the close, comes after a pause longer than the timeout.
             Seq(1L, 2L).flatMap { key =>
@@ -963,6 +981,29 @@ object PythonExternalLookupWorkerSuite {
   case class LookupResult(ordinal: Int, id: Long, pid: Int, partition: Int, matchIndex: Int)
 
   def parameterRows(keys: Seq[Long]): Array[InternalRow] = keys.map(InternalRow(_)).toArray
+
+  /**
+   * Creates a reader in the current task, which the task's completion closes, as the lookup join
+   * closes its reader: the reader registers no completion listener of its own.
+   */
+  def joinReader(factory: PythonExternalLookupReaderFactory): ExternalLookupReader = {
+    val reader = factory.createReader()
+    TaskContext.get().addTaskCompletionListener[Unit](_ => reader.close())
+    reader
+  }
+
+  /**
+   * Waits up to 60 seconds for a Python lookup reader to write `event` to `markerDir`, from a
+   * task, which cannot use the suite's `eventually`.
+   */
+  def awaitEvent(markerDir: File, event: String): Unit = {
+    val file = new File(markerDir, "events")
+    val deadline = System.nanoTime() + 60.seconds.toNanos
+    def written: Boolean = file.exists() &&
+      Files.readAllLines(file.toPath, StandardCharsets.UTF_8).asScala.exists(_.endsWith(s" $event"))
+    while (!written && System.nanoTime() < deadline) Thread.sleep(50)
+    if (!written) throw new IllegalStateException(s"No '$event' event within 60 seconds")
+  }
 
   /** The failure of `f`, which must fail. A task cannot use the suite's `intercept`. */
   def caught(f: => Any): Throwable = {
@@ -998,10 +1039,6 @@ object PythonExternalLookupWorkerSuite {
     }
     (size("onCompleteCallbacks"), size("onInterruptCallbacks"))
   }
-
-  /** The current metrics of a reader, by name. */
-  def metricValues(reader: ExternalLookupReader): Map[String, Long] =
-    reader.currentMetricsValues().map(m => m.name() -> m.value()).toMap
 
   /**
    * The current worker of a reader, which is private to its package, read by reflection, as

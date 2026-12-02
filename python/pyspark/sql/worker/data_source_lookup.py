@@ -54,11 +54,8 @@ LOOKUP_REQUEST = 1
 LOOKUP_CANCEL = 2
 # From the JVM: close the reader; no request follows.
 LOOKUP_END = 3
-# To the JVM: the end of a response, followed by its status.
+# To the JVM: the end of a response.
 LOOKUP_RESPONSE_END = 4
-# The status of a response.
-STATUS_COMPLETE = 0
-STATUS_CANCELLED = 1
 
 # The bounds of a Java int, which the JVM reads ordinals into. An ordinal out of these bounds is
 # clamped to them, keeping its sign, as `plan_data_source_lookup` does for the request size: the
@@ -86,7 +83,7 @@ class LookupServer:
     Each request holds one Arrow stream with one batch of parameter rows. The response is one
     Arrow stream whose first column is the ordinal of the parameter row that a result row
     answers, followed by the columns of the read schema. It is written batch by batch, as the
-    reader returns its results, and ends with `LOOKUP_RESPONSE_END` and the status.
+    reader returns its results, and ends with `LOOKUP_RESPONSE_END`.
     """
 
     def __init__(
@@ -146,7 +143,6 @@ class LookupServer:
         write_int(SpecialLengths.START_ARROW_STREAM, self.outfile)
         self.outfile.flush()
 
-        status = STATUS_COMPLETE
         results: Any = None
         writer = pa.ipc.new_stream(self.outfile, self.response_schema)
         try:
@@ -162,7 +158,6 @@ class LookupServer:
                 )
             for batch in self.tuple_batches(results):
                 if self.cancel_requested():
-                    status = STATUS_CANCELLED
                     break
                 writer.write_batch(batch)
                 self.outfile.flush()
@@ -181,7 +176,6 @@ class LookupServer:
         del parameters, results
 
         write_int(LOOKUP_RESPONSE_END, self.outfile)
-        write_int(status, self.outfile)
         self.outfile.flush()
 
     def read_parameters(self) -> pa.RecordBatch:

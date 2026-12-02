@@ -269,16 +269,16 @@ class LookupWorkerClient:
         assert self.read_int() == SpecialLengths.START_ARROW_STREAM
         return pa.ipc.open_stream(self.jvm_in)
 
-    def end_response(self) -> int:
-        """Reads the end of a response, and returns its status."""
+    def end_response(self) -> None:
+        """Reads the end of a response."""
         assert self.read_int() == self.protocol.LOOKUP_RESPONSE_END
-        return self.read_int()
 
     def lookup(self, *rows):
-        """Sends a request and reads its whole response: its batches and its status."""
+        """Sends a request and reads its whole response, and returns its batches."""
         self.send_request(self.parameters(*rows))
         batches = list(self.start_response())
-        return batches, self.end_response()
+        self.end_response()
+        return batches
 
     def lookup_error(self, *rows, error_type: type = PySparkException) -> Exception:
         """
@@ -341,7 +341,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
             ]
         )
         client = self.client(EchoLookupReader(), param_schema, max_arrow_batch_size=2)
-        batches, status = client.lookup(
+        batches = client.lookup(
             (2, "a", b"\x00\x01", Decimal("1.50")), (None, None, None, None), (3, "c", b"", None)
         )
         # The parameters arrive with the Python types of a DataFrame's rows.
@@ -362,7 +362,6 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
                 {"ordinal": 2, "id": 3, "name": "named 3"},
             ],
         )
-        self.assertEqual(status, client.protocol.STATUS_COMPLETE)
 
         # The same reader copy serves the next request.
         client.lookup((4, "d", b"", None))
@@ -394,7 +393,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         for ordinal, expected in accepted:
             with self.subTest(ordinal=ordinal):
                 client = self.client(OrdinalLookupReader(ordinal))
-                batches, _ = client.lookup((1,))
+                batches = client.lookup((1,))
                 self.assertEqual(self.rows(batches)[0]["ordinal"], expected)
 
         for ordinal in rejected:
@@ -440,7 +439,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         client = self.client(
             PairLookupReader((0, (Decimal("1.005"), (1,)))), read_schema=read_schema
         )
-        batches, _ = client.lookup((1,))
+        batches = client.lookup((1,))
         # Rounded to the scale, half to even.
         self.assertEqual(self.rows(batches), [{"ordinal": 0, "d": Decimal("1.00"), "s": {"x": 1}}])
         for row, error_type in [
@@ -465,7 +464,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         client.send(client.protocol.LOOKUP_CANCEL)
         # The batches that were in flight, then the end of the stream.
         list(response)
-        self.assertEqual(client.end_response(), client.protocol.STATUS_CANCELLED)
+        client.end_response()
         # Closing the generator ran its finally block.
         self.assertEqual(len(events), 1)
         self.assertTrue(events[0].startswith("finally "))
@@ -479,7 +478,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         self.assertEqual(response.read_next_batch().num_rows, 1)
         client.send(client.protocol.LOOKUP_CANCEL)
         list(response)
-        self.assertEqual(client.end_response(), client.protocol.STATUS_CANCELLED)
+        client.end_response()
         self.assertEqual(client.close(), 0)
         self.assertIsNone(client.error)
 
@@ -501,7 +500,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         self.assertEqual(response.read_next_batch().num_rows, 1)
         client.send(client.protocol.LOOKUP_CANCEL)
         list(response)
-        self.assertEqual(client.end_response(), client.protocol.STATUS_CANCELLED)
+        client.end_response()
         self.assertEqual(client.close(), 0)
         self.assertIsNone(client.error)
 
@@ -512,8 +511,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         self.assertNotEqual(
             client.python_socket.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0
         )
-        batches, status = client.lookup((1,))
-        self.assertEqual(status, client.protocol.STATUS_COMPLETE)
+        batches = client.lookup((1,))
         self.assertEqual([r["name"] for r in self.rows(batches)], ["named 1"])
         self.assertEqual(client.close(), 0)
         self.assertIsNone(client.error)
@@ -531,8 +529,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
                         0,
                     )
                 for key in (1, 3):
-                    batches, status = client.lookup((key,))
-                    self.assertEqual(status, client.protocol.STATUS_COMPLETE)
+                    batches = client.lookup((key,))
                     self.assertEqual([r["name"] for r in self.rows(batches)], [f"named {key}"])
                 self.assertEqual(client.close(), 0)
                 self.assertIsNone(client.error, tcp)
@@ -547,7 +544,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         # NumPy is checked for only when it is imported, so a lookup works without it.
         with mock.patch.dict(sys.modules, {"numpy": None}):
             client = self.client(OrdinalLookupReader(0))
-            batches, _ = client.lookup((1,))
+            batches = client.lookup((1,))
             self.assertEqual(self.rows(batches)[0]["ordinal"], 0)
             client = self.client(OrdinalLookupReader(True))
             error = client.lookup_error((1,))

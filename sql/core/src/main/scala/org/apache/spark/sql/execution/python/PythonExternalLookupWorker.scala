@@ -32,7 +32,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.{BUFFER_SIZE, EXECUTOR_CORES}
 import org.apache.spark.internal.config.Python._
 import org.apache.spark.resource.ResourceProfile
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.ByteBufferOutputStream
 
@@ -45,9 +45,8 @@ import org.apache.spark.util.ByteBufferOutputStream
  * `LOOKUP_CANCEL`, sent only after the worker has read a request, to stop its response; and
  * `LOOKUP_END`, to close the reader. From Python, per request: `START_ARROW_STREAM` once it has
  * read the request, one Arrow stream of result rows, whose first column is the ordinal of the
- * parameter row that a row answers, and `LOOKUP_RESPONSE_END`, followed by the status of the
- * response. A cancel can arrive after the response that it cancels has ended; Python then ignores
- * it.
+ * parameter row that a row answers, and `LOOKUP_RESPONSE_END`. A cancel can arrive after the
+ * response that it cancels has ended; Python then ignores it.
  */
 object PythonExternalLookupProtocol {
   val WORKER_MODULE = "pyspark.sql.worker.data_source_lookup"
@@ -56,9 +55,6 @@ object PythonExternalLookupProtocol {
   val LOOKUP_CANCEL = 2
   val LOOKUP_END = 3
   val LOOKUP_RESPONSE_END = 4
-
-  val STATUS_COMPLETE = 0
-  val STATUS_CANCELLED = 1
 }
 
 /**
@@ -178,7 +174,7 @@ private[spark] class PythonExternalLookupWorker private (
     } catch {
       case _: WorkerReadTimeoutException =>
         destroy()
-        throw QueryCompilationErrors.pythonDataSourceError(
+        throw QueryExecutionErrors.pythonDataSourceExecutionError(
           action = "close",
           tpe = "lookup reader",
           msg = s"close() did not return within $timeoutMs ms, the value of " +
@@ -288,7 +284,9 @@ private[spark] object PythonExternalLookupWorker extends Logging {
     if (sqlConf.pysparkTracebackWithLocals) {
       envVars.put("SPARK_TRACEBACK_WITH_LOCALS", "1")
     }
-    // As BasePythonRunner.compute does for the workers of a task.
+    // As BasePythonRunner.compute does for the workers of a task, with `context.cpus()`: the
+    // ceiling of the task's CPU amount, computed here as `cpus()` computes it, which is
+    // deprecated.
     if (sparkConf.getOption("spark.executorEnv.OMP_NUM_THREADS").isEmpty) {
       envVars.put("OMP_NUM_THREADS",
         context.cpuAmount().setScale(0, BigDecimal.RoundingMode.CEILING).intValue.toString)
@@ -333,10 +331,10 @@ private[spark] object PythonExternalLookupWorker extends Logging {
       lookupWorker.initialize(
         runnerConf - SQLConf.PYTHON_DATA_SOURCE_PROFILER.key, jobArtifactUUID, writeInit)
     } catch {
+      // As a batch read reports the failures of its Python worker on an executor.
       case e: PythonException =>
         lookupWorker.destroy()
-        throw QueryCompilationErrors.pythonDataSourceError(
-          action = "initialize", tpe = "lookup reader", msg = e.getMessage)
+        throw e
       // Another thread destroyed the worker while it started: the failure is that destroy, not
       // a crash.
       case e: IOException if lookupWorker.isReleasedOrClosed =>
