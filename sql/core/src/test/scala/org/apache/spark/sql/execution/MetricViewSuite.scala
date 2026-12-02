@@ -625,6 +625,19 @@ abstract class MetricViewSuite extends QueryTest {
       checkAnswer(
         sql(s"SELECT product_group, measure(count_sum) FROM $testMetricViewName $lateralView"),
         sql(s"SELECT product_group, sum(count) FROM $testTableName $lateralView"))
+
+      checkAnswer(
+        sql(s"""
+           |SELECT product, measure(count_sum), measure(price_avg)
+           |FROM $testMetricViewName
+           |LATERAL VIEW explode(array(1, 2)) e AS x
+           |GROUP BY product
+           |""".stripMargin),
+        Seq(
+          Row("product_1", 240L, 15.0),
+          Row("product_2", 200L, 20.0),
+          Row("product_3", 160L, 25.0),
+          Row("product_4", 120L, 30.0)))
     }
   }
 
