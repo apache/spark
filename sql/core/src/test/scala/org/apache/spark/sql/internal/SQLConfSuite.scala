@@ -718,5 +718,23 @@ class SQLConfSuite extends SharedSparkSession {
               "confRequirement" -> s"$name must be positive."))
         }
     }
+    // The per-partition confs fall back to two of them, and so does their check. The error names
+    // the key of the fallback.
+    Seq(
+      SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS ->
+        (SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS, "The expected number of items"),
+      SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS ->
+        (SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS, "The number of bits")).foreach {
+      case (entry, (fallback, name)) =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            sql(s"SET ${entry.key}=0")
+          },
+          condition = "INVALID_CONF_VALUE.REQUIREMENT",
+          parameters = Map(
+            "confName" -> fallback.key,
+            "confValue" -> "0",
+            "confRequirement" -> s"$name must be positive."))
+    }
   }
 }
