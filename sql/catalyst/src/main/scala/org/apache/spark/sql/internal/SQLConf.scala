@@ -8187,7 +8187,8 @@ object SQLConf {
         s"${DATETIME_JAVA8API_ENABLED.key}=false. The SQL Server dialect writes such a " +
         "literal in the session time zone either way. When false and the session and JVM time " +
         "zones differ, a cast between a TIMESTAMP value and a STRING, DATE or TIMESTAMP_NTZ " +
-        "value, in either direction, is not pushed down; when true, it is pushed down as before.")
+        "value, in either direction, and the hour, minute or second of a TIMESTAMP value are " +
+        "not pushed down; when true, they are pushed down as before.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

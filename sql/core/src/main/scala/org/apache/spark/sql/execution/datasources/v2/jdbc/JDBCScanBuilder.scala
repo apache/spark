@@ -23,7 +23,7 @@ import org.apache.spark.internal.LogKeys.{JOIN_CONDITION, JOIN_TYPE, SCHEMA}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.V2ExpressionUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, GeneralScalarExpression, SortOrder}
+import org.apache.spark.sql.connector.expressions.{Expression, Extract, FieldReference, GeneralScalarExpression, NamedReference, SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.join.JoinType
@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JD
 import org.apache.spark.sql.execution.datasources.v2.TableSampleInfo
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.jdbc.{JdbcDialects, JdbcSQLQueryBuilder, JoinPushdownAliasGenerator}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructType, TimestampNTZNanosType, TimestampNTZType}
 
 case class JDBCScanBuilder(
     session: SparkSession,
@@ -81,10 +81,34 @@ case class JDBCScanBuilder(
     }
   }
 
+  // Spark takes hour, minute and second of a TIMESTAMP in the session time zone; the database
+  // takes them from the JVM-zone wall clock it stores. V2 Extract has no type, so check the column.
+  private def extractsZonedTimeField(expr: Expression): Boolean = {
+    def isNtzColumn(e: Expression): Boolean = e match {
+      case ref: NamedReference if ref.fieldNames().length == 1 =>
+        val name = ref.fieldNames().head
+        finalSchema.fields
+          .find(f => if (isCaseSensitive) f.name == name else f.name.equalsIgnoreCase(name))
+          .exists(f => f.dataType == TimestampNTZType ||
+            f.dataType.isInstanceOf[TimestampNTZNanosType])
+      case _ => false
+    }
+    def walk(e: Expression): Boolean = e match {
+      case x: Extract if Set("HOUR", "MINUTE", "SECOND").contains(x.field()) &&
+          !isNtzColumn(x.source()) => true
+      case _ => Option(e.children()).exists(_.exists(walk))
+    }
+    !jdbcOptions.wallClockToTimestampCastPushdown && walk(expr)
+  }
+
   // Compiles under the legacy cast conf value the scan's tasks use.
   private def compile(expr: Expression): Option[String] =
     JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
-      JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
+      if (extractsZonedTimeField(expr)) {
+        None
+      } else {
+        JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
+      }
     }
 
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {

@@ -403,6 +403,7 @@ abstract class JdbcDialect extends Serializable with Logging {
       compileInstantInSessionZone(timestampValue)
     case timestampValue: Instant =>
       // JVM-zone wall clock, the zone JDBC drivers use for zoneless values (as with java8API off).
+      // Aggregate, top-N and join SQL, and the cast-pushdown choice, use the driver's zone.
       compileInstant(timestampValue, ZoneId.systemDefault())
     case dateValue: Date => "'" + dateValue + "'"
     case dateValue: LocalDate => s"'${DateFormatter().format(dateValue)}'"

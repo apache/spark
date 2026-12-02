@@ -46,7 +46,7 @@ import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
 import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
+import org.apache.spark.sql.types.{DataType, IntegerType, StringType, TimestampNTZType}
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
@@ -1765,6 +1765,62 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
           checkAnswer(df, Seq(Row(2)))
         }
+      }
+    }
+  }
+
+  test("SPARK-61543: hour, minute and second of a TIMESTAMP are pushed only when the session " +
+      "and JVM zones have the same rules") {
+    withTable("h2.test.ts_extract") {
+      sql("CREATE TABLE h2.test.ts_extract (id INT, ts TIMESTAMP)")
+      // Inserted in the America/Los_Angeles session, the test JVM zone, so H2 stores these.
+      sql("INSERT INTO h2.test.ts_extract VALUES " +
+        "(1, TIMESTAMP '2026-06-25 09:30:15'), (2, TIMESTAMP '2026-06-25 10:45:20')")
+      def read(filter: String, pushDown: Boolean): DataFrame =
+        spark.read.option("pushDownPredicate", pushDown.toString).table("h2.test.ts_extract")
+          .where(filter).select("id")
+      def check(filter: String, pushed: Boolean): Unit = {
+        val df = read(filter, pushDown = true)
+        checkFiltersRemoved(df, removed = pushed)
+        val expected = read(filter, pushDown = false)
+        assert(!expected.isEmpty)
+        checkAnswer(df, expected)
+      }
+
+      // Row 1 is 16:30:15 in UTC and 22:00:15 in Asia/Kolkata.
+      for (java8Api <- Seq(true, false)) {
+        withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          withClue(s"java8API=$java8Api") {
+            withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+              check("hour(ts) = 16", pushed = false)
+              check("second(ts) = 15", pushed = false)
+              val df = sql("SELECT hour(ts), count(*) FROM h2.test.ts_extract GROUP BY hour(ts)")
+              checkAggregateRemoved(df, removed = false)
+              checkAnswer(df, Seq(Row(16, 1L), Row(17, 1L)))
+            }
+            withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Asia/Kolkata") {
+              check("minute(ts) = 0", pushed = false)
+            }
+            for (sessionTz <- Seq("America/Los_Angeles", "US/Pacific")) {
+              withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz) {
+                check("hour(ts) = 9", pushed = true)
+              }
+            }
+          }
+        }
+      }
+
+      withSQLConf(
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+        assert(spark.table("h2.test.ts_extract").schema("ts").dataType == TimestampNTZType)
+        check("hour(ts) = 9", pushed = true)
+      }
+
+      withSQLConf(
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+        checkFiltersRemoved(read("hour(ts) = 16", pushDown = true))
       }
     }
   }
