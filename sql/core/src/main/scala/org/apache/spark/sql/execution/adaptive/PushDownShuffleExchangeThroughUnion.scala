@@ -1005,7 +1005,7 @@ object PushDownShuffleExchangeThroughUnion {
   }
 
   /**
-   * Whether `plan` holds a shuffle the rewrite could move, under `conf`: an
+   * Whether `plan` holds a shuffle the rewrite could move, under `policy`: an
    * `ENSURE_REQUIREMENTS` hash or keyed shuffle below which the rule can reach a union. Only the
    * exchange is read, not the operator above it.
    *
@@ -1016,10 +1016,8 @@ object PushDownShuffleExchangeThroughUnion {
    * copy unmatched. This predicate is a superset of the rewrite's own sites, so a plan it rejects
    * cannot be rewritten.
    */
-  private[adaptive] def holdsPushableSite(plan: SparkPlan, conf: SQLConf): Boolean = {
-    val policy = layoutPolicy(conf)
+  private def holdsPushableSite(plan: SparkPlan, policy: LayoutPolicy): Boolean =
     plan.exists(node => findPushableShuffle(node, policy).isDefined)
-  }
 
   /**
    * Whether rewriting `plan` could break reuse in another adaptive plan: a subquery it embeds at
@@ -1031,27 +1029,37 @@ object PushDownShuffleExchangeThroughUnion {
    * subqueries' prepared plans are read, not their rule's outcome, so the answer does not depend
    * on which preparation runs first.
    */
-  private[adaptive] def mayBreakReuse(plan: SparkPlan, conf: SQLConf): Boolean =
-    subqueryHoldsPushableSite(plan, conf) ||
-      (plan.subqueriesAll.nonEmpty && hasRetargetableShuffle(plan))
+  private[adaptive] def mayBreakReuse(plan: SparkPlan, conf: SQLConf): Boolean = {
+    val subqueries = plan.subqueriesAll
+    subqueryHoldsPushableSite(subqueries, layoutPolicy(conf)) ||
+      (subqueries.nonEmpty && hasRetargetableShuffle(plan))
+  }
 
   /**
-   * Whether a subquery `plan` embeds, at any level, holds a shuffle the rewrite could move.
-   * `subqueriesAll` caches each node's scan and already includes nested subqueries; a subquery
-   * hides its own behind the adaptive wrapper, so those are reached through its prepared plan.
+   * Whether any of `subqueries` holds, at any level, a shuffle the rewrite could move.
+   * `subqueriesAll` lists one wrapper per occurrence, while the subquery map shares one adaptive
+   * plan per subquery, so each distinct plan is walked once, by reference identity. A subquery
+   * hides its own subqueries behind the adaptive wrapper, so those are reached through its
+   * prepared plan.
    */
-  private def subqueryHoldsPushableSite(plan: SparkPlan, conf: SQLConf): Boolean =
-    plan.subqueriesAll.exists {
+  private def subqueryHoldsPushableSite(
+      subqueries: Seq[SparkPlan],
+      policy: LayoutPolicy): Boolean = {
+    val visited = new java.util.IdentityHashMap[AdaptiveSparkPlanExec, java.lang.Boolean]()
+    def walk(candidates: Seq[SparkPlan]): Boolean = candidates.exists {
       case subquery: BaseSubqueryExec => subquery.child match {
         case adaptive: AdaptiveSparkPlanExec =>
-          holdsPushableSite(adaptive.initialPlan, conf) ||
-            subqueryHoldsPushableSite(adaptive.initialPlan, conf)
+          visited.put(adaptive, java.lang.Boolean.TRUE) == null &&
+            (holdsPushableSite(adaptive.initialPlan, policy) ||
+              walk(adaptive.initialPlan.subqueriesAll))
         // Unreachable: InsertAdaptiveSparkPlan plans every subquery of an adaptive plan as its
         // own AdaptiveSparkPlanExec, and a non-adaptive one drops AQE for the whole query.
         case _ => false
       }
       case _ => false
     }
+    walk(subqueries)
+  }
 
   /**
    * Whether `plan` has a union whose direct child is a `REPARTITION_BY_COL` shuffle. The rewrite
