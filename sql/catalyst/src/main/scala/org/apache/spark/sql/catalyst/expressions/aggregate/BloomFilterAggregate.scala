@@ -232,6 +232,22 @@ object BloomFilterAggregate {
   }
 
   final def deserialize(bytes: Array[Byte]): BloomFilter = BloomFilter.readFrom(bytes)
+
+  /**
+   * A bloom filter aggregate of `child` that expects `numItems` items. With `fpp`, it gets the
+   * number of bits those items need for that false positive probability, and 1 at least. Without
+   * it, it gets `numBits`, or the number of bits that `BloomFilter.optimalNumOfBits` gives those
+   * items under the max number of items and bits.
+   */
+  def sized(
+      child: Expression,
+      numItems: Long,
+      numBits: Option[Long],
+      fpp: Option[Double]): BloomFilterAggregate =
+    fpp.map(BloomFilter.optimalNumOfBits(numItems, _).max(1L)).orElse(numBits)
+      .fold(new BloomFilterAggregate(child, numItems)) { bits =>
+        new BloomFilterAggregate(child, Literal(numItems), Literal(bits))
+      }
 }
 
 private trait BloomFilterUpdater {
