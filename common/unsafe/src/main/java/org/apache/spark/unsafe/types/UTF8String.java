@@ -253,7 +253,10 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     if (negative) {
       bytes[0] = (byte) '-';
     }
-    return fromBytes(bytes);
+    UTF8String result = fromBytes(bytes);
+    result.isFullAscii = IsFullAscii.FULL_ASCII;
+    result.isValid = UTF8StringValidity.IS_VALID;
+    return result;
   }
 
   /**
