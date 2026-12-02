@@ -720,10 +720,10 @@ Check a lookup reader against this list:
   parameter row, and may send a request again when it retries a task.
 - ``lookup`` raises an exception when it cannot answer. Spark never takes a failure as a miss.
 - Spark may stop reading the result early, for example when a semi join has decided every stream
-  row. It then closes the generator, so ``try``/``finally`` and ``with`` blocks run.
-- ``close()`` returns within ``spark.python.task.killTimeout``. Do not rely on it for
-  correctness: when a task is killed, or after ``lookup`` raises an exception, Spark ends the
-  Python worker without calling it.
+  row. It then closes the generator, so ``try``/``finally`` and ``with`` blocks run, or it may
+  end the Python worker instead. Do not rely on those blocks for correctness.
+- ``close()`` returns within ``spark.python.task.killTimeout``. Spark may not call it, for
+  example when the task is killed, so do not rely on it for correctness either.
 - Do not rely on how often the planning methods run. Spark plans a lookup once for the same
   inputs on a loaded DataFrame and reuses that plan, with its reader, for the start and the
   micro-batches of a streaming query; a later query over the same DataFrame, such as one started
