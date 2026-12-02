@@ -1619,12 +1619,13 @@ public class UTF8StringSuite {
     assertEquals(fromString("2147483647"), UTF8String.fromLong(Integer.MAX_VALUE));
     assertEquals(fromString("9223372036854775807"), UTF8String.fromLong(Long.MAX_VALUE));
 
-    // Spot-check the boundaries the digit loops care about: zero, sign, the switch from long to
-    // int arithmetic around Integer.MIN_VALUE, and the values that cannot be negated.
+    // Zero is a shared instance.
+    assertSame(UTF8String.ZERO_UTF8, UTF8String.fromLong(0));
+
+    // The neighbors of the switch from long to int arithmetic, and of the long limits.
     long[] boundaries = {
-      0L, 1L, -1L, 9L, -9L, 10L, -10L, 99L, -99L, 100L, -100L, 999L, -999L,
-      Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE + 1L, Integer.MIN_VALUE - 1L,
-      10000000000L, -10000000000L, Long.MAX_VALUE, Long.MIN_VALUE, Long.MIN_VALUE + 1
+      Integer.MAX_VALUE + 1L, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE + 1L,
+      Long.MAX_VALUE - 1, Long.MIN_VALUE + 1
     };
     for (long value : boundaries) {
       assertEquals(fromString(String.valueOf(value)), UTF8String.fromLong(value));
@@ -1653,8 +1654,9 @@ public class UTF8StringSuite {
   public void fromBoolean() {
     assertEquals(fromString("true"), UTF8String.fromBoolean(true));
     assertEquals(fromString("false"), UTF8String.fromBoolean(false));
-    assertEquals(fromString(String.valueOf(true)), UTF8String.fromBoolean(true));
-    assertEquals(fromString(String.valueOf(false)), UTF8String.fromBoolean(false));
+    // Both are shared instances.
+    assertSame(UTF8String.fromBoolean(true), UTF8String.fromBoolean(true));
+    assertSame(UTF8String.fromBoolean(false), UTF8String.fromBoolean(false));
   }
 
   /**

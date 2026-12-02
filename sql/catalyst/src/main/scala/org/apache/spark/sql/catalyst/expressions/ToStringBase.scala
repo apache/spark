@@ -213,10 +213,8 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
     case _: StringType => acceptAny[UTF8String](identity[UTF8String])
     // Format integral and boolean values directly into a UTF8String, avoiding an intermediate
     // java.lang.String. byte/short/int widen to long without changing the decimal representation.
-    case ByteType => acceptAny[Byte](b => UTF8String.fromLong(b.toLong))
-    case ShortType => acceptAny[Short](s => UTF8String.fromLong(s.toLong))
-    case IntegerType => acceptAny[Int](i => UTF8String.fromLong(i.toLong))
-    case LongType => acceptAny[Long](l => UTF8String.fromLong(l))
+    case ByteType | ShortType | IntegerType | LongType =>
+      acceptAny[java.lang.Number](n => UTF8String.fromLong(n.longValue))
     case BooleanType => acceptAny[Boolean](b => UTF8String.fromBoolean(b))
     case _ => o => UTF8String.fromString(o.toString)
   }

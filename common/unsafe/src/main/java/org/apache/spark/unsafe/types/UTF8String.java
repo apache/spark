@@ -206,10 +206,13 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
-   * Creates an UTF8String holding the base-10 representation of a long, equivalent to
-   * `fromString(Long.toString(value))` but without allocating an intermediate `java.lang.String`.
+   * Creates an UTF8String holding the base-10 representation of a long, with the same text as
+   * `Long.toString(value)` but without allocating an intermediate `java.lang.String`.
    * Callers with narrower integral types (byte, short, int) can widen to long without changing the
    * result.
+   *
+   * Zero returns the shared {@link #ZERO_UTF8} instance, so callers must not modify the bytes of
+   * the result (see {@link #getBytes()}).
    */
   public static UTF8String fromLong(long value) {
     if (value == 0) {
@@ -256,18 +259,20 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    */
   private static int digitCount(long negativeValue) {
     long bound = -10;
-    for (int digits = 1; digits < 19; digits++) {
+    for (int digits = 1; digits < 18; digits++) {
       if (negativeValue > bound) {
         return digits;
       }
       bound *= 10;
     }
-    return 19;
+    // bound is -10^18 here, the smallest power of ten that fits in a long.
+    return negativeValue > bound ? 18 : 19;
   }
 
   /**
    * Creates an UTF8String holding the string representation of a boolean ("true" or "false"),
-   * matching `String.valueOf(boolean)`. Returns a shared, cached instance without allocating.
+   * matching `String.valueOf(boolean)`. Returns a shared, cached instance without allocating, so
+   * callers must not modify the bytes of the result (see {@link #getBytes()}).
    */
   public static UTF8String fromBoolean(boolean value) {
     return value ? TRUE_UTF8 : FALSE_UTF8;
