@@ -499,12 +499,15 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
       .isEmpty)
     val nanKey = lowerMax.select(coalesce($"s", Literal(Double.NaN)).as("t"))
     assert(countBugResult(nanKey, Seq($"t"), Seq($"t")) == Some("NaN"))
-    // The aggregate functions read the values as they are, and a literal key is output as it is,
-    // as in execution, which removes it from the grouping expressions.
+    // The aggregate functions read the values as they are, and a constant key, also one that is
+    // not a literal, is output as it is, as in execution, which removes it from the grouping
+    // expressions.
     assert(countBugResult(negZeroKey, Seq(max($"t")), Seq($"t")) == Some("-0.0"))
     assert(countBugResult(negZeroKey, Seq(max($"t")), Seq(Literal(0.0))) == Some("-0.0"))
     assert(countBugResult(negZeroKey, Seq(Cast(Literal(-0.0), StringType)),
       Seq(Literal(-0.0))) == Some("-0.0"))
+    assert(countBugResult(negZeroKey, Seq(Cast(UnaryMinus(Literal(0.0)), StringType)),
+      Seq(UnaryMinus(Literal(0.0)))) == Some("-0.0"))
     // With a grouped-agg pandas UDF, which can make execution output the keys as they are, too.
     val pandasUdaf = PythonUDAF("udaf", null, LongType, Seq($"t"), udfDeterministic = true)
       .toAggregateExpression()

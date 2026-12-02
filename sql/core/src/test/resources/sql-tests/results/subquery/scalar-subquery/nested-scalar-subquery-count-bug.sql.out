@@ -877,6 +877,17 @@ struct<a1:int,a:string>
 
 
 -- !query
+select a1, ( select cast(max(m) as string) from (select -coalesce(sum(cast(b2 as double)), 0D) m
+  from t2 where t1.a1 = t2.b1) group by m ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:string>
+-- !query output
+0	-5.0
+1	-0.0
+
+
+-- !query
 select a1, ( select max(10 / c) from (select count(*) c from t2 where t1.a1 = t2.b1) ) a
 from t1 where a1 = 0 order by a1
 -- !query schema
