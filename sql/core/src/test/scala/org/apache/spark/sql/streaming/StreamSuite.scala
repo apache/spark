@@ -1380,23 +1380,30 @@ class StreamSuite extends StreamTest {
         .format("console")
         .trigger(trigger)
         .start()
-      failAfter(60.seconds) {
-        val startTime = System.nanoTime()
-        withSQLConf(SQLConf.STREAMING_STOP_TIMEOUT.key -> "2000") {
-          val ex = intercept[TimeoutException] {
-            sq.stop()
+      try {
+        failAfter(60.seconds) {
+          val startTime = System.nanoTime()
+          withSQLConf(SQLConf.STREAMING_STOP_TIMEOUT.key -> "2000") {
+            val ex = intercept[TimeoutException] {
+              sq.stop()
+            }
+            assert(ex.getMessage.contains(sq.id.toString))
           }
-          assert(ex.getMessage.contains(sq.id.toString))
-        }
-        val duration = (System.nanoTime() - startTime) / 1e6
-        assert(duration >= 2000,
-          s"Should have waited more than 2000 millis, but waited $duration millis")
+          val duration = (System.nanoTime() - startTime) / 1e6
+          assert(duration >= 2000,
+            s"Should have waited more than 2000 millis, but waited $duration millis")
 
+          // SPARK-62545: The query is inactive while its execution thread is still cleaning up.
+          assert(!sq.isActive)
+          assert(!sq.awaitTermination(100))
+        }
+      } finally {
         BlockOnStopSourceProvider.disableBlocking()
         withSQLConf(SQLConf.STREAMING_STOP_TIMEOUT.key -> "0") {
           sq.stop()
         }
       }
+      assert(sq.awaitTermination(streamingTimeout.toMillis))
     }
   }
 
