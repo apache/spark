@@ -81,9 +81,9 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
  * without a normalization projection above it. FileSourceScanExec uses it (SPARK-62526); the
  * other scans, and file scans under a command, still normalize in a projection above the relation,
- * see ApplyCharTypePadding. The descriptor
- * holds no attributes, so it does not depend on the attribute IDs of the scan. It is only valid
- * for the output it was derived from, which a scan passes where the layout of its rows matters.
+ * see ApplyCharTypePadding. The descriptor holds no attributes, so it does not depend on the
+ * attribute IDs of the scan. It is only valid for the output it was derived from, which a scan
+ * passes where the layout of its rows matters.
  *
  * @param mode the read-side normalization that applies to the columns
  * @param columns the columns to normalize, in ascending order of ordinal
