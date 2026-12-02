@@ -433,6 +433,15 @@ abstract class MetricViewSuite extends QueryTest {
         sql("SELECT sum(count), " +
           "sum(count) FILTER (WHERE product = 'product_1' AND region = 'region_1') + " +
           "count(price) FILTER (WHERE region = 'region_1') FROM test_table"))
+
+      checkAnswer(
+        sql(s"""
+           |SELECT measure(count_sum) FILTER (WHERE region = 'region_1'),
+           |       measure(count_sum) FILTER (WHERE region = 'region_2'),
+           |       measure(count_sum)
+           |FROM $testMetricViewName
+           |""".stripMargin),
+        Row(150L, 70L, 360L))
     }
   }
 
