@@ -1019,18 +1019,13 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
       } else {
         f match {
           case d: DeclarativeAggregate =>
-            val buffer = AttributeMap(d.aggBufferAttributes.zip(d.initialValues))
-            tryEvalExpr(d.evaluateExpression.transform {
-              case a: AttributeReference if buffer.contains(a) => buffer(a)
-            }) match {
+            tryEvalExpr(bindAggBuffer(d, d.evaluateExpression, d.initialValues)) match {
               case l: Literal => Some(l)
               case _ => None
             }
           case i: ImperativeAggregate =>
             try {
-              val agg = i.withNewMutableAggBufferOffset(0).withNewInputAggBufferOffset(0)
-              val buffer = new GenericInternalRow(agg.aggBufferAttributes.length)
-              agg.initialize(buffer)
+              val (agg, buffer) = initializeFreshBuffer(i)
               Some(Literal.create(agg.eval(buffer), agg.dataType))
             } catch {
               case NonFatal(_) => None
@@ -1046,6 +1041,24 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
   // UDAF, which runs user code.
   private def isUserDefinedAggregate(f: AggregateFunction): Boolean =
     f.isInstanceOf[UserDefinedExpression] || f.containsPattern(USER_DEFINED_AGGREGATION)
+
+  // Replaces the aggregation buffer attributes of `f` in `e` with `values`.
+  private def bindAggBuffer(
+      f: DeclarativeAggregate,
+      e: Expression,
+      values: Seq[Expression]): Expression = {
+    val buffer = AttributeMap(f.aggBufferAttributes.zip(values))
+    e.transform { case a: AttributeReference if buffer.contains(a) => buffer(a) }
+  }
+
+  // Returns a copy of `i` with its mutable and input buffer offsets at 0, and a new buffer
+  // initialized by the copy.
+  private def initializeFreshBuffer(i: ImperativeAggregate): (ImperativeAggregate, InternalRow) = {
+    val agg = i.withNewMutableAggBufferOffset(0).withNewInputAggBufferOffset(0)
+    val buffer = new GenericInternalRow(agg.aggBufferAttributes.length)
+    agg.initialize(buffer)
+    (agg, buffer)
+  }
 
   /**
    * Returns the row of the Aggregate without grouping expressions `a` over no rows, by output
@@ -1107,24 +1120,18 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
       // A user-defined function, e.g. a typed Aggregator, runs user code.
       case _ if isUserDefinedAggregate(f) => None
       case f: DeclarativeAggregate =>
-        def bindBuffer(e: Expression, values: Seq[Expression]): Expression = {
-          val buffer = AttributeMap(f.aggBufferAttributes.zip(values))
-          e.transform { case a: AttributeReference if buffer.contains(a) => buffer(a) }
-        }
-        val updated = f.updateExpressions.map(bindBuffer(_, f.initialValues))
+        val updated = f.updateExpressions.map(bindAggBuffer(f, _, f.initialValues))
         val filtered = filter match {
           case Some(cond) => updated.zip(f.initialValues).map { case (u, i) => If(cond, u, i) }
           case None => updated
         }
-        Some(bindBuffer(f.evaluateExpression, filtered))
+        Some(bindAggBuffer(f, f.evaluateExpression, filtered))
       case c @ (_: CollectList | _: CollectSet) if filter.forall(_.isInstanceOf[Literal]) =>
         val args = c.children.map(tryEvalExpr)
         if (args.forall(_.isInstanceOf[Literal])) {
           try {
-            val agg = c.withNewChildren(args).asInstanceOf[TypedImperativeAggregate[_]]
-              .withNewMutableAggBufferOffset(0).withNewInputAggBufferOffset(0)
-            val buffer = new GenericInternalRow(1)
-            agg.initialize(buffer)
+            val (agg, buffer) =
+              initializeFreshBuffer(c.withNewChildren(args).asInstanceOf[ImperativeAggregate])
             if (filter.forall(_.eval() == true)) agg.update(buffer, EmptyRow)
             Some(Literal.create(agg.eval(buffer), agg.dataType))
           } catch {
