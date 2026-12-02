@@ -48,7 +48,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     def rowCount: Option[BigInt] =
       materializedRowCount.orElse(plan.stats.rowCount).filter(_ > 0)
 
-    // The creation side's size, and the threshold the input of one bloom filter must not exceed.
+    // The creation side's size, and the threshold it must be within for a bloom filter of all its
+    // keys.
     def sizeInBytes: BigInt = materializedSizeInBytes.getOrElse(plan.stats.sizeInBytes)
     def sizeThreshold: Long = if (useMaterializedThreshold) {
       conf.runtimeFilterMaterializedCreationSideThreshold
@@ -83,15 +84,15 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   /**
    * The partition transform of the creation side, when the application side can get a
    * per-partition bloom filter. It needs a V2 scan under each side that reports a keyed
-   * partitioning by the same transform of its join key (`pairedPartitionTransforms`). A
-   * per-partition bloom filter is a semi join of the application side with one bloom filter per
-   * partition key of the creation side.
+   * partitioning by the same transform of its join key, and the scan of the application side to
+   * take a storage filter on the key (`perPartitionCreationTransform`). A per-partition bloom
+   * filter is a storage filter of that scan, with one bloom filter per partition key of the
+   * creation side. Each split of the scan gets the bloom filter of its own partition key.
    *
    * `injectPerPartitionBloomFilter` then adds its [[PerPartitionRuntimeFilterSubquery]]. Predicate
-   * pushdown moves it along the key. [[InsertPerPartitionRuntimeFilterJoins]] then builds the semi
-   * join where it landed. `ChoosePerPartitionRuntimeFilters` keeps the semi join only when it adds
-   * no shuffle and cuts no tasks that read the application side, and the creation side has enough
-   * partition keys for the size threshold.
+   * pushdown moves it along the key. [[CleanupPerPartitionRuntimeFilters]] keeps it only where it
+   * landed right above that scan, and the V2 scan strategy gives it to the scan.
+   * `SizePerPartitionStorageFilters` then sizes it or drops it.
    *
    * A key gets one per-partition bloom filter at most, so a later join on the same key adds none.
    */
@@ -102,46 +103,43 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     if (!conf.runtimeBloomFilterPerPartitionEnabled) {
       None
     } else {
-      pairedPartitionTransforms(filterApplicationSideKey, filterApplicationSidePlan,
-        filterCreationSide.key, filterCreationSide.plan).collect {
-        case (_, creation)
-            if !hasPerPartitionRuntimeFilter(filterApplicationSidePlan, filterApplicationSideKey) =>
-          creation
-      }
+      perPartitionCreationTransform(filterApplicationSideKey, filterApplicationSidePlan,
+        filterCreationSide.key, filterCreationSide.plan)
+        .filterNot(_ => hasPerPartitionRuntimeFilter(filterApplicationSidePlan,
+          filterApplicationSideKey))
     }
   }
 
   /**
-   * The partition transforms of an application side's key and a creation side's key (see
-   * `partitionTransform`), when both have one and they are the same function.
+   * The partition transform of a creation side's key, when the application side's key can get a
+   * per-partition bloom filter from it. Both keys need a partition transform (see
+   * `partitionTransform`) of the same function, and the scan of the application side's key needs
+   * to take a storage filter on it (`PerPartitionRuntimeFilterSubquery.storageFilterColumnsOf`).
    */
-  private[optimizer] def pairedPartitionTransforms(
+  private[optimizer] def perPartitionCreationTransform(
       applicationKey: Expression,
       applicationPlan: LogicalPlan,
       creationKey: Expression,
-      creationPlan: LogicalPlan): Option[(TransformExpression, TransformExpression)] =
+      creationPlan: LogicalPlan): Option[TransformExpression] =
     for {
-      application <- partitionTransform(applicationKey, applicationPlan)
-      creation <- partitionTransform(creationKey, creationPlan)
+      (application, column, scan) <- partitionTransform(applicationKey, applicationPlan)
+      if PerPartitionRuntimeFilterSubquery.storageFilterColumnsOf(scan).contains(column)
+      (creation, _, _) <- partitionTransform(creationKey, creationPlan)
       if application.isSameFunction(creation)
-    } yield (application, creation)
+    } yield creation
 
   /**
-   * The partition transform of the V2 scan `key` comes from under `plan`, rebuilt over `key`.
-   * Defined when:
+   * The partition transform of the V2 scan `key` comes from under `plan`, rebuilt over `key`, with
+   * the scan's column and the scan. Defined when:
    *  - V2 bucketing is on;
    *  - `key` is one of the scan's columns, followed down through `plan`;
    *  - the scan reports a keyed partitioning by a single transform of that column;
-   *  - the transform is deterministic, since both sides of the semi join evaluate it;
+   *  - the transform is deterministic, since the aggregate of the creation side groups by it;
    *  - Spark can evaluate the transform (`TransformExpression.evaluableFunction`).
-   *
-   * The semi join is correct whatever lies between `plan` and the scan, since it checks each row
-   * against the bloom filter of its own partition key. A row whose partition key is null passes it,
-   * so the transform may return null for any key.
    */
   private def partitionTransform(
       key: Expression,
-      plan: LogicalPlan): Option[TransformExpression] = {
+      plan: LogicalPlan): Option[(TransformExpression, Attribute, DataSourceV2ScanRelation)] = {
     if (!conf.v2BucketingEnabled) {
       None
     } else {
@@ -151,7 +149,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             case Seq(t @ TransformExpression(_, Seq(child), _, _, _))
                 if child.semanticEquals(column) && t.function.isDeterministic &&
                   t.evaluableFunction.isDefined =>
-              t.copy(children = Seq(key))
+              (t.copy(children = Seq(key)), column, scan)
           }
         case _ => None
       }
@@ -159,15 +157,16 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   }
 
   // `filterApplicationSidePlan` with the placeholder of a per-partition bloom filter of its key,
-  // over the partition transform `creation` of the creation side. The aggregate of its semi join
-  // reads the creation side again, apart from the join. So a creation side gives none when:
+  // over the partition transform `creation` of the creation side. The aggregate that builds the
+  // bloom filters reads the creation side again, apart from the join. So a creation side gives
+  // none when:
   //  - it has a Python or external UDF, or is not deterministic, as for the bloom filter of the
   //    whole creation side;
   //  - it reads a V2 scan with a pushed operation that does not work on each row by itself, such as
   //    a limit. Such a scan can return other rows when read again (see `canEvaluateAgain`).
   // A creation side also gives none when it needs more partition keys than a `bucket` transform
-  // gives (its buckets and null). `ChoosePerPartitionRuntimeFilters` would drop the semi join, and
-  // its placeholder would keep another join on the key from getting one.
+  // gives (its buckets and null). `SizePerPartitionStorageFilters` would drop the storage filter,
+  // and its placeholder would keep another join on the key from getting one.
   private def injectPerPartitionBloomFilter(
       filterApplicationSideKey: Expression,
       filterApplicationSidePlan: LogicalPlan,
@@ -193,22 +192,26 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   /**
    * The sizing of a per-partition bloom filter of the creation side. Each of its bloom filters
    * holds the keys of one partition key and is built in its own task. The creation side needs at
-   * least one partition key for each threshold's worth of its size. Without a row count, the
-   * default expected number of items and number of bits are for a creation side within the
-   * threshold. A bigger one gets them once for each threshold's worth of its size.
+   * least one partition key for each per-partition threshold's worth of its size. Without a row
+   * count, the per-partition expected number of items and number of bits are for a creation side
+   * within that threshold. A bigger one gets them once for each threshold's worth of its size.
+   * With an expected false positive probability, the number of bits comes from it instead.
    */
   private def perPartitionSizing(filterCreationSide: FilterCreationSide): PerPartitionSizing = {
-    val threshold = math.max(1L, filterCreationSide.sizeThreshold)
+    val threshold = math.max(1L,
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD))
     val thresholds = ((filterCreationSide.sizeInBytes + threshold - 1) / threshold).max(1)
-    def capped(n: BigInt): Long = n.min(Long.MaxValue).longValue
     val rowCount = filterCreationSide.rowCount
     PerPartitionSizing(
       capped(rowCount.getOrElse(
-        thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS))),
+        thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS))),
       Option.when(rowCount.isEmpty)(
-        capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS))),
+        capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS))),
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP),
       capped(thresholds))
   }
+
+  private def capped(n: BigInt): Long = n.min(Long.MaxValue).longValue
 
   private def injectBloomFilter(
       filterApplicationSideKey: Expression,
@@ -221,9 +224,14 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       return filterApplicationSidePlan
     }
     val hash = new XxHash64(Seq(filterCreationSideKey))
-    val bloomFilterAgg = filterCreationSide.rowCount
-      .map(rowCount => new BloomFilterAggregate(hash, rowCount.longValue))
-      .getOrElse(new BloomFilterAggregate(hash))
+    val rowCount = filterCreationSide.rowCount
+    val expectedNumItems = BigInt(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS))
+    // With an expected false positive probability, the bits are for all the expected items, even
+    // over the max number of items. The aggregate caps them at the max number of bits.
+    val bloomFilterAgg = BloomFilterAggregate.sized(hash,
+      capped(rowCount.getOrElse(expectedNumItems)),
+      Option.when(rowCount.isEmpty)(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS)),
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP))
 
     val alias = Alias(bloomFilterAgg.toAggregateExpression(), "bloomFilter")()
     val aggregate =
@@ -553,8 +561,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   }
 
   // `plan` without the placeholders of per-partition bloom filters, which joins below added. A
-  // creation side leaves them out, since a copy there would count as a second one, and the original
-  // would get no semi join.
+  // creation side leaves them out. A copy there would count as a second one, and the original would
+  // get no storage filter.
   private def withoutPerPartitionRuntimeFilters(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithPruning(_.containsPattern(PER_PARTITION_RUNTIME_FILTER_SUBQUERY)) {
       case WithPlaceholders(conjuncts, _, child) => withoutPlaceholders(conjuncts, child)
@@ -642,9 +650,9 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     }
   }
 
-  // Whether `plan` already holds a per-partition bloom filter of `key`. It is a placeholder, or the
-  // semi join that an earlier optimizer pass built, as when the recursion of a recursive CTE is
-  // optimized again. Each holds the key as pushdown left it, rewritten through the aliases it
+  // Whether `plan` already holds a placeholder of a per-partition bloom filter of `key`. That can
+  // be one an earlier optimizer pass kept, as when the recursion of a recursive CTE is optimized
+  // again. A placeholder holds the key as pushdown left it, rewritten through the aliases it
   // passed. So the keys are compared by the scan column they come from.
   private def hasPerPartitionRuntimeFilter(plan: LogicalPlan, key: Expression): Boolean = {
     def columnOf(k: Expression, below: LogicalPlan): Option[Expression] =
@@ -654,8 +662,6 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       columnOf(k, below).exists(c => column.exists(_.semanticEquals(c)))
     plan.exists {
       case WithPlaceholders(_, placeholders, child) => placeholders.exists(p => isKey(p.key, child))
-      case join: Join =>
-        PerPartitionRuntimeFilterSubquery.semiJoinKey(join).exists(isKey(_, join.left))
       case _ => false
     }
   }
@@ -801,8 +807,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
                   }
               }
             // Bloom filters of the whole creation side come first. Only a pair of keys that gets
-            // none on either side can get a per-partition one. So a semi join never reads one side
-            // again where a bloom filter reads the other side again.
+            // none on either side can get a per-partition one. So a per-partition bloom filter
+            // never reads one side again where a bloom filter reads the other side again.
             if (!injectOnOneSide(perPartition = false)) {
               injectOnOneSide(perPartition = true)
             }
