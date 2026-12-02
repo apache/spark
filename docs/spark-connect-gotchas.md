@@ -458,14 +458,6 @@ df.withColumn("c", col("c").cast("string")).select(col("c")).collect()
 
 If you cannot change the call sites, set `spark.sql.analyzer.strictDataFrameColumnResolution=false` to opt into the lenient name-based fallback. This is intended as an escape hatch and is not the default.
 
-# Session and Configuration Gotchas
-
-The [common gotchas](#common-gotchas-with-mitigations) come from deferred analysis. The following
-come from the session being a handle to a server rather than a process-local object. In PySpark neither produces an error (the Scala
-builder raises for the second). The
-[Spark Connect Programming Guide](spark-connect-programming-guide.html) describes the intended
-usage of each API.
-
 ## 6. Session reuse across connection strings
 
 In PySpark, `getOrCreate()` returns the process's active session whenever there is one, even when

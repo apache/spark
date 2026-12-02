@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Spark Connect Programming Guide
-displayTitle: Spark Connect Programming Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -97,7 +96,7 @@ Buffers compiler.
 
 ```toml
 [dependencies]
-apache-spark-connect = "4.2"
+apache-spark-connect = "4.3"
 ```
 
 ### Other clients
@@ -138,8 +137,8 @@ one server running across runs, see
 ```
 
 `start-connect-server.sh` accepts the same options as `spark-submit`, including `--master`,
-`--deploy-mode`, `--packages`, `--jars` and `--conf`. On YARN, the server can run in cluster deploy
-mode since Spark 4.2. On Kubernetes, it runs in client deploy mode only.
+`--deploy-mode`, `--packages`, `--jars` and `--conf`. The server can run in cluster deploy mode on
+YARN since Spark 4.2 and on Kubernetes since Spark 4.4.
 
 ```bash
 ./sbin/start-connect-server.sh --master spark://my-cluster:7077
@@ -337,9 +336,10 @@ spark-submit --remote sc://spark-connect.example.com:15002 --conf spark.api.mode
 ```
 
 For a Python file, `--conf spark.api.mode=connect` is required; without it the program starts as a
-Spark Classic application and fails with `MASTER_URL_NOT_SET`. Setting `SPARK_REMOTE` instead of
-`--remote` has the same effect. For a JAR, do not set `spark.api.mode=connect`: for JVM applications
-it starts a local server instead of connecting to the `--remote` server.
+Spark Classic application and fails with `MASTER_URL_NOT_SET`
+([SPARK-60365](https://issues.apache.org/jira/browse/SPARK-60365)). Setting `SPARK_REMOTE` instead
+of `--remote` works without `spark.api.mode`. For a JAR, do not set `spark.api.mode=connect`: for
+JVM applications it starts a local server instead of connecting to the `--remote` server.
 
 ### spark.api.mode
 
@@ -558,7 +558,7 @@ def build_session(app_name):
 Spark Connect analyzes a DataFrame when it is executed, not when it is defined. This changes when
 errors are reported and how temporary views and UDF closures are resolved. See
 [Eager vs Lazy: Spark Connect vs Spark Classic](spark-connect-gotchas.html), including the
-[session and configuration gotchas](spark-connect-gotchas.html#session-and-configuration-gotchas).
+[session gotchas](spark-connect-gotchas.html#6-session-reuse-across-connection-strings).
 
 ## Client and server versions
 
