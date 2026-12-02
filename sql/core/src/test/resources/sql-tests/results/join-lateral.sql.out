@@ -1717,14 +1717,24 @@ struct<id:int,m:map<string,int>,w:int,k:string>
 -- !query
 SELECT * FROM VALUES (1, CAST(NULL AS ARRAY<STRUCT<x: INT, y: STRING>>)),
   (2, ARRAY(NAMED_STRUCT('x', 1, 'y', 'a'), NULL)), (3, ARRAY()) AS t(id, arr)
-  LEFT JOIN LATERAL (SELECT coalesce(x, -1) AS w, 'k' AS k, t.id AS i FROM INLINE(arr))
+  LEFT JOIN LATERAL (SELECT coalesce(x, -1) AS w, 'k' AS k, t.id AS i, y FROM INLINE(arr))
 -- !query schema
-struct<id:int,arr:array<struct<x:int,y:string>>,w:int,k:string,i:int>
+struct<id:int,arr:array<struct<x:int,y:string>>,w:int,k:string,i:int,y:string>
 -- !query output
-1	NULL	NULL	NULL	NULL
-2	[{"x":1,"y":"a"},null]	-1	k	2
-2	[{"x":1,"y":"a"},null]	1	k	2
-3	[]	NULL	NULL	NULL
+1	NULL	NULL	NULL	NULL	NULL
+2	[{"x":1,"y":"a"},null]	-1	k	2	NULL
+2	[{"x":1,"y":"a"},null]	1	k	2	a
+3	[]	NULL	NULL	NULL	NULL
+
+
+-- !query
+SELECT * FROM VALUES (1, ARRAY(NAMED_STRUCT('a', 1, 'b', 'x'))), (2, ARRAY()) AS t(id, arr)
+  LEFT JOIN LATERAL (SELECT 'k' AS k, s.a FROM EXPLODE(arr) u(s))
+-- !query schema
+struct<id:int,arr:array<struct<a:int,b:string>>,k:string,a:int>
+-- !query output
+1	[{"a":1,"b":"x"}]	k	1
+2	[]	NULL	NULL
 
 
 -- !query

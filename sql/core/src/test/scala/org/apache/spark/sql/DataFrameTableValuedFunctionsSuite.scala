@@ -110,6 +110,27 @@ class DataFrameTableValuedFunctionsSuite extends SharedSparkSession {
       Seq(Row(1, "Foo"), Row(2, "foo"), Row(3, null)))
   }
 
+  test("SPARK-60564: an inline turned into a posexplode keeps NULLs on the left rows it adds") {
+    // Without CollapseProject and UpdateAttributeNullability, the Project that extracts the struct
+    // fields stays between the outer Generate and the Project that the position marks, so it must
+    // output the position as nullable.
+    withSQLConf(
+        SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          ("org.apache.spark.sql.catalyst.optimizer.CollapseProject," +
+            "org.apache.spark.sql.catalyst.analysis.UpdateAttributeNullability"),
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      checkAnswer(
+        sql(
+          """SELECT id, x.*
+            |FROM (SELECT id, IF(id % 3 = 0, array(),
+            |  array(named_struct('a', id, 'b', repeat('x', 100)),
+            |    CAST(NULL AS STRUCT<a: BIGINT, b: STRING>))) AS arr FROM range(0, 6)) t
+            |LEFT JOIN LATERAL (SELECT 'x' AS k, a FROM INLINE(arr)) x""".stripMargin),
+        Seq(0L, 3L).map(Row(_, null, null)) ++
+          Seq(1L, 2L, 4L, 5L).flatMap(id => Seq(Row(id, "x", id), Row(id, "x", null))))
+    }
+  }
+
   test("explode_outer") {
     val actual1 = spark.tvf.explode_outer(array(lit(1), lit(2)))
     val expected1 = spark.sql("SELECT * FROM explode_outer(array(1, 2))")

@@ -23,11 +23,12 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Coalesce, Explode, Expression, GeneratedRowMarker, Generator, GetStructField, If, Inline, IsNotNull, JsonTuple, Literal, PosExplode, ScalarSubquery, Stack, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.catalyst.expressions.variant.VariantExplode
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.{DomainJoin, Generate, LocalRelation, LogicalPlan, OneRowRelation, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType, StringType, StructType, VariantType}
 
 class OptimizeOneRowRelationSubquerySuite extends PlanTest {
 
@@ -275,7 +276,9 @@ class OptimizeOneRowRelationSubquerySuite extends PlanTest {
     // unmarked, as before.
     val t5 = LocalRelation($"a".int, $"b".int, $"js".string)
     Seq(
+      t0.generate(Stack(Seq(2, $"a", $"b"))),
       t0.generate(Stack(Seq(2, $"a", $"b"))).select(Coalesce(Seq($"col0", 0)).as("v")),
+      t0.generate(JsonTuple(Seq($"js", Literal("x")))),
       t0.generate(JsonTuple(Seq($"js", Literal("x")))).select(Coalesce(Seq($"c0", "")).as("v"))
     ).foreach { subquery =>
       val optimized = Optimize.execute(t5.lateralJoin(subquery, LeftOuter, None).analyze)
@@ -315,12 +318,73 @@ class OptimizeOneRowRelationSubquerySuite extends PlanTest {
     assert(generate.generator.isInstanceOf[PosExplode])
     val Seq(pos, struct) = generate.generatorOutput
     val fields = project.child.asInstanceOf[Project]
+    // The outer Generate outputs pos as nullable, and so does the Project over it
+    assert(fields.output.find(_.exprId == pos.exprId).get.nullable)
     fields.projectList.last match {
       case Alias(GetStructField(s: Attribute, 0, _), "x") => assert(s.exprId == struct.exprId)
       case o => fail(s"Unexpected expression: $o")
     }
     project.projectList.last match {
       case Alias(If(IsNotNull(m: Attribute), _, Literal(null, _)), "v") =>
+        assert(m.exprId == pos.exprId)
+      case o => fail(s"Unexpected expression: $o")
+    }
+  }
+
+  test("SPARK-60564: the position of variant_explode marks its rows") {
+    // SELECT * FROM t5 LEFT JOIN LATERAL (SELECT 'k' AS k FROM VARIANT_EXPLODE(v))
+    val t5 = LocalRelation($"a".int, AttributeReference("v", VariantType)())
+    val query = t5.lateralJoin(
+      t0.generate(VariantExplode($"v", Literal(false))).select(Literal("k").as("k")),
+      LeftOuter, None)
+    val optimized = Optimize.execute(query.analyze)
+    val generate = optimized.collectFirst { case g: Generate => g }.get
+    assert(generate.outer)
+    assert(generate.generator.isInstanceOf[VariantExplode])
+    optimized.asInstanceOf[Project].projectList.last match {
+      case Alias(If(IsNotNull(m: Attribute), _, Literal(null, _)), "k") =>
+        assert(m.exprId == generate.generatorOutput.head.exprId)
+      case o => fail(s"Unexpected expression: $o")
+    }
+  }
+
+  test("SPARK-60564: an inline marks its rows by a field it declares not nullable") {
+    // SELECT * FROM t5 LEFT JOIN LATERAL (SELECT coalesce(y, '') AS v FROM INLINE(s)), where the
+    // elements of s and their field x can not be NULL
+    val struct = new StructType().add("x", IntegerType, nullable = false).add("y", StringType)
+    val t5 = LocalRelation($"a".int,
+      AttributeReference("s", ArrayType(struct, containsNull = false))())
+    val query = t5.lateralJoin(
+      t0.generate(Inline($"s")).select(Coalesce(Seq($"y", "")).as("v")), LeftOuter, None)
+    val optimized = Optimize.execute(query.analyze)
+    val generate = optimized.collectFirst { case g: Generate => g }.get
+    assert(generate.outer)
+    assert(generate.generator.isInstanceOf[Inline])
+    optimized.asInstanceOf[Project].projectList.last match {
+      case Alias(If(IsNotNull(m: Attribute), _, Literal(null, _)), "v") =>
+        assert(m.exprId == generate.generatorOutput.head.exprId)
+      case o => fail(s"Unexpected expression: $o")
+    }
+  }
+
+  test("SPARK-60564: a struct column the generator declares not nullable does not mark its rows") {
+    // SELECT * FROM t5 LEFT JOIN LATERAL (SELECT 'k' AS k, col.x AS x FROM EXPLODE(s)), where the
+    // elements of s can not be NULL. A marker over the whole struct would keep nested column
+    // pruning from extracting col.x below the Generate, so the position of a posexplode marks the
+    // rows instead.
+    val t5 = LocalRelation($"a".int,
+      AttributeReference("s", ArrayType(new StructType().add("x", IntegerType), false))())
+    val query = t5.lateralJoin(
+      t0.generate(Explode($"s")).select(Literal("k").as("k"), $"col".getField("x").as("x")),
+      LeftOuter, None)
+    val optimized = Optimize.execute(query.analyze)
+    val generate = optimized.collectFirst { case g: Generate => g }.get
+    assert(generate.outer)
+    assert(generate.generator.isInstanceOf[PosExplode])
+    val pos = generate.generatorOutput.head
+    assert(pos.dataType == IntegerType)
+    optimized.asInstanceOf[Project].projectList.find(_.name == "k").get match {
+      case Alias(If(IsNotNull(m: Attribute), _, Literal(null, _)), "k") =>
         assert(m.exprId == pos.exprId)
       case o => fail(s"Unexpected expression: $o")
     }

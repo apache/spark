@@ -1231,17 +1231,20 @@ object OptimizeOneRowRelationSubquery extends Rule[LogicalPlan] {
           } else {
             // The rows the generator returns are marked by a column that is not NULL on them and
             // is NULL on the added row, so that the Generate keeps a generator that whole-stage
-            // codegen and nested column pruning support: a column that a built-in generator,
-            // whose nullability Spark derives, declares not nullable, such as the position of
-            // posexplode and variant_explode or the key of explode over a map. Without one, an
-            // explode becomes a posexplode, and an inline a posexplode whose struct fields a
-            // Project extracts. Other generators, such as UDTFs, whose declared nullability their
-            // code may not keep, are wrapped in GeneratedRowMarker. The marker is referenced as
-            // nullable, as it is NULL on that row.
+            // codegen and nested column pruning support: a column that explode, posexplode,
+            // inline or variant_explode, whose nullability Spark derives, declares not nullable,
+            // such as the position of posexplode and variant_explode or the key of explode over a
+            // map. Its type must have no struct: the marker references the whole column, which
+            // would keep nested column pruning from extracting its fields below the Generate.
+            // Without such a column, an explode becomes a posexplode, and an inline a posexplode
+            // whose struct fields a Project extracts. Other generators, such as UDTFs, whose
+            // declared nullability their code may not keep, are wrapped in GeneratedRowMarker.
+            // The marker is referenced as nullable, as it is NULL on that row.
             val notNullable = newGenerator match {
               case _: Explode | _: PosExplode | _: Inline | _: VariantExplode =>
                 g.generatorOutput.zip(newGenerator.elementSchema).collectFirst {
-                  case (a, field) if !field.nullable => a
+                  case (a, field) if !field.nullable &&
+                      !field.dataType.existsRecursively(_.isInstanceOf[StructType]) => a
                 }
               case _ => None
             }
@@ -1261,7 +1264,8 @@ object OptimizeOneRowRelationSubquery extends Rule[LogicalPlan] {
                 val fields = g.generatorOutput.zipWithIndex.map { case (a, ordinal) =>
                   Alias(GetStructField(struct, ordinal), a.name)(a.exprId, a.qualifier)
                 }
-                (Project(left.output ++ (pos +: fields), generate), pos)
+                // The outer Generate outputs pos as nullable, so the Project must too
+                (Project(left.output ++ (pos.withNullability(true) +: fields), generate), pos)
               case _ =>
                 val m = AttributeReference(GeneratedRowMarker.columnName, BooleanType)()
                 val generate = g.copy(generator = GeneratedRowMarker(newGenerator), outer = true,

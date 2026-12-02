@@ -2769,14 +2769,30 @@ Project [id#x, m#x, w#x, k#x]
 -- !query
 SELECT * FROM VALUES (1, CAST(NULL AS ARRAY<STRUCT<x: INT, y: STRING>>)),
   (2, ARRAY(NAMED_STRUCT('x', 1, 'y', 'a'), NULL)), (3, ARRAY()) AS t(id, arr)
-  LEFT JOIN LATERAL (SELECT coalesce(x, -1) AS w, 'k' AS k, t.id AS i FROM INLINE(arr))
+  LEFT JOIN LATERAL (SELECT coalesce(x, -1) AS w, 'k' AS k, t.id AS i, y FROM INLINE(arr))
 -- !query analysis
-Project [id#x, arr#x, w#x, k#x, i#x]
+Project [id#x, arr#x, w#x, k#x, i#x, y#x]
 +- LateralJoin lateral-subquery#x [id#x && arr#x], LeftOuter
    :  +- SubqueryAlias __auto_generated_subquery_name
-   :     +- Project [coalesce(x#x, -1) AS w#x, k AS k#x, outer(id#x) AS i#x]
+   :     +- Project [coalesce(x#x, -1) AS w#x, k AS k#x, outer(id#x) AS i#x, y#x]
    :        +- Generate inline(outer(arr#x)), false, [x#x, y#x]
    :           +- OneRowRelation
+   +- SubqueryAlias t
+      +- LocalRelation [id#x, arr#x]
+
+
+-- !query
+SELECT * FROM VALUES (1, ARRAY(NAMED_STRUCT('a', 1, 'b', 'x'))), (2, ARRAY()) AS t(id, arr)
+  LEFT JOIN LATERAL (SELECT 'k' AS k, s.a FROM EXPLODE(arr) u(s))
+-- !query analysis
+Project [id#x, arr#x, k#x, a#x]
++- LateralJoin lateral-subquery#x [arr#x], LeftOuter
+   :  +- SubqueryAlias __auto_generated_subquery_name
+   :     +- Project [k AS k#x, s#x.a AS a#x]
+   :        +- SubqueryAlias u
+   :           +- Project [col#x AS s#x]
+   :              +- Generate explode(outer(arr#x)), false, [col#x]
+   :                 +- OneRowRelation
    +- SubqueryAlias t
       +- LocalRelation [id#x, arr#x]
 
