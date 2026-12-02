@@ -63,6 +63,7 @@ from pyspark.sql.dataframe import (
 from pyspark.sql.dataframe import (
     _validate_approx_quantile_probabilities,
     _validate_approx_quantile_relative_error,
+    _validate_random_split_weights,
 )
 from pyspark.sql.functions import builtin as F
 from pyspark.sql.merge import MergeIntoWriter
@@ -747,16 +748,11 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
     def randomSplit(
         self, weights: List[float], seed: Optional[int] = None
     ) -> List[ParentDataFrame]:
-        for w in weights:
-            if w < 0.0:
-                raise PySparkValueError(
-                    errorClass="VALUE_NOT_POSITIVE",
-                    messageParameters={"arg_name": "weights", "arg_value": str(w)},
-                )
+        weights = _validate_random_split_weights(weights)
         seed = seed if seed is not None else random.randint(0, sys.maxsize)
-        df_array = self._jdf.randomSplit(
-            _to_list(self.sparkSession._sc, cast(List["ColumnOrName"], weights)), int(seed)
-        )
+        sc = self.sparkSession._sc
+        assert sc._jvm is not None
+        df_array = self._jdf.randomSplit(sc._jvm.PythonUtils.toList(weights), int(seed))
         return [DataFrame(df, self.sparkSession) for df in df_array]
 
     @property
@@ -909,7 +905,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
             an asof tolerance within this range; must be compatible
             with the merge index.
         allowExactMatches : bool, optional
-            default ``True``.
+            default ``True``. If ``False``, a right row with an equal key is not matched.
+            The ``tolerance`` bound stays inclusive.
         direction : str, optional
             default ``backward``. Must be one of: ``backward``, ``forward``, and ``nearest``.
 
@@ -951,6 +948,14 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         ... ).select(left.a, 'left_val', 'right_val').sort("a").collect()
         [Row(a=1, left_val='a', right_val=1),
          Row(a=5, left_val='b', right_val=6)]
+
+        A batch join on column names returns each of these columns once, first, as in SQL
+        ``ASOF JOIN ... USING``. A join with a streaming side keeps the column of both sides.
+
+        >>> left_k = spark.createDataFrame([(1, "x"), (5, "y")], ["a", "k"])
+        >>> right_k = spark.createDataFrame([(1, "x", 1), (3, "y", 2)], ["a", "k", "v"])
+        >>> left_k._joinAsOf(right_k, leftAsOfColumn="a", rightAsOfColumn="a", on="k").columns
+        ['k', 'a', 'a', 'v']
         """
         if isinstance(leftAsOfColumn, str):
             leftAsOfColumn = self[leftAsOfColumn]
