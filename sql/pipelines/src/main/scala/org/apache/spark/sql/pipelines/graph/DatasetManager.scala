@@ -37,7 +37,7 @@ import org.apache.spark.sql.connector.catalog.{
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
-import org.apache.spark.sql.execution.command.CreateViewCommand
+import org.apache.spark.sql.execution.command.{CreateViewCommand, ViewHelper}
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.{
   PipelinesCatalogUtils,
@@ -267,13 +267,16 @@ object DatasetManager extends Logging {
       properties = view.properties,
       originalText = view.sqlText,
       plan = flow.df.logicalPlan,
-      allowExisting = true,
+      // Without allowExisting = false, CreateViewCommand treats an existing view as IF NOT EXISTS
+      // and never reaches its replace branch.
+      allowExisting = false,
       replace = true,
       isAnalyzed = true
     )
 
     val queryContext = flow.queryContext
 
+    logInfo(log"Creating or replacing persisted view ${MDC(LogKeys.TABLE_NAME, view.identifier)}.")
     val catalogManager = spark.sessionState.catalogManager
     val currentCatalogName = catalogManager.currentCatalog.name()
     val currentNamespace = catalogManager.currentNamespace
@@ -282,6 +285,12 @@ object DatasetManager extends Logging {
       // directed to the right catalog/database.
       queryContext.currentCatalog.foreach(catalogManager.setCurrentCatalog)
       queryContext.currentDatabase.map(d => Array(d)).foreach(catalogManager.setCurrentNamespace)
+      // CreateViewCommand drops an existing view before it builds the new catalog entry, so a
+      // definition rejected at that point (for example duplicate column names) would delete the
+      // view. Build the entry first so that such a definition fails the flow and keeps the view.
+      ViewHelper.prepareTable(
+        spark, command.name, command.originalText, command.plan, command.userSpecifiedColumns,
+        command.properties, command.viewSchemaMode, command.comment, command.collation)
       command.run(spark)
     } finally {
       catalogManager.setCurrentCatalog(currentCatalogName)

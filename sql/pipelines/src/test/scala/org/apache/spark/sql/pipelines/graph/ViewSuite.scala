@@ -18,6 +18,7 @@ package org.apache.spark.sql.pipelines.graph
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.pipelines.common.FlowStatus
 import org.apache.spark.sql.pipelines.logging.EventLevel
 import org.apache.spark.sql.pipelines.utils.ExecutionTest
@@ -352,6 +353,94 @@ class ViewSuite extends ExecutionTest with SharedSparkSession {
       Seq(1L, 2L, 3L).toDF()
     )
 
+  }
+
+  test("SPARK-62585: a later run replaces an existing persisted view with its new definition") {
+    val session = spark
+    import session.implicits._
+
+    val viewIdentifier = fullyQualifiedIdentifier("v_ok")
+    val mvSql = "CREATE MATERIALIZED VIEW mv_ok AS SELECT id FROM range(3);"
+    val changedViewQuery = "SELECT id, id * 2 AS doubled FROM mv_ok"
+
+    runPipeline(s"$mvSql\nCREATE VIEW v_ok AS SELECT id FROM mv_ok;")
+    checkAnswer(spark.table(viewIdentifier.quotedString), Seq(0L, 1L, 2L).toDF())
+
+    // The second run changes the definition; the third run re-applies the same definition to
+    // check that replacing a view with an identical one keeps working.
+    for (_ <- 1 to 2) {
+      val updateContext = runPipeline(s"$mvSql\nCREATE VIEW v_ok AS $changedViewQuery;")
+      assertNoFlowProgressEvent(updateContext.eventBuffer, viewIdentifier, FlowStatus.FAILED)
+      assert(
+        spark.sessionState.catalog.getTableMetadata(viewIdentifier).viewText
+          .contains(changedViewQuery))
+      checkAnswer(
+        spark.table(viewIdentifier.quotedString),
+        Seq((0L, 0L), (1L, 2L), (2L, 4L)).toDF("id", "doubled"))
+    }
+  }
+
+  test("SPARK-62585: a persisted view whose name belongs to an existing table fails") {
+    val session = spark
+    import session.implicits._
+
+    val viewIdentifier = fullyQualifiedIdentifier("v_ok")
+    spark.sql(s"CREATE TABLE ${viewIdentifier.quotedString} AS SELECT 'kept' AS s")
+
+    // Only the view flow is checked: that a failed view flow should also fail the run is
+    // SPARK-62584 (persisted view flow failures should also fail the run).
+    val updateContext = runPipeline(
+      """CREATE MATERIALIZED VIEW mv_ok AS SELECT id FROM range(3);
+        |CREATE VIEW v_ok AS SELECT id FROM mv_ok;""".stripMargin)
+
+    assertFlowProgressEvent(
+      updateContext.eventBuffer,
+      viewIdentifier,
+      expectedFlowStatus = FlowStatus.FAILED,
+      expectedEventLevel = EventLevel.ERROR,
+      errorChecker = {
+        case e: AnalysisException =>
+          e.getCondition == "EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE" &&
+            e.getMessage.contains(viewIdentifier.table)
+        case _ => false
+      }
+    )
+    assert(spark.sessionState.catalog.getTableMetadata(viewIdentifier).tableType ==
+      CatalogTableType.MANAGED)
+    checkAnswer(spark.table(viewIdentifier.quotedString), Seq("kept").toDF("s"))
+  }
+
+  test("SPARK-62585: a view definition that fails validation keeps the existing view") {
+    val session = spark
+    import session.implicits._
+
+    val viewIdentifier = fullyQualifiedIdentifier("v_ok")
+    val mvSql = "CREATE MATERIALIZED VIEW mv_ok AS SELECT id FROM range(3);"
+    runPipeline(s"$mvSql\nCREATE VIEW v_ok AS SELECT id FROM mv_ok;")
+
+    // Duplicate column names are rejected while the view's catalog entry is built. That must
+    // happen before the existing view is dropped, or a bad definition deletes the view.
+    val updateContext = runPipeline(s"$mvSql\nCREATE VIEW v_ok AS SELECT id, id FROM mv_ok;")
+    assertFlowProgressEvent(
+      updateContext.eventBuffer,
+      viewIdentifier,
+      expectedFlowStatus = FlowStatus.FAILED,
+      expectedEventLevel = EventLevel.ERROR,
+      errorChecker = {
+        case e: AnalysisException => e.getCondition == "COLUMN_ALREADY_EXISTS"
+        case _ => false
+      }
+    )
+    checkAnswer(spark.table(viewIdentifier.quotedString), Seq(0L, 1L, 2L).toDF())
+  }
+
+  /** Runs a pipeline defined by the given SQL to completion and returns its update context. */
+  private def runPipeline(sqlText: String): TestPipelineUpdateContext = {
+    val updateContext = TestPipelineUpdateContext(
+      spark, unresolvedDataflowGraphFromSql(sqlText = sqlText), storageRoot)
+    updateContext.pipelineExecution.startPipeline()
+    updateContext.pipelineExecution.awaitCompletion()
+    updateContext
   }
 
   private def verifyPersistedViewMetadata(
