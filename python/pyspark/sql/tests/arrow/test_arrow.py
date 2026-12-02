@@ -1565,6 +1565,23 @@ class ArrowTestsMixin:
 
         self.assertTrue(df.toArrow().equals(pa.table([])))
 
+    def test_arrow_c_stream_timestamp(self):
+        expected = datetime.datetime(2026, 7, 1, 12, tzinfo=datetime.timezone.utc)
+        for timezone in ("UTC", "America/Los_Angeles"):
+            with (
+                self.subTest(timezone=timezone),
+                self.sql_conf(
+                    {
+                        "spark.sql.session.timeZone": timezone,
+                        "spark.sql.timestampType": "TIMESTAMP_LTZ",
+                    }
+                ),
+            ):
+                df = self.spark.sql("SELECT TIMESTAMP '2026-07-01 12:00:00 UTC' AS ts")
+                column = pa.table(df)["ts"]
+                self.assertEqual(column.type, pa.timestamp("us", tz=timezone))
+                self.assertEqual(column[0].as_py(), expected)
+
     def test_toPandas_empty_rows(self):
         for arrow_enabled in [True, False]:
             with self.subTest(arrow_enabled=arrow_enabled):
