@@ -5595,14 +5595,14 @@ private[spark] object DAGScheduler {
 private[spark] case class CancelledJobInfo(jobId: Int, properties: Properties)
 
 /**
- * Thrown for unsupported pipelined-shuffle idioms: fan-out, repeated consumption, a map-stage
+ * Signals unsupported pipelined-shuffle idioms: fan-out, repeated consumption, a map-stage
  * job with pipelined ancestry, a barrier / indeterminate / checksum-retry / push-merge producer,
  * a reliable checkpoint in a member's chain, cache/persist/localCheckpoint in a consumer's
  * within-stage chain, or a non-default resource profile on a member.
- * `handleJobSubmitted` matches on this
- * TYPE to distinguish an up-front idiom rejection from an ordinary stage-creation failure, not on
- * the error-condition string, so renaming the condition does not change the routing. Carries the
- * `PIPELINED_SHUFFLE_UNSUPPORTED` error class.
+ * Result-job submission catches this type to distinguish up-front rejections from ordinary
+ * stage-creation failures; map-stage submission reports it directly to the job listener.
+ * Result-job routing depends on the type rather than the error-condition string. Carries the
+ * `PIPELINED_SHUFFLE_UNSUPPORTED` error condition.
  */
 private[scheduler] class PipelinedShuffleUnsupportedException(reason: String)
   extends SparkException(
