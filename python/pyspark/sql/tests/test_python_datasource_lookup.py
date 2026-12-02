@@ -606,10 +606,9 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         # The example of `DataSourceLookupReader.lookup` gives each column its type, so a
         # request without a match returns no row instead of failing the schema check.
         client = self.client(DocExampleLookupReader({1: [(1, "one")]}), read_schema=USER_SCHEMA)
-        batches, status = client.lookup((7,), (8,))
+        batches = client.lookup((7,), (8,))
         self.assertEqual(self.rows(batches), [])
-        self.assertEqual(status, client.protocol.STATUS_COMPLETE)
-        batches, _ = client.lookup((7,), (1,))
+        batches = client.lookup((7,), (1,))
         self.assertEqual(self.rows(batches), [{"ordinal": 1, "user_id": 1, "name": "one"}])
 
     @staticmethod
@@ -630,17 +629,16 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
 
     def test_record_batch_form_gives_the_rows_of_the_tuple_form(self):
         parameters = [(2,), (None,), (3,), (7,)]
-        tuple_rows = self.rows(self.client(EchoLookupReader()).lookup(*parameters)[0])
+        tuple_rows = self.rows(self.client(EchoLookupReader()).lookup(*parameters))
         # A maximum batch size below the size of the reader's batch, which the worker does not
         # apply to the RecordBatch form.
         client = self.client(BatchLookupReader(self.echo_batches), max_arrow_batch_size=2)
-        batches, status = client.lookup(*parameters)
+        batches = client.lookup(*parameters)
         self.assertIn("lookup [(2,), (None,), (3,), (7,)]", events)
         self.assertEqual(sorted(self.rows(batches), key=str), sorted(tuple_rows, key=str))
         # The ordinals are cast to int32, and the batch keeps its size.
         self.assertEqual([batch.num_rows for batch in batches], [4])
         self.assertEqual(batches[0].schema.field("ordinal").type, pa.int32())
-        self.assertEqual(status, client.protocol.STATUS_COMPLETE)
         self.assertEqual(client.close(), 0)
 
     def test_record_batch_form_ordinals(self):
@@ -661,7 +659,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         ]:
             with self.subTest(ordinals=ordinals):
                 client = self.client(BatchLookupReader(lambda p, o=ordinals: iter([batch(o)])))
-                batches, _ = client.lookup((1,), (2,))
+                batches = client.lookup((1,), (2,))
                 self.assertEqual([row["ordinal"] for row in self.rows(batches)], expected)
 
         # The ordinals that the tuple form rejects: a null, a bool or a float.
@@ -723,12 +721,11 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
             names=["o", "id", "name"],
         )
         client = self.client(BatchLookupReader(lambda p: iter([empty, empty])))
-        batches, status = client.lookup((1,))
+        batches = client.lookup((1,))
         self.assertEqual([batch.num_rows for batch in batches], [0, 0])
-        self.assertEqual(status, client.protocol.STATUS_COMPLETE)
         # No result at all is an empty response in either form.
         client = self.client(BatchLookupReader(lambda p: iter([])))
-        batches, status = client.lookup((1,))
+        batches = client.lookup((1,))
         self.assertEqual(batches, [])
 
     def test_record_batch_form_timestamps(self):
@@ -758,7 +755,7 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         results = []
         for make_results in (tuples, batches):
             client = self.client(BatchLookupReader(make_results), read_schema=read_schema)
-            response, _ = client.lookup((1,), (2,))
+            response = client.lookup((1,), (2,))
             results.append(self.rows(response))
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[1][0]["ts"], instant)

@@ -914,7 +914,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       var rows: Seq[(Int, Long, Int)] = Nil
       withLookup(options :+ ("matches" -> "3"): _*)() { (factory, _) =>
         rows = inTask() { _ =>
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           try {
             readAll(reader.lookupBatch(parameterRows(Seq(7L, -1L, 9L)))).map { r =>
               (r.ordinal, r.id, r.matchIndex)
@@ -943,7 +943,7 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
           SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") { (factory, _) =>
         val (before, during, after) = inTask() { _ =>
           val before = ArrowUtils.rootAllocator.getAllocatedMemory
-          val reader = factory.createReader()
+          val reader = joinReader(factory)
           readAll(reader.lookupBatch(parameterRows(Seq(1L, 2L))))
           val cursor = reader.lookupBatch(parameterRows(Seq(3L)))
           cursor.next()
