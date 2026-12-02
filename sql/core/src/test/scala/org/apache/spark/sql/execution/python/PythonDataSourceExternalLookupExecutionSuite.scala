@@ -761,15 +761,17 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
   }
 
   test("a semi join reads no further than its answer, in the RecordBatch form") {
-    // Each key matches 5000 rows, in batches of 10, and the first match decides a stream row.
-    withLookupSource()("recordBatches" -> "true", "repeat" -> "5000") { (lookup, markerDir) =>
+    // Each key matches `earlyStopMatches` rows, in RecordBatches of one row, and the first match
+    // decides a stream row.
+    withLookupSource()("recordBatches" -> "true", "batchRows" -> "1",
+        "repeat" -> earlyStopMatches.toString) { (lookup, markerDir) =>
       val stream = idStream(Some(1L))
       checkStream(stream.join(lookup, stream("sid") === lookup("id"), "left_semi"),
         Seq(Row(1L)))
       val yielded = events(markerDir).collect {
         case event if event.startsWith("finally ") => event.stripPrefix("finally ").toInt
       }
-      assert(yielded.length === 1 && yielded.head < 5000, yielded)
+      assert(yielded.length === 1 && yielded.head < earlyStopMatches, yielded)
       assert(events(markerDir).last === "close")
     }
   }
