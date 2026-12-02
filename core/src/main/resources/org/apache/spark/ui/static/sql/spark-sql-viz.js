@@ -605,17 +605,39 @@ function downloadPlanBlob(b, ext) {
   link.click();
 }
 
-document.getElementById("plan-viz-download-btn").addEventListener("click", async function () {
+/*
+ * Build the CSS for the exported SVG from the stylesheets the live page already loaded,
+ * rather than issuing a fresh fetch for a single known file. This is needed for two
+ * reasons:
+ *  - A reverse proxy in front of the Spark UI (e.g. YARN's ResourceManager application
+ *    proxy) can mishandle an ad hoc fetch even though the browser's own <link> load
+ *    succeeded, embedding unrelated page content into the exported SVG's <style> tag
+ *    instead of real CSS.
+ *  - Detailed-mode node labels and the details panel render metrics as Bootstrap
+ *    `table`/`table-bordered` markup (see buildMetricsTable), so bootstrap.min.css is
+ *    needed alongside spark-sql-viz.css for the exported file to look like the live page.
+ */
+function getPlanVizStylesheetText() {
+  var cssText = "";
+  for (const sheet of document.styleSheets) {
+    try {
+      if (!sheet.cssRules) continue;
+    } catch (e) {
+      continue; // Cross-origin stylesheets throw when their rules are accessed; skip them.
+    }
+    for (const rule of sheet.cssRules) {
+      cssText += rule.cssText + "\n";
+    }
+  }
+  return cssText;
+}
+
+document.getElementById("plan-viz-download-btn").addEventListener("click", function () {
   const format = document.getElementById("plan-viz-format-select").value;
   let blob;
   if (format === "svg") {
     const svg = planVizContainer().select("svg").node().cloneNode(true);
-    let css = "";
-    try {
-      css = await fetch(uiRoot + "/static/sql/spark-sql-viz.css").then((resp) => resp.text());
-    } catch (e) {
-      console.error("Failed to fetch CSS for SVG download", e);
-    }
+    const css = getPlanVizStylesheetText();
     d3.select(svg).insert("style", ":first-child").text(css);
     // Reset any pan/zoom transform on the cloned SVG so the exported file
     // shows the natural plan, independent of the user's current view state.

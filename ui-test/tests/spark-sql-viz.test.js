@@ -33,8 +33,11 @@ const vizPath = join(
 const src = readFileSync(vizPath, 'utf8');
 
 document.body.innerHTML = '<button id="plan-viz-download-btn"></button>';
-const { buildMetricsTable, filterMetricRows, postprocessForAdditionalMetrics } = new Function(
-  src + '\nreturn { buildMetricsTable, filterMetricRows, postprocessForAdditionalMetrics };')();
+const {
+  buildMetricsTable, filterMetricRows, postprocessForAdditionalMetrics, getPlanVizStylesheetText
+} = new Function(src + `\nreturn {
+  buildMetricsTable, filterMetricRows, postprocessForAdditionalMetrics, getPlanVizStylesheetText
+};`)();
 
 // A size metric renders a nested Total/Min/Med/Max stat sub-table inside its value cell.
 const SIZE_VALUE =
@@ -98,3 +101,57 @@ test('postprocessForAdditionalMetrics does not stack click handlers across rende
   expect(setItem.mock.calls).toEqual([['stageId-and-taskId-checked', false]]);
   setItem.mockRestore();
 });
+
+// getPlanVizStylesheetText backs the SVG download: it must read the CSS the live page
+// already loaded instead of issuing a fresh fetch, which a reverse proxy in front of the
+// Spark UI (e.g. YARN's ResourceManager application proxy) can mishandle. It must also
+// pull in every loaded stylesheet (not just spark-sql-viz.css) since detailed-mode node
+// labels and the details panel use Bootstrap's `table`/`table-bordered` classes.
+function withStyleSheets(sheets, fn) {
+  const original = Object.getOwnPropertyDescriptor(Document.prototype, 'styleSheets');
+  Object.defineProperty(document, 'styleSheets', { value: sheets, configurable: true });
+  try {
+    fn();
+  } finally {
+    if (original) {
+      Object.defineProperty(document, 'styleSheets', original);
+    } else {
+      delete document.styleSheets;
+    }
+  }
+}
+
+test('getPlanVizStylesheetText returns "" when there are no stylesheets', function () {
+  withStyleSheets([], function () {
+    expect(getPlanVizStylesheetText()).toBe('');
+  });
+});
+
+test('getPlanVizStylesheetText concatenates cssText across all loaded stylesheets',
+  function () {
+    const sparkSqlVizSheet = {
+      cssRules: [{ cssText: '.node rect { fill: #cfe8fa; }' }]
+    };
+    const bootstrapSheet = {
+      cssRules: [{ cssText: '.table-bordered td { border: 1px solid #dee2e6; }' }]
+    };
+
+    withStyleSheets([sparkSqlVizSheet, bootstrapSheet], function () {
+      expect(getPlanVizStylesheetText()).toBe(
+        '.node rect { fill: #cfe8fa; }\n.table-bordered td { border: 1px solid #dee2e6; }\n');
+    });
+  });
+
+test('getPlanVizStylesheetText skips a cross-origin stylesheet instead of throwing',
+  function () {
+    const blockedSheet = {
+      get cssRules() { throw new DOMException('blocked', 'SecurityError'); }
+    };
+    const accessibleSheet = {
+      cssRules: [{ cssText: '.cluster rect { fill: #f5f5f5; }' }]
+    };
+
+    withStyleSheets([blockedSheet, accessibleSheet], function () {
+      expect(getPlanVizStylesheetText()).toBe('.cluster rect { fill: #f5f5f5; }\n');
+    });
+  });
