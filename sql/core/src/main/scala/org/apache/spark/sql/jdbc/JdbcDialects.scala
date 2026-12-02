@@ -477,6 +477,7 @@ abstract class JdbcDialect extends Serializable with Logging {
       }
       def isSessionZoned(t: DataType): Boolean =
         t == TimestampType || t.isInstanceOf[TimestampLTZNanosType]
+      // TODO: casts between TIMESTAMP and TIME are zone-dependent too, but are still pushed.
       def isWallClock(t: DataType): Boolean = t match {
         case _: StringType | DateType | TimestampNTZType | _: TimestampNTZNanosType => true
         case _ => false

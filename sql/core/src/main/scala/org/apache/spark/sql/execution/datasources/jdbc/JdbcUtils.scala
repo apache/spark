@@ -1346,7 +1346,7 @@ object JdbcUtils extends Logging with SQLConfHelper {
   }
 
   // Whether pushed TIMESTAMP literals use the legacy session-zone text. Inside
-  // `withTimestampPushdown`, the value of the options passed there instead of the conf.
+  // `withTimestampPushdown`, it comes from the options passed there instead of the conf.
   private[sql] def legacySessionZoneTimestampLiteral: Boolean =
     scopedTimestampPushdown.get.map(_.legacySessionZoneLiteral)
       .getOrElse(conf.legacyJdbcSessionZoneTimestampLiteral)
