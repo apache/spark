@@ -311,6 +311,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
   def disableBucketedScan: Boolean
+  // The output attributes whose values the scan normalizes, see [[CharVarcharReadNormalization]].
+  def normalizedAttributeIds: Set[ExprId] = Set.empty
   // Bucket ids for bucket pruning.
   def optionalBucketSet: Option[BitSet]
   // Number of coalesced buckets.
@@ -485,8 +487,10 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
       val bucketColumns = spec.bucketColumnNames.flatMap(n => toAttribute(n))
       val numPartitions = optionalNumCoalescedBuckets.getOrElse(spec.numBuckets)
       val partitioning = HashPartitioning(bucketColumns, numPartitions)
-      val sortColumns =
-        spec.sortColumnNames.map(x => toAttribute(x)).takeWhile(x => x.isDefined).map(_.get)
+      // A normalized sort column is ordered by its stored values, not by the padded ones.
+      val normalizedIds = normalizedAttributeIds
+      val sortColumns = spec.sortColumnNames.map(x => toAttribute(x))
+        .takeWhile(x => x.isDefined && !normalizedIds.contains(x.get.exprId)).map(_.get)
       val shouldCalculateSortOrder =
         conf.getConf(SQLConf.LEGACY_BUCKETED_TABLE_SCAN_OUTPUT_ORDERING) &&
           sortColumns.nonEmpty
@@ -760,6 +764,9 @@ case class FileSourceScanExec(
     // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
     val normalization: Option[CharVarcharReadNormalization] = None)
   extends FileSourceScanLike {
+
+  override def normalizedAttributeIds: Set[ExprId] =
+    normalization.toSeq.flatMap(_.columns.map(column => output(column.ordinal).exprId)).toSet
 
   // Note that some vals referring the file-based relation are lazy intentionally
   // so that this plan can be canonicalized on executor side too. See SPARK-23731.

@@ -23,7 +23,8 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.sql.catalyst.analysis.ApplyCharTypePaddingHelper
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Expression, NamedExpression, OuterReference, SubExprUtils, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan, OverwriteByExpression, Project, ReplaceData, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{CacheTable, Command, DeleteFromTable, LogicalPlan,
+  OverwriteByExpression, Project, ReplaceData, UncacheTable, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils}
@@ -72,10 +73,15 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       // A DELETE that is not rewritten as a row-level operation does not read its table, so the
       // table is not padded, and the condition gets the padding instead, see padDeleteConditions.
       // A query without commands reads its file sources through the scan, which normalizes the
-      // values it returns. A command keeps the projection, as its write and DML rules expect
-      // relations without raw types.
+      // values it returns. A write command keeps the projection, as its write and DML rules expect
+      // relations without raw types. CACHE and UNCACHE TABLE read like a query, so that their
+      // cache entries match the scans of the queries.
       val scanOwned = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED) &&
-        !plan.containsPattern(COMMAND)
+        !plan.exists {
+          case _: CacheTable | _: UncacheTable => false
+          case _: Command => true
+          case _ => false
+        }
       val newPlan = plan.transformUpWithNewOutput({
         case r: LogicalRelation if scanOwned && r.relation.isInstanceOf[HadoopFsRelation] &&
             CharVarcharReadNormalization.fromOutput(

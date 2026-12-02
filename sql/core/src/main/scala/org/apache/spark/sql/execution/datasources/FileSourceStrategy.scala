@@ -341,7 +341,12 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       // Offered conjuncts become `storageFilters` on the scan and stay in the post-scan Filter too.
       // This runs here because eligibility depends on the data columns the reader reads.
       val readerDataColumns = readDataColumns ++ generatedMetadataColumns
-      val storageFilters = storageFiltersFor(
+      // A scan that normalizes its values returns rows, and the storage filters need a batch read.
+      val normalizesValues = l.charVarcharReadMode.exists { mode =>
+        CharVarcharReadNormalization.fromScanOutput(mode,
+          readerDataColumns ++ partitionColumns ++ constantMetadataColumns, l.output).isDefined
+      }
+      val storageFilters = if (normalizesValues) Nil else storageFiltersFor(
         normalizedFilters, fsRelation, readDataColumns, readerDataColumns.toStructType)
       // The column the reader marks the rows it checked in, see
       // `FileFormat.buildReaderWithStorageFilters`. `storageFiltersFor` offers filters only to a

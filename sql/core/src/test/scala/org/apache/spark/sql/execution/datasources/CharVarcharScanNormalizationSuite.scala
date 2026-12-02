@@ -22,6 +22,7 @@ import java.io.File
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -183,6 +184,70 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         checkAnswer(df, Row("bc   "))
         // The metadata-only rule would replace the scan with the partition metadata.
         scanOf(df)
+      }
+    }
+  }
+
+  test("CACHE TABLE and UNCACHE TABLE share the scan shape of the queries") {
+    withRawTable {
+      withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        sql("CACHE TABLE t")
+        val df = sql("SELECT c FROM t")
+        assert(df.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation]))
+        sql("UNCACHE TABLE t")
+        assert(!spark.catalog.isCached("t"))
+        spark.catalog.cacheTable("t")
+        sql("UNCACHE TABLE t")
+        assert(!spark.catalog.isCached("t"))
+      }
+    }
+  }
+
+  test("a normalizing scan is not offered storage filters") {
+    // Storage filters are the runtime bloom filters of a join, so the scan of the application
+    // side of a join gets one on its join key, as in ParquetStorageFilterSuite.
+    withTable("big", "small") {
+      sql("CREATE TABLE big (k INT, c CHAR(5)) USING parquet")
+      sql("INSERT INTO big SELECT id, CAST(id AS STRING) FROM range(600)")
+      sql("CREATE TABLE small (k INT, v INT) USING parquet")
+      sql("INSERT INTO small SELECT id, id FROM range(30)")
+      val query = "SELECT big.k, big.c FROM big JOIN small ON big.k = small.k WHERE small.v = 5"
+      withSQLConf(
+          SQLConf.PARQUET_STORAGE_FILTER_PUSHDOWN_ENABLED.key -> "true",
+          SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1000",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "200",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        def bigScan(df: DataFrame): FileSourceScanExec = df.queryExecution.sparkPlan
+          .collect { case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "big") => s }
+          .head
+        // Control: without the normalization the application-side scan gets the bloom.
+        withSQLConf(scanOff) {
+          assert(bigScan(sql(query)).storageFilters.nonEmpty)
+        }
+        withSQLConf(scanOn) {
+          assert(bigScan(sql(query)).storageFilters.isEmpty)
+        }
+      }
+    }
+  }
+
+  test("a normalized sort column is not reported as the output ordering of a bucketed scan") {
+    withSQLConf(SQLConf.LEGACY_BUCKETED_TABLE_SCAN_OUTPUT_ORDERING.key -> "true") {
+      withTable("o") {
+        sql("CREATE TABLE o (k INT, c CHAR(5)) USING parquet CLUSTERED BY (k) SORTED BY (c) " +
+          "INTO 1 BUCKETS")
+        // One write task, so one file per bucket: the bucketed scan reports an output ordering.
+        sql("INSERT INTO o SELECT /*+ REPARTITION(1) */ * " +
+          "FROM VALUES (1, 'ab'), (2, 'a') AS v(k, c)")
+        val query = "SELECT k, c FROM o"
+        // Control: the same scan without the normalization reports the sort order.
+        withSQLConf(scanOff) {
+          assert(scanOf(sql(query)).outputOrdering.nonEmpty)
+        }
+        withSQLConf(scanOn) {
+          assert(scanOf(sql(query)).outputOrdering.isEmpty)
+        }
       }
     }
   }
