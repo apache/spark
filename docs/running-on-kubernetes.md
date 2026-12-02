@@ -710,20 +710,72 @@ the cluster.
 
 When there exists a log collection system, you can expose it at Spark Driver `Executors` tab UI. For example,
 
+{% raw %}
 ```
-spark.ui.custom.driver.log.url='https://log-server/driverLog?appId={{APP_ID}}&namespace={{KUBERNETES_NAMESPACE}}&podName={{KUBERNETES_POD_NAME}}'
-spark.ui.custom.executor.log.url='https://log-server/executorLog?appId={{APP_ID}}&execId={{EXECUTOR_ID}}'
+spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}'
 ```
 
-You can add additional custom variables to these url templates, populated with the values of existing driver and executor environment variables like
+You can add additional custom variables to this url template, populated with the values of existing executor environment variables like
 
 ```
-spark.driverEnv.SPARK_DRIVER_ATTRIBUTE_YOUR_VAR='$(EXISTING_DRIVER_ENV_VAR)'
 spark.executorEnv.SPARK_EXECUTOR_ATTRIBUTE_YOUR_VAR='$(EXISTING_EXECUTOR_ENV_VAR)'
-
-spark.ui.custom.driver.log.url='https://log-server/driverLog?appId={{APP_ID}}&podName={{KUBRNETES_POD_NAME}}&your_var={{YOUR_VAR}}'
-spark.ui.custom.executor.log.url='https://log-server/executorLog?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'
+spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'
 ```
+
+The driver log link works the same way with `spark.ui.custom.driver.log.url`. For example,
+
+```
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver'
+```
+
+Each driver environment variable `SPARK_DRIVER_ATTRIBUTE_<NAME>` provides the attribute for the pattern `{{<NAME>}}`, for example
+
+```
+spark.kubernetes.driverEnv.SPARK_DRIVER_ATTRIBUTE_YOUR_VAR='$(EXISTING_DRIVER_ENV_VAR)'
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver&your_var={{YOUR_VAR}}'
+```
+
+Notes on the driver log URL:
+
+- `SPARK_DRIVER_ATTRIBUTE_<NAME>` takes precedence over the built-in attribute of the same name. The `{{FILE_NAME}}`
+  pattern is the exception: it is set via `SPARK_DRIVER_ATTRIBUTE_LOG_FILES` (see the table below).
+- Kubernetes expands a `$(VAR)` reference only if `VAR` is defined earlier in the container's env list, for example
+  via a pod template. Otherwise, Kubernetes leaves the reference as is, which gives a broken link.
+- In client mode, `spark.kubernetes.driverEnv.*` has no effect; set `SPARK_DRIVER_ATTRIBUTE_<NAME>` in the
+  environment of the driver process instead.
+- In client mode, the driver may run outside any pod. Then `{{KUBERNETES_NAMESPACE}}` is the namespace of the
+  executors, and a URL template without `{{KUBERNETES_POD_NAME}}` also gives a link to such drivers. Include
+  `{{KUBERNETES_POD_NAME}}` to link only drivers that run in a pod.
+- Driver-pod-only mode (`spark.kubernetes.driver.master` set to a local master) does not support this configuration.
+- In the History Server, `spark.history.custom.executor.log.url` also applies to the driver row. It replaces the
+  driver log URL if the recorded driver attributes fill all patterns of its URL template.
+- Neither the URL template nor `SPARK_DRIVER_ATTRIBUTE_*` values may contain secrets: when this configuration is
+  set, the log URLs and the driver attributes are written to the event log and can be read through the REST API.
+{% endraw %}
+
+#### Available patterns for custom driver log URL
+
+<table>
+    <thead><tr><th>Pattern</th><th>Meaning</th></tr></thead>
+    <tr>
+      <td>&#123;&#123;APP_ID&#125;&#125;</td>
+      <td>The Spark application ID.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_NAMESPACE&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.namespace</code>, which is <code>default</code> if not set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_POD_NAME&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.driver.pod.name</code>, which Spark sets in cluster mode. In client mode, only available if <code>spark.kubernetes.driver.pod.name</code> is set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;FILE_NAME&#125;&#125;</td>
+      <td>The name of the driver log, which is <code>log</code> by default. Set <code>SPARK_DRIVER_ATTRIBUTE_LOG_FILES</code> to a comma-separated list of names without spaces, for example <code>stdout,stderr</code>, to get one link per name.</td>
+    </tr>
+</table>
+
+If the URL template uses a pattern that has no attribute, no custom driver log URL is shown.
 
 ### Accessing Driver UI
 

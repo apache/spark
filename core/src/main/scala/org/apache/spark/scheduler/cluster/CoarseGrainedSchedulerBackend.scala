@@ -163,7 +163,7 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
       .toImmutableArraySeq
 
     private val logUrlHandler: LogUrlHandler = new LogUrlHandler(
-      conf.get(UI.CUSTOM_EXECUTOR_LOG_URL))
+      conf.get(UI.CUSTOM_EXECUTOR_LOG_URL), UI.CUSTOM_EXECUTOR_LOG_URL.key)
 
     override def onStart(): Unit = {
       // Periodically revive offers to allow delay scheduling to work

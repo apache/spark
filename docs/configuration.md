@@ -1941,17 +1941,18 @@ Apart from these, the following properties are also available, and may be useful
   <td><code>spark.ui.custom.driver.log.url</code></td>
   <td>(none)</td>
   <td>
-    Specifies custom Spark driver log URL for supporting external log service instead of using cluster
-    managers' application log URLs in Spark UI. Spark will support some path variables via patterns
-    which can vary on cluster manager. Please check the documentation for your cluster manager to
+    Specifies a custom Spark driver log URL to support an external log service instead of using cluster
+    managers' application log URLs in the Spark UI. Spark supports some path variables via patterns,
+    which vary by cluster manager. Please check the documentation for your cluster manager to
     see which patterns are supported, if any. <p/>
-    Please note that this configuration also replaces original log urls in event log,
-    which will be also effective when accessing the application on history server. The new log urls must be
-    permanent, otherwise you might have dead link for driver log urls.
+    The resulting log URLs are recorded in the event log, so they also take effect when the application
+    is viewed in the History Server. The new log URLs must be permanent, otherwise the driver log links
+    may become dead links.
     <p/>
-    For now, only K8s cluster manager supports this configuration.
+    Currently, only the Kubernetes cluster manager supports this configuration; other cluster managers
+    ignore it.
   </td>
-  <td>4.1.0</td>
+  <td>4.5.0</td>
 </tr>
 <tr>
   <td><code>spark.ui.custom.executor.log.url</code></td>
@@ -1965,7 +1966,7 @@ Apart from these, the following properties are also available, and may be useful
     which will be also effective when accessing the application on history server. The new log urls must be
     permanent, otherwise you might have dead link for executor log urls.
     <p/>
-    For now, only YARN and K8s cluster manager supports this configuration.
+    For now, only YARN and K8s cluster manager supports this configuration
   </td>
   <td>3.0.0</td>
 </tr>

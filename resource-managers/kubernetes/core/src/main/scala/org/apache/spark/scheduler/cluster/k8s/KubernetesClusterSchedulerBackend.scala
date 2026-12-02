@@ -38,7 +38,8 @@ import org.apache.spark.internal.LogKeys.{COST, COUNT, EXECUTOR_IDS, TOTAL}
 import org.apache.spark.internal.config.{SCHEDULER_MIN_REGISTERED_RESOURCES_RATIO, UI}
 import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.rpc.{RpcAddress, RpcCallContext}
-import org.apache.spark.scheduler.{ExecutorDecommission, ExecutorDecommissionInfo, ExecutorKilled, ExecutorLossReason, TaskSchedulerImpl}
+import org.apache.spark.scheduler.{ExecutorDecommission, ExecutorDecommissionInfo, ExecutorKilled, ExecutorLossReason,
+  TaskSchedulerImpl}
 import org.apache.spark.scheduler.cluster.{CoarseGrainedSchedulerBackend, SchedulerBackendUtils}
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages.RegisterExecutor
 import org.apache.spark.util.{ThreadUtils, Utils}
@@ -107,18 +108,43 @@ private[spark] class KubernetesClusterSchedulerBackend(
    */
   override def applicationId(): String = appId
 
-  def extractAttributes: Map[String, String] = {
-    val prefix = "SPARK_DRIVER_ATTRIBUTE_"
-    sys.env.filter { case (k, _) => k.startsWith(prefix) }
-      .map(e => (e._1.substring(prefix.length).toUpperCase(Locale.ROOT), e._2))
+  // Reported only together with driver log urls, because AppStatusListener keeps the driver
+  // attributes only together with them.
+  override def getDriverAttributes: Option[Map[String, String]] =
+    driverLogUrls(sys.env).map(_ => driverAttributes(sys.env))
+
+  override def getDriverLogUrls: Option[Map[String, String]] = driverLogUrls(sys.env)
+
+  /**
+   * Returns the driver attributes for the `spark.ui.custom.driver.log.url` pattern. The built-in
+   * attributes are `APP_ID` (the application ID), `KUBERNETES_NAMESPACE`
+   * (`spark.kubernetes.namespace`), `KUBERNETES_POD_NAME` (only if
+   * `spark.kubernetes.driver.pod.name` is set) and `LOG_FILES` (`log`, backs `{{FILE_NAME}}`).
+   * User-defined `SPARK_DRIVER_ATTRIBUTE_<NAME>` variables of `env` are added with the prefix
+   * removed and the name upper-cased, and take precedence over the built-in attributes.
+   */
+  private[k8s] def driverAttributes(env: Map[String, String]): Map[String, String] = {
+    val builtInAttributes = Map(
+      // Backs the {{FILE_NAME}} pattern; defaults to a single log entry named "log".
+      "LOG_FILES" -> "log",
+      "APP_ID" -> applicationId(),
+      "KUBERNETES_NAMESPACE" -> namespace
+    ) ++ conf.get(KUBERNETES_DRIVER_POD_NAME).map("KUBERNETES_POD_NAME" -> _)
+    builtInAttributes ++ userDriverAttributes(env)
   }
 
-  override def getDriverAttributes: Option[Map[String, String]] =
-    Some(Map("LOG_FILES" -> "log") ++ extractAttributes)
+  // One handler, so that a pattern that cannot be filled is logged once.
+  private lazy val driverLogUrlHandler =
+    new LogUrlHandler(conf.get(UI.CUSTOM_DRIVER_LOG_URL), UI.CUSTOM_DRIVER_LOG_URL.key)
 
-  override def getDriverLogUrls: Option[Map[String, String]] = {
-    val logUrlHandler = new LogUrlHandler(conf.get(UI.CUSTOM_DRIVER_LOG_URL))
-    getDriverAttributes.map(attr => logUrlHandler.applyPattern(Map.empty, attr)).filter(_.nonEmpty)
+  /** Returns None if the driver log url config is not set or its pattern cannot be filled. */
+  private[k8s] def driverLogUrls(env: Map[String, String]): Option[Map[String, String]] =
+    driverLogUrlHandler.tryApplyPattern(driverAttributes(env)).filter(_.nonEmpty)
+
+  private def userDriverAttributes(env: Map[String, String]): Map[String, String] = {
+    val prefix = "SPARK_DRIVER_ATTRIBUTE_"
+    env.filter { case (k, _) => k.startsWith(prefix) }
+      .map { case (k, v) => k.substring(prefix.length).toUpperCase(Locale.ROOT) -> v }
   }
 
   override def start(): Unit = {
