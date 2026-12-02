@@ -4517,7 +4517,7 @@ public class CollationSupportSuite {
       assertStringInstrWithOccurrence("😀😀😀😀", "😀😀", -1, 3, collation, 1);
       // More matches than the initial buffer holds.
       assertStringInstrWithOccurrence("a.".repeat(40), ".", -1, 20, collation, 42);
-      // Forward search for matches that start with a supplementary character.
+      // Forward and backward search for matches that start with a supplementary character.
       assertStringInstrWithOccurrence("a😀😀😀", "😀😀", 1, 2, collation, 3);
       assertStringInstrWithOccurrence("😀😀😀😀", "😀😀", 1, 2, collation, 2);
       assertStringInstrWithOccurrence("😀a", "😀", 1, 2, collation, 0);
