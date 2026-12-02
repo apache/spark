@@ -196,14 +196,14 @@ case class JoinEstimation(join: Join) extends Logging {
     // The key stats in the order they are written: for a column in several pairs, the stats
     // written last win, also when the pairs reference it through different qualifiers.
     val keyStatsAfterJoin = new ArrayBuffer[(Attribute, ColumnStat)]()
-    // The columns of a padded or widened pair keep their own lengths (see `lengths` below). The
-    // other pairs come last, so that their joined stats, whose maximum length is bounded by both
-    // sides, take precedence for a column that they share with such a pair.
-    val (widenedPairs, otherPairs) = keyPairs.partition(_.widened)
-    val orderedPairs = widenedPairs ++ otherPairs
+    // The columns of a padded pair keep their own lengths (see `lengths` below). The other pairs
+    // come last, so that their joined stats, whose maximum length is bounded by both sides, take
+    // precedence for a column that they share with such a pair.
+    val (paddedPairs, otherPairs) = keyPairs.partition(_.padded)
+    val orderedPairs = paddedPairs ++ otherPairs
     var i = 0
     while (i < orderedPairs.length && joinCard != 0) {
-      val JoinKeyPair(leftKey, rightKey, widened) = orderedPairs(i)
+      val JoinKeyPair(leftKey, rightKey, padded) = orderedPairs(i)
       // Check if the two sides are disjoint
       val leftKeyStat = leftStats.attributeStats(leftKey)
       val rightKeyStat = rightStats.attributeStats(rightKey)
@@ -221,8 +221,9 @@ case class JoinEstimation(join: Join) extends Logging {
           case _ =>
             computeByNdv(leftKey, rightKey, newMin, newMax)
         }
-        // Each column of a padded or widened pair keeps its own lengths.
-        def lengths(keyStat: ColumnStat): ColumnStat = if (widened) {
+        // Each column of a padded pair keeps its own lengths, since padding makes the values of
+        // the shorter column longer. Other casts keep the values, so the joined lengths hold.
+        def lengths(keyStat: ColumnStat): ColumnStat = if (padded) {
           joinStat.copy(avgLen = keyStat.avgLen, maxLen = keyStat.maxLen)
         } else {
           joinStat
@@ -371,7 +372,7 @@ case class JoinEstimation(join: Join) extends Logging {
   /**
    * Returns the pairs of join keys that read a column with count stats on each side, through the
    * casts and padding that `readColumn` looks through, and whether either key of the pair is
-   * padded or widened.
+   * padded.
    */
   private def extractJoinKeysWithColStats(
       leftKeys: Seq[Expression],
@@ -381,11 +382,11 @@ case class JoinEstimation(join: Join) extends Logging {
       // Note: join keys from EqualNullSafe also fall into this case (Coalesce), consider to
       // support it in the future by using `nullCount` in column stats.
       for {
-        ColumnRead(l: AttributeReference, lStat, _, lWidened) <-
+        lRead @ ColumnRead(l: AttributeReference, lStat, _) <-
           readColumn(lk, leftStats.attributeStats) if lStat.hasCountStats
-        ColumnRead(r: AttributeReference, rStat, _, rWidened) <-
+        rRead @ ColumnRead(r: AttributeReference, rStat, _) <-
           readColumn(rk, rightStats.attributeStats) if rStat.hasCountStats
-      } yield JoinKeyPair(l, r, widened = lWidened || rWidened)
+      } yield JoinKeyPair(l, r, padded = lRead.padded || rRead.padded)
     }
   }
 
@@ -409,9 +410,9 @@ case class JoinEstimation(join: Join) extends Logging {
 
 /**
  * A pair of equi-join keys that read the columns `left` and `right`, and whether either key is
- * padded or widened (see `EstimationUtils.ColumnRead`).
+ * padded (see `EstimationUtils.ColumnRead`).
  */
 private case class JoinKeyPair(
     left: AttributeReference,
     right: AttributeReference,
-    widened: Boolean)
+    padded: Boolean)

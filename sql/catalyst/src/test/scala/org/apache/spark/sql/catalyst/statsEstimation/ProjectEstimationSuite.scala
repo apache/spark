@@ -22,6 +22,7 @@ import java.sql.{Date, Timestamp}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Cast, Expression, Literal, StringRPad}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, DateTimeUtils}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 
@@ -305,28 +306,64 @@ class ProjectEstimationSuite extends StatsEstimationTestBase {
     // rpad truncates longer values, so the stats must show values that fit.
     assert(aliasStat(c, stat.copy(maxLen = Some(15)))(padded).isEmpty)
     assert(aliasStat(c, stat.copy(maxLen = None))(padded).isEmpty)
+    // Nor are values longer than CHAR(5), such as ones written without a length check, followed:
+    // padding to 10 makes 'ab     ' equal to 'ab   ', padded on write.
+    assert(aliasStat(c, stat.copy(maxLen = Some(7)))(padded).isEmpty)
     // An all-null column has no values to pad or truncate.
     assert(aliasStat(c, nullStat)(padded).contains(nullStat))
+    // On the legacy path that treats CHAR as STRING, writes do not pad CHAR values, so rpad can
+    // make stored values equal, such as 'ab' and 'ab '.
+    val legacy = SQLConf.get.clone()
+    legacy.setConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING, true)
+    assert(SQLConf.withExistingConf(legacy)(aliasStat(c, stat)(padded)).isEmpty)
+    // Under `preserveCharVarcharTypeInfo` and legacy, writes still pad CHAR values, so rpad is
+    // estimated from the column.
+    val legacyWithPreserve = SQLConf.get.clone()
+    legacyWithPreserve.setConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING, true)
+    legacyWithPreserve.setConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO, true)
+    assert(SQLConf.withExistingConf(legacyWithPreserve)(aliasStat(c, stat)(padded))
+      .contains(lengths(10)))
 
     // As first-class types: a cast to CHAR pads, a cast to VARCHAR keeps the lengths of the read.
     Seq(true, false).foreach { standardSemantics =>
       val read = firstClassRead(c, standardSemantics)
       assert(aliasStat(c, stat)(Cast(read, CharType(10))).contains(lengths(10)), read)
       assert(aliasStat(c, stat)(Cast(read, VarcharType(10))).contains(lengths(5)), read)
+      // Values longer than CHAR(5) can become equal when a cast pads them, but not when it keeps
+      // them. Under standard semantics the read-side check returns at most 5 characters.
+      val longStat = stat.copy(avgLen = Some(5), maxLen = Some(7))
+      assert(aliasStat(c, longStat)(Cast(read, CharType(10))).isDefined == standardSemantics,
+        read)
+      assert(aliasStat(c, longStat)(Cast(read, VarcharType(10))).isDefined, read)
       assert(aliasStat(c, stat)(Cast(read, CharType(10, "UTF8_LCASE"))).isEmpty, read)
       val v = varcharAttr("v", 10)
       val vRead = firstClassRead(v, standardSemantics)
       assert(aliasStat(v, stat)(Cast(vRead, VarcharType(20))).contains(stat), vRead)
-      assert(aliasStat(v, stat.copy(maxLen = Some(25)))(Cast(vRead, VarcharType(20))).isEmpty,
-        vRead)
+      // Under standard semantics the read-side check returns at most 10 characters, so the
+      // values fit in 20 also where the stats show longer ones or no maximum length.
+      Seq(stat.copy(maxLen = Some(25)), stat.copy(maxLen = None)).foreach { vStat =>
+        val castStat = aliasStat(v, vStat)(Cast(vRead, VarcharType(20)))
+        val expected = Some(vStat.copy(maxLen = Some(10))).filter(_ => standardSemantics)
+        assert(castStat == expected, s"$vRead, $vStat")
+      }
+      // An all-null column has no values for the check to bound, so its default lengths of 20
+      // are kept.
+      assert(aliasStat(v, nullStat)(Cast(vRead, VarcharType(20))).contains(nullStat), vRead)
       // A cast to a shorter type can truncate, also where stale stats show values that fit.
       assert(aliasStat(v, stat)(Cast(vRead, VarcharType(5))).isEmpty, vRead)
-      // As first-class types rpad keeps the type of its input, so a cast of rpad(c, 10) to
-      // CHAR(7) casts CHAR(5) to a longer type, but truncates the padded values.
-      val padded = StringRPad(read, Literal(10), Literal(" "))
-      assert(padded.dataType == CharType(5), padded)
-      assert(aliasStat(c, stat)(Cast(padded, CharType(10))).contains(lengths(10)), padded)
-      assert(aliasStat(c, stat)(Cast(padded, CharType(7))).isEmpty, padded)
+      if (standardSemantics) {
+        // Under standard semantics rpad takes the value cast to STRING, which is not followed.
+        val padded = StringRPad(Cast(read, StringType), Literal(10), Literal(" "))
+        assert(aliasStat(c, stat)(padded).isEmpty, padded)
+      } else {
+        // Under `preserveCharVarcharTypeInfo` alone rpad keeps the type of its input, so a cast
+        // of rpad(c, 10) to CHAR(7) casts CHAR(5) to a longer type, but truncates the padded
+        // values.
+        val padded = StringRPad(read, Literal(10), Literal(" "))
+        assert(padded.dataType == CharType(5), padded)
+        assert(aliasStat(c, stat)(Cast(padded, CharType(10))).contains(lengths(10)), padded)
+        assert(aliasStat(c, stat)(Cast(padded, CharType(7))).isEmpty, padded)
+      }
     }
   }
 

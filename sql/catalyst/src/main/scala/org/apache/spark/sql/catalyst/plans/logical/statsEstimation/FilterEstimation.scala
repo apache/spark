@@ -25,7 +25,9 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 object FilterEstimation {
   def apply(plan: Filter): FilterEstimation = {
@@ -265,6 +267,30 @@ case class FilterEstimation(
     readColumn(e, childStats.attributeStats).map(_.attr).getOrElse(e)
 
   /**
+   * The declared length of the CHAR column that an attribute of a binary collation reads, if any.
+   */
+  private def declaredCharLength(attr: Attribute): Option[Int] = attr.dataType match {
+    case c: CharType if c.supportsBinaryEquality => Some(c.length)
+    case s: StringType if s.supportsBinaryEquality =>
+      CharVarcharUtils.getRawType(attr.metadata).collect { case c: CharType => c.length }
+    case _ => None
+  }
+
+  /**
+   * Whether a literal compared for equality with a CHAR column of a binary collation can match no
+   * value: the statistics show values of at most the declared length M, and the literal is longer
+   * than M without its trailing spaces. A comparison pads a value at most with spaces, so it then
+   * never equals the literal. The distinct count of the column would count it as a value.
+   */
+  private def impossibleCharLiteral(attr: Attribute, value: Any): Boolean =
+    declaredCharLength(attr).exists { m =>
+      colStatsMap(attr).maxLen.exists(_ <= m) && (value match {
+        case v: UTF8String => v.trimRight.numChars > m
+        case _ => false
+      })
+    }
+
+  /**
    * Returns a percentage of rows meeting "IS NULL" or "IS NOT NULL" condition.
    *
    * @param attr an Attribute (or a column)
@@ -380,6 +406,10 @@ case class FilterEstimation(
 
     if (!valueInRange) return Some(0.0)
 
+    // A CHAR literal longer than the declared length of the column, without its trailing spaces,
+    // matches no value: a comparison pads a value only with spaces (see `impossibleCharLiteral`).
+    if (impossibleCharLiteral(attr, literal.value)) return Some(0.0)
+
     val useHistogram = colStat.histogram.isDefined && canEstimateWithHistogram(attr.dataType)
     val percent = if (useHistogram) {
       if (colStat.hasMinMaxStats) {
@@ -490,7 +520,11 @@ case class FilterEstimation(
           return Some(0.0)
         }
 
-        newNdv = ndv.min(BigInt(hSet.size))
+        // Drop CHAR literals that cannot match any stored value from the set before counting.
+        val effectiveSet = hSet.filterNot(impossibleCharLiteral(attr, _))
+        if (effectiveSet.isEmpty) return Some(0.0)
+
+        newNdv = ndv.min(BigInt(effectiveSet.size))
         if (update) {
           val newStats = colStat.copy(distinctCount = Some(newNdv), nullCount = Some(0))
           colStatsMap.update(attr, newStats)

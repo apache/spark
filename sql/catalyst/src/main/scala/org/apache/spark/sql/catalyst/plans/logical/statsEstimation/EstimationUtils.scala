@@ -117,17 +117,34 @@ object EstimationUtils {
   }
 
   /**
-   * A column that an expression reads (see `readColumn`), with the column's statistics, the length
-   * N of the CHAR that the expression pads the column's values to, if any, and whether the
-   * expression pads the values or widens their type, through the read-side padding or CHAR check
-   * or through an rpad or a cast that `CharVarcharWidening` matches, such as one a comparison or
-   * a union adds.
+   * Bounds the maximum length of a column by the length N that a read-side check allows, unless
+   * the column has no non-null values (see `padToCharLength`). The check fails on values that are
+   * longer than N after trimming trailing spaces, so it returns at most N characters, also where
+   * the statistics show longer values or no maximum length.
+   */
+  private def maxLenAtMost(stat: ColumnStat, n: Int): ColumnStat = {
+    if (stat.distinctCount.contains(BigInt(0))) {
+      stat
+    } else {
+      stat.copy(maxLen = Some(stat.maxLen.fold(n.toLong)(_.min(n))))
+    }
+  }
+
+  /**
+   * A column that an expression reads (see `readColumn`), with the column's statistics, which a
+   * read-side check bounds, and the length N of the CHAR that the expression pads the column's
+   * values to, if any.
    */
   private[statsEstimation] case class ColumnRead(
       attr: Attribute,
       stat: ColumnStat,
-      padTo: Option[Int],
-      widened: Boolean) {
+      padTo: Option[Int]) {
+    /**
+     * Whether the expression pads the values, through the read-side padding or CHAR check or
+     * through an rpad or a cast to CHAR that `CharVarcharWidening` matches.
+     */
+    def padded: Boolean = padTo.isDefined
+
     /**
      * The statistics of the expression: the column's, with the lengths raised to at least N
      * unless the column has no non-null values.
@@ -149,8 +166,12 @@ object EstimationUtils {
    * `CharVarcharUtils.stripCastToPlainString`), and an rpad or a cast that
    * `CharVarcharUtils.CharVarcharWidening` matches, such as one a comparison or a union adds. Such
    * an rpad or cast to length N is followed only if the statistics show that the values fit in N
-   * characters, since rpad truncates longer ones. Returns None if the expression reads no column
-   * through these, the column has no statistics, or the values do not fit.
+   * characters, since an rpad truncates longer ones and a cast trims their trailing spaces. An
+   * rpad or a cast that pads to N also needs them
+   * to fit in the declared length M of the value, or in the length it is padded to already: a
+   * longer value, written without a length check, can become equal to a shorter one that it
+   * extends with trailing spaces. Returns None if the expression reads no column through these,
+   * the column has no statistics, or the values do not fit.
    */
   private[statsEstimation] def readColumn(
       e: Expression,
@@ -159,22 +180,28 @@ object EstimationUtils {
         child: Expression,
         n: Int,
         padsToLength: Boolean,
-        widening: Boolean): Option[ColumnRead] =
+        fitLength: ColumnRead => Option[Int]): Option[ColumnRead] =
       readColumn(child, attributeStats).collect {
-        case read if !widening || read.fitsIn(n) => read.copy(
-          padTo = if (padsToLength) Some(read.padTo.fold(n)(_.max(n))) else read.padTo,
-          widened = read.widened || widening || padsToLength)
+        case read if fitLength(read).forall(read.fitsIn) => read.copy(
+          padTo = if (padsToLength) Some(read.padTo.fold(n)(_.max(n))) else read.padTo)
       }
     e match {
       // Every read ends at a column with statistics. Without any, skip the type checks, which can
       // parse the CHAR or VARCHAR type in an attribute's metadata.
       case _ if attributeStats.isEmpty => None
       case attr: Attribute =>
-        attributeStats.get(attr).map(ColumnRead(attr, _, padTo = None, widened = false))
+        attributeStats.get(attr).map(ColumnRead(attr, _, padTo = None))
+      // The read-side padding leaves values longer than N as they are.
+      case CharVarcharUtils.ReadSidePadding(child, n) =>
+        through(child, n, padsToLength = true, _ => None)
+      // The other match is a read-side check, which returns at most N characters.
       case CharVarcharUtils.ReadSidePaddingOrCheck(child, n, padsToLength) =>
-        through(child, n, padsToLength, widening = false)
-      case CharVarcharUtils.CharVarcharWidening(child, n, padsToLength) =>
-        through(child, n, padsToLength, widening = true)
+        through(child, n, padsToLength, _ => None).map { read =>
+          read.copy(stat = maxLenAtMost(read.stat, n))
+        }
+      case CharVarcharUtils.CharVarcharWidening(child, n, padsToLength, m) =>
+        through(child, n, padsToLength, read =>
+          Some(if (padsToLength) read.padTo.fold(m)(_.max(m)).min(n) else n))
       case _ =>
         val uncast = CharVarcharUtils.stripCastToPlainString(e)
         if (uncast eq e) None else readColumn(uncast, attributeStats)

@@ -900,8 +900,9 @@ class JoinEstimationSuite extends StatsEstimationTestBase {
       // CHAR(10) and VARCHAR(5) are both cast to VARCHAR(10).
       assert(joinRows(fc10, fv5, EqualTo(Cast(fc10.output.head, VarcharType(10)),
         Cast(fv5.output.head, VarcharType(10)))).contains(BigInt(10)), standardSemantics)
-      // The columns of a widened pair keep their own lengths, also of a cast to VARCHAR, in
-      // either order.
+      // A cast to VARCHAR keeps the values, so the columns of the pair take the joined lengths,
+      // as for keys compared as they are: an average length of (5 + 8) / 2, rounded down to 6,
+      // and a maximum length of min(5, 9) = 5, in either order.
       val v10 = varcharAttr("v10", 10)
       val longV10 = side(v10, firstClassRead(v10, standardSemantics),
         stat.copy(avgLen = Some(8), maxLen = Some(9)))
@@ -909,10 +910,18 @@ class JoinEstimationSuite extends StatsEstimationTestBase {
       Seq(join(fv5, longV10, EqualTo(widenedKey, longV10.output.head)),
           join(longV10, fv5, EqualTo(longV10.output.head, widenedKey))).foreach { stats =>
         assert(stats.rowCount.contains(BigInt(10)), standardSemantics)
-        assert(lengths(stats, fv5.output.head).contains((Some(5L), Some(5L))), standardSemantics)
-        assert(lengths(stats, longV10.output.head).contains((Some(8L), Some(9L))),
-          standardSemantics)
+        Seq(fv5, longV10).foreach { plan =>
+          assert(lengths(stats, plan.output.head).contains((Some(6L), Some(5L))),
+            s"$plan, standard semantics $standardSemantics")
+        }
       }
+      // Under standard semantics the read-side check fails on values longer than 5, so a cast to
+      // VARCHAR(10) is followed also where the stats show no maximum length.
+      val v5 = varcharAttr("v5", 5)
+      val noMaxLen = side(v5, firstClassRead(v5, standardSemantics), stat.copy(maxLen = None))
+      assert(joinRows(noMaxLen, fv10, EqualTo(Cast(noMaxLen.output.head, VarcharType(10)),
+        fv10.output.head)).contains(BigInt(if (standardSemantics) 10 else 100)),
+        s"standard semantics $standardSemantics")
     }
   }
 

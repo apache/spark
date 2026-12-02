@@ -1069,6 +1069,15 @@ class FilterEstimationSuite extends StatsEstimationTestBase {
     conditions.foreach { case (condition, expectedRows) =>
       assert(Filter(condition, child).stats.rowCount.contains(BigInt(expectedRows)), condition)
     }
+    // A literal longer than the declared length of the column, without its trailing spaces,
+    // matches no value the comparison pads, so the estimate keeps no rows.
+    Seq(
+      EqualTo(CharVarcharUtils.createStringRPad(c2, Literal(3)), Literal("A0x")) -> 0,
+      EqualTo(Literal("A0x"), CharVarcharUtils.createStringRPad(c2, Literal(3))) -> 0,
+      In(CharVarcharUtils.createStringRPad(c2, Literal(3)),
+        Seq(Literal("A0x"), Literal("A1 "))) -> 1).foreach { case (condition, expectedRows) =>
+      assert(Filter(condition, child).stats.rowCount.contains(BigInt(expectedRows)), condition)
+    }
     // rpad truncates longer values, so all 10 rows are kept unless the stats show values that
     // fit.
     Seq(Some(4L), None).foreach { maxLen =>
