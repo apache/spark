@@ -109,6 +109,14 @@ select elt(2, '123', null);
 
 select array(1, 2, 3)[5];
 select array(1, 2, 3)[-1];
+-- a BIGINT index outside the INT range: out of bounds with ANSI mode on, narrowed to an INT
+-- with ANSI mode off
+select array(1, 2, 3)[4294967296L];
+select array(1, 2, 3)[-4294967294L];
+select array(1, 2, 3)[9223372036854775807L];
+select array(1, 2, 3)[5L];
+-- non-literal index: avoids constant folding so the codegen path is exercised end-to-end
+select array(1, 2, 3)[idx] from values (4294967297L) as t(idx);
 
 -- array_size
 select array_size(array());

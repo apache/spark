@@ -292,6 +292,46 @@ NULL
 
 
 -- !query
+select array(1, 2, 3)[4294967296L]
+-- !query schema
+struct<array(1, 2, 3)[4294967296]:int>
+-- !query output
+1
+
+
+-- !query
+select array(1, 2, 3)[-4294967294L]
+-- !query schema
+struct<array(1, 2, 3)[-4294967294]:int>
+-- !query output
+3
+
+
+-- !query
+select array(1, 2, 3)[9223372036854775807L]
+-- !query schema
+struct<array(1, 2, 3)[9223372036854775807]:int>
+-- !query output
+NULL
+
+
+-- !query
+select array(1, 2, 3)[5L]
+-- !query schema
+struct<array(1, 2, 3)[5]:int>
+-- !query output
+NULL
+
+
+-- !query
+select array(1, 2, 3)[idx] from values (4294967297L) as t(idx)
+-- !query schema
+struct<array(1, 2, 3)[idx]:int>
+-- !query output
+2
+
+
+-- !query
 select array_size(array())
 -- !query schema
 struct<array_size(array()):int>

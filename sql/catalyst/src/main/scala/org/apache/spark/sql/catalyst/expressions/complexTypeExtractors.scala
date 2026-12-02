@@ -403,7 +403,10 @@ case class GetArrayItem(
     val baseValue = value.asInstanceOf[ArrayData]
     val index = ordinal.asInstanceOf[Number].intValue()
     if (failOnError) {
-      ArrayExpressionUtils.checkArrayIndex(baseValue.numElements(), index, getContextOrNull())
+      // Check the bounds on the ordinal itself rather than on `index`: narrowed to an Int, a
+      // BIGINT ordinal outside the INT range could wrap around into a valid position.
+      ArrayExpressionUtils.checkArrayIndex(
+        baseValue.numElements(), ordinal.asInstanceOf[Number].longValue(), getContextOrNull())
       if (baseValue.isNullAt(index)) null else baseValue.get(index, dataType)
     } else if (index >= baseValue.numElements() || index < 0) {
       null
@@ -436,8 +439,10 @@ case class GetArrayItem(
         } else {
           assignment
         }
+        // `checkArrayIndex` takes the index as a long, so it checks a BIGINT index before
+        // narrowing it.
         s"""
-           |int $index = $utils.checkArrayIndex($eval1.numElements(), (int) $eval2, $errorContext);
+           |int $index = $utils.checkArrayIndex($eval1.numElements(), $eval2, $errorContext);
            |$body
          """.stripMargin
       })

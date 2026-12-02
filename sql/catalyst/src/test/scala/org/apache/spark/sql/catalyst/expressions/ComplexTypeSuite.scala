@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SPARK_DOC_ROOT, SparkArrayIndexOutOfBoundsException, SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
@@ -86,6 +86,71 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         }
       }
     }
+  }
+
+  test("GetArrayItem with a BIGINT index outside the INT range with ANSI mode on") {
+    def outOfBounds(index: Long): String =
+      s"[INVALID_ARRAY_INDEX] The index $index is out of bounds. The array has 3 elements."
+
+    val array = Literal.create(Seq("a", "b", "c"), ArrayType(StringType))
+    val inputIndex = BoundReference(0, LongType, nullable = false)
+    // Narrowed to an INT, these indexes would be 0, 1, 2, Int.MinValue, Int.MaxValue, 0 and -1.
+    val indexes = Seq(
+      4294967296L, 4294967297L, -4294967294L, 2147483648L, -2147483649L, Long.MinValue,
+      Long.MaxValue)
+    indexes.foreach { index =>
+      // The index is a constant, or comes from the input row.
+      Seq(Literal(index), inputIndex).foreach { ordinal =>
+        checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+          GetArrayItem(array, ordinal, failOnError = true), create_row(index), outOfBounds(index))
+      }
+    }
+
+    // The same holds for `array(...)[constant]`, whose nullability depends on the elements.
+    val elements = CreateArray(Seq(Literal(10), Literal.create(null, IntegerType), Literal(30)))
+    Seq(4294967296L, 4294967297L).foreach { index =>
+      checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+        GetArrayItem(elements, Literal(index), failOnError = true), outOfBounds(index))
+    }
+
+    // A BIGINT index inside the INT range behaves as before.
+    checkEvaluation(GetArrayItem(array, Literal(1L), failOnError = true), "b")
+    checkExceptionInExpression[SparkArrayIndexOutOfBoundsException](
+      GetArrayItem(array, Literal(5L), failOnError = true), outOfBounds(5))
+  }
+
+  test("GetArrayItem with a BIGINT index outside the INT range with ANSI mode off") {
+    // With ANSI mode off, the index is narrowed to an INT before the bounds check, as
+    // `CAST(index AS INT)` narrows it.
+    val array = Literal.create(Seq("a", "b", "c"), ArrayType(StringType))
+    val inputIndex = BoundReference(0, LongType, nullable = false)
+    Seq(
+      4294967296L -> "a",
+      4294967297L -> "b",
+      -4294967294L -> "c",
+      2147483648L -> null,
+      -2147483649L -> null,
+      Long.MinValue -> "a",
+      Long.MaxValue -> null).foreach { case (index, expected) =>
+      // The index is a constant, or comes from the input row.
+      Seq(Literal(index), inputIndex).foreach { ordinal =>
+        checkEvaluation(
+          GetArrayItem(array, ordinal, failOnError = false), expected, create_row(index))
+      }
+    }
+
+    // The nullability of `array(...)[constant]` also follows the narrowed index.
+    val elements = CreateArray(Seq(Literal(10), Literal.create(null, IntegerType), Literal(30)))
+    Seq(4294967296L -> 10, 4294967297L -> null, -4294967294L -> 30, Long.MaxValue -> null)
+      .foreach { case (index, expected) =>
+        val item = GetArrayItem(elements, Literal(index), failOnError = false)
+        assert(item.nullable == (expected == null))
+        checkEvaluation(item, expected)
+      }
+
+    // A BIGINT index inside the INT range behaves as an INT index.
+    checkEvaluation(GetArrayItem(array, Literal(1L), failOnError = false), "b")
+    checkEvaluation(GetArrayItem(array, Literal(5L), failOnError = false), null)
   }
 
   test("SPARK-40066: GetMapValue returns null on invalid map value access") {
