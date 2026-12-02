@@ -218,103 +218,127 @@ class JoinOptimizationSuite extends PlanTest {
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
   }
 
-  // Relations of the tests below, with unique column names, for a query in which the only
-  // condition that joins an earlier relation is one that the constraints of the joined plans
-  // fold into a predicate of one side alone.
-  private val factA = LocalRelation($"spu_id".int)
-  private val factB = LocalRelation($"b_id".int, $"b_category_id".int, $"b_pt".int)
-  private val dimLv1 = LocalRelation($"lv1_id".int, $"lv1_pt".int)
-  private val dimLv2 = LocalRelation($"lv2_id".int, $"lv2_pt".int)
-  private val dimLv3 = LocalRelation($"lv3_id".int, $"lv3_root_id".int, $"lv3_pid".int,
-    $"lv3_pt".int)
+  // Generic join graph used by the SPARK-62558 tests. All attributes have distinct names.
+  private val t0 = LocalRelation($"a".int)
+  private val t1 = LocalRelation($"b".int, $"c".int, $"d".int)
+  private val t2 = LocalRelation($"e".int, $"f".int)
+  private val t3 = LocalRelation($"g".int, $"h".int)
+  private val t4 = LocalRelation($"i".int, $"j".int, $"k".int, $"l".int)
 
-  // The query of the tests below: `lv1` and `lv2` are joined to `b` only by `lv1.pt = b.pt` and
-  // `lv2.pt = b.pt`, which the constraint `b.pt = 1` of `a JOIN b` folds into the predicates
-  // `lv1.pt = 1` and `lv2.pt = 1` of the dimensions alone, while `lv3` is joined to `b` by the
-  // real condition `b.category_id = lv3.id`. In the order the plans are written, `lv1` and `lv2`
-  // come before `lv3`.
-  private def degenerateKeyQuery(
-      lv1ToB: (Expression, Expression) => Expression,
-      lv2ToB: (Expression, Expression) => Expression,
-      lv3ToB: (Expression, Expression) => Expression): LogicalPlan =
-    factA.join(factB, Cross).join(dimLv1, Cross).join(dimLv2, Cross).join(dimLv3, Cross)
-      .where($"spu_id" === $"b_id" && $"b_pt" === 1 && $"b_category_id" === $"lv3_id" &&
-        lv1ToB($"lv1_pt", $"b_pt") && lv2ToB($"lv2_pt", $"b_pt") &&
-        lv3ToB($"lv3_pt", $"b_pt") &&
-        $"lv1_id" === $"lv3_root_id" && $"lv2_id" === $"lv3_pid")
+  // After `t0 JOIN t1`, `t2` and `t3` are linked to the prefix only by `f = d` and `h = d`.
+  // With `d = 1`, these links derive the new candidate-local bindings `f = 1` and `h = 1`.
+  // By contrast, `c = i` effectively joins `t4` to the prefix. `t2` and `t3` precede `t4` in
+  // the written order, and have effective links `e = j` and `g = k` once `t4` is joined.
+  private def constantBoundLinksQuery(
+      t2ToT1: (Expression, Expression) => Expression,
+      t3ToT1: (Expression, Expression) => Expression,
+      t4ToT1: (Expression, Expression) => Expression): LogicalPlan =
+    t0.join(t1, Cross).join(t2, Cross).join(t3, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"c" === $"i" &&
+        t2ToT1($"f", $"d") && t3ToT1($"h", $"d") && t4ToT1($"l", $"d") &&
+        $"e" === $"j" && $"g" === $"k")
 
-  private val degenerateKeyOutput = Seq($"spu_id", $"b_id", $"b_category_id", $"b_pt", $"lv1_id",
-    $"lv1_pt", $"lv2_id", $"lv2_pt", $"lv3_id", $"lv3_root_id", $"lv3_pid", $"lv3_pt")
+  private val originalOutput = Seq($"a", $"b", $"c", $"d", $"e", $"f", $"g", $"h", $"i",
+    $"j", $"k", $"l")
 
-  test("SPARK-62558: reorder inner joins with a join condition that the constraints of the " +
-    "joined plans fold into a predicate of one side alone") {
-    // Only a condition that joins `lv3` really selects rows, so `lv3` joins before `lv1` and
-    // `lv2`, in the order the plans are written. Only ReorderJoin runs.
-    val query = degenerateKeyQuery(_ === _, _ === _, _ === _)
-    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
-      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt"))
-      .join(dimLv1, Cross, Some($"lv1_pt" === $"b_pt" && $"lv1_id" === $"lv3_root_id"))
-      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt" && $"lv2_id" === $"lv3_pid"))
-      .select(degenerateKeyOutput: _*)
+  test("SPARK-62558: prefer an effective join condition over a candidate-literal binding") {
+    val query = constantBoundLinksQuery(_ === _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d"))
+      .join(t2, Cross, Some($"f" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
   }
 
-  test("SPARK-62558: reorder inner joins as written with a join condition that the constraints " +
-    "of the joined plans fold into a predicate of one side alone, if no other candidate has a " +
-    "join condition") {
-    // No candidate has a condition that joins it to `factA JOIN factB` besides one that the
-    // constraints fold into a predicate of one side alone, so the first such candidate joins, as
-    // without the folding. The order of the plans is unchanged, so no projection is injected.
-    val query = factA.join(factB, Cross).join(dimLv1, Cross)
-      .where($"spu_id" === $"b_id" && $"b_pt" === 1 && $"lv1_pt" === $"b_pt")
-    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
-      .join(dimLv1, Cross, Some($"lv1_pt" === $"b_pt"))
+  test("SPARK-62558: fall back when every candidate only has a candidate-literal binding") {
+    // Both remaining candidates have only filter-like links, so their written order is kept.
+    val query = t0.join(t1, Cross).join(t2, Cross).join(t3, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"f" === $"d" && $"h" === $"d")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" === $"d"))
+      .join(t3, Cross, Some($"h" === $"d"))
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
   }
 
-  test("SPARK-62558: reorder inner joins as written with a join condition that the constraints " +
-    "of the joined plans fold into a predicate of one side alone, if constraint propagation is " +
-    "disabled") {
-    // Without constraint propagation, the constraints of the joined plans are empty, so no
-    // condition folds. The order of the plans is unchanged, so no projection is injected.
-    val query = degenerateKeyQuery(_ === _, _ === _, _ === _)
-    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
-      .join(dimLv1, Cross, Some($"lv1_pt" === $"b_pt"))
-      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt"))
-      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt" &&
-        $"lv1_id" === $"lv3_root_id" && $"lv2_id" === $"lv3_pid"))
+  test("SPARK-62558: keep the written order when constraint propagation is disabled") {
+    val query = constantBoundLinksQuery(_ === _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" === $"d"))
+      .join(t3, Cross, Some($"h" === $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j" && $"g" === $"k"))
     withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
       comparePlans(ReorderJoin(query.analyze), answer.analyze)
     }
   }
 
-  test("SPARK-62558: reorder inner joins as written with a join condition that is null-safe, " +
-    "which the constraints of the joined plans do not fold") {
-    // A null-safe equality of two attributes does not imply a predicate of one side alone: it
-    // also holds for two nulls, which `lv1.pt = 1` does not select. So `lv1` joins as written,
-    // before `lv3`. `lv2`, joined by a plain equality, still joins after it.
-    val query = degenerateKeyQuery(_ <=> _, _ === _, _ === _)
-    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
-      .join(dimLv1, Cross, Some($"lv1_pt" <=> $"b_pt"))
-      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt" &&
-        $"lv1_id" === $"lv3_root_id"))
-      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt" && $"lv2_id" === $"lv3_pid"))
-      .select(degenerateKeyOutput: _*)
+  test("SPARK-62558: keep a null-safe join condition in its written position") {
+    // EqualNullSafe is outside the existing inference, so `t2` remains effective here.
+    val query = constantBoundLinksQuery(_ <=> _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" <=> $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
   }
 
-  test("SPARK-62558: reorder inner joins as written with a join condition over casts, which the " +
-    "constraints of the joined plans do not fold") {
-    // An equality of two cast attributes does not imply a predicate of one side alone, so `lv1`
-    // joins as written, before `lv3`. `lv2`, joined by a plain equality, still joins after it.
-    val query = degenerateKeyQuery(
+  test("SPARK-62558: keep a cast-wrapped join condition in its written position") {
+    // An equality over two casts is outside the existing inference, so `t2` remains effective.
+    val query = constantBoundLinksQuery(
       (l, r) => l.cast(LongType) === r.cast(LongType), _ === _, _ === _)
-    val answer = factA.join(factB, Cross, Some($"spu_id" === $"b_id" && $"b_pt" === 1))
-      .join(dimLv1, Cross, Some($"lv1_pt".cast(LongType) === $"b_pt".cast(LongType)))
-      .join(dimLv3, Cross, Some($"b_category_id" === $"lv3_id" && $"lv3_pt" === $"b_pt" &&
-        $"lv1_id" === $"lv3_root_id"))
-      .join(dimLv2, Cross, Some($"lv2_pt" === $"b_pt" && $"lv2_id" === $"lv3_pid"))
-      .select(degenerateKeyOutput: _*)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f".cast(LongType) === $"d".cast(LongType)))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep a non-equality join condition in its written position") {
+    // The equality-constraint inference does not classify `f > d` as a constant binding.
+    val query = constantBoundLinksQuery(_ > _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" > $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep an already filtered candidate in place") {
+    // `f = d` adds no new candidate-local binding because `t2` already has `f = 1`.
+    val filteredT2 = t2.where($"f" === 1)
+    val query = t0.join(t1, Cross).join(filteredT2, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"f" === $"d" &&
+        $"c" === $"i" && $"l" === $"d" && $"e" === $"j")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(filteredT2, Cross, Some($"f" === $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep a condition that infers a predicate on the joined prefix") {
+    // Only `t2` has a literal binding. `f = d` can infer `d = 1` on the joined prefix, but no
+    // new binding on `t2`, so it remains effective and keeps its position.
+    val filteredT2 = t2.where($"f" === 1)
+    val query = t0.join(t1, Cross).join(filteredT2, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"f" === $"d" && $"c" === $"i" && $"l" === $"d" && $"e" === $"j")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b"))
+      .join(filteredT2, Cross, Some($"f" === $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: ignore local conditions when constraint propagation is disabled") {
+    // The literal predicate on the first input is still in `conditions`. It must not enable
+    // constraint inference when constraint propagation is disabled.
+    val query = t0.join(t1, Cross).join(t4, Cross)
+      .where($"a" === 1 && $"a" === $"b" && $"c" === $"i")
+    val answer = t0.join(t1, Cross, Some($"a" === 1 && $"a" === $"b"))
+      .join(t4, Cross, Some($"c" === $"i"))
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      comparePlans(ReorderJoin(query.analyze), answer.analyze)
+    }
   }
 }
