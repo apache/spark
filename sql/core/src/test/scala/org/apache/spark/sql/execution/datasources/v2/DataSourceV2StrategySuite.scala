@@ -1969,6 +1969,26 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(conditions == Seq(expected))
   }
 
+  gridTest("SPARK-62453: restore interleaved nondeterministic subquery residuals")(
+      Seq(false, true)) { preserveOrder =>
+    val source = newFilterGroupingRelation(adjustStatistics = false)
+    val firstSubquery = newNonDeterministicSubqueryPredicate(1L)
+    val secondSubquery = newNonDeterministicSubqueryPredicate(2L)
+    val firstRandom = newRandomPredicate()
+    val secondRandom = newRandomPredicate()
+    val writtenOrder = Seq(firstSubquery, firstRandom, secondSubquery, secondRandom)
+    assert(writtenOrder.forall(!_.deterministic))
+    val condition = writtenOrder.reduceRight(And)
+
+    val (conditions, _) = pushDown(Filter(condition, source), preserveOrder)
+
+    val pushdownOrder = Seq(firstRandom, secondRandom, firstSubquery, secondSubquery)
+    val expected = if (preserveOrder) condition else pushdownOrder.reduceLeft(And)
+    assert(conditions == Seq(expected))
+    val expectedOrder = if (preserveOrder) writtenOrder else pushdownOrder
+    assert(conditions.flatMap(splitConjunctivePredicates).corresponds(expectedOrder)(_ eq _))
+  }
+
   gridTest("SPARK-62453: restore residual order and grouping with variant extraction")(
       Seq(false, true)) { preserveOrder =>
     withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true") {
@@ -1979,11 +1999,12 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       val id = queryColumn(source, "id")
       val extracted = VariantGet(queryColumn(source, "v"), Literal("$.a"), IntegerType,
         failOnError = false, timeZoneId = Some("UTC"))
+      val subquery = newNonDeterministicSubqueryPredicate(1L)
       val random = newRandomPredicate()
       val first = GreaterThan(id, Literal(1L))
       val pushed = EqualTo(id, Literal(2L))
       val last = GreaterThan(extracted, Literal(3))
-      val condition = And(random, And(first, And(pushed, last)))
+      val condition = And(subquery, And(random, And(first, And(pushed, last))))
       val plan = Project(Seq(id, Alias(extracted, "a")()), Filter(condition, source))
 
       val pushedPlan = withSQLConf(
@@ -2004,11 +2025,14 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       assert(!conditions.head.exists(_.isInstanceOf[VariantGet]))
       val rewrittenLast = GreaterThan(rewrittenValue, Literal(3))
       val expected = if (preserveOrder) {
-        And(random, And(first, rewrittenLast))
+        And(subquery, And(random, And(first, rewrittenLast)))
       } else {
-        And(And(first, rewrittenLast), random)
+        And(And(And(first, rewrittenLast), random), subquery)
       }
       assert(conditions == Seq(expected))
+      val calls = conditions.flatMap(splitConjunctivePredicates).filterNot(_.deterministic)
+      val expectedCalls = if (preserveOrder) Seq(subquery, random) else Seq(random, subquery)
+      assert(calls.corresponds(expectedCalls)(_ eq _))
     }
   }
 
@@ -2075,6 +2099,35 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(conditions == Seq(current))
     val calls = conditions.flatMap(splitConjunctivePredicates).filterNot(_.deterministic)
     assert(calls.corresponds(currentCalls)(_ eq _))
+  }
+
+  gridTest("SPARK-62453: retain changed nondeterministic subquery residuals")(
+      Seq("replaced", "random reordered", "subqueries reordered", "duplicated", "removed")) {
+      change =>
+    val source = newFilterGroupingRelation(adjustStatistics = false)
+    val firstSubquery = newNonDeterministicSubqueryPredicate(1L)
+    val secondSubquery = newNonDeterministicSubqueryPredicate(2L)
+    val firstRandom = newRandomPredicate()
+    val secondRandom = newRandomPredicate()
+    val originalCondition = And(firstSubquery, And(firstRandom, And(secondSubquery, secondRandom)))
+    val holder = holderWithOriginalCondition(source, originalCondition)
+    val currentCalls = change match {
+      case "replaced" =>
+        Seq(firstRandom, secondRandom, firstSubquery.copy(), secondSubquery)
+      case "random reordered" => Seq(secondRandom, firstRandom, firstSubquery, secondSubquery)
+      case "subqueries reordered" => Seq(firstRandom, secondRandom, secondSubquery, firstSubquery)
+      case "duplicated" =>
+        Seq(firstRandom, secondRandom, firstSubquery, secondSubquery, firstSubquery)
+      case "removed" => Seq(firstRandom, secondRandom, firstSubquery)
+    }
+    val current = currentCalls.reduceLeft(And)
+    val result = withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "true") {
+      V2ScanRelationPushDown.pruneColumns(Filter(current, holder))
+    }
+    val conditions = filterConditions(result)
+
+    assert(conditions == Seq(current))
+    assert(conditions.flatMap(splitConjunctivePredicates).corresponds(currentCalls)(_ eq _))
   }
 
   gridTest("SPARK-62453: retain an outer nondeterministic filter over a fully pushed filter")(
@@ -2154,6 +2207,24 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     val remainingRandom = splitConjunctivePredicates(conditions.last).filterNot(_.deterministic)
     assert(remainingRandom.size == 1 && (remainingRandom.head eq random))
     assert(scan.pushedFilters == Seq(pushed))
+  }
+
+  gridTest("SPARK-62453: restore the pushed filter under multiple outer filter levels")(
+      Seq(false, true)) { preserveOrder =>
+    val source = newFilterGroupingRelation(adjustStatistics = false)
+    val value = queryColumn(source, "value")
+    val Seq(first, second, third, outer) = (1 to 4).map(i => GreaterThan(value, Literal(i)))
+    val condition = And(first, And(second, third))
+    val random = newRandomPredicate()
+    val plan = Filter(outer, Filter(random, Filter(condition, source)))
+    assert(CombineFilters(plan) == plan)
+
+    val (conditions, scan) = pushDown(plan, preserveOrder)
+
+    val expected = if (preserveOrder) condition else And(And(first, second), third)
+    assert(conditions == Seq(outer, random, expected))
+    assert(conditions(1) eq random)
+    assert(scan.pushedFilters.isEmpty)
   }
 
   gridTest("SPARK-62453: retain grouping through nested schema pruning")(
@@ -2304,6 +2375,11 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
   // Calls are structurally equal, but each must remain a distinct predicate occurrence.
   private def newRandomPredicate(): Expression = GreaterThan(Rand(Literal(0L)), Literal(0.5))
+
+  private def newNonDeterministicSubqueryPredicate(seed: Long): GreaterThan = {
+    val plan = Project(Seq(Alias(Rand(Literal(seed)), "value")()), OneRowRelation())
+    GreaterThan(ScalarSubquery(plan), Literal(0.5))
+  }
 
   private def newNonDeterministicUdf(value: Expression): PythonUDF = {
     PythonUDF("f", new DummyUDF, BooleanType, Seq(value),
