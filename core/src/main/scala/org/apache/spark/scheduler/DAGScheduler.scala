@@ -2702,6 +2702,7 @@ private[spark] class DAGScheduler(
 
     var finalStage: ResultStage = null
     try {
+      // Keep cache preflight and admission inside this try so exceptions fail only this job.
       if (hasPipelined) {
         // Validate cache semantics before counting tasks: a cached consumer could suppress
         // producers included in the demand, or skip readers needed by a running producer.
