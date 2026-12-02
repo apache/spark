@@ -1807,6 +1807,12 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
             // not select the dedicated error and the legacy conf is not named.
             assertRejected(sql(s"SELECT $castFn(payload AS STRUCT<m: MAP<INT, BIGINT> NOT NULL>) " +
               "FROM events"), "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+            // The legacy conf does not allow a FILE in a non-nullable slot, so it is not named.
+            Seq("STRUCT<f: FILE NOT NULL>", "STRUCT<f: FILE NOT NULL, user_id: BIGINT NOT NULL>")
+              .foreach { t =>
+                assertRejected(sql(s"SELECT $castFn(payload AS $t) FROM events"),
+                  "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+              }
           }
           val intKeyMap = MapType(IntegerType, LongType, valueContainsNull = false)
           Seq(intKeyMap, StructType(Seq(StructField("m", intKeyMap)))).foreach { t =>

@@ -8402,9 +8402,11 @@ object SQLConf {
       .internal()
       .doc("When true, a cast from VARIANT to a type with a non-nullable nested struct field, " +
         "or a non-nullable array element or map value of a type other than VARIANT, is " +
-        "accepted, and a missing key or a JSON null then puts NULL in that non-nullable slot. " +
-        "When false, such a cast fails analysis.")
-      .version("5.0.0")
+        "accepted, and a missing key, a JSON null in a slot whose type is not VARIANT, or under " +
+        "TRY_CAST a value that fails to cast then puts NULL in that non-nullable slot. A FILE in " +
+        "a non-nullable slot is rejected whatever this setting. When false, such a cast fails " +
+        "analysis.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
