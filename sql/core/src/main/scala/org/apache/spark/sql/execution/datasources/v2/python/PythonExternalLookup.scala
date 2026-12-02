@@ -464,8 +464,9 @@ private class PythonExternalLookupResultCursor(
   }
 
   /**
-   * Reads the rest of the response, after a cancel, holding the reader's `ioLock`. Each read
-   * fails with a [[WorkerReadTimeoutException]] after `timeoutMs`, unless it is negative.
+   * Reads the rest of the response, after a cancel, holding the reader's `ioLock`. A `timeoutMs`
+   * that is not negative sets one deadline, `timeoutMs` after the call, for all of these reads:
+   * the first read that has not ended by then fails with a [[WorkerReadTimeoutException]].
    */
   private[python] def finish(timeoutMs: Long = -1L): Unit = {
     if (!finished && !worker.isReleasedOrClosed) {

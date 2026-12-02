@@ -1617,9 +1617,13 @@ class DataSourceLookupReader(ABC):
         `None` in a nested field, an array element or a map value that is not nullable.
 
         Spark may stop reading the result early, for example when a semi join has decided every
-        stream row. It then closes the generator, so `try`/`finally` and `with` blocks run, or
-        it may end the Python worker instead. So do not rely on those blocks for correctness,
-        as for :meth:`close`.
+        stream row or a limit has its rows. It then closes the generator, so `try`/`finally` and
+        `with` blocks run, or it may end the Python worker instead. So do not rely on those
+        blocks for correctness, as for :meth:`close`. When the task ends before Spark has read
+        the result to its end, Spark waits for the generator to stop for at most
+        `spark.python.task.killTimeout`, or 2 seconds when that is 0 or less, and otherwise ends
+        the Python worker and fails the task. As Python checks for the stop between results,
+        only a generator that blocks for longer than that between two results fails the task.
 
         `spark.sql.pyspark.dataSource.profiler` does not profile this method or :meth:`close`.
 

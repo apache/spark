@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from decimal import Decimal, InvalidOperation
 from typing import List
@@ -123,6 +124,25 @@ class EndlessLookupReader(DataSourceLookupReader):
         yielded = 0
         try:
             while True:
+                yield 0, (yielded, "row")
+                yielded += 1
+        finally:
+            events.append(f"finally {yielded}")
+
+
+class SlowLookupReader(DataSourceLookupReader):
+    """Returns a row every 20 ms until Spark stops it, then records the rows it yielded."""
+
+    def selectLookupPredicates(self, candidates):
+        return range(len(candidates))
+
+    def lookup(self, parameters):
+        import time
+
+        yielded = 0
+        try:
+            while True:
+                time.sleep(0.02)
                 yield 0, (yielded, "row")
                 yielded += 1
         finally:
@@ -501,6 +521,25 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         client.send(client.protocol.LOOKUP_CANCEL)
         list(response)
         client.end_response()
+        self.assertEqual(client.close(), 0)
+        self.assertIsNone(client.error)
+
+    def test_cancel_stops_a_slow_lookup_while_its_batch_fills(self):
+        # A batch would take 20 seconds to fill. The worker checks for the cancel while it fills,
+        # so the generator stops within a few results, and the partial batch is dropped.
+        from pyspark.serializers import SpecialLengths
+
+        client = self.client(SlowLookupReader(), max_arrow_batch_size=1000)
+        client.send_request(client.parameters((1,)))
+        # The schema of the response comes with its first batch, so only its start is read here.
+        self.assertEqual(client.read_int(), SpecialLengths.START_ARROW_STREAM)
+        time.sleep(0.2)
+        client.send(client.protocol.LOOKUP_CANCEL)
+        self.assertEqual(list(pa.ipc.open_stream(client.jvm_in)), [])
+        client.end_response()
+        self.assertEqual(len(events), 1)
+        yielded = int(events[0][len("finally ") :])
+        self.assertLess(yielded, 100, events)
         self.assertEqual(client.close(), 0)
         self.assertIsNone(client.error)
 

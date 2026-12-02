@@ -103,6 +103,8 @@ abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
        |            mark(self.options, behavior)
        |        if behavior == "hang":
        |            time.sleep(float(self.options.get("seconds", "30")))
+       |        if behavior == "env":
+       |            mark(self.options, f"env {os.environ.get('LOOKUP_TEST_VALUE')}")
        |        if behavior == "log":
        |            logging.getLogger("lookup_test").warning(f"lookup of {len(parameters)} rows")
        |        if behavior == "rlimit":
@@ -120,11 +122,16 @@ abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
        |                        time.sleep(float(self.options.get("seconds", "30")))
        |                    if behavior == "sleep" and yielded == 0:
        |                        time.sleep(float(self.options["seconds"]))
-       |                    if behavior == "slow":
+       |                    fast_rows = int(self.options.get("fastRows", "0"))
+       |                    if behavior == "slow" and yielded >= fast_rows:
        |                        time.sleep(float(self.options["seconds"]))
        |                    if behavior == "fail" and yielded == 1:
        |                        raise ValueError("lookup failed on purpose")
-       |                    yield ordinal, (key, pid, partition, i)
+       |                    if "wide" in self.options:
+       |                        tags = [f"tag {key}", f"match {i}"]
+       |                        yield ordinal, (key, pid, partition, i, f"name {key}", tags)
+       |                    else:
+       |                        yield ordinal, (key, pid, partition, i)
        |                    yielded += 1
        |        finally:
        |            mark(self.options, f"finally {yielded}")
@@ -141,7 +148,8 @@ abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
        |
        |class $dataSourceName(DataSource):
        |    def schema(self):
-       |        return "id BIGINT, pid INT, partition INT, match INT"
+       |        wide = ", name STRING, tags ARRAY<STRING>" if "wide" in self.options else ""
+       |        return "id BIGINT, pid INT, partition INT, match INT" + wide
        |
        |    def lookupReader(self, schema):
        |        return TestLookupReader(self.options)
@@ -424,6 +432,30 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     }
   }
 
+  test("a slow lookup stops soon after a cancel at the task's completion") {
+    // The first batch of 100 rows comes at once, and each later row takes 50 ms, so the next
+    // batch would take 5 seconds, longer than the kill timeout of 2 seconds that bounds the
+    // reader's close. Python checks for the cancel while it fills that batch, so the lookup
+    // stops within a few rows, and the close ends gracefully.
+    withLookup("matches" -> "100000", "behavior" -> "slow", "seconds" -> "0.05",
+        "fastRows" -> "100")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "100") {
+      (factory, markerDir) =>
+        inTask() { context =>
+          val reader = factory.createReader()
+          val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
+          context.addTaskCompletionListener[Unit] { _ =>
+            cursor.close()
+            reader.close()
+          }
+          assert(cursor.next())
+        }
+        val finished = events(markerDir).map(_._2)
+        assert(finished.length === 2 && finished.last === "close", finished)
+        val yielded = finished.head.stripPrefix("finally ").toInt
+        assert(yielded >= 100 && yielded < 150, finished)
+    }
+  }
+
   test("closing a cursor that has not read its response cancels before the first batch") {
     // Each row takes 1.2 seconds, and batches hold one row.
     withLookup("matches" -> "3", "behavior" -> "slow", "seconds" -> "1.2")(
@@ -548,8 +580,10 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
   }
 
   test("the last row of a cursor stays readable after a close from another thread") {
-    withLookup("matches" -> "3")() { (factory, _) =>
-      val (values, ordinal, memoryAfterClose) = inTask() { _ =>
+    // A STRING and an ARRAY<STRING> too, whose values an Arrow row only points to, unlike the
+    // values of fixed width.
+    withLookup("matches" -> "3", "wide" -> "true")() { (factory, _) =>
+      val (values, onHeap, ordinal, memoryAfterClose) = inTask() { _ =>
         val before = ArrowUtils.rootAllocator.getAllocatedMemory
         val reader = joinReader(factory)
         val cursor = reader.lookupBatch(parameterRows(Seq(-1L, 7L)))
@@ -559,9 +593,20 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         ThreadUtils.awaitResult(Future(reader.close())(ExecutionContext.global), 60.seconds)
         val memoryAfterClose = ArrowUtils.rootAllocator.getAllocatedMemory - before
         // Spark may still read the row that get() returned last, and its ordinal, after the close.
-        ((row.getLong(0), row.getInt(3)), cursor.inputOrdinal(), memoryAfterClose)
+        // Its strings are on the heap, checked before any of them is read, so that a copy that
+        // kept pointing into the freed memory fails here rather than reading it.
+        val tags = row.getArray(5)
+        val strings = row.getUTF8String(4) +: (0 until tags.numElements()).map(tags.getUTF8String)
+        val onHeap = strings.map(_.getBaseObject != null)
+        val values = if (onHeap.forall(identity)) {
+          (row.getLong(0), row.getInt(3), strings.map(_.toString))
+        } else {
+          null
+        }
+        (values, onHeap, cursor.inputOrdinal(), memoryAfterClose)
       }
-      assert(values === ((7L, 0)))
+      assert(onHeap === Seq(true, true, true))
+      assert(values === ((7L, 0, Seq("name 7", "tag 7", "match 0"))))
       assert(ordinal === 1)
       assert(memoryAfterClose === 0)
     }
@@ -798,6 +843,19 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
         }
       }
       assert(noDelays.forall(_.forall(identity)), noDelays)
+    }
+  }
+
+  test("a lookup worker gets the session's Python worker environment") {
+    withLookup("behavior" -> "env")(
+        s"${PythonWorkerEnvironment.confPrefix}LOOKUP_TEST_VALUE" -> "from the session") {
+      (factory, markerDir) =>
+        inTask() { _ =>
+          val reader = joinReader(factory)
+          try readAll(reader.lookupBatch(parameterRows(Seq(1L)))) finally reader.close()
+        }
+        assert(events(markerDir).map(_._2).filter(_.startsWith("env ")) ===
+          Seq("env from the session"))
     }
   }
 

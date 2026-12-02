@@ -19,7 +19,7 @@ import os
 import select
 import socket
 import sys
-from itertools import islice
+import time
 from typing import IO, Any, Iterator, List
 
 import pyarrow as pa
@@ -62,6 +62,11 @@ LOOKUP_RESPONSE_END = 4
 # JVM then reports it as out of range.
 INT_MIN = -(2**31)
 INT_MAX = 2**31 - 1
+
+# The longest time, in seconds of the reader's generator, that a batch of the tuple form fills
+# without a check for a cancel. A slow generator then stops within a few results of a cancel,
+# rather than after a whole batch. The check is a non-blocking poll.
+CANCEL_CHECK_SECONDS = 0.005
 
 
 def _clamp(value: int, low: int, high: int) -> int:
@@ -233,9 +238,23 @@ class LookupServer:
         return _clamp(ordinal, INT_MIN, INT_MAX)
 
     def tuple_batches(self, results: Iterator[Any]) -> Iterator[pa.RecordBatch]:
-        """Converts the `(ordinal, row)` pairs that the reader returns to Arrow batches."""
+        """
+        Converts the `(ordinal, row)` pairs that the reader returns to Arrow batches. While a
+        batch fills, it checks for a cancel at most every `CANCEL_CHECK_SECONDS`; on a cancel, it
+        drops the batch and ends.
+        """
         while True:
-            pairs = list(islice(results, self.max_arrow_batch_size))
+            pairs = []
+            checked = time.monotonic()
+            for pair in results:
+                pairs.append(pair)
+                if len(pairs) >= self.max_arrow_batch_size:
+                    break
+                now = time.monotonic()
+                if now - checked >= CANCEL_CHECK_SECONDS:
+                    checked = now
+                    if self.cancel_requested():
+                        return
             if not pairs:
                 return
             ordinals = []
