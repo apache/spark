@@ -46,6 +46,8 @@ import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, FieldReference, GeneralScalarExpression, LiteralValue, NullOrdering, SortDirection, SortValue}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Sum}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, Predicate}
+import org.apache.spark.sql.connector.join.JoinType
+import org.apache.spark.sql.connector.read.SupportsPushDownJoin.ColumnWithAlias
 import org.apache.spark.sql.execution.{DataSourceScanExec, ExtendedMode, ProjectExec}
 import org.apache.spark.sql.execution.command.{ExplainCommand, ShowCreateTableCommand}
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, LogicalRelationWithTable}
@@ -69,6 +71,23 @@ class JDBCSuite extends SharedSparkSession {
 
   val testBytes = Array[Byte](99.toByte, 134.toByte, 135.toByte, 200.toByte, 205.toByte) ++
     Array.fill(15)(0.toByte)
+
+  test("SPARK-62537: decline a join pushdown rejected by the JDBC database") {
+    val options = new JDBCOptions(
+      urlWithUserAndPass, "test.people", Map("pushDownJoin" -> "true"))
+    val schema = new StructType().add("NAME", StringType)
+    val left = JDBCScanBuilder(spark, schema, options)
+    val right = JDBCScanBuilder(spark, schema, options)
+    val leftColumns = Array(new ColumnWithAlias("NAME", "LEFT_NAME"))
+    val rightColumns = Array(new ColumnWithAlias("NAME", "RIGHT_NAME"))
+    val one = LiteralValue(1, IntegerType)
+    val invalid = new Predicate("=", Array[V2Expression](FieldReference("MISSING_COLUMN"), one))
+    val valid = new Predicate("=", Array[V2Expression](one, one))
+
+    assert(!left.pushDownJoin(right, JoinType.INNER_JOIN, leftColumns, rightColumns, invalid))
+    assert(left.jdbcOptions.tableOrQuery == options.tableOrQuery)
+    assert(left.pushDownJoin(right, JoinType.INNER_JOIN, leftColumns, rightColumns, valid))
+  }
 
   val testH2Dialect = new JdbcDialect {
     override def canHandle(url: String): Boolean = url.startsWith("jdbc:h2")
