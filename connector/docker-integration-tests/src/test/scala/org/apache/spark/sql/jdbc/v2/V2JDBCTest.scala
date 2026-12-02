@@ -1328,8 +1328,10 @@ private[v2] trait V2JDBCTest
     withTable(tbl) {
       sql(s"CREATE TABLE $tbl (i INT)")
       sql(s"INSERT INTO $tbl VALUES (1), (8), (${Int.MaxValue})")
-      assert(sql(s"SELECT AVG(i) FROM $tbl WHERE i < 10").collect().head.getDouble(0) === 4.5)
-      assert(sql(s"SELECT SUM(i) FROM $tbl").collect().head.getLong(0) === Int.MaxValue + 9L)
+      val avg = sql(s"SELECT AVG(i) FROM $tbl WHERE i < 10").collect().head.getAs[Number](0)
+      assert(avg.doubleValue() === 4.5)
+      val sum = sql(s"SELECT SUM(i) FROM $tbl").collect().head.getAs[Number](0)
+      assert(sum.longValue() === Int.MaxValue + 9L)
     }
   }
 
