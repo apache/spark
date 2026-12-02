@@ -209,18 +209,20 @@ public abstract class BloomFilter {
   /**
    * Reads in a {@link BloomFilter} from an input stream. It is the caller's responsibility to close
    * the stream. When it returns, it has read no further than the filter, so the caller can read on
-   * after it. When it fails, it may have read part of the filter.
+   * after it. When it fails, it may have read part of the filter, or of what follows it.
    */
   public static BloomFilter readFrom(InputStream in) throws IOException {
-    // Peek at the version number, and push it back for the version's reader. Unlike a buffered
-    // stream, this reads no further than the filter. So the caller can read on after it.
-    PushbackInputStream pin = new PushbackInputStream(in, 4);
-    byte[] versionBytes = pin.readNBytes(4);
-    if (versionBytes.length < 4) {
+    // Peek at the first 16 bytes, and push them back for the version's reader. Then the ints of
+    // the header do not each take a read of the caller's stream. Every filter has more bytes than
+    // that, since its header has 12 bytes in V1 and 16 in V2 and V3, and at least one word
+    // follows. So unlike a buffered stream, this reads no further than the filter.
+    PushbackInputStream pin = new PushbackInputStream(in, 16);
+    byte[] firstBytes = pin.readNBytes(16);
+    if (firstBytes.length < 4) {
       throw new EOFException("Unexpected end of stream before the BloomFilter version number");
     }
-    pin.unread(versionBytes);
-    int version = ByteBuffer.wrap(versionBytes).getInt();
+    pin.unread(firstBytes);
+    int version = ByteBuffer.wrap(firstBytes).getInt();
 
     return switch (version) {
       case 1 -> BloomFilterImpl.readFrom(pin);

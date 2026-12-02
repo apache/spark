@@ -293,12 +293,12 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   }
 
   test("SPARK-62422: readFrom reads no further than its filter") {
-    // Three filters of each version, one after the other in one stream, and a byte after them.
-    // The stream returns at most 3 bytes for each read and supports no `mark`. The second filter
-    // of each version has more words than `readFrom` asks for in one read, and the third exactly
-    // as many.
+    // Four filters of each version, one after the other in one stream, and a byte after them.
+    // The stream returns at most 3 bytes for each read and supports no `mark`. The first filter
+    // of each version has one word, the fewest a filter has. The third has more words than
+    // `readFrom` asks for in one read, and the fourth exactly as many.
     val filters = BloomFilter.Version.values().toSeq.flatMap { version =>
-      Seq(6400L, 64L * 1500, 64L * 1024).map { numBits =>
+      Seq(64L, 6400L, 64L * 1500, 64L * 1024).map { numBits =>
         val filter = BloomFilter.create(version, 100L, numBits, 0)
         filter.putLong(numBits)
         filter
@@ -328,9 +328,20 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     }
   }
 
-  test("SPARK-62422: readFrom fails with an EOFException on a stream shorter than the version") {
-    intercept[EOFException] {
-      BloomFilter.readFrom(new ByteArrayInputStream(Array[Byte](0, 0)))
+  test("SPARK-62422: readFrom fails with an EOFException on a stream that ends inside the filter") {
+    // Shorter than the version.
+    Seq(0, 2, 3).foreach { n =>
+      intercept[EOFException](BloomFilter.readFrom(new ByteArrayInputStream(new Array[Byte](n))))
+    }
+    BloomFilter.Version.values().foreach { version =>
+      // More words than `readFrom` asks for in one read.
+      val out = new ByteArrayOutputStream()
+      BloomFilter.create(version, 100L, 64L * 1500, 0).writeTo(out)
+      val bytes = out.toByteArray
+      // Cut inside the header, inside the first chunk of words, and before the last byte.
+      Seq(10, 100, bytes.length - 1).foreach { n =>
+        intercept[EOFException](BloomFilter.readFrom(new ByteArrayInputStream(bytes.take(n))))
+      }
     }
   }
 }
