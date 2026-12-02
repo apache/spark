@@ -737,7 +737,11 @@ class PipelinedChannelShuffleSuite extends SparkFunSuite {
       assert(input.count() === 1000)
       val shuffled = new PipelinedShuffledRDD[Int, Int, Int](input, new HashPartitioner(2))
       assert(shuffled.collect().map(_._1).sorted === (0 until 1000).toArray)
-      sc.env.blockManager.master.removeRdd(input.id, blocking = true)
+      val inputBlocks = input.partitions.indices.map(RDDBlockId(input.id, _)).toArray[BlockId]
+      val blockManagerMaster = sc.env.blockManager.master
+      assert(blockManagerMaster.getLocations(inputBlocks).forall(_.nonEmpty))
+      blockManagerMaster.removeRdd(input.id, blocking = true)
+      assert(blockManagerMaster.getLocations(inputBlocks).forall(_.isEmpty))
       assert(input.getStorageLevel === StorageLevel.MEMORY_ONLY)
       assert(shuffled.collect().map(_._1).sorted === (0 until 1000).toArray)
       assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
