@@ -413,14 +413,20 @@ abstract class Optimizer(catalogManager: CatalogManager)
 
     // optimizes subquery expressions, ignoring row-level operation conditions
     def apply(plan: LogicalPlan): LogicalPlan = {
+      // The names of the rules that this optimizer runs, e.g. not those excluded by the conf,
+      // computed once per run and only where a subquery needs them (see below).
+      lazy val activeRuleNames = Optimizer.this.batches.iterator.flatMap(_.rules)
+        .map(_.ruleName).toSet
       plan.transformWithPruning(_.containsPattern(PLAN_EXPRESSION), ruleId) {
         case wd: WriteDelta => wd
         case rd: ReplaceData => rd
-        case p => optimize(p)
+        case p => optimize(p, activeRuleNames)
       }
     }
 
-    private def optimize(plan: LogicalPlan): LogicalPlan = plan.transformExpressionsWithPruning(
+    private def optimize(
+        plan: LogicalPlan,
+        activeRuleNames: => Set[String]): LogicalPlan = plan.transformExpressionsWithPruning(
       _.containsPattern(PLAN_EXPRESSION), ruleId) {
       // Do not optimize DPP subquery, as it was created from optimized plan and we should not
       // optimize it again, to save optimization time and avoid breaking broadcast/subquery reuse.
@@ -474,10 +480,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
         // top of such a subquery, with or without grouping expressions. Other count-bug
         // subqueries keep their plans.
         val simplifiedAgg = if (s.countBugResult.isDefined) {
-          // Only those that this optimizer runs, e.g. not those excluded by the conf.
-          val active = Optimizer.this.batches.iterator.flatMap(_.rules).map(_.ruleName).toSet
+          // Only those that this optimizer runs.
           Seq(EliminateDistinct, RemoveLiteralFromGroupExpressions,
-            RemoveRepetitionFromGroupExpressions).filter(r => active.contains(r.ruleName))
+            RemoveRepetitionFromGroupExpressions).filter(r => activeRuleNames.contains(r.ruleName))
             .foldLeft(optimizedAgg: LogicalPlan)((p, rule) => rule(p))
         } else {
           optimizedAgg

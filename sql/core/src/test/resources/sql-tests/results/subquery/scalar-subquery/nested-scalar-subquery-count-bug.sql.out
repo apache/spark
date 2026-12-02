@@ -221,27 +221,14 @@ struct<a1:int,a:bigint>
 
 
 -- !query
-select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
-  where t1.a1 = t2.b1) ) a
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t2.b1 < t1.a1)) ) a
 from t1 order by a1
 -- !query schema
-struct<>
+struct<a1:int,a:bigint>
 -- !query output
-org.apache.spark.SparkArithmeticException
-{
-  "errorClass" : "DIVIDE_BY_ZERO",
-  "sqlState" : "22012",
-  "messageParameters" : {
-    "config" : "\"spark.sql.ansi.enabled\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 12,
-    "stopIndex" : 100,
-    "fragment" : "10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2\n  where t1.a1 = t2.b1) )"
-  } ]
-}
+0	1
+1	1
 
 
 -- !query
@@ -802,6 +789,39 @@ struct<a1:int,a:bigint>
 
 
 -- !query
+select a1, ( select count(*) from (select distinct 10 / coalesce(m, 0) d from (select max(b2) m
+  from t2 where t1.a1 = t2.b1)) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:bigint>
+-- !query output
+0	1
+1	0
+
+
+-- !query
+select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select distinct
+  -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:bigint>
+-- !query output
+0	0
+1	0
+
+
+-- !query
+select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select m from
+  (select -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) group by m) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:bigint>
+-- !query output
+0	0
+1	0
+
+
+-- !query
 select a1, ( select max(10 / c) from (select count(*) c from t2 where t1.a1 = t2.b1) ) a
 from t1 where a1 = 0 order by a1
 -- !query schema
@@ -1009,6 +1029,30 @@ struct<a1:int,a:double>
 
 
 -- !query
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DIVIDE_BY_ZERO",
+  "sqlState" : "22012",
+  "messageParameters" : {
+    "config" : "\"spark.sql.ansi.enabled\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 12,
+    "stopIndex" : 100,
+    "fragment" : "10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2\n  where t1.a1 = t2.b1) )"
+  } ]
+}
+
+
+-- !query
 select cast(o.d as string) d, ( select count(*) filter (where m is null)
   from (select max(b.v) m from values ('0.0', 1) as b(s, v) where b.s = cast(o.d as string)) ) c
 from values (cast('-0.0' as double)), (cast('0.0' as double)) as o(d) order by 1
@@ -1056,6 +1100,28 @@ struct<a1:int,a:bigint>
 -- !query output
 0	2
 1	0
+
+
+-- !query
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t1.a1 = t2.b1)) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:bigint>
+-- !query output
+0	1
+1	0
+
+
+-- !query
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:double>
+-- !query output
+0	3.3333333333333335
+1	NULL
 
 
 -- !query

@@ -22,6 +22,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.ScalarSubquery._
@@ -33,7 +34,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXISTS_SUBQUERY, IN_SUBQUERY, LATERAL_JOIN, LIST_SUBQUERY, PLAN_EXPRESSION, SCALAR_SUBQUERY, USER_DEFINED_AGGREGATION}
-import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
+import org.apache.spark.sql.catalyst.util.{ArrayData, MapData, UnsafeRowUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION, OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION,
@@ -1068,6 +1069,28 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
   }
 
   /**
+   * Whether NormalizeFloatingNumbers changes `value` of type `dt`, e.g. -0.0, also inside a struct,
+   * an array or the values of a map.
+   */
+  private def changedByNormalization(value: Any, dt: DataType): Boolean = (value, dt) match {
+    case (null, _) => false
+    case (f: Float, FloatType) =>
+      val n = NormalizeFloatingNumbers.FLOAT_NORMALIZER(f).asInstanceOf[Float]
+      java.lang.Float.floatToRawIntBits(n) != java.lang.Float.floatToRawIntBits(f)
+    case (d: Double, DoubleType) =>
+      val n = NormalizeFloatingNumbers.DOUBLE_NORMALIZER(d).asInstanceOf[Double]
+      java.lang.Double.doubleToRawLongBits(n) != java.lang.Double.doubleToRawLongBits(d)
+    case (r: InternalRow, StructType(fields)) =>
+      fields.indices.exists(i => changedByNormalization(r.get(i, fields(i).dataType),
+        fields(i).dataType))
+    case (a: ArrayData, ArrayType(et, _)) =>
+      (0 until a.numElements()).exists(i => changedByNormalization(a.get(i, et), et))
+    case (m: MapData, MapType(_, vt, _)) =>
+      changedByNormalization(m.valueArray(), ArrayType(vt))
+    case _ => false
+  }
+
+  /**
    * Returns an expression that computes `ae` over the single input row `row` (the values of the
    * attributes of the input, by expression ID), or None if it cannot. For a
    * [[DeclarativeAggregate]], the expression applies its update expressions once to its initial
@@ -1132,20 +1155,19 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
    *
    * Returns None unless `plan` is an Aggregate over a chain of Projects, SubqueryAliases,
    * Distincts and Aggregates down to the first other node, the correlated input. After
-   * decorrelation, which groups each correlated Aggregate and Distinct of the chain by the outer
-   * (domain) columns, each node of the chain returns a row for an outer row if its child does, so
-   * the decorrelated subquery returns no row for an outer row only if the correlated input is
-   * empty for it. That holds if the correlated
-   * input has no correlated Aggregate without grouping expressions, whose row decorrelation loses,
-   * and if the domain joins that decorrelation adds there anyway, e.g. for a non-equality
-   * correlation, have every outer row (they compute the outer input again), and if no
-   * correlation that decorrelation pulls up reads an expression other than the column itself or
-   * a FLOAT widened to a DOUBLE over an inner column whose values grouping can merge, e.g. a cast
-   * of a DOUBLE to a string (PullupCorrelatedPredicates uses the result in both cases only where
-   * it is the result of every outer row, see rewriteSubQueries). So for such an outer row the
-   * correlated input is taken as empty, and the chain is evaluated over it as before
-   * decorrelation: an
-   * Aggregate without grouping expressions returns one row on empty input, of the results of its
+   * decorrelation, which keeps the outer (domain) columns in the output of each node of the chain
+   * and groups each correlated Aggregate of it by them, each node of the chain returns a row for
+   * an outer row if its child does, so the decorrelated subquery returns no row for an outer row
+   * only if the correlated input is empty for it. That holds if the correlated input has no
+   * correlated Aggregate without grouping expressions, whose row decorrelation loses, and if the
+   * domain joins that decorrelation adds there anyway, e.g. for a non-equality correlation, have
+   * every outer row (they compute the outer input again), and if no correlation that decorrelation
+   * pulls up reads an expression other than the column itself or a FLOAT widened to a DOUBLE over
+   * an inner column whose values grouping can merge, e.g. a cast of a DOUBLE to a string
+   * (PullupCorrelatedPredicates uses the result in both cases only where it is the result of every
+   * outer row, see rewriteSubQueries). So for such an outer row the correlated input is taken as
+   * empty, and the chain is evaluated over it as before decorrelation: an Aggregate without
+   * grouping expressions returns one row on empty input, of the results of its
    * aggregate functions over no rows (see evalAggregateFunctionOnEmptyInput), and an Aggregate
    * over that one row returns one row of its functions over it (see evalAggregateOnOneRow); a
    * function that cannot be computed gives a NonLiteralValue. An outer reference in the chain
@@ -1164,8 +1186,8 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
       row.map { case (id, e) => id -> literalOrPlaceholder(e) }
     def rowsOf(lp: LogicalPlan): Option[Option[Map[ExprId, Expression]]] = lp match {
       case SubqueryAlias(_, child) => rowsOf(child)
-      // At most one row, which it returns as it is.
-      case Distinct(child) => rowsOf(child)
+      // As the Aggregate that ReplaceDistinctWithAggregate turns it into later.
+      case Distinct(child) => rowsOf(Aggregate(child.output, child.output, child))
       case Project(projectList, child) =>
         rowsOf(child).map(_.map(row => placeholders(projectList.map(ne =>
           (ne.exprId, bindingExpr(ne, row))).toMap)))
@@ -1179,6 +1201,12 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
           // is not taken.
           case Some(row) if !a.groupingExpressions.forall(g =>
               bindingExpr(g, row).isInstanceOf[Literal]) => None
+          // Execution can normalize a floating-point grouping key, e.g. -0.0 into 0.0 (see
+          // NormalizeFloatingNumbers), so a key that normalization changes is not taken either.
+          case Some(row) if a.groupingExpressions.exists(g => bindingExpr(g, row) match {
+              case l: Literal => changedByNormalization(l.value, l.dataType)
+              case _ => false
+            }) => None
           case Some(row) =>
             // The Aggregate returns one row over the row, so a function that cannot be computed
             // over it, e.g. PERCENTILE or a user-defined one, gives a NonLiteralValue, as over no

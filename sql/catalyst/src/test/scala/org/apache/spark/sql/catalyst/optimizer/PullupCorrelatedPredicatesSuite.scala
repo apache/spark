@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, USER_DEFINE
 import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction => V2AggregateFunction}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, DoubleType, IntegerType, LongType, MapType, StringType}
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, IntegerType, LongType, MapType, StringType}
 import org.apache.spark.util.ThreadUtils
 
 // A DeclarativeAggregate whose evaluate expression does not have its data type.
@@ -336,7 +336,8 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     val belowUnion = testRelation2.where($"a" === $"c").select($"d")
       .union(testRelation2.where($"a" === $"c").select($"d")).groupBy()(max($"d").as("s"))
     val overDouble = testRelation2.where($"b" > $"d").groupBy()(max($"d").as("s"))
-    Seq(nonEquality, belowUnion, overDouble).foreach { lower =>
+    // Also through a DISTINCT between.
+    Seq(nonEquality, belowUnion, overDouble, Distinct(nonEquality)).foreach { lower =>
       assert(countBugResult(lower) == Some("1"), lower)
       assert(countBugResult(lower, outer = nonDeterministicOuter) == Some("1"), lower)
       // Also for a grouped top aggregate, which sees the one group of the row of the MAX.
@@ -467,11 +468,33 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     assert(countBugResult(lowerWithLiteral, Seq(sum($"s"))) == Some("10"))
     assert(countBugResult(lowerMax.groupBy()(max($"s").as("s"))) == Some("1"))
     assert(countBugResult(lowerMax.groupBy($"s")($"s")) == Some("1"))
-    // And through a DISTINCT between, which returns the row as it is.
+    // And through a DISTINCT between, which is computed as an aggregate grouped by its columns,
+    // also for a grouped top aggregate.
     assert(countBugHandling(Distinct(lowerMax)) == inConstructLeftJoins)
     assert(countBugResult(Distinct(lowerMax)) == Some("1"))
     assert(countBugResult(Distinct(lowerMax.select(coalesce($"s", Literal(2.0)).as("t"))),
       Seq(sum($"t"))) == Some("2.0"))
+    assert(countBugResult(Distinct(lowerMax), grouping = Seq($"s")) == Some("1"))
+    // A grouping key that normalization of floating-point values changes, -0.0 also in a struct,
+    // an array or the values of a map, is not taken, through a DISTINCT or a GROUP BY, and the
+    // subquery keeps the handling of before; 0.0 is taken.
+    // A set operation, such as DISTINCT, does not take a map.
+    Seq[(Expression => Expression, Boolean)](identity[Expression] _ -> true,
+        ((e: Expression) => CreateStruct(Seq(e))) -> true,
+        ((e: Expression) => CreateArray(Seq(e))) -> true,
+        ((e: Expression) => Cast(e, FloatType)) -> true,
+        ((e: Expression) => CreateMap(Seq(Literal(1), e))) -> false).foreach { case (wrap, set) =>
+      val negZero = lowerMax.select(wrap(coalesce($"s", Literal(-0.0))).as("t"))
+      val zero = lowerMax.select(wrap(coalesce($"s", Literal(0.0))).as("t"))
+      assert(countBugResult(negZero, Seq(count($"t")), Seq($"t")).isEmpty, negZero)
+      assert(countBugResult(zero, Seq(count($"t")), Seq($"t")) == Some("1"), zero)
+      if (set) {
+        assert(countBugResult(Distinct(negZero), Seq(count($"t"))).isEmpty, negZero)
+        assert(countBugHandling(Distinct(negZero), Seq(count($"t"))) ==
+          asBefore(countBugHandling(Distinct(negZero), Seq(count($"t")))), negZero)
+        assert(countBugResult(Distinct(zero), Seq(count($"t"))) == Some("1"), zero)
+      }
+    }
     // A grouped aggregate below returns no row on empty input, so the MAX over it is NULL, not
     // the MAX over a row with its COUNT of 0.
     val groupedBelow = testRelation2.where($"a" === $"c").groupBy($"d")(count(Literal(1)).as("n"))
@@ -519,6 +542,7 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
       // also for a grouping key.
       assert(countBugResult(failing, Seq(sum($"t"))).isEmpty)
       assert(countBugResult(failing, grouping = Seq($"t")).isEmpty)
+      assert(countBugResult(Distinct(failing)).isEmpty)
       assert(countBugResult(failing, Seq(collectList($"t"))).isEmpty)
       // Nor for one that evaluation could get without the failing value, e.g. COALESCE(1, t).
       assert(countBugResult(failing, Seq(sum(coalesce(Literal(1.0), $"t")))).isEmpty)

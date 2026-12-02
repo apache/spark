@@ -413,20 +413,23 @@ Sort [a1#x ASC NULLS FIRST], true
 
 
 -- !query
-select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
-  where t1.a1 = t2.b1) ) a
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t2.b1 < t1.a1)) ) a
 from t1 order by a1
 -- !query analysis
 Sort [a1#x ASC NULLS FIRST], true
-+- Project [a1#x, (cast(10 as double) / cast(scalar-subquery#x [a1#x] as double)) AS a#x]
-   :  +- Aggregate [sum(coalesce(m#x, 0)) AS sum(coalesce(m, 0))#xL]
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#xL]
+   :  +- Aggregate [count(1) AS count(1)#xL]
    :     +- SubqueryAlias __auto_generated_subquery_name
-   :        +- Aggregate [max(b2#x) AS m#x]
-   :           +- Filter (outer(a1#x) = b1#x)
-   :              +- SubqueryAlias spark_catalog.default.t2
-   :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
-   :                    +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
-   :                       +- LocalRelation [col1#x, col2#x]
+   :        +- Distinct
+   :           +- Project [m#x]
+   :              +- SubqueryAlias __auto_generated_subquery_name
+   :                 +- Aggregate [max(b2#x) AS m#x]
+   :                    +- Filter (b1#x < outer(a1#x))
+   :                       +- SubqueryAlias spark_catalog.default.t2
+   :                          +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                             +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                                +- LocalRelation [col1#x, col2#x]
    +- SubqueryAlias spark_catalog.default.t1
       +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
          +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
@@ -1573,6 +1576,75 @@ Sort [a1#x ASC NULLS FIRST], true
 
 
 -- !query
+select a1, ( select count(*) from (select distinct 10 / coalesce(m, 0) d from (select max(b2) m
+  from t2 where t1.a1 = t2.b1)) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#xL]
+   :  +- Aggregate [count(1) AS count(1)#xL]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Distinct
+   :           +- Project [(cast(10 as double) / cast(coalesce(m#x, 0) as double)) AS d#x]
+   :              +- SubqueryAlias __auto_generated_subquery_name
+   :                 +- Aggregate [max(b2#x) AS m#x]
+   :                    +- Filter (outer(a1#x) = b1#x)
+   :                       +- SubqueryAlias spark_catalog.default.t2
+   :                          +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                             +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                                +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select distinct
+  -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#xL]
+   :  +- Aggregate [count(1) FILTER (WHERE (cast(m#x as string) = -0.0)) AS count(1) FILTER (WHERE (CAST(m AS STRING) = -0.0))#xL]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Distinct
+   :           +- Aggregate [-coalesce(sum(cast(b2#x as double)), 0.0) AS m#x]
+   :              +- Filter (outer(a1#x) = b1#x)
+   :                 +- SubqueryAlias spark_catalog.default.t2
+   :                    +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                       +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                          +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select m from
+  (select -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) group by m) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#xL]
+   :  +- Aggregate [count(1) FILTER (WHERE (cast(m#x as string) = -0.0)) AS count(1) FILTER (WHERE (CAST(m AS STRING) = -0.0))#xL]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Aggregate [m#x], [m#x]
+   :           +- SubqueryAlias __auto_generated_subquery_name
+   :              +- Aggregate [-coalesce(sum(cast(b2#x as double)), 0.0) AS m#x]
+   :                 +- Filter (outer(a1#x) = b1#x)
+   :                    +- SubqueryAlias spark_catalog.default.t2
+   :                       +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                          +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                             +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
 select a1, ( select max(10 / c) from (select count(*) c from t2 where t1.a1 = t2.b1) ) a
 from t1 where a1 = 0 order by a1
 -- !query analysis
@@ -1975,6 +2047,27 @@ Sort [a1#x ASC NULLS FIRST], true
 
 
 -- !query
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, (cast(10 as double) / cast(scalar-subquery#x [a1#x] as double)) AS a#x]
+   :  +- Aggregate [sum(coalesce(m#x, 0)) AS sum(coalesce(m, 0))#xL]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Aggregate [max(b2#x) AS m#x]
+   :           +- Filter (outer(a1#x) = b1#x)
+   :              +- SubqueryAlias spark_catalog.default.t2
+   :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                    +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                       +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
 select cast(o.d as string) d, ( select count(*) filter (where m is null)
   from (select max(b.v) m from values ('0.0', 1) as b(s, v) where b.s = cast(o.d as string)) ) c
 from values (cast('-0.0' as double)), (cast('0.0' as double)) as o(d) order by 1
@@ -2043,6 +2136,51 @@ Sort [a1#x ASC NULLS FIRST], true
    :  +- Aggregate [sum(cnt#xL) AS sum(cnt)#xL]
    :     +- SubqueryAlias __auto_generated_subquery_name
    :        +- Aggregate [count(1) AS cnt#xL]
+   :           +- Filter (outer(a1#x) = b1#x)
+   :              +- SubqueryAlias spark_catalog.default.t2
+   :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                    +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                       +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t1.a1 = t2.b1)) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, scalar-subquery#x [a1#x] AS a#xL]
+   :  +- Aggregate [count(1) AS count(1)#xL]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Distinct
+   :           +- Project [m#x]
+   :              +- SubqueryAlias __auto_generated_subquery_name
+   :                 +- Aggregate [max(b2#x) AS m#x]
+   :                    +- Filter (outer(a1#x) = b1#x)
+   :                       +- SubqueryAlias spark_catalog.default.t2
+   :                          +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])
+   :                             +- Project [cast(col1#x as int) AS b1#x, cast(col2#x as int) AS b2#x]
+   :                                +- LocalRelation [col1#x, col2#x]
+   +- SubqueryAlias spark_catalog.default.t1
+      +- View (`spark_catalog`.`default`.`t1`, [a1#x, a2#x])
+         +- Project [cast(col1#x as int) AS a1#x, cast(col2#x as int) AS a2#x]
+            +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query analysis
+Sort [a1#x ASC NULLS FIRST], true
++- Project [a1#x, (cast(10 as double) / cast(scalar-subquery#x [a1#x] as double)) AS a#x]
+   :  +- Aggregate [sum(coalesce(m#x, 0)) AS sum(coalesce(m, 0))#xL]
+   :     +- SubqueryAlias __auto_generated_subquery_name
+   :        +- Aggregate [max(b2#x) AS m#x]
    :           +- Filter (outer(a1#x) = b1#x)
    :              +- SubqueryAlias spark_catalog.default.t2
    :                 +- View (`spark_catalog`.`default`.`t2`, [b1#x, b2#x])

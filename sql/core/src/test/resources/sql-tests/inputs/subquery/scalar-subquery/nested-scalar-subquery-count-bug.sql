@@ -85,10 +85,10 @@ select a1, ( select sum(m) from (select distinct coalesce(m, 10) m from (select 
   where t1.a1 = t2.b1)) ) a
 from t1 order by a1;
 
--- with an expression over the subquery that fails on the corrected result for an outer row
--- without matching rows, 0, which fails the query, unlike the wrong NULL of before
-select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
-  where t1.a1 = t2.b1) ) a
+-- with a DISTINCT between over a non-equality correlated predicate, for which decorrelation adds
+-- a domain join: COUNT(*) gets the result of every outer row
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t2.b1 < t1.a1)) ) a
 from t1 order by a1;
 
 -- with a grouped top aggregate
@@ -309,9 +309,23 @@ select a1, ( select count(*) from (select 10 / coalesce(max(b2), 0) d from t2
 from t1 order by a1;
 
 -- with a grouping key that fails on the value over no rows, which keeps the result of before,
--- unlike the uncorrelated form of the query, which fails
+-- unlike the uncorrelated form of the query, which fails, also as a DISTINCT column
 select a1, ( select count(*) from (select max(b2) m from t2 where t1.a1 = t2.b1)
   group by 10 / coalesce(m, 0) ) a
+from t1 order by a1;
+
+select a1, ( select count(*) from (select distinct 10 / coalesce(m, 0) d from (select max(b2) m
+  from t2 where t1.a1 = t2.b1)) ) a
+from t1 order by a1;
+
+-- with a grouping key that normalization of floating-point values changes, -0.0, which keeps
+-- the result of before, through a DISTINCT and a GROUP BY
+select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select distinct
+  -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
+select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select m from
+  (select -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) group by m) ) a
 from t1 order by a1;
 
 -- with a top aggregate over an expression of a lower COUNT, and with a nested correlated
@@ -403,6 +417,12 @@ from values (-0.0D), (2.0D) as o(d) order by 1;
 select a1, ( select 10 / count(*) from (select max(b2) m from t2 where t1.a1 = t2.b1) ) a
 from t1 order by a1;
 
+-- with an expression over the subquery that fails on the corrected result for an outer row
+-- without matching rows, 0 (in ANSI mode), which fails the query, unlike the wrong NULL of before
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
 -- with outer values that compare equal but differ, -0.0 and 0.0, correlated through a string
 select cast(o.d as string) d, ( select count(*) filter (where m is null)
   from (select max(b.v) m from values ('0.0', 1) as b(s, v) where b.s = cast(o.d as string)) ) c
@@ -420,6 +440,14 @@ select a1, ( select count(*) from (select max(b2) m from t2 where t1.a1 = t2.b1)
 from t1 order by a1;
 
 select a1, ( select sum(cnt) from (select count(*) cnt from t2 where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t1.a1 = t2.b1)) ) a
+from t1 order by a1;
+
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
 from t1 order by a1;
 
 reset spark.sql.legacy.scalarSubqueryNestedAggregateCountBugBehavior;
