@@ -429,7 +429,9 @@ Security options for the Spark History Server are covered more detail in the
         see which patterns are supported, if any. This configuration has no effect on a live application, it only
         affects the history server.
         <p/>
-        For now, only YARN mode supports this configuration
+        For now, only YARN and K8s cluster manager supports this configuration. For K8s, the
+        <code>&#123;&#123;APP_ID&#125;&#125;</code> and <code>&#123;&#123;EXECUTOR_ID&#125;&#125;</code> patterns
+        are available when the application sets <code>spark.ui.custom.executor.log.url</code>.
     </td>
     <td>3.0.0</td>
   </tr>
@@ -438,9 +440,9 @@ Security options for the Spark History Server are covered more detail in the
     <td>true</td>
     <td>
         Specifies whether to apply custom spark executor log URL to incomplete applications as well.
-        If executor logs for running applications should be provided as origin log URLs, set this to `false`.
+        If executor logs for running applications should be provided as origin log URLs, set this to <code>false</code>.
         Please note that incomplete applications may include applications which didn't shutdown gracefully.
-        Even this is set to `true`, this configuration has no effect on a live application, it only affects the history server.
+        Even this is set to <code>true</code>, this configuration has no effect on a live application, it only affects the history server.
     </td>
     <td>3.0.0</td>
   </tr>
