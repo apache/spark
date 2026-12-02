@@ -622,7 +622,9 @@ object StructType extends AbstractDataType {
                     nullable = leftNullable || rightNullable)
                 } catch {
                   case NonFatal(e) =>
-                    throw DataTypeErrors.cannotMergeIncompatibleDataTypesError(leftType, rightType)
+                    throw DataTypeErrors.cannotMergeIncompatibleDataTypesError(
+                      leftType,
+                      rightType)
                 }
               // The left declared CHAR/VARCHAR type is stale when the merged type or the right
               // declared type differs from it.
@@ -674,12 +676,14 @@ object StructType extends AbstractDataType {
       DataType.replaceCharVarcharWithCollationPreservingString(dt)
     val mergedTypeString = Try {
       merge(declaredType(mergedField), declaredType(rightField), caseSensitive)
-    }.toOption.filter { raw =>
-      DataType.equalsIgnoreNullability(storageType(raw), storageType(mergedField.dataType)) &&
+    }.toOption
+      .filter { raw =>
+        DataType.equalsIgnoreNullability(storageType(raw), storageType(mergedField.dataType)) &&
         // Keep only a type string that parses back to the same type.
         Try(DataTypeParser.parseDataType(raw.catalogString)).toOption
           .exists(DataType.equalsIgnoreNullability(_, raw))
-    }.map(_.catalogString)
+      }
+      .map(_.catalogString)
     val builder = new MetadataBuilder().withMetadata(mergedField.metadata)
     mergedTypeString match {
       case Some(raw) => builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, raw)
