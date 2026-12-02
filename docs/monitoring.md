@@ -445,6 +445,38 @@ Security options for the Spark History Server are covered more detail in the
     <td>3.0.0</td>
   </tr>
   <tr>
+    <td>spark.history.custom.driver.log.url</td>
+    <td>(none)</td>
+    <td>
+        Specifies custom spark driver log URL for supporting external log service instead of using
+        cluster managers' driver log URLs in the history server. The pattern can use the attributes
+        recorded together with the driver log URLs in the event log. If the driver recorded no log
+        URLs, the pattern can use <code>&#123;&#123;APP_ID&#125;&#125;</code>, which is replaced
+        with the application ID. If an attribute used in the pattern is not available, the original
+        driver log URLs are shown. If this is not set,
+        <code>spark.history.custom.executor.log.url</code> also applies to the driver. Whether this
+        applies to incomplete applications is controlled by
+        <code>spark.history.custom.driver.log.url.applyIncompleteApplication</code>.
+        This configuration has no effect on a live application, it only affects the history server.
+        <p/>
+        For example, on Kubernetes, where the driver records no log URLs:
+        <code>https://log-server/log?appId=&#123;&#123;APP_ID&#125;&#125;&amp;execId=driver</code>
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.custom.driver.log.url.applyIncompleteApplication</td>
+    <td><code>spark.history.custom.executor.log.url.applyIncompleteApplication</code></td>
+    <td>
+        Specifies whether to apply custom spark driver log URL to incomplete applications as well.
+        If driver logs for running applications should be provided as the original log URLs, set
+        this to `false`. Please note that incomplete applications may include applications which
+        didn't shut down gracefully. Even if this is set to `true`, this configuration has no effect
+        on a live application, it only affects the history server.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
     <td>spark.history.fs.eventLog.maxLineLength</td>
     <td>256m</td>
     <td>

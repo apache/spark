@@ -348,6 +348,33 @@ private[spark] object History {
       .booleanConf
       .createWithDefault(true)
 
+  val CUSTOM_DRIVER_LOG_URL = ConfigBuilder("spark.history.custom.driver.log.url")
+    .doc("Specifies custom spark driver log url for supporting external log service instead of " +
+      "using cluster managers' driver log urls in the history server. The pattern can use the " +
+      "attributes recorded together with the driver log urls in the event log. If the driver " +
+      "recorded no log urls, the pattern can use {{APP_ID}}, which is replaced with the " +
+      "application ID. If an attribute used in the pattern is not available, the original " +
+      s"driver log urls are shown. If this is not set, ${CUSTOM_EXECUTOR_LOG_URL.key} also " +
+      "applies to the driver. Whether this applies to incomplete applications is controlled by " +
+      "spark.history.custom.driver.log.url.applyIncompleteApplication. " +
+      "This configuration has no effect on a live application, it only affects the history server.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .stringConf
+    .createOptional
+
+  val APPLY_CUSTOM_DRIVER_LOG_URL_TO_INCOMPLETE_APP =
+    ConfigBuilder("spark.history.custom.driver.log.url.applyIncompleteApplication")
+      .doc("Whether to apply custom driver log url, as specified by " +
+        s"${CUSTOM_DRIVER_LOG_URL.key}, to incomplete application as well. If this is false, " +
+        "the original driver log urls are shown for incomplete applications. Falls back to " +
+        s"${APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP.key} if not set. " +
+        "Even if this is true, this still only affects the behavior of the history server, " +
+        "not running spark applications.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP)
+
   val HYBRID_STORE_ENABLED = ConfigBuilder("spark.history.store.hybridStore.enabled")
     .doc("Whether to use HybridStore as the store when parsing event logs. " +
       "HybridStore will first write data to an in-memory store and having a background thread " +
