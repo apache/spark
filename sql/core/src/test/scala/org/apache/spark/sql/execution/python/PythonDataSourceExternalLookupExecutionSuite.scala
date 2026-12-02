@@ -357,17 +357,24 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
     }
   }
 
+  // The matches of one key in the early-stop tests. In batches of one row, their response is far
+  // larger than what a loopback socket buffers, a few MB, so the worker blocks on its full socket
+  // long before its last row, however late the cancel comes, and only a cancel that works stops
+  // the lookup before it has yielded them all.
+  private val earlyStopMatches = 100000
+
   test("a semi join reads no further than its answer") {
-    // Each key matches 5000 rows, in batches of 10, and the first match decides a stream row.
-    withLookupSource(confs = Seq(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10"))(
-        "repeat" -> "5000") { (lookup, markerDir) =>
+    // Each key matches `earlyStopMatches` rows, in batches of one row, and the first match
+    // decides a stream row.
+    withLookupSource(confs = Seq(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1"))(
+        "repeat" -> earlyStopMatches.toString) { (lookup, markerDir) =>
       val stream = idStream(Some(1L))
       checkStream(stream.join(lookup, stream("sid") === lookup("id"), "left_semi"),
         Seq(Row(1L)))
       val yielded = events(markerDir).collect {
         case event if event.startsWith("finally ") => event.stripPrefix("finally ").toInt
       }
-      assert(yielded.length === 1 && yielded.head < 5000, yielded)
+      assert(yielded.length === 1 && yielded.head < earlyStopMatches, yielded)
       assert(events(markerDir).last === "close")
     }
   }
@@ -420,8 +427,8 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
   }
 
   test("a limit above a lookup join ends its readers gracefully") {
-    withLookupSource(confs = Seq(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10"))(
-        "repeat" -> "5000") { (lookup, markerDir) =>
+    withLookupSource(confs = Seq(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1"))(
+        "repeat" -> earlyStopMatches.toString) { (lookup, markerDir) =>
       val stream = idStream(Some(1L))
       val run = runStream(stream.join(lookup, stream("sid") === lookup("id")).limit(3))
       assert(run.rows.length === 3)
@@ -431,7 +438,7 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
       val yielded = readerEvents.collect {
         case event if event.startsWith("finally ") => event.stripPrefix("finally ").toInt
       }
-      assert(yielded.length === 1 && yielded.head < 5000, yielded)
+      assert(yielded.length === 1 && yielded.head < earlyStopMatches, yielded)
     }
   }
 

@@ -1623,7 +1623,8 @@ class DataSourceLookupReader(ABC):
         the result to its end, Spark waits for the generator to stop for at most
         `spark.python.task.killTimeout`, or 2 seconds when that is 0 or less, and otherwise ends
         the Python worker and fails the task. As Python checks for the stop between results,
-        only a generator that blocks for longer than that between two results fails the task.
+        the generator fails the task only when it takes longer than that to stop: to reach its
+        next result and then to run its `finally` and `with` blocks.
 
         `spark.sql.pyspark.dataSource.profiler` does not profile this method or :meth:`close`.
 
