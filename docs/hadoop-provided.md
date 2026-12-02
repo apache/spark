@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Using Spark's "Hadoop Free" Build
 title: Using Spark's "Hadoop Free" Build
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more

@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Integration with Cloud Infrastructures
 title: Integration with Cloud Infrastructures
 description: Introduction to cloud storage support in Apache Spark SPARK_VERSION_SHORT
 license: |

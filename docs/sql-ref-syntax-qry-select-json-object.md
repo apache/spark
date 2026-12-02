@@ -1,7 +1,6 @@
 ---
 layout: global
 title: JSON_OBJECT
-displayTitle: JSON_OBJECT
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

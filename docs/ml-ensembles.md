@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Tree ensemble methods
-displayTitle: Tree ensemble methods
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
