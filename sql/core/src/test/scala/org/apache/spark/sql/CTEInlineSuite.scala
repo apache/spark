@@ -91,30 +91,87 @@ abstract class CTEInlineSuiteBase
     }
   }
 
-  test("SPARK-49030: CTE with an unordered limit referenced more than once is not inlined") {
-    withTempView("t") {
-      spark.range(100).toDF("id").createOrReplaceTempView("t")
+  Seq(
+    "LIMIT" -> "select id from range(100) limit 10",
+    "OFFSET" -> "select id from range(100) offset 10",
+    "LIMIT below an aggregate" ->
+      "select max(id) as id from (select id from range(100) limit 10)",
+    "LIMIT in a scalar subquery" -> "select (select id from range(100) limit 1) as id",
+    "LIMIT in an IN subquery" ->
+      "select id from range(100) where id in (select id from range(100) limit 5)",
+    "LIMIT after SORT BY" -> "select id from range(100) sort by id limit 10",
+    "LIMIT after ORDER BY with ties" -> "select id from range(100) order by id % 5 limit 10"
+  ).foreach { case (label, definition) =>
+    test(s"SPARK-49030: CTE with $label referenced more than once is not inlined") {
       val df = sql(
-        """with v as (select * from t limit 10)
-          |select a.id from v a join v b on a.id = b.id
-        """.stripMargin)
+        s"""with v as ($definition)
+           |select count(*) from v a join v b on a.id > b.id
+           |""".stripMargin)
       assert(df.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]),
-        "CTE with an unordered LIMIT and multiple references should not be inlined.")
-      // Both sides must see the same rows, so every row joins with itself.
-      assert(df.count() == 10)
+        s"CTE with $label and multiple references should be evaluated once.")
     }
   }
 
-  test("SPARK-49030: CTE with an ordered limit or a single reference is inlined") {
-    withTempView("t") {
-      spark.range(100).toDF("id").createOrReplaceTempView("t")
-      val ordered = sql(
-        """with v as (select * from t order by id limit 10)
-          |select a.id from v a join v b on a.id = b.id
-        """.stripMargin)
-      assert(!ordered.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
-      val single = sql("with v as (select * from t limit 10) select * from v")
-      assert(!single.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+  test("SPARK-49030: CTE with a limit is inlined for a single reference or NOT MATERIALIZED") {
+    val single = sql("with v as (select id from range(100) limit 10) select * from v")
+    assert(!single.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+
+    val notMaterialized = sql(
+      """with v as not materialized (select id from range(100) limit 10)
+        |select a.id from v a join v b on a.id = b.id
+        |""".stripMargin)
+    assert(!notMaterialized.queryExecution.optimizedPlan.exists(
+      _.isInstanceOf[RepartitionOperation]))
+  }
+
+  test("SPARK-49030: LIMIT ALL preserves both references to a recursive CTE with an anchor limit") {
+    withSQLConf(SQLConf.CTE_RECURSION_ROW_LIMIT.key -> "2") {
+      val df = sql(
+        """with recursive v(n) as (
+          |  (select cast(id as int) from range(1, 10, 1, 1) limit 1)
+          |  union all
+          |  select n + 1 from v where n < 5
+          |)
+          |(select n from v limit all) union all (select n from v limit all)
+          |""".stripMargin)
+      checkAnswer(df, (1 to 5).flatMap(n => Seq(Row(n), Row(n))))
+    }
+  }
+
+  test("SPARK-49030: CTE with a limit is inlined on a correlated path") {
+    val df = sql(
+      """select o.id, (
+        |  with v as (select id from range(10) order by id limit 3)
+        |  select count(*) from v a join v b on a.id = b.id where a.id = o.id
+        |) from range(4) o
+        |""".stripMargin)
+    checkAnswer(df, Seq(Row(0L, 1L), Row(1L, 1L), Row(2L, 1L), Row(3L, 0L)))
+  }
+
+  test("SPARK-49030: CTE with a limit stays shared below a correlated filter") {
+    val df = sql(
+      """select o.id, (
+        |  select count(*) from (
+        |    with v as (select id from range(10) order by id limit 3)
+        |    select a.id from v a join v b on a.id = b.id
+        |  ) q where q.id = o.id
+        |) from range(4) o
+        |""".stripMargin)
+    checkAnswer(df, Seq(Row(0L, 1L), Row(1L, 1L), Row(2L, 1L), Row(3L, 0L)))
+    assert(df.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+  }
+
+  test("SPARK-49030: per-reference limits reach recursion through a CTE wrapper") {
+    withSQLConf(SQLConf.CTE_RECURSION_ROW_LIMIT.key -> "2") {
+      val df = sql(
+        """with recursive r(n) as (
+          |  select 1 union all select n + 1 from r where n < 5
+          |), v as (
+          |  select n, (select id from range(10, 20, 1, 1) limit 1) as x from r
+          |)
+          |(select n, x from v limit 1) union all (select n, x from v limit 1)
+          |""".stripMargin)
+      checkAnswer(df, Seq(Row(1, 10L), Row(1, 10L)))
     }
   }
 

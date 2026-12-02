@@ -21,18 +21,19 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
-import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, OuterScopeReference, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, GlobalLimit, LocalLimit, LogicalPlan, Offset, Project, Sort, Subquery, SubqueryAlias, Tail, UnionLoop, WithCTE}
+import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, OuterScopeReference, SubExprUtils, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, GlobalLimit, LocalLimit, LogicalPlan, Offset, Project, Subquery, Tail, UnionLoop, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
 
 /**
  * Inlines CTE definitions into corresponding references if either of the conditions satisfies:
- * 1. The CTE definition does not contain any non-deterministic expressions (including a LIMIT,
- *    OFFSET or TAIL that is not applied on top of a sort, whose result depends on the physical
- *    row order and may differ across independently evaluated references) or contains attribute
- *    references to an outer query. If this CTE definition references another CTE definition that
- *    has non-deterministic expressions, it is still OK to inline the current CTE definition.
+ * 1. The CTE definition contains attribute references to an outer query, or it is deterministic.
+ *    LIMIT, OFFSET and TAIL can select different rows across independently evaluated references,
+ *    even with a sort when rows tie at the cutoff. A deterministic CTE with one of these
+ *    operators can still be inlined if its WITH is on a correlated path or its definition
+ *    contains a recursive loop. A reference to a shared CTE does not prevent inlining the
+ *    current CTE definition.
  * 2. The CTE definition is only referenced once throughout the main query and all the subqueries.
  *
  * A user-specified `MATERIALIZED` or `NOT MATERIALIZED` option on a CTE definition overrides the
@@ -84,7 +85,10 @@ case class InlineCTE(
     }
   }
 
-  private def shouldInline(cteDef: CTERelationDef, refCount: Int): Boolean = {
+  private def shouldInline(
+      cteDef: CTERelationDef,
+      refCount: Int,
+      isCorrelated: => Boolean): Boolean = {
     // A CTE definition that requests to skip inlining is never inlined, even in `alwaysInline`
     // mode, so that a producer can guarantee the CTE is materialized rather than duplicated.
     !cteDef.forceSkipInline && (alwaysInline || (cteDef.materialized match {
@@ -96,32 +100,18 @@ case class InlineCTE(
         // 1) It is fine to inline a CTE if it references another CTE that is non-deterministic;
         // 2) Any `CTERelationRef` that contains `OuterReference` would have been inlined first.
         refCount == 1 ||
-          (cteDef.deterministic && !containsUnorderedLimit(cteDef.child)) ||
+          (cteDef.deterministic && canInlineWithLimit(cteDef.child, isCorrelated)) ||
           cteDef.child.exists(_.expressions.exists(_.isInstanceOf[OuterReference]))
     }))
   }
 
-  /**
-   * Whether the plan contains a LIMIT, OFFSET or TAIL that is not applied on top of a sort. Such
-   * an operator returns an arbitrary subset of its input, so evaluating it separately for each
-   * reference of a CTE (e.g. in a self join) can yield different rows for each reference.
-   */
-  private def containsUnorderedLimit(plan: LogicalPlan): Boolean = {
-    def isSorted(p: LogicalPlan): Boolean = p match {
-      case _: Sort => true
-      case LocalLimit(_, c) => isSorted(c)
-      case Offset(_, c) => isSorted(c)
-      case Project(_, c) => isSorted(c)
-      case SubqueryAlias(_, c) => isSorted(c)
-      case _ => false
-    }
-    plan.exists {
-      case GlobalLimit(_, c) => !isSorted(c)
-      case LocalLimit(_, c) => !isSorted(c)
-      case Offset(_, c) => !isSorted(c)
-      case Tail(_, c) => !isSorted(c)
-      case _ => false
-    }
+  private def canInlineWithLimit(plan: LogicalPlan, isCorrelated: => Boolean): Boolean = {
+    val hasLimit = plan.collectFirstWithSubqueries {
+      case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail => true
+    }.isDefined
+    // The decorrelator cannot traverse a correlated WithCTE. Inlining also lets limits on
+    // individual references reach a UnionLoop that was inlined into a CTE wrapper.
+    !hasLimit || isCorrelated || plan.exists(_.isInstanceOf[UnionLoop])
   }
 
   private def validateNoOuterReferencesAcrossCTEBoundary(cteDef: CTERelationDef): Unit = {
@@ -264,12 +254,13 @@ case class InlineCTE(
       plan: LogicalPlan,
       cteMap: mutable.Map[Long, CTEReferenceInfo]): LogicalPlan = {
     plan match {
-      case WithCTE(child, cteDefs) =>
-        val notInlined = cteDefs.flatMap {cteDef =>
+      case withCTE @ WithCTE(child, cteDefs) =>
+        lazy val isCorrelated = SubExprUtils.hasOuterReferences(withCTE)
+        val notInlined = cteDefs.flatMap { cteDef =>
           val refInfo = cteMap(cteDef.id)
           if (refInfo.refCount > 0) {
             val newDef = refInfo.cteDef.copy(child = inlineCTE(refInfo.cteDef.child, cteMap))
-            val inlineDecision = shouldInline(newDef, refInfo.refCount)
+            val inlineDecision = shouldInline(newDef, refInfo.refCount, isCorrelated)
             cteMap(cteDef.id) = cteMap(cteDef.id).copy(
               cteDef = newDef, shouldInline = inlineDecision
             )
