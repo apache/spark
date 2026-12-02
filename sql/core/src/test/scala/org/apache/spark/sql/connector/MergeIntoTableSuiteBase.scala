@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, Data
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
 
 abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
   with AdaptiveSparkPlanHelper {
@@ -90,6 +90,16 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       numNotMatchedBySourceUpdatedRows: Long = 0,
       numNotMatchedBySourceDeletedRows: Long = 0,
       mergeExec: Option[MergeRowsExec] = None): DataFrame = {
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false),
+      StructField("num_updated_rows", LongType, nullable = false),
+      StructField("num_deleted_rows", LongType, nullable = false),
+      StructField("num_inserted_rows", LongType, nullable = false))))
+    checkAnswer(result, Row(
+      numUpdatedRows + numDeletedRows + numInsertedRows,
+      numUpdatedRows,
+      numDeletedRows,
+      numInsertedRows))
     checkMergeMetrics(
       numUpdatedRows,
       numDeletedRows,
@@ -828,8 +838,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       val sourceDF = Seq(3, 4, 5, 6).toDF("pk")
       sourceDF.createOrReplaceTempView("source")
 
-      sql(
-        s"""MERGE INTO $tableNameAsString t
+      validateMerge(
+        sql(s"""MERGE INTO $tableNameAsString t
            |USING source s
            |ON t.pk = s.pk
            |WHEN MATCHED THEN
@@ -838,7 +848,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
            | INSERT (pk, salary, dep) VALUES (s.pk, 0, 'new')
            |WHEN NOT MATCHED BY SOURCE THEN
            | DELETE
-           |""".stripMargin)
+           |""".stripMargin),
+        numUpdatedRows = 3,
+        numDeletedRows = 2,
+        numInsertedRows = 1,
+        numCopiedRows = 0,
+        numMatchedUpdatedRows = 3,
+        numNotMatchedBySourceDeletedRows = 2)
 
       checkAnswer(
         sql(s"SELECT * FROM $tableNameAsString"),

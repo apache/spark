@@ -78,6 +78,54 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
     }
   }
 
+  test("executeUpdate returns the affected row count of DSv2 writes") {
+    withConnection { conn =>
+      // the catalyst test jar is not on this classpath, but the testing connect server has it
+      conn.asInstanceOf[SparkConnectConnection].spark.conf.set(
+        "spark.sql.catalog.testcat",
+        "org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog")
+      Using.resource(conn.createStatement()) { stmt =>
+        assert(stmt.executeUpdate(
+          "CREATE TABLE testcat.t (pk INT NOT NULL, dep STRING) PARTITIONED BY (dep)") === 0)
+
+        assert(!stmt.execute("INSERT INTO testcat.t VALUES (1, 'hr'), (2, 'hr'), (3, 'it')"))
+        assert(stmt.getUpdateCount === 3)
+        assert(stmt.getResultSet === null)
+
+        val se = intercept[SQLException] {
+          stmt.executeQuery("INSERT INTO testcat.t VALUES (4, 'it')")
+        }
+        assert(se.getMessage === "The query does not produce a ResultSet.")
+
+        assert(stmt.executeUpdate("UPDATE testcat.t SET dep = 'it' WHERE pk <= 2") === 2)
+        assert(stmt.getUpdateCount === 2)
+
+        // a range condition makes this a row-level DELETE, which reports its count
+        assert(stmt.executeUpdate("DELETE FROM testcat.t WHERE pk < 2") === 1)
+        assert(stmt.getUpdateCount === 1)
+
+        // pk 2 is updated and pk 5 is inserted
+        assert(stmt.executeUpdate(
+          """MERGE INTO testcat.t AS target
+            |USING (SELECT * FROM VALUES (2, 'hr'), (5, 'hr') AS s(pk, dep)) AS source
+            |ON target.pk = source.pk
+            |WHEN MATCHED THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT *""".stripMargin) === 2)
+        assert(stmt.getUpdateCount === 2)
+
+        assert(stmt.executeUpdate("INSERT OVERWRITE testcat.t VALUES (6, 'hr')") === 1)
+        assert(stmt.executeUpdate("CREATE TABLE testcat.t2 AS SELECT * FROM testcat.t") === 1)
+
+        // a query is a result set even if one of its columns is named num_affected_rows
+        assert(stmt.execute("SELECT 1L AS num_affected_rows, 2L AS other"))
+        assert(stmt.getUpdateCount === -1)
+        Using.resource(stmt.getResultSet) { rs =>
+          assert(rs !== null)
+        }
+      }
+    }
+  }
+
   test("max rows from SparkConnectStatement") {
     def verifyMaxRows(
         expectedRows: Int, query: String)(stmt: Statement): Unit = {

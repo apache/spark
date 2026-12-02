@@ -445,12 +445,12 @@ class SupportsCatalogOptionsSuite extends SharedSparkSession with BeforeAndAfter
       val actualWriteOptions = mode match {
         case SaveMode.Append =>
           qe.executedPlan.collectFirst {
-            case AppendDataExec(_, _, write, _, _) =>
+            case AppendDataExec(_, _, _, write, _, _) =>
               write.toBatch.asInstanceOf[InMemoryBaseTable#Append].info.options
           }
         case SaveMode.Overwrite =>
           qe.executedPlan.collectFirst {
-            case OverwriteByExpressionExec(_, _, write, _, _) =>
+            case OverwriteByExpressionExec(_, _, _, write, _, _) =>
               write.toBatch.asInstanceOf[InMemoryBaseTable#TruncateAndAppend].info.options
           }
         case other => fail(s"unexpected save mode: $other")

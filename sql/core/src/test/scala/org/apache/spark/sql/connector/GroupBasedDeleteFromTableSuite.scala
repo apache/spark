@@ -95,7 +95,9 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
         sql(s"DELETE FROM $tableNameAsString WHERE id <= 1 AND rand() > 0.5")),
       condition = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
       parameters = Map(
-        "sqlExprs" -> "\"((id <= 1) AND (rand() > 0.5))\", \"((id <= 1) AND (rand() > 0.5))\""),
+        "sqlExprs" -> (
+          "\"((id <= 1) AND (rand() > 0.5))\", \"num_affected_rows\", " +
+            "\"((id <= 1) AND (rand() > 0.5))\"")),
       context = ExpectedContext(
         fragment = "DELETE FROM cat.ns1.test_table WHERE id <= 1 AND rand() > 0.5",
         start = 0,

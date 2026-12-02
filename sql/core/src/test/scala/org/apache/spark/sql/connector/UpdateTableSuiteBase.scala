@@ -29,7 +29,7 @@ import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, Lite
 import org.apache.spark.sql.connector.write.UpdateSummary
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
 
 abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
 
@@ -57,6 +57,9 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       result: DataFrame,
       numUpdatedRows: Long,
       numCopiedRows: Long): DataFrame = {
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false))))
+    checkAnswer(result, Row(numUpdatedRows))
     checkUpdateMetrics(numUpdatedRows, numCopiedRows)
     result
   }

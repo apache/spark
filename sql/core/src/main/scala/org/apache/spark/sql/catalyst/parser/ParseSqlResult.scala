@@ -717,13 +717,14 @@ object ParseSqlResult {
   /**
    * Select-list items with SQL types from the analyzed query output, so `*`
    * is expanded and names match analysis. INSERT reports the write projection
-   * (target columns), not the user's SELECT aliases.
+   * (target columns), not the user's SELECT aliases. DELETE, UPDATE and MERGE
+   * have no select list, so their affected-row counts are not reported.
    */
   private def collectTypedSelectList(
       analyzed: LogicalPlan,
       parsed: LogicalPlan): Seq[JObject] = {
     val query = primaryQueryPlan(analyzed)
-    if (query.resolved && query.output.nonEmpty) {
+    if (query.resolved && query.output.nonEmpty && !isRowLevelDmlCommand(query)) {
       query.output.map { attr =>
         JObject(
           "name" -> partsToJArray(Seq(attr.name)),
@@ -733,6 +734,14 @@ object ParseSqlResult {
     } else {
       collectSelectList(parsed)
     }
+  }
+
+  /** Whether `plan` is a DELETE, UPDATE or MERGE command, whose output is row counts. */
+  private def isRowLevelDmlCommand(plan: LogicalPlan): Boolean = plan match {
+    case _: RowLevelWrite | _: InsertOnlyMerge | _: DeleteFromTable | _: UpdateTable |
+         _: MergeIntoTable =>
+      true
+    case _ => false
   }
 
   private def uniqueIdentities(
@@ -1023,8 +1032,9 @@ object ParseSqlResult {
       primaryQueryPlan(query)
     case i: InsertIntoStatement => primaryQueryPlan(i.query)
     case d: DataWritingCommand => primaryQueryPlan(d.query)
-    // Row-level rewrites add internal columns; leave them out of select_list.
-    case _: ReplaceData | _: WriteDelta => plan
+    // DELETE, UPDATE and MERGE have no select list: stop before a row-level rewrite's write
+    // query or a DML command's target relation.
+    case p if isRowLevelDmlCommand(p) => p
     case w: V2WriteCommand => primaryQueryPlan(w.query)
     case c: CreateTableAsSelect => primaryQueryPlan(c.query)
     case r: ReplaceTableAsSelect => primaryQueryPlan(r.query)

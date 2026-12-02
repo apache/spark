@@ -19,6 +19,7 @@ package org.apache.spark.sql.connect.client.jdbc
 
 import java.sql.{Array => _, _}
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.connect.client.SparkResult
 import org.apache.spark.sql.connect.client.jdbc.util.JdbcErrorUtils
 
@@ -26,6 +27,7 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
 
   private var operationId: String = _
   private var resultSet: SparkConnectResultSet = _
+  private var updateCount: Int = 0
 
   private var maxRows: Int = 0
 
@@ -86,8 +88,19 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
   }
 
   private def hasResultSet(sparkResult: SparkResult[_]): Boolean = {
-    // suppose this works in most cases
-    sparkResult.schema.length > 0
+    val schema = sparkResult.schema
+    schema.nonEmpty && !SparkConnectStatement.isUpdateCountSchema(schema.fieldNames)
+  }
+
+  // Reads the affected-row count of a recognized DML command, which returns a single row.
+  // Returns 0 for results that don't carry an update count (e.g., DDL).
+  private def extractUpdateCount(sparkResult: SparkResult[_]): Int = {
+    val schema = sparkResult.schema
+    if (!schema.fieldNames.contains("num_affected_rows")) return 0
+    val rows = sparkResult.toArray
+    if (rows.isEmpty) return 0
+    val count = rows(0).asInstanceOf[Row].getLong(schema.fieldIndex("num_affected_rows"))
+    if (count > Int.MaxValue) Int.MaxValue else count.toInt
   }
 
   override def execute(sql: String): Boolean = {
@@ -98,6 +111,7 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     operationId = null
     resultSet = null
     resultsExhausted = false
+    updateCount = 0
 
     JdbcErrorUtils.mapToSQLException {
       var df = conn.spark.sql(sql)
@@ -110,6 +124,7 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
         resultSet = new SparkConnectResultSet(sparkResult, this)
         true
       } else {
+        updateCount = extractUpdateCount(sparkResult)
         sparkResult.close()
         false
       }
@@ -178,7 +193,7 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     if (resultsExhausted || resultSet != null) {
       -1
     } else {
-      0 // always return 0 because affected rows is not supported yet
+      updateCount
     }
   }
 
@@ -300,4 +315,17 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
   }
 
   override def isWrapperFor(iface: Class[_]): Boolean = iface.isInstance(this)
+}
+
+private[jdbc] object SparkConnectStatement {
+  // Keep these schemas exact. The schema alone cannot distinguish command output from a SELECT
+  // that aliases one of its columns as num_affected_rows.
+  private val updateCountSchemas = Set(
+    Set("num_affected_rows"), // DELETE, UPDATE
+    Set("num_affected_rows", "num_inserted_rows"), // INSERT, INSERT OVERWRITE, CTAS, RTAS
+    Set("num_affected_rows", "num_updated_rows", "num_deleted_rows", "num_inserted_rows")) // MERGE
+
+  private[jdbc] def isUpdateCountSchema(fieldNames: Array[String]): Boolean = {
+    updateCountSchemas.contains(fieldNames.toSet)
+  }
 }

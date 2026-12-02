@@ -28,6 +28,7 @@ import org.apache.spark.sql.connector.write.DeleteSummary
 import org.apache.spark.sql.execution.datasources.v2.{DeleteFromTableExec, ReplaceDataExec, TruncateTableExec, WriteDeltaExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
+import org.apache.spark.sql.types.{LongType, StructField, StructType}
 
 abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
 
@@ -57,6 +58,10 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       result: DataFrame,
       numDeletedRows: Long,
       numCopiedRows: Long): DataFrame = {
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false))))
+    val outputRows = result.collect().toSeq
+    assert(outputRows === Seq(Row(getDeleteSummary().numDeletedRows())))
     checkDeleteMetrics(numDeletedRows, numCopiedRows)
     result
   }
@@ -1342,10 +1347,15 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
           .catalog("trunccat").asInstanceOf[InMemoryTruncatableOnlyTableCatalog]
         truncCatalog.resetLoadTableCalls()
 
+        var result: DataFrame = null
         val Seq(qe) = withQueryExecutionsCaptured(spark) {
-          sql("DELETE FROM trunccat.ns.tbl WITH " +
+          result = sql("DELETE FROM trunccat.ns.tbl WITH " +
             "(`load-option` = 'load-value', `write-option` = 'write-value')")
         }
+        assert(result.schema === StructType(Seq(
+          StructField("num_affected_rows", LongType, nullable = false))))
+        checkAnswer(result.select("num_affected_rows"), Row(-1L))
+
         val exec = qe.executedPlan.collectFirst {
           case e: TruncateTableExec => e
         }.getOrElse(fail("expected TruncateTableExec for the truncate path"))

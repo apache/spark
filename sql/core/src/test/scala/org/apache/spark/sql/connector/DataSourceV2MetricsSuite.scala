@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connector
 
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTable, InMemoryTableCatalog, StagedTable, StagingInMemoryTableCatalog, TableInfo}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
@@ -141,5 +142,18 @@ class DataSourceV2MetricsSuite extends DatasourceV2SQLBase {
     assert(metrics.size === StagingInMemoryTableCatalogWithMetrics.testMetrics.length)
     StagingInMemoryTableCatalogWithMetrics.testMetrics.foreach(customTaskMetric =>
       assert(metrics(customTaskMetric.name()).value === customTaskMetric.value()))
+  }
+
+  test("CTAS and RTAS output the numOutputRows reported by the staged table") {
+    registerCatalog(atomicTestCatalog, classOf[StagingInMemoryTableCatalogWithMetrics])
+    withTable(existingTable, s"$atomicTestCatalog.$nonExistingTable") {
+      sql(s"CREATE TABLE $existingTable (id bigint, data string)")
+      // The source is empty, so the inner write returns 0; the staged table reports 1338.
+      val expected = Seq(Row(1338L, 1338L))
+      assert(sql(s"CREATE TABLE $atomicTestCatalog.$nonExistingTable " +
+        s"AS SELECT * FROM $existingTable").collect().toSeq === expected)
+      assert(sql(s"REPLACE TABLE $atomicTestCatalog.$nonExistingTable " +
+        s"AS SELECT * FROM $existingTable").collect().toSeq === expected)
+    }
   }
 }

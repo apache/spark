@@ -738,7 +738,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("ANALYZE of row-level DELETE, UPDATE and MERGE reports no rewrite columns") {
+  test("ANALYZE of DSv2 writes reports written columns, not rewrite or command columns") {
     val catalog = "parse_sql_rl2"
     withSQLConf(
         SQLConf.PARSE_SQL_ENABLED.key -> "true",
@@ -747,16 +747,31 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         sql(s"CREATE NAMESPACE $catalog.ns")
         sql(s"CREATE TABLE $catalog.ns.rl (id INT, v INT)")
         sql(s"CREATE TABLE $catalog.ns.src (id INT, v INT)")
-        val statements = Seq(
+        val dmlStatements = Seq(
           s"DELETE FROM $catalog.ns.rl WHERE id = 1",
+          // The table is truncatable, so this DELETE stays DeleteFromTable instead of a rewrite.
+          s"DELETE FROM $catalog.ns.rl",
           s"UPDATE $catalog.ns.rl SET v = 2 WHERE id = 1",
           s"MERGE INTO $catalog.ns.rl AS t USING $catalog.ns.src AS s ON t.id = s.id " +
-            "WHEN MATCHED THEN DELETE")
-        statements.foreach { statement =>
+            "WHEN MATCHED THEN DELETE",
+          // An insert-only MERGE becomes InsertOnlyMerge instead of a row-level rewrite.
+          s"MERGE INTO $catalog.ns.rl AS t USING $catalog.ns.src AS s ON t.id = s.id " +
+            "WHEN NOT MATCHED THEN INSERT *")
+        dmlStatements.foreach { statement =>
           val j = evalStatement(statement)
           assert(j \ "analyze_success" === JBool(true), statement)
           assert(j \ "target_table_references" === JArray(List(ref(catalog, "ns", "rl"))))
           assert(j \ "select_list" === JNothing, statement)
+        }
+        val writeStatements = Seq(
+          s"INSERT INTO $catalog.ns.rl SELECT 1 AS id, 2 AS v",
+          s"INSERT OVERWRITE $catalog.ns.rl SELECT 1 AS id, 2 AS v",
+          s"CREATE TABLE $catalog.ns.ctas AS SELECT 1 AS id, 2 AS v",
+          s"CREATE OR REPLACE TABLE $catalog.ns.rl AS SELECT 1 AS id, 2 AS v")
+        writeStatements.foreach { statement =>
+          val j = evalStatement(statement)
+          assert(j \ "analyze_success" === JBool(true), statement)
+          assert(j \ "select_list" === typedColumns("id" -> jsonInt, "v" -> jsonInt), statement)
         }
       } finally {
         spark.sessionState.catalogManager.reset()
@@ -897,7 +912,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
             "WHEN NOT MATCHED THEN INSERT *")
         assert(insertOnly \ "analyze_success" === JBool(true))
         assert(insertOnly \ "source_table_references" === JArray(List(ref(catalog, "ns", "src"))))
-        assert(insertOnly \ "select_list" === typedColumns("id" -> jsonInt, "v" -> jsonInt))
+        assert(insertOnly \ "select_list" === JNothing)
       } finally {
         spark.sessionState.catalogManager.reset()
         spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$catalog")

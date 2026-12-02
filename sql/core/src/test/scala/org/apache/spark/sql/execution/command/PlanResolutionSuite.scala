@@ -1511,14 +1511,14 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       val parsed4 = parseAndResolve(sql4)
 
       parsed1 match {
-        case DeleteFromTable(AsDataSourceV2Relation(_), Literal.TrueLiteral) =>
+        case DeleteFromTable(AsDataSourceV2Relation(_), Literal.TrueLiteral, _) =>
         case _ => fail("Expect DeleteFromTable, but got:\n" + parsed1.treeString)
       }
 
       parsed2 match {
         case DeleteFromTable(
           AsDataSourceV2Relation(_),
-          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert"))) =>
+          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert")), _) =>
           assert(name.name == "name")
         case _ => fail("Expect DeleteFromTable, but got:\n" + parsed2.treeString)
       }
@@ -1526,7 +1526,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       parsed3 match {
         case DeleteFromTable(
           SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
-          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert"))) =>
+          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert")), _) =>
           assert(name.name == "t.name")
         case _ => fail("Expect DeleteFromTable, but got:\n" + parsed3.treeString)
       }
@@ -1534,7 +1534,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       parsed4 match {
         case DeleteFromTable(
             SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
-            InSubquery(values, query)) =>
+            InSubquery(values, query), _) =>
           assert(values.size == 1 && values.head.isInstanceOf[UnresolvedAttribute])
           assert(values.head.asInstanceOf[UnresolvedAttribute].name == "t.name")
           query match {
@@ -1579,7 +1579,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             AsDataSourceV2Relation(_),
             Seq(Assignment(name: UnresolvedAttribute, StringLiteral("Robert")),
               Assignment(age: UnresolvedAttribute, IntegerLiteral(32))),
-            None) =>
+            None, _) =>
           assert(name.name == "name")
           assert(age.name == "age")
 
@@ -1591,7 +1591,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
             Seq(Assignment(name: UnresolvedAttribute, StringLiteral("Robert")),
               Assignment(age: UnresolvedAttribute, IntegerLiteral(32))),
-            None) =>
+            None, _) =>
           assert(name.name == "name")
           assert(age.name == "age")
 
@@ -1603,7 +1603,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
             Seq(Assignment(name: UnresolvedAttribute, StringLiteral("Robert")),
               Assignment(age: UnresolvedAttribute, IntegerLiteral(32))),
-            Some(EqualTo(p: UnresolvedAttribute, IntegerLiteral(1)))) =>
+            Some(EqualTo(p: UnresolvedAttribute, IntegerLiteral(1))), _) =>
           assert(name.name == "name")
           assert(age.name == "age")
           assert(p.name == "p")
@@ -1614,7 +1614,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       parsed4 match {
         case UpdateTable(SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
           Seq(Assignment(key: UnresolvedAttribute, IntegerLiteral(32))),
-          Some(InSubquery(values, query))) =>
+          Some(InSubquery(values, query)), _) =>
           assert(key.name == "t.age")
           assert(values.size == 1 && values.head.isInstanceOf[UnresolvedAttribute])
           assert(values.head.asInstanceOf[UnresolvedAttribute].name == "t.name")
@@ -1636,7 +1636,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
           Seq(
             Assignment(name: UnresolvedAttribute, UnresolvedAttribute(Seq("DEFAULT"))),
             Assignment(age: UnresolvedAttribute, UnresolvedAttribute(Seq("DEFAULT")))),
-          None) =>
+          None, _) =>
           assert(name.name == "name")
           assert(age.name == "age")
 
@@ -1652,7 +1652,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             // that column. This is intended.
             Assignment(i: AttributeReference, Literal(null, IntegerType)),
             Assignment(s: AttributeReference, Literal(null, StringType))),
-          None) =>
+          None, _) =>
           assert(i.name == "i")
           assert(s.name == "s")
 
@@ -1706,7 +1706,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       Seq(
       Assignment(i: AttributeReference, Literal(true, BooleanType)),
       Assignment(s: AttributeReference, Literal(42, IntegerType))),
-      None) =>
+      None, _) =>
         assert(i.name == "i")
         assert(s.name == "s")
 
@@ -1717,7 +1717,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       case UpdateTable(
       _,
       Seq(Assignment(i: AttributeReference, Literal(null, StringType))),
-      None) =>
+      None, _) =>
         assert(i.name == "i")
 
       case _ => fail("Expect UpdateTable, but got:\n" + parsed4.treeString)
@@ -1727,7 +1727,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       case UpdateTable(
       _,
       Seq(Assignment(i: AttributeReference, Literal(null, IntegerType))),
-      None) =>
+      None, _) =>
         assert(i.name == "i")
 
       case _ => fail("Expect UpdateTable, but got:\n" + parsed5.treeString)
@@ -1786,7 +1786,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     val sql1 = "INSERT INTO testcat.defaultvalues VALUES (DEFAULT, DEFAULT)"
     parseAndResolve(sql1) match {
       // The top-most Project just adds aliases.
-      case AppendData(_: DataSourceV2Relation, Project(_, l: LocalRelation), _, _, _, _, _) =>
+      case AppendData(_: DataSourceV2Relation, Project(_, l: LocalRelation), _, _, _, _, _, _) =>
         assert(l.data.length == 1)
         val row = l.data.head
         assert(row.numFields == 2)
@@ -1824,19 +1824,19 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     val overwriteSql = s"INSERT OVERWRITE $tblName(i, s) VALUES (3, 'a')"
     val overwriteParsed = parseAndResolve(overwriteSql)
     insertParsed match {
-      case AppendData(_: DataSourceV2Relation, _, _, isByName, _, _, _) =>
+      case AppendData(_: DataSourceV2Relation, _, _, isByName, _, _, _, _) =>
         assert(isByName)
       case _ => fail("Expected AppendData, but got:\n" + insertParsed.treeString)
     }
     overwriteParsed match {
-      case OverwriteByExpression(_: DataSourceV2Relation, _, _, _, isByName, _, _, _) =>
+      case OverwriteByExpression(_: DataSourceV2Relation, _, _, _, isByName, _, _, _, _) =>
         assert(isByName)
       case _ => fail("Expected OverwriteByExpression, but got:\n" + overwriteParsed.treeString)
     }
     withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
       val dynamicOverwriteParsed = parseAndResolve(overwriteSql)
       dynamicOverwriteParsed match {
-        case OverwritePartitionsDynamic(_: DataSourceV2Relation, _, _, isByName, _, _) =>
+        case OverwritePartitionsDynamic(_: DataSourceV2Relation, _, _, isByName, _, _, _) =>
           assert(isByName)
         case _ =>
           fail("Expected OverwriteByExpression, but got:\n" + dynamicOverwriteParsed.treeString)
@@ -2221,7 +2221,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
         case Project(_, AsDataSourceV2Relation(r)) =>
           assert(r.catalog.contains(catalog))
           assert(r.identifier.exists(_.name() == tableIdent))
-        case AppendData(r: DataSourceV2Relation, _, _, _, _, _, _) =>
+        case AppendData(r: DataSourceV2Relation, _, _, _, _, _, _, _) =>
           assert(r.catalog.contains(catalog))
           assert(r.identifier.exists(_.name() == tableIdent))
         case DescribeRelation(r: ResolvedTable, _, _) =>
@@ -2345,7 +2345,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(DeleteAction(Some(EqualTo(ndl: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(Some(EqualTo(nul: AttributeReference, StringLiteral("update"))),
                   notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns)
             checkNotMatchedClausesResolution(target, source, Some(il), insertAssigns)
@@ -2377,7 +2377,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
           Seq(InsertAction(Some(EqualTo(il: AttributeReference, StringLiteral("insert"))),
           insertAssigns)),
           Seq(),
-          withSchemaEvolution) =>
+          withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns,
               starInUpdate = true)
@@ -2409,7 +2409,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(InsertAction(Some(EqualTo(il: AttributeReference, StringLiteral("insert"))),
                   insertAssigns)),
               Seq(),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns,
               starInUpdate = true)
@@ -2437,7 +2437,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(UpdateAction(None, updateAssigns, _)),
               Seq(InsertAction(None, insertAssigns)),
               Seq(),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, None, None, updateAssigns,
               starInUpdate = true)
@@ -2469,7 +2469,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(InsertAction(None, insertAssigns)),
               Seq(DeleteAction(Some(EqualTo(_: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(None, notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, None, None, updateAssigns)
             checkNotMatchedClausesResolution(target, source, None, insertAssigns)
@@ -2506,7 +2506,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(DeleteAction(Some(EqualTo(ndl: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(Some(EqualTo(nul: AttributeReference, StringLiteral("update"))),
                   notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns)
             checkNotMatchedClausesResolution(target, source, Some(il), insertAssigns)
@@ -2545,7 +2545,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(DeleteAction(Some(EqualTo(ndl: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(Some(EqualTo(nul: AttributeReference, StringLiteral("update"))),
                   notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns)
             checkNotMatchedClausesResolution(target, source, Some(il), insertAssigns)
@@ -2831,7 +2831,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Some(EqualTo(il: AttributeReference, StringLiteral("a"))),
             insertAssigns)),
             Seq(DeleteAction(Some(_)), UpdateAction(None, secondUpdateAssigns, _)),
-            withSchemaEvolution) =>
+            withSchemaEvolution, _) =>
           val ti = target.output.find(_.name == "i").get
           val ts = target.output.find(_.name == "s").get
           val si = source.output.find(_.name == "i").get
@@ -2938,7 +2938,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             Seq(),
             Seq(),
             notMatchedBySourceActions,
-            withSchemaEvolution) =>
+            withSchemaEvolution, _) =>
           assert(notMatchedBySourceActions.length == 2)
           notMatchedBySourceActions(0) match {
             case DeleteAction(Some(EqualTo(dl: AttributeReference, StringLiteral("b")))) =>
@@ -3096,7 +3096,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
           Seq(DeleteAction(None)),
           Seq(InsertAction(None, insertAssigns)),
           Nil,
-          withSchemaEvolution) =>
+          withSchemaEvolution, _) =>
         // There is only one assignment, the missing col is not filled with default value
         assert(insertAssigns.size == 1)
         // Special case: Spark does not resolve any columns in MERGE if table accepts any schema.
