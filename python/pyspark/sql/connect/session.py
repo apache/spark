@@ -101,6 +101,7 @@ from pyspark.sql.types import (
     StructType,
     TimestampType,
     VarcharType,
+    _from_numpy_type,
     _has_nulltype,
     _infer_schema,
     _merge_type,
@@ -146,6 +147,7 @@ if TYPE_CHECKING:
     import pyspark.sql.connect.proto as pb2
     from pyspark.sql.connect._typing import OptionalPrimitiveType
     from pyspark.sql.connect.catalog import Catalog
+    from pyspark.sql.connect.column import Column
     from pyspark.sql.connect.datasource import DataSourceRegistration
     from pyspark.sql.connect.shell.progress import ProgressHandler
     from pyspark.sql.connect.tvf import TableValuedFunction
@@ -862,15 +864,27 @@ class SparkSession:
         args: Optional[Union[Dict[str, Any], List[Any]]] = None,
         **kwargs: Any,
     ) -> "ParentDataFrame":
+        def to_arg(value: Any) -> "Column":
+            # `lit` turns a 1-dim NumPy array into a cast of `array(...)`, which `sql()` does
+            # not accept as an argument. Leave out the cast, as each element is already a
+            # literal of the array's type.
+            if (
+                isinstance(value, np.ndarray)
+                and value.ndim == 1
+                and _from_numpy_type(value.dtype) is not None
+            ):
+                return F.array(*[F.lit(v) for v in value])
+            return F.lit(value)
+
         _args = []
         _named_args = {}
         if args is not None:
             if isinstance(args, Dict):
                 for k, v in args.items():
                     assert isinstance(k, str)
-                    _named_args[k] = F.lit(v)
+                    _named_args[k] = to_arg(v)
             elif isinstance(args, List):
-                _args = [F.lit(v) for v in args]
+                _args = [to_arg(v) for v in args]
             else:
                 raise PySparkTypeError(
                     errorClass="INVALID_TYPE",
