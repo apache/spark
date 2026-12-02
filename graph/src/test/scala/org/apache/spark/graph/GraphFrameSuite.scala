@@ -70,7 +70,9 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
         checkAnswer(g.vertices, vertexData)
         checkAnswer(g.edges, edgeData)
         assert(g.toString.startsWith("GraphFrame(v:"))
-        checkAnswer(g.filterVertices(col(ID) > 0).vertices.select(ID), Seq(1L, 2L, 3L).map(Row(_)))
+        checkAnswer(
+          g.filterVertices(col(ID) > 0).vertices.select(ID),
+          Seq(1L, 2L, 3L).map(Row(_)))
     }
   }
 
@@ -278,12 +280,10 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
   test("validate fails on NULL ids") {
     val nullVertex = spark.sql("SELECT CAST(NULL AS BIGINT) AS id, 'x' AS name, 'f' AS gender")
     val withNullVertex = GraphFrame(vertexData.union(nullVertex), edgeData)
-    val withNullSrc = GraphFrame(
-      vertexData,
-      edgeData.union(spark.sql("SELECT CAST(NULL AS BIGINT), 1L, 'new'")))
-    val withNullDst = GraphFrame(
-      vertexData,
-      edgeData.union(spark.sql("SELECT 1L, CAST(NULL AS BIGINT), 'new'")))
+    val withNullSrc =
+      GraphFrame(vertexData, edgeData.union(spark.sql("SELECT CAST(NULL AS BIGINT), 1L, 'new'")))
+    val withNullDst =
+      GraphFrame(vertexData, edgeData.union(spark.sql("SELECT 1L, CAST(NULL AS BIGINT), 'new'")))
     Seq(true, false).foreach { checkVertices =>
       checkError(
         exception = intercept[SparkRuntimeException] {
@@ -329,8 +329,9 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
   test("validate fails when edges reference vertices not in the vertices DataFrame") {
     val g = GraphFrame(
       vertexData,
-      edgeData.where(col(SRC) =!= 3L && col(DST) =!= 3L).union(
-        spark.createDataFrame(Seq((0L, 4L, "new"))).toDF(SRC, DST, "relationship")))
+      edgeData
+        .where(col(SRC) =!= 3L && col(DST) =!= 3L)
+        .union(spark.createDataFrame(Seq((0L, 4L, "new"))).toDF(SRC, DST, "relationship")))
     checkError(
       exception = intercept[SparkRuntimeException] {
         g.validate()
@@ -374,8 +375,9 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
       GraphFrame(vertexData, edgeData.union(edgeData.selectExpr("src", "4L", "'new'"))),
       GraphFrame(
         vertexData,
-        edgeData.where(col(SRC) =!= 3L && col(DST) =!= 3L).union(
-          spark.createDataFrame(Seq((0L, 4L, "new"))).toDF(SRC, DST, "relationship"))))
+        edgeData
+          .where(col(SRC) =!= 3L && col(DST) =!= 3L)
+          .union(spark.createDataFrame(Seq((0L, 4L, "new"))).toDF(SRC, DST, "relationship"))))
     for {
       g <- graphs
       checkVertices <- Seq(true, false)
@@ -433,23 +435,31 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
     val degreesType = StructType(types.map(StructField(_, IntegerType, nullable = false)))
 
     val out = g.typeOutDegree("relationship")
-    assert(out.schema == StructType(Seq(
-      StructField(ID, LongType, nullable = false),
-      StructField("outDegrees", degreesType, nullable = false))))
+    assert(
+      out.schema == StructType(
+        Seq(
+          StructField(ID, LongType, nullable = false),
+          StructField("outDegrees", degreesType, nullable = false))))
     checkAnswer(out, Seq(Row(0L, Row(0, 1, 0)), Row(1L, Row(1, 1, 0)), Row(2L, Row(1, 0, 1))))
 
     val in = g.typeInDegree("relationship")
     assert(in.columns.toSeq == Seq(ID, "inDegrees"))
     checkAnswer(
       in,
-      Seq(Row(0L, Row(1, 0, 1)), Row(1L, Row(0, 1, 0)), Row(2L, Row(0, 1, 0)),
+      Seq(
+        Row(0L, Row(1, 0, 1)),
+        Row(1L, Row(0, 1, 0)),
+        Row(2L, Row(0, 1, 0)),
         Row(3L, Row(1, 0, 0))))
 
     val all = g.typeDegree("relationship")
     assert(all.columns.toSeq == Seq(ID, "degrees"))
     checkAnswer(
       all,
-      Seq(Row(0L, Row(1, 1, 1)), Row(1L, Row(1, 2, 0)), Row(2L, Row(1, 1, 1)),
+      Seq(
+        Row(0L, Row(1, 1, 1)),
+        Row(1L, Row(1, 2, 0)),
+        Row(2L, Row(1, 1, 1)),
         Row(3L, Row(1, 0, 0))))
   }
 
@@ -461,10 +471,16 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
       g.typeOutDegree("relationship", types) ->
         Seq(Row(0L, Row(1, 0, 0)), Row(1L, Row(1, 1, 0)), Row(2L, Row(0, 1, 0))),
       g.typeInDegree("relationship", types) ->
-        Seq(Row(0L, Row(0, 1, 0)), Row(1L, Row(1, 0, 0)), Row(2L, Row(1, 0, 0)),
+        Seq(
+          Row(0L, Row(0, 1, 0)),
+          Row(1L, Row(1, 0, 0)),
+          Row(2L, Row(1, 0, 0)),
           Row(3L, Row(0, 1, 0))),
       g.typeDegree("relationship", types) ->
-        Seq(Row(0L, Row(1, 1, 0)), Row(1L, Row(2, 1, 0)), Row(2L, Row(1, 1, 0)),
+        Seq(
+          Row(0L, Row(1, 1, 0)),
+          Row(1L, Row(2, 1, 0)),
+          Row(2L, Row(1, 1, 0)),
           Row(3L, Row(0, 1, 0)))).foreach { case (df, expected) =>
       assert(df.schema(1).dataType.asInstanceOf[StructType].fieldNames.toSeq == types)
       checkAnswer(df, expected)
@@ -479,7 +495,8 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
     val types = Seq(ID, "a.b", "a `b`")
     val g = GraphFrame(
       vertexData,
-      spark.createDataFrame(Seq((0L, 1L, types(0)), (0L, 2L, types(1)), (1L, 2L, types(2))))
+      spark
+        .createDataFrame(Seq((0L, 1L, types(0)), (0L, 2L, types(1)), (1L, 2L, types(2))))
         .toDF(SRC, DST, "edge.type"))
     val out = g.typeOutDegree("`edge.type`", types)
     assert(out.columns.toSeq == Seq(ID, "outDegrees"))
@@ -493,8 +510,9 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
   test("type degree metrics with integer edge types") {
     val g = GraphFrame(vertexData, edgeData.withColumn("w", col(SRC) % 2))
     val out = g.typeOutDegree("w")
-    assert(out.schema("outDegrees").dataType.asInstanceOf[StructType].fieldNames.toSeq ==
-      Seq("0", "1"))
+    assert(
+      out.schema("outDegrees").dataType.asInstanceOf[StructType].fieldNames.toSeq ==
+        Seq("0", "1"))
     checkAnswer(out, Seq(Row(0L, Row(1, 0)), Row(1L, Row(0, 2)), Row(2L, Row(2, 0))))
   }
 
@@ -503,9 +521,7 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
       exception = intercept[AnalysisException](graph.typeOutDegree("missing")),
       condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
       sqlState = "42703",
-      parameters = Map(
-        "objectName" -> "`missing`",
-        "proposal" -> "`dst`, `src`, `relationship`"),
+      parameters = Map("objectName" -> "`missing`", "proposal" -> "`dst`, `src`, `relationship`"),
       context = ExpectedContext(fragment = "col", callSitePattern = ".*"))
   }
 
@@ -538,9 +554,7 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
 
   test("dropIsolatedVertices keeps vertices referenced only as destination") {
     val g = GraphFrame(vertexData, edgeData.where(col(SRC) === 2L && col(DST) === 3L))
-    checkAnswer(
-      g.dropIsolatedVertices().vertices,
-      Seq(Row(2L, "c", "m"), Row(3L, "d", "f")))
+    checkAnswer(g.dropIsolatedVertices().vertices, Seq(Row(2L, "c", "m"), Row(3L, "d", "f")))
   }
 
   test("asUndirected") {
@@ -569,9 +583,7 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
       edgeData.select(col("relationship").as("the.relationship"), col(DST), col(SRC)))
     val undirected = g.asUndirected()
     assert(undirected.edgeColumns.toSeq == Seq(SRC, DST, "the.relationship"))
-    checkAnswer(
-      undirected.edges.where(col(SRC) === 3L),
-      Seq(Row(3L, 2L, "follow")))
+    checkAnswer(undirected.edges.where(col(SRC) === 3L), Seq(Row(3L, 2L, "follow")))
   }
 
   test("joinVertices") {
@@ -698,11 +710,10 @@ class GraphFrameSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("toString puts the id, src and dst columns first") {
-    val g = GraphFrame(
-      vertexData.select("name", ID),
-      edgeData.select("relationship", DST, SRC))
-    assert(g.toString ==
-      s"GraphFrame(v:${g.vertices.select(ID, "name")}, " +
+    val g = GraphFrame(vertexData.select("name", ID), edgeData.select("relationship", DST, SRC))
+    assert(
+      g.toString ==
+        s"GraphFrame(v:${g.vertices.select(ID, "name")}, " +
         s"e:${g.edges.select(SRC, DST, "relationship")})")
   }
 
