@@ -189,12 +189,19 @@ SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts, v) FROM readings
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "INTERPOLATE_REQUIRES_SINGLE_ORDER_BY",
+  "errorClass" : "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
   "sqlState" : "42601",
   "messageParameters" : {
     "count" : "2",
     "funcName" : "`interpolate_ffill`"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 49,
+    "fragment" : "INTERPOLATE_FFILL(v) OVER (ORDER BY ts, v)"
+  } ]
 }
 
 
@@ -209,7 +216,14 @@ org.apache.spark.sql.AnalysisException
     "funcName" : "`interpolate_bfill`",
     "orderBy" : "\"v\"",
     "orderByType" : "\"INT\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 45,
+    "fragment" : "INTERPOLATE_BFILL(v) OVER (ORDER BY v)"
+  } ]
 }
 
 

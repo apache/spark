@@ -40,7 +40,7 @@ object InterpolateResolution {
   /**
    * Checks the call and resolves it. It raises the first error in this order. The number of ORDER
    * BY expressions, the ORDER BY type, a TIMESTAMP_LTZ or TIMESTAMP_NTZ ORDER BY with a precision
-   * from 7 to 9, and last a streaming input.
+   * from 7 to 9, and last a streaming input. Each error points to the call in the query.
    */
   def resolve(w: WindowExpression, streaming: Boolean): WindowExpression = {
     val function = w.windowFunction.asInstanceOf[InterpolateFunction]
@@ -49,21 +49,23 @@ object InterpolateResolution {
     // Rows that GAP FILL adds have NULL in every other column, so a second ORDER BY expression
     // would keep them from being filled.
     if (spec.orderSpec.length != 1) {
-      throw QueryCompilationErrors.interpolateSingleOrderByRequiredError(
-        name, spec.orderSpec.length)
+      throw QueryCompilationErrors.windowFunctionRequiresSingleOrderByError(
+        name, spec.orderSpec.length, w.origin)
     }
     val order = spec.orderSpec.head.child
     order.dataType match {
       case DateType | TimestampType | TimestampNTZType | _: AnyTimestampNanoType =>
-      case _ => throw QueryCompilationErrors.interpolateOrderByTypeMismatchError(name, order)
+      case _ =>
+        throw QueryCompilationErrors.interpolateOrderByTypeMismatchError(name, order, w.origin)
     }
     if (order.dataType.isInstanceOf[AnyTimestampNanoType]) {
-      throw QueryCompilationErrors.interpolateTimestampNanosNotSupportedError(name, order)
+      throw QueryCompilationErrors.interpolateTimestampNanosNotSupportedError(
+        name, order, w.origin)
     }
     // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per micro-batch,
     // because the rows around a value can arrive in a later batch.
     if (streaming) {
-      throw QueryCompilationErrors.interpolateStreamingNotSupportedError(name)
+      throw QueryCompilationErrors.interpolateStreamingNotSupportedError(name, w.origin)
     }
     WindowExpression(function.withOrder(Seq(order)), spec.copy(frameSpecification = function.frame))
   }

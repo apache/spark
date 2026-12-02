@@ -4115,12 +4115,6 @@
     ],
     "sqlState" : "42K09"
   },
-  "INTERPOLATE_REQUIRES_SINGLE_ORDER_BY" : {
-    "message" : [
-      "The window function <funcName> requires exactly one ORDER BY expression in its window specification, but it has <count>."
-    ],
-    "sqlState" : "42601"
-  },
   "INTERPOLATE_STREAMING_NOT_SUPPORTED" : {
     "message" : [
       "The window function <funcName> is not supported on streaming input."
@@ -10017,7 +10011,7 @@
       },
       "INTERPOLATE_TIMESTAMP_NANOS" : {
         "message" : [
-          "The window function <funcName> with ORDER BY expression <orderBy> of type <orderByType>."
+          "The window function <funcName> with ORDER BY expression <orderBy> of type <orderByType>. It supports timestamps with at most microsecond precision. Cast the ORDER BY expression to TIMESTAMP or TIMESTAMP_NTZ."
         ]
       },
       "INTERPOLATE_WINDOW_FUNCTION" : {
@@ -11081,6 +11075,12 @@
       "Cannot evaluate the window function because the window partition has <numRows> rows, which exceeds the maximum of 2,147,483,647 (2^31 - 1) rows that at least one of its window functions supports per partition. Reduce the partition size, for example by adding more expressions to the PARTITION BY clause."
     ],
     "sqlState" : "54000"
+  },
+  "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY" : {
+    "message" : [
+      "The window function <funcName> requires exactly one ORDER BY expression in its window specification, but it has <count>."
+    ],
+    "sqlState" : "42601"
   },
   "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE" : {
     "message" : [

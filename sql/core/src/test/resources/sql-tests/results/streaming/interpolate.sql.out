@@ -72,7 +72,14 @@ org.apache.spark.sql.AnalysisException
   "sqlState" : "0A000",
   "messageParameters" : {
     "funcName" : "`interpolate_ffill`"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 123,
+    "stopIndex" : 161,
+    "fragment" : "INTERPOLATE_FFILL(v) OVER (ORDER BY ts)"
+  } ]
 }
 
 

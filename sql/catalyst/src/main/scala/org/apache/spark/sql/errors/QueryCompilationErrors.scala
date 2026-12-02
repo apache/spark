@@ -365,36 +365,47 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("funcName" -> toSQLId(funcName)))
   }
 
-  def interpolateSingleOrderByRequiredError(funcName: String, count: Int): Throwable = {
+  def windowFunctionRequiresSingleOrderByError(
+      funcName: String,
+      count: Int,
+      origin: Origin): Throwable = {
     new AnalysisException(
-      errorClass = "INTERPOLATE_REQUIRES_SINGLE_ORDER_BY",
-      messageParameters = Map("funcName" -> toSQLId(funcName), "count" -> count.toString))
+      errorClass = "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
+      messageParameters = Map("funcName" -> toSQLId(funcName), "count" -> count.toString),
+      origin = origin)
   }
 
-  def interpolateOrderByTypeMismatchError(funcName: String, orderBy: Expression): Throwable = {
+  def interpolateOrderByTypeMismatchError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
       messageParameters = Map(
         "funcName" -> toSQLId(funcName),
         "orderBy" -> toSQLExpr(orderBy),
-        "orderByType" -> toSQLType(orderBy.dataType)))
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
   }
 
   def interpolateTimestampNanosNotSupportedError(
       funcName: String,
-      orderBy: Expression): Throwable = {
+      orderBy: Expression,
+      origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS",
       messageParameters = Map(
         "funcName" -> toSQLId(funcName),
         "orderBy" -> toSQLExpr(orderBy),
-        "orderByType" -> toSQLType(orderBy.dataType)))
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
   }
 
-  def interpolateStreamingNotSupportedError(funcName: String): Throwable = {
+  def interpolateStreamingNotSupportedError(funcName: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "INTERPOLATE_STREAMING_NOT_SUPPORTED",
-      messageParameters = Map("funcName" -> toSQLId(funcName)))
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
   }
 
   def restrictedModeFeatureError(feature: String): Throwable = {

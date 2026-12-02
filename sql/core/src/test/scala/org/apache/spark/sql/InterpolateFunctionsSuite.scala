@@ -449,20 +449,32 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           Map("functionName" -> s"`$f`", "expectedNum" -> "1", "actualNum" -> "2",
             "docroot" -> "https://spark.apache.org/docs/latest"),
           s"$f(v, 1) OVER (ORDER BY ts)")
-        checkAnalysisError(call("OVER (ORDER BY ts, v)"), "INTERPOLATE_REQUIRES_SINGLE_ORDER_BY",
-          name ++ Map("count" -> "2"))
+        // Each error points to the call.
+        checkAnalysisError(call("OVER (ORDER BY ts, v)"),
+          "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY", name ++ Map("count" -> "2"),
+          s"$f(v) OVER (ORDER BY ts, v)")
         Seq("v" -> "INT", "p" -> "STRING", "CAST(v AS DOUBLE)" -> "DOUBLE",
             "CAST(v AS BIGINT)" -> "BIGINT").foreach { case (o, t) =>
           checkAnalysisError(call(s"OVER (ORDER BY $o)"), "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
-            name ++ Map("orderBy" -> quoted(o), "orderByType" -> quoted(t)))
+            name ++ Map("orderBy" -> quoted(o), "orderByType" -> quoted(t)),
+            s"$f(v) OVER (ORDER BY $o)")
         }
         withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
           checkAnalysisError(call("OVER (ORDER BY CAST(ts AS TIMESTAMP_NTZ(9)))"),
             "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS",
             name ++ Map("orderBy" -> "\"CAST(ts AS TIMESTAMP_NTZ(9))\"",
-              "orderByType" -> "\"TIMESTAMP_NTZ(9)\""))
+              "orderByType" -> "\"TIMESTAMP_NTZ(9)\""),
+            s"$f(v) OVER (ORDER BY CAST(ts AS TIMESTAMP_NTZ(9)))")
         }
       }
+      // A DataFrame call points to the code that builds it.
+      checkError(
+        exception = intercept[AnalysisException](spark.table("readings").select(
+          call_function("interpolate_ffill", col("v")).over(Window.orderBy("ts", "v")))),
+        condition = "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
+        parameters = Map("funcName" -> "`interpolate_ffill`", "count" -> "2"),
+        context = ExpectedContext(
+          fragment = "over", callSitePattern = getCurrentClassCallSitePattern))
       // The message lists only the ORDER BY types that the functions accept.
       val e = intercept[AnalysisException](
         sql("SELECT interpolate_ffill(v) OVER (ORDER BY v) FROM readings"))
@@ -488,14 +500,16 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
       }
       withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
         Seq("interpolate_ffill", "interpolate_bfill").foreach { f =>
+          val call = s"$f(v) OVER (PARTITION BY k ORDER BY ts)"
           checkError(
-            exception = error(s"$f(v) OVER (PARTITION BY k ORDER BY ts)"),
+            exception = error(call),
             condition = "INTERPOLATE_STREAMING_NOT_SUPPORTED",
-            sqlState = "0A000",
-            parameters = Map("funcName" -> s"`$f`"))
+            sqlState = Some("0A000"),
+            parameters = Map("funcName" -> s"`$f`"),
+            queryContext = Array(ExpectedContext(call, 0, call.length - 1)))
         }
         assert(error("interpolate_ffill(v) OVER (ORDER BY ts, k)").getCondition ==
-          "INTERPOLATE_REQUIRES_SINGLE_ORDER_BY")
+          "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY")
         assert(error("interpolate_ffill(v) OVER (ORDER BY v)").getCondition ==
           "INTERPOLATE_ORDER_BY_TYPE_MISMATCH")
         // A stream read in a subquery.
