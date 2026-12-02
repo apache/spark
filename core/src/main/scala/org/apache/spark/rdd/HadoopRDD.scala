@@ -112,9 +112,11 @@ class HadoopRDD[K, V](
     ignoreMissingFiles: Boolean)
   extends RDD[(K, V)](sc, Nil) with Logging {
 
-  if (initLocalJobConfFuncOpt.isDefined) {
-    sparkContext.clean(initLocalJobConfFuncOpt.get)
-  }
+  // Use the closure returned by `clean` rather than the original one: the clone-based closure
+  // cleaner (e.g. on Java 22+) returns a new cleaned closure instead of cleaning it in place.
+  // The original closure is only referenced here, so it does not become a field of this RDD.
+  private val cleanedInitLocalJobConfFuncOpt: Option[JobConf => Unit] =
+    initLocalJobConfFuncOpt.map(sparkContext.clean(_))
 
   def this(
       sc: SparkContext,
@@ -180,7 +182,7 @@ class HadoopRDD[K, V](
         logDebug("Cloning Hadoop Configuration")
         val newJobConf = new JobConf(conf)
         if (!conf.isInstanceOf[JobConf]) {
-          initLocalJobConfFuncOpt.foreach(f => f(newJobConf))
+          cleanedInitLocalJobConfFuncOpt.foreach(f => f(newJobConf))
         }
         newJobConf
       }
@@ -205,7 +207,7 @@ class HadoopRDD[K, V](
               HadoopRDD.CONFIGURATION_INSTANTIATION_LOCK.synchronized {
                 logDebug("Creating new JobConf and caching it for later re-use")
                 val newJobConf = new JobConf(conf)
-                initLocalJobConfFuncOpt.foreach(f => f(newJobConf))
+                cleanedInitLocalJobConfFuncOpt.foreach(f => f(newJobConf))
                 HadoopRDD.putCachedMetadata(jobConfCacheKey, newJobConf)
                 newJobConf
               }

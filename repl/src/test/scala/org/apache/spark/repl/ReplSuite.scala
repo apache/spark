@@ -27,6 +27,7 @@ import org.apache.spark.{SparkContext, SparkFunSuite}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
+import org.apache.spark.util.Utils
 
 class ReplSuite extends SparkFunSuite {
 
@@ -484,5 +485,45 @@ class ReplSuite extends SparkFunSuite {
         |Path.of("/tmp")
       """.stripMargin)
     assertDoesNotContain("error: not found: type URI", output)
+  }
+
+  test("SPARK-62574: HadoopRDD should use the cleaned initLocalJobConfFunc") {
+    val tempDir = Files.createTempDirectory("spark-repl-hadooprdd").toFile
+    try {
+      val inputFile = new File(tempDir, "input.txt")
+      Files.writeString(inputFile.toPath, "a\nb\nc\n")
+      val key = "spark.cloneBasedClosureCleaner.enabled"
+      val oldValue = System.getProperty(key)
+      // Force the clone-based closure cleaner, which returns a new cleaned closure instead of
+      // modifying the given one in place. It is the only mode on Java 22+.
+      System.setProperty(key, "true")
+      try {
+        // `ns` is not serializable and lives in the same REPL line object as `f`, so `f` is
+        // only serializable after the line object captured by it is cleaned. Hence they must
+        // be defined in a single line.
+        val sameLine = s"""val ns = new NotSer(1); val path = "${inputFile.toURI}"; """ +
+          "val f = (jc: JobConf) => FileInputFormat.setInputPaths(jc, path)"
+        val output = runInterpreter("local",
+          s"""
+            |import org.apache.hadoop.io.{LongWritable, Text}
+            |import org.apache.hadoop.mapred.{FileInputFormat, JobConf, TextInputFormat}
+            |import org.apache.spark.rdd.HadoopRDD
+            |import org.apache.spark.util.SerializableConfiguration
+            |class NotSer(val v: Int)
+            |$sameLine
+            |val bc = sc.broadcast(new SerializableConfiguration(sc.hadoopConfiguration))
+            |val rdd = new HadoopRDD(sc, bc, Some(f), classOf[TextInputFormat],
+            |  classOf[LongWritable], classOf[Text], 1)
+            |val count = rdd.count()
+          """.stripMargin)
+        assertDoesNotContain("error:", output)
+        assertDoesNotContain("Exception", output)
+        assertContains("val count: Long = 3", output)
+      } finally {
+        if (oldValue != null) System.setProperty(key, oldValue) else System.clearProperty(key)
+      }
+    } finally {
+      Utils.deleteRecursively(tempDir)
+    }
   }
 }
