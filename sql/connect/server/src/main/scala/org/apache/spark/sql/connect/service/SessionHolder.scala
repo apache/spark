@@ -19,7 +19,7 @@ package org.apache.spark.sql.connect.service
 
 import java.nio.file.Path
 import java.time.Duration
-import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap, TimeUnit}
 
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
@@ -106,13 +106,21 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   private val activeOperationIds: mutable.Set[String] = mutable.Set.empty
 
   // Cache of inactive operations for this session, either completed, interrupted or abandoned.
-  private lazy val inactiveOperations: Cache[String, TerminationInfo] =
+  private lazy val inactiveOperations: Cache[String, TerminationInfo] = {
+    val expirationMins =
+      SparkEnv.get.conf.get(Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS)
+    require(
+      expirationMins >= 0,
+      s"${Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key} cannot be negative:" +
+        s" $expirationMins minutes")
     CacheBuilder
       .newBuilder()
       .ticker(Ticker.systemTicker())
-      .expireAfterAccess(Duration.ofMinutes(
-        SparkEnv.get.conf.get(Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS)))
+      // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+      // the behavior of the old expireAfterAccess(duration, unit) overload.
+      .expireAfterAccess(Duration.ofNanos(TimeUnit.MINUTES.toNanos(expirationMins)))
       .build[String, TerminationInfo]()
+  }
 
   // The cache that maps an error id to a throwable. The throwable in cache is independent to
   // each other.

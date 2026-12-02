@@ -78,9 +78,11 @@ private[spark] object NonFateSharingCache {
     if (maximumSize > 0L) {
       builder.maximumSize(maximumSize)
     }
-    if(expireAfterAccessTime > 0) {
+    if (expireAfterAccessTime > 0) {
+      // TimeUnit.toNanos saturates at Long.MaxValue, preserving the old (duration, unit)
+      // behavior for values that Duration.of(duration, unit) would reject as overflow.
       builder.expireAfterAccess(
-        Duration.of(expireAfterAccessTime, expireAfterAccessTimeUnit.toChronoUnit))
+        Duration.ofNanos(expireAfterAccessTimeUnit.toNanos(expireAfterAccessTime)))
     }
     new NonFateSharingCache(builder.build[K, V]())
   }

@@ -20,7 +20,7 @@ import java.io.File
 import java.nio.file.{Files, Path, Paths}
 import java.time.Duration
 import java.util.UUID
-import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import scala.collection.mutable
@@ -72,8 +72,13 @@ private[connect] class MLCache(sessionHolder: SessionHolder) extends Logging {
   }
 
   private[ml] def getOffloadingTimeoutMinute: Long = {
-    sessionHolder.session.conf.get(
+    val timeoutMins = sessionHolder.session.conf.get(
       Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT)
+    require(
+      timeoutMins >= 0,
+      s"${Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key}" +
+        s" cannot be negative: $timeoutMins minutes")
+    timeoutMins
   }
 
   private case class ModelMetadata(
@@ -102,7 +107,9 @@ private[connect] class MLCache(sessionHolder: SessionHolder) extends Logging {
         .weigher((key: String, value: CacheItem) => {
           Math.ceil(value.sizeBytes.toDouble / 1024).toInt
         })
-        .expireAfterAccess(Duration.ofMinutes(getOffloadingTimeoutMinute))
+        // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+        // the behavior of the old expireAfterAccess(duration, unit) overload.
+        .expireAfterAccess(Duration.ofNanos(TimeUnit.MINUTES.toNanos(getOffloadingTimeoutMinute)))
         .build[String, CacheItem]()
         .asMap()
     } else {

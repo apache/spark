@@ -90,7 +90,10 @@ private[spark] class ReliableCheckpointRDD[T: ClassTag](
   // Cache of preferred locations of checkpointed files.
   @transient private[spark] lazy val cachedPreferredLocations = CacheBuilder.newBuilder()
     .expireAfterWrite(
-      Duration.ofMinutes(SparkEnv.get.conf.get(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME).get))
+      // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+      // the behavior of the old expireAfterWrite(duration, unit) overload.
+      Duration.ofNanos(TimeUnit.MINUTES.toNanos(
+        SparkEnv.get.conf.get(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME).get)))
     .build(
       new CacheLoader[Partition, Seq[String]]() {
         override def load(split: Partition): Seq[String] = {
