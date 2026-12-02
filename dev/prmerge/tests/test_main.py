@@ -23,6 +23,7 @@ import io
 import sys
 import unittest
 from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import merge_spark_pr
@@ -30,18 +31,197 @@ import merge_spark_pr
 _FOOTER = "\n\nBody\n\nCloses #1 from x/h.\n\nAuthored-by: X <x@x>"
 
 
-def _pr(title, merged):
+def _pr(title, merged, *, base="master", head="h"):
     return {
         "url": "u",
         "title": title,
         "draft": False,
         "body": "b",
-        "base": {"ref": "master"},
+        "base": {"ref": base},
         "user": {"login": "x"},
-        "head": {"ref": "h"},
+        "head": {"ref": head},
         "state": "closed" if merged else "open",
         "mergeable": True,
     }
+
+
+class MainLedgersTests(unittest.TestCase):
+    _ORIGINAL_FOOTER = "\n\nFix\n\nCloses #7 from x/h.\n\nAuthored-by: X <x@x>"
+
+    def _run(self, *, base="master", head="h", first="Fix", message=None, interrupt=False):
+        pr = _pr("[SPARK-1][SQL] Fix", message is not None, base=base, head=head)
+
+        def get_json(url):
+            if url.endswith("/branches"):
+                names = ("master", "branch-4.x", "branch-4.2", "branch-4.1")
+                return [{"name": b} for b in names]
+            if url.endswith("/pulls/1"):
+                return pr
+            if url.endswith("/pulls/1/commits"):
+                # The first commit is the cherry-pick on a backport PR.
+                return [
+                    {
+                        "author": {"login": login},
+                        "commit": {
+                            "message": text,
+                            "author": {"name": name, "email": email},
+                        },
+                    }
+                    for login, name, email, text in (
+                        ("x", "X", "x@x", first),
+                        ("f", "F", "f@f", "Fixup"),
+                    )
+                ]
+            if url.endswith("/users/x"):
+                return {"name": "X", "email": "x@x", "id": 1}
+            return []
+
+        answers = iter(["y", "n"])
+
+        def ask(prompt, *args, **kwargs):
+            return next(answers) if "into another branch" in prompt else "n"
+
+        # The ledger is mutated in place, so snapshot what each pick receives.
+        picked = []
+
+        def pick(*args, already_picked, pending, record, **kwargs):
+            picked.append((already_picked, sorted(pending)))
+            record(("branch-4.x", "https://x/pull/10"))
+
+        def fork_backports(pr_num, names):
+            if interrupt:
+                raise KeyboardInterrupt
+            return {"branch-4.1": "v"} if pr_num == 7 else {}
+
+        default = Mock(return_value="branch-4.x")
+        update, merge, gh, comment = Mock(), Mock(return_value="abc"), Mock(), Mock()
+        found = (None, None) if message is None else ("abc", message)
+        exit_code = None
+        interrupted = False
+        with (
+            patch.object(sys, "argv", ["merge_spark_pr.py", "1"]),
+            patch("os.chdir"),
+            patch.dict(
+                merge_spark_pr.main.__globals__,
+                DRY_RUN_ENV=False,
+                check_script_up_to_date=Mock(),
+                initialize_jira=Mock(),
+                asf_jira=Mock(),
+                jira_disabled=False,
+                clean_up=Mock(),
+                get_current_ref=Mock(return_value="master"),
+                get_json=get_json,
+                get_json_pages=get_json,
+                find_merge_commit=Mock(return_value=found),
+                git=Mock(),
+                github=gh,
+                check_linked_jira_issues=Mock(),
+                continue_maybe=Mock(),
+                get_input=ask,
+                merge_pr=merge,
+                post_merge_comment=comment,
+                prompt_for_components=Mock(return_value=["SQL"]),
+                branches_with_merge_footer=lambda pr_num, names: (
+                    ["branch-4.2"] if pr_num == 7 else []
+                ),
+                pending_fork_backports=fork_backports,
+                jira_title_for_backport=lambda subject, title: subject,
+                default_pick_branch=default,
+                cherry_pick=pick,
+                update_jira_for_pr=update,
+                print=Mock(),
+            ),
+        ):
+            try:
+                merge_spark_pr.main()
+            except SystemExit as exc:
+                exit_code = exc.code
+            except KeyboardInterrupt:
+                interrupted = True
+        return SimpleNamespace(
+            closed_pr=gh.close_pr.called,
+            co_authors=merge.call_args.args[-1] if merge.called else None,
+            comment_commits=[call.args[1] for call in comment.call_args_list],
+            exit_code=exit_code,
+            interrupted=interrupted,
+            jira_branches=update.call_args.args[2],
+            picks=picked,
+            posted=[(call.args[0], call.kwargs.get("via")) for call in comment.call_args_list],
+            seen=[sorted(call.args[1]) for call in default.call_args_list],
+        )
+
+    def test_merge_seeds_target_and_keeps_pending_pick_out_of_landed(self):
+        res = self._run()
+        self.assertIsNone(res.exit_code)
+        self.assertFalse(res.interrupted)
+        self.assertEqual(res.co_authors, ["F <f@f>"])
+        self.assertEqual(res.seen, [["master"]])
+        self.assertEqual(res.picks, [(("master",), [])])
+        self.assertEqual(res.jira_branches, ["master"])
+        self.assertEqual(res.posted, [("1", None)])
+        self.assertEqual(
+            res.comment_commits,
+            [[("master", "abc"), ("branch-4.x", "https://x/pull/10")]],
+        )
+
+    def test_backport_pr_merge_starts_from_original_branches_and_comments_on_both(self):
+        res = self._run(
+            base="branch-4.2",
+            head="backport-pr7-branch-4.2",
+            first="[SPARK-1][SQL] Fix" + self._ORIGINAL_FOOTER,
+        )
+        self.assertIsNone(res.exit_code)
+        self.assertFalse(res.interrupted)
+        self.assertEqual(res.co_authors, ["X <x@x>", "F <f@f>"])
+        self.assertEqual(res.seen, [["branch-4.1", "branch-4.2"]])
+        self.assertEqual(res.picks, [(("branch-4.2",), ["branch-4.1"])])
+        self.assertEqual(res.jira_branches, ["branch-4.2"])
+        self.assertEqual(res.posted, [("1", None), (7, "1")])
+        expected = [("branch-4.2", "abc"), ("branch-4.x", "https://x/pull/10")]
+        self.assertEqual(res.comment_commits, [expected, expected])
+
+    def test_later_backport_of_merged_backport_pr_starts_from_original_branches(self):
+        res = self._run(
+            base="branch-4.2",
+            message="[SPARK-1][SQL] Fix" + self._ORIGINAL_FOOTER + "\nBackport-PR: #1",
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertFalse(res.interrupted)
+        self.assertIsNone(res.co_authors)
+        self.assertEqual(
+            res.seen,
+            [
+                ["branch-4.1", "branch-4.2"],
+                ["branch-4.1", "branch-4.2", "branch-4.x"],
+            ],
+        )
+        self.assertEqual(
+            res.picks,
+            [
+                (("branch-4.2",), ["branch-4.1"]),
+                (("branch-4.2",), ["branch-4.1", "branch-4.x"]),
+            ],
+        )
+        self.assertEqual(res.jira_branches, ["branch-4.2"])
+        self.assertEqual(res.posted, [("1", None), (7, "1")])
+        expected = [("branch-4.x", "https://x/pull/10")] * 2
+        self.assertEqual(res.comment_commits, [expected, expected])
+
+    def test_interrupt_while_seeding_backport_pr_still_closes_comments_and_updates_jira(self):
+        res = self._run(
+            base="branch-4.2",
+            head="backport-pr7-branch-4.2",
+            first="[SPARK-1][SQL] Fix" + self._ORIGINAL_FOOTER,
+            interrupt=True,
+        )
+        self.assertTrue(res.interrupted)
+        self.assertTrue(res.closed_pr)
+        self.assertEqual(res.seen, [])
+        self.assertEqual(res.picks, [])
+        self.assertEqual(res.jira_branches, ["branch-4.2"])
+        self.assertEqual(res.posted, [("1", None), (7, "1")])
+        expected = [("branch-4.2", "abc")]
+        self.assertEqual(res.comment_commits, [expected, expected])
 
 
 class MainRecordsTests(unittest.TestCase):
@@ -94,6 +274,7 @@ class MainRecordsTests(unittest.TestCase):
                 post_merge_comment=comment,
                 prompt_for_components=Mock(return_value=["CORE"]),
                 branches_with_merge_footer=Mock(return_value=[]),
+                pending_fork_backports=Mock(return_value={}),
                 default_pick_branch=Mock(return_value="branch-4.x"),
                 cherry_pick=pick,
                 update_jira_for_pr=update,
@@ -199,6 +380,7 @@ class MainTitlesTests(unittest.TestCase):
                 post_merge_comment=Mock(),
                 prompt_for_components=prompt,
                 branches_with_merge_footer=Mock(return_value=[]),
+                pending_fork_backports=Mock(return_value={}),
                 default_pick_branch=pick_default,
                 cherry_pick=pick,
                 update_jira_for_pr=update,

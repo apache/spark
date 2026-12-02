@@ -19,6 +19,7 @@ package org.apache.spark.graph
 
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
+import org.apache.spark.graph.lib.AggregateMessages
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
@@ -86,6 +87,7 @@ import org.apache.spark.storage.StorageLevel
  * @groupname subgraph Subgraph selection
  * @groupname transformations Graph transformations
  * @groupname utils Graph utilities
+ * @groupname stdlib Graph algorithms
  *
  * @since 4.5.0
  */
@@ -497,6 +499,19 @@ class GraphFrame private (
     checkProperties(properties, Seq(SRC, DST), edges, EDGE_PROPERTIES)
     GraphFrame(vertices, edges.join(properties, Seq(SRC, DST), "left"))
   }
+
+  /**
+   * This is a primitive for implementing graph algorithms. This method aggregates values from the
+   * neighboring edges and vertices of each vertex. See `AggregateMessages` for detailed
+   * documentation.
+   *
+   * @return
+   *   a new `AggregateMessages` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def aggregateMessages: AggregateMessages = new AggregateMessages(this)
 
   /**
    * A string representation of the graph schema, with "id" first among the vertex columns and
