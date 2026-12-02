@@ -2443,9 +2443,14 @@ case class KeyedShuffleSpec(
           else left.isSameFunction(right)
         // The reduce evaluates the transform rebuilt over the identity side's column, see
         // `canEvaluate`.
-        case (_: AttributeReference, _: TransformExpression) |
-             (_: TransformExpression, _: AttributeReference) =>
-          allowReduce && canReduceKeys && canEvaluate(left) && canEvaluate(right)
+        // A transform with a null or complex literal parameter is reduced onto nothing, as for a
+        // pair of transforms (`TransformExpression.literalParamsPassable`).
+        case (_: AttributeReference, t: TransformExpression) =>
+          allowReduce && canReduceKeys && t.literalParamsPassable && canEvaluate(left) &&
+            canEvaluate(right)
+        case (t: TransformExpression, _: AttributeReference) =>
+          allowReduce && canReduceKeys && t.literalParamsPassable && canEvaluate(left) &&
+            canEvaluate(right)
         case _ => false
       }
     }
@@ -2694,7 +2699,10 @@ case class KeyedShuffleSpec(
           s"No key that reads a column to rebuild $te over in $clustering"))
         rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
           key.dataType, te.references.head.dataType, ignoreNullability = true))
-      case (_, positionSet) => clustering(positionSet.head)
+      // An identity position takes a key that reads a column too, where it has one, so that a
+      // literal key does not lay the shuffled side out on a constant.
+      case (_, positionSet) =>
+        rebuildKey(clustering, positionSet).getOrElse(clustering(positionSet.head))
     }
     // The child shuffled onto this layout is placed by evaluating what is built here, which would
     // fail on an executor. A caller has to ask `canEvaluatePartitioning` first, which answers for

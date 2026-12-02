@@ -3003,6 +3003,81 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: a literal as-of join key does not lay a side out on a constant") {
+    // An identity position takes the key that reads a column where it has one, whichever order
+    // the keys come in, so `purchases` is not laid out on the literal and sent to one task.
+    // Where the literal is the only key, the side is laid out on it, as on master; a reducing join
+    // above it then leaves that member out of the reduced layout, where rebuilding the reduced
+    // transform over the literal would fail planning.
+    createTable(items, itemsColumns, Array(identity("id")))
+    sql(s"INSERT INTO testcat.ns.$items VALUES " +
+      "(1, 'aa', 40.0, cast('2020-01-02' as timestamp)), " +
+      "(1, 'ab', 41.0, cast('2020-01-15' as timestamp)), " +
+      "(2, 'bb', 10.0, cast('2020-01-02' as timestamp))")
+    createTable(purchases, purchasesColumns, Array.empty)
+    sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+      "(1, 42.0, cast('2020-01-01' as timestamp)), (3, 19.5, cast('2020-01-14' as timestamp))")
+    createTable("b4", itemsColumns, Array(bucket(4, "id")))
+    sql("INSERT INTO testcat.ns.b4 VALUES " +
+      "(1, 'x', 1.0, cast('2020-01-01' as timestamp)), " +
+      "(2, 'y', 2.0, cast('2020-01-01' as timestamp))")
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(
+          SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+        def shuffledOn(on: String): Seq[org.apache.spark.sql.catalyst.expressions.Expression] = {
+          val df = sql(
+            s"""SELECT i.id, i.name, p.price FROM testcat.ns.$items i
+               |LEFT ASOF JOIN testcat.ns.$purchases p
+               |  MATCH_CONDITION (i.arrive_time >= p.time)
+               |  ON $on""".stripMargin)
+          checkAnswer(df, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
+          collect(stripAQEPlan(df.queryExecution.executedPlan)) {
+            case s: ShuffleExchangeLike => s.outputPartitioning
+          }.collect { case k: KeyedPartitioning => k.expressions }.flatten
+        }
+        Seq("i.id = 1 AND i.id = p.item_id", "i.id = p.item_id AND i.id = 1").foreach { on =>
+          val keys = shuffledOn(on)
+          assert(keys.nonEmpty && keys.forall(_.references.nonEmpty),
+            s"adaptive=$adaptive ON $on: purchases is laid out on $keys")
+        }
+        withSQLConf(
+            SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+              ("org.apache.spark.sql.catalyst.optimizer.PushPredicateThroughJoin," +
+                "org.apache.spark.sql.catalyst.optimizer.PushDownPredicates")) {
+          val reduced = sql(
+            s"""SELECT x.id, x.name, x.pprice, b.name FROM (
+               |  SELECT i.id, i.name, p.price AS pprice FROM testcat.ns.$items i
+               |  ASOF JOIN testcat.ns.$purchases p
+               |    MATCH_CONDITION (i.arrive_time >= p.time) ON i.id = 1) x
+               |JOIN testcat.ns.b4 b ON x.id = b.id""".stripMargin)
+          checkAnswer(reduced, Seq(Row(1, "aa", 42.0, "x"), Row(1, "ab", 19.5, "x")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-50593: an identity side is not reduced onto a transform with a null parameter") {
+    // A transform with a null or complex literal parameter has no reducer, so the join shuffles,
+    // as the `ReducibleFunction` javadoc says, also against an identity side.
+    val nullWidth = Expressions.apply("truncate", Expressions.column("data"),
+      LiteralValue(null, IntegerType))
+    createTable("tn", columns, Array(nullWidth))
+    sql("INSERT INTO testcat.ns.tn VALUES (1, 'aa', CAST('2022-01-01' AS timestamp)), " +
+      "(2, 'bb', CAST('2022-01-01' AS timestamp))")
+    createTable("td", columns, Array(identity("data")))
+    sql("INSERT INTO testcat.ns.td VALUES (3, 'aa', CAST('2022-01-01' AS timestamp)), " +
+      "(4, 'bb', CAST('2022-01-01' AS timestamp))")
+    withReducingJoinConfs {
+      val df = sql(s"${selectWithMergeJoinHint("td", "tn")} td.id, tn.id " +
+        "FROM testcat.ns.td JOIN testcat.ns.tn ON td.data = tn.data")
+      checkAnswer(df, Seq(Row(3, 1), Row(4, 2)))
+      assert(collectShuffles(df.queryExecution.executedPlan).size == 2)
+    }
+  }
+
   test("SPARK-50593: scans by transforms whose parameters differ only in the sign of zero") {
     // `sign_flip(id, 0.0)` and `sign_flip(id, -0.0)` would report the keys [-1, 1] for ids
     // {-1, 1}, each key holding the other one's id. `Literal` equates the two parameters, so Spark

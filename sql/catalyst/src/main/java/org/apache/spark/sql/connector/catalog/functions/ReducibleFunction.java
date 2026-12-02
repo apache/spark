@@ -91,14 +91,17 @@ public interface ReducibleFunction<I, O> {
    * Spark consults no other overload. Spark reduces only one side of a pair when the other
    * function answers, by returning {@code null}, and only with a reducer that satisfies
    * {@code r(f1(x)) = f2(x)}; if the other function implements no reducer for the pair, the pair
-   * is not reducible. Dispatch order: Spark tries this generalized overload first, for every pair.
+   * is not reducible. Dispatch order: Spark tries this generalized overload first, for every pair
+   * it asks about at all, which is a pair of different transforms that a join may reduce (see
+   * {@code spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled}).
    * Only if it is not implemented (throws {@link UnsupportedOperationException}) does Spark fall
    * back: to {@link #reducer(ReducibleFunction)} when neither side has a parameter, or to the
    * deprecated {@code reducer(int, ReducibleFunction, int)} overload when both sides are
    * {@code bucket(n, col)} transforms with a non-null count. If every eligible overload throws
    * {@link UnsupportedOperationException}, Spark logs an "implements no reducer" warning, or, when
    * this overload was not asked because a literal's type differs from the declared one, a warning
-   * that says so. Any other exception fails the query. Spark may ask for the same pair more than
+   * that says so, once per function class. A pair of the same transform needs no reducer, so it
+   * logs neither. Any other exception fails the query. Spark may ask for the same pair more than
    * once while planning, so an implementation must give the same answer each time.
    * <p>
    * Examples:
@@ -145,8 +148,8 @@ public interface ReducibleFunction<I, O> {
    * @return a reduction function if it is reducible, null if not
    * @deprecated as of 4.5.0. Please override
    *     {@link #reducer(Literal[], ReducibleFunction, Literal[])} instead.
-   *     The new overload supports transforms with any number of parameters of any type
-   *     (e.g. truncate width, multi-arg range buckets), not just a single int.
+   *     The new overload supports transforms with any number of parameters, of the types it
+   *     describes (e.g. truncate width, multi-arg range buckets), not just a single int.
    */
   @Deprecated(since = "4.5.0")
   default Reducer<I, O> reducer(

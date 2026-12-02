@@ -678,7 +678,34 @@ private[sql] object GroupPartitionsExec {
       // child's marker, and the guard above is what lets that carry over, and the origin this
       // node's producer stamped, which `computeGrouping` wrote into it.
       val layout = grouping.layout
-      p.transform {
+      // A member whose argument at a reduced position reads no column, e.g. a side shuffled onto
+      // an identity layout over the literal of an as-of join's `ON i.id = 1`, cannot have the
+      // reduced transform rebuilt over it, since the literal would read as one of its parameters.
+      // Such a member says nothing about the reduced keys, so it is left out of what this node
+      // reports, and the other members still describe them.
+      def readsNoColumnAtReducedPosition(k: KeyedPartitioning): Boolean = reducers.exists { rs =>
+        joinKeyPositions.fold(k.expressions)(_.map(k.expressions)).zip(rs).exists {
+          case (expr, Some(_: KeyReducer)) => expr.references.isEmpty
+          case _ => false
+        }
+      }
+      val members = PartitioningCollection.flatten(p)
+      val reported: Partitioning with Expression = if (members.exists {
+        case k: KeyedPartitioning => readsNoColumnAtReducedPosition(k)
+        case _ => false
+      }) {
+        members.filter {
+          case k: KeyedPartitioning => !readsNoColumnAtReducedPosition(k)
+          case _ => true
+        } match {
+          case Seq(single: Partitioning with Expression) => single
+          case Seq() | Seq(_) => return UnknownPartitioning(grouping.partitions.size)
+          case several => PartitioningCollection.fromPartitionings(several)
+        }
+      } else {
+        p
+      }
+      reported.transform {
         case k: KeyedPartitioning =>
           val projectedExpressions = joinKeyPositions.fold(k.expressions)(_.map(k.expressions))
           val effectiveExpressions = reducers match {

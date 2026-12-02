@@ -325,7 +325,7 @@ case class TransformExpression(
    * Whether no literal parameter is null or has an array, map, struct or UDT type; those are not
    * passed to a connector reducer. Other scalars, such as intervals, are.
    */
-  private def literalParamsPassable: Boolean =
+  private[sql] def literalParamsPassable: Boolean =
     literalChildren.forall(l => l.value != null && (l.dataType match {
       case _: ArrayType | _: MapType | _: StructType | _: UserDefinedType[_] => false
       case _ => true
