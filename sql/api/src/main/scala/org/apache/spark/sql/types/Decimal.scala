@@ -533,11 +533,23 @@ final class Decimal extends Ordered[Decimal] with Serializable {
     val product = a * b
     // Multiply compactly when both operands are compact and the exact product fits the compact
     // long range (<= 18 digits): there it is identical to the BigDecimal path, since the product
-    // has far fewer than MATH_CONTEXT's 39 significant digits so no rounding occurs.
+    // has far fewer than MATH_CONTEXT's 39 significant digits so no rounding occurs. The scale is
+    // summed as a long so it cannot wrap; a negative or out-of-range result scale takes the
+    // BigDecimal path, which handles (or rejects) it as before.
+    val resultScale = scale.toLong + that.scale
     if (decimalVal.eq(null) && that.decimalVal.eq(null) &&
       Math.multiplyHigh(a, b) == (product >> 63) &&
-      product > -POW_10(MAX_LONG_DIGITS) && product < POW_10(MAX_LONG_DIGITS)) {
-      Decimal(product, precision + that.precision + 1, scale + that.scale)
+      product > -POW_10(MAX_LONG_DIGITS) && product < POW_10(MAX_LONG_DIGITS) &&
+      resultScale >= 0 && resultScale <= Int.MaxValue) {
+      // Same precision as `set(BigDecimal)` gives the BigDecimal product: its number of digits,
+      // and at least the scale.
+      val abs = Math.abs(product)
+      var digits = 1
+      while (digits < MAX_LONG_DIGITS && abs >= POW_10(digits)) {
+        digits += 1
+      }
+      val s = resultScale.toInt
+      Decimal(product, Math.max(digits, s), s)
     } else {
       Decimal(toJavaBigDecimal.multiply(that.toJavaBigDecimal, MATH_CONTEXT))
     }

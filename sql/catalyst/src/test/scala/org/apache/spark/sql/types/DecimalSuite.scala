@@ -398,24 +398,62 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
   test("compact long multiply fast path matches the BigDecimal path") {
     // `Decimal(bigDecimal)` is always expanded (decimalVal != null), so `*` on the expanded
     // copies takes the BigDecimal reference path, while `*` on the compact operands takes the
-    // long fast path; both must agree on value AND scale. Small operands exercise the fast path;
-    // large operands / high scales push the product out of the compact range -> BigDecimal path.
-    def checkMul(a: Decimal, b: Decimal): Unit = {
-      val ref = Decimal(a.toJavaBigDecimal) * Decimal(b.toJavaBigDecimal)
+    // long fast path; both must agree on value, scale AND precision. Small operands exercise the
+    // fast path; large operands / high scales push the product out of the compact range ->
+    // BigDecimal path.
+    def expanded(d: Decimal): Decimal = Decimal(d.toJavaBigDecimal)
+    def checkMul(a: Decimal, b: Decimal, refA: Decimal, refB: Decimal): Unit = {
+      val ref = refA * refB
       val fast = a * b
       assert(
-        fast.toJavaBigDecimal.compareTo(ref.toJavaBigDecimal) === 0 && fast.scale === ref.scale,
-        s"$a * $b -> fast=${fast.toJavaBigDecimal} (scale ${fast.scale}), " +
-          s"ref=${ref.toJavaBigDecimal} (scale ${ref.scale})")
+        fast.toJavaBigDecimal.compareTo(ref.toJavaBigDecimal) === 0 && fast.scale === ref.scale &&
+          fast.precision === ref.precision,
+        s"$a * $b -> fast=${fast.toJavaBigDecimal} (precision ${fast.precision}, " +
+          s"scale ${fast.scale}), ref=${ref.toJavaBigDecimal} (precision ${ref.precision}, " +
+          s"scale ${ref.scale})")
     }
 
     val unscaleds = Seq(0L, 1L, -1L, 7L, -7L, 12345L, -98765L, 999999999L, -999999999L,
       1000000000L, 123456789012345L, 999999999999999999L, -999999999999999999L)
     val scales = Seq(0, 1, 2, 5, 9, 18)
     for (ua <- unscaleds; sa <- scales; ub <- unscaleds; sb <- scales) {
-      checkMul(Decimal(ua, DecimalType.MAX_PRECISION, sa),
-        Decimal(ub, DecimalType.MAX_PRECISION, sb))
+      val a = Decimal(ua, DecimalType.MAX_PRECISION, sa)
+      val b = Decimal(ub, DecimalType.MAX_PRECISION, sb)
+      checkMul(a, b, expanded(a), expanded(b))
     }
+
+    // The precision is that of the product, so it does not grow with every multiplication.
+    assert((Decimal(2L) * Decimal(3L)).precision === 1)
+    assert((Decimal(2L) * Decimal(3L) * Decimal(3L) * Decimal(3L)).precision === 2)
+
+    val allowNegativeScale = SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true"
+    val negativeScales = Seq(-20, -3, -1, 0, 2)
+    val small = Seq(0L, 5L, -15L, 12345L)
+    withSQLConf(allowNegativeScale) {
+      for (ua <- small; sa <- negativeScales; ub <- small; sb <- negativeScales) {
+        val a = Decimal(ua, DecimalType.MAX_PRECISION, sa)
+        val b = Decimal(ub, DecimalType.MAX_PRECISION, sb)
+        checkMul(a, b, expanded(a), expanded(b))
+      }
+      // The sum of the scales does not fit in an Int.
+      val tiny = Decimal(5L, 1, -1200000000)
+      intercept[ArithmeticException](tiny * tiny)
+    }
+
+    // Operands with a negative scale, multiplied with negative scales disallowed.
+    val operands = withSQLConf(allowNegativeScale) {
+      for (ua <- small; sa <- negativeScales; ub <- small; sb <- negativeScales) yield {
+        val a = Decimal(ua, DecimalType.MAX_PRECISION, sa)
+        val b = Decimal(ub, DecimalType.MAX_PRECISION, sb)
+        (a, b, expanded(a), expanded(b))
+      }
+    }
+    operands.foreach { case (a, b, refA, refB) => checkMul(a, b, refA, refB) }
+    val product = withSQLConf(allowNegativeScale) {
+      (Decimal(15L, 2, -1), Decimal(1L, 1, -2))
+    }
+    assert((product._1 * product._2).toJavaBigDecimal === new java.math.BigDecimal("15000"))
+    assert((product._1 * product._2).scale === 0)
   }
 
   test("quot") {
