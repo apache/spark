@@ -1161,20 +1161,17 @@ object SQLConf {
       .doc("The expected false positive probability of each per-partition bloom filter. When " +
         s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
         "per-partition bloom filter gets the number of bits its share of the expected items " +
-        "needs for that probability.")
+        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}.")
       .version("5.0.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doubleConf
-      .checkValue(p => p > 0 && p < 1, "The false positive probability must be in (0, 1).")
-      .createOptional
+      .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
 
   val RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.numBits")
       .doc("The number of bits for a creation side with no row count, for each " +
         s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
-        "per-partition bloom filters share them evenly. Not used when the per-partition bloom " +
-        "filters have an expected false positive probability, see " +
-        s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key}.")
+        "per-partition bloom filters share them evenly. Not used when " +
+        s"${RUNTIME_BLOOM_FILTER_FPP.key} or ${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key} is set.")
       .version("5.0.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_NUM_BITS)
@@ -10347,9 +10344,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def runtimeFilterMaterializedCreationSideThreshold: Long =
     getConf(RUNTIME_BLOOM_FILTER_MATERIALIZED_CREATION_SIDE_THRESHOLD)
-
-  def runtimeBloomFilterPerPartitionFpp: Option[Double] =
-    getConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP).orElse(getConf(RUNTIME_BLOOM_FILTER_FPP))
 
   def runtimeRowLevelOperationGroupFilterEnabled: Boolean =
     getConf(RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED)

@@ -207,7 +207,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS))),
       Option.when(rowCount.isEmpty)(
         capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS))),
-      conf.runtimeBloomFilterPerPartitionFpp,
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP),
       capped(thresholds))
   }
 

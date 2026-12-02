@@ -1000,8 +1000,8 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
 
   test("with a row count, each per-partition bloom filter gets the number of bits its share of " +
       "the row count needs for its expected false positive probability") {
-    // With CBO, the creation side of `dim` with `flag = 1` keeps its row count, 3, one for each of
-    // its partition keys.
+    // With CBO, the creation side of `dim` with `flag = 1` keeps a row count. CBO estimates 3,
+    // one for each of its 3 partition keys, though its 4 rows are 3 in bucket 1 and 1 in bucket 3.
     createTables()
     withSQLConf(CBO_ENABLED.key -> "true") {
       withoutGlobalBloomFilter("dim") {

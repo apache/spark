@@ -165,9 +165,9 @@ object PerPartitionRuntimeFilterSubquery extends PredicateHelper {
  *  - `numItems`, the expected number of items;
  *  - `numBits`, the number of bits, when the creation side has no row count;
  *  - `fpp`, the expected false positive probability of each bloom filter. Each then gets the
- *    number of bits its expected items need for it, in place of `numBits`. Without `fpp` and
- *    `numBits`, each gets the number of bits its expected items need, as a bloom filter of a whole
- *    creation side with a row count does;
+ *    number of bits its expected items need for it, up to the max number of bits, in place of
+ *    `numBits`. Without `fpp` and `numBits`, each gets the number of bits its expected items need,
+ *    as a bloom filter of a whole creation side with a row count does;
  *  - `minPartitionKeys`, the number of partition keys it needs at least, so that an even share of
  *    it is within the size threshold of a bloom filter's input.
  */

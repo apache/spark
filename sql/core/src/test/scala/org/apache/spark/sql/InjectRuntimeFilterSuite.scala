@@ -368,6 +368,14 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
   def bloomFilterKeyNames(query: String): Seq[String] =
     bloomFilterKeyNames(sql(query).queryExecution.optimizedPlan)
 
+  // The expected numbers of items and the numbers of bits of the runtime bloom filters of `query`.
+  private def bloomFilterSizes(query: String): Seq[(Any, Any)] =
+    sql(query).queryExecution.optimizedPlan.collectWithSubqueries { case p => p.expressions }
+      .flatten.flatMap(_.collect {
+        case b: BloomFilterAggregate =>
+          (b.estimatedNumItemsExpression.eval(), b.numBitsExpression.eval())
+      })
+
   // Asserts that `query` gets `numBloomFilters` bloom filters without DPP, so that a test that sees
   // fewer with DPP shows that the rule kept them out. In the tests for a key or a creation side
   // that is not safe, that is master's bloom filter for a key without a DPP filter, which can fail
@@ -1061,14 +1069,6 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }
   }
 
-  // The expected numbers of items and the numbers of bits of the runtime bloom filters of `query`.
-  private def bloomFilterSizes(query: String): Seq[(Any, Any)] =
-    sql(query).queryExecution.optimizedPlan.collectWithSubqueries { case p => p.expressions }
-      .flatten.flatMap(_.collect {
-        case b: BloomFilterAggregate =>
-          (b.estimatedNumItemsExpression.eval(), b.numBitsExpression.eval())
-      })
-
   test("a runtime bloom filter gets the number of bits its expected items need for its expected " +
       "false positive probability") {
     val query = "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62"
@@ -1078,6 +1078,13 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
         SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "24000",
         SQLConf.CBO_ENABLED.key -> "false") {
       assert(bloomFilterSizes(query) == Seq((3000L, 24000L)))
+      // The per-partition confs do not change the bloom filter of a whole creation side.
+      withSQLConf(
+          SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key -> "1",
+          SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "6000",
+          SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS.key -> "48000") {
+        assert(bloomFilterSizes(query) == Seq((3000L, 24000L)))
+      }
       withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP.key -> "0.01") {
         // Without CBO, the filter on the creation side drops its row count, so it expects the
         // default number of items.

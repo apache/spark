@@ -33,7 +33,8 @@ import org.apache.spark.sql.execution.exchange.{EnsureRequirements, Exchange}
  * spreads or repeats them.
  *
  * Each bloom filter expects an even share of the creation side's items over its partition keys.
- * With an expected false positive probability, it gets the bits that share needs for it.
+ * With an expected false positive probability, it gets the bits that share needs for it, up to
+ * the max number of bits.
  * Otherwise, without a row count, it gets an even share of the creation side's bits. The scan is
  * planned without them when the creation side reports no partition keys, or too few for each share
  * to be within the size threshold of a bloom filter's input. An aggregate this rule keeps reads a
