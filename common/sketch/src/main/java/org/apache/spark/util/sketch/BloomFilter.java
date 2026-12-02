@@ -17,11 +17,12 @@
 
 package org.apache.spark.util.sketch;
 
-import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.nio.ByteBuffer;
 
 /**
@@ -207,19 +208,26 @@ public abstract class BloomFilter {
 
   /**
    * Reads in a {@link BloomFilter} from an input stream. It is the caller's responsibility to close
-   * the stream.
+   * the stream. When it returns, it has read no further than the filter, so the caller can read on
+   * after it. When it fails, it may have read part of the filter, or of what follows it.
    */
   public static BloomFilter readFrom(InputStream in) throws IOException {
-    // peek into the InputStream so we can determine the version
-    BufferedInputStream bin = new BufferedInputStream(in);
-    bin.mark(4);
-    int version = ByteBuffer.wrap(bin.readNBytes(4)).getInt();
-    bin.reset();
+    // Peek at the first 16 bytes, and push them back for the version's reader. Then the ints of
+    // the header do not each take a read of the caller's stream. Every filter has more bytes than
+    // that, since its header has 12 bytes in V1 and 16 in V2 and V3, and at least one word
+    // follows. So unlike a buffered stream, this reads no further than the filter.
+    PushbackInputStream pin = new PushbackInputStream(in, 16);
+    byte[] firstBytes = pin.readNBytes(16);
+    if (firstBytes.length < 4) {
+      throw new EOFException("Unexpected end of stream before the BloomFilter version number");
+    }
+    pin.unread(firstBytes);
+    int version = ByteBuffer.wrap(firstBytes).getInt();
 
     return switch (version) {
-      case 1 -> BloomFilterImpl.readFrom(bin);
-      case 2 -> BloomFilterImplV2.readFrom(bin);
-      case 3 -> BloomFilterImplV3.readFrom(bin);
+      case 1 -> BloomFilterImpl.readFrom(pin);
+      case 2 -> BloomFilterImplV2.readFrom(pin);
+      case 3 -> BloomFilterImplV3.readFrom(pin);
       default -> throw new IllegalArgumentException("Unknown BloomFilter version: " + version);
     };
   }

@@ -17,7 +17,7 @@
 
 package org.apache.spark.util.sketch
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream, ObjectStreamClass}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, EOFException, InputStream, IOException, ObjectInputStream, ObjectOutputStream, ObjectStreamClass}
 
 import scala.reflect.ClassTag
 import scala.util.Random
@@ -200,8 +200,9 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   }
 
   test("each version reads back as itself with Java serialization") {
-    BloomFilter.Version.values().foreach { version =>
-      val filter = create(version, 100, 0.01)
+    // The second filter of each version has more words than `readFrom` asks for in one read.
+    for (version <- BloomFilter.Version.values(); numBits <- Seq(6400L, 64L * 5001)) {
+      val filter = BloomFilter.create(version, 100L, numBits, 0)
       (0L until 100L).foreach(filter.putLong)
       val out = new ByteArrayOutputStream()
       val objectOut = new ObjectOutputStream(out)
@@ -209,7 +210,7 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       objectOut.close()
       val deserialized = new ObjectInputStream(new ByteArrayInputStream(out.toByteArray))
         .readObject()
-      assert(deserialized == filter, version)
+      assert(deserialized == filter, s"$version, $numBits bits")
     }
   }
 
@@ -265,6 +266,82 @@ class BloomFilterSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       }
       val actualFpp = falsePositives.toDouble / numFilters / probesPerFilter
       assert(actualFpp < 1.5 * fpp, s"$numItems items at $fpp: $actualFpp")
+    }
+  }
+
+  // A stream of `bytes` that returns at most 3 bytes for each read and supports no `mark`.
+  private class ShortReads(bytes: Array[Byte]) extends InputStream {
+    private var pos = 0
+
+    override def read(): Int = if (pos < bytes.length) {
+      pos += 1
+      bytes(pos - 1) & 0xff
+    } else {
+      -1
+    }
+
+    override def read(b: Array[Byte], off: Int, len: Int): Int = if (len == 0) {
+      0
+    } else if (pos >= bytes.length) {
+      -1
+    } else {
+      val n = math.min(math.min(len, 3), bytes.length - pos)
+      System.arraycopy(bytes, pos, b, off, n)
+      pos += n
+      n
+    }
+  }
+
+  test("SPARK-62422: readFrom reads no further than its filter") {
+    // Four filters of each version, one after the other in one stream, and a byte after them.
+    // The stream returns at most 3 bytes for each read and supports no `mark`. The first filter
+    // of each version has one word, the fewest a filter has. The third has more words than
+    // `readFrom` asks for in one read, and the fourth exactly as many.
+    val filters = BloomFilter.Version.values().toSeq.flatMap { version =>
+      Seq(64L, 6400L, 64L * 1500, 64L * 1024).map { numBits =>
+        val filter = BloomFilter.create(version, 100L, numBits, 0)
+        filter.putLong(numBits)
+        filter
+      }
+    }
+    val out = new ByteArrayOutputStream()
+    filters.foreach(_.writeTo(out))
+    out.write(42)
+    val in = new ShortReads(out.toByteArray)
+    filters.foreach(filter => assert(BloomFilter.readFrom(in) == filter))
+    assert(in.read() == 42 && in.read() == -1)
+  }
+
+  test("SPARK-62422: readFrom fails with an IOException on a word count of 0 or below") {
+    BloomFilter.Version.values().foreach { version =>
+      Seq(0, -1, Int.MinValue).foreach { numWords =>
+        // The version, the number of hash functions, the seed for V2 and V3, and the word count.
+        val header = java.nio.ByteBuffer.allocate(16)
+        header.putInt(version.getVersionNumber).putInt(3)
+        if (version != BloomFilter.Version.V1) header.putInt(0)
+        header.putInt(numWords)
+        val e = intercept[IOException] {
+          BloomFilter.readFrom(java.util.Arrays.copyOf(header.array(), header.position()))
+        }
+        assert(e.getMessage.contains(s"Invalid number of words in a bit array: $numWords"))
+      }
+    }
+  }
+
+  test("SPARK-62422: readFrom fails with an EOFException on a stream that ends inside the filter") {
+    // Shorter than the version.
+    Seq(0, 2, 3).foreach { n =>
+      intercept[EOFException](BloomFilter.readFrom(new ByteArrayInputStream(new Array[Byte](n))))
+    }
+    BloomFilter.Version.values().foreach { version =>
+      // More words than `readFrom` asks for in one read.
+      val out = new ByteArrayOutputStream()
+      BloomFilter.create(version, 100L, 64L * 1500, 0).writeTo(out)
+      val bytes = out.toByteArray
+      // Cut inside the header, inside the first chunk of words, and before the last byte.
+      Seq(10, 100, bytes.length - 1).foreach { n =>
+        intercept[EOFException](BloomFilter.readFrom(new ByteArrayInputStream(bytes.take(n))))
+      }
     }
   }
 }
