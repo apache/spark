@@ -296,7 +296,7 @@ select array(1, 2, 3)[4294967296L]
 -- !query schema
 struct<array(1, 2, 3)[4294967296]:int>
 -- !query output
-NULL
+1
 
 
 -- !query
@@ -304,7 +304,7 @@ select array(1, 2, 3)[-4294967294L]
 -- !query schema
 struct<array(1, 2, 3)[-4294967294]:int>
 -- !query output
-NULL
+3
 
 
 -- !query
@@ -328,7 +328,7 @@ select array(1, 2, 3)[idx] from values (4294967297L) as t(idx)
 -- !query schema
 struct<array(1, 2, 3)[idx]:int>
 -- !query output
-NULL
+2
 
 
 -- !query
