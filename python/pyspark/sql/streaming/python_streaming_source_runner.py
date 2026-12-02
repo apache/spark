@@ -16,10 +16,12 @@
 #
 
 import dataclasses
+import io
 import json
 import os
 import sys
-from typing import IO, Iterator, Optional, Tuple, Union
+from itertools import chain
+from typing import IO, TYPE_CHECKING, Iterator, Optional, Tuple, Union
 
 import pyarrow as pa
 
@@ -75,6 +77,9 @@ from pyspark.worker_util import (
     utf8_deserializer,
 )
 
+if TYPE_CHECKING:
+    from typing_extensions import Buffer
+
 _WORKER_ROLE = os.environ.get("SPARK_PYTHON_STREAMING_SOURCE_ROLE", "driver")
 
 INITIAL_OFFSET_FUNC_ID = 884
@@ -90,6 +95,8 @@ MERGE_OFFSETS_FUNC_ID = 893
 PREPARE_FOR_REAL_TIME_MODE_FUNC_ID = 894
 POLL_RESULT = 0
 REQUEST_POLL_PERMISSION = 1
+POLL_DATA = 2
+POLL_DATA_END = 3
 POLL_FUNC_ID = 895
 STOP_FUNC_ID = 897
 PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 898
@@ -243,6 +250,24 @@ def report_latest_offset_func(reader: DataSourceStreamReader, outfile: IO) -> No
             write_with_length(json.dumps(offset).encode("utf-8"), outfile)
 
 
+class _RealTimeArrowOutput(io.RawIOBase):
+    def __init__(self, output: IO) -> None:
+        self.output = output
+
+    def flush(self) -> None:
+        self.output.flush()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: "Buffer") -> int:
+        view = memoryview(data).cast("B")
+        if view:
+            write_int(POLL_DATA, self.output)
+            write_with_length(view, self.output)
+        return len(view)
+
+
 def poll_func(
     partition_reader: _RealTimePartitionReader,
     data_source: DataSource,
@@ -256,27 +281,50 @@ def poll_func(
         outfile.flush()
         return read_long(infile)
 
-    records, offset = partition_reader.pollBatch(
+    records = partition_reader.pollBatch(
         read_long(infile), max_arrow_batch_size, authorize_next_poll
     )
-    position = json.dumps(offset, allow_nan=False).encode("utf-8")
     write_int(POLL_RESULT, outfile)
-    write_with_length(position, outfile)
+    arrow_output = _RealTimeArrowOutput(outfile)
     records: Union[Iterator[Tuple], Iterator[pa.RecordBatch]]
 
     if len(schema) == 0:
+        original_records = records
+
+        def empty_batch(count: int) -> pa.RecordBatch:
+            return pa.RecordBatch.from_arrays([pa.nulls(count)], names=["__rtm_row"]).select([])
 
         def normalize_empty_rows() -> Iterator[Union[Tuple, pa.RecordBatch]]:
-            for record in records:
+            pending = 0
+            for record in original_records:
                 if record == ():
-                    yield pa.RecordBatch.from_arrays([pa.nulls(1)], names=["__rtm_row"]).select([])
+                    pending += 1
+                    if pending == max_arrow_batch_size:
+                        yield empty_batch(pending)
+                        pending = 0
                 else:
+                    if pending:
+                        yield empty_batch(pending)
+                        pending = 0
                     yield record
+            if pending:
+                yield empty_batch(pending)
 
-        send_batch_func(normalize_empty_rows(), outfile, schema, max_arrow_batch_size, data_source)
+        records = normalize_empty_rows()
+    batches = iter(records_to_arrow_batches(records, max_arrow_batch_size, schema, data_source))
+    first_batch = next(batches, None)
+    if first_batch is None:
+        write_int(EMPTY_PYARROW_RECORD_BATCHES, arrow_output)
     else:
-        send_batch_func(records, outfile, schema, max_arrow_batch_size, data_source)
+        write_int(NON_EMPTY_PYARROW_RECORD_BATCHES, arrow_output)
+        write_int(SpecialLengths.START_ARROW_STREAM, arrow_output)
+        ArrowStreamSerializer(flush_per_batch=True).dump_stream(
+            chain([first_batch], batches), arrow_output
+        )
+    position = json.dumps(partition_reader.offset, allow_nan=False).encode("utf-8")
+    write_int(POLL_DATA_END, outfile)
     write_int(0, outfile)
+    write_with_length(position, outfile)
 
 
 def _encode_real_time_offset(offset: dict) -> bytes:

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, At
 
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
@@ -323,49 +324,144 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  test("the JVM engine clock grants each additional poll independently") {
-    val source = registerSource(sourceScript.replace("time.sleep(0.02)", "pass")
-      .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
-        "return iter([(1,)]), 1"))
-    val ds = new PythonDataSourceV2
-    ds.setShortName(sourceName)
-    val schema = StructType.fromDDL("id INT")
-    val options = CaseInsensitiveStringMap.empty()
-    val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
-      ds, sourceName, schema, options)
-    try {
-      driver.init()
-      driver.prepareForRealTimeMode()
-      val pair = driver.planRealTimePartitions(driver.initialOffset()).head
-      val function = source.createPythonFunction(
-        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
-      val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
-        val samples = new AtomicInteger()
-        val clock = new ManualClock(0L) {
-          override def getTimeMillis(): Long = {
-            if (samples.getAndIncrement() == 0) 0L else 3000L
+  Seq(false, true).foreach { streamed =>
+    test(s"the JVM engine clock grants each additional poll independently - streamed=$streamed") {
+      val resultRecords = if (streamed) {
+        "return iter([pa.record_batch([pa.array([1, 2, 3], type=pa.int32())], names=['id'])]), 1"
+      } else {
+        "return iter([(1,)]), 1"
+      }
+      val source = registerSource(sourceScript
+        .replace("import time", "import time\nimport pyarrow as pa")
+        .replace("time.sleep(0.02)", "pass")
+        .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
+          resultRecords))
+      val ds = new PythonDataSourceV2
+      ds.setShortName(sourceName)
+      val schema = StructType.fromDDL("id INT")
+      val options = CaseInsensitiveStringMap.empty()
+      val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+        ds, sourceName, schema, options)
+      try {
+        driver.init()
+        driver.prepareForRealTimeMode()
+        val pair = driver.planRealTimePartitions(driver.initialOffset()).head
+        val function = source.createPythonFunction(
+          ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
+        val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+          val samples = new AtomicInteger()
+          val clock = new ManualClock(0L) {
+            override def getTimeMillis(): Long = {
+              val sample = samples.getAndIncrement()
+              if (streamed) super.getTimeMillis() else if (sample == 0) 0L else 3000L
+            }
           }
-        }
-        val previous = LowLatencyClock.getClock
-        LowLatencyClock.setClock(clock)
-        val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
-          .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
-          .asInstanceOf[SupportsRealTimeBatchRead]
-        try {
-          val rows = Vector.newBuilder[Int]
-          while (reader.readNext(2000L)) rows += reader.get().getInt(0)
-          (rows.result(),
-            reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
-            samples.get())
-        } finally {
-          try reader.close() finally LowLatencyClock.setClock(previous)
-        }
-      }.collect().head
-      assert(result._1 == Vector(1))
-      assert(result._2 == """{"partition":0,"offset":1}""")
-      assert(result._3 == 2, "Expected one dispatch sample and one additional-poll grant sample")
-    } finally driver.stop()
+          val previous = LowLatencyClock.getClock
+          LowLatencyClock.setClock(clock)
+          val reader = new PythonRealTimePartitionReaderFactory(
+            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
+            .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+            .asInstanceOf[SupportsRealTimeBatchRead]
+          try {
+            val rows = Vector.newBuilder[Int]
+            if (streamed) {
+              assert(reader.readNext(2000L))
+              rows += reader.get().getInt(0)
+              assert(samples.get() == 1)
+              clock.setTime(3000L)
+            }
+            while (reader.readNext(2000L)) rows += reader.get().getInt(0)
+            (rows.result(),
+              reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
+              samples.get())
+          } finally {
+            try reader.close() finally LowLatencyClock.setClock(previous)
+          }
+        }.collect().head
+        assert(result._1 == (if (streamed) Vector(1, 2, 3) else Vector(1)))
+        assert(result._2 == """{"partition":0,"offset":1}""")
+        assert(result._3 == 2, "Expected one dispatch sample and one additional-poll grant sample")
+      } finally driver.stop()
+    }
+  }
+
+  Seq("success", "iterator", "offset", "cancel", "empty").foreach { mode =>
+    test(s"incremental executor response publishes only its completed footer - $mode") {
+      val records = if (mode == "iterator") {
+        """def records():
+          |            yield (1,)
+          |            yield (2,)
+          |            raise RuntimeError("later records failed")
+          |        return records(), 3""".stripMargin
+      } else if (mode == "empty") {
+        "return iter([(), (), ()]), 3"
+      } else {
+        val offset = if (mode == "offset") "float('nan')" else "3"
+        s"return iter([(1,), (2,), (3,)]), $offset"
+      }
+      val source = registerSource(sourceScript.replace(
+        "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3", records))
+      val ds = new PythonDataSourceV2
+      ds.setShortName(sourceName)
+      val schema = if (mode == "empty") StructType(Nil) else StructType.fromDDL("id INT")
+      val options = CaseInsensitiveStringMap.empty()
+      val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+        ds, sourceName, schema, options)
+      try {
+        driver.init()
+        driver.prepareForRealTimeMode()
+        val pair = driver.planRealTimePartitions(driver.initialOffset()).head
+        val function = source.createPythonFunction(
+          ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
+        val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+          val reader = new PythonRealTimePartitionReaderFactory(
+            function, schema, if (mode == "empty") 2 else 1, 0L, function.envVars.asScala.toMap)
+            .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+            .asInstanceOf[SupportsRealTimeBatchRead]
+          def position: String = reader.completedOffset
+            .asInstanceOf[PythonStreamingSourcePartitionOffset].json
+          val start = position
+          try {
+            val deadline = LowLatencyClock.getTimeMillis() + 10000L
+            assert(reader.readNext(deadline))
+            if (mode == "empty") assert(reader.get().numFields == 0)
+            else assert(reader.get().getInt(0) == 1)
+            assert(position == start)
+            if (mode == "cancel") {
+              reader.close()
+              assert(position == start)
+              1
+            } else {
+              assert(reader.readNext(deadline))
+              if (mode == "empty") assert(reader.get().numFields == 0)
+              else assert(reader.get().getInt(0) == 2)
+              assert(position == start)
+              if (mode == "iterator") {
+                assert(Try(reader.readNext(deadline)).failed.get.getMessage
+                  .contains("later records failed"))
+                assert(position == start)
+                2
+              } else {
+                assert(reader.readNext(deadline))
+                if (mode == "empty") assert(reader.get().numFields == 0)
+                else assert(reader.get().getInt(0) == 3)
+                assert(position == start)
+                if (mode == "offset") {
+                  assert(Try(reader.readNext(deadline)).failed.get.getMessage
+                    .contains("JSON"))
+                  assert(position == start)
+                } else {
+                  assert(!reader.readNext(deadline))
+                  assert(position == """{"partition":0,"offset":3}""")
+                }
+                3
+              }
+            }
+          } finally reader.close()
+        }.collect().head
+        assert(result == (if (mode == "cancel") 1 else if (mode == "iterator") 2 else 3))
+      } finally driver.stop()
+    }
   }
 
   test("a failed sink leaves the Python source checkpoint uncommitted") {

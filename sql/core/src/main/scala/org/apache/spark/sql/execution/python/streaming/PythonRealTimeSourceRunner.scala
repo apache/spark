@@ -80,7 +80,7 @@ class PythonRealTimeSourceRunner(
   private var responseHasRows = false
   private var gracefulStopAllowed = true
   private var currentOffset: String = startOffset
-  private var pendingOffset: Option[String] = None
+  private var responseInput: DataInputStream = _
   private val allocator = ArrowUtils.rootAllocator.newChildAllocator(
     "Python real-time source reader", 0, Long.MaxValue)
 
@@ -184,20 +184,18 @@ class PythonRealTimeSourceRunner(
       dataOut.writeInt(POLL_FUNC_ID)
       dataOut.writeLong(remainingMs)
       dataOut.flush()
-      var frame = readStatus(dataIn, "poll admission")
-      while (frame == REQUEST_POLL_PERMISSION) {
-        dataOut.writeLong(remainingPollBudget(deadlineMs))
-        dataOut.flush()
-        frame = readStatus(dataIn, "poll admission")
-      }
-      require(frame == POLL_RESULT, s"Unknown real-time poll frame $frame")
-      val offset = PythonWorkerUtils.readUTF(readStatus(dataIn, "poll"), dataIn)
-      readStatus(dataIn, "poll") match {
+      require(readStatus(dataIn, "poll") == POLL_RESULT)
+      responseInput = new DataInputStream(new PythonRealTimeArrowInput(
+        dataIn, () => {
+          dataOut.writeLong(remainingPollBudget(deadlineMs))
+          dataOut.flush()
+        }))
+      readStatus(responseInput, "poll") match {
         case EMPTY_PYARROW_RECORD_BATCHES =>
-          completePoll(offset)
+          completePoll()
           None
         case NON_EMPTY_PYARROW_RECORD_BATCHES =>
-          startArrowResponse(offset)
+          startArrowResponse()
           readNextArrowRow()
         case status =>
           throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
@@ -220,11 +218,10 @@ class PythonRealTimeSourceRunner(
   def getOffset(): String =
     s"""{"partition":$partitionIndex,"offset":$currentOffset}"""
 
-  private def startArrowResponse(offset: String): Unit = {
+  private def startArrowResponse(): Unit = {
     try {
-      require(readStatus(dataIn, "poll") == SpecialLengths.START_ARROW_STREAM)
-      arrowRows = Some(IncrementalArrowRows(dataIn, allocator, outputSchema))
-      pendingOffset = Some(offset)
+      require(readStatus(responseInput, "poll") == SpecialLengths.START_ARROW_STREAM)
+      arrowRows = Some(IncrementalArrowRows(responseInput, allocator, outputSchema))
       responseHasRows = false
     } catch {
       case error: Throwable =>
@@ -242,9 +239,7 @@ class PythonRealTimeSourceRunner(
         case None =>
           arrowRows = None
           require(responseHasRows, "A non-empty real-time poll must return at least one row")
-          PythonRealTimePollCompletion.read(dataIn)
-          pendingOffset.foreach(offset => currentOffset = offset)
-          pendingOffset = None
+          completePoll()
           responseHasRows = false
           None
       }
@@ -259,15 +254,16 @@ class PythonRealTimeSourceRunner(
   private def closeArrowResponse(): Unit = {
     val rowsToClose = arrowRows
     arrowRows = None
-    pendingOffset = None
+    responseInput = null
     responseHasRows = false
     rowsToClose.foreach(_.close())
   }
 
-  private def completePoll(offset: String): Unit = {
+  private def completePoll(): Unit = {
     try {
-      PythonRealTimePollCompletion.read(dataIn)
-      currentOffset = offset
+      require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
+      currentOffset = PythonRealTimePollCompletion.read(dataIn)
+      responseInput = null
     } catch {
       case error: Throwable =>
         gracefulStopAllowed = false
@@ -402,9 +398,46 @@ class PythonRealTimeSourceRunner(
   }
 }
 
+private[streaming] final class PythonRealTimeArrowInput(
+    input: DataInputStream,
+    authorizeNextPoll: () => Unit) extends InputStream {
+  import PythonStreamingSourceRunner._
+
+  private var remaining = 0
+  private var finished = false
+
+  override def read(): Int = {
+    val value = new Array[Byte](1)
+    if (read(value, 0, 1) == -1) -1 else value(0) & 0xff
+  }
+
+  override def read(bytes: Array[Byte], offset: Int, length: Int): Int = {
+    if (length == 0) return 0
+    while (remaining == 0 && !finished) {
+      readStatus(input, "poll data") match {
+        case REQUEST_POLL_PERMISSION => authorizeNextPoll()
+        case POLL_DATA =>
+          remaining = readStatus(input, "poll data length")
+          require(remaining > 0, s"Invalid real-time Arrow chunk length $remaining")
+        case POLL_DATA_END => finished = true
+        case status =>
+          throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+            action = "poll", s"Unknown real-time Arrow frame $status")
+      }
+    }
+    if (finished) return -1
+    val count = input.read(bytes, offset, math.min(length, remaining))
+    if (count < 0) throw new EOFException("Incomplete real-time Arrow chunk")
+    remaining -= count
+    count
+  }
+}
+
 private[streaming] object PythonRealTimePollCompletion {
-  def read(dataIn: DataInputStream): Unit = {
+  def read(dataIn: DataInputStream): String = {
     require(PythonStreamingSourceRunner.readStatus(dataIn, "complete poll") == 0)
+    PythonWorkerUtils.readUTF(
+      PythonStreamingSourceRunner.readStatus(dataIn, "poll offset"), dataIn)
   }
 }
 

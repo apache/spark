@@ -35,6 +35,7 @@ class _RealTimePartitionReader:
         batch_delay_ns: int = 10_000_000,
     ) -> None:
         self.reader = reader
+        self.offset = start
         self.reader.open(partition, start)
         self.batch_delay_seconds = batch_delay_ns / 1_000_000_000.0
 
@@ -64,29 +65,37 @@ class _RealTimePartitionReader:
         timeout_ms: int,
         max_records: int,
         authorize_next_poll: Callable[[], int],
-    ) -> Tuple[Iterator[Tuple], Any]:
+    ) -> Iterator[Tuple]:
         deadline = time.monotonic() + min(
             max(timeout_ms / 1000.0, 0.0),
             self.batch_delay_seconds,
         )
-        records = []
-        latest_offset = None
-        first_poll = True
-        while len(records) < max_records:
-            now = time.monotonic()
-            if not first_poll and now >= deadline:
-                break
-            remaining_ms = max(0.0, deadline - now) * 1000.0
-            if not first_poll:
-                authorized_ms = authorize_next_poll()
-                if authorized_ms <= 0:
+
+        def records() -> Iterator[Tuple]:
+            num_records = 0
+            latest_offset = None
+            first_poll = True
+            while num_records < max_records:
+                now = time.monotonic()
+                if not first_poll and now >= deadline:
                     break
-                remaining_ms = min(authorized_ms, max(0.0, deadline - time.monotonic()) * 1000.0)
-            first_poll = False
-            poll_records, offset = self.poll(remaining_ms)
-            records.extend(poll_records)
-            latest_offset = offset
-        return iter(records), latest_offset
+                remaining_ms = max(0.0, deadline - now) * 1000.0
+                if not first_poll:
+                    authorized_ms = authorize_next_poll()
+                    if authorized_ms <= 0:
+                        break
+                    remaining_ms = min(
+                        authorized_ms, max(0.0, deadline - time.monotonic()) * 1000.0
+                    )
+                first_poll = False
+                poll_records, offset = self.poll(remaining_ms)
+                for record in poll_records:
+                    num_records += 1
+                    yield record
+                latest_offset = offset
+            self.offset = latest_offset
+
+        return records()
 
     def close(self) -> None:
         self.reader.close()

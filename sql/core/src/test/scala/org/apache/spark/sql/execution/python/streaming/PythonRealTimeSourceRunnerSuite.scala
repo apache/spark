@@ -23,6 +23,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.io.IOException
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
@@ -259,7 +260,18 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
   }
 
   test("poll completion requires an explicit success trailer") {
-    PythonRealTimePollCompletion.read(dataInput(0))
+    val success = new ByteArrayOutputStream()
+    val successOut = new DataOutputStream(success)
+    successOut.writeInt(0)
+    PythonWorkerUtils.writeUTF("null", successOut)
+    assert(PythonRealTimePollCompletion.read(new DataInputStream(
+      new ByteArrayInputStream(success.toByteArray))) == "null")
+    (4 until success.size()).foreach { length =>
+      intercept[EOFException] {
+        PythonRealTimePollCompletion.read(new DataInputStream(
+          new ByteArrayInputStream(success.toByteArray.take(length))))
+      }
+    }
     (0 to 3).foreach { length =>
       intercept[EOFException] {
         PythonRealTimePollCompletion.read(
@@ -278,6 +290,87 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
     assert(error.getMessageParameters.get("action") == "complete poll")
     assert(error.getMessageParameters.get("msg") == "serialization failed")
+  }
+
+  test("Arrow frames preserve bytes and process permission requests between chunks") {
+    import PythonStreamingSourceRunner._
+    val output = new ByteArrayOutputStream()
+    val dataOut = new DataOutputStream(output)
+    dataOut.writeInt(REQUEST_POLL_PERMISSION)
+    dataOut.writeInt(POLL_DATA)
+    PythonWorkerUtils.writeBytes(Array[Byte](1, 2), dataOut)
+    dataOut.writeInt(REQUEST_POLL_PERMISSION)
+    dataOut.writeInt(POLL_DATA)
+    PythonWorkerUtils.writeBytes(Array[Byte](3), dataOut)
+    dataOut.writeInt(POLL_DATA_END)
+    dataOut.writeInt(42)
+    val dataIn = new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+    var permissions = 0
+    val input = new PythonRealTimeArrowInput(dataIn, () => permissions += 1)
+    val bytes = new Array[Byte](8)
+    assert(input.read(bytes, 0, 8) == 2)
+    assert(bytes.take(2).toSeq == Seq[Byte](1, 2))
+    assert(permissions == 1)
+    assert(input.read() == 3)
+    assert(permissions == 2)
+    assert(input.read() == -1)
+    assert(input.read(bytes, 0, 0) == 0)
+    assert(dataIn.readInt() == 42)
+  }
+
+  test("Arrow frames reject incomplete chunks and connector errors") {
+    import PythonStreamingSourceRunner._
+    val output = new ByteArrayOutputStream()
+    val dataOut = new DataOutputStream(output)
+    dataOut.writeInt(POLL_DATA)
+    dataOut.writeInt(2)
+    dataOut.writeByte(1)
+    val input = new PythonRealTimeArrowInput(
+      new DataInputStream(new ByteArrayInputStream(output.toByteArray)), () => fail())
+    assert(input.read() == 1)
+    intercept[EOFException](input.read())
+    Seq(0, -7).foreach { length =>
+      val invalid = new ByteArrayOutputStream()
+      val invalidOut = new DataOutputStream(invalid)
+      invalidOut.writeInt(POLL_DATA)
+      invalidOut.writeInt(length)
+      intercept[Exception] {
+        new PythonRealTimeArrowInput(new DataInputStream(
+          new ByteArrayInputStream(invalid.toByteArray)), () => fail()).read()
+      }
+    }
+    val error = new ByteArrayOutputStream()
+    val errorOut = new DataOutputStream(error)
+    errorOut.writeInt(SpecialLengths.PYTHON_EXCEPTION_THROWN)
+    PythonWorkerUtils.writeUTF("later poll failed", errorOut)
+    assert(intercept[SparkException] {
+      new PythonRealTimeArrowInput(new DataInputStream(
+        new ByteArrayInputStream(error.toByteArray)), () => fail()).read()
+    }.getMessage.contains("later poll failed"))
+  }
+
+  test("cancellation during a coalesced poll permission request closes Arrow vectors") {
+    import PythonStreamingSourceRunner._
+    val (bytes, firstBatchEnd) = arrowStreamBytesWithFirstBatchEnd(Seq(1, 2), Seq(3))
+    val output = new ByteArrayOutputStream()
+    val dataOut = new DataOutputStream(output)
+    dataOut.writeInt(POLL_DATA)
+    PythonWorkerUtils.writeBytes(bytes.take(firstBatchEnd), dataOut)
+    dataOut.writeInt(REQUEST_POLL_PERMISSION)
+    val canceled = new InterruptedIOException("task canceled during coalescing")
+    val input = new PythonRealTimeArrowInput(new DataInputStream(
+      new ByteArrayInputStream(output.toByteArray)), () => throw canceled)
+    val allocator = newReaderAllocator()
+    val rows = IncrementalArrowRows(input, allocator, schema)
+    try {
+      assert(rows.nextRow().get.getInt(0) == 1)
+      assert(rows.nextRow().get.getInt(0) == 2)
+      assert(intercept[InterruptedIOException](rows.nextRow()) eq canceled)
+      assert(allocator.getAllocatedMemory == 0L)
+    } finally {
+      rows.close()
+      allocator.close()
+    }
   }
 
   private def dataInput(value: Int): DataInputStream = {

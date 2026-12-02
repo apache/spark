@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import unittest
+from array import array
 from unittest.mock import patch
 
 from pyspark.serializers import SpecialLengths, read_int, write_int, write_long, write_with_length
@@ -60,12 +61,33 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_zero_delay_admits_one_complete_poll(self):
         reader = self.Reader([(iter([(1,), (2,), (3,)]), 3)])
         helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
-        rows, offset = helper.pollBatch(1000, 1, lambda: 0)
+        rows = list(helper.pollBatch(1000, 1, lambda: 0))
+        offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,), (3,)])
         self.assertEqual(offset, 3)
         self.assertEqual(len(reader.calls), 1)
         helper.close()
         self.assertTrue(reader.closed)
+
+    def test_no_poll_preserves_null_response_offset(self):
+        reader = self.Reader([])
+        helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+        self.assertEqual(list(helper.pollBatch(100, 0, lambda: self.fail())), [])
+        self.assertEqual(reader.calls, [])
+        self.assertIsNone(helper.offset)
+
+    def test_coalescing_window_starts_before_lazy_iteration(self):
+        reader = self.Reader([(iter([(1,)]), 1)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        # Delaying conversion must consume the original response's coalescing window.
+        with patch(
+            "pyspark.sql.streaming.real_time_source.time.monotonic",
+            side_effect=[0.0, 0.02, 0.02],
+        ):
+            rows = helper.pollBatch(1000, 2, lambda: self.fail())
+            self.assertEqual(list(rows), [(1,)])
+        self.assertEqual(reader.calls, [0.0])
+        self.assertEqual(helper.offset, 1)
 
     def test_deadline_checked_before_each_additional_poll(self):
         reader = self.Reader([(iter([(1,)]), 1)])
@@ -74,7 +96,8 @@ class RealTimeSourceTests(unittest.TestCase):
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.020]
         ):
-            rows, offset = helper.pollBatch(5, 100, lambda: 0)
+            rows = list(helper.pollBatch(5, 100, lambda: 0))
+            offset = helper.offset
         self.assertEqual(list(rows), [(1,)])
         self.assertEqual(offset, 1)
         self.assertEqual(reader.calls, [5.0 / 1000])
@@ -82,7 +105,8 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_completed_null_replaces_start_and_empty_poll_is_valid(self):
         reader = self.Reader([(iter([]), None)])
         helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
-        rows, offset = helper.pollBatch(100, 1, lambda: 0)
+        rows = list(helper.pollBatch(100, 1, lambda: 0))
+        offset = helper.offset
         self.assertEqual(list(rows), [])
         self.assertIsNone(offset)
         self.assertEqual(reader.start, 17)
@@ -94,7 +118,7 @@ class RealTimeSourceTests(unittest.TestCase):
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.001]
         ):
-            rows, _ = helper.pollBatch(1000, 100, lambda: 0)
+            rows = list(helper.pollBatch(1000, 100, lambda: 0))
         self.assertEqual(list(rows), [(1,)])
         self.assertEqual(reader.calls, [0.0005])
 
@@ -104,7 +128,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 reader = self.Reader([result])
                 helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
                 with self.assertRaises(TypeError):
-                    helper.pollBatch(100, 1, lambda: 0)
+                    list(helper.pollBatch(100, 1, lambda: 0))
 
     def test_poll_response_finishes_arrow_before_success_status(self):
         position = {"id": "A", "position": None}
@@ -118,13 +142,13 @@ class RealTimeSourceTests(unittest.TestCase):
         poll_func(helper, DataSource({}), schema, 1, request, response)
         response.seek(0)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
-        size = read_int(response)
-        self.assertEqual(json.loads(response.read(size)), position)
-        self.assertEqual(read_int(response), 1)
-        self.assertEqual(read_int(response), SpecialLengths.START_ARROW_STREAM)
-        batches = list(ArrowStreamSerializer().load_stream(response))
+        arrow_data = self._read_arrow_frames(response)
+        self.assertEqual(read_int(arrow_data), 1)
+        self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+        batches = list(ArrowStreamSerializer().load_stream(arrow_data))
         self.assertEqual([batch.to_pydict() for batch in batches], [{"id": [1]}, {"id": [2]}])
         self.assertEqual(read_int(response), 0)
+        self.assertEqual(json.loads(response.read(read_int(response))), position)
         self.assertEqual(response.read(), b"")
 
     def test_delayed_dispatch_preserves_one_admitted_poll_and_denies_the_next(self):
@@ -144,7 +168,8 @@ class RealTimeSourceTests(unittest.TestCase):
                 with patch(
                     "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=9000.0
                 ):
-                    rows, offset = helper.pollBatch(2, 2, authorize)
+                    rows = list(helper.pollBatch(2, 2, authorize))
+                    offset = helper.offset
                 self.assertEqual(list(rows), [(1,)])
                 self.assertEqual(offset, position)
                 self.assertEqual(len(reader.calls), 1)
@@ -160,7 +185,8 @@ class RealTimeSourceTests(unittest.TestCase):
             return 3
 
         with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            rows, offset = helper.pollBatch(1000, 2, authorize)
+            rows = list(helper.pollBatch(1000, 2, authorize))
+            offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,)])
         self.assertIsNone(offset)
         self.assertEqual(permissions, [3])
@@ -179,7 +205,8 @@ class RealTimeSourceTests(unittest.TestCase):
             "pyspark.sql.streaming.real_time_source.time.monotonic",
             side_effect=[0.0, 0.0, 0.002, 0.012],
         ):
-            rows, offset = helper.pollBatch(10, 2, authorize)
+            rows = list(helper.pollBatch(10, 2, authorize))
+            offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,)])
         self.assertEqual(offset, 2)
         self.assertEqual(permissions, [6])
@@ -200,7 +227,8 @@ class RealTimeSourceTests(unittest.TestCase):
                     "pyspark.sql.streaming.real_time_source.time.monotonic",
                     side_effect=[0.0, 0.0, last_time],
                 ):
-                    rows, offset = helper.pollBatch(1000, 100, authorize)
+                    rows = list(helper.pollBatch(1000, 100, authorize))
+                    offset = helper.offset
                 self.assertEqual(list(rows), [(1,)])
                 self.assertEqual(offset, 1)
                 self.assertEqual(permissions, [])
@@ -217,19 +245,222 @@ class RealTimeSourceTests(unittest.TestCase):
         with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
             poll_func(helper, DataSource({}), schema, 2, request, response)
         response.seek(0)
-        self.assertEqual(read_int(response), worker.REQUEST_POLL_PERMISSION)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
-        self.assertEqual(json.loads(response.read(read_int(response))), 1)
-        self.assertEqual(read_int(response), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
-        self.assertEqual(read_int(response), SpecialLengths.START_ARROW_STREAM)
+        permissions = []
+        arrow_data = self._read_arrow_frames(response, permissions)
+        self.assertEqual(permissions, [worker.REQUEST_POLL_PERMISSION])
+        self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
         self.assertEqual(
-            [batch.to_pydict() for batch in ArrowStreamSerializer().load_stream(response)],
+            [batch.to_pydict() for batch in ArrowStreamSerializer().load_stream(arrow_data)],
             [{"id": [1]}],
         )
         self.assertEqual(read_int(response), 0)
+        self.assertEqual(json.loads(response.read(read_int(response))), 1)
         self.assertEqual(response.read(), b"")
         self.assertEqual(request.read(), b"")
         self.assertEqual(len(reader.calls), 1)
+
+    def _read_arrow_frames(self, response, permissions=None):
+        chunks = []
+        while True:
+            frame = read_int(response)
+            if frame == worker.POLL_DATA_END:
+                return io.BytesIO(b"".join(chunks))
+            if frame == worker.REQUEST_POLL_PERMISSION:
+                if permissions is not None:
+                    permissions.append(frame)
+            else:
+                self.assertEqual(frame, worker.POLL_DATA)
+                chunks.append(response.read(read_int(response)))
+
+    def test_arrow_delivery_precedes_completion_of_later_poll(self):
+        class Output(io.BytesIO):
+            flushed = b""
+
+            def flush(self):
+                self.flushed = self.getvalue()
+
+        response = Output()
+        helper = None
+
+        def later_records():
+            yield (2,)
+            yield (3,)
+            yield (4,)
+            # Serialization must have written the first full batch before asking for row five.
+            prefix = io.BytesIO(response.flushed)
+            self.assertEqual(read_int(prefix), worker.POLL_RESULT)
+            chunks = []
+            while prefix.tell() < len(prefix.getvalue()):
+                frame = read_int(prefix)
+                if frame == worker.POLL_DATA:
+                    chunks.append(prefix.read(read_int(prefix)))
+                else:
+                    self.assertEqual(frame, worker.REQUEST_POLL_PERMISSION)
+            arrow_data = io.BytesIO(b"".join(chunks))
+            self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+            self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+            batch = next(ArrowStreamSerializer().load_stream(arrow_data))
+            self.assertEqual(batch.to_pydict(), {"id": [1, 2, 3, 4]})
+            self.assertEqual(helper.offset, 0)
+            yield (5,)
+            yield (6,)
+            yield (7,)
+            yield (8,)
+            yield (9,)
+
+        reader = self.Reader([(iter([(1,)]), 1), (later_records(), None)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        request = io.BytesIO()
+        write_long(1000, request)
+        write_long(1000, request)
+        request.seek(0)
+        schema = StructType([StructField("id", LongType())])
+        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
+            poll_func(helper, DataSource({}), schema, 4, request, response)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        arrow_data = self._read_arrow_frames(response)
+        self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+        batches = list(ArrowStreamSerializer().load_stream(arrow_data))
+        self.assertEqual([b.num_rows for b in batches], [4, 4, 1])
+        self.assertEqual(read_int(response), 0)
+        self.assertIsNone(json.loads(response.read(read_int(response))))
+        self.assertEqual(len(reader.calls), 2)
+
+    def test_failed_response_has_no_completion_or_offset_footer(self):
+        for failure in ("poll", "conversion", "offset"):
+            with self.subTest(failure=failure):
+
+                def records():
+                    yield (1,)
+                    yield (2,)
+                    if failure == "poll":
+                        raise RuntimeError("later records failed")
+                    if failure == "conversion":
+                        yield (3, 4)
+
+                offset = float("nan") if failure == "offset" else 2
+                reader = self.Reader([(records(), offset)])
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                response = io.BytesIO()
+                request = io.BytesIO()
+                write_long(1000, request)
+                request.seek(0)
+                schema = StructType([StructField("id", LongType())])
+                with self.assertRaises(Exception):
+                    poll_func(helper, DataSource({}), schema, 1, request, response)
+                response.seek(0)
+                self.assertEqual(read_int(response), worker.POLL_RESULT)
+                while response.tell() < len(response.getvalue()):
+                    self.assertEqual(read_int(response), worker.POLL_DATA)
+                    response.read(read_int(response))
+                if failure != "offset":
+                    self.assertEqual(helper.offset, 17)
+                helper.close()
+                self.assertTrue(reader.closed)
+
+    def test_empty_response_and_empty_schema_preserve_final_offset(self):
+        for rows, position, schema in [
+            ([], None, StructType([StructField("id", LongType())])),
+            ([(), (), ()], {}, StructType([])),
+        ]:
+            with self.subTest(rows=rows):
+                reader = self.Reader([(iter(rows), position)])
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                response = io.BytesIO()
+                request = io.BytesIO()
+                write_long(1000, request)
+                request.seek(0)
+                poll_func(helper, DataSource({}), schema, 2, request, response)
+                response.seek(0)
+                self.assertEqual(read_int(response), worker.POLL_RESULT)
+                arrow_data = self._read_arrow_frames(response)
+                if rows:
+                    self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+                    self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+                    self.assertEqual(
+                        sum(b.num_rows for b in ArrowStreamSerializer().load_stream(arrow_data)), 3
+                    )
+                else:
+                    self.assertEqual(read_int(arrow_data), worker.EMPTY_PYARROW_RECORD_BATCHES)
+                self.assertEqual(read_int(response), 0)
+                self.assertEqual(json.loads(response.read(read_int(response))), position)
+                self.assertEqual(response.read(), b"")
+
+    def test_empty_schema_batches_preserve_row_cap_and_buffered_write_count(self):
+        class Output(io.BytesIO):
+            writes = 0
+
+            def write(self, data):
+                self.writes += 1
+                return super().write(data)
+
+        for count, expected in [(1024, [1024]), (2049, [1024, 1024, 1])]:
+            with self.subTest(count=count):
+                output = Output()
+                response = io.BufferedWriter(output)
+
+                def records():
+                    for index in range(count):
+                        if index == 1024:
+                            self.assertGreater(output.writes, 0)
+                        yield ()
+
+                reader = self.Reader([(records(), None)])
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                request = io.BytesIO()
+                write_long(1000, request)
+                request.seek(0)
+                poll_func(helper, DataSource({}), StructType([]), 1024, request, response)
+                response.flush()
+                self.assertLessEqual(output.writes, len(expected) + 2)
+                result = io.BytesIO(output.getvalue())
+                self.assertEqual(read_int(result), worker.POLL_RESULT)
+                arrow_data = self._read_arrow_frames(result)
+                self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+                self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+                batches = list(ArrowStreamSerializer().load_stream(arrow_data))
+                self.assertEqual([batch.num_rows for batch in batches], expected)
+                self.assertTrue(all(batch.num_columns == 0 for batch in batches))
+                self.assertEqual(read_int(result), 0)
+                self.assertIsNone(json.loads(result.read(read_int(result))))
+                response.close()
+
+    def test_empty_schema_preserves_native_arrow_batches_between_tuple_rows(self):
+        import pyarrow as pa
+
+        native = pa.RecordBatch.from_arrays([pa.nulls(7)], names=["unused"]).select([])
+        reader = self.Reader([(iter([(), (), (), native, (), (), ()]), 13)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
+        request = io.BytesIO()
+        write_long(1000, request)
+        request.seek(0)
+        response = io.BytesIO()
+        poll_func(helper, DataSource({}), StructType([]), 2, request, response)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        arrow_data = self._read_arrow_frames(response)
+        self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+        batches = list(ArrowStreamSerializer().load_stream(arrow_data))
+        self.assertEqual([batch.num_rows for batch in batches], [2, 1, 7, 2, 1])
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(json.loads(response.read(read_int(response))), 13)
+
+    def test_arrow_output_accepts_mutable_and_typed_buffers(self):
+        response = io.BytesIO()
+        output = worker._RealTimeArrowOutput(response)
+        values = [bytearray(b"abc"), memoryview(array("i", [1, 2, 3]))]
+        for value in values:
+            self.assertEqual(output.write(value), memoryview(value).nbytes)
+        response.seek(0)
+        for value in values:
+            self.assertEqual(read_int(response), worker.POLL_DATA)
+            self.assertEqual(response.read(read_int(response)), memoryview(value).tobytes())
+        self.assertEqual(response.read(), b"")
 
     def _driver_request(self, data_source, plan=True):
         request = io.BytesIO()

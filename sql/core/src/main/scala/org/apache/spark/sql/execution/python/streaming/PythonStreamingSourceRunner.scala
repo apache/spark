@@ -67,6 +67,8 @@ object PythonStreamingSourceRunner {
   val PREPARE_FOR_REAL_TIME_MODE_FUNC_ID = 894
   val POLL_RESULT = 0
   val REQUEST_POLL_PERMISSION = 1
+  val POLL_DATA = 2
+  val POLL_DATA_END = 3
   val POLL_FUNC_ID = 895
   val STOP_FUNC_ID = 897
   val PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 898
