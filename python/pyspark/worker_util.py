@@ -211,9 +211,8 @@ def setup_spark_files(
         SparkFiles._is_running_on_worker = True
 
     # SPARK-62000: The Python files that the application was started with, for a worker of a
-    # session with artifact isolation. They are added here, after the worker has started. The
-    # session's own files still come first: the worker starts in the session's folder, which
-    # Python puts first on sys.path, and the session's includes are added below, in front.
+    # session with artifact isolation. The session's folder and includes are added after them
+    # below, and add_path puts each entry in front, so the session's own files come first.
     path_changed = False
     global_python_path = os.environ.get("SPARK_GLOBAL_PYTHON_PATH", "")
     for path in reversed([p for p in global_python_path.split(os.pathsep) if p]):

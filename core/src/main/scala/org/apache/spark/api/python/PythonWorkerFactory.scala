@@ -159,20 +159,16 @@ private[spark] class PythonWorkerFactory(
    * SPARK-62000: The Python path of the Python files that the application was started with, for
    * the workers of a session with artifact isolation, like the global JARs that the class loader
    * of such a session inherits (SPARK-51537). The workers get it in `SPARK_GLOBAL_PYTHON_PATH`
-   * and add it when they set up the files of a task, as the workers of a session without
-   * isolation add the default files directory and its archives. The session's own files still
-   * come first, because the workers start in the session's folder, which Python puts first on
-   * sys.path, and add the session's archives in front of these files.
-   * It is not on the PYTHONPATH that the workers start with, so a file named like a module of
-   * the standard library cannot stop them from starting.
+   * and add it when they set up the files of a task. They add the session's folder and archives
+   * after it, each in front of the entries already added, so the session's own files come first.
+   * It is not on the PYTHONPATH that the workers start with, so a file named like a module of the
+   * standard library cannot stop them from starting.
    *
    * It takes the copies of these files in the default files directory, so that it works on every
-   * host. spark-submit makes them in client mode outside YARN, and PySpark when it starts the
-   * driver. A JVM driver on YARN in client mode and an application in standalone cluster deploy
-   * mode get no copies. It adds only the modules and the archives with PySpark's extensions,
-   * `.zip`, `.egg` and `.jar`, not the rest of that directory, which PySpark puts on its path. It
-   * leaves out an archive that the PYTHONPATH the workers start with already names, as YARN's
-   * does on its executors, so that the workers read it once.
+   * host that has them; the core migration guide lists the deployments that do. It adds only the
+   * modules and the archives with PySpark's extensions, not the rest of that directory, which
+   * PySpark puts on its path. It leaves out an archive that the PYTHONPATH the workers start
+   * with already names, as YARN's does on its executors, so that the workers read it once.
    */
   private def globalPythonFilesPath: String = {
     val jobArtifactUUID = envVars.getOrElse("SPARK_JOB_ARTIFACT_UUID", "default")

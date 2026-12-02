@@ -25,7 +25,7 @@ from pyspark.errors import PySparkRuntimeError, SparkRuntimeException
 from pyspark.sql.functions import assert_true, lit, udf
 from pyspark.sql.tests.connect.client.test_artifact import (
     ArtifactTestsMixin,
-    GlobalPyFilesTestsMixin,
+    GlobalPyFilesSetupMixin,
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 
@@ -235,7 +235,7 @@ class ArtifactTests(ArtifactTestsMixin, ReusedSQLTestCase):
         self.check_add_file(self.spark.newSession())
 
 
-class GlobalPyFilesTests(GlobalPyFilesTestsMixin, ReusedSQLTestCase):
+class GlobalPyFilesTests(GlobalPyFilesSetupMixin, ReusedSQLTestCase):
     @classmethod
     def conf(cls):
         return cls.with_global_py_files(super().conf())

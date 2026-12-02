@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import atexit
 import hashlib
 import os
 import shutil
@@ -262,15 +263,23 @@ class ArtifactTestsMixin:
             self.assertFalse(any("my_sql_" in p for p in self.spark.listArchives()))
 
 
-class GlobalPyFilesTestsMixin:
+# A server that the tests do not start, as with a remote-only client, lacks these files.
+requires_global_py_files = unittest.skipIf(
+    is_remote_only(), "Requires a server started with the test's spark.submit.pyFiles"
+)
+
+
+class GlobalPyFilesSetupMixin:
     """
-    The Python files that the application was started with (spark.submit.pyFiles, as with
-    --py-files) stay importable in Python UDFs.
+    Starts the application with Python files (spark.submit.pyFiles, as with --py-files).
     """
 
     @classmethod
     def with_global_py_files(cls, conf):
         cls.global_py_files_dir = tempfile.mkdtemp(prefix="global_py_files")
+        # Deleted when the tests exit, not with the class: if this class starts the JVM, its
+        # conf stays in the JVM's system properties, where later Spark contexts read it.
+        atexit.register(shutil.rmtree, cls.global_py_files_dir, ignore_errors=True)
         paths = []
         for name, value in [
             ("global_py_files_module.py", "global module"),
@@ -287,13 +296,6 @@ class GlobalPyFilesTestsMixin:
         # As spark-submit does with --py-files outside YARN.
         return conf.set("spark.files", ",".join(paths)).set("spark.submit.pyFiles", ",".join(paths))
 
-    @classmethod
-    def tearDownClass(cls):
-        try:
-            super().tearDownClass()
-        finally:
-            shutil.rmtree(cls.global_py_files_dir, ignore_errors=True)
-
     @staticmethod
     def global_py_files_udf():
         @udf("string")
@@ -305,11 +307,19 @@ class GlobalPyFilesTestsMixin:
 
         return func
 
+
+class GlobalPyFilesTestsMixin(GlobalPyFilesSetupMixin):
+    """
+    The Python files that the application was started with stay importable in Python UDFs.
+    """
+
+    @requires_global_py_files
     def test_global_py_files_batch_udf(self):
         func = self.global_py_files_udf()
         rows = self.spark.range(1).select(func("id")).collect()
         self.assertEqual([r[0] for r in rows], ["global module, global clash"])
 
+    @requires_global_py_files
     def test_global_py_files_batch_udf_package(self):
         # A package is imported from its archive, also on executors in their own JVMs.
         @udf("string")
@@ -321,6 +331,7 @@ class GlobalPyFilesTestsMixin:
         rows = self.spark.range(1).select(func("id")).collect()
         self.assertEqual([r[0] for r in rows], ["global package"])
 
+    @requires_global_py_files
     def test_global_py_files_streaming_udf(self):
         func = self.global_py_files_udf()
         with tempfile.TemporaryDirectory(prefix="test_global_py_files_streaming_udf") as d:
@@ -347,6 +358,7 @@ class GlobalPyFilesTestsMixin:
 class GlobalPyFilesPrecedenceTestsMixin:
     """With artifact isolation, the Python files of the session come first."""
 
+    @requires_global_py_files
     def test_global_py_files_session_precedence(self):
         session = SparkSession.builder.remote(
             f"sc://localhost:{DefaultChannelBuilder.default_port()}"
@@ -360,6 +372,7 @@ class GlobalPyFilesPrecedenceTestsMixin:
             rows = session.range(1).select(func("id")).collect()
             self.assertEqual([r[0] for r in rows], ["global module, session clash"])
 
+    @requires_global_py_files
     def test_global_py_files_session_archive_precedence(self):
         # A session's archive is added in front of the application's files.
         session = SparkSession.builder.remote(
