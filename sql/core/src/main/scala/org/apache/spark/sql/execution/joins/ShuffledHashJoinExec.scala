@@ -134,6 +134,7 @@ case class ShuffledHashJoinExec private (
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
     val joinKeys = streamSideKeyGenerator()
     val joinRow = new JoinedRow
+    val boundCondition = newBoundCondition
     val (joinRowWithStream, joinRowWithBuild) = {
       buildSide match {
         case BuildLeft => (joinRow.withRight _, joinRow.withLeft _)
@@ -186,6 +187,7 @@ case class ShuffledHashJoinExec private (
       streamNullJoinRowWithBuild: => InternalRow => JoinedRow,
       buildNullRow: GenericInternalRow,
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
+    val boundCondition = newBoundCondition
     val matchedKeys = new BitSet(hashedRelation.maxNumKeysIndex)
     longMetric("buildDataSize") += matchedKeys.capacity / 8
 
@@ -259,6 +261,7 @@ case class ShuffledHashJoinExec private (
       streamNullJoinRowWithBuild: => InternalRow => JoinedRow,
       buildNullRow: GenericInternalRow,
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
+    val boundCondition = newBoundCondition
     val matchedRows = new OpenHashSet[Long]
     // At the end of the task, update the task's memory usage for this OpenHashSet that tracks
     // matched rows (its underlying bit-set plus data array).

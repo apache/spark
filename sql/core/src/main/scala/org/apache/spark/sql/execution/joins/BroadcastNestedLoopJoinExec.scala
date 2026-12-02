@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.joins
 
+import org.apache.spark.TaskContext
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
@@ -106,9 +107,11 @@ case class BroadcastNestedLoopJoinExec(
     }
   }
 
-  @transient private lazy val boundCondition = {
+  private def newBoundCondition: InternalRow => Boolean = {
     if (condition.isDefined) {
-      Predicate.create(condition.get, streamed.output ++ broadcast.output).eval _
+      val predicate = Predicate.create(condition.get, streamed.output ++ broadcast.output)
+      predicate.initialize(TaskContext.getPartitionId())
+      predicate.eval _
     } else {
       (r: InternalRow) => true
     }
@@ -121,6 +124,7 @@ case class BroadcastNestedLoopJoinExec(
     streamed.execute().mapPartitionsInternal { streamedIter =>
       val buildRows = relation.value
       val joinedRow = new JoinedRow
+      val boundCondition = newBoundCondition
 
       streamedIter.flatMap { streamedRow =>
         val joinedRows = buildRows.iterator.map(r => joinedRow(streamedRow, r))
@@ -150,6 +154,7 @@ case class BroadcastNestedLoopJoinExec(
       val buildRows = relation.value
       val joinedRow = new JoinedRow
       val nulls = new GenericInternalRow(broadcast.output.size)
+      val boundCondition = newBoundCondition
 
       // Returns an iterator to avoid copy the rows.
       new Iterator[InternalRow] {
@@ -217,6 +222,7 @@ case class BroadcastNestedLoopJoinExec(
         streamed.execute().mapPartitionsInternal { streamedIter =>
           val buildRows = relation.value
           val joinedRow = new JoinedRow
+          val boundCondition = newBoundCondition
 
           if (condition.isDefined) {
             streamedIter.filter(l =>
@@ -261,6 +267,7 @@ case class BroadcastNestedLoopJoinExec(
         streamed.execute().mapPartitionsInternal { streamedIter =>
           val buildRows = relation.value
           val joinedRow = new JoinedRow
+          val boundCondition = newBoundCondition
 
           if (condition.isDefined) {
             val resultRow = new GenericInternalRow(Array[Any](null))
@@ -324,6 +331,7 @@ case class BroadcastNestedLoopJoinExec(
       val buildRows = relation.value
       val joinedRow = new JoinedRow
       val nulls = new GenericInternalRow(broadcast.output.size)
+      val boundCondition = newBoundCondition
 
       streamedIter.flatMap { streamedRow =>
         var i = 0
@@ -370,6 +378,7 @@ case class BroadcastNestedLoopJoinExec(
       val buildRows = relation.value
       val matched = new BitSet(buildRows.length)
       val joinedRow = new JoinedRow
+      val boundCondition = newBoundCondition
 
       streamedIter.foreach { streamedRow =>
         var i = 0

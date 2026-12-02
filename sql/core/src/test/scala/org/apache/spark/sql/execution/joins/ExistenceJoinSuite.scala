@@ -80,6 +80,13 @@ class ExistenceJoinSuite extends SharedSparkSession {
       LessThan(left.col("b").expr, right.col("d").expr))
   }
 
+  // SPARK-62518: the residual condition is nondeterministic. `rand(10) < 2` is always true, so
+  // the answer is the one of `singleConditionEQ`.
+  private lazy val nondeterministicCondition = {
+    And(EqualTo(left.col("a").expr, right.col("c").expr),
+      LessThan(Rand(10), Literal(2.0)))
+  }
+
   test("ordinary left anti equi-join spreads NULL keys in shuffle partitioning") {
     val nullableLeft = Seq(
       (Integer.valueOf(1), "left-1"),
@@ -368,6 +375,14 @@ class ExistenceJoinSuite extends SharedSparkSession {
     spark.emptyDataFrame,
     None,
     Seq.empty)
+
+  testExistenceJoin(
+    "test nondeterministic condition for left semi join",
+    LeftSemi,
+    left,
+    right,
+    Some(nondeterministicCondition),
+    Seq(Row(2, 1.0), Row(2, 1.0), Row(3, 3.0), Row(6, null)))
 
   testExistenceJoin(
     "test single condition (equal) for left semi join",

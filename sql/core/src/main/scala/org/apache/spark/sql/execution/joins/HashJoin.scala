@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.joins
 
+import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.{InternalRow, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.CastSupport
 import org.apache.spark.sql.catalyst.expressions._
@@ -141,15 +142,25 @@ trait HashJoin extends JoinCodegenSupport {
   protected def streamSideKeyGenerator(): UnsafeProjection =
     UnsafeProjection.create(streamedBoundKeys)
 
-  @transient protected[this] lazy val boundCondition = if (condition.isDefined) {
-    if ((joinType == FullOuter || joinType == LeftOuter) && buildSide == BuildLeft) {
-      // Put join left side before right side.
-      Predicate.create(condition.get, buildPlan.output ++ streamedPlan.output).eval _
+  protected[this] def newBoundCondition: InternalRow => Boolean = {
+    if (condition.isDefined) {
+      if ((joinType == FullOuter || joinType == LeftOuter) && buildSide == BuildLeft) {
+        // Put join left side before right side.
+        initializePredicate(condition.get, buildPlan.output ++ streamedPlan.output)
+      } else {
+        initializePredicate(condition.get, streamedPlan.output ++ buildPlan.output)
+      }
     } else {
-      Predicate.create(condition.get, streamedPlan.output ++ buildPlan.output).eval _
+      (r: InternalRow) => true
     }
-  } else {
-    (r: InternalRow) => true
+  }
+
+  private def initializePredicate(
+      cond: Expression,
+      input: Seq[Attribute]): InternalRow => Boolean = {
+    val predicate = Predicate.create(cond, input)
+    predicate.initialize(TaskContext.getPartitionId())
+    predicate.eval _
   }
 
   /**
@@ -163,13 +174,13 @@ trait HashJoin extends JoinCodegenSupport {
       condition, joinType, streamedPlan, conf.splitStreamedSideJoinCondition)
   }
 
-  @transient protected[this] lazy val boundStreamedOnlyCondition = streamedOnlyCondition.map {
-    Predicate.create(_, streamedPlan.output).eval _
-  }.getOrElse((_: InternalRow) => true)
+  protected[this] def newBoundStreamedOnlyCondition: InternalRow => Boolean =
+    streamedOnlyCondition.map(initializePredicate(_, streamedPlan.output))
+      .getOrElse((_: InternalRow) => true)
 
-  @transient protected[this] lazy val boundRestCondition = restCondition.map {
-    Predicate.create(_, streamedPlan.output ++ buildPlan.output).eval _
-  }.getOrElse((_: InternalRow) => true)
+  protected[this] def newBoundRestCondition: InternalRow => Boolean =
+    restCondition.map(initializePredicate(_, streamedPlan.output ++ buildPlan.output))
+      .getOrElse((_: InternalRow) => true)
 
   protected def createResultProjection(): (InternalRow) => InternalRow = joinType match {
     case LeftExistence(_) =>
@@ -186,6 +197,7 @@ trait HashJoin extends JoinCodegenSupport {
       hashedRelation: HashedRelation): Iterator[InternalRow] = {
     val joinRow = new JoinedRow
     val joinKeys = streamSideKeyGenerator()
+    val boundCondition = newBoundCondition
 
     if (hashedRelation == EmptyHashedRelation) {
       Iterator.empty
@@ -219,6 +231,8 @@ trait HashJoin extends JoinCodegenSupport {
     val joinedRow = new JoinedRow()
     val keyGenerator = streamSideKeyGenerator()
     val nullRow = new GenericInternalRow(buildPlan.output.length)
+    val boundStreamedOnlyCondition = newBoundStreamedOnlyCondition
+    val boundRestCondition = newBoundRestCondition
 
     if (hashedRelation.keyIsUnique) {
       streamedIter.map { currentRow =>
@@ -277,6 +291,7 @@ trait HashJoin extends JoinCodegenSupport {
       hashedRelation: HashedRelation): Iterator[InternalRow] = {
     val joinKeys = streamSideKeyGenerator()
     val joinedRow = new JoinedRow
+    val boundCondition = newBoundCondition
 
     if (hashedRelation == EmptyHashedRelation) {
       Iterator.empty
@@ -304,6 +319,8 @@ trait HashJoin extends JoinCodegenSupport {
     val joinKeys = streamSideKeyGenerator()
     val result = new GenericInternalRow(Array[Any](null))
     val joinedRow = new JoinedRow
+    val boundStreamedOnlyCondition = newBoundStreamedOnlyCondition
+    val boundRestCondition = newBoundRestCondition
 
     if (hashedRelation.keyIsUnique) {
       streamIter.map { current =>
@@ -341,6 +358,8 @@ trait HashJoin extends JoinCodegenSupport {
 
     val joinKeys = streamSideKeyGenerator()
     val joinedRow = new JoinedRow
+    val boundStreamedOnlyCondition = newBoundStreamedOnlyCondition
+    val boundRestCondition = newBoundRestCondition
 
     if (hashedRelation.keyIsUnique) {
       streamIter.filter { current =>
