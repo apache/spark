@@ -115,7 +115,8 @@ import org.apache.spark.sql.internal.SQLConf
  * unrewritten while an embedded subquery holds a shuffle this rewrite could move, or while the
  * plan has a `REPARTITION_BY_COL` union child this rewrite would retarget: either rewrite drops
  * or retargets exchanges another plan reuses (the shared stage cache and broadcast-only dynamic
- * pruning). Subqueries without such a shuffle do not block it. The internal
+ * pruning). A subquery without such a shuffle blocks the rewrite only when the plan has such a
+ * union child. The internal
  * `spark.sql.adaptive.pushDownShuffleThroughUnion.allowWithSubqueries.enabled` override lifts
  * both.
  *
