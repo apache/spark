@@ -61,6 +61,59 @@ class StreamingInnerJoinV4Suite
 
   import testImplicits._
 
+  test("SPARK-62479: V4 retains an end-first window in a join key") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val endFirst = struct(
+        (timestamp_seconds($"t") + expr("INTERVAL 10 SECONDS")).as("end"),
+        timestamp_seconds($"t").as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", endFirst.as("lw"))
+        .withWatermark("lw", "15 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", endFirst.as("rw"))
+        .withWatermark("rw", "15 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, 100001)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 100012)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 100012)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, 100001)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
+
+  test("SPARK-62479: V4 retains a join key with a null window end") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val end = when($"t" < 0, lit(null).cast("timestamp")).otherwise(timestamp_seconds($"t"))
+      val window = struct(end.as("end"), timestamp_seconds(lit(100)).as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", window.as("lw"))
+        .withWatermark("lw", "10 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", window.as("rw"))
+        .withWatermark("rw", "10 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, -1)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 1000)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 1000)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, -1)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
+
   test("SPARK-55628: V4 state format is active in execution plan") {
     val input1 = MemoryStream[Int]
     val input2 = MemoryStream[Int]
@@ -410,9 +463,9 @@ class StreamingInnerJoinV4Suite
   }
 
   test("prevStateWatermark must be None in the first batch") {
-    // Regression test for the IncrementalExecution guard: in the first batch
-    // prevOffsetSeqMetadata is None, so eventTimeWatermarkForLateEvents must NOT
-    // be passed to getStateWatermarkPredicates.  Without the guard the watermark
+    // Regression test for the IncrementalExecution guard: in the first batch of a run
+    // isFirstBatch is true, so eventTimeWatermarkForLateEvents must NOT be passed to
+    // getStateWatermarkPredicates.  Without the guard the watermark
     // propagation framework yields Some(0) even in batch 0, which would cause
     // scanEvictedKeys to skip state entries at timestamp 0.
     val input1 = MemoryStream[(Int, Int)]
@@ -522,9 +575,9 @@ class StreamingInnerJoinV4Suite
         MultiAddData(input1, (1, 5))(input2, (1, 5)),
         CheckNewAnswer((1, 5, 2, 3)),
 
-        // Batch 2+: even though prevOffsetSeqMetadata is now defined, legacy mode
-        // must keep prevStateWatermark = None to avoid collapsing the eviction scan
-        // range.
+        // Batch 2+: even though this is no longer the first batch of the run, legacy
+        // mode must keep prevStateWatermark = None to avoid collapsing the eviction
+        // scan range.
         MultiAddData(input1, (2, 30))(input2, (2, 30)),
         CheckNewAnswer((2, 30, 4, 6)),
         Execute { q =>
