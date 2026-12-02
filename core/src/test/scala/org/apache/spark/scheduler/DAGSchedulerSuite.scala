@@ -9653,6 +9653,40 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertPersistedPipelinedConsumerRejected(consumer, consumer, Seq(dependency.shuffleId))
   }
 
+  test("pipelined cache preflight: rebuild a cached consumer with a pending reliable checkpoint") {
+    withTempDir { dir =>
+      sc.setCheckpointDir(dir.getCanonicalPath)
+      val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+      val consumer = new MyCheckpointRDD(sc, 2, List(dependency)).cache()
+      consumer.checkpoint()
+      val checkpointData = consumer.checkpointData
+      assert(checkpointData.exists(_.isInstanceOf[ReliableRDDCheckpointData[_]]))
+      assert(!consumer.isCheckpointed)
+      scheduler.asInstanceOf[MyDAGScheduler].maxConcurrentTasksForTest = 4
+
+      val reason =
+        s"cache/persist/localCheckpoint on RDD $consumer in a pipelined consumer's within-stage " +
+          "chain (this RDD has a pending reliable checkpoint; rebuild it without checkpoint() " +
+          "and persistence before submitting the job; persist only RDDs that do not read a " +
+          "pipelined shuffle within their stage)"
+      assertPipelinedRejectedBeforeStageRegistration(consumer, reason, Seq(dependency.shuffleId))
+      assert(consumer.getStorageLevel === StorageLevel.MEMORY_ONLY)
+      assert(consumer.checkpointData === checkpointData)
+      assert(!consumer.isCheckpointed)
+
+      consumer.unpersist(blocking = true)
+      assert(consumer.getStorageLevel === StorageLevel.NONE)
+      assert(consumer.checkpointData === checkpointData)
+      assert(!consumer.isCheckpointed)
+      assertPipelinedRejectedBeforeStageRegistration(
+        consumer,
+        "a reliable RDD checkpoint in a pipelined-group member's within-stage chain",
+        Seq(dependency.shuffleId))
+      assert(consumer.checkpointData === checkpointData)
+      assert(!consumer.isCheckpointed)
+    }
+  }
+
   for (cachedProducerRoot <- Seq(false, true)) {
     test(s"pipelined cache preflight: allow cached producer input " +
         s"(producerRoot=$cachedProducerRoot)") {

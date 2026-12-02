@@ -1538,9 +1538,15 @@ private[spark] class DAGScheduler(
     // Check storage intent instead, including pending local checkpoints and narrow descendants.
     val visited = new HashSet[RDD[_]]
     persisted.find(rdd => rddChainReadsPipelinedShuffle(rdd, visited)).foreach { rdd =>
+      val recovery = if (rdd.checkpointData.exists(_.isInstanceOf[ReliableRDDCheckpointData[_]])) {
+        "this RDD has a pending reliable checkpoint; rebuild it without checkpoint() and " +
+          "persistence before submitting the job"
+      } else {
+        "unpersist this RDD or rebuild it without localCheckpoint before submitting the job"
+      }
       throw pipelinedUnsupportedError(
         s"cache/persist/localCheckpoint on RDD $rdd in a pipelined consumer's within-stage chain " +
-          "(unpersist this RDD or rebuild it without localCheckpoint before submitting the job; " +
+          s"($recovery; " +
           "persist only RDDs that do not read a pipelined shuffle within their stage)")
     }
   }
