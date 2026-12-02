@@ -108,7 +108,9 @@ class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
 
   test("messages to one endpoint only") {
     withResult {
-      friends.aggregateMessages.sendToSrc(lit(1)).agg(count(msg).cast(IntegerType).as("outDegree"))
+      friends.aggregateMessages
+        .sendToSrc(lit(1))
+        .agg(count(msg).cast(IntegerType).as("outDegree"))
     } { result =>
       checkAnswer(result, friends.outDegrees)
     }
@@ -167,10 +169,7 @@ class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
       assert(numJoins(result) == 0)
       checkAnswer(
         result,
-        Seq(
-          Row("a", Seq("b", "c")),
-          Row("b", Seq("a", "c", "c")),
-          Row("c", Seq("a", "b", "b"))))
+        Seq(Row("a", Seq("b", "c")), Row("b", Seq("a", "c", "c")), Row("c", Seq("a", "b", "b"))))
     }
   }
 
@@ -236,9 +235,8 @@ class AggregateMessagesSuite extends QueryTest with GraphFrameTestBase {
         friends.aggregateMessages.agg(sum(msg))
       },
       condition = "GRAPH_NO_MESSAGES",
-      parameters = Map(
-        "operation" -> "aggregateMessages",
-        "methods" -> "`sendToSrc`, `sendToDst`"))
+      parameters =
+        Map("operation" -> "aggregateMessages", "methods" -> "`sendToSrc`, `sendToDst`"))
   }
 
   test("agg is lazy") {
