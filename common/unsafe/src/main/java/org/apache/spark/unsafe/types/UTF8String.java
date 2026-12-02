@@ -146,6 +146,8 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   private static final UTF8String TRUE_UTF8 = UTF8String.fromString("true");
   private static final UTF8String FALSE_UTF8 = UTF8String.fromString("false");
 
+  private static final boolean UNALIGNED = Platform.unaligned();
+
   // ASCII digit pairs "00", "01", ..., "99", so that fromLong can write two digits per division.
   private static final byte[] DIGIT_PAIRS = new byte[200];
   static {
@@ -230,21 +232,21 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       long q = v / 100;
       int r = (int) (q * 100 - v);
       v = q;
-      bytes[--pos] = DIGIT_PAIRS[2 * r + 1];
-      bytes[--pos] = DIGIT_PAIRS[2 * r];
+      pos -= 2;
+      putDigitPair(bytes, pos, r);
     }
     int iv = (int) v;
     while (iv <= -100) {
       int q = iv / 100;
       int r = q * 100 - iv;
       iv = q;
-      bytes[--pos] = DIGIT_PAIRS[2 * r + 1];
-      bytes[--pos] = DIGIT_PAIRS[2 * r];
+      pos -= 2;
+      putDigitPair(bytes, pos, r);
     }
     // One or two digits are left, iv is in [-99, -1].
     if (iv <= -10) {
-      bytes[--pos] = DIGIT_PAIRS[-2 * iv + 1];
-      bytes[--pos] = DIGIT_PAIRS[-2 * iv];
+      pos -= 2;
+      putDigitPair(bytes, pos, -iv);
     } else {
       bytes[--pos] = (byte) ('0' - iv);
     }
@@ -252,6 +254,21 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       bytes[0] = (byte) '-';
     }
     return fromBytes(bytes);
+  }
+
+  /**
+   * Copies the two ASCII digits of `pair`, which must be in [0, 99], into `bytes` at `pos`. Where
+   * the platform allows unaligned access, both bytes are copied at once. That copy is not
+   * bounds-checked, so the caller must leave room for both bytes.
+   */
+  private static void putDigitPair(byte[] bytes, int pos, int pair) {
+    if (UNALIGNED) {
+      Platform.putShort(bytes, BYTE_ARRAY_OFFSET + pos,
+        Platform.getShort(DIGIT_PAIRS, BYTE_ARRAY_OFFSET + 2 * pair));
+    } else {
+      bytes[pos] = DIGIT_PAIRS[2 * pair];
+      bytes[pos + 1] = DIGIT_PAIRS[2 * pair + 1];
+    }
   }
 
   /**
