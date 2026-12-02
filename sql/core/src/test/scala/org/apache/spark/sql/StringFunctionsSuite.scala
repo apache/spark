@@ -1306,6 +1306,13 @@ class StringFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62547: right on a nondeterministic string with a negative length literal") {
+    // The generated code negates the length, which must still compile for a negative literal.
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      checkAnswer(spark.range(0, 2, 1, 1).selectExpr("right(uuid(), -1)"), Seq(Row(""), Row("")))
+    }
+  }
+
   test("replace") {
     val df = Seq(("ABCabc", "abc", "DEF")).toDF("a", "b", "c")
 

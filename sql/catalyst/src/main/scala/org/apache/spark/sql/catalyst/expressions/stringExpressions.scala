@@ -2804,7 +2804,7 @@ private case class RightOnce(str: Expression, len: Expression)
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
     defineCodeGen(ctx, ev, (s, l) =>
-      s"$l <= 0 ? UTF8String.EMPTY_UTF8 : $s.substringSQL(-$l, Integer.MAX_VALUE)")
+      s"$l <= 0 ? UTF8String.EMPTY_UTF8 : $s.substringSQL(-($l), Integer.MAX_VALUE)")
 
   override protected def withNewChildrenInternal(
       newLeft: Expression, newRight: Expression): RightOnce =
