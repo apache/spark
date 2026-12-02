@@ -751,6 +751,7 @@ pyspark_core = Module(
         "pyspark.serializers",
         "pyspark.profiler",
         "pyspark.shuffle",
+        "pyspark.storagelevel",
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
