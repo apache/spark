@@ -374,7 +374,13 @@ class LiteralExpression(Expression):
                     errorClass="CANNOT_INFER_ARRAY_ELEMENT_TYPE",
                     messageParameters={},
                 )
-            return ArrayType(LiteralExpression._infer_type(value[0]), True)
+            element_type = LiteralExpression._infer_type(value[0])
+            # The whole list becomes one array literal typed by its first element, so a
+            # decimal's own precision and scale could be too narrow for later elements.
+            # Keep the default DecimalType() for decimal elements.
+            if isinstance(element_type, DecimalType):
+                element_type = DecimalType()
+            return ArrayType(element_type, True)
 
         raise PySparkTypeError(
             errorClass="UNSUPPORTED_DATA_TYPE",

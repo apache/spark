@@ -345,6 +345,19 @@ class SparkConnectColumnTests(ReusedMixedTestCase, PandasOnSparkTestUtils):
             sdf.select(sdf.d >= decimal.Decimal(3.0)).toPandas(),
         )
 
+    def test_decimal_list_literal(self):
+        # A list of decimals is sent as one array literal. Its elements must not take the
+        # first element's own precision and scale, or 100 would not fit decimal(1,0).
+        D = decimal.Decimal
+        cdf = self.connect.range(1)
+        for ansi in ["true", "false"]:
+            with self.subTest(ansi=ansi), self.connect_conf({"spark.sql.ansi.enabled": ansi}):
+                c1 = CF.when(cdf.id < 0, CF.lit(None)).otherwise([D("1"), D("100")])
+                self.assertEqual(cdf.select(c1).first()[0], [D("1"), D("100")])
+
+                c2 = CF.when(cdf.id < 0, CF.lit(None)).when(cdf.id >= 0, [[D("1")], [D("100")]])
+                self.assertEqual(cdf.select(c2).first()[0], [[D("1")], [D("100")]])
+
     def test_none(self):
         # SPARK-41783: test none
 
