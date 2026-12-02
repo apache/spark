@@ -108,18 +108,16 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     }
   }
 
-  // The scan keeps the raw types and the read mode on its output, and normalizes the values it
-  // returns, so the relation needs no projection. Only a relation whose scan can normalize a
-  // column is handled here; the others keep the projection of readSidePadding.
+  // The scan reads the mode from the relation and normalizes the values it returns, so the
+  // relation needs no projection. Only a relation whose scan can normalize a column is handled
+  // here; the others keep the projection of readSidePadding.
   private def scanOwnedRead(
       relation: LogicalRelation,
       mode: CharVarcharReadMode): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
-    val stamped = relation.output.map(CharVarcharUtils.stampReadMode(_, mode))
-    if (stamped == relation.output) {
+    if (relation.charVarcharReadMode.contains(mode)) {
       relation -> Nil
     } else {
-      val newRelation = relation.copy(output = stamped)
-      newRelation -> relation.output.zip(newRelation.output)
+      relation.copy(charVarcharReadMode = Some(mode)) -> Nil
     }
   }
 

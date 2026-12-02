@@ -789,7 +789,8 @@ case class FileSourceScanExec(
     }
   }
 
-  lazy val inputRDD: RDD[InternalRow] = {
+  // The file RDD before the normalization of CHAR/VARCHAR values, which the cache inspects.
+  private[sql] lazy val fileRDD: RDD[InternalRow] = {
     val options = relation.options +
       (FileFormat.OPTION_RETURNING_BATCH -> supportsColumnar.toString)
     // The storage-filter entry point is only asked when there is something to push, so a format
@@ -826,18 +827,19 @@ case class FileSourceScanExec(
     } else {
       createReadRDD(readFile, dynamicallySelectedPartitions)
     }
-    // The normalization is applied per partition, as its projection is not thread-safe.
-    val normalizedRDD: RDD[InternalRow] = normalization match {
-      case Some(norm) =>
-        readRDD.mapPartitionsWithIndexInternal { (index, iter) =>
-          val projection = norm.rowProjection(output)
-          projection.initialize(index)
-          iter.map(row => projection(row).copy(): InternalRow)
-        }
-      case None => readRDD
-    }
     sendDriverMetrics()
-    normalizedRDD
+    readRDD
+  }
+
+  // The normalization is applied per partition, as its projection is not thread-safe.
+  lazy val inputRDD: RDD[InternalRow] = normalization match {
+    case Some(norm) =>
+      fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
+        val projection = norm.rowProjection(output)
+        projection.initialize(index)
+        iter.map(row => projection(row).copy(): InternalRow)
+      }
+    case None => fileRDD
   }
 
   // The storage filters with their scalar subqueries materialized, bound to `requiredSchema`.

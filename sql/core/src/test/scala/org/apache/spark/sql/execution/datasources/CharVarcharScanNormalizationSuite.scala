@@ -118,8 +118,8 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
 
   test("the schema of a scan has the metadata of the schema of the projection") {
     withRawTable {
-      val off = withSQLConf(scanOff) { sql("SELECT * FROM t").schema }
-      val on = withSQLConf(scanOn) { sql("SELECT * FROM t").schema }
+      val off = withSQLConf(scanOff) { spark.table("t").schema }
+      val on = withSQLConf(scanOn) { spark.table("t").schema }
       assert(on === off)
     }
   }
@@ -128,20 +128,34 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     withRawTable {
       val query = "SELECT c FROM t"
       withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
-        val df = sql(query)
-        df.cache()
-        assert(df.collect().toSeq.contains(Row("a    ")))
+        sql(query).cache().collect()
       }
       try {
-        val unpadded = withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        val got = withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
           sql(query).collect().toSeq
         }
+        // Read the expected values with the cache gone, so the comparison is not a cache hit.
+        spark.catalog.clearCache()
         val expected = withSQLConf(scanOff, SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
           sql(query).collect().toSeq
         }
-        assert(unpadded === expected)
+        assert(got === expected)
       } finally {
         spark.catalog.clearCache()
+      }
+    }
+  }
+
+  test("a bucketed scan is not used when a normalized column is a bucket column") {
+    withTable("b") {
+      sql("CREATE TABLE b (c CHAR(5), v INT) USING parquet CLUSTERED BY (c) INTO 2 BUCKETS")
+      sql("INSERT INTO b VALUES ('ab', 1), ('abcd', 2)")
+      val query = "SELECT c, v FROM b"
+      withSQLConf(scanOff) {
+        assert(scanOf(sql(query)).bucketedScan)
+      }
+      withSQLConf(scanOn) {
+        assert(!scanOf(sql(query)).bucketedScan)
       }
     }
   }

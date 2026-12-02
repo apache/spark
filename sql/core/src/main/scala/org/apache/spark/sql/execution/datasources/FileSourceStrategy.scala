@@ -203,8 +203,9 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       // A scan that normalizes a CHAR/VARCHAR column returns the normalized value, which a
       // filter on the column must compare. The reader only sees the raw value, so such a filter
       // stays above the scan and is not used for partition pruning, buckets, or pushdown.
-      val normalizedOutput =
-        AttributeSet(CharVarcharReadNormalization.normalizedAttributes(l.output))
+      val normalizedColumns =
+        CharVarcharReadNormalization.normalizedAttributes(l.charVarcharReadMode, l.output)
+      val normalizedOutput = AttributeSet(normalizedColumns)
       val pushableFilters = filters.filterNot(_.references.exists(normalizedOutput.contains))
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
         pushableFilters.filter(_.deterministic), l.output)
@@ -397,7 +398,12 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
           markedForSingleTaskExecution =
             l.getTagValue(MarkSingleTaskExecution.markTag).getOrElse(false),
           storageFilters = storageFilters,
-          normalization = CharVarcharReadNormalization.readModeOf(l.output).flatMap { mode =>
+          // A bucket column that the scan normalizes no longer matches the hash of its buckets.
+          disableBucketedScan = fsRelation.bucketSpec.exists(_.bucketColumnNames.exists { name =>
+            normalizedColumns.exists(attr =>
+              fsRelation.sparkSession.sessionState.analyzer.resolver(attr.name, name))
+          }),
+          normalization = l.charVarcharReadMode.flatMap { mode =>
             CharVarcharReadNormalization.fromScanOutput(mode, outputAttributes, l.output)
           })
 
