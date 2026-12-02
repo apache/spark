@@ -902,11 +902,11 @@ case class FileSourceScanExec(
     case None => fileRDD
   }
 
-  // Returns `batch` with each normalized column replaced by its normalized values. The vector of
-  // a column is the class that the reader gives the column, as the code that consumes the batch
-  // casts it to that class: a partition value is constant in the batch, and a data column is
-  // on-heap or off-heap by `offHeap`. A data column's vector is reused for the next batch, which
-  // the consumer has finished with by then, as it is for the batches of the reader.
+  // Returns `batch` with each normalized column replaced by its normalized values. The code that
+  // consumes the batch casts each column to the class `vectorTypes` declares for it: a partition
+  // value stays a constant vector, and a data column is on-heap or off-heap by `offHeap`, as
+  // Parquet declares. A data column's vector is reused for the next batch, which the consumer has
+  // finished with by then, as it is for the batches of the reader.
   private def normalizeBatch(
       batch: ColumnarBatch,
       columns: Array[(Int, UTF8String => UTF8String)],

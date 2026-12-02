@@ -709,6 +709,26 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("a batch scan normalizes CHAR columns around metadata columns") {
+    // Generated metadata columns sit between the data and the partition columns, and constant ones
+    // come last, so a normalized column must be found by its position in the scan output.
+    withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "3") {
+      withTable("m") {
+        sql("CREATE TABLE m (id INT, c CHAR(4), p CHAR(3)) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO m SELECT id, repeat('a', CAST(id % 4 AS INT)), " +
+          "repeat('b', CAST(id % 3 AS INT)) FROM range(20)")
+        val query = "SELECT id, c, p, _metadata.row_index, _metadata.file_name FROM m"
+        val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+        withSQLConf(scanOn) {
+          val df = sql(query)
+          assert(scanOf(df).supportsColumnar)
+          checkAnswer(df, expected)
+        }
+      }
+    }
+  }
+
   test("a batch scan read from another session uses the vector types of the relation") {
     for ((offHeapA, offHeapB) <- Seq(("false", "true"), ("true", "false"))) {
       withTable("t") {
