@@ -1028,6 +1028,7 @@ object SQLConf {
       .doc("The default number of expected items for the runtime bloomfilter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The expected number of items must be positive.")
       .createWithDefault(1000000L)
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS =
@@ -1035,6 +1036,7 @@ object SQLConf {
       .doc("The max allowed number of expected items for the runtime bloom filter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The max number of expected items must be positive.")
       .createWithDefault(4000000L)
 
 
@@ -1043,6 +1045,7 @@ object SQLConf {
       .doc("The default number of bits to use for the runtime bloom filter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The number of bits must be positive.")
       .createWithDefault(8388608L)
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_BITS =
@@ -1050,6 +1053,7 @@ object SQLConf {
       .doc("The max number of bits to use for the runtime bloom filter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The max number of bits must be positive.")
       .createWithDefault(67108864L)
 
   val LEGACY_BLOOM_FILTER_AGGREGATE_VERSION =
