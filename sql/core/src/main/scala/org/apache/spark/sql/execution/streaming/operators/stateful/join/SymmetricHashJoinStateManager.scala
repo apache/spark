@@ -279,8 +279,10 @@ class SymmetricHashJoinStateManagerV4(
 
         if (attr.dataType.isInstanceOf[StructType]) {
           // NOTE: We assume this is window struct, as same as WatermarkSupport.watermarkExpression
-          row.getStruct(idx, 2).getLong(1)
+          // A NULL window is never evicted, as in state formats V2 and V3, where its end is NULL.
+          if (row.isNullAt(idx)) Long.MaxValue else row.getStruct(idx, 2).getLong(1)
         } else {
+          // A NULL timestamp is read as time 0.
           row.getLong(idx)
         }
 
@@ -2479,9 +2481,10 @@ object SymmetricHashJoinStateManager {
       case KeyToNumValuesType =>
         new NoopStatePartitionKeyExtractor(stateKeySchema)
       case KeyWithTsToValuesType | TsWithKeyType =>
-        // For v4 stores, the logical key schema in the schema file is just the join key
-        // (timestamp is managed by the encoder), so the state key IS the partition key.
-        new NoopStatePartitionKeyExtractor(stateKeySchema)
+        // For v4 stores, the key schema in the schema file is the join key followed by the
+        // event time (see `getSchemaForStateStores`). Drop the event time to get the partition
+        // key, as the join shuffles rows by the join key alone.
+        new DropLastNFieldsStatePartitionKeyExtractor(stateKeySchema, numLastColsToDrop = 1)
     }
   }
 
