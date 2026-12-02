@@ -162,9 +162,9 @@ private[sql] case class CharVarcharReadNormalization(
   }
 
   /**
-   * The normalization of the values of each column, as a function from the ordinal of the column
-   * to the function that normalizes one of its values, for the columns where [[supportsColumnar]]
-   * holds. A null value stays null. The functions are the ones that the expressions of
+   * The normalization of the values of each column, as pairs of the ordinal of a column and the
+   * function that normalizes one of its values, for the columns where [[supportsColumnar]] holds.
+   * A null value stays null. The functions are the ones that the expressions of
    * [[normalizedExprs]] call on a top-level column, so the batch and the row paths agree.
    */
   def columnarFunctions: Seq[(Int, UTF8String => UTF8String)] = {

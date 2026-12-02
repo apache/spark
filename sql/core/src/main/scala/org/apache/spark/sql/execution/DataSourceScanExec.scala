@@ -867,10 +867,11 @@ case class FileSourceScanExec(
     readRDD
   }
 
-  // The normalization is applied per partition, as its projection is not thread-safe. Like the
-  // rows of a reader, the projected rows are reused, and a consumer that keeps them copies them.
-  // The rows that `preNormalizationFilters` reject are dropped before the projection, which reads
-  // their raw values, so that they are not normalized, nor checked.
+  // The normalization is applied per partition: the row projection is not thread-safe, and the
+  // batch path owns the vectors it reuses. Like the rows and batches of a reader, the normalized
+  // ones are reused, and a consumer that keeps them copies them. The rows that
+  // `preNormalizationFilters` reject are dropped before the projection, which reads their raw
+  // values, so that they are not normalized, nor checked.
   lazy val inputRDD: RDD[InternalRow] = normalization match {
     case Some(norm) if supportsColumnar =>
       // The reader and `vectorTypes` take the conf of the relation's session, as must this.
