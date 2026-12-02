@@ -9581,7 +9581,6 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     val reads = new MyRDD(sc, 2, List(dependency))
     val cached = new MyRDD(sc, 2, List(new OneToOneDependency(reads))).cache()
     val result = new MyRDD(sc, 2, List(new OneToOneDependency(cached)))
-    cacheLocations(cached.id -> 0) = Seq(makeBlockManagerId("hostA"))
 
     assertPersistedPipelinedConsumerRejected(result, cached, Seq(dependency.shuffleId))
   }
@@ -9627,9 +9626,6 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     val middle = new MyRDD(sc, 2, List(first)).cache()
     val second = new PipelinedShuffleDependency(middle, new HashPartitioner(2))
     val result = new MyRDD(sc, 2, List(second))
-    for (partition <- 0 until 2) {
-      cacheLocations(middle.id -> partition) = Seq(makeBlockManagerId("hostA"))
-    }
 
     assertPersistedPipelinedConsumerRejected(
       result, middle, Seq(first.shuffleId, second.shuffleId))
@@ -9724,9 +9720,6 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
 
     consumer.persist(StorageLevel.MEMORY_AND_DISK)
-    for (partition <- 0 until 2) {
-      cacheLocations(consumer.id -> partition) = Seq(makeBlockManagerId("hostA"))
-    }
     clearInvocations(scheduler, mapOutputTracker)
     assertPipelinedUnsupportedExactly(
       submitAndCaptureFailure(consumer, Array(0, 1)), pipelinedCacheRejectionReason(consumer))
