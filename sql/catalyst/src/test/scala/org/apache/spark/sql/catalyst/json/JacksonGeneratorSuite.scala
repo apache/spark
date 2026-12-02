@@ -21,10 +21,12 @@ import java.io.CharArrayWriter
 
 import org.apache.spark.{SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
-class JacksonGeneratorSuite extends SparkFunSuite {
+class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
 
   val utcId = DateTimeUtils.TimeZoneUTC.getID
   val option = new JSONOptions(Map.empty, utcId)
@@ -165,12 +167,12 @@ class JacksonGeneratorSuite extends SparkFunSuite {
     assert(toJson(intKeys, IntegerType, sortKeysOption) === """{"10":2,"9":1}""")
   }
 
-  test("read each BINARY map key once, with or without sortKeys") {
+  test("read each large BINARY map key once, with or without sortKeys") {
     val sortKeysOption = new JSONOptions(Map("sortKeys" -> "true"), utcId)
     // Enough keys that sorting them takes many comparisons. Their base64 names are not in the
     // order of the keys, and each key has its own value.
     val n = 100
-    val keyBytes = Array.tabulate(n)(i => Array((i * 7).toByte))
+    val keyBytes = Array.tabulate(n)(i => Array.tabulate[Byte](4096)(j => (i * 7 + j).toByte))
     var keyReads = 0
     val keys = new GenericArrayData(keyBytes.map(_.clone(): Any)) {
       override def getBinary(ordinal: Int): Array[Byte] = {
@@ -196,6 +198,76 @@ class JacksonGeneratorSuite extends SparkFunSuite {
     assert(sortedOrder !== (0 until n))
     assert(toJson(sortKeysOption) === expected(sortedOrder))
     assert(keyReads === n)
+  }
+
+  test("legacy BINARY map key names keep large keys short and values in base64") {
+    val keys = Array[Any](Array.fill[Byte](1024 * 1024)(1), Array[Byte](0))
+    val names = keys.map(_.toString)
+    val cafe = Array[Byte](0xCA.toByte, 0xFE.toByte)
+    val map = ArrayBasedMapData(keys, Array[Any](cafe, cafe.clone()))
+    val mapType = MapType(BinaryType, BinaryType)
+    for (sortKeys <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING.key -> "true") {
+        val options = new JSONOptions(Map("sortKeys" -> sortKeys.toString), utcId)
+        def toJson(dataType: DataType, write: JacksonGenerator => Unit): String = {
+          val writer = new CharArrayWriter()
+          val gen = new JacksonGenerator(dataType, writer, options)
+          try {
+            write(gen)
+            gen.flush()
+            writer.toString
+          } finally {
+            gen.close()
+          }
+        }
+        val order = if (sortKeys) names.indices.sortBy(names(_)) else names.indices
+        val expected = order.map(i => s""""${names(i)}":"yv4="""").mkString("{", ",", "}")
+        assert(expected.length < 100)
+        assert(toJson(mapType, _.write(map)) === expected)
+        val structType = StructType(StructField("m", mapType) :: Nil)
+        assert(toJson(structType, _.write(InternalRow(map))) === s"""{"m":$expected}""")
+        assert(toJson(mapType, _.write(new GenericArrayData(Array[Any](map)))) ===
+          s"[$expected]")
+        val nestedType = MapType(IntegerType, mapType)
+        val nested = ArrayBasedMapData(Array[Any](1), Array[Any](map))
+        assert(toJson(nestedType, _.write(nested)) === s"""{"1":$expected}""")
+      }
+    }
+  }
+
+  test("BINARY map keys preserve bytes across the default JSON reader name length limit") {
+    val factory = option.buildJsonFactory()
+    val maxNameLength = factory.streamReadConstraints().getMaxNameLength
+    val maxBinaryLength = maxNameLength / 4 * 3
+    for (size <- Seq(0, maxBinaryLength, maxBinaryLength + 1, 1024 * 1024)) {
+      val bytes = Array.tabulate[Byte](size)(_.toByte)
+      val name = java.util.Base64.getEncoder.encodeToString(bytes)
+      assert(name.length === 4 * ((size + 2) / 3))
+      val writer = new CharArrayWriter()
+      val gen = new JacksonGenerator(MapType(BinaryType, IntegerType), writer, option)
+      try {
+        gen.write(ArrayBasedMapData(Array[Any](bytes), Array[Any](1)))
+        gen.flush()
+        val json = writer.toString
+        assert(json === s"""{"$name":1}""")
+        val parser = factory.createParser(json)
+        try {
+          if (name.length <= maxNameLength) {
+            parser.nextToken()
+            parser.nextToken()
+            assert(java.util.Base64.getDecoder.decode(parser.currentName()) === bytes)
+          } else {
+            intercept[com.fasterxml.jackson.core.exc.StreamConstraintsException] {
+              while (parser.nextToken() != null) {}
+            }
+          }
+        } finally {
+          parser.close()
+        }
+      } finally {
+        gen.close()
+      }
+    }
   }
 
   test("name the keys of a map in a map by the key type of each map") {

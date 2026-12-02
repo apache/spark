@@ -4524,10 +4524,20 @@ abstract class JsonSuite
     }
   }
 
-  test("write BINARY map keys in base64") {
-    withTempPath { path =>
-      spark.sql("SELECT map(X'CAFE', 1) AS m").write.json(path.getCanonicalPath)
-      checkAnswer(spark.read.text(path.getCanonicalPath), Row("""{"m":{"yv4=":1}}"""))
+  test("write BINARY map keys in base64 or with legacy names") {
+    for (legacy <- Seq(false, true); sortKeys <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING.key -> legacy.toString) {
+        withTempPath { path =>
+          spark.sql("SELECT map(X'CAFE', X'CAFE') AS m")
+            .write.option("sortKeys", sortKeys.toString).json(path.getCanonicalPath)
+          val json = spark.read.text(path.getCanonicalPath).head().getString(0)
+          if (legacy) {
+            assert(json.matches("""[{]"m":[{]"\[B@[0-9a-f]+":"yv4="[}][}]"""))
+          } else {
+            assert(json === """{"m":{"yv4=":"yv4="}}""")
+          }
+        }
+      }
     }
   }
 

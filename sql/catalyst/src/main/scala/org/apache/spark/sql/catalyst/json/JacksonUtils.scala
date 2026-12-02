@@ -46,8 +46,7 @@ object JacksonUtils extends QueryErrorsBase {
 
       case at: ArrayType => verifyType(name, at.elementType)
 
-      // For MapType, its keys are written as strings when generating JSON (a BINARY key in
-      // base64, other keys with `toString`), so we only care if the values are valid for JSON.
+      // Map keys become JSON field names, so only the values need to be valid for JSON.
       case mt: MapType => verifyType(name, mt.valueType)
 
       case udt: UserDefinedType[_] => verifyType(name, udt.sqlType)

@@ -330,9 +330,9 @@ class JacksonGenerator(
 
   // Makes the `MapKeyNamer` for a map with keys of `keyType`. A key is named by its `toString`,
   // except for a BINARY key: the `toString` of a byte array is its JVM identity, so a BINARY key
-  // is written in base64, with the variant `writeBinary` uses.
+  // is written in base64, with the variant `writeBinary` uses, unless legacy naming is enabled.
   private def makeMapKeyNamer(keyType: DataType): MapKeyNamer = keyType match {
-    case BinaryType =>
+    case BinaryType if !options.legacyBinaryMapKeyToString =>
       val base64 = Base64Variants.getDefaultVariant
       (keyArray: ArrayData, ordinal: Int) => base64.encode(keyArray.getBinary(ordinal))
     // The names of other key types are deliberately left unchanged for now, although some do not
