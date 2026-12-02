@@ -161,8 +161,10 @@ class SingleDirectoryDataWriter(
   extends FileFormatDataWriter(description, taskAttemptContext, committer, customMetrics) {
   private var fileCounter: Int = _
   private var recordsInFile: Long = _
-  // Initialize currentWriter and statsTrackers
-  newOutputWriter()
+  // Partition zero writes the file format metadata even when the job has no rows (SPARK-23271).
+  if (taskAttemptContext.getTaskAttemptID.getTaskID.getId == 0) {
+    newOutputWriter()
+  }
 
   private def newOutputWriter(): Unit = {
     recordsInFile = 0
@@ -183,7 +185,10 @@ class SingleDirectoryDataWriter(
   }
 
   override def write(record: InternalRow): Unit = {
-    if (description.maxRecordsPerFile > 0 && recordsInFile >= description.maxRecordsPerFile) {
+    if (currentWriter == null) {
+      newOutputWriter()
+    } else if (description.maxRecordsPerFile > 0 &&
+      recordsInFile >= description.maxRecordsPerFile) {
       fileCounter += 1
       assert(fileCounter < MAX_FILE_COUNTER,
         s"File counter $fileCounter is beyond max value $MAX_FILE_COUNTER")
