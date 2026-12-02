@@ -838,10 +838,10 @@ trait DivModLike extends BinaryArithmetic {
   protected def checkDivideOverflow: Boolean = false
 
   // The result is null only when an input is, unless a divide/remainder-by-zero (or, for decimals,
-  // a precision overflow) can produce a null without failing. Under ANSI (`failOnError`) those
-  // conditions throw instead of returning null, so the result is null iff a child is. Non-ANSI /
-  // TRY stay conservatively nullable (zero -> null; decimal overflow -> null).
-  override def nullable: Boolean = left.nullable || right.nullable || !failOnError
+  // a precision overflow) can produce a null without failing. Under ANSI those conditions throw
+  // instead of returning null, so the result is null iff a child is. LEGACY and TRY stay
+  // nullable (zero -> null; decimal overflow -> null).
+  override def nullable: Boolean = left.nullable || right.nullable || evalMode != EvalMode.ANSI
 
   private lazy val isZero: Any => Boolean = right.dataType match {
     case _: DecimalType => x => x.asInstanceOf[Decimal].isZero
@@ -1365,8 +1365,8 @@ case class Pmod(
   override def inputType: AbstractDataType = NumericType
 
   // See DivModLike.nullable: pmod-by-zero (and decimal precision overflow) throw under ANSI rather
-  // than returning null, so the result is null iff a child is; non-ANSI stays nullable.
-  override def nullable: Boolean = left.nullable || right.nullable || !failOnError
+  // than returning null, so the result is null iff a child is; LEGACY and TRY stay nullable.
+  override def nullable: Boolean = left.nullable || right.nullable || evalMode != EvalMode.ANSI
 
   override def decimalMethod: String = "remainder"
 
