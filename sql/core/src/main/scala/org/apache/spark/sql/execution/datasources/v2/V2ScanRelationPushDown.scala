@@ -1348,9 +1348,13 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         val (currentDeterministic, currentNonDeterministic) =
           filtersPushDown.partition(_.deterministic)
         // Restore written order even when the source returned deterministic residuals out of order.
-        // Non-deterministic occurrences must match by identity, order and count.
+        // Non-deterministic occurrences must match by identity and count in pushdown order,
+        // which puts subquery predicates last.
+        val (nonDeterministicWithSubquery, nonDeterministicWithoutSubquery) =
+          nonDeterministic.partition(SubqueryExpression.hasSubquery)
         ExpressionSet(deterministic) == ExpressionSet(currentDeterministic) &&
-          nonDeterministic.corresponds(currentNonDeterministic)(_ eq _)
+          (nonDeterministicWithoutSubquery ++ nonDeterministicWithSubquery)
+            .corresponds(currentNonDeterministic)(_ eq _)
       }
     } else {
       None
