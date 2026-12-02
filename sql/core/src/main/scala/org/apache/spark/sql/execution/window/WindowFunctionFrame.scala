@@ -767,7 +767,10 @@ final class InterpolateWindowFunctionFrame(
   private[this] def projection(fs: Seq[InterpolateFunction]): MutableProjection =
     newMutableProjection(fs.flatMap(inputsOf), inputSchema)
   private[this] val rowInputs = projection(functions.toImmutableArraySeq)
-  private[this] val aheadInputs = functions.map(f => projection(Seq(f)))
+  // Only BFILL functions read rows ahead, so only they get an ahead projection.
+  private[this] val aheadInputs = functions.map { f =>
+    if (f.isInstanceOf[InterpolateBFill]) projection(Seq(f)) else null
+  }
 
   /** Whether the row is a source of the function at `at` in `row`. */
   private[this] def isSource(row: InternalRow, at: Int): Boolean =
@@ -793,15 +796,26 @@ final class InterpolateWindowFunctionFrame(
       previous(i) = null
       next(i) = null
       nextSource(i) = -1
-      // An ahead iterator often stops before the end of its partition. When the partition has
-      // spilled, it is closed here, so that its spill readers are released at the partition
-      // boundary instead of at the end of the task.
+      aheadIndex(i) = 0
+      i += 1
+    }
+    // The last row of the previous partition closed its ahead iterators, unless the partition was
+    // left before its last row was written.
+    closeAheadIterators()
+  }
+
+  /**
+   * Closes the ahead iterators. An ahead iterator often stops before the end of its partition.
+   * When the partition has spilled, closing it releases its spill readers.
+   */
+  private[this] def closeAheadIterators(): Unit = {
+    var i = 0
+    while (i < numFunctions) {
       aheadIterators(i) match {
         case c: Closeable => c.close()
         case _ =>
       }
       aheadIterators(i) = null
-      aheadIndex(i) = 0
       i += 1
     }
   }
@@ -810,7 +824,9 @@ final class InterpolateWindowFunctionFrame(
   private[this] def findNext(i: Int, index: Int): Unit = {
     if (nextSource(i) <= index) {
       if (aheadIterators(i) == null) {
-        aheadIterators(i) = input.generateIterator()
+        // No row up to the current one can be the next source, so the iterator starts after it.
+        aheadIterators(i) = input.generateIterator(startIndex = index + 1)
+        aheadIndex(i) = index + 1
       }
       val iterator = aheadIterators(i)
       while (aheadIndex(i) <= index && iterator.hasNext) {
@@ -849,6 +865,11 @@ final class InterpolateWindowFunctionFrame(
       }
       target.update(ordinal + i, result)
       i += 1
+    }
+    // After the last row of the partition, no ahead iterator is needed. Closing them here
+    // releases their spill readers before the window operator buffers the next partition.
+    if (index + 1L == input.length) {
+      closeAheadIterators()
     }
   }
 

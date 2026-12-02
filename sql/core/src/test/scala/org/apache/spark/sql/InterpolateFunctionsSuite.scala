@@ -63,6 +63,9 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
 
   private def quoted(text: String): String = "\"" + text + "\""
 
+  // The frame that the analyzer gives every INTERPOLATE call, as it shows in a column name.
+  private val frameSql = " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+
   private def checkAnalysisError(
       sqlText: String,
       condition: String,
@@ -154,10 +157,17 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
       val df = sql(
         """SELECT interpolate_ffill(v) OVER w, interpolate_bfill(v) OVER (ORDER BY ts DESC)
           |FROM readings WHERE p = 'p1' WINDOW w AS (PARTITION BY p ORDER BY ts)""".stripMargin)
+      // An unaliased call is named like every other window call, with its frame.
       assert(df.columns.toSeq == Seq(
-        "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST)",
-        "interpolate_bfill(v) OVER (ORDER BY ts DESC NULLS LAST)"))
+        "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" + frameSql,
+        "interpolate_bfill(v) OVER (ORDER BY ts DESC NULLS LAST" + frameSql))
       checkAnswer(df.select(df.columns.head), Seq(null, 90, 90, 90, 75, 75).map(Row(_)))
+      // A DataFrame call and a call inside another expression show the same call text.
+      val call = "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts)"
+      val name = "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" + frameSql
+      assert(spark.table("readings").select(expr(call)).columns.toSeq == Seq(name))
+      assert(sql(s"SELECT coalesce($call, 0) FROM readings").columns.toSeq ==
+        Seq(s"coalesce($name, 0)"))
       // The function holds the ORDER BY expression, and the window has the frame of the whole
       // partition. The two calls have different window specs, so they are in two window
       // operators.
@@ -191,12 +201,12 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           }
         }
       }
-      // The column name stays the same, and a temporary view over the call needs no alias.
+      // A temporary view over an unaliased call needs no alias and keeps the generated name.
       withTempView("tv") {
         sql("CREATE TEMPORARY VIEW tv AS SELECT ts, " +
           "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts) FROM readings")
         assert(spark.table("tv").columns.toSeq == Seq("ts",
-          "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST)"))
+          "interpolate_ffill(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST" + frameSql))
       }
     }
   }
@@ -297,6 +307,37 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
           SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
         assertSpilled(sparkContext, "interpolate") {
+          checkAnswer(fills(), expected)
+        }
+      }
+    }
+  }
+
+  test("calls of one kind over columns whose NULL values are on different rows") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      // Two partitions of 2000 rows with unique times. a has a value every 7 rows and b every 11
+      // rows, so their NULL values are on different rows and their next values come at
+      // different rows.
+      val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
+        "timestamp_seconds(id) AS ts",
+        "IF(id % 7 = 0, CAST(id AS INT), NULL) AS a",
+        "IF(id % 11 = 3, CAST(id AS INT), NULL) AS b")
+      val w = "PARTITION BY p ORDER BY ts"
+      // Without NULL times, a fill is the last value up to the row, or the first value from it.
+      def before(c: String): String =
+        s"last_value($c) IGNORE NULLS OVER ($w ROWS UNBOUNDED PRECEDING)"
+      def after(c: String): String =
+        s"first_value($c) IGNORE NULLS OVER ($w ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
+      val expected = input.selectExpr("p", "id", before("a"), after("a"), before("b"), after("b"))
+        .collect().toSeq
+      def fills(): DataFrame = input.selectExpr("p", "id",
+        s"interpolate_ffill(a) OVER ($w)", s"interpolate_bfill(a) OVER ($w)",
+        s"interpolate_ffill(b) OVER ($w)", s"interpolate_bfill(b) OVER ($w)")
+      checkAnswer(fills(), expected)
+      withSQLConf(
+          SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
+          SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+        assertSpilled(sparkContext, "interpolate with two columns") {
           checkAnswer(fills(), expected)
         }
       }

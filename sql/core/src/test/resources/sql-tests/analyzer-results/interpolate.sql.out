@@ -109,9 +109,9 @@ Sort [dt#x ASC NULLS FIRST], true
 SELECT INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts)
 FROM readings WHERE device_id = 'p2'
 -- !query analysis
-Project [interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST)#x]
-+- Project [v#x, ts#x, device_id#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST)#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST)#x]
-   +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST)#x], [device_id#x], [ts#x ASC NULLS FIRST]
+Project [interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x]
++- Project [v#x, ts#x, device_id#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x, interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x]
+   +- Window [interpolate_ffill(v#x, ts#x) windowspecdefinition(device_id#x, ts#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS interpolate_ffill(v) OVER (PARTITION BY device_id ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#x], [device_id#x], [ts#x ASC NULLS FIRST]
       +- Project [v#x, ts#x, device_id#x]
          +- Filter (device_id#x = p2)
             +- SubqueryAlias readings

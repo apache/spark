@@ -17,39 +17,27 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.WINDOW_EXPRESSION
-import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
-import org.apache.spark.sql.types.MetadataBuilder
+import org.apache.spark.sql.catalyst.trees.TreePattern.INTERPOLATE_FUNCTION
 
 /**
  * Checks and resolves the calls of the INTERPOLATE window functions with
  * [[InterpolateResolution]]. It runs after ResolveWindowFrame, which rejects a window frame on
- * these functions and leaves their frame unspecified.
+ * these functions and leaves their frame unspecified. Alias resolution names an unaliased call
+ * once its frame is set, as for every other window function.
  */
 object ResolveInterpolateFunctions extends Rule[LogicalPlan] {
-  import InterpolateResolution.{canResolve, columnName, resolve}
+  import InterpolateResolution.{canResolve, resolve}
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
-      _.containsPattern(WINDOW_EXPRESSION), ruleId) {
+      _.containsPattern(INTERPOLATE_FUNCTION), ruleId) {
     case operator =>
       // The window reads the input of the operator that holds the call.
       val streaming = operator.children.exists(_.isStreaming)
-      operator.transformExpressionsWithPruning(_.containsPattern(WINDOW_EXPRESSION)) {
-        // Name the column after the call, without the frame that the analyzer adds. Like
-        // ResolveAliases, mark a name that the query did not give, so that a permanent view needs
-        // an explicit alias.
-        case UnresolvedAlias(w: WindowExpression, aliasFunc) if canResolve(w) =>
-          val metadata = if (aliasFunc.isEmpty) {
-            Some(new MetadataBuilder().putString(AUTO_GENERATED_ALIAS, "true").build())
-          } else {
-            None
-          }
-          Alias(resolve(w, streaming), columnName(w))(explicitMetadata = metadata)
-        case w: WindowExpression if canResolve(w) =>
-          resolve(w, streaming)
+      operator.transformExpressionsWithPruning(_.containsPattern(INTERPOLATE_FUNCTION)) {
+        case w: WindowExpression if canResolve(w) => resolve(w, streaming)
       }
   }
 }

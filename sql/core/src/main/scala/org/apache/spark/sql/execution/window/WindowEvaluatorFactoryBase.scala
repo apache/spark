@@ -289,7 +289,7 @@ trait WindowEvaluatorFactoryBase {
                 expr.nonEmpty)
             }
 
-          // One frame for every INTERPOLATE function of the window.
+          // One frame for all the INTERPOLATE functions of the window.
           case ("INTERPOLATE", _, _, _, _) =>
             target: InternalRow =>
               new InterpolateWindowFunctionFrame(

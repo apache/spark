@@ -17,8 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, InterpolateFunction, WindowExpression}
-import org.apache.spark.sql.catalyst.util.toPrettySQL
+import org.apache.spark.sql.catalyst.expressions.{InterpolateFunction, WindowExpression}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{AnyTimestampNanoType, DateType, TimestampNTZType, TimestampType}
 
@@ -38,18 +37,10 @@ object InterpolateResolution {
     case _ => false
   }
 
-  /** The column name of the call, the name of other window calls without the frame. */
-  def columnName(w: WindowExpression): String = {
-    val spec = w.windowSpec
-    def clause(prefix: String, exprs: Seq[Expression]): Seq[String] =
-      if (exprs.isEmpty) Nil else Seq(exprs.map(e => toPrettySQL(e)).mkString(prefix, ", ", ""))
-    val parts = clause("PARTITION BY ", spec.partitionSpec) ++ clause("ORDER BY ", spec.orderSpec)
-    s"${toPrettySQL(w.windowFunction)} OVER ${parts.mkString("(", " ", ")")}"
-  }
-
   /**
    * Checks the call and resolves it. It raises the first error in this order. The number of ORDER
-   * BY expressions, the ORDER BY type, a TIMESTAMP(9) ORDER BY, and last a streaming input.
+   * BY expressions, the ORDER BY type, a TIMESTAMP_LTZ or TIMESTAMP_NTZ ORDER BY with a precision
+   * from 7 to 9, and last a streaming input.
    */
   def resolve(w: WindowExpression, streaming: Boolean): WindowExpression = {
     val function = w.windowFunction.asInstanceOf[InterpolateFunction]
