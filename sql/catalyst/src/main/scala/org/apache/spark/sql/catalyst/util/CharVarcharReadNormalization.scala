@@ -80,12 +80,13 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * A scan is meant to derive it from its output attributes and to apply it to the rows or the
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
- * without a normalization projection above it. FileSourceScanExec uses it (SPARK-62526) when
- * spark.sql.charVarchar.readSideInScan.enabled is on, and only for V1 file source relations. With
- * the setting off, and for DSv2, Hive table, other V1 and external lookup relations,
- * ApplyCharTypePadding normalizes in a projection above the relation. The descriptor holds no
- * attributes, so it does not depend on the attribute IDs of the scan. It is only valid for the
- * output it was derived from, which a scan passes where the layout of its rows matters.
+ * without a normalization projection above it. FileSourceScanExec (SPARK-62526) and
+ * RowDataSourceScanExec (SPARK-62528) use it when spark.sql.charVarchar.readSideInScan.enabled is
+ * on, for V1 file source relations and legacy sources (TableScan, PrunedScan, PrunedFilteredScan
+ * and CatalystScan). With the setting off, and for DSv2, Hive table, other V1 and external lookup
+ * relations, ApplyCharTypePadding normalizes in a projection above the relation. The descriptor
+ * holds no attributes, so it does not depend on the attribute IDs of the scan. It is only valid
+ * for the output it was derived from, which a scan passes where the layout of its rows matters.
  *
  * @param mode the read-side normalization that applies to the columns
  * @param columns the columns to normalize, in ascending order of ordinal

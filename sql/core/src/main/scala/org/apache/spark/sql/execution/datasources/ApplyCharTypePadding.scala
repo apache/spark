@@ -32,6 +32,7 @@ import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.sources.{BaseRelation, CatalystScan, PrunedFilteredScan, PrunedScan, TableScan}
 
 /**
  * This rule performs string padding for char type.
@@ -90,7 +91,16 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     }
   }
 
-  // Pads the relations of `plan`. A scan-owned file relation is read through the scan, see
+  // Whether the scan of the relation normalizes the values it returns: the file scan of a
+  // HadoopFsRelation, and the scans of the sources that the planner reads with
+  // RowDataSourceScanExec.
+  private def isScanOwned(relation: BaseRelation): Boolean = relation match {
+    case _: HadoopFsRelation | _: TableScan | _: PrunedScan | _: PrunedFilteredScan |
+        _: CatalystScan => true
+    case _ => false
+  }
+
+  // Pads the relations of `plan`. A scan-owned relation is read through its scan, see
   // scanOwnedRead; the other relations keep the projection of readSidePadding.
   private def padRelations(
       plan: LogicalPlan,
@@ -103,7 +113,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       // files as the first side does.
       case r: LogicalRelation if r.charVarcharReadMode.isDefined =>
         r -> Nil
-      case r: LogicalRelation if scanOwned && r.relation.isInstanceOf[HadoopFsRelation] &&
+      case r: LogicalRelation if scanOwned && isScanOwned(r.relation) &&
           CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
         scanOwnedRead(r, mode)
       case r: LogicalRelation =>
@@ -128,8 +138,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   }
 
   // The scan reads the mode from the relation and normalizes the values it returns, so the
-  // relation needs no projection. Only a relation whose scan can normalize a column is handled
-  // here; the others keep the projection of readSidePadding.
+  // relation needs no projection. Only a relation that isScanOwned is handled here; the others
+  // keep the projection of readSidePadding.
   private def scanOwnedRead(
       relation: LogicalRelation,
       mode: CharVarcharReadMode): (LogicalPlan, Seq[(Attribute, Attribute)]) = {

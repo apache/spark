@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, I
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.PushableExpression
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, PushableExpression}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -421,9 +421,20 @@ object DataSourceStrategy
         toCatalystRDD(l, baseRelation.buildScan()),
         baseRelation,
         l.stream,
-        None) :: Nil
+        None,
+        scanNormalization(l, l.output)) :: Nil
 
     case _ => Nil
+  }
+
+  // The normalization of the CHAR/VARCHAR values that a scan of `columns` returns, which the
+  // scan applies to the rows the source returns.
+  private def scanNormalization(
+      relation: LogicalRelation,
+      columns: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    relation.charVarcharReadMode.flatMap { mode =>
+      CharVarcharReadNormalization.fromOutput(mode, columns)
+    }
   }
 
   // Based on Public API.
@@ -468,8 +479,17 @@ object DataSourceStrategy
       case a: AttributeReference => relation.attributeMap(a) // Match original case of attributes.
     }}
 
-    val (unhandledPredicates, pushedFilters, handledFilters) =
-      selectFilters(relation.relation, candidatePredicates)
+    // A source filters the values it stores, but a scan that normalizes a CHAR/VARCHAR column
+    // returns the normalized value, which a filter on the column must compare. Such a filter is
+    // not offered to the source, and it stays above the scan.
+    val normalizedOutput = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
+      CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+      relation.output))
+    val (scanPredicates, normalizedPredicates) =
+      candidatePredicates.partition(!_.references.exists(normalizedOutput.contains))
+    val (unhandledScanPredicates, pushedFilters, handledFilters) =
+      selectFilters(relation.relation, scanPredicates)
+    val unhandledPredicates = unhandledScanPredicates ++ normalizedPredicates
 
     // Combines all Catalyst filter `Expression`s that are either not convertible to data source
     // `Filter`s or cannot be handled by `relation`.
@@ -493,10 +513,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan)
     } else {
       // A set of column attributes that are only referenced by pushed down filters.  We can
@@ -517,10 +538,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       execution.ProjectExec(
         projects, filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan))
     }
