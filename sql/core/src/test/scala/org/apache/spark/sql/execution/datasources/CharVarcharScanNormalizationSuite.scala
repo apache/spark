@@ -105,7 +105,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         val path = dir.getCanonicalPath
         spark.range(1).selectExpr("cast('ab' AS CHAR(4)) AS c").write.mode("overwrite")
           .parquet(path)
-        def query = spark.read.parquet(path).selectExpr("concat('<', c, '>')")
+        def query: DataFrame = spark.read.parquet(path).selectExpr("concat('<', c, '>')")
         val expected = withSQLConf(scanOff) { query.collect().toSeq }
         withSQLConf(scanOn) {
           assert(scanNormalizes(query))
