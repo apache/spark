@@ -22,7 +22,6 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.ScalarSubquery._
@@ -34,7 +33,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXISTS_SUBQUERY, IN_SUBQUERY, LATERAL_JOIN, LIST_SUBQUERY, PLAN_EXPRESSION, SCALAR_SUBQUERY, USER_DEFINED_AGGREGATION}
-import org.apache.spark.sql.catalyst.util.{ArrayData, MapData, UnsafeRowUtils}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION, OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION,
@@ -1069,28 +1068,6 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
   }
 
   /**
-   * Whether NormalizeFloatingNumbers changes `value` of type `dt`, e.g. -0.0, also inside a struct,
-   * an array or the values of a map.
-   */
-  private def changedByNormalization(value: Any, dt: DataType): Boolean = (value, dt) match {
-    case (null, _) => false
-    case (f: Float, FloatType) =>
-      val n = NormalizeFloatingNumbers.FLOAT_NORMALIZER(f).asInstanceOf[Float]
-      java.lang.Float.floatToRawIntBits(n) != java.lang.Float.floatToRawIntBits(f)
-    case (d: Double, DoubleType) =>
-      val n = NormalizeFloatingNumbers.DOUBLE_NORMALIZER(d).asInstanceOf[Double]
-      java.lang.Double.doubleToRawLongBits(n) != java.lang.Double.doubleToRawLongBits(d)
-    case (r: InternalRow, StructType(fields)) =>
-      fields.indices.exists(i => changedByNormalization(r.get(i, fields(i).dataType),
-        fields(i).dataType))
-    case (a: ArrayData, ArrayType(et, _)) =>
-      (0 until a.numElements()).exists(i => changedByNormalization(a.get(i, et), et))
-    case (m: MapData, MapType(_, vt, _)) =>
-      changedByNormalization(m.valueArray(), ArrayType(vt))
-    case _ => false
-  }
-
-  /**
    * Returns an expression that computes `ae` over the single input row `row` (the values of the
    * attributes of the input, by expression ID), or None if it cannot. For a
    * [[DeclarativeAggregate]], the expression applies its update expressions once to its initial
@@ -1201,13 +1178,15 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
           // is not taken.
           case Some(row) if !a.groupingExpressions.forall(g =>
               bindingExpr(g, row).isInstanceOf[Literal]) => None
-          // Execution can normalize a floating-point grouping key, e.g. -0.0 into 0.0 (see
-          // NormalizeFloatingNumbers), so a key that normalization changes is not taken either.
-          case Some(row) if a.groupingExpressions.exists(g => bindingExpr(g, row) match {
-              case l: Literal => changedByNormalization(l.value, l.dataType)
-              case _ => false
-            }) => None
+          // The Aggregate outputs its float/double grouping keys normalized, e.g. -0.0 as 0.0,
+          // as execution does (see NormalizeFloatingNumbers.normalizedKeys), and its aggregate
+          // functions read the values of the row as they are. With a grouped-agg pandas UDF,
+          // whether it outputs them normalized can still change (see mayChangeKeyForm), so then
+          // such a key is not taken.
+          case Some(_) if NormalizeFloatingNumbers.mayChangeKeyForm(a) && a.groupingExpressions
+              .exists(g => NormalizeFloatingNumbers.needNormalize(g.dataType)) => None
           case Some(row) =>
+            val normalizedKeys = NormalizeFloatingNumbers.normalizedKeys(a)
             // The Aggregate returns one row over the row, so a function that cannot be computed
             // over it, e.g. PERCENTILE or a user-defined one, gives a NonLiteralValue, as over no
             // rows: a result above that needs its value is not taken, and one that does not, such
@@ -1220,6 +1199,15 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
                 }.toMap
               val bound = ne.transformDown {
                 case ae: AggregateExpression => values(ae)
+                case k if normalizedKeys.exists(_.semanticEquals(k)) =>
+                  // A literal, see above. Not with tryEvalExpr: the normalization of an array is
+                  // a higher-order function, which is not foldable.
+                  val key = bindingExpr(k, row)
+                  try {
+                    Literal.create(NormalizeFloatingNumbers.normalize(key).eval(), key.dataType)
+                  } catch {
+                    case NonFatal(_) => NonLiteralValue(key.dataType, key.nullable)
+                  }
                 case a: AttributeReference if row.contains(a.exprId) => row(a.exprId)
               }
               (ne.exprId, tryEvalExpr(bound))

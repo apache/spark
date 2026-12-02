@@ -318,14 +318,22 @@ select a1, ( select count(*) from (select distinct 10 / coalesce(m, 0) d from (s
   from t2 where t1.a1 = t2.b1)) ) a
 from t1 order by a1;
 
--- with a grouping key that normalization of floating-point values changes, -0.0, which keeps
--- the result of before, through a DISTINCT and a GROUP BY
+-- with a grouping key of -0.0, which an aggregate outputs as 0.0, as execution does, through a
+-- DISTINCT and a GROUP BY, also as the key of a grouped top aggregate
 select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select distinct
   -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) ) a
 from t1 order by a1;
 
 select a1, ( select count(*) filter (where cast(m as string) = '-0.0') from (select m from
   (select -coalesce(sum(cast(b2 as double)), 0D) m from t2 where t1.a1 = t2.b1) group by m) ) a
+from t1 order by a1;
+
+select a1, ( select count(*) from (select m from (select -coalesce(sum(cast(b2 as double)), 0D) m
+  from t2 where t1.a1 = t2.b1) group by m) ) a
+from t1 order by a1;
+
+select a1, ( select cast(m as string) from (select -coalesce(sum(cast(b2 as double)), 0D) m
+  from t2 where t1.a1 = t2.b1) group by m ) a
 from t1 order by a1;
 
 -- with a top aggregate over an expression of a lower COUNT, and with a nested correlated
