@@ -199,6 +199,52 @@ struct<a1:int,a:bigint>
 
 
 -- !query
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t1.a1 = t2.b1)) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:bigint>
+-- !query output
+0	1
+1	1
+
+
+-- !query
+select a1, ( select sum(m) from (select distinct coalesce(m, 10) m from (select max(b2) m from t2
+  where t1.a1 = t2.b1)) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:bigint>
+-- !query output
+0	3
+1	10
+
+
+-- !query
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
+from t1 order by a1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DIVIDE_BY_ZERO",
+  "sqlState" : "22012",
+  "messageParameters" : {
+    "config" : "\"spark.sql.ansi.enabled\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 12,
+    "stopIndex" : 100,
+    "fragment" : "10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2\n  where t1.a1 = t2.b1) )"
+  } ]
+}
+
+
+-- !query
 select a1, ( select count(*) from (select max(b2) m from t2 where t1.a1 = t2.b1) group by m ) a
 from t1 order by a1
 -- !query schema

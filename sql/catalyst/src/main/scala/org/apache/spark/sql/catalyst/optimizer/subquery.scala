@@ -693,9 +693,9 @@ object PullupCorrelatedPredicates extends Rule[LogicalPlan] with PredicateHelper
         // The computed result is the result of every outer row when the output of the top
         // Aggregate reads nothing of the one row below it. That holds for a grouped top Aggregate
         // too, which reads its grouping keys only to form its group: the result is computed only
-        // over a chain of Projects, SubqueryAliases and Aggregates above a correlated lower
-        // Aggregate without grouping expressions, which returns one row for every outer row, as
-        // does each node of the chain over it, so the top sees one group, e.g. COUNT(*) is 1.
+        // over a chain of Projects, SubqueryAliases, Distincts and Aggregates above a correlated
+        // lower Aggregate without grouping expressions, which returns one row for every outer row,
+        // as does each node of the chain over it, so the top sees one group, e.g. COUNT(*) is 1.
         lazy val countBugResultForEveryRow = sub match {
           case agg: Aggregate => agg.aggregateExpressions.forall(_.references.isEmpty)
           case _ => false
@@ -1130,11 +1130,12 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
    * which Aggregates have no grouping expressions, so that a lower one returns one row on empty
    * input, and computes the Aggregates above over that row.
    *
-   * Returns None unless `plan` is an Aggregate over a chain of Projects, SubqueryAliases and
-   * Aggregates down to the first other node, the correlated input. After decorrelation, which
-   * groups each correlated Aggregate of the chain by the outer (domain) columns, each node of the
-   * chain returns a row for an outer row if its child does, so the decorrelated subquery returns no
-   * row for an outer row only if the correlated input is empty for it. That holds if the correlated
+   * Returns None unless `plan` is an Aggregate over a chain of Projects, SubqueryAliases,
+   * Distincts and Aggregates down to the first other node, the correlated input. After
+   * decorrelation, which groups each correlated Aggregate and Distinct of the chain by the outer
+   * (domain) columns, each node of the chain returns a row for an outer row if its child does, so
+   * the decorrelated subquery returns no row for an outer row only if the correlated input is
+   * empty for it. That holds if the correlated
    * input has no correlated Aggregate without grouping expressions, whose row decorrelation loses,
    * and if the domain joins that decorrelation adds there anyway, e.g. for a non-equality
    * correlation, have every outer row (they compute the outer input again), and if no
@@ -1163,6 +1164,8 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
       row.map { case (id, e) => id -> literalOrPlaceholder(e) }
     def rowsOf(lp: LogicalPlan): Option[Option[Map[ExprId, Expression]]] = lp match {
       case SubqueryAlias(_, child) => rowsOf(child)
+      // At most one row, which it returns as it is.
+      case Distinct(child) => rowsOf(child)
       case Project(projectList, child) =>
         rowsOf(child).map(_.map(row => placeholders(projectList.map(ne =>
           (ne.exprId, bindingExpr(ne, row))).toMap)))

@@ -76,6 +76,21 @@ select a1, ( select count(*) from (select m from (select max(b2) m from t2
   where t1.a1 = t2.b1) group by m) ) a
 from t1 order by a1;
 
+-- with a DISTINCT between the aggregates, also over a value computed from the lower aggregate
+select a1, ( select count(*) from (select distinct m from (select max(b2) m from t2
+  where t1.a1 = t2.b1)) ) a
+from t1 order by a1;
+
+select a1, ( select sum(m) from (select distinct coalesce(m, 10) m from (select max(b2) m from t2
+  where t1.a1 = t2.b1)) ) a
+from t1 order by a1;
+
+-- with an expression over the subquery that fails on the corrected result for an outer row
+-- without matching rows, 0, which fails the query, unlike the wrong NULL of before
+select a1, 10 / ( select sum(coalesce(m, 0)) from (select max(b2) m from t2
+  where t1.a1 = t2.b1) ) a
+from t1 order by a1;
+
 -- with a grouped top aggregate
 select a1, ( select count(*) from (select max(b2) m from t2 where t1.a1 = t2.b1) group by m ) a
 from t1 order by a1;

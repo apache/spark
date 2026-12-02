@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectList, CollectSet, DeclarativeAggregate, ListAgg, PandasProduct, Percentile, PivotFirst, StddevSamp, TypedImperativeAggregate, V2Aggregator}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, PlanTest}
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, CTERelationRef, DeleteAction, DeleteFromTable, DomainJoin, InsertAction, LateralJoin, LocalRelation, LogicalPlan, MergeIntoTable, Sample, UpdateTable}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, CTERelationRef, DeleteAction, DeleteFromTable, Distinct, DomainJoin, InsertAction, LateralJoin, LocalRelation, LogicalPlan, MergeIntoTable, Sample, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, USER_DEFINED_AGGREGATION}
 import org.apache.spark.sql.catalyst.trees.UnaryLike
@@ -467,11 +467,20 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     assert(countBugResult(lowerWithLiteral, Seq(sum($"s"))) == Some("10"))
     assert(countBugResult(lowerMax.groupBy()(max($"s").as("s"))) == Some("1"))
     assert(countBugResult(lowerMax.groupBy($"s")($"s")) == Some("1"))
+    // And through a DISTINCT between, which returns the row as it is.
+    assert(countBugHandling(Distinct(lowerMax)) == inConstructLeftJoins)
+    assert(countBugResult(Distinct(lowerMax)) == Some("1"))
+    assert(countBugResult(Distinct(lowerMax.select(coalesce($"s", Literal(2.0)).as("t"))),
+      Seq(sum($"t"))) == Some("2.0"))
     // A grouped aggregate below returns no row on empty input, so the MAX over it is NULL, not
     // the MAX over a row with its COUNT of 0.
     val groupedBelow = testRelation2.where($"a" === $"c").groupBy($"d")(count(Literal(1)).as("n"))
       .groupBy()(max($"n").as("s"))
     assert(countBugResult(groupedBelow, Seq(count($"s"))) == Some("0"))
+    // So does a DISTINCT over it.
+    val distinctOverGrouped = Distinct(testRelation2.where($"a" === $"c").groupBy($"d")(
+      count(Literal(1)).as("n"))).groupBy()(max($"n").as("s"))
+    assert(countBugResult(distinctOverGrouped, Seq(count($"s"))) == Some("0"))
     assert(countBugHandling(lowerMax, grouping = Seq($"s")) == inConstructLeftJoins)
     assert(countBugResult(lowerMax, grouping = Seq($"s")) == Some("1"))
     // A NULL result of a grouped top aggregate is not used: the handling without it gives NULL
