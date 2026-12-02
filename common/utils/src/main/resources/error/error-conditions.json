@@ -2035,7 +2035,7 @@
       },
       "BLOOM_FILTER_BINARY_OP_WRONG_TYPE" : {
         "message" : [
-          "The Bloom filter binary input to <functionName> should be a constant value, an uncorrelated scalar subquery expression or an expression without subqueries, but it's <actual>."
+          "The Bloom filter binary input to <functionName> should be either a constant value or an uncorrelated scalar subquery expression, but it's <actual>."
         ]
       },
       "BLOOM_FILTER_WRONG_TYPE" : {
@@ -3439,6 +3439,12 @@
       }
     },
     "sqlState" : "23000"
+  },
+  "GRAPH_NO_MESSAGES" : {
+    "message" : [
+      "<operation> needs at least one message. Set messages with <methods>."
+    ],
+    "sqlState" : "42K0E"
   },
   "GRAPH_NULL_DATAFRAME" : {
     "message" : [
@@ -6410,6 +6416,12 @@
       "The JDBC object <objectName> cannot be read as a table or view."
     ],
     "sqlState" : "42000"
+  },
+  "JDBC_WRITE_TABLE_OPTION_MISSING" : {
+    "message" : [
+      "Option <option> is required when writing to a JDBC data source."
+    ],
+    "sqlState" : "42616"
   },
   "JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE" : {
     "message" : [

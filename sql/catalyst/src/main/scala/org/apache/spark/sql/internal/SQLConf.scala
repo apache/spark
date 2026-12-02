@@ -1016,17 +1016,23 @@ object SQLConf {
         "join to come from a V2 scan, and both scans to report a keyed partitioning by the same " +
         "partition transform of that key (other than identity), with " +
         "spark.sql.sources.v2.bucketing.enabled and " +
-        s"${RUNTIME_BLOOM_FILTER_ENABLED.key} both true. Each partition of the " +
-        "application side is then checked against the bloom filter of the matching partition " +
-        "of the creation side, in a semi join. The semi join calls the function of the " +
-        "partition transform on each row of both sides, so that function must implement " +
-        "`produceResult` or `invoke`. That semi join is dropped when it adds a shuffle or cuts " +
-        "the tasks that read the application side, or when it would sit in more than one " +
-        "place, as below a union. To check the shuffles and the tasks, Spark plans the query " +
-        "once more, and up to once more for each semi join. Adaptive query execution does that " +
-        "again on each re-planning before the semi join runs. Each bloom filter is sized for an " +
-        "even share of the creation side over its partition keys. The semi join is also dropped " +
-        "when that share is over spark.sql.optimizer.runtime.bloomFilter.creationSideThreshold. " +
+        s"${RUNTIME_BLOOM_FILTER_ENABLED.key} both true. The scan of the application side must " +
+        "also take a storage filter on the key, see " +
+        "spark.sql.sources.v2.storageFilterPushdown.enabled. Each split of that scan then gets " +
+        "a bloom filter of the creation side's keys with the split's partition key, and a split " +
+        "with none is not read. The creation side is grouped by the partition transform, which " +
+        "calls its function on each row. So that function must implement `produceResult` or " +
+        "`invoke`. A per-partition bloom filter is dropped when it would sit anywhere but right " +
+        "above the scan, or in more than one place, as below a union. It is also dropped when " +
+        "a task reads only some of the splits of a key, as under a join that shuffles the scan. " +
+        "Each such task would read the creation side again. Partially clustered distribution " +
+        "keeps the per-partition bloom filter. To check the tasks, Spark plans the query once " +
+        "more. Adaptive query execution does that again on each re-planning. Each bloom filter " +
+        "is sized for an even share of the creation side over its partition keys. A " +
+        "per-partition bloom filter is also dropped when that share is over " +
+        "spark.sql.optimizer.runtime.bloomFilter.creationSideThreshold. " +
+        "The read of a DELETE, UPDATE or MERGE that rewrites whole groups of rows, such as " +
+        "files, gets none. " +
         "The number of per-partition bloom filters has a limit of its own, the value of " +
         s"${RUNTIME_FILTER_NUMBER_THRESHOLD.key}. Once the other runtime filters reach that " +
         "limit, no per-partition one is added either.")
@@ -1092,6 +1098,20 @@ object SQLConf {
       .version("3.3.0")
       .longConf
       .createWithDefault(67108864L)
+
+  val LEGACY_BLOOM_FILTER_AGGREGATE_VERSION =
+    buildConf("spark.sql.legacy.bloomFilterAggregate.version")
+      .internal()
+      .doc("The binary format version of the bloom filters that runtime bloom filter joins and " +
+        "`DataFrameStatFunctions.bloomFilter` build. Version 3 keeps the expected false " +
+        "positive probability of small filters. Spark versions before 4.5 cannot read it, Spark " +
+        "Connect clients of those versions included. Spark 4.1 to 4.4 build and read version 2. " +
+        "Earlier versions read only version 1.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValues(Set(2, 3))
+      .createWithDefault(3)
 
   val RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED =
     buildConf("spark.sql.optimizer.runtime.rowLevelOperationGroupFilter.enabled")
@@ -3143,7 +3163,8 @@ object SQLConf {
         "source V2 scan that implements SupportsStorageFilters and declares the filter's " +
         "columns. Its readers may apply it while they read, to skip reading the other columns " +
         "of the rows it rejects. The filter also stays in the post-scan filter, so the answer " +
-        "does not change. " +
+        "does not change. A per-partition runtime bloom filter is not kept there, since the " +
+        "join above the scan implies it. " +
         s"${PARQUET_STORAGE_FILTER_PUSHDOWN_ENABLED.key} is the V1 Parquet file source's own conf.")
       .version("5.0.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
@@ -6002,20 +6023,6 @@ object SQLConf {
       .intConf
       .createWithDefault(1000)
 
-  val ARROW_SPARKR_EXECUTION_ENABLED =
-    buildConf("spark.sql.execution.arrow.sparkr.enabled")
-      .doc("When true, make use of Apache Arrow for columnar data transfers in SparkR. " +
-        "This optimization applies to: " +
-        "1. createDataFrame when its input is an R DataFrame " +
-        "2. collect " +
-        "3. dapply " +
-        "4. gapply " +
-        "The following data types are unsupported: " +
-        "FloatType, BinaryType, ArrayType, StructType and MapType.")
-      .version("3.0.0")
-      .booleanConf
-      .createWithDefault(false)
-
   val ARROW_FALLBACK_ENABLED =
     buildConf("spark.sql.execution.arrow.fallback.enabled")
       .doc("(Deprecated since Spark 3.0, please set " +
@@ -6808,6 +6815,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val INSERT_COLUMN_LIST_DIFFERENT_ARITY_STRUCTS_RESOLVE_BY_POSITION =
+    buildConf("spark.sql.insertInto.columnList.differentArityStructsResolveByPosition.enabled")
+      .doc("When true, INSERT column lists resolve input and target structs with different field " +
+        "counts by position.")
+      .internal()
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val BIN_BY_ENABLED =
     buildConf("spark.sql.binByRelationOperator.enabled")
       .doc("Enable the BIN BY relation operator for aligning range-typed rows to " +
@@ -7268,6 +7285,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION =
+    buildConf("spark.sql.optimizer.canPushStatefulJoinThroughStreamingUnion")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin and PushDownJoinThroughUnion to push a stream-stream " +
+        "join below a streaming Union, which plans one stateful join per Union child. This " +
+        "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
+        "written before this flag existed reads it as true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   object Deprecated {
     val MAPRED_REDUCE_TASKS = "mapred.reduce.tasks"
   }
@@ -7308,10 +7337,9 @@ object SQLConf {
   val REPL_EAGER_EVAL_ENABLED = buildConf("spark.sql.repl.eagerEval.enabled")
     .doc("Enables eager evaluation or not. When true, the top K rows of Dataset will be " +
       "displayed if and only if the REPL supports the eager evaluation. Currently, the " +
-      "eager evaluation is supported in PySpark and SparkR. In PySpark, for the notebooks like " +
-      "Jupyter, the HTML table (generated by _repr_html_) will be returned. For plain Python " +
-      "REPL, the returned outputs are formatted like dataframe.show(). In SparkR, the returned " +
-      "outputs are showed similar to R data.frame would.")
+      "eager evaluation is supported in PySpark. For the notebooks like Jupyter, the HTML " +
+      "table (generated by _repr_html_) will be returned. For plain Python REPL, the returned " +
+      "outputs are formatted like dataframe.show().")
     .version("2.4.0")
     .booleanConf
     .createWithDefault(false)
@@ -11100,8 +11128,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(PYTHON_UDF_IN_HIGHER_ORDER_FUNCTION_ENABLED)
 
   def pysparkPlotMaxRows: Int = getConf(PYSPARK_PLOT_MAX_ROWS)
-
-  def arrowSparkREnabled: Boolean = getConf(ARROW_SPARKR_EXECUTION_ENABLED)
 
   def arrowPySparkFallbackEnabled: Boolean = getConf(ARROW_PYSPARK_FALLBACK_ENABLED)
 
