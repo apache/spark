@@ -1559,24 +1559,18 @@ class DataSourceLookupReader(ABC):
         parameters : list of tuples
             Between 1 and :meth:`maxParameterRowsPerRequest` parameter rows. Field `i` of each
             tuple is the value for the candidate at the `i`-th position that
-            :meth:`selectLookupPredicates` returned. Spark sends no two equal parameter rows,
-            but two TIMESTAMP values in a repeated local hour, such as the hour that a
-            daylight-saving change repeats, arrive as equal values (see below), so do not rely
-            on distinct tuples, for example as dictionary keys, when a selected parameter is a
-            TIMESTAMP. Only the fields of
-            `<=>` predicates can be `None`; a `None` there matches a stored NULL. When a
-            selected range predicate reads a stream column, each request holds exactly one
-            parameter row. The list and its tuples are read-only. Each value has the Python
+            :meth:`selectLookupPredicates` returned. Spark sends no two equal parameter rows.
+            Only the fields of `<=>` predicates can be `None`; a `None` there matches a stored
+            NULL. When a selected range predicate reads a stream column, each request holds
+            exactly one parameter row. The list and its tuples are read-only. Each value has the Python
             type for the data type of its :class:`LookupParameter`:
 
             - an integral type: `int`
             - BOOLEAN: `bool`
             - DECIMAL: `decimal.Decimal`, at the column's precision and scale
             - DATE: `datetime.date`
-            - TIMESTAMP: a naive `datetime.datetime` in the local time zone of the Python
-              worker, as for the rows that a DataFrame passes to Python elsewhere. During a
-              daylight-saving change, two instants can have the same local time, and so the
-              same value.
+            - TIMESTAMP: a `datetime.datetime` in UTC, with `tzinfo` set, as the TIMESTAMP values
+              of the filters that :meth:`pushFilters` receives
             - TIMESTAMP_NTZ: a naive `datetime.datetime` of the stored date and time
             - BINARY: `bytes`, or `bytearray` when
               `spark.sql.execution.pyspark.binaryAsBytes` is false
