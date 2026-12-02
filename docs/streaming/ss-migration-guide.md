@@ -31,10 +31,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   plus the delay. The end of the window is the first field named `end`; `withWatermark` requires it
   to be a timestamp for a struct column. By default, state eviction also reads that field instead of
   the second field of the struct. With stream-stream join state format 4, a watermarked struct whose
-  `end` field is not second, has more than 64 fields, or contains a NULL `end` may have rows indexed
-  under a different time. Starting the join with the other flag value can leave its existing rows
-  under the old index; restart it from a new checkpoint. Previously, the watermark and the expiry
-  used the internal layout of the window struct instead of its end. That gave a meaningless time
+  `end` field is not second or that has more than 64 fields can have a different time index after an
+  upgrade with the default setting or a change to the flag. A NULL `end` can also change its index
+  on upgrade or after a flag change. Rows kept under an old index may no longer match; restart
+  the join from a new checkpoint. State format 4 now keeps a row whose `end` is NULL, as formats 2
+  and 3 do.
+  Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
+  The watermark and expiry previously used the internal layout of the
+  window struct instead of its end. That gave a meaningless time
   near 1970, so the watermark and event time statistics in `StreamingQueryProgress` stayed near
   1970: state was not evicted, append mode aggregations did not emit, and late rows were not
   dropped. With the `max` multiple watermark policy and another watermarked input, the window
