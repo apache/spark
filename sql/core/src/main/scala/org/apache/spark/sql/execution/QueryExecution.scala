@@ -46,7 +46,7 @@ import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
-import org.apache.spark.sql.execution.datasources.v2.{SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
+import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -902,6 +902,10 @@ object QueryExecution {
       // to satisfy and then silently lose that ordering. (This also matches the AQE rule order,
       // see `AdaptiveSparkPlanExec.queryStagePreparationRules`.)
       RemoveRedundantSorts,
+      // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
+      // operators rely on a scan's ordering, and before columnar transitions and codegen. A packed
+      // shuffle's input width is unknown, so `EnablePipelinedShuffle` keeps such a plan regular.
+      PackV2ScanPartitions,
       ApplyColumnarRulesAndInsertTransitions(
         SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),
@@ -985,14 +989,16 @@ object QueryExecution {
 
   /**
    * Prepare the [[SparkPlan]] for execution using exists adaptive execution context.
-   * This method is only called by [[PlanAdaptiveDynamicPruningFilters]].
+   * This method is only called by [[PlanAdaptiveDynamicPruningFilters]], for the build plans of
+   * dynamic pruning filters, so the adaptive plan it inserts is a subquery plan.
    */
   def prepareExecutedPlan(
       plan: LogicalPlan,
       context: AdaptiveExecutionContext): SparkPlan = {
     val sparkPlan = createSparkPlan(context.session.sessionState.planner, plan.clone())
+    val adaptiveExecutionRule = InsertAdaptiveSparkPlan(context, isSubquery = true)
     val preparationRules =
-      preparations(context.session, Option(InsertAdaptiveSparkPlan(context)), true)
+      preparations(context.session, Option(adaptiveExecutionRule), true)
     prepareForExecution(preparationRules, sparkPlan.clone())
   }
 
