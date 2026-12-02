@@ -808,6 +808,11 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
                 // type up to 10 digits wider still, and `CheckOverflow.ifNeeded` narrows the
                 // total back to `sum.dataType`; every other SUM re-derives `sum.dataType` and
                 // passes through unchanged.
+                // TODO(SPARK-62455): for `sum.dataType` of at most `Decimal.MAX_LONG_DIGITS`
+                // (i.e. the original column's precision is 8 or less), re-aggregating on
+                // unscaled Longs via `DecimalAggregates`'s fast path would be cheaper than this
+                // decimal re-sum, at the cost of a Long-range false overflow mid-accumulation
+                // that the exact decimal re-sum cannot hit.
                 val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
                 CheckOverflow.ifNeeded(newSum, sum.dataType, sum.evalContext.evalMode)
               case _: aggregate.Count =>
