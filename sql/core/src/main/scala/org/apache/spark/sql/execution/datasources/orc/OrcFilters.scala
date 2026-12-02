@@ -288,16 +288,36 @@ private[sql] object OrcFilters extends OrcFiltersBase {
     // NOTE: For all case branches dealing with leaf predicates below, the additional `startAnd()`
     // call is mandatory. ORC `SearchArgument` builder requires that all leaf predicates must be
     // wrapped by a "parent" predicate (`And`, `Or`, or `Not`).
-    // A null value reaches the comparison leaves below through a runtime scalar subquery that
-    // returns NULL (SPARK-43402). Such a comparison is never TRUE, so it is not pushed.
     expression match {
+      // A runtime scalar subquery can give a null value (SPARK-43402). A comparison with it is
+      // never TRUE, so it is not pushed. `<=> NULL` can be TRUE, so it is pushed as IS NULL.
+      case EqualTo(_, null) | LessThan(_, null) | LessThanOrEqual(_, null) |
+           GreaterThan(_, null) | GreaterThanOrEqual(_, null) => None
+
+      case EqualNullSafe(name, null) if dataTypeMap.contains(name) =>
+        Some(builder.startAnd()
+          .isNull(dataTypeMap(name).fieldName, getType(name)).end())
+
+      // SPARK-59605: NULLs in an IN list are inert (`x IN (.., NULL)` matches the same rows as IN
+      // on the non-null values) and ORC's `in` cannot take them, so they are dropped. (Parquet
+      // instead keeps the NULL as a set or equality member.) An empty or all-NULL list leaves
+      // nothing to push. Under Not(In), NOT(IN(non-nulls)) is over-inclusive but safe because ORC
+      // pushdown is advisory and Spark re-applies the full predicate after the scan.
+      case In(name, values) if values.isEmpty || values.contains(null) =>
+        val nonNullValues = values.filter(_ != null)
+        if (nonNullValues.isEmpty) {
+          None
+        } else {
+          buildLeafSearchArgument(dataTypeMap, In(name, nonNullValues), builder, acceptsValue)
+        }
+
       case EqualTo(name, value) if isTimestamp(name) =>
         val (lower, upper) = timestampRange(value)
         Some(builder.startAnd()
           .between(dataTypeMap(name).fieldName, getType(name), lower, upper).end())
 
       // Unlike BETWEEN, `<=>` is never null, so `NOT (ts <=> v)` holds for the null values. A null
-      // `v` stays with the case below, which ORC does not use to skip anything.
+      // `v` is pushed as IS NULL above.
       case EqualNullSafe(name, value) if isTimestamp(name) && value != null =>
         val (lower, upper) = timestampRange(value)
         Some(builder.startAnd()
@@ -320,36 +340,32 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           b.between(dataTypeMap(name).fieldName, getType(name), lower, upper)
         }.end())
 
-      case EqualTo(name, value) if canPushValue(name) && value != null =>
+      case EqualTo(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startAnd()
           .equals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
-
-      case EqualNullSafe(name, null) if dataTypeMap.contains(name) =>
-        Some(builder.startAnd()
-          .isNull(dataTypeMap(name).fieldName, getType(name)).end())
 
       case EqualNullSafe(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startAnd()
           .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
-      case LessThan(name, value) if canPushValue(name) && value != null =>
+      case LessThan(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startAnd()
           .lessThan(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
-      case LessThanOrEqual(name, value) if canPushValue(name) && value != null =>
+      case LessThanOrEqual(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startAnd()
           .lessThanEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
-      case GreaterThan(name, value) if canPushValue(name) && value != null =>
+      case GreaterThan(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startNot()
           .lessThanEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
 
-      case GreaterThanOrEqual(name, value) if canPushValue(name) && value != null =>
+      case GreaterThanOrEqual(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
         Some(builder.startNot()
           .lessThan(dataTypeMap(name).fieldName, getType(name), castedValue).end())
@@ -362,14 +378,8 @@ private[sql] object OrcFilters extends OrcFiltersBase {
         Some(builder.startNot()
           .isNull(dataTypeMap(name).fieldName, getType(name)).end())
 
-      // SPARK-59605: NULLs in an IN list are inert (`x IN (.., NULL)` matches the same rows as IN
-      // on the non-null values) and ORC's `in` cannot take them, so they are dropped. (Parquet
-      // instead keeps the NULL as a set or equality member.) An empty or all-NULL list leaves
-      // nothing to push. Under Not(In), NOT(IN(non-nulls)) is over-inclusive but safe because ORC
-      // pushdown is advisory and Spark re-applies the full predicate after the scan.
-      case In(name, values) if canPushValue(name) && values.exists(_ != null) =>
-        val castedValues =
-          values.filter(_ != null).map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
+      case In(name, values) if canPushValue(name) =>
+        val castedValues = values.map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
         Some(builder.startAnd().in(dataTypeMap(name).fieldName, getType(name),
           castedValues.map(_.asInstanceOf[AnyRef]): _*).end())
 
