@@ -38,15 +38,10 @@ private class DummyStreamObserver(p: Promise[ArtifactStatusesResponse])
   override def onCompleted(): Unit = {}
 }
 
-class ArtifactStatusesHandlerSuite extends SharedSparkSession with ResourceHelper {
+class ArtifactStatusesHandlerSuite extends SharedSparkSession with ResourceHelper
+    with SharedSparkConnectSession {
 
   val sessionId = UUID.randomUUID().toString
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
-  }
 
   def getStatuses(names: Seq[String], exist: Set[String]): ArtifactStatusesResponse = {
     val promise = Promise[ArtifactStatusesResponse]()
