@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.{AnalysisException, QueryTest}
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -182,6 +182,15 @@ abstract class MetricViewSuite extends QueryTest {
         sql("SELECT sum(count), " +
           "sum(count) FILTER (WHERE product = 'product_1' AND region = 'region_1') + " +
           "count(price) FILTER (WHERE region = 'region_1') FROM test_table"))
+
+      checkAnswer(
+        sql(s"""
+           |SELECT measure(count_sum) FILTER (WHERE region = 'region_1'),
+           |       measure(count_sum) FILTER (WHERE region = 'region_2'),
+           |       measure(count_sum)
+           |FROM $testMetricViewName
+           |""".stripMargin),
+        Row(150L, 70L, 360L))
     }
   }
 
