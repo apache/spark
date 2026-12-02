@@ -32,6 +32,7 @@ import org.apache.spark.storage.BlockId;
 import org.apache.spark.unsafe.Platform;
 
 import java.io.*;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Reads spill files written by {@link UnsafeSorterSpillWriter} (see that class for a description
@@ -85,7 +86,7 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
         this.in = serializerManager.wrapStream(blockId, bs);
       }
       this.din = new DataInputStream(this.in);
-      streamCloser.in = this.in;
+      streamCloser.in.set(this.in);
       numRecords = numRecordsRemaining = din.readInt();
     } catch (IOException e) {
       Closeables.close(bs, /* swallowIOException = */ true);
@@ -194,18 +195,19 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
 
   /** Closes the file stream of a reader at most once. */
   private static final class StreamCloser {
-    // Volatile, so that a thread that still reads sees a close by the task completion listener.
-    private volatile InputStream in;
+    // The reading thread and the task completion listener can close at the same time. Taking the
+    // stream in one atomic step lets only one of them close it, and a reading thread sees a close
+    // by the listener.
+    private final AtomicReference<InputStream> in = new AtomicReference<>();
 
     boolean isClosed() {
-      return in == null;
+      return in.get() == null;
     }
 
     void close() throws IOException {
       // The holder is marked closed before the stream closes, so a reading thread stops early.
-      final InputStream stream = in;
+      final InputStream stream = in.getAndSet(null);
       if (stream != null) {
-        in = null;
         stream.close();
       }
     }

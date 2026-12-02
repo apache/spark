@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -797,6 +798,73 @@ public class UnsafeExternalSorterSuite {
     } finally {
       sorter.cleanupResources();
       assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorFailsOnEachReadAfterOpenFails() throws Exception {
+    final UnsafeExternalSorter sorter = newSorter();
+    try {
+      // Three spill files of 10 records each, then 5 records in memory.
+      for (int i = 0; i < 35; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      // The second file is cut to one byte, so its reader fails with an IOException when it reads
+      // the record count. A deleted file would fail the file length assert of the reader instead.
+      Files.write(spillFilesCreated.get(1).toPath(), new byte[] {0});
+      final UnsafeSorterIterator iter = sorter.getIterator(0);
+      verifyIntIterator(iter, 0, 10);
+      // A caller that retries gets the same error, not the records after the second file.
+      assertEachReadFails(iter, IOException.class, 3);
+      ((Closeable) iter).close();
+    } finally {
+      sorter.cleanupResources();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorFailsOnEachReadAfterClose() throws Exception {
+    final UnsafeExternalSorter sorter = newSorter();
+    try {
+      // Three spill files of 10 records each, then 5 records in memory.
+      for (int i = 0; i < 35; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      // Closed right after the last record of the first file, the iteration fails each time it
+      // reaches the second file, instead of skipping the closed files to the records in memory.
+      final UnsafeSorterIterator iter = sorter.getIterator(0);
+      verifyIntIterator(iter, 0, 10);
+      ((Closeable) iter).close();
+      assertEachReadFails(iter, IllegalStateException.class, 3);
+    } finally {
+      sorter.cleanupResources();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  /**
+   * Reads `iter` to its end `reads` times, and checks that each read fails with `expected` before
+   * it returns a record.
+   */
+  private static void assertEachReadFails(
+      UnsafeSorterIterator iter, Class<? extends Throwable> expected, int reads) {
+    final List<Integer> records = new ArrayList<>();
+    for (int i = 1; i <= reads; i++) {
+      final int read = i;
+      assertThrows(expected, () -> {
+        while (iter.hasNext()) {
+          iter.loadNext();
+          records.add(Platform.getInt(iter.getBaseObject(), iter.getBaseOffset()));
+        }
+      }, () -> "Read " + read + " returned " + records);
+      assertEquals(List.of(), records, "Records returned by read " + read);
     }
   }
 

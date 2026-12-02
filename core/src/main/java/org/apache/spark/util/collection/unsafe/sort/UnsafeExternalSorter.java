@@ -1066,7 +1066,10 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       while (!current.hasNext() && !iterators.isEmpty()) {
         // Close an exhausted spill reader before the next one opens its file.
         closeIfPossible(current);
-        current = opened(iterators.remove());
+        // The next part leaves the queue only after it opens, so when its open fails, every retry
+        // fails the same way instead of skipping it.
+        current = opened(iterators.peek());
+        iterators.remove();
       }
     }
 
