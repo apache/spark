@@ -22,6 +22,7 @@ import java.io.File
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -286,6 +287,63 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "fact") => s
             }.getOrElse(fail(s"no scan of fact in:\n${df.queryExecution.executedPlan}"))
             assert(scan.metrics("numPartitions").value == 1, flag)
+          }
+        }
+      }
+    }
+  }
+
+  test("dynamic partition pruning on a normalized partition column runs without codegen and " +
+      "under AQE") {
+    withSQLConf(
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      for {
+        aqe <- Seq("false", "true")
+        codegen <- Seq("false", "true")
+        flag <- Seq(scanOff, scanOn)
+      } {
+        withSQLConf(flag,
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+          withTable("fact", "dim") {
+            sql("CREATE TABLE fact (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c)")
+            sql("INSERT INTO fact VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            sql("CREATE TABLE dim (k CHAR(3), w INT) USING parquet")
+            sql("INSERT INTO dim VALUES ('a', 1), ('b', 2), ('c', 3)")
+            val df = sql("SELECT f.v FROM fact f JOIN dim d ON f.c = d.k WHERE d.w = 2")
+            checkAnswer(df, Row(2))
+            // Under AQE the scan is in the final plan, which the wrapper exposes after the run.
+            val plan = df.queryExecution.executedPlan match {
+              case a: AdaptiveSparkPlanExec => a.finalPhysicalPlan
+              case p => p
+            }
+            val scan = plan.collectFirst {
+              case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "fact") => s
+            }.getOrElse(fail(s"no scan of fact in:\n$plan"))
+            assert(scan.metrics("numPartitions").value == 1, s"$flag, aqe=$aqe, codegen=$codegen")
+          }
+        }
+      }
+    }
+  }
+
+  test("a filter on a normalized partition column prunes unpadded partition directories") {
+    withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTempDir { dir =>
+        // The directories hold the raw values, as an external writer leaves them.
+        val path = new File(dir, "data").getAbsolutePath
+        Seq((1, "a"), (2, "b"), (3, "c")).toDF("v", "c").write.partitionBy("c").parquet(path)
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            withTable("pu") {
+              sql(s"CREATE TABLE pu (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c) " +
+                s"LOCATION '$path'")
+              sql("ALTER TABLE pu RECOVER PARTITIONS")
+              val df = sql("SELECT v FROM pu WHERE c = 'a'")
+              checkAnswer(df, Row(1))
+              assert(scanOf(df).selectedPartitions.totalNumberOfFiles == 1, flag)
+            }
           }
         }
       }

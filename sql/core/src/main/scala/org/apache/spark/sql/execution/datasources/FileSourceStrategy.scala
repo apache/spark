@@ -220,17 +220,24 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       // the normalized value. Any other subquery filter on one stays above the scan.
       // this partitionKeyFilters should be the same with the ones being executed in
       // PruneFileSourcePartitions
-      val partitionFilters = filters.filter(_.deterministic).flatMap { f =>
+      val partitionFilterPairs = filters.filter(_.deterministic).flatMap { f =>
         if (!f.references.exists(normalizedOutput.contains)) {
-          Seq(f)
+          Seq(f -> f)
         } else if (SubqueryExpression.hasSubquery(f) && !f.isInstanceOf[DynamicPruningSubquery]) {
           Nil
         } else {
-          Seq(CharVarcharReadNormalization.normalizeRefs(f, l.charVarcharReadMode, l.output))
+          Seq(f -> CharVarcharReadNormalization.normalizeRefs(f, l.charVarcharReadMode, l.output))
         }
       }
       val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(partitionColumns,
-        DataSourceStrategy.normalizeExprs(partitionFilters, l.output))
+        DataSourceStrategy.normalizeExprs(partitionFilterPairs.map(_._2), l.output))
+      // A dynamic pruning filter does not broadcast its result, so only the scan can evaluate it.
+      // Its rewrite is not equal to the filter, so the filter is removed from the filters above
+      // the scan by its own identity once the rewrite is pushed into the scan.
+      val dynamicFiltersInScan = partitionFilterPairs.collect {
+        case (orig: DynamicPruningSubquery, rewritten) if partitionKeyFilters.contains(rewritten) =>
+          orig
+      }
 
       val bucketSpec: Option[BucketSpec] = fsRelation.bucketSpec
       val bucketSet = if (shouldPruneBuckets(bucketSpec)) {
@@ -270,7 +277,8 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       logInfo(log"Pushed Filters: ${MDC(PUSHED_FILTERS, pushedFilters.mkString(","))}")
 
       // Predicates with both partition keys and attributes need to be evaluated after the scan.
-      val afterScanFilters = filterSet -- partitionKeyFilters.filter(_.references.nonEmpty)
+      val afterScanFilters = filterSet -- partitionKeyFilters.filter(_.references.nonEmpty) --
+        dynamicFiltersInScan
       val maxToStringFields = fsRelation.sparkSession.conf.get(SQLConf.MAX_TO_STRING_FIELDS)
       logInfo(log"Post-Scan Filters: ${MDC(POST_SCAN_FILTERS,
         afterScanFilters.simpleString(maxToStringFields))}")
