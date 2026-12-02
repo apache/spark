@@ -301,6 +301,7 @@ object MetricViewReadOperation {
   private def collectMetricViewNode(plan: LogicalPlan): Option[MetricViewPlaceholder] = {
     plan match {
       case f: Filter => collectMetricViewNode(f.child)
+      case g: Generate => collectMetricViewNode(g.child)
       case s: Expand => collectMetricViewNode(s.child)
       case s: Project => collectMetricViewNode(s.child)
       case s: SubqueryAlias => collectMetricViewNode(s.child)
