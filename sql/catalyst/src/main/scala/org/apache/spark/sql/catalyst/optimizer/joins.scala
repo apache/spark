@@ -78,7 +78,7 @@ object ReorderJoin extends Rule[LogicalPlan] with PredicateHelper with Constrain
       val (left, _) :: rest = input.toList
       // A link that only lets constraint inference derive a new candidate-to-literal binding
       // does not restrict the rows of the joined prefix: it acts as a candidate-side filter
-      // filter rather than a relation between the two inputs. Prefer a candidate with a link
+      // rather than a relation between the two inputs. Prefer a candidate with a link
       // that is not such a filter-like condition. The link itself is never removed or rewritten;
       // it stays in `conditions` until the join or the filter that covers its references, so
       // this changes the join order at most.
