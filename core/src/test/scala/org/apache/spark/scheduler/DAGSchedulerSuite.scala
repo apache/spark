@@ -7536,7 +7536,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
         exception = failure.asInstanceOf[SparkException],
         condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
         parameters = scala.collection.immutable.Map("numTasks" -> "4", "numSlots" -> "0"))
-      // Classification, cache-intent collection and admission each enumerate the edge once;
+      // Classification, cache preflight and admission each enumerate the edge once;
       // no stage was created.
       assert(edgeVisits.get() === 3)
       assert(taskSets.isEmpty)
@@ -9866,7 +9866,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
         edgeReads.foreach(_.set(0))
         submit(result, Array(0, 1))
         assert(failure === null)
-        // Classification, cache-intent collection, admission, group collection, and the member
+        // Classification, cache preflight, admission, group collection, and the member
         // resource-profile search each visit once. A checkpoint or cache search adds one visit,
         // regardless of the number of roots.
         val expected = if (roots == "no-checkpoint") 5 else 6

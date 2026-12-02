@@ -1521,10 +1521,24 @@ private[spark] class DAGScheduler(
 
   /** Reject persistence that could bypass a native pipelined shuffle reader. */
   private def checkPipelinedCacheSupported(finalRDD: RDD[_]): Unit = {
-    val persisted = new ListBuffer[RDD[_]]
+    // Cache locations cannot establish a stable cut: eviction can revive an upstream producer,
+    // and a partial cache hit skips a reader whose producer still needs its termination ACK.
+    // Check storage intent instead, including pending local checkpoints and narrow descendants.
+    val searched = new HashSet[RDD[_]]
     traverseRDDGraph(finalRDD) { (rdd, enqueue) =>
-      if (rdd.getStorageLevel != StorageLevel.NONE || rdd.isLocallyCheckpointed) {
-        persisted += rdd
+      if ((rdd.getStorageLevel != StorageLevel.NONE || rdd.isLocallyCheckpointed) &&
+          rddChainReadsPipelinedShuffle(rdd, searched)) {
+        val recovery =
+          if (rdd.checkpointData.exists(_.isInstanceOf[ReliableRDDCheckpointData[_]])) {
+            "this RDD has a pending reliable checkpoint; rebuild it without checkpoint() and " +
+              "persistence before submitting the job"
+          } else {
+            "unpersist this RDD or rebuild it without localCheckpoint before submitting the job"
+          }
+        throw pipelinedUnsupportedError(
+          s"cache/persist/localCheckpoint on RDD $rdd in a pipelined consumer's " +
+            s"within-stage chain ($recovery; " +
+            "persist only RDDs that do not read a pipelined shuffle within their stage)")
       }
       rdd.dependencies.foreach {
         case pd: PipelinedShuffleDependency[_, _, _] => enqueue(pd.rdd)
@@ -1532,22 +1546,6 @@ private[spark] class DAGScheduler(
           // Shape validation excludes pipelined readers below a regular boundary.
         case dep => enqueue(dep.rdd)
       }
-    }
-    // Cache locations cannot establish a stable cut: eviction can revive an upstream producer,
-    // and a partial cache hit skips a reader whose producer still needs its termination ACK.
-    // Check storage intent instead, including pending local checkpoints and narrow descendants.
-    val visited = new HashSet[RDD[_]]
-    persisted.find(rdd => rddChainReadsPipelinedShuffle(rdd, visited)).foreach { rdd =>
-      val recovery = if (rdd.checkpointData.exists(_.isInstanceOf[ReliableRDDCheckpointData[_]])) {
-        "this RDD has a pending reliable checkpoint; rebuild it without checkpoint() and " +
-          "persistence before submitting the job"
-      } else {
-        "unpersist this RDD or rebuild it without localCheckpoint before submitting the job"
-      }
-      throw pipelinedUnsupportedError(
-        s"cache/persist/localCheckpoint on RDD $rdd in a pipelined consumer's within-stage chain " +
-          s"($recovery; " +
-          "persist only RDDs that do not read a pipelined shuffle within their stage)")
     }
   }
 
