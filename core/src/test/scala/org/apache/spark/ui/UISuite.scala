@@ -17,6 +17,7 @@
 
 package org.apache.spark.ui
 
+import java.lang.management.ManagementFactory
 import java.net.{BindException, ServerSocket}
 import java.net.{URI, URL}
 import java.nio.charset.StandardCharsets
@@ -501,15 +502,16 @@ class UISuite extends SparkFunSuite {
       val attacher = new Thread(() => sparkUI.attachAllHandlers(), "attach-all-handlers")
       try {
         // YarnSchedulerBackend.addWebUIFilter holds the UI lock while it adds a filter to the
-        // handlers. Attaching and starting the handlers at the same time can leave a filter
-        // mapping without its filter, so it has to wait for the lock.
+        // handlers. If the handlers are attached at the same time, Jetty can lose the filter
+        // but keep its mapping, so attachAllHandlers has to wait for the lock.
         sparkUI.synchronized {
           attacher.start()
+          // Wait until the attacher is blocked on this UI's monitor, not on some other lock.
           eventually(timeout(10.seconds), interval(10.milliseconds)) {
-            assert(Set(Thread.State.BLOCKED, Thread.State.TERMINATED)
-              .contains(attacher.getState))
+            val lock = Option(ManagementFactory.getThreadMXBean.getThreadInfo(attacher.threadId))
+              .flatMap(info => Option(info.getLockInfo))
+            assert(lock.map(_.getIdentityHashCode) === Some(System.identityHashCode(sparkUI)))
           }
-          assert(attacher.getState === Thread.State.BLOCKED)
         }
         attacher.join(10000)
         assert(!attacher.isAlive)
