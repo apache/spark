@@ -382,3 +382,35 @@ SELECT z.k, d.k
 FROM (VALUES (1), (2)) AS z(k)
   ASOF JOIN ((using_right r LEFT JOIN using_keys d USING (k)) JOIN using_keys y ON y.k = 1)
   MATCH_CONDITION (z.k >= d.k);
+
+-- FVT-ASOF-2-053: USING on a CTE joined to itself compares the key of each side
+WITH t AS (SELECT * FROM trades)
+SELECT cur.symbol, cur.trade_time, prev.trade_time AS prev_time, prev.quantity AS prev_quantity
+FROM t cur ASOF JOIN t prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time;
+
+-- FVT-ASOF-2-054: same as FVT-ASOF-2-053, with LEFT ASOF JOIN and SELECT *
+WITH t AS (SELECT * FROM trades)
+SELECT *
+FROM t cur LEFT ASOF JOIN t prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time;
+
+-- FVT-ASOF-2-055: LEFT ASOF JOIN USING of a CTE with a CTE that reads it
+WITH t AS (SELECT * FROM trades), u AS (SELECT * FROM t)
+SELECT cur.symbol, cur.trade_time, prev.trade_time AS prev_time
+FROM t cur LEFT ASOF JOIN u prev
+  MATCH_CONDITION (cur.trade_time > prev.trade_time)
+  USING (symbol)
+ORDER BY cur.trade_time;
+
+-- FVT-ASOF-2-056: two USING columns on a CTE joined to itself
+WITH d AS (SELECT * FROM deploys)
+SELECT cur.deploy_ts, seq, service, cur.version, prev.version AS prev_version
+FROM d cur LEFT ASOF JOIN d prev
+  MATCH_CONDITION (cur.deploy_ts > prev.deploy_ts)
+  USING (seq, service)
+ORDER BY cur.deploy_ts, seq;
