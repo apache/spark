@@ -49,14 +49,14 @@ import org.apache.spark.storage.StorageLevel
  *
  * Important facts about the semantics:
  *   - The conditions see the accumulators as they were before the hop, not the updated values.
- *     All the update expressions and the conditions of a hop are evaluated together. To check
- *     the updated value, repeat the update in the condition: with the update
+ *     All the update expressions and the conditions of a hop are evaluated together. To check the
+ *     updated value, repeat the update in the condition: with the update
  *     `col("time") + edgeAttr("time")`, the target condition "reachable in 25 minutes" is
  *     `(col("time") + edgeAttr("time")).leq(25)`, not `col("time").leq(25)`.
  *   - A NULL condition is false: a walk continues if both conditions are NULL or false.
  *   - A target ends the walk: the walk does not continue through a target to other targets.
- *   - The starting vertices themselves are never in the result, even if they satisfy a
- *     condition: the conditions are evaluated only for the vertices reached by a hop.
+ *   - The starting vertices themselves are never in the result, even if they satisfy a condition:
+ *     the conditions are evaluated only for the vertices reached by a hop.
  *   - The walks may visit a vertex more than once. Use the stopping condition to avoid cycles,
  *     for example with an accumulator that collects the visited vertices.
  *   - A walk that neither stops nor reaches a target in `maxHops` hops is dropped.
@@ -434,8 +434,8 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
    * with the prefix from `getJobDescriptionPrefix`. The job description of the caller is restored
    * when the method returns or throws.
    *
-   * The result has one row for every walk that went to the result, so a pair of a starting
-   * vertex and an end vertex can have several rows. The columns are:
+   * The result has one row for every walk that went to the result, so a pair of a starting vertex
+   * and an end vertex can have several rows. The columns are:
    *   - the accumulators, with their final values
    *   - "id": the vertex where the walk ended
    *   - "hop": the number of hops of the walk

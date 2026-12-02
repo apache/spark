@@ -163,9 +163,7 @@ class AggregateNeighborsSuite extends QueryTest with GraphFrameTestBase {
       .select("stop", ID, "minutes")
 
     // 1-3 takes 30 minutes, but the condition sees 0.
-    checkAnswer(
-      run(col("minutes") <= 25),
-      Seq(Row(1L, 3L, 30), Row(1L, 3L, 20), Row(5L, 3L, 5)))
+    checkAnswer(run(col("minutes") <= 25), Seq(Row(1L, 3L, 30), Row(1L, 3L, 20), Row(5L, 3L, 5)))
     checkAnswer(
       run(col("minutes") + edgeAttr("minutes") <= 25),
       Seq(Row(1L, 3L, 20), Row(5L, 3L, 5)))
@@ -214,9 +212,8 @@ class AggregateNeighborsSuite extends QueryTest with GraphFrameTestBase {
       .setStartingVertices(col(ID) === 1L)
       .addAccumulator("minutes", lit(0), col("minutes") + edgeAttr("minutes"))
       .setTargetCondition(dstAttr("kind") === "cafe")
-      .setEdgeFilter(
-        srcAttr("kind") === "stop" && col("minutes") + edgeAttr("minutes") <= 25 ||
-          srcAttr("kind").isNull)
+      .setEdgeFilter(srcAttr("kind") === "stop" && col("minutes") + edgeAttr("minutes") <= 25 ||
+        srcAttr("kind").isNull)
       .run()
     checkAnswer(result, Row(20, 3L, 2))
   }
@@ -229,20 +226,15 @@ class AggregateNeighborsSuite extends QueryTest with GraphFrameTestBase {
       .setTargetCondition(dstAttr(ID) === 3L)
       .setRemoveLoops(removeLoops)
       .run()
-    checkAnswer(
-      paths(removeLoops = false),
-      Seq(Row("1->2->3", 3L, 2), Row("1->2->2->3", 3L, 3)))
+    checkAnswer(paths(removeLoops = false), Seq(Row("1->2->3", 3L, 2), Row("1->2->2->3", 3L, 3)))
     checkAnswer(paths(removeLoops = true), Row("1->2->3", 3L, 2))
   }
 
   test("disconnected vertices") {
-    val g = GraphFrame(
-      chain.vertices,
-      spark.createDataFrame(Seq((1L, 2L), (3L, 4L))).toDF(SRC, DST))
+    val g =
+      GraphFrame(chain.vertices, spark.createDataFrame(Seq((1L, 2L), (3L, 4L))).toDF(SRC, DST))
     checkAnswer(pathsFrom(g, 1L).setTargetCondition(dstAttr(ID) === 4L).run(), Seq.empty)
-    checkAnswer(
-      pathsFrom(g, 1L).setTargetCondition(dstAttr(ID) === 2L).run(),
-      Row("1->2", 2L, 1))
+    checkAnswer(pathsFrom(g, 1L).setTargetCondition(dstAttr(ID) === 2L).run(), Row("1->2", 2L, 1))
   }
 
   test("empty graph and no starting vertices") {
@@ -281,7 +273,9 @@ class AggregateNeighborsSuite extends QueryTest with GraphFrameTestBase {
       .run()
     checkAnswer(
       result,
-      Seq(Row(new java.math.BigDecimal("1.5"), 3L, 1), Row(new java.math.BigDecimal("3.0"), 3L, 2)))
+      Seq(
+        Row(new java.math.BigDecimal("1.5"), 3L, 1),
+        Row(new java.math.BigDecimal("3.0"), 3L, 2)))
   }
 
   test("accumulator names with special characters") {
