@@ -773,6 +773,11 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         "dept, count(*) AS cnt, count(*) + 1 AS c1, count(*) + 1 > 2 AS big",
         s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
         Row(1, 2, 3, true) :: Row(6, 1, 2, false) :: Nil),
+      // A lateral alias that renames a lateral alias computed by the Project below it.
+      ("dept, count(*) AS cnt, cnt + 1 AS c1, c1 AS c2",
+        "dept, count(*) AS cnt, count(*) + 1 AS c1, count(*) + 1 AS c2",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 2, 3, 3) :: Row(6, 1, 2, 2) :: Nil),
       // The subquery also references a grouping column, which the SELECT list renames.
       ("dept AS d, count(*) AS cnt, cnt > 1 AS multi",
         "dept AS d, count(*) AS cnt, count(*) > 1 AS multi",
@@ -796,6 +801,12 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       sql(s"SELECT dept, count(*) AS cnt, cnt > 1 AS multi FROM $testTable GROUP BY dept " +
         s"HAVING EXISTS (SELECT 1 FROM VALUES (1), (6) AS s(d) WHERE s.d = $testTable.dept)"),
       Row(1, 2, true) :: Row(6, 1, false) :: Nil)
+    // A HAVING subquery without outer references, under a lateral alias that renames a lateral
+    // alias computed by the Project below it.
+    checkAnswer(
+      sql(s"SELECT dept, count(*) AS cnt, cnt + 1 AS c1, c1 AS c2 FROM $testTable GROUP BY dept " +
+        "HAVING c2 > (SELECT 2)"),
+      Row(1, 2, 3, 3) :: Row(2, 2, 3, 3) :: Nil)
     // A WHERE subquery over the result of an aggregation with lateral column aliases.
     checkAnswer(
       sql(s"SELECT * FROM (SELECT dept, count(*) AS cnt, cnt > 1 AS multi FROM $testTable " +
