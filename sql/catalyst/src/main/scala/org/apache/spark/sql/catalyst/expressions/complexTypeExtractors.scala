@@ -382,16 +382,19 @@ case class GetArrayItem(
 
   protected override def nullSafeEval(value: Any, ordinal: Any): Any = {
     val baseValue = value.asInstanceOf[ArrayData]
-    val index = ordinal.asInstanceOf[Number].intValue()
+    // Check the bounds before narrowing the index to an Int, as a BIGINT index outside the INT
+    // range would otherwise wrap around into a valid position.
+    val index = ordinal.asInstanceOf[Number].longValue()
     if (failOnError) {
-      ArrayExpressionUtils.checkArrayIndex(baseValue.numElements(), index, getContextOrNull())
-      if (baseValue.isNullAt(index)) null else baseValue.get(index, dataType)
+      val validIndex = ArrayExpressionUtils.checkArrayIndex(
+        baseValue.numElements(), index, getContextOrNull())
+      if (baseValue.isNullAt(validIndex)) null else baseValue.get(validIndex, dataType)
     } else if (index >= baseValue.numElements() || index < 0) {
       null
-    } else if (baseValue.isNullAt(index)) {
+    } else if (baseValue.isNullAt(index.toInt)) {
       null
     } else {
-      baseValue.get(index, dataType)
+      baseValue.get(index.toInt, dataType)
     }
   }
 
@@ -417,8 +420,10 @@ case class GetArrayItem(
         } else {
           assignment
         }
+        // `checkArrayIndex` takes the index as a long, so it checks a BIGINT index before
+        // narrowing it.
         s"""
-           |int $index = $utils.checkArrayIndex($eval1.numElements(), (int) $eval2, $errorContext);
+           |int $index = $utils.checkArrayIndex($eval1.numElements(), $eval2, $errorContext);
            |$body
          """.stripMargin
       })
@@ -438,9 +443,11 @@ case class GetArrayItem(
           ""
         }
         val outOfBound = if (nullable) s"${ev.isNull} = true;" else ""
+        // Check the bounds on the index itself, not on its narrowed int value, as a BIGINT index
+        // outside the INT range would otherwise wrap around into a valid position.
         s"""
           final int $index = (int) $eval2;
-          if ($index >= $eval1.numElements() || $index < 0) {
+          if ($eval2 >= $eval1.numElements() || $eval2 < 0) {
             $outOfBound
           } $nullCheck else {
             ${ev.value} = ${CodeGenerator.getValue(eval1, dataType, index)};
@@ -474,12 +481,16 @@ trait GetArrayItemUtil {
       nullability: (Seq[Expression], Int) => Boolean): Boolean = {
     val arrayElementNullable = child.dataType.asInstanceOf[ArrayType].containsNull
     if (ordinal.foldable && !ordinal.nullable) {
-      val intOrdinal = ordinal.eval().asInstanceOf[Number].intValue()
+      val longOrdinal = ordinal.eval().asInstanceOf[Number].longValue()
+      // A BIGINT ordinal outside the INT range is out of bounds for any array, so the result is
+      // NULL, or an error with `failOnError`. Narrowing it would wrap it into a valid position.
+      def elementsNullability(elements: Seq[Expression]): Boolean =
+        if (longOrdinal.isValidInt) nullability(elements, longOrdinal.toInt) else !failOnError
       child match {
         case CreateArray(ar, _) =>
-          nullability(ar, intOrdinal)
+          elementsNullability(ar)
         case GetArrayStructFields(CreateArray(elements, _), field, _, _, _) =>
-          nullability(elements, intOrdinal) || field.nullable
+          elementsNullability(elements) || field.nullable
         case _ =>
           true
       }
