@@ -128,6 +128,12 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
     if (taskContext != null) {
       taskContext.killTaskIfInterrupted();
     }
+    // The file is closed after the last record, by close(), or by the task completion listener
+    // when the task ends. A thread that the task does not wait for can still call this after
+    // that, so it fails here instead of reading the closed stream.
+    if (streamCloser.isClosed()) {
+      throw new IOException("The spill reader is closed.");
+    }
     recordLength = din.readInt();
     keyPrefix = din.readLong();
     if (recordLength > arr.length) {
@@ -188,15 +194,19 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
 
   /** Closes the file stream of a reader at most once. */
   private static final class StreamCloser {
-    private InputStream in;
+    // Volatile, so that a thread that still reads sees a close by the task completion listener.
+    private volatile InputStream in;
+
+    boolean isClosed() {
+      return in == null;
+    }
 
     void close() throws IOException {
-      if (in != null) {
-        try {
-          in.close();
-        } finally {
-          in = null;
-        }
+      // The holder is marked closed before the stream closes, so a reading thread stops early.
+      final InputStream stream = in;
+      if (stream != null) {
+        in = null;
+        stream.close();
       }
     }
   }

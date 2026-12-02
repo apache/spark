@@ -934,14 +934,15 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
   }
 
   /**
-   * Reads a spill file, but opens its reader only when the reader is first used. Each reader
-   * allocates its read buffers when it is created, so a {@link ChainedIterator} over many spill
-   * files would otherwise hold the buffers of all of them at the same time.
+   * A spill file of a {@link ChainedIterator} that is not opened yet. The chain opens it when the
+   * iteration reaches it and then reads the records from the opened reader, so the chain reads
+   * records only from opened spill readers and the in-memory iterator. Each reader allocates its
+   * read buffers when it is created, so opening every spill file at once would hold the buffers of
+   * all of them at the same time.
    */
   private static final class LazySpillReader extends UnsafeSorterIterator implements Closeable {
     private final UnsafeSorterSpillWriter spillWriter;
     private final SerializerManager serializerManager;
-    private UnsafeSorterSpillReader reader = null;
     private boolean closed = false;
 
     LazySpillReader(UnsafeSorterSpillWriter spillWriter, SerializerManager serializerManager) {
@@ -949,14 +950,20 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       this.serializerManager = serializerManager;
     }
 
-    private UnsafeSorterSpillReader reader() {
-      if (reader == null) {
-        try {
-          reader = spillWriter.getReader(serializerManager);
-        } catch (IOException e) {
-          // hasNext() cannot declare the IOException.
-          Platform.throwException(e);
-        }
+    /**
+     * Opens the spill file. A closed chain never opens a file, so this fails once the chain
+     * closed this part.
+     */
+    UnsafeSorterSpillReader open() {
+      if (closed) {
+        throw new IllegalStateException("The spill reader is closed.");
+      }
+      UnsafeSorterSpillReader reader = null;
+      try {
+        reader = spillWriter.getReader(serializerManager);
+      } catch (IOException e) {
+        // hasNext() cannot declare the IOException.
+        Platform.throwException(e);
       }
       return reader;
     }
@@ -966,6 +973,8 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       return spillWriter.recordsSpilled();
     }
 
+    // The chain reads records only from the reader that open() returns.
+
     @Override
     public long getCurrentPageNumber() {
       throw new UnsupportedOperationException();
@@ -973,32 +982,37 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     @Override
     public boolean hasNext() {
-      return !closed && reader().hasNext();
+      throw new UnsupportedOperationException();
     }
 
     @Override
-    public void loadNext() throws IOException {
-      reader().loadNext();
+    public void loadNext() {
+      throw new UnsupportedOperationException();
     }
 
     @Override
-    public Object getBaseObject() { return reader.getBaseObject(); }
+    public Object getBaseObject() {
+      throw new UnsupportedOperationException();
+    }
 
     @Override
-    public long getBaseOffset() { return reader.getBaseOffset(); }
+    public long getBaseOffset() {
+      throw new UnsupportedOperationException();
+    }
 
     @Override
-    public int getRecordLength() { return reader.getRecordLength(); }
+    public int getRecordLength() {
+      throw new UnsupportedOperationException();
+    }
 
     @Override
-    public long getKeyPrefix() { return reader.getKeyPrefix(); }
+    public long getKeyPrefix() {
+      throw new UnsupportedOperationException();
+    }
 
     @Override
-    public void close() throws IOException {
+    public void close() {
       closed = true;
-      if (reader != null) {
-        reader.close();
-      }
     }
   }
 
@@ -1018,7 +1032,12 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
         this.numRecords += iter.getNumRecords();
       }
       this.iterators = iterators;
-      this.current = iterators.remove();
+      this.current = opened(iterators.remove());
+    }
+
+    /** Returns the part, or the opened reader when the part is a spill file not opened yet. */
+    private static UnsafeSorterIterator opened(UnsafeSorterIterator part) {
+      return part instanceof LazySpillReader lazy ? lazy.open() : part;
     }
 
     @Override
@@ -1047,7 +1066,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       while (!current.hasNext() && !iterators.isEmpty()) {
         // Close an exhausted spill reader before the next one opens its file.
         closeIfPossible(current);
-        current = iterators.remove();
+        current = opened(iterators.remove());
       }
     }
 
