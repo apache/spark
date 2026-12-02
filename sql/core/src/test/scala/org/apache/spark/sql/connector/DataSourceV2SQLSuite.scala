@@ -4649,15 +4649,18 @@ class DataSourceV2SQLSuiteV1Filter
         })
         val countedCutoff = "cutoff AS MATERIALIZED (SELECT CASE WHEN " +
           s"countEvaluations(max(id)) > 0 THEN $ts2Literal END AS ts FROM $t1)"
-        Seq(
-          s"WITH $countedCutoff SELECT * FROM t $asOfCutoff" -> 1,
-          (s"WITH $countedCutoff SELECT tt.id FROM t $asOfCutoff AS tt, cutoff AS c1, " +
-            "cutoff AS c2 WHERE c1.ts = c2.ts") -> 2
-        ).foreach { case (query, evaluations) =>
-          countAcc.setValue(0)
-          // Run the query only once, as each run evaluates the CTE again.
-          QueryTest.checkAnswer(sql(query), rowsAsOfTs2, checkToRDD = false)
-          assert(countAcc.value == evaluations)
+        // The references of the rest of the query share one evaluation by reusing its exchange.
+        withSQLConf(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+          Seq(
+            s"WITH $countedCutoff SELECT * FROM t $asOfCutoff" -> 1,
+            (s"WITH $countedCutoff SELECT tt.id FROM t $asOfCutoff AS tt, cutoff AS c1, " +
+              "cutoff AS c2 WHERE c1.ts = c2.ts") -> 2
+          ).foreach { case (query, evaluations) =>
+            countAcc.setValue(0)
+            // Run the query only once, as each run evaluates the CTE again.
+            QueryTest.checkAnswer(sql(query), rowsAsOfTs2, checkToRDD = false)
+            assert(countAcc.value == evaluations)
+          }
         }
       }
       checkAnswer(
