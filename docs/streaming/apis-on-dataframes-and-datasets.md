@@ -992,7 +992,8 @@ orders = spark.readStream. ...
 orders.join(customers, orders.customerId == customers.id)
 
 # A table that also supports batch reads needs the hint on its side of the join.
-orders.join(customers.hint("external_lookup"), orders.customerId == customers.id, "left_outer")
+hinted = customers.hint("external_lookup")
+orders.join(hinted, orders.customerId == hinted.id, "left_outer")
 {% endhighlight %}
 
 </div>
@@ -1070,8 +1071,7 @@ supports batch reads uses an ordinary join.
   the column type in the same way as Spark:
   - `=` and `<=>`: integral types, `BOOLEAN`, `DECIMAL`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`,
     `BINARY`, and `STRING` or `VARCHAR` with a collation that compares bytes, such as the default
-    `UTF8_BINARY`. `VARCHAR` is not used when
-    `spark.sql.charVarchar.standardSemantics.enabled` is true.
+    `UTF8_BINARY`.
   - `<`, `<=`, `>` and `>=`: integral types, `DECIMAL`, `DATE`, `TIMESTAMP` and `TIMESTAMP_NTZ`.
     The stream-side expression must not be able to fail. For example, a numeric widening cast,
     such as `INT` to `BIGINT`, or a `try_cast` is allowed. A cast of a `DATE` or `TIMESTAMP_NTZ`
@@ -1081,11 +1081,9 @@ supports batch reads uses an ordinary join.
 
   Other types, such as `FLOAT`, `DOUBLE`, `CHAR` and strings with other collations, are never used
   to look up rows. A join fails when neither its condition nor a comparison with a constant on the
-  lookup side gives Spark a comparison that it can use. It fails with
-  `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.MISSING_JOIN_CONDITION` when it has no condition, as for a
-  cross join without a `WHERE` clause, and with
-  `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NO_LOOKUP_CANDIDATE` otherwise. A join whose data source uses
-  none of the comparisons fails with `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NO_LOOKUP_PREDICATE`.
+  lookup side gives Spark a comparison that it can use, or when its data source uses none of them.
+  The query then fails with an `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED` error that says what is
+  missing.
 - **The lookup side.** The lookup side can be the table itself, or reach it through aliases,
   temporary views, views, `WITH` clauses, and projections and filters. Spark pushes a filter on
   lookup columns, such as `c.tier >= 2`, to the data source, as for any other join. The lookup side
@@ -1106,8 +1104,8 @@ the query starts, and stops the query before it processes any data. You see the 
   versions of the data.
 - **Retries can see new values.** A retried or speculative task sends its requests again, and can
   get different rows. For example, Spark recomputes the join when it loses the output of a shuffle
-  that follows the join. When the new output differs, Spark reruns the stages that read that
-  shuffle, or fails the query.
+  that follows the join. When the new output differs, Spark by default reruns the stages that read
+  that shuffle, or fails the query.
 - **A failure is never a miss.** When the data source fails a request, the task fails. Spark never
   treats a failed request as a key without matches.
 - **Spark checks the returned rows.** Spark evaluates the join condition, and the filters that it
@@ -1141,7 +1139,8 @@ overrides the matching configuration for that join:
 <div data-lang="python"  markdown="1">
 
 {% highlight python %}
-orders.join(customers.hint("external_lookup", "cache_ttl=30s"), orders.customerId == customers.id)
+hinted = customers.hint("external_lookup", "cache_ttl=30s")
+orders.join(hinted, orders.customerId == hinted.id)
 {% endhighlight %}
 
 </div>
@@ -1187,8 +1186,7 @@ FROM orders o JOIN customers c ON o.customerId = c.id
   <td><code>spark.sql.join.externalLookup.cache.maxBytes</code></td>
   <td><code>cache_max_bytes</code></td>
   <td><code>16m</code></td>
-  <td>The maximum size of one cache, that is, of one input partition of a task. A key whose
-  result takes more than a sixteenth of it is not cached.</td>
+  <td>The maximum size of one cache, that is, of one input partition of a task.</td>
 </tr>
 <tr>
   <td><code>spark.sql.join.externalLookup.cache.ttl</code></td>
@@ -1219,12 +1217,13 @@ nothing.
 ###### External Lookup Joins in Real-time Mode
 
 External lookup joins also run in [Real-time Mode](real-time-mode.html). A real-time batch runs
-until its duration ends, not until its input ends. So by default each request holds one stream
-row, and Spark sends it as soon as it reads the row. Keys that repeat are served from the cache.
-To send fewer requests, raise `spark.sql.join.externalLookup.realTimeMode.maxBatchRows`. A row
-then waits until its request is full, until the key of a range lookup changes, or until the batch
-ends, even when its key is cached. The cache lives for one batch. As in a micro-batch,
-`current_timestamp()` is fixed for the batch.
+until its duration ends, not until its input ends. So by default each request holds one stream row,
+and Spark sends it as soon as it reads the row. Keys that repeat are served from the cache, except
+in a range lookup, which caches nothing. To send fewer requests, raise
+`spark.sql.join.externalLookup.realTimeMode.maxBatchRows`. A row then waits until its request
+reaches that number of rows or `spark.sql.join.externalLookup.maxBatchBytes`, until the key of a
+range lookup changes, or until the batch ends, even when its key is cached. The cache lives for one
+batch. As in a micro-batch, `current_timestamp()` is fixed for the batch.
 
 ###### Data Sources that Serve Lookups
 
@@ -1570,6 +1569,10 @@ regarding watermark delays and whether data will be dropped or not.
 </table>
 
 Additional details on supported joins:
+
+- This table covers ordinary joins. [External lookup joins](#external-lookup-joins) follow their own
+  rules: they support inner, left outer, left semi and left anti joins with the stream on the left,
+  and a table that supports only lookups cannot be on the left side of a join.
 
 - Joins can be cascaded, that is, you can do `df1.join(df2, ...).join(df3, ...).join(df4, ....)`.
 
