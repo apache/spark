@@ -252,6 +252,22 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("a filter on a normalized partition column prunes partitions under both flags") {
+    withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(flag) {
+          withTable("pp") {
+            sql("CREATE TABLE pp (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c)")
+            sql("INSERT INTO pp VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            val df = sql("SELECT v FROM pp WHERE c = 'a'")
+            checkAnswer(df, Row(1))
+            assert(scanOf(df).selectedPartitions.totalNumberOfFiles == 1, flag)
+          }
+        }
+      }
+    }
+  }
+
   test("a scan without CHAR or VARCHAR columns is not normalized") {
     withSQLConf(scanOn) {
       withTempDir { dir =>

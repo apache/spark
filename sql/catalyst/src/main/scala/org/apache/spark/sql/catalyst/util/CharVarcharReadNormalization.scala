@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
 
@@ -79,9 +79,9 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * A scan is meant to derive it from its output attributes and to apply it to the rows or the
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
- * without a normalization projection above it. No scan uses it yet: until the scan-side changes
- * of SPARK-62517 land, starting with FileSourceScanExec in SPARK-62526, ApplyCharTypePadding
- * still normalizes CHAR and VARCHAR values in a projection above the relation. The descriptor
+ * without a normalization projection above it. FileSourceScanExec uses it (SPARK-62526); the
+ * other scans, and file scans under a command, still normalize in a projection above the relation,
+ * see ApplyCharTypePadding. The descriptor
  * holds no attributes, so it does not depend on the attribute IDs of the scan. It is only valid
  * for the output it was derived from, which a scan passes where the layout of its rows matters.
  *
@@ -196,6 +196,33 @@ private[sql] object CharVarcharReadNormalization {
       output: Seq[Attribute]): Seq[Attribute] = {
     mode.flatMap(fromOutput(_, output)).map(_.columns.map(column => output(column.ordinal)))
       .getOrElse(Nil)
+  }
+
+  /**
+   * Replaces each normalized column in `filter` by its normalized value, the value the scan
+   * returns. Partition pruning uses it, since the reader sees only the raw partition values.
+   */
+  def normalizeRefs(
+      filter: Expression,
+      mode: Option[CharVarcharReadMode],
+      output: Seq[Attribute]): Expression = {
+    val exprs: Map[ExprId, Expression] = (for {
+      m <- mode.toSeq
+      n <- fromOutput(m, output).toSeq
+      column <- n.columns
+    } yield {
+      val attr = output(column.ordinal)
+      attr.exprId -> CharVarcharUtils.addPaddingForScan(attr, column.rawType, m,
+        CharVarcharUtils.hasCharVarchar(attr.dataType))
+    }).toMap
+    if (exprs.isEmpty) {
+      filter
+    } else {
+      // transformUp: the replacement refers to the same attribute, so it must not be revisited.
+      filter.transformUp {
+        case a: Attribute if exprs.contains(a.exprId) => exprs(a.exprId)
+      }
+    }
   }
 
   // The padding applies to CHAR only, and the checks to CHAR and VARCHAR, wherever they are nested

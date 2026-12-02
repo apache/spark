@@ -215,10 +215,21 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
           fsRelation.partitionSchema, fsRelation.sparkSession.sessionState.analyzer.resolver)
       val partitionSet = AttributeSet(partitionColumns)
 
+      // A filter on a normalized column prunes partitions through its normalized value, as it did
+      // above the padding projection. A subquery filter on one stays above the scan.
       // this partitionKeyFilters should be the same with the ones being executed in
       // PruneFileSourcePartitions
+      val partitionFilters = filters.filter(_.deterministic).flatMap { f =>
+        if (!f.references.exists(normalizedOutput.contains)) {
+          Seq(f)
+        } else if (SubqueryExpression.hasSubquery(f)) {
+          Nil
+        } else {
+          Seq(CharVarcharReadNormalization.normalizeRefs(f, l.charVarcharReadMode, l.output))
+        }
+      }
       val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(partitionColumns,
-        normalizedFilters)
+        DataSourceStrategy.normalizeExprs(partitionFilters, l.output))
 
       val bucketSpec: Option[BucketSpec] = fsRelation.bucketSpec
       val bucketSet = if (shouldPruneBuckets(bucketSpec)) {

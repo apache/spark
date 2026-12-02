@@ -62,17 +62,24 @@ private[sql] object PruneFileSourcePartitions extends Rule[LogicalPlan] {
           _)
         )
         if filters.nonEmpty && fsRelation.partitionSchema.nonEmpty =>
-      // Like FileSourceStrategy, keep a filter on a normalized column out of partition pruning.
+      // Like FileSourceStrategy, a filter on a normalized column prunes through its normalized
+      // value, and a subquery filter on one is left out.
       val normalizedOutput = AttributeSet(
         CharVarcharReadNormalization.normalizedAttributes(
           logicalRelation.charVarcharReadMode, logicalRelation.output))
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
         filters.filter { f =>
           f.deterministic &&
-            !f.references.exists(normalizedOutput.contains) &&
             !SubqueryExpression.hasSubquery(f) &&
             // Python UDFs might exist because this rule is applied before ``ExtractPythonUDFs``.
             !f.exists(_.isInstanceOf[PythonUDF])
+        }.map { f =>
+          if (f.references.exists(normalizedOutput.contains)) {
+            CharVarcharReadNormalization.normalizeRefs(
+              f, logicalRelation.charVarcharReadMode, logicalRelation.output)
+          } else {
+            f
+          }
         },
         logicalRelation.output)
       val (partitionKeyFilters, _) = DataSourceUtils
