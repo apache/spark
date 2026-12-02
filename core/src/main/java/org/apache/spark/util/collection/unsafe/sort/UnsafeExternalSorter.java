@@ -882,6 +882,12 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
    * The spill files after the first one it reads are opened only when the iteration reaches
    * them, so the iterator holds one open spill reader at a time.
    *
+   * TODO: An iterator that its consumer stops reading before its end and drops without calling
+   * close() keeps the spill file it has open, with that file's read buffers, until the task
+   * completion listener closes it when the task ends. Closing such iterators in the consumers
+   * that drop them part way, such as the window frames and the sort-merge left semi, left anti
+   * and existence joins, is left to a follow-up.
+   *
    * TODO: support forced spilling
    */
   public UnsafeSorterIterator getIterator(int startIndex) throws IOException {
@@ -904,7 +910,12 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
             moveOver(iter, startIndex - i);
             queue.add(iter);
           } else {
-            // A later spill file is read from its first record.
+            // A later spill file is read from its first record. It opens, and starts its
+            // read-ahead, only when the iteration reaches it, so with spill read-ahead on, the
+            // iteration waits for its first buffer at that point, and full reads over many small
+            // spill files can be slower than when every file was opened up front. Opening the
+            // next file one file ahead would hide that wait, but each iterator would then hold
+            // two open spill readers, each with its read-ahead thread and buffers.
             queue.add(new LazySpillReader(spillWriter, serializerManager));
           }
         }
