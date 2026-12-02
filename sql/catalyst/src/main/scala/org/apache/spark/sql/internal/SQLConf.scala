@@ -8863,7 +8863,9 @@ object SQLConf {
       .internal()
       .doc("When true, a file source scan normalizes the CHAR and VARCHAR values it returns, " +
         "instead of a projection above the scan. The read-side CHAR padding or checks apply " +
-        "as they do with the projection.")
+        "as they do with the projection, with one difference: the scan checks every value it " +
+        "reads, so under standard CHAR/VARCHAR semantics an overlong value fails the query " +
+        "even if a filter on another column would have discarded its row.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

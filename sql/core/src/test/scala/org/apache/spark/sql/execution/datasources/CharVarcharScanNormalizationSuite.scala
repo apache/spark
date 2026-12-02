@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import java.io.File
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.execution.FileSourceScanExec
@@ -364,6 +365,28 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
           new File(path).listFiles().filter(_.getName.endsWith(".parquet")).foreach(_.delete())
           sql("INSERT INTO t2 SELECT c FROM t")
           checkAnswer(sql("SELECT c FROM t2"), expected.toSeq)
+        }
+      }
+    }
+  }
+
+  test("standard semantics: the scan checks every value it reads, even if a filter discards it") {
+    // With the projection, the optimizer pushes a filter on another column below the check, so
+    // only the rows that it keeps are checked. The scan checks every row that it reads.
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        Seq((1, "ab"), (2, "abcdefgh")).toDF("id", "c").coalesce(1).write.parquet(path)
+        withTable("s") {
+          sql(s"CREATE TABLE s (id INT, c CHAR(3)) USING parquet LOCATION '$path'")
+          val query = "SELECT c FROM s WHERE id = 1"
+          withSQLConf(scanOff) {
+            checkAnswer(sql(query), Row("ab "))
+          }
+          withSQLConf(scanOn) {
+            val e = intercept[SparkRuntimeException](sql(query).collect())
+            assert(e.getCondition === "EXCEED_LIMIT_LENGTH")
+          }
         }
       }
     }

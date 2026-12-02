@@ -76,10 +76,10 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       // A query without commands reads its file sources through the scan, which normalizes the
       // values it returns. A write command keeps the projection, as its write and DML rules expect
       // relations without raw types. CACHE and UNCACHE TABLE read like a query, so that their
-      // cache entries match the scans of the queries. The source query of an INSERT reads like a
-      // query too, so a query that a command reads is scanned the same way; the target of the
-      // INSERT keeps the projection. Otherwise a command that reads a cached table would not hit
-      // the cache entry, which the scan of the query created.
+      // cache entries match the scans of the queries. The source query of a V1 INSERT or CTAS
+      // reads like a query too, so that a command that reads a cached table hits the cache entry
+      // that the scan of the query created. The target of the write is not a relation of that
+      // query, so it is not padded here.
       val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
       val newPlan = plan match {
         case c: InsertIntoHadoopFsRelationCommand if flagOn && !hasWriteCommand(c.query) =>
