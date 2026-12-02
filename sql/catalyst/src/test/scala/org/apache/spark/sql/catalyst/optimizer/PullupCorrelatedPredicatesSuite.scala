@@ -475,24 +475,44 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     assert(countBugResult(Distinct(lowerMax.select(coalesce($"s", Literal(2.0)).as("t"))),
       Seq(sum($"t"))) == Some("2.0"))
     assert(countBugResult(Distinct(lowerMax), grouping = Seq($"s")) == Some("1"))
-    // An aggregate, also a DISTINCT, outputs its float/double grouping keys normalized, as
-    // execution does: -0.0 as 0.0, also as a FLOAT, in a struct or in an array, while its
-    // functions read the values as they are.
+    // Execution outputs a float or double grouping key normalized, -0.0 as 0.0, or not where
+    // optimization turns it into a constant first, so such a key is not known, also as a FLOAT,
+    // in a struct or in an array, through a GROUP BY or a DISTINCT: a top that reads it keeps the
+    // handling of before, and COUNT(*) gets its result. 0.0 and NaN are the same either way.
     Seq[Expression => Expression](identity, e => CreateStruct(Seq(e)), e => CreateArray(Seq(e)),
         e => Cast(e, FloatType)).foreach { wrap =>
       val negZero = lowerMax.select(wrap(coalesce($"s", Literal(-0.0))).as("t"))
       val zero = lowerMax.select(wrap(coalesce($"s", Literal(0.0))).as("t"))
+      assert(countBugResult(negZero, Seq($"t"), Seq($"t")).isEmpty, negZero)
+      assert(countBugHandling(negZero, Seq($"t"), Seq($"t")) ==
+        asBefore(countBugHandling(negZero, Seq($"t"), Seq($"t"))), negZero)
       assert(countBugResult(zero, Seq($"t"), Seq($"t")).isDefined, zero)
-      assert(countBugResult(negZero, Seq($"t"), Seq($"t")) ==
-        countBugResult(zero, Seq($"t"), Seq($"t")), negZero)
-      assert(countBugResult(negZero, Seq(count($"t")), Seq($"t")) == Some("1"), negZero)
+      assert(countBugResult(negZero, Seq(count(Literal(1))), Seq($"t")) == Some("1"), negZero)
+      assert(countBugResult(Distinct(negZero), Seq(first($"t"))).isEmpty, negZero)
+      assert(countBugResult(Distinct(negZero)) == Some("1"), negZero)
       assert(countBugResult(Distinct(zero), Seq(first($"t"))).isDefined, zero)
-      assert(countBugResult(Distinct(negZero), Seq(first($"t"))) ==
-        countBugResult(Distinct(zero), Seq(first($"t"))), negZero)
     }
     val negZeroKey = lowerMax.select(coalesce($"s", Literal(-0.0)).as("t"))
-    assert(countBugResult(negZeroKey, Seq($"t"), Seq($"t")) == Some("0.0"))
+    assert(countBugResult(negZeroKey.groupBy($"t")($"t"), Seq(first($"t"))).isEmpty)
+    // Also where the key is a constant before decorrelation, as for SELECT DISTINCT -0.0D k.
+    assert(countBugResult(Distinct(lowerMax.select(Literal(-0.0).as("t"))), Seq(first($"t")))
+      .isEmpty)
+    val nanKey = lowerMax.select(coalesce($"s", Literal(Double.NaN)).as("t"))
+    assert(countBugResult(nanKey, Seq($"t"), Seq($"t")) == Some("NaN"))
+    // The aggregate functions read the values as they are, and a literal key is output as it is,
+    // as in execution, which removes it from the grouping expressions.
     assert(countBugResult(negZeroKey, Seq(max($"t")), Seq($"t")) == Some("-0.0"))
+    assert(countBugResult(negZeroKey, Seq(max($"t")), Seq(Literal(0.0))) == Some("-0.0"))
+    assert(countBugResult(negZeroKey, Seq(Cast(Literal(-0.0), StringType)),
+      Seq(Literal(-0.0))) == Some("-0.0"))
+    // With a grouped-agg pandas UDF, which can make execution output the keys as they are, too.
+    val pandasUdaf = PythonUDAF("udaf", null, LongType, Seq($"t"), udfDeterministic = true)
+      .toAggregateExpression()
+    assert(countBugResult(negZeroKey.groupBy($"t")($"t", pandasUdaf.as("u")),
+      Seq(first($"t"))).isEmpty)
+    val zeroKey = lowerMax.select(coalesce($"s", Literal(0.0)).as("t"))
+    assert(countBugResult(zeroKey.groupBy($"t")($"t", pandasUdaf.as("u")), Seq(first($"t"))) ==
+      Some("0.0"))
     // A key with a map is not taken: execution outputs its entries sorted. A set operation, such
     // as DISTINCT, does not take a map.
     val mapKey = lowerMax.select(CreateMap(Seq(Literal(2), coalesce($"s", Literal(0.0)),
@@ -501,19 +521,6 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     assert(countBugResult(mapKey.groupBy($"t")($"t"), Seq(count(Literal(1)))).isEmpty)
     assert(countBugHandling(mapKey, Seq(count(Literal(1))), Seq($"t")) ==
       asBefore(countBugHandling(mapKey, Seq(count(Literal(1))), Seq($"t"))))
-    val nanKey = lowerMax.select(coalesce($"s", Literal(Double.NaN)).as("t"))
-    assert(countBugResult(nanKey, Seq($"t"), Seq($"t")) == Some("NaN"))
-    assert(countBugResult(negZeroKey.groupBy($"t")($"t"), Seq(first($"t"))) == Some("0.0"))
-    // With a grouped-agg pandas UDF, whether the keys are output normalized can still change, so
-    // a float/double key is not taken.
-    val pandasUdaf = PythonUDAF("udaf", null, LongType, Seq($"t"), udfDeterministic = true)
-      .toAggregateExpression()
-    assert(countBugResult(negZeroKey.groupBy($"t")($"t", pandasUdaf.as("u")),
-      Seq(first($"t"))).isEmpty)
-    // A key of another type still is.
-    val intKey = lowerMax.select(Cast(coalesce($"s", Literal(1.0)), IntegerType).as("t"))
-    assert(countBugResult(intKey.groupBy($"t")($"t", pandasUdaf.as("u")), Seq(first($"t"))) ==
-      Some("1"))
     // A grouped aggregate below returns no row on empty input, so the MAX over it is NULL, not
     // the MAX over a row with its COUNT of 0.
     val groupedBelow = testRelation2.where($"a" === $"c").groupBy($"d")(count(Literal(1)).as("n"))
@@ -523,10 +530,11 @@ class PullupCorrelatedPredicatesSuite extends PlanTest {
     val distinctOverGrouped = Distinct(testRelation2.where($"a" === $"c").groupBy($"d")(
       count(Literal(1)).as("n"))).groupBy()(max($"n").as("s"))
     assert(countBugResult(distinctOverGrouped, Seq(count($"s"))) == Some("0"))
-    // Also without columns.
+    // A DISTINCT without columns is not taken: execution runs it as an aggregate without
+    // grouping expressions, which returns a row also over no rows.
     val emptyDistinctOverGrouped = Distinct(testRelation2.where($"a" === $"c").groupBy($"d")(
       count(Literal(1)).as("n")).select()).groupBy()(max(Literal(1)).as("s"))
-    assert(countBugResult(emptyDistinctOverGrouped, Seq(count($"s"))) == Some("0"))
+    assert(countBugResult(emptyDistinctOverGrouped, Seq(count($"s"))).isEmpty)
     assert(countBugHandling(lowerMax, grouping = Seq($"s")) == inConstructLeftJoins)
     assert(countBugResult(lowerMax, grouping = Seq($"s")) == Some("1"))
     // A NULL result of a grouped top aggregate is not used: the handling without it gives NULL

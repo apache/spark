@@ -22,6 +22,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.ScalarSubquery._
@@ -1068,6 +1069,18 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
   }
 
   /**
+   * Whether the normalization of floating-point values (NormalizeFloatingNumbers) keeps the value
+   * of the literal `key` as it is, compared in binary, since -0.0 and 0.0 are equal as values.
+   */
+  private def normalizationKeeps(key: Expression): Boolean = {
+    // Not with tryEvalExpr: the normalization of an array is a higher-order function, which is
+    // not foldable.
+    val normalized = NormalizeFloatingNumbers.normalize(key).eval()
+    val toUnsafe = UnsafeProjection.create(Array(key.dataType))
+    toUnsafe(InternalRow(key.eval())).copy() == toUnsafe(InternalRow(normalized))
+  }
+
+  /**
    * Returns an expression that computes `ae` over the single input row `row` (the values of the
    * attributes of the input, by expression ID), or None if it cannot. For a
    * [[DeclarativeAggregate]], the expression applies its update expressions once to its initial
@@ -1147,9 +1160,9 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
    * grouping expressions returns one row on empty input, of the results of its
    * aggregate functions over no rows (see evalAggregateFunctionOnEmptyInput), and an Aggregate
    * over that one row returns one row of its functions over it (see evalAggregateOnOneRow); a
-   * function that cannot be computed gives a NonLiteralValue. As in execution, an Aggregate
-   * outputs its float and double grouping keys normalized, e.g. -0.0 as 0.0, and a grouping key
-   * with a map, whose entries execution outputs sorted, is not taken. An outer reference in the
+   * function that cannot be computed gives a NonLiteralValue, and so does a float or double
+   * grouping key that execution can output normalized or not, e.g. -0.0; a grouping key with a
+   * map, whose entries execution outputs sorted, is not taken. An outer reference in the
    * chain does not change which rows it returns; a value or grouping key that depends on one is
    * not a literal, and is not taken (see below), and a value that is not a literal is passed to
    * the level above as a NonLiteralValue, so that the work stays linear in the size of the chain.
@@ -1165,9 +1178,10 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
       row.map { case (id, e) => id -> literalOrPlaceholder(e) }
     def rowsOf(lp: LogicalPlan): Option[Option[Map[ExprId, Expression]]] = lp match {
       case SubqueryAlias(_, child) => rowsOf(child)
-      // Without columns it returns the row of its child, if any, as it is. Otherwise as the
-      // Aggregate that ReplaceDistinctWithAggregate turns it into later.
-      case Distinct(child) if child.output.isEmpty => rowsOf(child)
+      // As the Aggregate that ReplaceDistinctWithAggregate turns it into later. Without columns,
+      // that one has no grouping expressions and returns a row also over no rows, unlike the
+      // DISTINCT, so it is not taken.
+      case Distinct(child) if child.output.isEmpty => None
       case Distinct(child) => rowsOf(Aggregate(child.output, child.output, child))
       case Project(projectList, child) =>
         rowsOf(child).map(_.map(row => placeholders(projectList.map(ne =>
@@ -1182,19 +1196,16 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
           // is not taken.
           case Some(row) if !a.groupingExpressions.forall(g =>
               bindingExpr(g, row).isInstanceOf[Literal]) => None
-          // The Aggregate outputs its float/double grouping keys normalized, e.g. -0.0 as 0.0,
-          // as execution does (see NormalizeFloatingNumbers.normalizedKeys), and its aggregate
-          // functions read the values of the row as they are. With a grouped-agg pandas UDF,
-          // whether it outputs them normalized can still change (see mayChangeKeyForm), so then
-          // such a key is not taken.
-          case Some(_) if NormalizeFloatingNumbers.mayChangeKeyForm(a) && a.groupingExpressions
-              .exists(g => NormalizeFloatingNumbers.needNormalize(g.dataType)) => None
           // Nor is a key with a map, whose entries execution outputs sorted (see
           // InsertMapSortInAggregate).
           case Some(_) if a.groupingExpressions.exists(InsertMapSortExpression
               .mapTypeExistsRecursively) => None
           case Some(row) =>
-            val normalizedKeys = NormalizeFloatingNumbers.normalizedKeys(a)
+            // The float and double grouping keys, also of an Aggregate whose functions are all
+            // grouped-agg pandas UDFs, which does not output them normalized, but which column
+            // pruning can still turn into one that does (see NormalizeFloatingNumbers).
+            val floatKeys = a.groupingExpressions.map(trimAliases)
+              .filter(k => NormalizeFloatingNumbers.needNormalize(k.dataType))
             // The Aggregate returns one row over the row, so a function that cannot be computed
             // over it, e.g. PERCENTILE or a user-defined one, gives a NonLiteralValue, as over no
             // rows: a result above that needs its value is not taken, and one that does not, such
@@ -1207,15 +1218,15 @@ object RewriteCorrelatedScalarSubquery extends Rule[LogicalPlan] with AliasHelpe
                 }.toMap
               val bound = ne.transformDown {
                 case ae: AggregateExpression => values(ae)
-                case k if normalizedKeys.exists(_.semanticEquals(k)) =>
-                  // A literal, see above. Not with tryEvalExpr: the normalization of an array is
-                  // a higher-order function, which is not foldable.
-                  val key = bindingExpr(k, row)
-                  try {
-                    Literal.create(NormalizeFloatingNumbers.normalize(key).eval(), key.dataType)
-                  } catch {
-                    case NonFatal(_) => NonLiteralValue(key.dataType, key.nullable)
-                  }
+                // Execution outputs a float or double grouping key normalized, e.g. -0.0 as 0.0
+                // (see NormalizeFloatingNumbers.normalizedKeys), or as it is, e.g. where
+                // optimization turns it into a constant first through FoldablePropagation. So a
+                // key that normalization changes is not known here, and one that it does not
+                // change is the same either way. A literal key is output as it is, and the
+                // aggregate functions read the values as they are.
+                case k if !k.foldable && floatKeys.exists(_.semanticEquals(k)) =>
+                  val key = bindingExpr(k, row) // A literal, see above.
+                  if (normalizationKeeps(key)) key else NonLiteralValue(key.dataType, key.nullable)
                 case a: AttributeReference if row.contains(a.exprId) => row(a.exprId)
               }
               (ne.exprId, tryEvalExpr(bound))

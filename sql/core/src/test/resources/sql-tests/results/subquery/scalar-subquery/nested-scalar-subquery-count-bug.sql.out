@@ -840,7 +840,40 @@ from t1 order by a1
 struct<a1:int,a:string>
 -- !query output
 0	-5.0
-1	0.0
+1	NULL
+
+
+-- !query
+select a1, ( select count(*) filter (where cast(k as string) = '0.0') from (select distinct
+  -0.0D k from (select max(b2) m from t2 where t1.a1 = t2.b1)) ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:bigint>
+-- !query output
+0	0
+1	0
+
+
+-- !query
+select a1, ( select cast(-0.0D as string) from (select max(b2) m from t2 where t1.a1 = t2.b1)
+  group by -0.0D ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:string>
+-- !query output
+0	-0.0
+1	-0.0
+
+
+-- !query
+select a1, ( select cast(max(m) as string) from (select coalesce(max(cast(b2 as double)), -0.0D) m
+  from t2 where t1.a1 = t2.b1) group by 0D ) a
+from t1 order by a1
+-- !query schema
+struct<a1:int,a:string>
+-- !query output
+0	3.0
+1	-0.0
 
 
 -- !query
