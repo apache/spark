@@ -399,30 +399,107 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  test("a normalizing scan is not offered storage filters") {
-    // Storage filters are the runtime bloom filters of a join, so the scan of the application
-    // side of a join gets one on its join key, as in ParquetStorageFilterSuite.
+  // Joins a big table, whose scan is the application side of a runtime bloom filter on `k`, with a
+  // small one, and runs `f` on it. `bigColumn` is the DDL of the column that the query reads from
+  // the big table, and `bigValue` the SQL expression of its values.
+  private def withBloomJoin(bigColumn: String, bigValue: String)(f: => Unit): Unit = {
     withTable("big", "small") {
-      sql("CREATE TABLE big (k INT, c CHAR(5)) USING parquet")
-      sql("INSERT INTO big SELECT id, CAST(id AS STRING) FROM range(600)")
+      sql(s"CREATE TABLE big (k INT, $bigColumn) USING parquet")
+      sql(s"INSERT INTO big SELECT id, $bigValue FROM range(600)")
       sql("CREATE TABLE small (k INT, v INT) USING parquet")
       sql("INSERT INTO small SELECT id, id FROM range(30)")
-      val query = "SELECT big.k, big.c FROM big JOIN small ON big.k = small.k WHERE small.v = 5"
       withSQLConf(
           SQLConf.PARQUET_STORAGE_FILTER_PUSHDOWN_ENABLED.key -> "true",
           SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1000",
           SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "200",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
           SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
-        def bigScan(df: DataFrame): FileSourceScanExec = df.queryExecution.sparkPlan
-          .collect { case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "big") => s }
-          .head
-        // Control: without the normalization the application-side scan gets the bloom.
-        withSQLConf(scanOff) {
-          assert(bigScan(sql(query)).storageFilters.nonEmpty)
-        }
-        withSQLConf(scanOn) {
-          assert(bigScan(sql(query)).storageFilters.isEmpty)
+        f
+      }
+    }
+  }
+
+  test("a normalizing scan of top-level CHAR and VARCHAR values keeps its storage filters") {
+    // Storage filters are the runtime bloom filters of a join, so the scan of the application
+    // side of a join gets one on its join key, as in ParquetStorageFilterSuite.
+    val query = "SELECT big.k, big.c FROM big JOIN small ON big.k = small.k WHERE small.v = 5"
+    withBloomJoin("c CHAR(5)", "CAST(id AS STRING)") {
+      // Control: without the normalization the application-side scan gets the bloom.
+      withSQLConf(scanOff) {
+        assert(withBloomJoinScan(query).storageFilters.nonEmpty)
+      }
+      // The scan returns batches and normalizes them, and the bloom filter still applies to the
+      // key, which the scan does not normalize.
+      withSQLConf(scanOn) {
+        val scan = withBloomJoinScan(query)
+        assert(scan.supportsColumnar)
+        assert(scan.storageFilters.nonEmpty)
+        checkAnswer(sql(query), withSQLConf(scanOff) { sql(query).collect().toSeq })
+      }
+    }
+  }
+
+  test("a normalizing scan of nested CHAR values returns rows and is not offered storage filters") {
+    val query = "SELECT big.k, big.s.c FROM big JOIN small ON big.k = small.k WHERE small.v = 5"
+    withBloomJoin("s STRUCT<c: CHAR(5)>", "named_struct('c', CAST(id AS STRING))") {
+      withSQLConf(scanOff) {
+        assert(withBloomJoinScan(query).storageFilters.nonEmpty)
+      }
+      withSQLConf(scanOn) {
+        val scan = withBloomJoinScan(query)
+        assert(!scan.supportsColumnar)
+        assert(scan.storageFilters.isEmpty)
+        checkAnswer(sql(query), withSQLConf(scanOff) { sql(query).collect().toSeq })
+      }
+    }
+  }
+
+  // The scan of the application side of the query of `withBloomJoin`.
+  private def withBloomJoinScan(query: String): FileSourceScanExec =
+    sql(query).queryExecution.sparkPlan
+      .collect { case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "big") => s }
+      .head
+
+  test("a batch scan normalizes CHAR and VARCHAR values as the projection does") {
+    for {
+      standardSemantics <- Seq("false", "true")
+      offHeap <- Seq("false", "true")
+    } {
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics,
+          SQLConf.COLUMN_VECTOR_OFFHEAP_ENABLED.key -> offHeap,
+          SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "4") {
+        withTempDir { dir =>
+          val path = new File(dir, "data").getAbsolutePath
+          // Nulls, empty and short values, and values with trailing spaces, over several batches.
+          val rows = (0 until 40).map { i =>
+            val c = i % 5 match {
+              case 0 => null
+              case 1 => ""
+              case 2 => "a"
+              case 3 => "abcd"
+              case _ => "ab  "
+            }
+            val v = i % 4 match {
+              case 0 => null
+              case 1 => "a"
+              case 2 => "abc  "
+              case _ => "ab"
+            }
+            (i, c, v)
+          }
+          rows.toDF("id", "c", "v").coalesce(1).write.parquet(path)
+          withTable("t") {
+            sql(s"CREATE TABLE t (id INT, c CHAR(4), v VARCHAR(3)) USING parquet LOCATION '$path'")
+            val query = "SELECT id, c, v FROM t ORDER BY id"
+            val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+            withSQLConf(scanOn) {
+              val df = sql(query)
+              val scan = scanOf(df)
+              assert(scan.supportsColumnar, s"standard=$standardSemantics offHeap=$offHeap")
+              assert(scan.normalization.isDefined, s"standard=$standardSemantics")
+              checkAnswer(df, expected)
+            }
+          }
         }
       }
     }

@@ -21,6 +21,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * The read-side normalization that a scan applies to the CHAR and VARCHAR values it returns.
@@ -145,6 +146,43 @@ private[sql] case class CharVarcharReadNormalization(
    */
   def rowProjection(input: Seq[Attribute]): UnsafeProjection = {
     UnsafeProjection.create(normalizedExprs(input))
+  }
+
+  /**
+   * Whether a scan can normalize its columnar batches as well as its rows. It can if each column
+   * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
+   * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
+   * the expressions of [[normalizedExprs]], so a scan of such a column returns rows.
+   */
+  def supportsColumnar: Boolean = columns.forall { column =>
+    column.rawType match {
+      case _: CharType | _: VarcharType => true
+      case _ => false
+    }
+  }
+
+  /**
+   * The normalization of the values of each column, as a function from the ordinal of the column
+   * to the function that normalizes one of its values, for the columns where [[supportsColumnar]]
+   * holds. A null value stays null. The functions are the ones that the expressions of
+   * [[normalizedExprs]] call on a top-level column, so the batch and the row paths agree.
+   */
+  def columnarFunctions: Seq[(Int, UTF8String => UTF8String)] = {
+    require(supportsColumnar, s"The columns to normalize are not top-level: $columns")
+    columns.map { column =>
+      val normalize: UTF8String => UTF8String = (column.rawType, mode) match {
+        case (c: CharType, CharVarcharReadMode.Padding) =>
+          value => CharVarcharCodegenUtils.readSidePadding(value, c.length)
+        case (c: CharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.charTypeReadSideCheck(value, c.length)
+        case (v: VarcharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.varcharTypeReadSideCheck(value, v.length)
+        case (rawType, _) =>
+          throw SparkException.internalError(
+            s"No read-side normalization of the type ${rawType.catalogString} under $mode")
+      }
+      column.ordinal -> ((value: UTF8String) => if (value == null) null else normalize(value))
+    }
   }
 }
 
