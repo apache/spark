@@ -1776,9 +1776,11 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       // Inserted in the America/Los_Angeles session, the test JVM zone, so H2 stores these.
       sql("INSERT INTO h2.test.ts_extract VALUES " +
         "(1, TIMESTAMP '2026-06-25 09:30:15'), (2, TIMESTAMP '2026-06-25 10:45:20')")
-      def read(filter: String, pushDown: Boolean): DataFrame =
-        spark.read.option("pushDownPredicate", pushDown.toString).table("h2.test.ts_extract")
-          .where(filter).select("id")
+      // Wall-clock NTZ reads give Spark the stored value, as the database sees it.
+      def read(filter: String, pushDown: Boolean): DataFrame = spark.read
+        .option("pushDownPredicate", pushDown.toString)
+        .option("timestampNTZAsWallClock", "true")
+        .table("h2.test.ts_extract").where(filter).select("id")
       def check(filter: String, pushed: Boolean): Unit = {
         val df = read(filter, pushDown = true)
         checkFiltersRemoved(df, removed = pushed)
