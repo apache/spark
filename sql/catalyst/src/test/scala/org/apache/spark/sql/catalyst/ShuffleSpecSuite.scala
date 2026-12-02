@@ -1451,13 +1451,97 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       ClusteredDistribution(Seq(bucketB)))
     assert(byBucket.isCompatibleWith(byBucketOther))
 
-    // A transform that is its own key still has to take a bare column: the reduce rebuilds it over
-    // the other side's key, which such an argument would lose.
+    // A transform over an argument that is not a bare column is out of scope so far, even when it
+    // is its own key: `canPairAsItsKey` refuses it, so it pairs with nothing.
     val overExpression = TransformExpression(TestBucketFunction, Seq(key), Some(4))
     val byOverExpression = KeyedShuffleSpec(
       KeyedPartitioning(Seq(overExpression), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(overExpression)))
     assert(!byOverExpression.isCompatibleWith(byOverExpression))
+  }
+
+  test("SPARK-62561: a side placed by its own key does not pair with a function of the other key") {
+    // `byItsKey` places rows by `plusOneOfA`, its own join key, and `byFunctionOfKey` by
+    // `plusOneOfB`, a function of its join key `b`. The join `plusOneOfA = b` puts a matching row
+    // under `plusOneOfA` on one side and under `b` on the other, so the two transforms are not one
+    // key space and pairing them on the function alone loses the row.
+    val a = $"a".int
+    val b = $"b".int
+    val plusOneOfA = TransformExpression(TestBucketFunction, Seq(a), Some(4))
+    val plusOneOfB = TransformExpression(TestBucketFunction, Seq(b), Some(4))
+    val byItsKey = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(plusOneOfA), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(plusOneOfA)))
+    val byFunctionOfKey = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(plusOneOfB), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(b)))
+
+    assert(byItsKey.keyPositions.forall(_.isEmpty),
+      "test setup: the identity side maps to no reference")
+    assert(byFunctionOfKey.keyPositions.exists(_.nonEmpty),
+      "test setup: the other side is a function of its key")
+    assert(!byItsKey.isCompatibleWith(byFunctionOfKey))
+    assert(!byFunctionOfKey.isCompatibleWith(byItsKey))
+    assert(!byItsKey.areKeysCompatible(byFunctionOfKey, allowReduce = false))
+    assert(!byFunctionOfKey.areKeysCompatible(byItsKey, allowReduce = false))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      // The reduce does not help: the pair shares no position through the reference form, and
+      // re-keying an expression that is already the join key would move matching rows apart.
+      assert(!byItsKey.areKeysCompatible(byFunctionOfKey, allowReduce = true))
+      assert(!byFunctionOfKey.areKeysCompatible(byItsKey, allowReduce = true))
+    }
+  }
+
+  test("SPARK-62561: an own-key expression does not pair with a transform of a cluster key") {
+    // `byItsKey` is `a + b` clustered on itself and maps to no reference, so it is not a function
+    // of the other side's key `k`; admitting it would widen the reduce past what it can rebuild.
+    // A bare column is a reference as well as its own key, and that pair stays admitted.
+    val key = $"a".int + $"b".int
+    val k = $"k".int
+    val byItsKey = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(key), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(key)))
+    val bucketOfK = KeyedShuffleSpec(
+      KeyedPartitioning(
+        Seq(TransformExpression(TestBucketFunction, Seq(k), Some(4))), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(k)))
+    val bareK = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(k), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(k)))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      assert(!byItsKey.areKeysCompatible(bucketOfK, allowReduce = true))
+      assert(!bucketOfK.areKeysCompatible(byItsKey, allowReduce = true))
+      assert(bareK.areKeysCompatible(bucketOfK, allowReduce = true))
+      assert(bucketOfK.areKeysCompatible(bareK, allowReduce = true))
+    }
+  }
+
+  test("SPARK-62561: a collection member placed by its own key pairs") {
+    // A join output reports a `PartitioningCollection` holding the member its one-side shuffle laid
+    // out on the join key expression. The next join over that expression asks the collection's
+    // spec, and the member has to pair as it stands.
+    val a = $"a".int
+    val b = $"b".int
+    val key = a + b
+    val otherKey = $"k".int
+    val base = KeyedPartitioning(Seq(key), Seq(InternalRow(1)))
+    // Same layout and arity, as a collection requires; the other member does not serve `key`.
+    val collection = PartitioningCollection(Seq(base, base.copy(expressions = Seq(a))))
+    val spec = collection.createShuffleSpec(ClusteredDistribution(Seq(key)))
+    val bare = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(otherKey), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(otherKey)))
+
+    assert(spec.isInstanceOf[ShuffleSpecCollection], "test setup: a collection builds a spec")
+    assert(spec.isCompatibleWith(bare))
+    assert(bare.isCompatibleWith(spec))
   }
 
   test("SPARK-60277: concat preserves routing only for one grouped nonempty leg") {

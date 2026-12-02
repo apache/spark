@@ -3690,6 +3690,47 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62561: a later join pairs a join output's own-key member") {
+    // The first join shuffles `plain2` onto the identity layout of `ident`, placed by `b + c`,
+    // which is that side's own join key for the second join. The second join has to pair with the
+    // output as it stands instead of shuffling each side onto a hash layout. A RIGHT JOIN keeps
+    // the shuffled side, so the output may hold keys outside the declared ones, and a broadcast
+    // join reports the keyed side's layout over the build side's join key.
+    createIdentityIdTable()
+    createPlain2Table()
+    val rows = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
+    val queries = Seq(
+      ("inner",
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.ident j ON p.b + p.c = j.id""".stripMargin,
+        rows, 1),
+      ("right join keeps the shuffled side",
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |RIGHT JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.ident j ON p.b + p.c = j.id""".stripMargin,
+        rows, 1),
+      ("broadcast join streams the keyed side",
+        """SELECT l.b, l.c FROM
+          |  (SELECT /*+ BROADCAST(p) */ p.b, p.c FROM testcat.ns.ident i
+          |   JOIN testcat.ns.plain2 p ON i.id = p.b + p.c) l
+          |JOIN testcat.ns.ident j ON l.b + l.c = j.id""".stripMargin,
+        Seq(Row(0L, 1L), Row(0L, 2L), Row(1L, 1L), Row(1L, 2L)), 0))
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      queries.foreach { case (clue, query, expected, shuffles) =>
+        withClue(s"$clue: ") {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          assert(collectAllShuffles(df.queryExecution.executedPlan).size === shuffles,
+            s"the second join must pair the output as it stands:\n${df.queryExecution.executedPlan}")
+          assert(satisfiesRequirements(df.queryExecution.executedPlan))
+        }
+      }
+    }
+  }
+
   test("SPARK-59901: a join key over two columns does not cover its columns") {
     Seq("ident2a", "ident2b").foreach { name =>
       createTable(name, Array(Column.create("x", LongType), Column.create("d", LongType)),
