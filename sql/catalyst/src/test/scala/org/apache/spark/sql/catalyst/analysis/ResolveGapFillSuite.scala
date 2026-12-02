@@ -226,6 +226,25 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     assert(twiceGenerate.generatorOutput == Seq(twiceTs, twiceV))
   }
 
+  test("a column that PARTITION BY repeats is one partition key") {
+    val t = LocalRelation($"v".int, $"p".string, $"ts".timestampNTZ).subquery("t")
+    val Seq(_, p, _) = t.output
+    // PARTITION BY p, p groups the rows as PARTITION BY p does. The Window keeps both copies, and
+    // the column passes through once. A copy can also be qualified or use another letter case.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq(Seq($"p", $"p"), Seq($"p", $"t.p"), Seq($"p", $"P")).foreach { columns =>
+        val analyzed = analyze(unresolved(t).copy(partitionColumns = columns))
+        val Project(_, generate @ Generate(_: GapFillRows, _, _, _, _, window: Window)) =
+          (analyzed: @unchecked)
+        assert(window.partitionSpec.map { case a: Attribute => a.exprId } ==
+          Seq(p.exprId, p.exprId))
+        assert(generate.requiredChildOutput == Seq(p))
+        assert(analyzed.output.map(_.name) == Seq("v", "p", "ts"))
+        assert(analyzed.output(1) == p)
+      }
+    }
+  }
+
   test("the window function reads the FFILL, BFILL and LINEAR columns, in input order") {
     val window = windowOf(gapFill(fill = Seq(
       "d" -> GapFillMethod.Linear,
