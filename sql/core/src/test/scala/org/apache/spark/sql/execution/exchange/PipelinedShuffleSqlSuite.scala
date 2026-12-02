@@ -259,9 +259,7 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
           // Retain local checkpointing's distinct lifecycle once per AQE mode.
           if (storage.isEmpty || (storage.contains("LOCAL_CHECKPOINT") && !upperShuffle)) {
             assertDistributedSequenceResult(df)
-            assert(collect(df.queryExecution.executedPlan) {
-              case s: ShuffleExchangeExec if s.pipelined => s
-            }.isEmpty)
+            assertNotPipelined(df, s"cache=$storage, upperShuffle=$upperShuffle")
           }
         }
       }
