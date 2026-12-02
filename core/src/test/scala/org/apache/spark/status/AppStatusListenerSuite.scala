@@ -1879,6 +1879,80 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     }
   }
 
+  test("SPARK-62481: Do not count blocks twice when a BlockManager re-registers") {
+    val listener = new AppStatusListener(store, conf, true)
+    val bm = BlockManagerId("1", "1.example.com", 42)
+    listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+      new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
+    val rddBlock = RddBlock(1, 1, 1L, 2L)
+    val level = StorageLevel.MEMORY_AND_DISK
+    val rddInfo = new RDDInfo(rddBlock.rddId, "rdd1", 1, level, false, Nil)
+    val stage = new StageInfo(0, 0, "stage0", 1, Seq(rddInfo), Nil, "details0",
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+    val rddBlockUpdated = SparkListenerBlockUpdated(
+      BlockUpdatedInfo(bm, rddBlock.blockId, level, rddBlock.memSize, rddBlock.diskSize))
+    listener.onBlockUpdated(rddBlockUpdated)
+    // Re-register the block manager while its executor is still alive, e.g. after a fetch
+    // failure. Then it reports its blocks again.
+    listener.onBlockManagerRemoved(SparkListenerBlockManagerRemoved(time, bm))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(time, bm, 42L))
+    listener.onBlockUpdated(rddBlockUpdated)
+
+    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+      assert(exec.info.rddBlocks == 1)
+      assert(exec.info.memoryUsed == rddBlock.memSize)
+      assert(exec.info.diskUsed == rddBlock.diskSize)
+    }
+    check[RDDStorageInfoWrapper](rddBlock.rddId) { wrapper =>
+      assert(wrapper.info.memoryUsed == rddBlock.memSize)
+      assert(wrapper.info.diskUsed == rddBlock.diskSize)
+      val dist = wrapper.info.dataDistribution.get.head
+      assert(dist.memoryUsed == rddBlock.memSize)
+      assert(dist.diskUsed == rddBlock.diskSize)
+    }
+  }
+
+  test("SPARK-62481: Keep the size of a replicated RDD block when a BlockManager re-registers") {
+    val listener = new AppStatusListener(store, conf, true)
+    val bm1 = BlockManagerId("1", "1.example.com", 42)
+    val bm2 = BlockManagerId("2", "2.example.com", 84)
+    Seq(bm1, bm2).foreach { bm =>
+      listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+        new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+      listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
+    }
+    val rddBlock = RddBlock(1, 1, 10L, 2L)
+    val rddInfo =
+      new RDDInfo(rddBlock.rddId, "rdd1", 1, StorageLevel.MEMORY_AND_DISK_2, false, Nil)
+    val stage = new StageInfo(0, 0, "stage0", 1, Seq(rddInfo), Nil, "details0",
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+    // One replica is in memory, and the other is on disk
+    listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+      bm1, rddBlock.blockId, StorageLevel.MEMORY_ONLY, rddBlock.memSize, 0L)))
+    val bm2Updated = SparkListenerBlockUpdated(BlockUpdatedInfo(
+      bm2, rddBlock.blockId, StorageLevel.DISK_ONLY, 0L, rddBlock.diskSize))
+    listener.onBlockUpdated(bm2Updated)
+    // Re-register the block manager of the replica on disk. Then it reports the block again.
+    listener.onBlockManagerRemoved(SparkListenerBlockManagerRemoved(time, bm2))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(time, bm2, 42L))
+    listener.onBlockUpdated(bm2Updated)
+
+    check[ExecutorSummaryWrapper](bm2.executorId) { exec =>
+      assert(exec.info.rddBlocks == 1)
+      assert(exec.info.diskUsed == rddBlock.diskSize)
+    }
+    check[RDDStorageInfoWrapper](rddBlock.rddId) { wrapper =>
+      // The share of the re-registered replica is unknown, so the block keeps its size and the
+      // re-report adds that replica again.
+      assert(wrapper.info.memoryUsed == rddBlock.memSize)
+      assert(wrapper.info.diskUsed == 2 * rddBlock.diskSize)
+      assert(wrapper.info.partitions.get.head.executors == Seq(bm1.executorId, bm2.executorId))
+    }
+  }
+
   test("SPARK-34877 - check YarnAmInfoEvent is populated correctly") {
     def checkInfoPopulated(listener: AppStatusListener,
        logUrlMap: Map[String, String], processId: String): Unit = {
