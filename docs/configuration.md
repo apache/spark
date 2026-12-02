@@ -843,10 +843,7 @@ Apart from these, the following properties are also available, and may be useful
     cogrouped-map, grouped-aggregate and window functions; Python UDTFs, both row and Arrow;
     <code>applyInPandasWithState</code> and <code>transformWithState</code>;
     <code>writeStream.foreach</code>; and Python data sources, including the workers that plan them
-    and read a streaming source. In-process Python UDFs share the executor process and reject
-    this configuration; set their environment before executor startup instead, using
-    <code>spark.executorEnv.[EnvironmentVariableName]</code>. In local mode, set these variables
-    in the launching environment instead, because the interpreter runs inside the driver JVM.
+    and read a streaming source.
     <br /><br />
     A running streaming query holds a configuration snapshot, because its batches run on a cloned
     session whose configurations are copied when the query starts. A change made while a query is
@@ -974,21 +971,6 @@ Apart from these, the following properties are also available, and may be useful
     from JVM to Python worker for every task.
   </td>
   <td>1.2.0</td>
-</tr>
-<tr>
-  <td><code>spark.python.inProcess.sitePackages</code></td>
-  <td>(none)</td>
-  <td>
-    Comma-separated executor directories for packages used by opt-in in-process Python UDFs.
-    JEP must be directly importable from these directories. Spark distribution paths and
-    process <code>PYTHONPATH</code> take precedence; <code>.pth</code> files are processed.
-    Paths cannot contain single quotes, newlines, NUL, surrogate characters (including
-    supplementary Unicode characters) or the platform path separator. Restart the executor
-    process before changing these directories, including after a failed Python bootstrap.
-    See the <a href="sql-pyspark-inprocess-udf.html">in-process Python UDF guide</a>
-    for plugin setup, native dependencies and limitations.
-  </td>
-  <td>4.4.0</td>
 </tr>
 <tr>
   <td><code>spark.python.factory.idleWorkerMaxPoolSize</code></td>
@@ -4073,62 +4055,6 @@ External users can query the static sql config values via `SparkSession.conf` or
 </tr>
 </table>
 
-### SparkR (deprecated)
-
-<table class="spark-config">
-<thead><tr><th>Property Name</th><th>Default</th><th>Meaning</th><th>Since Version</th></tr></thead>
-<tr>
-  <td><code>spark.r.numRBackendThreads</code></td>
-  <td>2</td>
-  <td>
-    Number of threads used by RBackend to handle RPC calls from SparkR package.
-  </td>
-  <td>1.4.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.command</code></td>
-  <td>Rscript</td>
-  <td>
-    Executable for executing R scripts in cluster modes for both driver and workers.
-  </td>
-  <td>1.5.3</td>
-</tr>
-<tr>
-  <td><code>spark.r.driver.command</code></td>
-  <td>spark.r.command</td>
-  <td>
-    Executable for executing R scripts in client modes for driver. Ignored in cluster modes.
-  </td>
-  <td>1.5.3</td>
-</tr>
-<tr>
-  <td><code>spark.r.shell.command</code></td>
-  <td>R</td>
-  <td>
-    Executable for executing sparkR shell in client modes for driver. Ignored in cluster modes. It is the same as environment variable <code>SPARKR_DRIVER_R</code>, but take precedence over it.
-    <code>spark.r.shell.command</code> is used for sparkR shell while <code>spark.r.driver.command</code> is used for running R script.
-  </td>
-  <td>2.1.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.backendConnectionTimeout</code></td>
-  <td>6000</td>
-  <td>
-    Connection timeout set by R process on its connection to RBackend in seconds.
-  </td>
-  <td>2.1.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.heartBeatInterval</code></td>
-  <td>100</td>
-  <td>
-    Interval for heartbeats sent from SparkR backend to R process to prevent connection timeout.
-  </td>
-  <td>2.1.0</td>
-</tr>
-
-</table>
-
 ### GraphX
 
 <table class="spark-config">
@@ -4183,11 +4109,6 @@ The following variables can be set in `spark-env.sh`:
     <td><code>PYSPARK_DRIVER_PYTHON</code></td>
     <td>Python binary executable to use for PySpark in driver only (default is <code>PYSPARK_PYTHON</code>).
     Property <code>spark.pyspark.driver.python</code> take precedence if it is set</td>
-  </tr>
-  <tr>
-    <td><code>SPARKR_DRIVER_R</code></td>
-    <td>R binary executable to use for SparkR shell (default is <code>R</code>).
-    Property <code>spark.r.shell.command</code> take precedence if it is set</td>
   </tr>
   <tr>
     <td><code>SPARK_LOCAL_IP</code></td>
