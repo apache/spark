@@ -101,7 +101,7 @@ public class ExternalShuffleBlockResolver {
   // every block open and before every block removal. Keyed by the raw registered path string.
   // Only registration and reload add entries, so a block check never pins a dir again after
   // applicationRemoved() evicted it. Entries are evicted when the last registered executor
-  // referencing the dir is removed in applicationRemoved()."
+  // referencing the dir is removed in applicationRemoved().
   @VisibleForTesting
   final ConcurrentMap<String, Path> canonicalLocalDirs = new ConcurrentHashMap<>();
 
