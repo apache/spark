@@ -22,7 +22,7 @@ import java.time.{Instant, LocalDate, LocalDateTime, ZoneId}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.{BindParameters, CTESubstitution, ExpressionWithUnresolvedIdentifier, NameParameterizedQuery, PlanWithUnresolvedIdentifier, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.parser.{NamedParameterContext, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{CacheTableAsSelect, CTEInChildren, InsertIntoStatement, Limit, ReplaceTableAsSelect, UnresolvedInsert, WithCTE}
 import org.apache.spark.sql.catalyst.trees.SQLQueryContext
 import org.apache.spark.sql.catalyst.trees.TreePattern.PARAMETER
@@ -2869,5 +2869,32 @@ class ParametersSuite extends SharedSparkSession {
         fail(s"Found invalid WithCTE(CTEInChildren, _) shape after CTESubstitution:\n$substituted")
       case _ =>
     }
+  }
+
+  test("parser origins of a parameterized statement hold the substituted text once") {
+    val plan = spark.sessionState.sqlParser.parsePlanWithParameters(
+      "SELECT :p AS c",
+      NamedParameterContext(Map("p" -> Literal("abc"))))
+    val origin = plan.origin
+    assert(origin.sqlText === Some("SELECT 'abc' AS c"))
+    // The indexes of the origin refer to the substituted text, which is the mapper's own string
+    // rather than a copy of the SQL as written.
+    assert(origin.sqlText.get eq origin.positionMapper.get.substitutedText)
+    assert(origin.sqlTextSlice === Some("SELECT :p AS c"))
+  }
+
+  test("UNSUPPORTED_CONSTRAINT_CHARACTERISTIC in a parameterized statement keeps the SQL") {
+    val original = "CREATE TABLE t (c INT COMMENT :p, PRIMARY KEY (c) ENFORCED) USING parquet"
+    val exception = intercept[ParseException] {
+      spark.sql(original, Map("p" -> "a much longer comment value"))
+    }
+    assert(exception.getCondition === "UNSUPPORTED_CONSTRAINT_CHARACTERISTIC")
+    // The message shows the statement as written, so the marker is there and the value is not.
+    // A long statement is elided at its start in the message, hence the suffix check.
+    assert(exception.getMessage.contains("COMMENT :p, PRIMARY KEY (c) ENFORCED"))
+    assert(!exception.getMessage.contains("a much longer comment value"))
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.sqlText === Some(original))
+    assert(context.fragment.startsWith("PRIMARY KEY"))
   }
 }

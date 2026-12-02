@@ -362,8 +362,7 @@ class SubstituteParamsParser extends Logging {
       result = s"$prefix$emittedReplacement$suffix"
       substitution.copy(replacement = emittedReplacement)
     }
-    // Restore ascending order for the position mapper.
-    (result, appliedSubstitutions.sortBy(_.start))
+    (result, appliedSubstitutions)
   }
 }
 

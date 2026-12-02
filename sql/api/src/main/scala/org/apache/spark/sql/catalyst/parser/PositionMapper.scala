@@ -65,11 +65,12 @@ case class PositionMapper(
     substitutedText: String,
     substitutions: List[Substitution]) {
 
-  // Build sparse position ranges and cumulative offsets for efficient lookup.
+  // Sparse position ranges for efficient lookup, built eagerly from the substitutions and
+  // serialized with the mapper.
   private val positionRanges = buildPositionRanges()
-  // Both lookup structures are derived from the constructor arguments. They are transient so that
-  // they do not travel with the mapper in the serialized plans and expressions whose origins
-  // carry it, and are rebuilt on first use.
+  // cumulativeOffsets, derived from positionRanges, and originalLineInfo, derived from
+  // originalText, are transient lazy values so that they do not travel with the mapper in the
+  // serialized plans and expressions whose origins carry it, and are rebuilt on first use.
   @transient private lazy val cumulativeOffsets = {
     val offsets = new Array[Int](positionRanges.length)
     var index = 0
