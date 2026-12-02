@@ -165,12 +165,19 @@ public class UTF8StringSuite {
     Locale original = Locale.getDefault();
     try {
       Locale.setDefault(Locale.forLanguageTag("tr-TR"));
-      UTF8String upper = fromString("Z\u00DCRICH");
-      UTF8String lower = fromString("z\u00FCrich");
-      assertEquals(lower, upper.toLowerCase());
-      assertEquals(upper, lower.toUpperCase());
-      assertEquals(lower, CollationAwareUTF8String.toLowerCase(upper));
-      assertEquals(upper, CollationAwareUTF8String.toUpperCase(lower));
+      String[][] cityNames = {
+        {"MIAMI", "miami"},
+        {"Z\u00DCRICH", "z\u00FCrich"},
+        {"I\u011EDIR", "i\u011Fdir"}
+      };
+      for (String[] cityName : cityNames) {
+        UTF8String upper = fromString(cityName[0]);
+        UTF8String lower = fromString(cityName[1]);
+        assertEquals(lower, upper.toLowerCase());
+        assertEquals(upper, lower.toUpperCase());
+        assertEquals(lower, CollationAwareUTF8String.toLowerCase(upper));
+        assertEquals(upper, CollationAwareUTF8String.toUpperCase(lower));
+      }
     } finally {
       Locale.setDefault(original);
     }
