@@ -509,6 +509,78 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(res.nodeName == "Aggregate")
   }
 
+  private def unresolvedNumericAggregate(functionName: String): proto.Expression =
+    proto.Expression
+      .newBuilder()
+      .setUnresolvedNumericAggregate(
+        proto.Expression.UnresolvedNumericAggregate
+          .newBuilder()
+          .setFunctionName(functionName)
+          .addColNames("id"))
+      .build()
+
+  test("SPARK-62599: UnresolvedNumericAggregate is rejected for other functions and positions") {
+    val idColumn = proto.Expression
+      .newBuilder()
+      .setUnresolvedAttribute(
+        proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier("id"))
+      .build()
+    val groupBy = proto.Aggregate.newBuilder
+      .setInput(readRel)
+      .addGroupingExpressions(idColumn)
+      .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_GROUPBY)
+    val pivot = proto.Aggregate.newBuilder
+      .setInput(readRel)
+      .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_PIVOT)
+      .setPivot(
+        proto.Aggregate.Pivot.newBuilder().setCol(idColumn).addValues(toLiteralProto(1)))
+    val sum = unresolvedNumericAggregate("sum")
+    val outsideAggregate = "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_OUTSIDE_AGGREGATE"
+    // (relation, expected condition, expected parameters)
+    val cases = Seq(
+      (
+        proto.Relation.newBuilder
+          .setAggregate(
+            groupBy.clone().addAggregateExpressions(unresolvedNumericAggregate("count")))
+          .build(),
+        "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_FUNCTION_INVALID",
+        Map("functionName" -> "count")),
+      (
+        proto.Relation.newBuilder.setAggregate(pivot.clone().addAggregateExpressions(sum)).build(),
+        "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_IN_PIVOT",
+        Map.empty[String, String]),
+      (
+        proto.Relation.newBuilder
+          .setAggregate(groupBy.clone().clearGroupingExpressions().addGroupingExpressions(sum))
+          .build(),
+        outsideAggregate,
+        Map.empty[String, String]),
+      (
+        proto.Relation.newBuilder
+          .setProject(proto.Project.newBuilder.setInput(readRel).addExpressions(sum))
+          .build(),
+        outsideAggregate,
+        Map.empty[String, String]),
+      (
+        proto.Relation.newBuilder
+          .setFilter(proto.Filter.newBuilder.setInput(readRel).setCondition(sum))
+          .build(),
+        outsideAggregate,
+        Map.empty[String, String]))
+    cases.foreach { case (relation, condition, parameters) =>
+      checkError(
+        exception = intercept[InvalidPlanInput] {
+          transform(relation)
+        },
+        condition = condition,
+        parameters = parameters)
+    }
+    // The same aggregate builds a plan when it is valid.
+    val valid = groupBy.clone().addAggregateExpressions(sum)
+    assert(transform(proto.Relation.newBuilder.setAggregate(valid).build()).nodeName ==
+      "Aggregate")
+  }
+
   // Builds a typed Scala UDF expression whose payload cannot be deserialized, optionally carrying
   // a JVM origin whose head frame reports `fragment` as the API method name and whose next frame
   // becomes the call site. `numArgs` controls how many `UnresolvedStar` arguments the UDF carries,

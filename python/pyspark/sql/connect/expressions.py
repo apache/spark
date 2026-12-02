@@ -630,6 +630,24 @@ class UnresolvedStar(Expression):
         )
 
 
+class UnresolvedNumericAggregate(Expression):
+    """Aggregate function over numeric columns, selected by the server during analysis."""
+
+    def __init__(self, function_name: str, col_names: Sequence[str]):
+        super().__init__()
+        self._function_name = function_name
+        self._col_names = list(col_names)
+
+    def to_plan(self, session: "SparkConnectClient") -> "proto.Expression":
+        expr = self._create_proto_expression()
+        expr.unresolved_numeric_aggregate.function_name = self._function_name
+        expr.unresolved_numeric_aggregate.col_names.extend(self._col_names)
+        return expr
+
+    def __repr__(self) -> str:
+        return f"{self._function_name}({', '.join(self._col_names)})"
+
+
 class SQLExpression(Expression):
     """Returns Expression which contains a string which is a SQL expression
     and server side will parse it by Catalyst

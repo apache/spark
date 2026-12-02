@@ -216,6 +216,19 @@ object InvalidInputErrors {
       "CONNECT_INVALID_PLAN.UNRESOLVED_NAMED_LAMBDA_VARIABLE_REQUIRES_NAME_PART",
       Map.empty)
 
+  def unresolvedNumericAggregateFunctionInvalid(functionName: String): InvalidPlanInput =
+    InvalidPlanInput(
+      "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_FUNCTION_INVALID",
+      Map("functionName" -> functionName))
+
+  def unresolvedNumericAggregateInPivot(): InvalidPlanInput =
+    InvalidPlanInput("CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_IN_PIVOT", Map.empty)
+
+  def unresolvedNumericAggregateOutsideAggregate(): InvalidPlanInput =
+    InvalidPlanInput(
+      "CONNECT_INVALID_PLAN.UNRESOLVED_NUMERIC_AGGREGATE_OUTSIDE_AGGREGATE",
+      Map.empty)
+
   def usingColumnsOrJoinConditionSetInJoin(): InvalidPlanInput =
     InvalidPlanInput(
       "CONNECT_INVALID_PLAN.USING_COLUMNS_OR_JOIN_CONDITION_SET_IN_JOIN",

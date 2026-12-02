@@ -1784,6 +1784,21 @@
           "UnresolvedNamedLambdaVariable requires at least one name part!"
         ]
       },
+      "UNRESOLVED_NUMERIC_AGGREGATE_FUNCTION_INVALID" : {
+        "message" : [
+          "UnresolvedNumericAggregate requires one of the functions avg, max, min or sum, but got <functionName>."
+        ]
+      },
+      "UNRESOLVED_NUMERIC_AGGREGATE_IN_PIVOT" : {
+        "message" : [
+          "UnresolvedNumericAggregate is not supported in an Aggregate with GROUP_TYPE_PIVOT."
+        ]
+      },
+      "UNRESOLVED_NUMERIC_AGGREGATE_OUTSIDE_AGGREGATE" : {
+        "message" : [
+          "UnresolvedNumericAggregate is only supported as a top-level aggregate expression of an Aggregate with GROUP_TYPE_GROUPBY, GROUP_TYPE_ROLLUP, GROUP_TYPE_CUBE or GROUP_TYPE_GROUPING_SETS."
+        ]
+      },
       "UNRESOLVED_STAR_TARGET_INVALID" : {
         "message" : [
           "UnresolvedStar requires a unparsed target ending with '.*', but got <target>."
