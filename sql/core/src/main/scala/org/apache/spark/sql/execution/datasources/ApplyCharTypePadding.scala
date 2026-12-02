@@ -106,6 +106,10 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   private def padWriteQuery[C <: LogicalPlan](cmd: C, query: LogicalPlan)(
       withQuery: LogicalPlan => C): C = {
     val newQuery = padRelations(query, scanOwned = true)
+    // The command refers to the output of the query, for example by its partition columns, and
+    // only the query is rewritten here, so the output must keep its attribute IDs.
+    assert(newQuery.output.map(_.exprId) == query.output.map(_.exprId),
+      s"Padding the source query of a write changed its output:\n$newQuery")
     if (newQuery eq query) {
       cmd
     } else {

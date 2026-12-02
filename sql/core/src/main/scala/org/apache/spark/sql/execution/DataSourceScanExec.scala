@@ -838,13 +838,14 @@ case class FileSourceScanExec(
     readRDD
   }
 
-  // The normalization is applied per partition, as its projection is not thread-safe.
+  // The normalization is applied per partition, as its projection is not thread-safe. Like the
+  // rows of a reader, the projected rows are reused, and a consumer that keeps them copies them.
   lazy val inputRDD: RDD[InternalRow] = normalization match {
     case Some(norm) =>
       fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
         val projection = norm.rowProjection(output)
         projection.initialize(index)
-        iter.map(row => projection(row).copy(): InternalRow)
+        iter.map(row => projection(row): InternalRow)
       }
     case None => fileRDD
   }
