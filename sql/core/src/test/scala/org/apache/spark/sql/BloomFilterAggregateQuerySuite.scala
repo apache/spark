@@ -338,6 +338,16 @@ class BloomFilterAggregateQuerySuite extends QueryTest with SharedSparkSession {
       Row(null, null, null))
   }
 
+  test("SPARK-62593: might_contain with a negative or NULL BIGINT literal value") {
+    // The scalar subquery keeps the call from folding, so the literal reaches codegen.
+    checkAnswer(
+      spark.sql(
+        """SELECT might_contain((SELECT bloom_filter_agg(id) FROM range(-5, 5)), -1L),
+          |  might_contain((SELECT bloom_filter_agg(id) FROM range(-5, 5)), CAST(NULL AS BIGINT))
+          |""".stripMargin),
+      Row(true, null))
+  }
+
   test("Test that a query with bloom_filter_agg has partial aggregates") {
     assert(
       spark
