@@ -9588,15 +9588,20 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertPersistedPipelinedConsumerRejected(result, cached, Seq(dependency.shuffleId))
   }
 
-  test("pipelined cache preflight: name the persisted consumer among cached producer inputs") {
+  test("pipelined cache preflight: skip an allowed cache before naming the persisted consumer") {
     val input = new MyRDD(sc, 2, Nil).cache()
     val producer = new MyRDD(sc, 2, List(new OneToOneDependency(input))).cache()
     val dependency = new PipelinedShuffleDependency(producer, new HashPartitioner(2))
     val consumer = new MyRDD(sc, 2, List(dependency)).persist(StorageLevel.MEMORY_AND_DISK)
+    val sibling = new MyRDD(sc, 2, Nil).cache()
+    // The dependency walk prepends, so put the allowed cache last to visit it first.
+    val result = new MyRDD(sc, 2,
+      List(new OneToOneDependency(consumer), new OneToOneDependency(sibling)))
 
-    assertPersistedPipelinedConsumerRejected(consumer, consumer, Seq(dependency.shuffleId))
+    assertPersistedPipelinedConsumerRejected(result, consumer, Seq(dependency.shuffleId))
     assert(input.getStorageLevel === StorageLevel.MEMORY_ONLY)
     assert(producer.getStorageLevel === StorageLevel.MEMORY_ONLY)
+    assert(sibling.getStorageLevel === StorageLevel.MEMORY_ONLY)
   }
 
   for ((consumerHash, descendantHash) <- Seq(0 -> 1, 1 -> 0)) {
