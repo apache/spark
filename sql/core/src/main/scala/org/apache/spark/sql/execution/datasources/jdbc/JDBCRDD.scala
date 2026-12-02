@@ -28,6 +28,7 @@ import org.apache.spark.internal.LogKeys.SQL_TEXT
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.{DataSourceMetricsMixin, ExternalEngineDatasourceRDD}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
@@ -128,7 +129,7 @@ object JDBCRDD extends Logging {
    * @param sc - Your SparkContext.
    * @param schema - The Catalyst schema of the underlying database table.
    * @param requiredColumns - The names of the columns or aggregate columns to SELECT.
-   * @param predicates - The predicates, compiled to SQL, to include in all WHERE clauses.
+   * @param predicates - The predicates to include in all WHERE clauses.
    * @param parts - An array of JDBCPartitions specifying partition ids and
    *    per-partition WHERE clauses.
    * @param options - JDBC options that contains url, table and other information.
@@ -146,7 +147,7 @@ object JDBCRDD extends Logging {
       sc: SparkContext,
       schema: StructType,
       requiredColumns: Array[String],
-      predicates: Array[String],
+      predicates: Array[Predicate],
       parts: Array[Partition],
       options: JDBCOptions,
       outputSchema: Option[StructType] = None,
@@ -198,7 +199,7 @@ class JDBCRDD(
     getConnection: Int => Connection,
     schema: StructType,
     columns: Array[String],
-    predicates: Array[String],
+    predicates: Array[Predicate],
     partitions: Array[Partition],
     url: String,
     options: JDBCOptions,
@@ -238,8 +239,7 @@ class JDBCRDD(
     var builder = JdbcUtils.withLegacyIntegralCastPushdown(options.legacyIntegralCastPushdown) {
       dialect
         .getJdbcSQLQueryBuilder(options)
-        .withCompiledPredicates(
-          predicates, partition.getOrElse(JDBCPartition(whereClause = null, idx = 1)))
+        .withPredicates(predicates, partition.getOrElse(JDBCPartition(whereClause = null, idx = 1)))
         .withColumns(columns)
         .withSortOrders(sortOrders)
         .withLimit(limit)
@@ -263,7 +263,7 @@ class JDBCRDD(
   override def getPartitions: Array[Partition] = partitions
 
   override def getExternalEngineQuery: String = {
-    generateJdbcQuery(partition = None)
+    JdbcUtils.withTimestampPushdown(options)(generateJdbcQuery(partition = None))
   }
 
   /**
@@ -337,7 +337,7 @@ class JDBCRDD(
       case None =>
     }
 
-    val sqlText = generateJdbcQuery(Some(part))
+    val sqlText = JdbcUtils.withTimestampPushdown(options)(generateJdbcQuery(Some(part)))
     logInfo(log"Generated JDBC query to fetch data: ${MDC(SQL_TEXT, sqlText)}")
     stmt = conn.prepareStatement(sqlText,
         ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)
