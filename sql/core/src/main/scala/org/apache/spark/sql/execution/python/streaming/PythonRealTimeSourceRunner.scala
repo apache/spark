@@ -70,14 +70,12 @@ class PythonRealTimeSourceRunner(
   private val stopped = new AtomicBoolean(false)
   private val workerKillInitiated = new AtomicBoolean(false)
   private val arrowResourcesClosed = new AtomicBoolean(false)
-  private val arrowResourceCleanupDeferred = new AtomicBoolean(false)
   private var initialized = false
   private var worker: Option[PythonWorker] = None
   private var workerFactory: Option[PythonWorkerFactory] = None
   private var dataOut: DataOutputStream = _
   private var dataIn: DataInputStream = _
   private var arrowRows: Option[IncrementalArrowRows] = None
-  private var responseHasRows = false
   private var gracefulStopAllowed = true
   private var currentOffset: String = startOffset
   private var responseInput: DataInputStream = _
@@ -222,7 +220,6 @@ class PythonRealTimeSourceRunner(
     try {
       require(readStatus(responseInput, "poll") == SpecialLengths.START_ARROW_STREAM)
       arrowRows = Some(IncrementalArrowRows(responseInput, allocator, outputSchema))
-      responseHasRows = false
     } catch {
       case error: Throwable =>
         gracefulStopAllowed = false
@@ -234,13 +231,10 @@ class PythonRealTimeSourceRunner(
     try {
       arrowRows.get.nextRow() match {
         case row @ Some(_) =>
-          responseHasRows = true
           row
         case None =>
           arrowRows = None
-          require(responseHasRows, "A non-empty real-time poll must return at least one row")
           completePoll()
-          responseHasRows = false
           None
       }
     } catch {
@@ -255,7 +249,6 @@ class PythonRealTimeSourceRunner(
     val rowsToClose = arrowRows
     arrowRows = None
     responseInput = null
-    responseHasRows = false
     rowsToClose.foreach(_.close())
   }
 
@@ -305,8 +298,7 @@ class PythonRealTimeSourceRunner(
     PythonRealTimeStopUtils.awaitThread(
       stopThread,
       WORKER_STOP_TIMEOUT_MS,
-      () => stopWorker(factory),
-      deferArrowResourceCleanup)
+      () => stopWorker(factory))
     Option(stopError.get()).foreach(error => throw error)
   }
 
@@ -318,38 +310,6 @@ class PythonRealTimeSourceRunner(
         allocator.close()
       }
     }
-  }
-
-  private def deferArrowResourceCleanup(stopThread: Thread): Unit = {
-    val cleanupThread = new Thread("python-real-time-partition-deferred-cleanup") {
-      setDaemon(true)
-
-      override def run(): Unit = {
-        var interrupted = false
-        try {
-          while (stopThread.isAlive) {
-            try {
-              stopThread.join()
-            } catch {
-              case _: InterruptedException => interrupted = true
-            }
-          }
-        } finally {
-          try {
-            closeArrowResources()
-          } catch {
-            case NonFatal(exception) =>
-              logWarning("Error cleaning up the Python real-time reader", exception)
-          } finally {
-            if (interrupted) {
-              Thread.currentThread().interrupt()
-            }
-          }
-        }
-      }
-    }
-    cleanupThread.start()
-    arrowResourceCleanupDeferred.set(true)
   }
 
   def stop(): Unit = {
@@ -370,29 +330,23 @@ class PythonRealTimeSourceRunner(
         throw exception
     } finally {
       try {
-        try {
-          ()
-        } finally {
-          workerFactory.foreach { factory =>
+        workerFactory.foreach { factory =>
+          try {
+            stopWorker(factory)
+          } catch {
+            case NonFatal(exception) =>
+              logWarning("Error stopping the Python real-time reader worker", exception)
+          } finally {
             try {
-              stopWorker(factory)
+              factory.stop()
             } catch {
               case NonFatal(exception) =>
-                logWarning("Error stopping the Python real-time reader worker", exception)
-            } finally {
-              try {
-                factory.stop()
-              } catch {
-                case NonFatal(exception) =>
-                  logWarning("Error stopping the Python real-time reader worker factory", exception)
-              }
+                logWarning("Error stopping the Python real-time reader worker factory", exception)
             }
           }
         }
       } finally {
-        if (!arrowResourceCleanupDeferred.get()) {
-          closeArrowResources()
-        }
+        closeArrowResources()
       }
     }
   }
@@ -445,14 +399,12 @@ private[streaming] object PythonRealTimeStopUtils {
   def awaitThread(
       stopThread: Thread,
       timeoutMs: Long,
-      stopWorker: () => Unit,
-      deferCleanup: Thread => Unit): Unit = {
+      stopWorker: () => Unit): Unit = {
     try {
       stopThread.join(timeoutMs)
     } catch {
       case interrupted: InterruptedException =>
         if (stopThread.isAlive) {
-          deferCleanup(stopThread)
           try {
             stopWorker()
           } catch {
@@ -466,7 +418,6 @@ private[streaming] object PythonRealTimeStopUtils {
     }
     if (stopThread.isAlive) {
       val timeout = new TimeoutException("Timed out stopping the Python real-time partition reader")
-      deferCleanup(stopThread)
       try {
         stopWorker()
       } catch {

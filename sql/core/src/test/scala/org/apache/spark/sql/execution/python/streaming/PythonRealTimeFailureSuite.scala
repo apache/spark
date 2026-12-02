@@ -64,6 +64,10 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     |            return iter([(1,)]), 1
     |        return iter([(1,), (2,)]), 2
     |    def close(self):
+    |        if self.options["mode"] == "close_timeout":
+    |            with open(self.options["path"], "w") as f:
+    |                f.write(str(os.getpid()))
+    |            time.sleep(600)
     |        if self.options["mode"] == "close":
     |            raise RuntimeError("partition close failed")
     |class $sourceName(DataSource):
@@ -127,6 +131,30 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
       }.collect()
     }
     assert(failure.getMessage.contains("partition close failed"))
+  }
+
+  test("connector close timeout stops the Python process and fails the task") {
+    withTempDir { directory =>
+      val marker = new File(directory, "pid")
+      val (factory, partition) = input("close_timeout", marker.getCanonicalPath)
+      val error = intercept[SparkException] {
+        spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
+          val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+          try {
+            val deadline = LowLatencyClock.getTimeMillis() + 1000L
+            while (reader.readNext(deadline)) {}
+          } finally reader.close()
+          1
+        }.collect()
+      }
+      assert(error.getMessage.contains("Timed out stopping the Python real-time partition reader"))
+      val file = scala.io.Source.fromFile(marker)
+      val pid = try file.mkString.toLong finally file.close()
+      eventually(timeout(30.seconds)) {
+        val process = ProcessHandle.of(pid)
+        assert(!process.isPresent || !process.get().isAlive)
+      }
+    }
   }
 
   Seq("block", "block_after_grant").foreach { mode =>

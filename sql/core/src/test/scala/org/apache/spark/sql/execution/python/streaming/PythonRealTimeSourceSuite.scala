@@ -359,7 +359,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val previous = LowLatencyClock.getClock
           LowLatencyClock.setClock(clock)
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
+            function, schema, if (streamed) 4 else 2, 1000000000L,
+            function.envVars.asScala.toMap)
             .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {
@@ -385,7 +386,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  Seq("success", "iterator", "offset", "cancel", "empty").foreach { mode =>
+  Seq("success", "iterator", "offset", "cancel", "empty", "native-empty",
+      "native-empty-data", "native-empty-offset").foreach { mode =>
     test(s"incremental executor response publishes only its completed footer - $mode") {
       val records = if (mode == "iterator") {
         """def records():
@@ -393,13 +395,19 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           |            yield (2,)
           |            raise RuntimeError("later records failed")
           |        return records(), 3""".stripMargin
+      } else if (mode.startsWith("native-empty")) {
+        val batches = if (mode == "native-empty-data") "[[], [1, 2, 3], []]" else "[[]]"
+        val offset = if (mode == "native-empty-offset") "float('nan')" else "3"
+        s"return iter([pa.record_batch([pa.array(a, type=pa.int32())], " +
+          s"names=['id']) for a in $batches]), $offset"
       } else if (mode == "empty") {
         "return iter([(), (), ()]), 3"
       } else {
         val offset = if (mode == "offset") "float('nan')" else "3"
         s"return iter([(1,), (2,), (3,)]), $offset"
       }
-      val source = registerSource(sourceScript.replace(
+      val source = registerSource(sourceScript.replace("import time",
+        "import time\nimport pyarrow as pa").replace(
         "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3", records))
       val ds = new PythonDataSourceV2
       ds.setShortName(sourceName)
@@ -423,43 +431,56 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val start = position
           try {
             val deadline = LowLatencyClock.getTimeMillis() + 10000L
-            assert(reader.readNext(deadline))
-            if (mode == "empty") assert(reader.get().numFields == 0)
-            else assert(reader.get().getInt(0) == 1)
-            assert(position == start)
-            if (mode == "cancel") {
-              reader.close()
-              assert(position == start)
-              1
+            if (mode == "native-empty" || mode == "native-empty-offset") {
+              if (mode == "native-empty-offset") {
+                assert(Try(reader.readNext(deadline)).failed.get.getMessage.contains("JSON"))
+                assert(position == start)
+              } else {
+                assert(!reader.readNext(deadline))
+                assert(position == """{"partition":0,"offset":3}""")
+              }
+              0
             } else {
               assert(reader.readNext(deadline))
               if (mode == "empty") assert(reader.get().numFields == 0)
-              else assert(reader.get().getInt(0) == 2)
+              else assert(reader.get().getInt(0) == 1)
               assert(position == start)
-              if (mode == "iterator") {
-                assert(Try(reader.readNext(deadline)).failed.get.getMessage
-                  .contains("later records failed"))
+              if (mode == "cancel") {
+                reader.close()
                 assert(position == start)
-                2
+                1
               } else {
                 assert(reader.readNext(deadline))
                 if (mode == "empty") assert(reader.get().numFields == 0)
-                else assert(reader.get().getInt(0) == 3)
+                else assert(reader.get().getInt(0) == 2)
                 assert(position == start)
-                if (mode == "offset") {
+                if (mode == "iterator") {
                   assert(Try(reader.readNext(deadline)).failed.get.getMessage
-                    .contains("JSON"))
+                    .contains("later records failed"))
                   assert(position == start)
+                  2
                 } else {
-                  assert(!reader.readNext(deadline))
-                  assert(position == """{"partition":0,"offset":3}""")
+                  assert(reader.readNext(deadline))
+                  if (mode == "empty") assert(reader.get().numFields == 0)
+                  else assert(reader.get().getInt(0) == 3)
+                  assert(position == start)
+                  if (mode == "offset") {
+                    assert(Try(reader.readNext(deadline)).failed.get.getMessage
+                      .contains("JSON"))
+                    assert(position == start)
+                  } else {
+                    assert(!reader.readNext(deadline))
+                    assert(position == """{"partition":0,"offset":3}""")
+                  }
+                  3
                 }
-                3
               }
             }
           } finally reader.close()
         }.collect().head
-        assert(result == (if (mode == "cancel") 1 else if (mode == "iterator") 2 else 3))
+        val expected = if (mode == "native-empty" || mode == "native-empty-offset") 0
+          else if (mode == "cancel") 1 else if (mode == "iterator") 2 else 3
+        assert(result == expected)
       } finally driver.stop()
     }
   }

@@ -462,6 +462,64 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(response.read(read_int(response)), memoryview(value).tobytes())
         self.assertEqual(response.read(), b"")
 
+    def test_native_batch_rows_control_additional_poll_admission(self):
+        import pyarrow as pa
+
+        def batch(count):
+            return pa.record_batch([pa.array(range(count), type=pa.int32())], names=["id"])
+
+        for first_sizes, expected_polls in [([0], 2), ([2], 2), ([3], 1), ([7], 1), ([2, 5], 1)]:
+            with self.subTest(first_sizes=first_sizes):
+                first = [batch(count) for count in first_sizes]
+                second = batch(4)
+                reader = self.Reader([(iter(first), 1), (iter([second]), 2)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 1_000_000_000)
+                grants = []
+
+                def authorize():
+                    grants.append(True)
+                    return 1000
+
+                # Fixed time isolates the row threshold from the coalescing deadline.
+                with patch(
+                    "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
+                ):
+                    actual = list(helper.pollBatch(1000, 3, authorize))
+                expected = first + ([second] if expected_polls == 2 else [])
+                self.assertEqual(len(actual), len(expected))
+                for result, original in zip(actual, expected):
+                    self.assertIs(result, original)
+                self.assertEqual(reader.calls, [1.0] * expected_polls)
+                self.assertEqual(len(grants), expected_polls - 1)
+                self.assertEqual(helper.offset, expected_polls)
+
+    def test_native_empty_batches_preserve_response_rows_and_footer(self):
+        import pyarrow as pa
+
+        schema = StructType([StructField("id", LongType())])
+        empty = pa.record_batch([pa.array([], type=pa.int64())], names=["id"])
+        data = pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])
+        for batches in [[empty], [empty, data, empty]]:
+            with self.subTest(sizes=[batch.num_rows for batch in batches]):
+                reader = self.Reader([(iter(batches), None)])
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                request, response = io.BytesIO(), io.BytesIO()
+                write_long(1000, request)
+                request.seek(0)
+                poll_func(helper, DataSource({}), schema, 1, request, response)
+                response.seek(0)
+                self.assertEqual(read_int(response), worker.POLL_RESULT)
+                arrow_data = self._read_arrow_frames(response)
+                self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+                self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+                actual = list(ArrowStreamSerializer().load_stream(arrow_data))
+                self.assertEqual(
+                    [batch.num_rows for batch in actual], [batch.num_rows for batch in batches]
+                )
+                self.assertEqual(read_int(response), 0)
+                self.assertIsNone(json.loads(response.read(read_int(response))))
+                self.assertEqual(response.read(), b"")
+
     def _driver_request(self, data_source, plan=True):
         request = io.BytesIO()
         write_with_length(f"{sys.version_info.major}.{sys.version_info.minor}".encode(), request)

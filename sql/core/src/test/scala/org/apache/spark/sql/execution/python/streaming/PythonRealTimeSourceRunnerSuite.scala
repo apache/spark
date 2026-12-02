@@ -178,85 +178,49 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     }
   }
 
-  test("interrupted stop wait defers cleanup until the stop thread exits") {
-    val drainStarted = new CountDownLatch(1)
-    val releaseDrain = new CountDownLatch(1)
-    val drainExited = new CountDownLatch(1)
-    val cleanupFinished = new CountDownLatch(1)
-    val cleanupThread = new AtomicReference[Thread]()
-    val events = new ConcurrentLinkedQueue[String]()
-    val stopThread = new Thread("python-rtm-interrupted-drain-test") {
-      override def run(): Unit = {
-        drainStarted.countDown()
-        var interrupted = false
-        try {
-          while (releaseDrain.getCount > 0) {
-            try {
-              releaseDrain.await()
-            } catch {
-              case _: InterruptedException => interrupted = true
-            }
-          }
-        } finally {
-          events.add("stop exited")
-          drainExited.countDown()
-          if (interrupted) {
-            Thread.currentThread().interrupt()
-          }
-        }
-      }
-    }
+  test("completed stop wait leaves the worker running until caller cleanup") {
+    val stopThread = new Thread(() => ())
     stopThread.start()
-    assert(drainStarted.await(10, TimeUnit.SECONDS))
+    stopThread.join(10000L)
+    assert(!stopThread.isAlive)
+    PythonRealTimeStopUtils.awaitThread(stopThread, 10000L, () => fail("Unexpected worker stop"))
+  }
 
-    def deferCleanup(thread: Thread): Unit = {
-      events.add("defer cleanup")
-      val cleanup = new Thread("python-rtm-interrupted-cleanup-test") {
-        override def run(): Unit = {
-          var interrupted = false
-          while (thread.isAlive) {
-            try {
-              thread.join()
-            } catch {
-              case _: InterruptedException => interrupted = true
-            }
-          }
-          assert(drainExited.getCount == 0)
-          events.add("cleanup")
-          cleanupFinished.countDown()
-          if (interrupted) {
-            Thread.currentThread().interrupt()
-          }
-        }
-      }
-      cleanupThread.set(cleanup)
-      cleanup.start()
-    }
-
-    Thread.currentThread().interrupt()
-    try {
-      intercept[InterruptedException] {
-        PythonRealTimeStopUtils.awaitThread(
-          stopThread,
-          timeoutMs = 10000L,
-          stopWorker = () => {
+  Seq(false, true).foreach { interrupted =>
+    test(s"stop wait terminates the worker and preserves errors - interrupted=$interrupted") {
+      val started = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val events = new ConcurrentLinkedQueue[String]()
+      val stopFailure = new IOException("worker termination failed")
+      val stopThread = new Thread(() => {
+        started.countDown()
+        try release.await() catch { case _: InterruptedException => () }
+      })
+      stopThread.start()
+      try {
+        assert(started.await(10, TimeUnit.SECONDS))
+        if (interrupted) Thread.currentThread().interrupt()
+        val error = intercept[Exception] {
+          PythonRealTimeStopUtils.awaitThread(stopThread, 10L, () => {
             events.add("stop worker")
-          },
-          deferCleanup)
+            throw stopFailure
+          })
+        }
+        if (interrupted) {
+          assert(error.isInstanceOf[InterruptedException])
+          assert(Thread.currentThread().isInterrupted)
+        } else {
+          assert(error.isInstanceOf[java.util.concurrent.TimeoutException])
+        }
+        assert(error.getSuppressed.toSeq == Seq(stopFailure))
+        assert(events.asScala.toSeq == Seq("stop worker"))
+      } finally {
+        Thread.interrupted()
+        release.countDown()
+        stopThread.join(10000L)
+        assert(!stopThread.isAlive)
       }
-      assert(Thread.currentThread().isInterrupted)
-      cleanupThread.get().interrupt()
-      assert(cleanupFinished.getCount == 1)
-      assert(stopThread.isAlive)
-    } finally {
-      Thread.interrupted()
-      releaseDrain.countDown()
-      stopThread.join(10000L)
-      Option(cleanupThread.get()).foreach(_.join(10000L))
     }
-    assert(cleanupFinished.getCount == 0)
-    assert(events.asScala.toSeq == Seq(
-      "defer cleanup", "stop worker", "stop exited", "cleanup"))
   }
 
   test("poll completion requires an explicit success trailer") {

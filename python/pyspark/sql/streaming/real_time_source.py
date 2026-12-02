@@ -19,6 +19,8 @@ import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, Tuple
 
+import pyarrow as pa
+
 from pyspark.errors import PySparkTypeError
 
 if TYPE_CHECKING:
@@ -90,7 +92,7 @@ class _RealTimePartitionReader:
                 first_poll = False
                 poll_records, offset = self.poll(remaining_ms)
                 for record in poll_records:
-                    num_records += 1
+                    num_records += record.num_rows if isinstance(record, pa.RecordBatch) else 1
                     yield record
                 latest_offset = offset
             self.offset = latest_offset
