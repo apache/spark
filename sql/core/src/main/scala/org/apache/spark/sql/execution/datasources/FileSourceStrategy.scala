@@ -216,13 +216,14 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       val partitionSet = AttributeSet(partitionColumns)
 
       // A filter on a normalized column prunes partitions through its normalized value, as it did
-      // above the padding projection. A subquery filter on one stays above the scan.
+      // above the padding projection. That includes a dynamic pruning filter, whose key becomes
+      // the normalized value. Any other subquery filter on one stays above the scan.
       // this partitionKeyFilters should be the same with the ones being executed in
       // PruneFileSourcePartitions
       val partitionFilters = filters.filter(_.deterministic).flatMap { f =>
         if (!f.references.exists(normalizedOutput.contains)) {
           Seq(f)
-        } else if (SubqueryExpression.hasSubquery(f)) {
+        } else if (SubqueryExpression.hasSubquery(f) && !f.isInstanceOf[DynamicPruningSubquery]) {
           Nil
         } else {
           Seq(CharVarcharReadNormalization.normalizeRefs(f, l.charVarcharReadMode, l.output))

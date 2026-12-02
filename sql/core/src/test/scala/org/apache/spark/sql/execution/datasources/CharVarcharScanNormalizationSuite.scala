@@ -268,6 +268,30 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("dynamic partition pruning on a normalized partition column prunes under both flags") {
+    withSQLConf(
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(flag) {
+          withTable("fact", "dim") {
+            sql("CREATE TABLE fact (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c)")
+            sql("INSERT INTO fact VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            sql("CREATE TABLE dim (k CHAR(3), w INT) USING parquet")
+            sql("INSERT INTO dim VALUES ('a', 1), ('b', 2), ('c', 3)")
+            val df = sql("SELECT f.v FROM fact f JOIN dim d ON f.c = d.k WHERE d.w = 2")
+            assert(df.collect().toSeq === Seq(Row(2)))
+            val scan = df.queryExecution.executedPlan.collectFirst {
+              case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "fact") => s
+            }.getOrElse(fail(s"no scan of fact in:\n${df.queryExecution.executedPlan}"))
+            assert(scan.metrics("numPartitions").value == 1, flag)
+          }
+        }
+      }
+    }
+  }
+
   test("a scan without CHAR or VARCHAR columns is not normalized") {
     withSQLConf(scanOn) {
       withTempDir { dir =>
