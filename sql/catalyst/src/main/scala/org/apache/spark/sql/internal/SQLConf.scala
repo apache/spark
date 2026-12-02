@@ -8862,6 +8862,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_SCHEMA_MERGE_KEEP_STALE_CHAR_VARCHAR_TYPE_STRING =
+    buildConf("spark.sql.legacy.schemaMerge.keepStaleCharVarcharTypeString")
+      .internal()
+      .doc("When true, schema merging keeps the first schema's declared CHAR/VARCHAR type for " +
+        "a field even when the merged type or the other schema's declared type differs. When " +
+        "false, the declared type is rebuilt from both schemas, or removed when they do not " +
+        "merge.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS =
     buildConf("spark.sql.legacy.readFileSourceTableCacheIgnoreOptions")
       .internal()
@@ -11563,6 +11575,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def preserveCharVarcharTypeInfo: Boolean = getConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO)
 
   def charVarcharStandardSemantics: Boolean = getConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS)
+
+  def legacySchemaMergeKeepStaleCharVarcharTypeString: Boolean =
+    getConf(SQLConf.LEGACY_SCHEMA_MERGE_KEEP_STALE_CHAR_VARCHAR_TYPE_STRING)
 
   def avoidDoubleFilterEval: Boolean = getConf(AVOID_DOUBLE_FILTER_EVAL)
 
