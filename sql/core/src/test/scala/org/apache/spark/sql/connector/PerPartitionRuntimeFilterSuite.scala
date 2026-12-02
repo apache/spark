@@ -48,6 +48,7 @@ import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.util.sketch.BloomFilter
 
 /**
  * Tests per-partition runtime bloom filters, which the scan of the application side applies as a
@@ -945,6 +946,93 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
     withSQLConf(RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> Long.MaxValue.toString) {
       withoutGlobalBloomFilter("dim") {
         assert(executedSizes(join()).map(_._1) == Seq(-Math.floorDiv(-Long.MaxValue, 3L)))
+      }
+    }
+  }
+
+  test("the per-partition expected number of items and number of bits take the place of the " +
+      "global ones") {
+    createTables()
+    withSQLConf(
+        CBO_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+        RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "2400",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS.key -> "600",
+        RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS.key -> "6000") {
+      withoutGlobalBloomFilter("dim") {
+        assert(executedSizes(join()) == Seq((400L, 4000L)),
+          "twice the 600 expected items and the 6000 bits over 3 keys")
+      }
+    }
+  }
+
+  test("a per-partition bloom filter has a creation side threshold of its own") {
+    // A creation side over the threshold of a bloom filter of all its keys can get a per-partition
+    // one. Its shares are then checked against the per-partition threshold. `dim` has 3 partition
+    // keys.
+    withSQLConf(CBO_ENABLED.key -> "false") {
+      createTables()
+      val size = creationSideSize("dim")
+      // At a quarter of it, the creation side needs 4 partition keys or more.
+      withoutGlobalBloomFilter("dim") {
+        withSQLConf(
+            RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key -> (size / 4).toString) {
+          val df = join()
+          assert(perPartitionFilters(df).size == 1, "test setup: the rule added it")
+          checkAnswer(df, expectedRows)
+          assert(storageFilterScans(df.queryExecution.executedPlan).isEmpty,
+            df.queryExecution.executedPlan)
+        }
+      }
+      // At half of it, the creation side spans 2 per-partition thresholds, so it needs 2 partition
+      // keys.
+      val half = (size + 1) / 2
+      withSQLConf(
+          RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> (size / 4).toString,
+          RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key -> half.toString,
+          RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+          RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "2400") {
+        assert(executedSizes(join()) == Seq((200L, 1600L)),
+          "twice the 300 expected items and the 2400 bits over 3 keys")
+      }
+    }
+  }
+
+  test("with a row count, each per-partition bloom filter gets the number of bits its share of " +
+      "the row count needs for its expected false positive probability") {
+    // With CBO, the creation side of `dim` with `flag = 1` keeps a row count. CBO estimates 3,
+    // one for each of its 3 partition keys, though its 4 rows are 3 in bucket 1 and 1 in bucket 3.
+    createTables()
+    withSQLConf(CBO_ENABLED.key -> "true") {
+      withoutGlobalBloomFilter("dim") {
+        // Without a probability, each gets the bits of a bloom filter of a whole creation side.
+        assert(executedSizes(join()) == Seq((1L, BloomFilter.optimalNumOfBits(1L,
+          conf.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS),
+          conf.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)))))
+        withSQLConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.01") {
+          assert(executedSizes(join()) == Seq((1L, BloomFilter.optimalNumOfBits(1L, 0.01))))
+        }
+      }
+    }
+  }
+
+  test("each per-partition bloom filter gets the number of bits its share of the expected items " +
+      "needs for its expected false positive probability") {
+    createTables()
+    def numBits(fpp: Double): Long = BloomFilter.optimalNumOfBits(200L, fpp)
+    withSQLConf(
+        CBO_ENABLED.key -> "false",
+        RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "300",
+        RUNTIME_BLOOM_FILTER_NUM_BITS.key -> "2400") {
+      withoutGlobalBloomFilter("dim") {
+        // The per-partition bloom filters take the global probability.
+        withSQLConf(RUNTIME_BLOOM_FILTER_FPP.key -> "0.01") {
+          assert(executedSizes(join()) == Seq((200L, numBits(0.01))))
+          // Their own takes its place.
+          withSQLConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key -> "0.001") {
+            assert(executedSizes(join()) == Seq((200L, numBits(0.001))))
+          }
+        }
       }
     }
   }

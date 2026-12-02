@@ -1032,7 +1032,7 @@ object SQLConf {
         "more. Adaptive query execution does that again on each re-planning. Each bloom filter " +
         "is sized for an even share of the creation side over its partition keys. A " +
         "per-partition bloom filter is also dropped when that share is over " +
-        "spark.sql.optimizer.runtime.bloomFilter.creationSideThreshold. " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.creationSideThreshold. " +
         "The read of a DELETE, UPDATE or MERGE that rewrites whole groups of rows, such as " +
         "files, gets none. " +
         "The number of per-partition bloom filters has a limit of its own, the value of " +
@@ -1047,8 +1047,9 @@ object SQLConf {
     buildConf("spark.sql.optimizer.runtime.bloomFilter.creationSideThreshold")
       .doc("Size threshold of the bloom filter creation side plan. Estimated size needs to be " +
         "under this value to try to inject a bloom filter, unless the creation side is fully " +
-        "materialized and has accurate statistics. A per-partition bloom filter needs only an " +
-        "even share of the creation side over its partition keys to be under it.")
+        "materialized and has accurate statistics. A creation side over it can get a " +
+        "per-partition bloom filter instead, see " +
+        s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_ENABLED.key}.")
       .version("3.3.0")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("10MB")
@@ -1091,7 +1092,8 @@ object SQLConf {
 
   val RUNTIME_BLOOM_FILTER_NUM_BITS =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.numBits")
-      .doc("The default number of bits to use for the runtime bloom filter")
+      .doc("The default number of bits to use for the runtime bloom filter, when " +
+        "spark.sql.optimizer.runtime.bloomFilter.fpp is not set.")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The number of bits must be positive.")
@@ -1118,6 +1120,67 @@ object SQLConf {
       .intConf
       .checkValues(Set(2, 3))
       .createWithDefault(3)
+
+  val RUNTIME_BLOOM_FILTER_FPP =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.fpp")
+      .doc("The expected false positive probability of a runtime bloom filter. When set, a " +
+        "bloom filter of all the keys of a creation side gets the number of bits its expected " +
+        s"number of items needs for it, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}. Its " +
+        "expected number of items is the creation side's row count when known, or else " +
+        s"${RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key}. When not set, one without a row count " +
+        s"gets ${RUNTIME_BLOOM_FILTER_NUM_BITS.key}. One with a row count gets the number of " +
+        "bits its row count needs for a false positive probability of 3% at " +
+        s"${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key} items, and lower for fewer items. " +
+        "Per-partition bloom filters take this value too, unless " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp is set.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doubleConf
+      .checkValue(p => p > 0 && p < 1, "The false positive probability must be in (0, 1).")
+      .createOptional
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.creationSideThreshold")
+      .doc("Size threshold of the input of a per-partition bloom filter, an even share of the " +
+        "creation side over its partition keys. A per-partition bloom filter is dropped when " +
+        "that share is over it. A creation side gets a per-partition bloom filter only when " +
+        s"it is over ${RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key}. For a creation side " +
+        "with no row count, it is also the unit of " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems and " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.numBits. So raising it also gives " +
+        "each per-partition bloom filter fewer expected items and bits.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems")
+      .doc("The expected number of items of a creation side with no row count, for each " +
+        s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
+        "per-partition bloom filters share them evenly.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp")
+      .doc("The expected false positive probability of each per-partition bloom filter. When " +
+        s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
+        "per-partition bloom filter gets the number of bits its share of the expected items " +
+        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.numBits")
+      .doc("The number of bits for a creation side with no row count, for each " +
+        s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
+        "per-partition bloom filters share them evenly. Not used when " +
+        s"${RUNTIME_BLOOM_FILTER_FPP.key} or ${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key} is set.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_NUM_BITS)
 
   val RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED =
     buildConf("spark.sql.optimizer.runtime.rowLevelOperationGroupFilter.enabled")

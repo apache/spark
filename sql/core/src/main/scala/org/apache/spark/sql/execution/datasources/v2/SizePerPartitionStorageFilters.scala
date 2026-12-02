@@ -33,9 +33,11 @@ import org.apache.spark.sql.execution.exchange.{EnsureRequirements, Exchange}
  * spreads or repeats them.
  *
  * Each bloom filter expects an even share of the creation side's items over its partition keys.
- * Without a row count, it also gets an even share of the creation side's bits. The scan is planned
- * without them when the creation side reports no partition keys, or too few for each share to be
- * within the size threshold of a bloom filter's input. An aggregate this rule keeps reads a
+ * With an expected false positive probability, it gets the bits that share needs for it, up to
+ * the max number of bits.
+ * Otherwise, without a row count, it gets an even share of the creation side's bits. The scan is
+ * planned without them when the creation side reports no partition keys, or too few for each share
+ * to be within the size threshold of a bloom filter's input. An aggregate this rule keeps reads a
  * creation side that reports its partition keys, so `EnsureRequirements` puts no exchange below it.
  * Rules that look for exchanges at the leaves of a plan rely on that, such as
  * `CoalesceShufflePartitions`.
@@ -71,7 +73,7 @@ case class SizePerPartitionStorageFilters(
         case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate)) =>
           sizeOf(aggregate, filter.sizing) match {
             case Some((numItems, numBits)) =>
-              scan.withNewChildren(Seq(withSize(aggregate, numItems, numBits)))
+              scan.withNewChildren(Seq(withSize(aggregate, numItems, numBits, filter.sizing.fpp)))
             case None => scan.withoutPerPartitionBloomFilter
           }
       })
@@ -109,18 +111,19 @@ case class SizePerPartitionStorageFilters(
     }
   }
 
-  // `plan` with each bloom filter of its aggregates expecting `numItems` items, with `numBits` bits
-  // when set, or else the number of bits those items need.
-  private def withSize(plan: SparkPlan, numItems: Long, numBits: Option[Long]): SparkPlan =
+  // `plan` with each bloom filter of its aggregates sized for `numItems` items with
+  // `BloomFilterAggregate.sized`.
+  private def withSize(
+      plan: SparkPlan,
+      numItems: Long,
+      numBits: Option[Long],
+      fpp: Option[Double]): SparkPlan =
     plan match {
       case aggregate: BaseAggregateExec =>
         aggregate.transformExpressions {
           case b: BloomFilterAggregate =>
-            val size = numBits.fold(new BloomFilterAggregate(b.child, numItems)) { bits =>
-              new BloomFilterAggregate(b.child, Literal(numItems), Literal(bits))
-            }
-            b.withNewChildren(size.children)
-        }.withNewChildren(Seq(withSize(aggregate.child, numItems, numBits)))
+            b.withNewChildren(BloomFilterAggregate.sized(b.child, numItems, numBits, fpp).children)
+        }.withNewChildren(Seq(withSize(aggregate.child, numItems, numBits, fpp)))
       case other => other
     }
 
