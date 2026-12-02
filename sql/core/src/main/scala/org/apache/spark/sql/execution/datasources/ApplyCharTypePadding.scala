@@ -83,11 +83,11 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
       val newPlan = plan match {
         case c: InsertIntoHadoopFsRelationCommand if flagOn && !hasWriteCommand(c.query) =>
-          c.copy(query = padRelations(c.query, scanOwned = true))
+          padWriteQuery(c, c.query)(q => c.copy(query = q))
         case c: InsertIntoDataSourceCommand if flagOn && !hasWriteCommand(c.query) =>
-          c.copy(query = padRelations(c.query, scanOwned = true))
+          padWriteQuery(c, c.query)(q => c.copy(query = q))
         case c: CreateDataSourceTableAsSelectCommand if flagOn && !hasWriteCommand(c.query) =>
-          c.copy(query = padRelations(c.query, scanOwned = true))
+          padWriteQuery(c, c.query)(q => c.copy(query = q))
         case _ =>
           padRelations(plan, scanOwned = flagOn && !hasWriteCommand(plan))
       }
@@ -96,6 +96,22 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     } else {
       ApplyCharTypePaddingHelper.paddingForStringComparison(
         plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+    }
+  }
+
+  // The source query of a write reads like a query, see the case above. The write command is
+  // rebuilt only if the query changes, and keeps its tags: DataSource tags the command with the
+  // callback that prepares the write, and a rebuilt command without it would drop the table
+  // before a write that then fails.
+  private def padWriteQuery[C <: LogicalPlan](cmd: C, query: LogicalPlan)(
+      withQuery: LogicalPlan => C): C = {
+    val newQuery = padRelations(query, scanOwned = true)
+    if (newQuery eq query) {
+      cmd
+    } else {
+      val newCmd = withQuery(newQuery)
+      newCmd.copyTagsFrom(cmd)
+      newCmd
     }
   }
 
