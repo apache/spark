@@ -89,28 +89,28 @@ class PrepareMergeTitleTests(unittest.TestCase):
             with self.subTest(title=title):
                 result, prompt, errors, output = self._prepare(title)
                 self.assertEqual(result, title)
-                self.assertFalse(prompt.called)
+                prompt.assert_not_called()
                 self.assertEqual(errors, [])
                 self.assertEqual(output, "")
 
     def test_an_unchanged_title_is_not_reprinted(self):
         result, prompt, errors, output = self._prepare("[SPARK-1234][SQL] Fix")
         self.assertEqual(result, "[SPARK-1234][SQL] Fix")
-        self.assertFalse(prompt.called)
+        prompt.assert_not_called()
         self.assertEqual(errors, [])
         self.assertEqual(output, "")
 
     def test_component_case_and_followup_are_normalized(self):
         result, prompt, errors, output = self._prepare("[SPARK-1234][FOLLOWUP][sql] Fix")
         self.assertEqual(result, "[SPARK-1234][SQL][FOLLOWUP] Fix")
-        self.assertFalse(prompt.called)
+        prompt.assert_not_called()
         self.assertEqual(errors, [])
         self.assertEqual(output, "Normalized title: [SPARK-1234][SQL][FOLLOWUP] Fix\n")
 
     def test_version_tags_move_ahead_of_components(self):
         result, prompt, errors, output = self._prepare("[SPARK-1234][SQL][4.2][sql] Fix")
         self.assertEqual(result, "[SPARK-1234][4.2][SQL] Fix")
-        self.assertFalse(prompt.called)
+        prompt.assert_not_called()
         # A version tag is not an unknown tag, so there is no warning.
         self.assertEqual(errors, [])
         self.assertEqual(output, "Normalized title: [SPARK-1234][4.2][SQL] Fix\n")
@@ -119,12 +119,12 @@ class PrepareMergeTitleTests(unittest.TestCase):
         wrapped = ' Revert "[SPARK-1234][SQL] Fix" '
         result, prompt, errors, output = self._prepare(wrapped)
         self.assertEqual(result, 'Revert "[SPARK-1234][SQL] Fix"')
-        self.assertFalse(prompt.called)
+        prompt.assert_not_called()
         self.assertEqual(errors, [])
         self.assertEqual(output, 'Normalized title: Revert "[SPARK-1234][SQL] Fix"\n')
         result, prompt, errors, output = self._prepare(" [SPARK-1234][SQL] Fix ")
         self.assertEqual(result, "[SPARK-1234][SQL] Fix")
-        self.assertFalse(prompt.called)
+        prompt.assert_not_called()
         self.assertEqual(errors, [])
         self.assertEqual(output, "Normalized title: [SPARK-1234][SQL] Fix\n")
 
@@ -140,7 +140,7 @@ class PrepareMergeTitleTests(unittest.TestCase):
         self.assertEqual(result, "[SPARK-1234][SQL][BOGUS] Fix")
         self.assertEqual(errors, ["Title has unknown tag(s): [BOGUS]"])
         self.assertEqual(output, "")
-        self.assertFalse(prompt.called)
+        prompt.assert_not_called()
 
     def test_malformed_title_fails(self):
         result, prompt, errors, output = self._prepare("[SQL] Fix")
@@ -149,7 +149,7 @@ class PrepareMergeTitleTests(unittest.TestCase):
             "Malformed PR title: title must start with [SPARK-NNNNN], [MINOR], "
             "or [TRIVIAL]: '[SQL] Fix'",
         )
-        self.assertFalse(prompt.called)
+        prompt.assert_not_called()
         self.assertEqual(errors, [])
         self.assertEqual(output, "")
 

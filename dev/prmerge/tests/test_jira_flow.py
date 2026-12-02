@@ -101,8 +101,9 @@ class RevertJiraIssueTests(unittest.TestCase):
             update={"fixVersions": [{"remove": {"name": "5.0.0"}}]}
         )
         for answers in (["", "n"], ["", ""], ["skip"]):
-            issue, _, _ = self._revert(answers, catalog)
-            issue.update.assert_not_called()
+            with self.subTest(answers=answers):
+                issue, _, _ = self._revert(answers, catalog)
+                issue.update.assert_not_called()
 
     def test_released_archived_and_unknown_versions_are_rejected(self):
         issue, _, output = self._revert(["4.2.1", "4.2.0", "9.9.9", "", "y"], _catalog())
@@ -135,16 +136,18 @@ class RevertJiraIssueTests(unittest.TestCase):
 
     def test_resolved_and_closed_tickets_can_be_reopened_with_nothing_left(self):
         for status in ("Resolved", "Closed"):
-            issue, client, _ = self._revert(["y"], [], status=status, transitions=_REOPEN)
-            client.transitions.assert_called_once_with("SPARK-1234")
-            client.transition_issue.assert_called_once_with("SPARK-1234", "3")
-            issue.update.assert_not_called()
+            with self.subTest(status=status):
+                issue, client, _ = self._revert(["y"], [], status=status, transitions=_REOPEN)
+                client.transitions.assert_called_once_with("SPARK-1234")
+                client.transition_issue.assert_called_once_with("SPARK-1234", "3")
+                issue.update.assert_not_called()
 
     def test_reopening_is_optional_and_independent_of_removal(self):
         for answer in ("n", ""):
-            _, client, _ = self._revert([answer], [], status="Closed", transitions=_REOPEN)
-            client.transitions.assert_not_called()
-            client.transition_issue.assert_not_called()
+            with self.subTest(answer=answer):
+                _, client, _ = self._revert([answer], [], status="Closed", transitions=_REOPEN)
+                client.transitions.assert_not_called()
+                client.transition_issue.assert_not_called()
 
         issue, client, _ = self._revert(
             ["", "y", "y"], _catalog(), status="Closed", transitions=_REOPEN
@@ -153,11 +156,12 @@ class RevertJiraIssueTests(unittest.TestCase):
         client.transition_issue.assert_called_once_with("SPARK-1234", "3")
 
         for answers in (["skip", "y"], ["", "n", "y"]):
-            issue, client, _ = self._revert(
-                answers, _catalog(), status="Closed", transitions=_REOPEN
-            )
-            issue.update.assert_not_called()
-            client.transition_issue.assert_called_once_with("SPARK-1234", "3")
+            with self.subTest(answers=answers):
+                issue, client, _ = self._revert(
+                    answers, _catalog(), status="Closed", transitions=_REOPEN
+                )
+                issue.update.assert_not_called()
+                client.transition_issue.assert_called_once_with("SPARK-1234", "3")
 
         issue, client, _ = self._revert(
             ["", "y", "n"], _catalog(), status="Closed", transitions=_REOPEN
@@ -206,9 +210,10 @@ class RevertJiraIssueTests(unittest.TestCase):
 
     def test_active_tickets_are_not_reopened(self):
         for status in ("Open", "In Progress", "Reopened"):
-            _, client, _ = self._revert([], [], status=status, transitions=_REOPEN)
-            client.transitions.assert_not_called()
-            client.transition_issue.assert_not_called()
+            with self.subTest(status=status):
+                _, client, _ = self._revert([], [], status=status, transitions=_REOPEN)
+                client.transitions.assert_not_called()
+                client.transition_issue.assert_not_called()
 
 
 class UpdateJiraForPrTests(unittest.TestCase):
