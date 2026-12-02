@@ -3532,10 +3532,13 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     // the join keys name `years(ts)`, so the spec is built, and then no position covers a cluster
     // key.
     //
-    // Projecting onto no position coalesces every partition into one. Before the guard in
-    // `createShuffleSpec` this planned as a storage-partitioned join over a single partition per
-    // side, two `GroupPartitionsExec`s and no shuffle, which is correct and ruinous. The spec now
-    // comes back unprojected, `areKeysCompatible` refuses it, and the join takes the shuffle.
+    // The join key is `years(ts)` itself, so each side's partition expression is its own
+    // clustering key. The V2 co-partition key requirement looks at the expression's reference,
+    // `ts`, which is not a key, so it refuses this form and is turned off here. The projection
+    // guard is what keeps the spec from projecting onto no position, which would coalesce every
+    // partition into one; the pair is then taken as it stands. The first two assertions pin the
+    // projection guard (no grouping, no collapse); the last two pin the pairing (no shuffle, and
+    // the plan validates).
     val exprTs = AttributeReference("ts", IntegerType)()
     val transform = years(exprTs)
     val keys = Seq(InternalRow(1), InternalRow(2))
@@ -3549,8 +3552,11 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       val planned = EnsureRequirements.apply(smj)
       assert(groupPartitionsNodes(planned).isEmpty,
         "a grouping here could only be the one that collapses both sides onto a single partition")
-      assert(planned.collect { case s: ShuffleExchangeExec => s }.size == 2,
-        "neither side can serve the distribution, so both are shuffled")
+      assert(planned.children.forall(_.outputPartitioning.numPartitions == keys.size),
+        "the pair keeps its partitions instead of collapsing to one")
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.isEmpty,
+        "a layout placed by its own key pairs as it stands")
+      assert(ValidateRequirements.validate(planned))
     }
   }
 

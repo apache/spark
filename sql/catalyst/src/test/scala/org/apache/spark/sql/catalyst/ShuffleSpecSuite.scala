@@ -1184,11 +1184,11 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       KeyedPartitioning(Seq(a), keys.map(k => InternalRow(k)))
         .withLayout(_.copy(unknownKeysOrigin = routing(hasUnknown))), distribution)
 
-    // `isExpressionCompatible` admits an identity-vs-transform pair when compatible transforms
-    // are allowed, but then the two sides' partition keys live in different domains: raw values
-    // on the identity side and bucket ids on the transform side. The unknown-keyed subset test
-    // would compare unrelated numbers, so the marker path must require the same partition
-    // function per position instead.
+    // `isTransformExpressionCompatible` admits an identity-vs-transform pair when compatible
+    // transforms are allowed, but then the two sides' partition keys live in different domains:
+    // raw values on the identity side and bucket ids on the transform side. The unknown-keyed
+    // subset test would compare unrelated numbers, so the marker path must require the same
+    // partition function per position instead.
     withSQLConf(
         SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
@@ -1383,6 +1383,83 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-62561: a layout placed by its own cluster key pairs as it stands") {
+    // A one-side shuffle builds the shuffled side's layout on its own join key expression, which
+    // can be over several columns. `keyPositions` maps that expression to nothing, yet the layout
+    // is placed by the key it *is*, and `keysSatisfy` admits the form. Pairing it with the keyed
+    // side must take it as it stands; otherwise the rule shuffles it onto the keys it already has.
+    val id = $"id".int
+    val otherId = $"otherId".int
+    val a = $"a".int
+    val b = $"b".int
+    val key = a + b
+    val otherKey = $"k".int
+    val left = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(key), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(id, key)))
+    val right = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(otherKey), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(otherId, otherKey)))
+
+    assert(left.keyPositions.forall(_.isEmpty), "test setup: two references map to no position")
+    assert(left.isCompatibleWith(right) && right.isCompatibleWith(left))
+    assert(left.areKeysCompatible(right, allowReduce = false))
+
+    // The mark a one-side shuffle leaves does not change the answer: the other side's declared
+    // keys are a subset of the marked side's, which is what the unknown-key rule asks for.
+    val marked = left.copy(partitioning =
+      left.partitioning.withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))))
+    assert(marked.isCompatibleWith(right))
+    // Two marked sides pair only while both still route their undeclared rows by the hash.
+    val lost = right.copy(partitioning =
+      right.partitioning.withLayout(_.copy(unknownKeysOrigin = Some(ROUTING_LOST))))
+    assert(!marked.isCompatibleWith(lost), "routing lost on the other side")
+
+    // Equal positions are not enough: both layouts have to describe the same partition keys.
+    val otherKeys = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(otherKey), Seq(InternalRow(2))),
+      ClusteredDistribution(Seq(otherId, otherKey)))
+    assert(!left.isCompatibleWith(otherKeys), "different partition key rows")
+
+    // The partition count is checked as well.
+    val morePartitions = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(otherKey), Seq(InternalRow(1), InternalRow(2))),
+      ClusteredDistribution(Seq(otherId, otherKey)))
+    assert(!left.isCompatibleWith(morePartitions), "different partition counts")
+
+    // Both expressions have to be the key at the same position.
+    val swapped = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(otherKey), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(otherKey, otherId)))
+    assert(!left.isCompatibleWith(swapped), "position 1 against position 0")
+
+    // A transform over the key is not the key, and still needs the shuffle.
+    val transformed = KeyedShuffleSpec(
+      KeyedPartitioning(
+        Seq(TransformExpression(TestBucketFunction, Seq(key), Some(4))), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(id, key)))
+    assert(!transformed.isCompatibleWith(right))
+
+    // A transform that *is* the cluster key of its distribution pairs the same way.
+    val bucketA = TransformExpression(TestBucketFunction, Seq(a), Some(4))
+    val bucketB = TransformExpression(TestBucketFunction, Seq(b), Some(4))
+    val byBucket = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(bucketA), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(bucketA)))
+    val byBucketOther = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(bucketB), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(bucketB)))
+    assert(byBucket.isCompatibleWith(byBucketOther))
+
+    // A transform that is its own key still has to take a bare column: the reduce rebuilds it over
+    // the other side's key, which such an argument would lose.
+    val overExpression = TransformExpression(TestBucketFunction, Seq(key), Some(4))
+    val byOverExpression = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(overExpression), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(overExpression)))
+    assert(!byOverExpression.isCompatibleWith(byOverExpression))
+  }
+
   test("SPARK-60277: concat preserves routing only for one grouped nonempty leg") {
     val a = $"a".int
     def kp(keys: Int*): KeyedPartitioning =
@@ -1477,7 +1554,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         ClusteredDistribution(Seq(a)))
 
     // `allowCompatibleTransforms` lets a differing-bucket-count pair through
-    // `isExpressionCompatible`, and both specs declare the key set {0, 1}, so any
+    // `isTransformExpressionCompatible`, and both specs declare the key set {0, 1}, so any
     // refusal below can only come from the same-function gate on the marker path, not the keys.
     withSQLConf(
         SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",

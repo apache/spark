@@ -146,6 +146,22 @@ case class ClusteredDistribution(
   /** Whether every cluster key is named by one of `expressions`. */
   def allClusterKeysAmong(expressions: Iterable[Expression]): Boolean =
     clustering.forall(key => expressions.exists(_.semanticEquals(key)))
+
+  /**
+   * The positions each clustering key occupies, keyed by its canonical form. A key may repeat,
+   * e.g. [a, b, b]. Read-only: the sets are shared and must not be mutated.
+   *
+   * Shared by the shuffle specs, so the reference form and the identity form compare keys by one
+   * rule.
+   */
+  private[sql] lazy val clusteringKeyPositions: Map[Expression, BitSet] = {
+    val positions = mutable.Map.empty[Expression, BitSet]
+    clustering.zipWithIndex.foreach { case (key, i) =>
+      positions.update(key.canonicalized,
+        positions.getOrElse(key.canonicalized, BitSet.empty) + i)
+    }
+    positions.toMap
+  }
 }
 
 /**
@@ -1198,10 +1214,11 @@ case class KeyedPartitioning(
       // is usable and is what a consumer is offered: the other child is laid out on the keys in the
       // order this one reports them. With the V2 co-partition key requirement on (see
       // `meetsCoPartitionKeyRequirement`), `canCreatePartitioning` also asks the keys to cover
-      // every clustering key. Where the layout narrows, one `keyPositions` entry is empty, and
-      // `canCreatePartitioning` and `areKeysCompatible` both turn the spec away. Nothing is lost
-      // there, because `keysSatisfy` does not call such a child grouped on the operation keys
-      // either.
+      // every clustering key. Where `keyPositions` maps an expression to nothing,
+      // `canCreatePartitioning` turns the spec away. For an expression that is no cluster key and
+      // no function of one, nothing is lost: `keysSatisfy` does not call such a child grouped
+      // either. An expression that *is* a cluster key is the identity form, which cannot serve as
+      // a template but does pair as it stands: `areKeysCompatible` reads `pairingPositions`.
       if (mayContainUnknownPartitionKeys) {
         return result
       }
@@ -1572,11 +1589,12 @@ case class PartitioningCollection(partitionings: Seq[Partitioning])
     // `maySatisfyAfterProjection`, not `satisfies`. A spec says what its partitioning could
     // co-partition on, and a grouped `KeyedPartitioning` whose keys are coarser than the
     // operation's still can, through the projection a `GroupPartitionsExec` performs. That is the
-    // admission set this filter had before `satisfies` became strict, up to one shape it now also
-    // keeps, a partition expression that *is* a cluster key, which `areKeysCompatible` turns away
-    // anyway. The set matters because the planner's `shuffleToCoPartition` reads it through here to
-    // pick the layout the other children are laid out on, and a member this filter drops is one the
-    // collection cannot offer as that layout.
+    // admission set this filter had before `satisfies` became strict, plus one shape: a partition
+    // expression that *is* a cluster key. That member pairs as it stands (see
+    // `KeyedShuffleSpec.identityPositions`), so the collection has to keep it to answer for the
+    // pair. The set matters because the planner's `shuffleToCoPartition` reads it through here,
+    // both to pick the layout the other children are laid out on and to pair the sides, and a
+    // member this filter drops cannot be offered for either role.
     //
     // Every admitted member stays, because `isCompatibleWith` answers for any of them and the
     // collection cannot know which one the other side matched.
@@ -1868,10 +1886,10 @@ sealed trait ShuffleSpec {
    * Note that Spark assumes this to be reflexive, symmetric and transitive. Some specs are not
    * reflexive:
    *  - a [[RangeShuffleSpec]], whose boundaries are sampled;
-   *  - a [[KeyedShuffleSpec]] with a partition expression that `keyPositions` maps to no cluster
-   *    key, e.g. `years(ts)` clustered on `years(ts)`, or `bucket(4, b + c)`;
-   *  - a [[KeyedShuffleSpec]] with a partition expression that is neither a column nor a transform,
-   *    e.g. `b + 1` or `s.a`.
+   *  - a [[KeyedShuffleSpec]] whose partition expression `keyPositions` maps to no cluster key
+   *    and which is not that cluster key itself, e.g. `bucket(4, b + c)` clustered on `b + c`;
+   *  - a [[KeyedShuffleSpec]] whose partition expression is neither a column nor a transform and
+   *    is not its own clustering key, e.g. `b + 1` clustered on `b`, or `s.a` clustered on `s`.
    * None of them answers [[canCreatePartitioning]], which keeps the planner from picking one as
    * the layout to shuffle the other children onto.
    */
@@ -1979,11 +1997,11 @@ private object HashShuffleSpecCompatibility {
       leftDistribution: ClusteredDistribution,
       leftNumPartitions: Int,
       leftExpressions: Seq[Expression],
-      leftHashKeyPositions: Seq[mutable.BitSet],
+      leftHashKeyPositions: Seq[BitSet],
       rightDistribution: ClusteredDistribution,
       rightNumPartitions: Int,
       rightExpressions: Seq[Expression],
-      rightHashKeyPositions: Seq[mutable.BitSet]): Boolean = {
+      rightHashKeyPositions: Seq[BitSet]): Boolean = {
     leftDistribution.clustering.length == rightDistribution.clustering.length &&
     leftNumPartitions == rightNumPartitions &&
     leftExpressions.length == rightExpressions.length &&
@@ -1998,21 +2016,15 @@ case class HashShuffleSpec(
     distribution: ClusteredDistribution) extends LeafShuffleSpec {
 
   /**
-   * A sequence where each element is a set of positions of the hash partition key to the cluster
-   * keys. For instance, if cluster keys are [a, b, b] and hash partition keys are [a, b], the
-   * result will be [(0), (1, 2)].
+   * Per hash partition expression, the positions of the clustering keys it is. For cluster keys
+   * [a, b, b] and hash partition keys [a, b], the result is [(0), (1, 2)].
    *
-   * This is useful to check compatibility between two `HashShuffleSpec`s. If the cluster keys are
-   * [a, b, b] and [x, y, z] for the two join children, and the hash partition keys are
-   * [a, b] and [x, z], they are compatible. With the positions, we can do the compatibility check
-   * by looking at if the positions of hash partition keys from two sides have overlapping.
+   * Two `HashShuffleSpec`s are compatible when each pair of their expressions shares a position:
+   * for cluster keys [a, b, b] and [x, y, z] and hash partition keys [a, b] and [x, z], the pairs
+   * overlap at every index.
    */
-  lazy val hashKeyPositions: Seq[mutable.BitSet] = {
-    val distKeyToPos = mutable.Map.empty[Expression, mutable.BitSet]
-    distribution.clustering.zipWithIndex.foreach { case (distKey, distKeyPos) =>
-      distKeyToPos.getOrElseUpdate(distKey.canonicalized, mutable.BitSet.empty).add(distKeyPos)
-    }
-    partitioning.expressions.map(k => distKeyToPos.getOrElse(k.canonicalized, mutable.BitSet.empty))
+  lazy val hashKeyPositions: Seq[BitSet] = partitioning.expressions.map { k =>
+    distribution.clusteringKeyPositions.getOrElse(k.canonicalized, BitSet.empty)
   }
 
   override def isCompatibleWith(other: ShuffleSpec): Boolean = other match {
@@ -2083,12 +2095,8 @@ case class NullAwareHashShuffleSpec(
     partitioning: NullAwareHashPartitioning,
     distribution: ClusteredDistribution) extends LeafShuffleSpec {
 
-  lazy val hashKeyPositions: Seq[mutable.BitSet] = {
-    val distKeyToPos = mutable.Map.empty[Expression, mutable.BitSet]
-    distribution.clustering.zipWithIndex.foreach { case (distKey, distKeyPos) =>
-      distKeyToPos.getOrElseUpdate(distKey.canonicalized, mutable.BitSet.empty).add(distKeyPos)
-    }
-    partitioning.expressions.map(k => distKeyToPos.getOrElse(k.canonicalized, mutable.BitSet.empty))
+  lazy val hashKeyPositions: Seq[BitSet] = partitioning.expressions.map { k =>
+    distribution.clusteringKeyPositions.getOrElse(k.canonicalized, BitSet.empty)
   }
 
   override def isCompatibleWith(other: ShuffleSpec): Boolean = other match {
@@ -2193,9 +2201,9 @@ case class KeyReducer(reducer: Reducer[_, _], reducedExpression: TransformExpres
  */
 case class IdentityReducer(transform: TransformExpression) extends Reducer[Any, Any] {
   // `transform` is over a single bare column, which is bound to ordinal 0 of the single-value row
-  // `reduce` evaluates it against. `KeyedShuffleSpec.isExpressionCompatible` admits only bare
-  // column arguments here, and `keyPositions` maps an expression to a position only when it has
-  // one reference.
+  // `reduce` evaluates it against. Both routes into the reduce ask for that: the identity clause
+  // through `canPairAsItsKey`, and `isTransformExpressionCompatible` through its argument shape.
+  // `keyPositions` maps an expression to a position only when it has one reference.
   @transient private lazy val bound: Expression =
     BindReferences.bindReference(transform, AttributeSeq(transform.references.toSeq))
 
@@ -2222,8 +2230,9 @@ case class IdentityReducer(transform: TransformExpression) extends Reducer[Any, 
  *                         consumer can be laid out on, and so does the second where every
  *                         partition expression covers a clustering key. A marked claim that
  *                         narrows does not: one `keyPositions` entry is empty there, which
- *                         `canCreatePartitioning` and `areKeysCompatible` both turn away. With
- *                         the V2 co-partition key requirement on (see
+ *                         `canCreatePartitioning` turns away. Pairing is a separate question:
+ *                         `areKeysCompatible` also reads `pairingPositions`. With the V2
+ *                         co-partition key requirement on (see
  *                         `KeyedPartitioning.meetsCoPartitionKeyRequirement`), a spec that can be
  *                         laid out on also needs the keys to cover every clustering key. See
  *                         `KeyedPartitioning.createShuffleSpec`.
@@ -2243,15 +2252,14 @@ case class KeyedShuffleSpec(
   /**
    * Per partition expression, the positions of the clustering keys it is a function *of*. For
    * cluster keys [a, b, b] and partition expressions [bucket(4, a), years(b)], the result is
-   * [(0), (1, 2)]. The mapping is very similar to `HashShuffleSpec`'s.
+   * [(0), (1, 2)]. `HashShuffleSpec.hashKeyPositions` is the same map read by expression.
    *
    * `createPartitioning` rebuilds the expression over another clustering from this, and
-   * `areKeysCompatible` reads an overlap as "these two expressions are functions of a common
-   * cluster key". Both readings need the cluster key the expression consumes, which is why
-   * this looks at the expression's reference and not at the expression itself. An expression that
-   * *is* a cluster key therefore maps to nothing here, while
-   * `KeyedPartitioning.positionsCoveringClusterKeys` counts it. See that method for why the two
-   * stay apart.
+   * `pairingPositions` unions it with `identityPositions` for `areKeysCompatible`. Both readings
+   * need the cluster key the expression consumes, which is why this looks at the expression's
+   * reference and not at the expression itself. An expression that *is* a cluster key therefore
+   * maps to nothing here, while `KeyedPartitioning.positionsCoveringClusterKeys` counts it and
+   * `identityPositions` maps it for the pairing. See that method for why the two stay apart.
    *
    * Only an expression with a single reference maps to a position. With one reference, "some
    * reference is a cluster key" and "every reference is" are the same statement, which is what
@@ -2260,7 +2268,7 @@ case class KeyedShuffleSpec(
    * side's join key, e.g. `bucket(4, b + c)` from `b + c`. `createPartitioning` does, and so does
    * a broadcast hash join, which reports the streamed side's layout over the build side's join
    * key. No single cluster key stands for such an expression, so it maps to nothing.
-   * `canCreatePartitioning` and `areKeysCompatible` then turn the spec away. Under
+   * `canCreatePartitioning` turns such a spec away. Under
    * `spark.sql.sources.v2.bucketing.allowKeysSubsetOfPartitionKeys.enabled`,
    * `KeyedPartitioning.createShuffleSpec` projects the position away from an unmarked layout
    * where another position maps.
@@ -2268,18 +2276,40 @@ case class KeyedShuffleSpec(
    * This says which cluster key an expression is a function of, not which function it is.
    * `bucket(4, b + 1)` maps to `b` just as `bucket(4, b)` does, see `argumentsAreColumns`.
    */
-  lazy val keyPositions: Seq[mutable.BitSet] = {
-    val distKeyToPos = mutable.Map.empty[Expression, mutable.BitSet]
-    distribution.clustering.zipWithIndex.foreach { case (distKey, distKeyPos) =>
-      distKeyToPos.getOrElseUpdate(distKey.canonicalized, mutable.BitSet.empty).add(distKeyPos)
+  lazy val keyPositions: Seq[mutable.BitSet] = partitioning.expressions.map { e =>
+    val positions = mutable.BitSet.empty
+    val refs = e.references
+    if (refs.size == 1) {
+      positions ++=
+        distribution.clusteringKeyPositions.getOrElse(refs.head.canonicalized, BitSet.empty)
     }
-    partitioning.expressions.map { e =>
-      val refs = e.references
-      if (refs.size == 1) {
-        distKeyToPos.getOrElse(refs.head.canonicalized, mutable.BitSet.empty)
-      } else {
-        mutable.BitSet.empty
-      }
+    positions
+  }
+
+  /**
+   * Per partition expression, the positions of the clustering keys it *is*, e.g. [coalesce(...)]
+   * for clustering [post_id, coalesce(...)] maps to [(1)]. `keyPositions` reads the expression's
+   * reference instead, which an expression over several columns is not.
+   *
+   * `createPartitioning` lays a shuffled child out on its own cluster key expression, so this is
+   * the form a keyed shuffle the planner built reports. `keysSatisfy` already admits it
+   * (`isFunctionOfClusterKeys`'s `isClusterKey` arm). Kept out of [[keyPositions]], which
+   * `createPartitioning` rebuilds over (re-applying a transform that is itself a cluster key
+   * would evaluate it twice) and `canCreatePartitioning` reads.
+   */
+  private lazy val identityPositions: Seq[BitSet] = partitioning.expressions.map { e =>
+    distribution.clusteringKeyPositions.getOrElse(e.canonicalized, BitSet.empty)
+  }
+
+  /**
+   * Per partition expression, the positions it is placed by: as a function of a cluster key
+   * ([[keyPositions]]) or as the key itself ([[identityPositions]]). `areKeysCompatible` asks
+   * this for a common position, then whether both sides' expressions are that key.
+   */
+  private lazy val pairingPositions: Seq[BitSet] = {
+    val keyed = keyPositions
+    partitioning.expressions.indices.map { i =>
+      BitSet.empty ++ keyed(i) ++ identityPositions(i)
     }
   }
 
@@ -2298,9 +2328,10 @@ case class KeyedShuffleSpec(
     //    4.1 both sides have the same number of partition expressions
     //    4.2 for each pair of partition expressions at the same index, the corresponding
     //        partition keys must share overlapping positions in their respective clustering keys.
-    //    4.3 each pair of partition expressions at the same index must describe one key space: two
-    //        bare references, the same transform function, or two transforms reduced through the
-    //        same pairing. A transform of an expression counts only against one over the same
+    //    4.3 each pair of partition expressions at the same index must describe one key space:
+    //        both are the cluster key at one of the shared positions (a bare reference is that
+    //        key), the same transform function, or two transforms reduced through the same
+    //        pairing. A transform of an expression counts only against one over the same
     //        argument shape. A pair the join would first reduce onto one key space does not count,
     //        see `areKeysCompatible`'s `allowReduce`.
     //  5. the partition values from both sides are following the same order.
@@ -2326,6 +2357,10 @@ case class KeyedShuffleSpec(
    * Whether the partition keys (i.e., partition expressions) are compatible between this and the
    * `other` spec.
    *
+   * At every position the two sides share a clustering key, and each pair has to be compatible
+   * there: both expressions are that key, or their transforms describe one key space, see
+   * `isTransformExpressionCompatible`.
+   *
    * @param allowReduce whether a pair whose keys a join would first reduce onto one key space
    *                    counts as compatible. `EnsureRequirements` runs that reduce when it pairs
    *                    two children up, so it asks with `true`, and that is what admits an
@@ -2347,22 +2382,31 @@ case class KeyedShuffleSpec(
     // the reduce admits holds raw values on one side and transform outputs on the other.
     val unknownKeys = partitioning.mayContainUnknownPartitionKeys ||
       other.partitioning.mayContainUnknownPartitionKeys
+    val pairing = pairingPositions
+    val otherPairing = other.pairingPositions
+    val identity = identityPositions
+    val otherIdentity = other.identityPositions
 
-    expressions.length == otherExpressions.length && {
-      val otherKeyPositions = other.keyPositions
-      keyPositions.zip(otherKeyPositions).forall { case (left, right) =>
-        left.intersect(right).nonEmpty
-      }
-    } && expressions.zip(otherExpressions).forall { case (l, r) =>
-      isExpressionCompatible(l, r, allowReduce && !unknownKeys)
+    expressions.length == otherExpressions.length && expressions.indices.forall { i =>
+      val left = expressions(i)
+      val right = otherExpressions(i)
+      val shared = pairing(i).intersect(otherPairing(i))
+      // Both sides placed by their own cluster key at one common position sit in one key space
+      // as they stand: the join equality puts matching rows in the same slot. `createPartitioning`
+      // builds exactly this layout for a one-side shuffle, and `keysSatisfy` already admits the
+      // form. `canPairAsItsKey` keeps a reduced key space and a transform the reduce cannot
+      // rebuild out of it.
+      val sameKeyAt = canPairAsItsKey(left) && canPairAsItsKey(right) &&
+        shared.exists(p => identity(i).contains(p) && otherIdentity(i).contains(p))
+      // The shapes only have to agree where the pair meets at a position.
+      shared.nonEmpty &&
+        (sameKeyAt || isTransformExpressionCompatible(left, right, allowReduce && !unknownKeys))
     } && {
       // An unknown-keyed side co-locates only its declared keys, and the out-of-set routing is a
       // deterministic hash, so it can pair only with a side whose keys are a subset of those
-      // declared keys (see `KeyedPartitioning.mayContainUnknownPartitionKeys`). Asking the shared
-      // predicate with no reduce allowed is what keeps that comparison in one key space, and it
-      // also widens what this path admits, from two `AttributeReference`s to two `LeafExpression`s:
-      // nothing new gets in, since `supportsExpressions` allows an `Attribute` or a
-      // `GetStructField` chain and the latter is not a leaf.
+      // declared keys (see `KeyedPartitioning.mayContainUnknownPartitionKeys`). Asking the shape
+      // check with no reduce allowed keeps that comparison in one key space; a pair of bare keys
+      // is answered by the identity clause instead, since a leaf names itself.
       //
       // Two unknown-keyed sides are compatible only when they agree on the declared keys *and*
       // their order: the out-of-set keys hash to the same-index partition on both sides, and a
@@ -2398,7 +2442,11 @@ case class KeyedShuffleSpec(
     }
   }
 
-  private def isExpressionCompatible(
+  /**
+   * Whether the pair's transforms describe one key space. A pair of bare keys is the identity
+   * form, answered in `areKeysCompatible`.
+   */
+  private def isTransformExpressionCompatible(
       left: Expression,
       right: Expression,
       allowReduce: Boolean): Boolean = {
@@ -2425,7 +2473,6 @@ case class KeyedShuffleSpec(
       }
     } else {
       (left, right) match {
-        case (_: LeafExpression, _: LeafExpression) => true
         case (left: TransformExpression, right: TransformExpression) =>
           if (allowReduce && canReduceKeys) left.isCompatible(right)
           else left.isSameFunction(right)
@@ -2440,9 +2487,9 @@ case class KeyedShuffleSpec(
   }
 
   /**
-   * Whether every argument of `transform` is a bare column. `isExpressionCompatible` asks it of
-   * both sides before it compares anything, `canCreatePartitioning` asks it of a template, and
-   * `rebuiltOver` asserts it.
+   * Whether every argument of `transform` is a bare column. `isTransformExpressionCompatible` asks
+   * it of both sides before it compares anything, `canCreatePartitioning` asks it of a template,
+   * and `rebuiltOver` asserts it.
    *
    * `keyPositions` pairs two sides up by the column each expression references. That pairing
    * describes one key space when the argument is the column itself. `bucket(4, b + 1)` is a
@@ -2457,6 +2504,16 @@ case class KeyedShuffleSpec(
    */
   private def argumentsAreColumns(transform: TransformExpression): Boolean =
     transform.children.forall(_.isInstanceOf[Attribute])
+
+  /**
+   * Whether `e` can pair as its own cluster key. A transform has to take a bare column, so the
+   * reducer arm can rebuild it over the other side's key, and must not be in a reduced key space,
+   * which no expression of the pair describes.
+   */
+  private def canPairAsItsKey(e: Expression): Boolean = e match {
+    case t: TransformExpression => t.reducedWith.isEmpty && argumentsAreColumns(t)
+    case _ => true
+  }
 
   /**
    * Whether Spark can evaluate `transform`, see `TransformExpression.evaluableFunction`. An
@@ -2588,8 +2645,8 @@ case class KeyedShuffleSpec(
       // Identity transform on this side, arbitrary transform on the other side: create a reducer
       // that applies the other's transform to the raw identity values. `areKeysCompatible` admitted
       // this pair, so `t`'s argument is one bare column, and Spark can evaluate `t`, as far as
-      // `canEvaluate` can tell. `isExpressionCompatible` refuses any other argument or function
-      // here, and `keyPositions` maps an expression with more references to no position.
+      // `canEvaluate` can tell. `isTransformExpressionCompatible` refuses any other argument or
+      // function here, and `keyPositions` maps an expression with more references to no position.
       // `IdentityReducer` binds `a` to ordinal 0.
       case (a: AttributeReference, t: TransformExpression) =>
         (Some(KeyReducer(IdentityReducer(rebuiltOver(t, a)), t)), None)
@@ -2727,17 +2784,12 @@ case class ShufflePartitionIdPassThroughSpec(
     distribution: ClusteredDistribution) extends LeafShuffleSpec {
 
   /**
-   * A sequence where each element is a set of positions of the partition key to the cluster
-   * keys. Similar to HashShuffleSpec, this maps the partitioning expression to positions
-   * in the distribution clustering keys.
+   * The positions of the partition expression's column in the clustering. A
+   * `ShufflePartitionIdPassThrough` holds one expression, so this is one set.
    */
-  lazy val keyPositions: mutable.BitSet = {
-    val distKeyToPos = mutable.Map.empty[Expression, mutable.BitSet]
-    distribution.clustering.zipWithIndex.foreach { case (distKey, distKeyPos) =>
-      distKeyToPos.getOrElseUpdate(distKey.canonicalized, mutable.BitSet.empty).add(distKeyPos)
-    }
-    distKeyToPos.getOrElse(partitioning.expr.child.canonicalized, mutable.BitSet.empty)
-  }
+  lazy val keyPositions: BitSet =
+    distribution.clusteringKeyPositions.getOrElse(
+      partitioning.expr.child.canonicalized, BitSet.empty)
 
   override def isCompatibleWith(other: ShuffleSpec): Boolean = other match {
     case SinglePartitionShuffleSpec =>
