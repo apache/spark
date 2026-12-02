@@ -173,6 +173,20 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("the metadata-only optimization does not answer a normalized partition column") {
+    withSQLConf(scanOn, SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("p") {
+        sql("CREATE TABLE p (v INT, c CHAR(5)) USING parquet PARTITIONED BY (c)")
+        sql("INSERT INTO p VALUES (1, 'a'), (2, 'bc')")
+        val df = sql("SELECT max(c) FROM p")
+        checkAnswer(df, Row("bc   "))
+        // The metadata-only rule would replace the scan with the partition metadata.
+        scanOf(df)
+      }
+    }
+  }
+
   test("a scan without CHAR or VARCHAR columns is not normalized") {
     withSQLConf(scanOn) {
       withTempDir { dir =>
