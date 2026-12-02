@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, JsonTable, JsonTableColumn, JsonTableColumnKind, JsonTableErrorMode}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
@@ -86,6 +86,41 @@ class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
         // A consumer that stops after the first row, such as a LIMIT 1, gets it.
         assert(jsonTable.eval(input).iterator.next().getUTF8String(0).toString == "a", clue)
         intercept[StreamConstraintsException](jsonTable.eval(input).iterator.toList)
+      }
+    }
+  }
+
+  test("SPARK-62413: values that no column reads are skipped, even ones that fail when read") {
+    val big = "x" * (StreamReadConstraints.DEFAULT_MAX_STRING_LEN + 1)
+    def value(name: String, path: String, dataType: DataType = StringType): JsonTableColumn =
+      JsonTableColumn(name, dataType, Some(path), JsonTableColumnKind.Value)
+    def exists(name: String, path: String): JsonTableColumn =
+      JsonTableColumn(name, BooleanType, Some(path), JsonTableColumnKind.Exists)
+    val items = s"""[{"v":"a","big":"$big"},{"v":"b","n":1e9999999999}]"""
+    val cases = Seq(
+      (items, "$[*]", Seq(value("v", "$.v")), Seq(Seq("a"), Seq("b"))),
+      // Only an EXISTS column ends at the over-limit string.
+      (items, "$[*]", Seq(exists("e", "$.big")), Seq(Seq(true), Seq(false))),
+      // Only an EXISTS column ends at an object that a value column reads below.
+      (s"""[{"a":{"v":"x","big":"$big"}}]""", "$[*]",
+        Seq(exists("ae", "$.a"), value("v", "$.a.v")), Seq(Seq(true, "x"))),
+      (s"""{"big":"$big","id":1}""", "$", Seq(value("id", "$.id", IntegerType)), Seq(Seq(1))))
+    for {
+      (json, rowPath, columns, expected) <- cases
+      streamRows <- Seq(true, false)
+      errorMode <- Seq(JsonTableErrorMode.NullOnError, JsonTableErrorMode.ErrorOnError)
+    } {
+      withSQLConf(SQLConf.JSON_TABLE_STREAM_ROWS.key -> streamRows.toString) {
+        val jsonTable = JsonTable(BoundReference(0, StringType, nullable = true), rowPath, columns,
+          errorMode, Some("UTC"))
+        val rows = jsonTable.eval(InternalRow(UTF8String.fromString(json))).iterator.map { row =>
+          row.toSeq(columns.map(_.dataType)).map {
+            case s: UTF8String => s.toString
+            case v => v
+          }
+        }.toList
+        assert(rows == expected,
+          s"$rowPath ${columns.map(_.name)}, streamRows=$streamRows, $errorMode")
       }
     }
   }
