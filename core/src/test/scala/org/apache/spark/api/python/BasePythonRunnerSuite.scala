@@ -23,7 +23,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{AsynchronousCloseException, Channels, ClosedByInterruptException, ClosedChannelException, SelectionKey, ServerSocketChannel, SocketChannel}
 import java.nio.charset.StandardCharsets
 import java.util.Collections
-import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, FutureTask, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.mutable.ArrayBuffer
@@ -35,9 +35,13 @@ import org.apache.logging.log4j.Level
 import org.scalatest.concurrent.Eventually.{eventually, timeout}
 
 import org.apache.spark.{SharedSparkContext, SparkConf, SparkEnv, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.internal.config.Python.PYTHON_UNIX_DOMAIN_SOCKET_ENABLED
 import org.apache.spark.util.{AccumulatorV2, TaskCompletionListener}
 
 class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
+
+  // The socket peers in this suite use TCP, including its read-timeout support.
+  conf.set(PYTHON_UNIX_DOMAIN_SOCKET_ENABLED, false)
 
   test("SPARK-58192: pipelined writer pool admits more concurrent writers than processors") {
     // A fractional spark.task.cpus admits more concurrent tasks -- each holding one writer
@@ -583,7 +587,8 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
         val worker = PythonWorker(channel)
         withRunnerAndWriter(worker, context, writeNextInput) { (runner, writer) =>
           run(new runner.PipelinedWriterRunnable(
-            worker, writer.asInstanceOf[runner.Writer], 1024, context))
+            worker, writer.asInstanceOf[runner.Writer], 1024, context,
+            CompletableFuture.completedFuture(true)))
           check(writer, pythonSide)
         }
       } finally {
@@ -672,7 +677,8 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
           startSizes.length < 20
         }
       }
-      new runner.PipelinedWriterRunnable(worker, writer, 1024, context).run()
+      new runner.PipelinedWriterRunnable(
+        worker, writer, 1024, context, CompletableFuture.completedFuture(true)).run()
       assert(writer.exception.isEmpty)
       // The runners measure pythonDataSent with DataOutputStream.size(), which saturates at
       // Int.MaxValue. Like ReaderInputStream, every buffer of about 1024 bytes gets a new stream.
@@ -868,9 +874,14 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
     }
   }
 
-  private class InitTimingPythonRunner extends PythonRunner(Seq(ChainedPythonFunctions(Seq(
-      SimplePythonFunction(Seq.empty, Collections.emptyMap(), Collections.emptyList(),
+  private class InitTimingPythonRunner(
+      command: Seq[Byte] = Seq.empty,
+      timeoutSeconds: Long = 0L,
+      killOnTimeout: Boolean = false) extends PythonRunner(Seq(ChainedPythonFunctions(Seq(
+      SimplePythonFunction(command, Collections.emptyMap(), Collections.emptyList(),
         "python3", "3", Collections.emptyList(), null)))), None) {
+    override protected val idleTimeoutSeconds: Long = timeoutSeconds
+    override protected val killOnIdleTimeout: Boolean = killOnTimeout
     val recordedMetrics: Map[String, TimingAccumulator] = Seq(
       "pythonBootTime", "pythonInitTime", "pythonTotalTime", "pythonProcessingTime")
       .map(_ -> new TimingAccumulator).toMap
@@ -887,14 +898,15 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
         context: TaskContext,
         worker: PythonWorker = null,
         inputWriter: Writer = null,
-        readerInput: Option[ReaderInputStream] = None): ReaderIterator = {
+        readerInput: Option[ReaderInputStream] = None,
+        handle: Option[PythonWorkerHandle] = None): ReaderIterator = {
       val writer = if (inputWriter == null) {
         newWriter(SparkEnv.get, worker, Iterator.empty, 0, context)
       } else {
         inputWriter
       }
       newReaderIterator(stream, writer, startTime,
-        SparkEnv.get, worker, None, new AtomicBoolean(true), context, readerInput)
+        SparkEnv.get, worker, handle, new AtomicBoolean(true), context, readerInput)
     }
   }
 
@@ -1120,6 +1132,135 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
       server.close()
       peerThread.join(10000)
       assert(!peerThread.isAlive)
+    }
+  }
+
+  test("pipelined idle timeout covers a blocked init command write") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      worker.channel.socket().setSendBufferSize(1024)
+      peer.socket().setReceiveBufferSize(1024)
+      // The peer never reads this command, which exceeds both socket buffers.
+      val command = new Array[Byte](4 * 1024 * 1024).toIndexedSeq
+      assert(command.length > worker.channel.socket().getSendBufferSize)
+      assert(command.length > peer.socket().getReceiveBufferSize)
+      val runner = new InitTimingPythonRunner(command, timeoutSeconds = 1L, killOnTimeout = true)
+      val context = TaskContext.empty()
+      val inputPulls = new AtomicInteger(0)
+      val rows = Iterator.single(Array[Byte](1)).map { row =>
+        inputPulls.incrementAndGet()
+        row
+      }
+      val handle = new RecordingWorkerHandle(onDestroy = () => peer.close())
+      val writer = runner.writer(worker, rows, context)
+      val stream = runner.createPipelinedDataIn(worker, writer, Some(handle), context)
+      val reader = runner.reader(stream, System.currentTimeMillis(), context,
+        worker, writer, handle = Some(handle))
+      val task = new FutureTask[PythonWorkerException](() => {
+        runner.initializePipelinedWorker(worker, writer, reader, context)
+        intercept[PythonWorkerException](reader.hasNext)
+      })
+      val taskThread = startThread(task.run())
+      try {
+        val error = task.get(5, TimeUnit.SECONDS)
+        assert(error.getMessage.contains("terminated due to idle timeout"))
+        assert(handle.destroyCalls.get() == 1)
+        assert(inputPulls.get() == 0)
+      } finally {
+        worker.stop()
+        peer.close()
+        taskThread.join(10000)
+        context.markTaskCompleted(None)
+        assert(!taskThread.isAlive)
+      }
+    }
+  }
+
+  test("pipelined init command failures are reported on the first output pull") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val runner = new InitTimingPythonRunner
+      val context = TaskContext.empty()
+      val failure = new IOException("failed to build init command")
+      val inputPulls = new AtomicInteger(0)
+      val writer = new runner.Writer(SparkEnv.get, worker, Iterator.empty, 0, context) {
+        override protected def writeCommand(dataOut: DataOutputStream): Unit = throw failure
+        override def writeNextInputToStream(dataOut: DataOutputStream): Boolean = {
+          inputPulls.incrementAndGet()
+          false
+        }
+      }
+      val stream = runner.createPipelinedDataIn(worker, writer, None, context)
+      val reader = runner.reader(stream, System.currentTimeMillis(), context, worker, writer)
+      peer.socket().setSoTimeout(5000)
+      val peerTask = new FutureTask[Unit](() => {
+        try {
+          assert(peer.socket().getInputStream.read() == -1)
+        } finally {
+          peer.close()
+        }
+      })
+      val peerThread = startThread(peerTask.run())
+      try {
+        runner.initializePipelinedWorker(worker, writer, reader, context)
+        assert(intercept[IOException](reader.hasNext) eq failure)
+        assert(!writer.failedWritingToWorker)
+        assert(inputPulls.get() == 0)
+        peerTask.get(5, TimeUnit.SECONDS)
+      } finally {
+        worker.stop()
+        peer.close()
+        context.markTaskCompleted(None)
+        peerThread.join(10000)
+        assert(!peerThread.isAlive)
+      }
+    }
+  }
+
+  gridTest("task completion stops the pipelined writer waiting for init")(Seq(false, true)) {
+      interrupted =>
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val runner = new InitTimingPythonRunner
+      val context = TaskContext.empty()
+      val inputPulls = new AtomicInteger(0)
+      val rows = Iterator.single(Array[Byte](1)).map { row =>
+        inputPulls.incrementAndGet()
+        row
+      }
+      val writer = runner.writer(worker, rows, context)
+      val stream = runner.createPipelinedDataIn(worker, writer, None, context)
+      val reader = runner.reader(stream, System.currentTimeMillis(), context, worker, writer)
+      val task = new FutureTask[Unit](() =>
+        runner.initializePipelinedWorker(worker, writer, reader, context))
+      val taskThread = startThread(task.run())
+      val completion = new FutureTask[Unit](() => context.markTaskCompleted(None))
+      var completionThread: Thread = null
+      peer.socket().setSoTimeout(5000)
+      try {
+        val input = new DataInputStream(peer.socket().getInputStream)
+        assert(input.readInt() == SpecialLengths.START_OF_INIT_MESSAGE)
+        input.readFully(new Array[Byte](input.readInt()))
+        if (interrupted) {
+          context.markInterrupted("cancelled while waiting for init")
+        }
+        completionThread = startThread(completion.run())
+        // Completion must join the waiting writer even though init has not arrived.
+        completion.get(5, TimeUnit.SECONDS)
+        val output = new DataOutputStream(peer.socket().getOutputStream)
+        output.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+        PythonWorkerUtils.writeUTF("{}", output)
+        output.flush()
+        task.get(5, TimeUnit.SECONDS)
+        assert(inputPulls.get() == 0)
+      } finally {
+        worker.stop()
+        peer.close()
+        taskThread.join(10000)
+        if (completionThread != null) {
+          completionThread.join(10000)
+          assert(!completionThread.isAlive)
+        }
+        context.markTaskCompleted(None)
+        assert(!taskThread.isAlive)
+      }
     }
   }
 
@@ -1776,7 +1917,8 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
         true
       }) { (runner, writer) =>
         new runner.PipelinedWriterRunnable(
-          worker, writer.asInstanceOf[runner.Writer], 1024, context).run()
+          worker, writer.asInstanceOf[runner.Writer], 1024, context,
+          CompletableFuture.completedFuture(true)).run()
         assert(writer.exception.exists(_.isInstanceOf[ClosedChannelException]), writer.exception)
         assert(!writer.failedWritingToWorker)
       }

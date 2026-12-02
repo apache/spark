@@ -17,12 +17,16 @@
 
 package org.apache.spark.sql.execution.python
 
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
 import org.apache.arrow.memory.BufferAllocator
 
-import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.{SparkEnv, SparkException, TaskContext}
+import org.apache.spark.api.python.{ChainedPythonFunctions, PythonException, PythonRunner, SimplePythonFunction}
 import org.apache.spark.internal.config.Python.PYTHON_UDF_PIPELINED_EXECUTION
 import org.apache.spark.sql.{AnalysisException, DataFrame, IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -251,6 +255,29 @@ class PythonUDFSuite extends SharedSparkSession {
       s"pythonTotalTime should be > 0, but was $pythonTotalTime")
   }
 
+  test("default compute does not pull row input when worker initialization fails") {
+    assume(shouldTestPythonUDFs)
+    // A real worker rejects the empty pickled command during initialization.
+    val function = SimplePythonFunction(Seq.empty, new java.util.HashMap[String, String](),
+      Collections.emptyList(), pythonExec, pythonVer, Collections.emptyList(), null)
+    val runner = new PythonRunner(Seq(ChainedPythonFunctions(Seq(function))), None)
+    val context = TaskContext.empty()
+    val inputPulls = new AtomicInteger(0)
+    val input = Iterator.single(Array[Byte](1)).map { row =>
+      inputPulls.incrementAndGet()
+      row
+    }
+    try {
+      val error = intercept[PythonException] {
+        runner.compute(input, 0, context).hasNext
+      }
+      assert(error.getMessage.contains("EOFError"))
+      assert(inputPulls.get() == 0)
+    } finally {
+      context.markTaskCompleted(None)
+    }
+  }
+
   test("reused Python worker initialization excludes pre-task idle time") {
     assume(shouldTestPythonUDFs)
 
@@ -268,15 +295,14 @@ class PythonUDFSuite extends SharedSparkSession {
 
     eventually(timeout(10.seconds), interval(100.milliseconds)) {
       Thread.sleep(1000L)
-      val actionStartTime = System.currentTimeMillis()
       val pythonExec = executePythonUDF()
-      val actionTime = System.currentTimeMillis() - actionStartTime
       val bootTime = pythonExec.metrics("pythonBootTime").value
       val initTime = pythonExec.metrics("pythonInitTime").value
+      val totalTime = pythonExec.metrics("pythonTotalTime").value
 
       assert(bootTime === 0L, s"expected a reused Python worker, but boot time was $bootTime ms")
-      assert(initTime >= 0L && initTime <= actionTime,
-        s"initialization time $initTime ms fell outside the action's $actionTime ms")
+      assert(initTime >= 0L && initTime <= totalTime,
+        s"initialization time $initTime ms fell outside the worker's $totalTime ms")
     }
   }
 

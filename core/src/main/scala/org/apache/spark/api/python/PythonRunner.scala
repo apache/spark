@@ -22,7 +22,7 @@ import java.net._
 import java.nio.ByteBuffer
 import java.nio.channels.{AsynchronousCloseException, Channels, ClosedChannelException, SelectionKey, ServerSocketChannel, SocketChannel}
 import java.util.UUID
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.jdk.CollectionConverters._
@@ -1010,6 +1010,11 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       new MonitorThread(SparkEnv.get, worker, context, releasedOrClosed).start()
     }
 
+    // Both modes withhold row input until successful init receipt, so worker initialization
+    // no longer overlaps upstream input production. Python's init timestamp could preserve
+    // overlap but would lose the JVM receipt boundary; allowing pipelined rows before receipt
+    // would lose the guarantee that failed initialization pulls no rows. Accept this ordering
+    // tradeoff to keep both properties.
     val readerInput = if (usePipelined) {
       None
     } else {
@@ -1029,25 +1034,29 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     new InterruptibleIterator(context, stdoutIterator)
   }
 
-  /** Complete pipelined init on the task thread before starting row input. */
+  /** Send setup on the writer thread while the task thread waits for init before allowing rows. */
   private[python] def initializePipelinedWorker(
       worker: PythonWorker,
       writer: Writer,
       reader: ReaderIterator,
       context: TaskContext): Unit = {
     context.killTaskIfInterrupted()
-    writer.open(new DataOutputStream(
-      new BufferedOutputStream(Channels.newOutputStream(worker.channel), bufferSize)))
-    if (reader.initialize()) {
+    val initComplete = new CompletableFuture[Boolean]()
+    try {
+      // Enter the timed read while setup is being sent: SO_TIMEOUT does not bound writes.
       BasePythonRunner.startPipelinedWriter(
-        new PipelinedWriterRunnable(worker, writer, bufferSize, context), context)
+        new PipelinedWriterRunnable(worker, writer, bufferSize, context, initComplete), context)
+      initComplete.complete(reader.initialize())
+    } finally {
+      // Also release the writer if reading init fails or the task is interrupted.
+      initComplete.complete(false)
     }
   }
 
   /**
    * Sets up pipelined mode: switches the socket to blocking mode and configures idle timeout.
-   * Returns a DataInputStream for reading output. The caller sends the command and reads init
-   * synchronously on the task thread before starting the input writer thread.
+   * Returns a DataInputStream for reading output. The writer thread sends the command while
+   * the task thread reads init, then waits for successful receipt before producing rows.
    */
   private[python] def createPipelinedDataIn(
       worker: PythonWorker,
@@ -1148,7 +1157,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     /**
      * Whether `exception` is an I/O failure of a write to the socket of the Python worker, as
      * opposed to a failure to produce the input or a write to a channel that this side closed.
-     * Only the pipelined writer sets it.
+     * Used to attribute pipelined writer failures to an idle-timeout kill.
      */
     def failedWritingToWorker: Boolean = _failedWritingToWorker
 
@@ -1182,6 +1191,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     def writeNextInputToStream(dataOut: DataOutputStream): Boolean
 
     def open(outputStream: DataOutputStream): Unit = Utils.logUncaughtExceptions {
+      var writingToWorker = false
       val isUnixDomainSock = authHelper.conf.get(PYTHON_UNIX_DOMAIN_SOCKET_ENABLED)
       lazy val sockPath = new File(
         authHelper.conf.get(PYTHON_UNIX_DOMAIN_SOCKET_DIR)
@@ -1295,6 +1305,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
 
         // The initialization message is complete, write it to the stream with its length.
         val messageBytes = buffer.toByteArray
+        writingToWorker = true
         outputStream.writeInt(SpecialLengths.START_OF_INIT_MESSAGE)
         outputStream.writeInt(messageBytes.length)
         outputStream.write(messageBytes)
@@ -1311,7 +1322,11 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
             // We must avoid throwing exceptions/NonFatals here, because the thread uncaught
             // exception handler will kill the whole executor (see
             // org.apache.spark.executor.Executor).
-            _exception = t
+            val peerFailure = t match {
+              case e: IOException => writingToWorker && isFailureOfPeer(e)
+              case _ => false
+            }
+            setException(t, whileWritingToWorker = peerFailure)
             if (worker.channel.isConnected) {
               Utils.tryLog(worker.channel.shutdownOutput())
             }
@@ -1868,9 +1883,9 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
    * socket in blocking mode. The task main thread simultaneously reads output from the same
    * socket. TCP sockets are full-duplex, so concurrent read() and write() from different
    * threads is safe -- they operate on independent OS-level buffers.
-   * Task initialization completes before this writer starts.
+   * This writer sends setup, then waits for the task thread's successful init receipt before rows.
    *
-   * This design achieves true pipeline parallelism without any inter-thread queues or locks:
+   * After initialization, input and output run in parallel without inter-thread queues or locks:
    *   Writer Thread:  serialize batch N  ->  channel.write(batch N)    [blocking]
    *   Reader Thread:  channel.read(output N-1)                        [blocking]
    *   Python:         read batch N-1  ->  compute  ->  write output  ->  read batch N
@@ -1890,7 +1905,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       worker: PythonWorker,
       writer: Writer,
       bufferSize: Int,
-      context: TaskContext)
+      context: TaskContext,
+      initComplete: CompletableFuture[Boolean])
     extends Runnable {
 
     // Capture InputFileBlockHolder from the task thread so we can propagate it
@@ -1909,6 +1925,13 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
         // upstream operators work correctly.
         TaskContext.setTaskContext(context)
         InputFileBlockHolder.setThreadLocalValue(parentInputFileBlockHolder)
+        context.killTaskIfInterrupted()
+        writer.open(new DataOutputStream(
+          new BufferedOutputStream(Channels.newOutputStream(worker.channel), bufferSize)))
+        if (writer.exception.isDefined || !initComplete.get() || context.isCompleted() ||
+            context.isInterrupted()) {
+          return
+        }
         bufferStream = new DirectByteBufferOutputStream(bufferSize)
         // The writer writes through a stream that does not close bufferStream: the Arrow writers
         // write through an interruptible channel, which the thread stopping this writer would
