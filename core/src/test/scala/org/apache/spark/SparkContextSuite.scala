@@ -1586,6 +1586,10 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
       .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
     sc = new SparkContext(conf)
     assert(sc.env.memoryManager.maxOffHeapStorageMemory === 0)
+    sc.listenerBus.waitUntilEmpty()
+    val metrics = sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER)
+      .memoryMetrics.get
+    assert(metrics.totalOffHeapStorageMemory === 0)
   }
 
   test("SPARK-57867: Driver should reserve off-heap memory in local mode") {
@@ -1606,7 +1610,8 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
       .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
     sc = new SparkContext(conf)
     // In local mode, tasks run in the driver and can store off-heap blocks there.
-    sc.parallelize(1 to 10, 1).persist(StorageLevel.OFF_HEAP).count()
+    val rdd = sc.parallelize(1 to 10, 1).persist(StorageLevel.OFF_HEAP)
+    rdd.count()
     sc.listenerBus.waitUntilEmpty()
     val metrics = sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER)
       .memoryMetrics.get
@@ -1614,19 +1619,7 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     assert(metrics.totalOffHeapStorageMemory === sc.env.memoryManager.maxOffHeapStorageMemory)
     assert(metrics.usedOffHeapStorageMemory > 0)
     assert(metrics.usedOffHeapStorageMemory <= metrics.totalOffHeapStorageMemory)
-  }
-
-  test("SPARK-62374: Driver reports no off-heap storage memory in non-local mode") {
-    val conf = new SparkConf()
-      .setAppName("test")
-      .setMaster("local-cluster[1,1,1024]")
-      .set(MEMORY_OFFHEAP_ENABLED, true)
-      .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
-    sc = new SparkContext(conf)
-    sc.listenerBus.waitUntilEmpty()
-    val metrics = sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER)
-      .memoryMetrics.get
-    assert(metrics.totalOffHeapStorageMemory === 0)
+    rdd.unpersist(blocking = true)
   }
 
   test("SPARK-41246: fail-fast on RDD id overflow") {

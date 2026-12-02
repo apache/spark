@@ -1875,8 +1875,40 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
       val memoryMetrics = d.info.memoryMetrics.get
       assert(memoryMetrics.usedOffHeapStorageMemory == 0)
       assert(memoryMetrics.usedOnHeapStorageMemory == 0)
-      assert(memoryMetrics.totalOnHeapStorageMemory == 43L)
-      assert(memoryMetrics.totalOffHeapStorageMemory == 44L)
+      assert(memoryMetrics.totalOffHeapStorageMemory == 0)
+    }
+  }
+
+  test("SPARK-62374: Driver without tasks reports no off-heap memory") {
+    // A non-local driver, live or replayed from an event log written before SPARK-57867,
+    // has no SparkListenerExecutorAdded event and no off-heap memory to use.
+    val listener = new AppStatusListener(store, conf, true)
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(time,
+      BlockManagerId(SparkContext.DRIVER_IDENTIFIER, "localhost", 42), 87L, Some(43L), Some(44L)))
+    check[ExecutorSummaryWrapper](SparkContext.DRIVER_IDENTIFIER) { d =>
+      assert(d.info.memoryMetrics.get.totalOffHeapStorageMemory === 0L)
+    }
+
+    // Executors report their off-heap memory.
+    listener.onExecutorAdded(SparkListenerExecutorAdded(time, "1",
+      new ExecutorInfo("1.example.com", 4, Map.empty, Map.empty)))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(time,
+      BlockManagerId("1", "1.example.com", 42), 87L, Some(43L), Some(44L)))
+    check[ExecutorSummaryWrapper]("1") { e =>
+      assert(e.info.memoryMetrics.get.totalOffHeapStorageMemory === 44L)
+    }
+  }
+
+  test("SPARK-62374: Driver running tasks in local mode reports its off-heap memory") {
+    // In local mode, LocalSchedulerBackend posts a SparkListenerExecutorAdded for the driver
+    // before its block manager registers, and tasks can use the driver's off-heap memory.
+    val listener = new AppStatusListener(store, conf, true)
+    listener.onExecutorAdded(SparkListenerExecutorAdded(time, SparkContext.DRIVER_IDENTIFIER,
+      new ExecutorInfo("localhost", 4, Map.empty, Map.empty)))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(time,
+      BlockManagerId(SparkContext.DRIVER_IDENTIFIER, "localhost", 42), 87L, Some(43L), Some(44L)))
+    check[ExecutorSummaryWrapper](SparkContext.DRIVER_IDENTIFIER) { d =>
+      assert(d.info.memoryMetrics.get.totalOffHeapStorageMemory === 44L)
     }
   }
 
