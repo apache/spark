@@ -24,7 +24,7 @@ import org.apache.spark.{SparkArithmeticException, SparkRuntimeException, SparkU
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Alias, GapFillNeighbors, GapFillRows, Literal}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{GapFillMethod, Generate, LogicalPlan, Project, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{GapFillMethod, Generate, LogicalPlan, Project, UnresolvedGapFill, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern.GAP_FILL_ROWS
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_MINUTE}
@@ -703,6 +703,49 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         val v = UnresolvedAttribute("v")
         v.setTagValue(LogicalPlan.PLAN_ID_TAG, 0L)
         assert(classic.Dataset.ofRows(spark, Project(Seq(v), plan)).columns.toSeq == Seq("v"))
+      }
+    }
+  }
+
+  test("a column of a GAP FILL DataFrame over a USING join resolves by its plan id") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // The right key of a USING join is a hidden column, so the GAP FILL Project gets the hidden
+      // output tag. The analyzer copies tags only into a node without tags, so GAP FILL must copy
+      // the plan id itself.
+      val query = "FROM VALUES ('p1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 1) AS t1(k, ts, v) " +
+        "JOIN VALUES ('p1', 2) AS t2(k, w) USING (k) " +
+        "|> GAP FILL (PARTITION BY k ORDER BY ts BIN WIDTH INTERVAL 1 HOUR)"
+      val plan = spark.sessionState.sqlParser.parsePlan(query)
+      assert(plan.isInstanceOf[UnresolvedGapFill], plan.nodeName)
+      plan.setTagValue(LogicalPlan.PLAN_ID_TAG, 0L)
+      val analyzed = classic.Dataset.ofRows(spark, plan).queryExecution.analyzed
+      val gapFillProject = analyzed.collectFirst {
+        case p @ Project(_, Generate(_: GapFillRows, _, _, _, _, _)) => p
+      }.get
+      assert(gapFillProject.getTagValue(Project.hiddenOutputTag).isDefined)
+      val v = UnresolvedAttribute("v")
+      v.setTagValue(LogicalPlan.PLAN_ID_TAG, 0L)
+      assert(classic.Dataset.ofRows(spark, Project(Seq(v), plan)).columns.toSeq == Seq("v"))
+    }
+  }
+
+  test("GAP FILL passes only its partition columns after the optimizer prunes its input") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (p STRING, ts TIMESTAMP_NTZ, v INT) USING parquet")
+        // A constant column, or a constant time column, frees an input of the GAP FILL Generate,
+        // and the optimizer prunes it. A constant before the partition column moves its position.
+        Seq("ts, 'x' AS c, p, v", "TIMESTAMP_NTZ '2026-01-01 00:00:00' AS ts, p, v",
+            "ts, p, 'x' AS c, v").foreach { columns =>
+          val df = sql(s"SELECT * FROM (SELECT $columns FROM t) $gapFill")
+          val generate = generateOf(df.queryExecution.optimizedPlan)
+          assert(generate.requiredChildOutput.map(_.name) == Seq("p"), columns)
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException](df.collect()),
+            condition = "UNSUPPORTED_FEATURE.GAP_FILL",
+            parameters = Map.empty)
+        }
       }
     }
   }

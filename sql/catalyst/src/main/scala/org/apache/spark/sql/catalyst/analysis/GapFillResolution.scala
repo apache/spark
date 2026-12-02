@@ -167,6 +167,9 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
         timeColumn.name, timeType)
     }
 
+    // TODO: Prune the value columns that nothing above GAP FILL reads. Each one is a GapFillRows
+    // child, so ColumnPruning keeps it in the plan down to the scan, also when the query drops it
+    // after GAP FILL.
     val valueColumns = child.output.filterNot { column =>
       column.exprId == timeColumn.exprId || partitionSet.contains(column)
     }.distinct

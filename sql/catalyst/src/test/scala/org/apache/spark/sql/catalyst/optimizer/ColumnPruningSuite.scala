@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DoubleType, MetadataBuilder, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, MetadataBuilder, StringType, StructType, TimestampType}
 
 class ColumnPruningSuite extends PlanTest {
 
@@ -88,6 +88,36 @@ class ColumnPruningSuite extends PlanTest {
       input
         .select($"c")
         .generate(Explode($"c"), outputNames = "explode" :: Nil)
+        .analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
+  test("Column pruning for Generate computes the pass-through positions for the pruned child") {
+    // The generator no longer reads `arr`, as after FoldablePropagation, but the pass-through
+    // positions of the Generate still leave `arr` out. The Project reads the whole output.
+    val input = LocalRelation($"arr".array(IntegerType), $"k".int)
+    val generator = Explode(CreateArray(Seq(Literal(1), Literal(2))))
+    val query =
+      input
+        .generate(generator, unrequiredChildIndex = Seq(0), outputNames = "x" :: Nil)
+        .select($"k", $"x")
+        .analyze
+
+    // One pass of the rule prunes `arr` and computes the positions for the pruned child, so the
+    // Generate still passes `k` through. A later pass must not be needed to repair them.
+    val pruned = ColumnPruning(query)
+    val generate = pruned.collectFirst { case g: Generate => g }.get
+    assert(generate.child.output.map(_.name) == Seq("k"))
+    assert(generate.requiredChildOutput.map(_.name) == Seq("k"))
+    assert(pruned.missingInput.isEmpty)
+
+    val optimized = Optimize.execute(query)
+
+    val correctAnswer =
+      input
+        .select($"k")
+        .generate(generator, outputNames = "x" :: Nil)
         .analyze
 
     comparePlans(optimized, correctAnswer)

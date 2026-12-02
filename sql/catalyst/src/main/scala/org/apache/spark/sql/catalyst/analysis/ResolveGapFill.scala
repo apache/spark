@@ -27,8 +27,9 @@ import org.apache.spark.sql.internal.SQLConf
  * Resolves [[UnresolvedGapFill]] with [[GapFillResolution]], into a Project over a Generate with
  * GapFillRows over a Window with GapFillNeighbors.
  *
- * When `spark.sql.gapFillRelationOperator.enabled` is off, it fails without waiting for the
- * child, so a missing table also gets this error. When it is on, it waits until the child and
+ * When `spark.sql.gapFillRelationOperator.enabled` is off, it fails with
+ * UNSUPPORTED_FEATURE.GAP_FILL without waiting for the child, so a missing table also gets that
+ * error. When it is on, it waits until the child and
  * the clause expressions are resolved. If the child resolves only in a later batch, the final
  * analysis check rejects this node after it checks the child, so the child's own errors come
  * first.

@@ -98,7 +98,12 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
   private def windowOf(plan: LogicalPlan): Window =
     analyze(plan).collectFirst { case w: Window => w }.get
 
-  /** Evaluates the values of `generator` as the optimizer does, with the current time `instant`. */
+  /**
+   * Evaluates the values of `generator` with the current time `instant`. It applies
+   * ComputeCurrentTime and then GapFillResolution.evalCurrentTimeValues, but not
+   * SpecialDatetimeValues, so unlike the optimizer it evaluates a cast of a special datetime
+   * string such as 'today' as a plain cast, which does not read the current date.
+   */
   private def evalAt(generator: GapFillRows, instant: String): GapFillRows =
     GapFillResolution.evalCurrentTimeValues(ComputeCurrentTime.applyForExpression(
       generator, Instant.parse(instant)).asInstanceOf[GapFillRows])
@@ -255,6 +260,15 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     assert(rewritten.dataType("last_0").dataType == LongType)
     assert(rewritten.copy(rangeStart = None, rangeEnd = None, maxGap = None)
       .withNewChildren(function.children.take(6)).children == function.children.take(6))
+    // Each clause value of a rewrite goes back to its own field. The children are the time, the
+    // three value columns, then BIN WIDTH, ALIGN TO, range_start, range_end and MAX GAP.
+    val clauseValues = Seq(minutes(1), ntz("2026-01-01T00:01:00"), ntz("2026-01-01T00:02:00"),
+      ntz("2026-01-03T00:00:00"), minutes(2))
+    val moved = function.withNewChildren(function.children.take(4) ++ clauseValues)
+      .asInstanceOf[GapFillNeighbors]
+    assert(moved.binWidth == clauseValues(0) && moved.alignTo == clauseValues(1))
+    assert(moved.rangeStart.contains(clauseValues(2)) && moved.rangeEnd.contains(clauseValues(3)))
+    assert(moved.maxGap.contains(clauseValues(4)))
   }
 
   test("BIN_START and IS_GENERATED are added only when asked for") {
