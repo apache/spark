@@ -3,137 +3,137 @@ Storage filter pushdown, 2 kB values, 34 row groups, value pages of about 4 rows
 ================================================================================================
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         171            228         101          0.3        3414.5       1.0X
-Storage filter pushdown on                           83            113          30          0.6        1661.8       2.1X
+Storage filter pushdown off                         388            477         104          0.1        7765.5       1.0X
+Storage filter pushdown on                          152            184          34          0.3        3049.8       2.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          88             92           4          0.6        1751.8       1.0X
-Storage filter pushdown on                           18             23           6          2.7         370.0       4.7X
+Storage filter pushdown off                         184            190           4          0.3        3678.9       1.0X
+Storage filter pushdown on                           32             43           9          1.5         646.6       5.7X
 
 Rows out of the fact scan: 50000 with pushdown off, 50 with it on
 Row groups skipped whole: 33, bytes not read: 102966996
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         168            223          40          0.3        3355.6       1.0X
-Storage filter pushdown on                           97            124          15          0.5        1934.2       1.7X
+Storage filter pushdown off                         263            311          33          0.2        5250.2       1.0X
+Storage filter pushdown on                           99            115          17          0.5        1972.0       2.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          84             88           3          0.6        1682.7       1.0X
-Storage filter pushdown on                           16             24           6          3.0         328.1       5.1X
+Storage filter pushdown off                         164            168           4          0.3        3283.0       1.0X
+Storage filter pushdown on                           28             36           9          1.8         555.5       5.9X
 
 Rows out of the fact scan: 50000 with pushdown off, 250 with it on
 Row groups skipped whole: 33, bytes not read: 102554698
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         127            149          12          0.4        2539.7       1.0X
-Storage filter pushdown on                           58             73           8          0.9        1159.3       2.2X
+Storage filter pushdown off                         248            266          18          0.2        4955.2       1.0X
+Storage filter pushdown on                           97            125          16          0.5        1937.2       2.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          81             85           4          0.6        1610.2       1.0X
-Storage filter pushdown on                           16             21           5          3.1         321.0       5.0X
+Storage filter pushdown off                         160            169           5          0.3        3205.5       1.0X
+Storage filter pushdown on                           26             31           5          1.9         520.7       6.2X
 
 Rows out of the fact scan: 50000 with pushdown off, 500 with it on
 Row groups skipped whole: 33, bytes not read: 102043450
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         136            162          19          0.4        2726.4       1.0X
-Storage filter pushdown on                           71             84          15          0.7        1412.9       1.9X
+Storage filter pushdown off                         233            244          11          0.2        4666.3       1.0X
+Storage filter pushdown on                          136            145           9          0.4        2711.4       1.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          81             86          10          0.6        1614.8       1.0X
-Storage filter pushdown on                           22             26           4          2.2         446.5       3.6X
+Storage filter pushdown off                         160            166           4          0.3        3195.1       1.0X
+Storage filter pushdown on                           35             42           6          1.4         693.1       4.6X
 
 Rows out of the fact scan: 50000 with pushdown off, 2502 with it on
 Row groups skipped whole: 29, bytes not read: 97903989
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         117            130          13          0.4        2346.6       1.0X
-Storage filter pushdown on                           49             68          13          1.0         981.6       2.4X
+Storage filter pushdown off                         241            258          15          0.2        4812.5       1.0X
+Storage filter pushdown on                           82            106          21          0.6        1642.8       2.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          81             89          10          0.6        1621.5       1.0X
-Storage filter pushdown on                           18             25           6          2.9         350.4       4.6X
+Storage filter pushdown off                         157            168           6          0.3        3141.9       1.0X
+Storage filter pushdown on                           29             40           8          1.7         572.4       5.5X
 
 Rows out of the fact scan: 50000 with pushdown off, 50 with it on
 Row groups skipped whole: 10, bytes not read: 102661895
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         132            145           6          0.4        2630.2       1.0X
-Storage filter pushdown on                           55             73          13          0.9        1097.4       2.4X
+Storage filter pushdown off                         235            248          10          0.2        4690.3       1.0X
+Storage filter pushdown on                           86            102           8          0.6        1725.5       2.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          78             84           5          0.6        1568.1       1.0X
-Storage filter pushdown on                           21             25           3          2.4         417.3       3.8X
+Storage filter pushdown off                         159            162           3          0.3        3171.6       1.0X
+Storage filter pushdown on                           34             39           6          1.5         688.1       4.6X
 
 Rows out of the fact scan: 50000 with pushdown off, 242 with it on
 Row groups skipped whole: 0, bytes not read: 101095162
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         133            150          10          0.4        2660.6       1.0X
-Storage filter pushdown on                           56             67          10          0.9        1114.4       2.4X
+Storage filter pushdown off                         217            228           8          0.2        4338.4       1.0X
+Storage filter pushdown on                           90            113          18          0.6        1805.6       2.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          80             83           2          0.6        1607.2       1.0X
-Storage filter pushdown on                           25             28           5          2.0         490.9       3.3X
+Storage filter pushdown off                         160            166           5          0.3        3200.4       1.0X
+Storage filter pushdown on                           39             42           6          1.3         773.9       4.1X
 
 Rows out of the fact scan: 50000 with pushdown off, 516 with it on
 Row groups skipped whole: 0, bytes not read: 98893499
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         121            130           9          0.4        2410.1       1.0X
-Storage filter pushdown on                           80             87           8          0.6        1601.0       1.5X
+Storage filter pushdown off                         249            268          13          0.2        4982.2       1.0X
+Storage filter pushdown on                          133            145           8          0.4        2662.1       1.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          80             85           5          0.6        1602.4       1.0X
-Storage filter pushdown on                           42             46           4          1.2         836.0       1.9X
+Storage filter pushdown off                         162            169           5          0.3        3232.0       1.0X
+Storage filter pushdown on                           68             73           6          0.7        1368.1       2.4X
 
 Rows out of the fact scan: 50000 with pushdown off, 2590 with it on
 Row groups skipped whole: 0, bytes not read: 83341665
@@ -144,137 +144,137 @@ Storage filter pushdown, 2 kB values, 34 row groups, value pages of about 375 ro
 ================================================================================================
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          84             94           5          0.6        1686.1       1.0X
-Storage filter pushdown on                           40             50           8          1.3         790.5       2.1X
+Storage filter pushdown off                         138            153           8          0.4        2767.6       1.0X
+Storage filter pushdown on                           63             85          15          0.8        1261.9       2.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          44             53          11          1.1         877.6       1.0X
-Storage filter pushdown on                           13             15           3          4.0         250.6       3.5X
+Storage filter pushdown off                          88             96           7          0.6        1762.1       1.0X
+Storage filter pushdown on                           22             24           4          2.3         438.3       4.0X
 
 Rows out of the fact scan: 50000 with pushdown off, 50 with it on
 Row groups skipped whole: 33, bytes not read: 101618678
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          82             89           7          0.6        1643.2       1.0X
-Storage filter pushdown on                           40             52           8          1.3         793.7       2.1X
+Storage filter pushdown off                         140            153          10          0.4        2791.1       1.0X
+Storage filter pushdown on                           66             83          10          0.8        1315.0       2.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          44             50           4          1.1         873.5       1.0X
-Storage filter pushdown on                           12             14           3          4.0         248.8       3.5X
+Storage filter pushdown off                          87            105          10          0.6        1747.5       1.0X
+Storage filter pushdown on                           22             26           5          2.3         430.1       4.1X
 
 Rows out of the fact scan: 50000 with pushdown off, 250 with it on
 Row groups skipped whole: 33, bytes not read: 101618678
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          82             96          10          0.6        1650.0       1.0X
-Storage filter pushdown on                           41             51           9          1.2         811.4       2.0X
+Storage filter pushdown off                         140            148           7          0.4        2807.4       1.0X
+Storage filter pushdown on                           67             81           8          0.7        1344.3       2.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          43             50           5          1.2         865.4       1.0X
-Storage filter pushdown on                           13             15           3          3.9         259.4       3.3X
+Storage filter pushdown off                          87             94           5          0.6        1746.0       1.0X
+Storage filter pushdown on                           22             24           4          2.3         435.5       4.0X
 
 Rows out of the fact scan: 50000 with pushdown off, 500 with it on
 Row groups skipped whole: 33, bytes not read: 101565287
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          82             97           9          0.6        1646.9       1.0X
-Storage filter pushdown on                           55             68           9          0.9        1093.4       1.5X
+Storage filter pushdown off                         169            175           5          0.3        3389.4       1.0X
+Storage filter pushdown on                           91            109           9          0.6        1812.2       1.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          43             48           4          1.2         868.9       1.0X
-Storage filter pushdown on                           19             21           3          2.7         376.3       2.3X
+Storage filter pushdown off                          86             92           3          0.6        1721.1       1.0X
+Storage filter pushdown on                           29             37           8          1.7         588.8       2.9X
 
 Rows out of the fact scan: 50000 with pushdown off, 2502 with it on
 Row groups skipped whole: 29, bytes not read: 95410784
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          78             86           5          0.6        1557.5       1.0X
-Storage filter pushdown on                           51             60           8          1.0        1019.2       1.5X
+Storage filter pushdown off                         123            143          16          0.4        2462.9       1.0X
+Storage filter pushdown on                           85            102          18          0.6        1692.7       1.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          43             51           9          1.2         861.8       1.0X
-Storage filter pushdown on                           25             27           2          2.0         496.3       1.7X
+Storage filter pushdown off                          79             98          15          0.6        1585.6       1.0X
+Storage filter pushdown on                           43             50           9          1.2         852.6       1.9X
 
 Rows out of the fact scan: 50000 with pushdown off, 50 with it on
 Row groups skipped whole: 10, bytes not read: 65284922
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          82             94           9          0.6        1639.8       1.0X
-Storage filter pushdown on                           67             85          20          0.7        1336.9       1.2X
+Storage filter pushdown off                         141            163          14          0.4        2815.0       1.0X
+Storage filter pushdown on                          129            137           5          0.4        2575.1       1.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          48             51           2          1.0         952.5       1.0X
-Storage filter pushdown on                           40             45           4          1.3         793.4       1.2X
+Storage filter pushdown off                          89             97           5          0.6        1775.2       1.0X
+Storage filter pushdown on                           73             80           6          0.7        1458.6       1.2X
 
 Rows out of the fact scan: 50000 with pushdown off, 242 with it on
 Row groups skipped whole: 0, bytes not read: 8644835
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          80             89          10          0.6        1608.9       1.0X
-Storage filter pushdown on                           77             85           6          0.6        1546.6       1.0X
+Storage filter pushdown off                         142            172          26          0.4        2843.8       1.0X
+Storage filter pushdown on                          136            142           5          0.4        2714.3       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          43             49           4          1.2         850.0       1.0X
-Storage filter pushdown on                           42             49           3          1.2         835.7       1.0X
+Storage filter pushdown off                          79             87           4          0.6        1586.6       1.0X
+Storage filter pushdown on                           79             88           6          0.6        1573.7       1.0X
 
 Rows out of the fact scan: 50000 with pushdown off, 516 with it on
 Row groups skipped whole: 0, bytes not read: 1601730
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          91            104           7          0.6        1815.4       1.0X
-Storage filter pushdown on                           89             93           4          0.6        1780.6       1.0X
+Storage filter pushdown off                         164            175           9          0.3        3279.2       1.0X
+Storage filter pushdown on                          160            173           6          0.3        3202.0       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          44             50           3          1.1         877.5       1.0X
-Storage filter pushdown on                           43             49           4          1.2         864.6       1.0X
+Storage filter pushdown off                          91             96           2          0.5        1821.5       1.0X
+Storage filter pushdown on                           81             90           6          0.6        1625.8       1.1X
 
 Rows out of the fact scan: 50000 with pushdown off, 2590 with it on
 Row groups skipped whole: 0, bytes not read: 320346
@@ -285,137 +285,137 @@ Storage filter pushdown, eight long values, 34 row groups, value pages of about 
 ================================================================================================
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         156            161           3          9.0         111.5       1.0X
-Storage filter pushdown on                           92             98           7         15.3          65.5       1.7X
+Storage filter pushdown off                         268            280          10          5.2         191.3       1.0X
+Storage filter pushdown on                          140            157          17         10.0          99.8       1.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         110            113           2         12.8          78.3       1.0X
-Storage filter pushdown on                           57             59           2         24.4          40.9       1.9X
+Storage filter pushdown off                         207            215           4          6.7         148.2       1.0X
+Storage filter pushdown on                           95            119          26         14.8          67.8       2.2X
 
 Rows out of the fact scan: 1400000 with pushdown off, 1400 with it on
 Row groups skipped whole: 33, bytes not read: 89839668
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         144            150           4          9.7         103.1       1.0X
-Storage filter pushdown on                           96            115          17         14.6          68.7       1.5X
+Storage filter pushdown off                         266            272           5          5.3         189.9       1.0X
+Storage filter pushdown on                          171            183           9          8.2         122.5       1.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         109            114           2         12.8          78.0       1.0X
-Storage filter pushdown on                           60             70          11         23.4          42.8       1.8X
+Storage filter pushdown off                         207            213           6          6.8         147.9       1.0X
+Storage filter pushdown on                           98            108           6         14.2          70.2       2.1X
 
 Rows out of the fact scan: 1400000 with pushdown off, 7000 with it on
 Row groups skipped whole: 33, bytes not read: 89469544
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         169            184          18          8.3         121.0       1.0X
-Storage filter pushdown on                          101            117          11         13.9          72.1       1.7X
+Storage filter pushdown off                         274            296          48          5.1         195.8       1.0X
+Storage filter pushdown on                          163            182          20          8.6         116.3       1.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         112            118           4         12.5          80.3       1.0X
-Storage filter pushdown on                           61             67           5         22.8          43.8       1.8X
+Storage filter pushdown off                         210            217           5          6.7         150.1       1.0X
+Storage filter pushdown on                          102            110           6         13.7          72.9       2.1X
 
 Rows out of the fact scan: 1400000 with pushdown off, 14000 with it on
 Row groups skipped whole: 33, bytes not read: 89053091
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         216            230          15          6.5         154.5       1.0X
-Storage filter pushdown on                          173            191          20          8.1         123.7       1.2X
+Storage filter pushdown off                         361            367           8          3.9         257.5       1.0X
+Storage filter pushdown on                          264            288          20          5.3         188.6       1.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         122            126           2         11.5          87.3       1.0X
-Storage filter pushdown on                           82             87           6         17.2          58.2       1.5X
+Storage filter pushdown off                         227            232           9          6.2         161.9       1.0X
+Storage filter pushdown on                          137            146           6         10.2          97.6       1.7X
 
 Rows out of the fact scan: 1400000 with pushdown off, 70022 with it on
 Row groups skipped whole: 15, bytes not read: 84071764
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         158            166          11          8.9         112.6       1.0X
-Storage filter pushdown on                          137            185          56         10.2          98.1       1.1X
+Storage filter pushdown off                         271            282           7          5.2         193.5       1.0X
+Storage filter pushdown on                          248            274          23          5.6         177.4       1.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         120            128           5         11.6          86.0       1.0X
-Storage filter pushdown on                          108            117          12         13.0          77.0       1.1X
+Storage filter pushdown off                         205            213           7          6.8         146.2       1.0X
+Storage filter pushdown on                          196            199           3          7.1         140.2       1.0X
 
 Rows out of the fact scan: 1400000 with pushdown off, 1403 with it on
 Row groups skipped whole: 0, bytes not read: 34700311
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         165            172           7          8.5         117.8       1.0X
-Storage filter pushdown on                          153            197          79          9.1         109.4       1.1X
+Storage filter pushdown off                         289            302          13          4.8         206.3       1.0X
+Storage filter pushdown on                          297            332          34          4.7         212.5       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         111            114           3         12.6          79.2       1.0X
-Storage filter pushdown on                          130            139           6         10.7          93.1       0.9X
+Storage filter pushdown off                         225            234           5          6.2         160.5       1.0X
+Storage filter pushdown on                          247            260           7          5.7         176.2       0.9X
 
 Rows out of the fact scan: 1400000 with pushdown off, 6912 with it on
 Row groups skipped whole: 0, bytes not read: 801935
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         154            190          26          9.1         109.8       1.0X
-Storage filter pushdown on                          179            215          29          7.8         127.5       0.9X
+Storage filter pushdown off                         285            313          23          4.9         203.4       1.0X
+Storage filter pushdown on                          326            384          40          4.3         233.1       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         126            139          25         11.1          89.9       1.0X
-Storage filter pushdown on                          125            129           3         11.2          89.1       1.0X
+Storage filter pushdown off                         240            261          20          5.8         171.2       1.0X
+Storage filter pushdown on                          273            310          29          5.1         195.0       0.9X
 
 Rows out of the fact scan: 1400000 with pushdown off, 13859 with it on
 Row groups skipped whole: 0, bytes not read: 0
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         218            250          31          6.4         155.7       1.0X
-Storage filter pushdown on                          236            308          42          5.9         168.6       0.9X
+Storage filter pushdown off                         383            399          13          3.7         273.2       1.0X
+Storage filter pushdown on                          434            520         130          3.2         309.7       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         158            167           9          8.9         112.8       1.0X
-Storage filter pushdown on                          164            171           4          8.5         117.5       1.0X
+Storage filter pushdown off                         233            239           4          6.0         166.2       1.0X
+Storage filter pushdown on                          287            302           7          4.9         205.0       0.8X
 
 Rows out of the fact scan: 1400000 with pushdown off, 69620 with it on
 Row groups skipped whole: 0, bytes not read: 0
@@ -426,137 +426,137 @@ Storage filter pushdown, eight long values, 34 row groups, value pages of about 
 ================================================================================================
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          99            110          19         14.2          70.4       1.0X
-Storage filter pushdown on                           75             85          20         18.8          53.2       1.3X
+Storage filter pushdown off                         175            195          22          8.0         125.1       1.0X
+Storage filter pushdown on                          121            134          17         11.5          86.8       1.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          73             83          12         19.1          52.3       1.0X
-Storage filter pushdown on                           52             57           8         26.7          37.4       1.4X
+Storage filter pushdown off                         132            149          23         10.6          94.2       1.0X
+Storage filter pushdown on                           83             89          12         16.8          59.4       1.6X
 
 Rows out of the fact scan: 1400000 with pushdown off, 1400 with it on
 Row groups skipped whole: 33, bytes not read: 88350297
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         105            120          20         13.3          75.0       1.0X
-Storage filter pushdown on                           81             92          25         17.4          57.6       1.3X
+Storage filter pushdown off                         184            211          41          7.6         131.3       1.0X
+Storage filter pushdown on                          133            147          17         10.6          94.7       1.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys clustered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          74             81           8         18.9          52.9       1.0X
-Storage filter pushdown on                           54             63          13         26.0          38.5       1.4X
+Storage filter pushdown off                         135            150          21         10.4          96.2       1.0X
+Storage filter pushdown on                           87             90           5         16.0          62.4       1.5X
 
 Rows out of the fact scan: 1400000 with pushdown off, 7000 with it on
 Row groups skipped whole: 33, bytes not read: 88350297
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         111            128          20         12.6          79.6       1.0X
-Storage filter pushdown on                           87             98          17         16.1          62.2       1.3X
+Storage filter pushdown off                         202            221          20          6.9         143.9       1.0X
+Storage filter pushdown on                          144            158          36          9.7         102.8       1.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          76             82           7         18.5          54.2       1.0X
-Storage filter pushdown on                           56             60           7         25.0          40.1       1.4X
+Storage filter pushdown off                         138            146          10         10.1          98.6       1.0X
+Storage filter pushdown on                           90             93           6         15.6          63.9       1.5X
 
 Rows out of the fact scan: 1400000 with pushdown off, 14000 with it on
 Row groups skipped whole: 33, bytes not read: 88222034
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         162            178          21          8.6         115.7       1.0X
-Storage filter pushdown on                          158            176          19          8.9         112.9       1.0X
+Storage filter pushdown off                         275            287          19          5.1         196.1       1.0X
+Storage filter pushdown on                          261            269           6          5.4         186.7       1.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys clustered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          87             97          13         16.0          62.4       1.0X
-Storage filter pushdown on                           88             93           7         15.9          62.9       1.0X
+Storage filter pushdown off                         154            175          26          9.1         109.8       1.0X
+Storage filter pushdown on                          141            145           6          9.9         100.8       1.1X
 
 Rows out of the fact scan: 1400000 with pushdown off, 70022 with it on
 Row groups skipped whole: 15, bytes not read: 61462649
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         103            120          27         13.6          73.4       1.0X
-Storage filter pushdown on                          111            126          21         12.7          79.0       0.9X
+Storage filter pushdown off                         173            194          23          8.1         123.4       1.0X
+Storage filter pushdown on                          186            202          17          7.5         132.6       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.1% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          74             88          18         18.9          52.9       1.0X
-Storage filter pushdown on                           89             99           5         15.7          63.6       0.8X
+Storage filter pushdown off                         149            155           4          9.4         106.3       1.0X
+Storage filter pushdown on                          152            163           5          9.2         108.6       1.0X
 
 Rows out of the fact scan: 1400000 with pushdown off, 1403 with it on
 Row groups skipped whole: 0, bytes not read: 641317
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, join:         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         105            116          13         13.3          75.3       1.0X
-Storage filter pushdown on                          111            126          19         12.6          79.2       1.0X
+Storage filter pushdown off                         186            204          21          7.5         133.1       1.0X
+Storage filter pushdown on                          197            220          15          7.1         140.5       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 0.5% of the keys scattered, scan only:    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          76             83           3         18.3          54.6       1.0X
-Storage filter pushdown on                           93             99           4         15.0          66.5       0.8X
+Storage filter pushdown off                         135            144          10         10.4          96.6       1.0X
+Storage filter pushdown on                          147            161          15          9.5         104.8       0.9X
 
 Rows out of the fact scan: 1400000 with pushdown off, 6912 with it on
 Row groups skipped whole: 0, bytes not read: 0
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         111            126          18         12.6          79.4       1.0X
-Storage filter pushdown on                          119            130          15         11.8          84.7       0.9X
+Storage filter pushdown off                         195            213          17          7.2         139.0       1.0X
+Storage filter pushdown on                          206            220          20          6.8         147.0       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 1% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          76             83           9         18.3          54.6       1.0X
-Storage filter pushdown on                           85             94          12         16.5          60.5       0.9X
+Storage filter pushdown off                         138            156          26         10.1          98.7       1.0X
+Storage filter pushdown on                          148            176          30          9.4         105.9       0.9X
 
 Rows out of the fact scan: 1400000 with pushdown off, 13859 with it on
 Row groups skipped whole: 0, bytes not read: 0
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, join:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                         165            178          23          8.5         118.2       1.0X
-Storage filter pushdown on                          181            193          16          7.8         129.0       0.9X
+Storage filter pushdown off                         281            298          16          5.0         200.5       1.0X
+Storage filter pushdown on                          311            325          16          4.5         221.8       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
-AMD EPYC 9V45 96-Core Processor
+AMD EPYC 7763 64-Core Processor
 5% of the keys scattered, scan only:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Storage filter pushdown off                          91             99          12         15.4          64.8       1.0X
-Storage filter pushdown on                          110            120          14         12.7          78.7       0.8X
+Storage filter pushdown off                         160            167          13          8.7         114.4       1.0X
+Storage filter pushdown on                          189            199          15          7.4         134.7       0.8X
 
 Rows out of the fact scan: 1400000 with pushdown off, 69620 with it on
 Row groups skipped whole: 0, bytes not read: 0
