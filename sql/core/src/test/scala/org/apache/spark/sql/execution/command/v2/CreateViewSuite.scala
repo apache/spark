@@ -73,7 +73,13 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
   test("SPARK-62436: V2 view keeps CHAR/VARCHAR types with the legacy config") {
     val view = s"$catalog.$namespace.v2_legacy_char"
     val evolutionView = s"$catalog.$namespace.v2_legacy_char_evolution"
+    val legacyEvolutionView = s"$catalog.$namespace.v2_legacy_char_evolution_legacy"
     val src = "spark_catalog.default.src_legacy_char"
+    def checkLegacyTypes(name: String): Unit = {
+      val schema = spark.table(name).queryExecution.analyzed.schema
+      assert(schema.map(_.dataType) === Seq(CharType(5), VarcharType(3)))
+      checkAnswer(sql(s"SELECT count(*) FROM $name"), Row(1))
+    }
     withSQLConf(
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
@@ -83,14 +89,15 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
         sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
         sql(s"CREATE VIEW $view AS SELECT c, v FROM $src")
-        sql(s"CREATE VIEW $evolutionView WITH SCHEMA EVOLUTION AS SELECT c, v FROM $src")
+        sql(s"CREATE VIEW $evolutionView WITH SCHEMA EVOLUTION AS SELECT c, v FROM $view")
         withSQLConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "true") {
-          val schema = spark.table(view).queryExecution.analyzed.schema
-          assert(schema.map(_.dataType) === Seq(CharType(5), VarcharType(3)))
-          checkAnswer(sql(s"SELECT count(*) FROM $view"), Row(1))
-          checkAnswer(spark.table(evolutionView), Row("ab   ", "xy"))
+          sql(s"CREATE VIEW $legacyEvolutionView WITH SCHEMA EVOLUTION AS SELECT c, v FROM $view")
+          Seq(view, evolutionView, legacyEvolutionView).foreach(checkLegacyTypes)
         }
+        // A view keeps the legacy config it was created with.
+        checkLegacyTypes(legacyEvolutionView)
         checkAnswer(spark.table(view), Row("ab   ", "xy"))
+        checkAnswer(spark.table(evolutionView), Row("ab   ", "xy"))
       }
     }
   }

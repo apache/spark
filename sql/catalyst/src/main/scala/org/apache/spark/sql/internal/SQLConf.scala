@@ -8910,8 +8910,7 @@ object SQLConf {
         s"VARCHAR types of its columns even when '${PRESERVE_CHAR_VARCHAR_TYPE_INFO.key}' and " +
         s"'${CHAR_VARCHAR_STANDARD_SEMANTICS.key}' are false, as in Spark 4.4 and earlier. " +
         "Queries that return such a column then fail, but a streaming query that stored its " +
-        "type in its state can restart from a checkpoint written by those versions. Views " +
-        "WITH SCHEMA EVOLUTION or WITH SCHEMA TYPE EVOLUTION are not affected.")
+        "type in its state can restart from a checkpoint written by those versions.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

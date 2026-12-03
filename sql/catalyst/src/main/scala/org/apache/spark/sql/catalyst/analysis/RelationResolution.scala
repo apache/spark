@@ -540,17 +540,20 @@ class RelationResolution(
           viewTable.properties.get(CatalogTable.VIEW_SCHEMA_MODE).exists { mode =>
             mode == SchemaEvolution.toString || mode == SchemaTypeEvolution.toString
           }
-        val schema = if (evolves) {
-          // These views return the columns of their body, and the schema sync compares their
-          // schema with the body's output, so type it under the configs the body resolves under.
-          SQLConf.withExistingConf(LogicalView.effectiveSQLConf(
-              viewTable.viewSQLConfigs, isTempView = false, viewTable.createVersion)) {
-            CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
-          }
-        } else if (conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
+        // An evolution view returns the columns of its body, and the schema sync compares its
+        // schema with the body's output, so type it under the configs the body resolves under.
+        val typingConf = if (evolves) {
+          LogicalView.effectiveSQLConf(
+            viewTable.viewSQLConfigs, isTempView = false, viewTable.createVersion)
+        } else {
+          conf
+        }
+        val schema = if (typingConf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
           viewTable.schema
         } else {
-          CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
+          SQLConf.withExistingConf(typingConf) {
+            CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
+          }
         }
         createDataSourceV1Scan(viewTable.copy(schema = schema))
 
