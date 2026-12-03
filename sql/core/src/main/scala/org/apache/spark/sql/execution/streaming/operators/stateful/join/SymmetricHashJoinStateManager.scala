@@ -272,15 +272,40 @@ class SymmetricHashJoinStateManagerV4(
 
   private val random = new scala.util.Random(System.currentTimeMillis())
   private val bucketCountForNoEventTime = 1024
+  // The field count and ordinal used to read a window struct event time.
+  private def windowEnd(dataType: DataType): Option[WatermarkSupport.WindowEventTimeRead] =
+    dataType match {
+      case window: StructType => Some(WatermarkSupport.windowEndField(window))
+      case _ => None
+    }
+  private val eventTimeColWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
+    eventTimeColIdxOpt.flatMap(idx => windowEnd(inputValueAttributes(idx).dataType))
+  private val joinKeyWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
+    joinKeyOrdinalForWatermark.flatMap(idx => windowEnd(keyAttributes(idx).dataType))
+
+  private def windowTime(
+      row: UnsafeRow,
+      idx: Int,
+      field: WatermarkSupport.WindowEventTimeRead): Long = {
+    val window = row.getStruct(idx, field.numFields)
+    if (field.readsWindowEnd && window.isNullAt(field.ordinal)) {
+      Long.MaxValue
+    } else {
+      window.getLong(field.ordinal)
+    }
+  }
+
   private val extractEventTimeFn: UnsafeRow => Long = { row =>
     eventTimeColIdxOpt match {
       case Some(idx) =>
-        val attr = inputValueAttributes(idx)
-
-        if (attr.dataType.isInstanceOf[StructType]) {
-          // NOTE: We assume this is window struct, as same as WatermarkSupport.watermarkExpression
+        if (eventTimeColWindowEnd.isDefined) {
           // A NULL window is never evicted, as in state formats V2 and V3, where its end is NULL.
-          if (row.isNullAt(idx)) Long.MaxValue else row.getStruct(idx, 2).getLong(1)
+          val field = eventTimeColWindowEnd.get
+          if (row.isNullAt(idx)) {
+            Long.MaxValue
+          } else {
+            windowTime(row, idx, field)
+          }
         } else {
           // A NULL timestamp is read as time 0.
           row.getLong(idx)
@@ -295,14 +320,11 @@ class SymmetricHashJoinStateManagerV4(
     }
   }
 
-  // TODO(SPARK-61986): A NULL window struct join key still throws a NullPointerException here;
-  //   SPARK-61986 keeps rows whose watermarked join key is NULL out of the state.
   private val extractEventTimeFnFromKey: UnsafeRow => Option[Long] = { row =>
     joinKeyOrdinalForWatermark.map { idx =>
-      val attr = keyAttributes(idx)
-      if (attr.dataType.isInstanceOf[StructType]) {
-        // NOTE: We assume this is window struct, as same as WatermarkSupport.watermarkExpression
-        row.getStruct(idx, 2).getLong(1)
+      if (joinKeyWindowEnd.isDefined) {
+        val field = joinKeyWindowEnd.get
+        windowTime(row, idx, field)
       } else {
         row.getLong(idx)
       }
@@ -2483,9 +2505,10 @@ object SymmetricHashJoinStateManager {
       case KeyToNumValuesType =>
         new NoopStatePartitionKeyExtractor(stateKeySchema)
       case KeyWithTsToValuesType | TsWithKeyType =>
-        // For v4 stores, the logical key schema in the schema file is just the join key
-        // (timestamp is managed by the encoder), so the state key IS the partition key.
-        new NoopStatePartitionKeyExtractor(stateKeySchema)
+        // For v4 stores, the key schema in the schema file is the join key followed by the
+        // event time (see `getSchemaForStateStores`). Drop the event time to get the partition
+        // key, as the join shuffles rows by the join key alone.
+        new DropLastNFieldsStatePartitionKeyExtractor(stateKeySchema, numLastColsToDrop = 1)
     }
   }
 
