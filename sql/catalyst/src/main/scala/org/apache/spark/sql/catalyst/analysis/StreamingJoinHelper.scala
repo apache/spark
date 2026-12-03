@@ -47,6 +47,10 @@ import org.apache.spark.unsafe.types.CalendarInterval
  * @param evictByBoundedColumn an input with its own watermark is evicted by the TIMESTAMP column
  *                             that the condition bounds, see [[StreamingJoinHelper.stateEviction]].
  *                             `spark.sql.streaming.join.legacy.evictByEventTime` turns it off.
+ * @param evictByCast an input with its own watermark that the condition bounds only through a
+ *                    column cast to TIMESTAMP is evicted by that cast, see
+ *                    [[StreamingJoinHelper.stateEviction]].
+ *                    `spark.sql.streaming.join.legacy.castBoundEvictedByEventTime` turns it off.
  * @param inexactTermsAsExact the cutoffs count whole days and casts to numbers as exact, see
  *                            `spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact`.
  * @param seesThroughUnixTimeFunctions the cutoffs see through unix_seconds, unix_millis and
@@ -62,6 +66,7 @@ import org.apache.spark.unsafe.types.CalendarInterval
 case class JoinEvictionRules(
     legacyMode: Boolean,
     evictByBoundedColumn: Boolean,
+    evictByCast: Boolean,
     inexactTermsAsExact: Boolean,
     seesThroughUnixTimeFunctions: Boolean,
     wholeInputFallback: Boolean)
@@ -72,7 +77,8 @@ object JoinEvictionRules {
    * state format version 4 ordered it.
    */
   val legacy: JoinEvictionRules = JoinEvictionRules(legacyMode = true,
-    evictByBoundedColumn = false, inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
+    evictByBoundedColumn = false, evictByCast = false, inexactTermsAsExact = true,
+    seesThroughUnixTimeFunctions = false,
     wholeInputFallback = true)
 
   // A restored outer join that switches to the new eviction (see `fixRestoredCheckpoint`) keeps
@@ -97,14 +103,17 @@ object JoinEvictionRules {
       outerJoin: Boolean = false): JoinEvictionRules = {
     val legacyMode = !conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
     val restoredEviction = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME)
+    val restoredCastEviction =
+      conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_CAST_BOUND_EVICTED_BY_EVENT_TIME)
     JoinEvictionRules(
       legacyMode = legacyMode,
       evictByBoundedColumn = !legacyMode && (!restoredEviction || fixRestoredCheckpoint),
+      evictByCast = !legacyMode && (!restoredCastEviction || fixRestoredCheckpoint),
       inexactTermsAsExact =
         conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
       seesThroughUnixTimeFunctions =
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS),
-      wholeInputFallback = legacyMode || restoredEviction &&
+      wholeInputFallback = legacyMode || (restoredEviction || restoredCastEviction) &&
         (!fixRestoredCheckpoint || outerJoin && restoredOuterJoinKeepsWholeInputFallback))
   }
 }
@@ -360,10 +369,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   /**
    * Get the column that evicts the state of an input with its own watermark, with its state value
    * watermark. That is the event time if the condition bounds it, then the first other TIMESTAMP
-   * column in input order that the condition bounds, and then the first cast of another column
-   * to TIMESTAMP, such as a DATE column, that the condition bounds. Each column is solved on its
-   * own, so the cutoff applies to the column that the condition bounds. A cast is returned as it
-   * is in the condition, so eviction evaluates it with the same time zone.
+   * column in input order that the condition bounds, and then, with `includeCasts`, a cast of
+   * another column to TIMESTAMP, such as a DATE column, that the condition bounds. Casts are
+   * tried in the order a traversal of the condition finds them, not in input order. Each column
+   * is solved on its own, so the cutoff applies to the column that the condition bounds. A cast
+   * is returned as it is in the condition, so eviction evaluates it with the same time zone.
    */
   def getStateValueWatermarkColumn(
       inputAttributes: Seq[Attribute],
@@ -371,7 +381,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       joinCondition: Option[Expression],
       eventWatermark: Option[Long],
       inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): Option[(Expression, Long)] = {
+      seesThroughUnixTimeFunctions: Boolean,
+      includeCasts: Boolean = true): Option[(Expression, Long)] = {
     val eventTime = inputAttributes.find(_.metadata.contains(delayKey))
     val references = joinCondition.map(_.references).getOrElse(AttributeSet.empty)
     val candidates = eventTime.toSeq ++ inputAttributes.filter { a =>
@@ -382,18 +393,29 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // TRY mode, is not picked: eviction would evaluate it on every row, but the condition only
     // against rows that can match.
     def canFail(a: Attribute, mode: EvalMode.Value) = a.dataType match {
-      case _: StringType | FloatType | DoubleType => mode == EvalMode.ANSI
       case _: VariantType => mode != EvalMode.TRY
-      case _ => false
+      case t => castToTimestampCanFail(t) && mode == EvalMode.ANSI
     }
-    val casts = joinCondition.toSeq.flatMap(_.collect {
+    // A cast that the condition holds twice, as in CAST(d AS TIMESTAMP) BETWEEN a AND b, is
+    // solved once.
+    val casts = if (!includeCasts) Nil else joinCondition.toSeq.flatMap(_.collect {
       case c @ Cast(a: Attribute, TimestampType, _, mode)
           if inputAttributes.exists(_.semanticEquals(a)) && !canFail(a, mode) => c
-    })
+    }).distinctBy(_.canonicalized)
     (candidates ++ casts).iterator.flatMap { e =>
       stateValueWatermarkOf(e, attributesWithEventWatermark, joinCondition, eventWatermark,
         inexactTermsAsExact, seesThroughUnixTimeFunctions).map(e -> _)
     }.nextOption()
+  }
+
+  /**
+   * Whether a cast to TIMESTAMP from `dataType` can fail in some eval mode, so that the mode
+   * decides whether eviction can evaluate the cast: from STRING, FLOAT or DOUBLE in ANSI mode, and
+   * from VARIANT in every mode but TRY.
+   */
+  def castToTimestampCanFail(dataType: DataType): Boolean = dataType match {
+    case _: StringType | FloatType | DoubleType | _: VariantType => true
+    case _ => false
   }
 
   /**
@@ -426,7 +448,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * [[JoinStateEviction.ByValue]] with `conditionBoundsColumn`:
    *  - the legacy mode keeps applying a cutoff on any column of the input to its event time;
    *  - without `evictByBoundedColumn`, which a restored checkpoint can keep, so does an input
-   *    that the condition bounds only through another column, as earlier versions did.
+   *    that the condition bounds only through another column, as earlier versions did;
+   *  - without `evictByCast`, which a restored checkpoint can keep, so does an input that the
+   *    condition bounds only through a column cast to TIMESTAMP.
    * An input that the condition bounds through none of the columns or casts that eviction
    * accepts, such as only through a bare LONG column or a cast that can fail, is not evicted,
    * unless `wholeInputFallback` keeps the earlier eviction by its event time for it.
@@ -454,8 +478,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val other = AttributeSet(otherInputAttributes)
     def bounded: Option[ByValue] = if (rules.legacyMode) None else {
       getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
-        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).map(_._1)
-        .filter(c => rules.evictByBoundedColumn || eventTime.exists(_.semanticEquals(c)))
+        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions,
+        includeCasts = rules.evictByCast).map(_._1)
+        .filter {
+          case _: Cast => true
+          case c => rules.evictByBoundedColumn || eventTime.exists(_.semanticEquals(c))
+        }
         .map {
           case c @ Cast(a: Attribute, _, _, _) =>
             ByValue(a, conditionBoundsColumn = true, cast = Some(c))

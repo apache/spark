@@ -172,6 +172,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key).contains("false"))
   }
 
+  test("SPARK-62044: old checkpoints keep evicting a cast-bounded join input by the event time") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_CAST_BOUND_EVICTED_BY_EVENT_TIME
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-62044: new checkpoints evict a cast-bounded join input by the cast") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.STREAMING_JOIN_LEGACY_CAST_BOUND_EVICTED_BY_EVENT_TIME.key).contains("false"))
+  }
+
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.streaming.operators.stateful.join
 
 import scala.reflect.ClassTag
 
-import org.json4s.{DefaultFormats, Formats, JInt, JObject, JString, JValue}
+import org.json4s.{DefaultFormats, Formats, JField, JInt, JObject, JString, JValue}
 import org.json4s.jackson.JsonMethods.{compact, render}
 
 import org.apache.spark.{Partition, SparkContext, TaskContext}
@@ -277,8 +277,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               prevStateKeyWatermark)
           }
         // case 2 in the StreamingSymmetricHashJoinExec docs
-        // TODO: A cast of arithmetic over a column, such as CAST(expirySec + 3600 AS TIMESTAMP),
-        //  is not picked, so it keeps the fallback to the event time.
+        // A cast of arithmetic over a column, such as CAST(expirySec + 3600 AS TIMESTAMP), and a
+        // cast that can fail are not picked, so such an input keeps the fallback of earlier
+        // versions to its event time, see StreamingJoinHelper.stateEviction.
         case eviction @ JoinStateEviction.ByValue(column, bounds, cast) =>
           val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
           def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(
@@ -455,6 +456,31 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       override def sql: String = s"the column ${toSQLId(Seq(name))}"
     }
 
+    /**
+     * By the value of a cast to TIMESTAMP of the input column at `ordinal`, whose type is
+     * `fromType`. `evalMode` is set when a cast from that type can fail in some mode, as from
+     * STRING, since the mode decides whether eviction picks the cast. `timeZone` is set when the
+     * value of the cast depends on the session time zone, as from DATE, TIMESTAMP_NTZ or STRING.
+     * A restart after a change of either, which the checkpoint does not record otherwise, orders
+     * the state differently.
+     */
+    case class ByCast(
+        ordinal: Int,
+        fromType: String,
+        evalMode: Option[String],
+        timeZone: Option[String])(val name: String) extends JoinStateOrder {
+      override def valueOrdinal: Option[Int] = Some(ordinal)
+      override def json: JValue = JObject(
+        List[JField]("by" -> JString("cast"), "ordinal" -> JInt(ordinal),
+          "fromType" -> JString(fromType)) ++
+          evalMode.map(m => ("evalMode", JString(m)): JField) ++
+          timeZone.map(z => ("timeZone", JString(z)): JField) ++
+          List[JField]("name" -> JString(name)))
+      override def sql: String = s"the cast of ${toSQLId(Seq(name))} from $fromType to TIMESTAMP" +
+        evalMode.map(m => s" in $m mode").getOrElse("") +
+        timeZone.map(z => s" in the time zone $z").getOrElse("")
+    }
+
     /** By a random bucket, for an input with neither an event time nor a watermarked key. */
     case object Unordered extends JoinStateOrder {
       override def json: JValue = JObject("by" -> JString("none"))
@@ -481,6 +507,15 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             case e: NamedExpression => e.name
             case e => e.sql
           })
+        case JoinStateEviction.ByValue(column, _, Some(cast)) =>
+          ByCast(
+            inputAttributes.indexWhere(_.semanticEquals(column)),
+            column.dataType.catalogString,
+            Option.when(StreamingJoinHelper.castToTimestampCanFail(column.dataType)) {
+              cast.evalMode.toString
+            },
+            cast.timeZoneId.filter(_ => Cast.needsTimeZone(column.dataType, TimestampType)))(
+            column.name)
         case JoinStateEviction.ByValue(column, _, _) if column.metadata.contains(delayKey) =>
           ByEventTime(eventTime)(column.name)
         case JoinStateEviction.ByValue(column, _, _) =>
@@ -498,6 +533,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         case JString("key") => ByKey((json \ "keyOrdinal").extract[Int])(name)
         case JString("eventTime") => ByEventTime((json \ "ordinal").extract[Int])(name)
         case JString("column") => ByColumn((json \ "ordinal").extract[Int])(name)
+        case JString("cast") => ByCast(
+          (json \ "ordinal").extract[Int],
+          (json \ "fromType").extract[String],
+          (json \ "evalMode").toOption.map(_.extract[String]),
+          (json \ "timeZone").toOption.map(_.extract[String]))(name)
         case JString("none") => Unordered
         case _ => Unrecognized(json)
       }
