@@ -225,7 +225,8 @@ class GraphCheckpointerSuite
       val partitioned = checkpointer.pushPartitioned(df, "edges", "src", numPartitions = 3)
       val files = dir.listFiles().flatMap(_.listFiles()).filter(_.getName.endsWith(".parquet"))
       assert(files.length == 3)
-      assert(partitioned.queryExecution.optimizedPlan.stats.sizeInBytes == files.map(_.length).sum)
+      assert(
+        partitioned.queryExecution.optimizedPlan.stats.sizeInBytes == files.map(_.length).sum)
     }
   }
 
