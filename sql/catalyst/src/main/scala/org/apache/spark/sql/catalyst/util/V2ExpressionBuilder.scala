@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Complete}
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.expressions.variant.{VariantGet, VariantPathParser}
-import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
+import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, SpecialDatetimeValues}
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, Extract => V2Extract, FieldReference, GeneralScalarExpression, GetArrayItem => V2GetArrayItem, LiteralValue, NullOrdering, SortDirection, SortValue, UserDefinedScalarFunc, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg, Count, CountStar, GeneralAggregateFunc, Max, Min, Sum, UserDefinedAggregateFunc}
@@ -57,7 +57,10 @@ class V2ExpressionBuilder(
   private val guardTimeZone: Boolean =
     checkTimeZone && !SQLConf.get.getConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE)
 
-  def build(): Option[V2Expression] = generateExpression(e, isPredicate)
+  // Gives casts of 'epoch' their values first, so that the folding case also folds the
+  // expressions around them.
+  def build(): Option[V2Expression] =
+    generateExpression(SpecialDatetimeValues.withEpochValues(e), isPredicate)
 
   // A V2 Cast and Extract carry no time zone, and JDBC exchanges timestamps in the JVM default
   // zone, so a zone-dependent expression whose zone has other rules yields other results remotely.
@@ -212,6 +215,9 @@ class V2ExpressionBuilder(
       } else {
         None
       }
+    // Only `SpecialDatetimeValues` gives such a cast its value, so a cast left here has no V2
+    // form, like `current_date()`. `build` gives a cast of 'epoch' its value first if it can.
+    case c: Cast if c.specialDatetimeValue.isDefined => None
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))
