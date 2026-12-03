@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.execution.python
 
-import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
@@ -26,7 +25,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.arrow.memory.BufferAllocator
 
 import org.apache.spark.{SparkEnv, SparkException, TaskContext}
-import org.apache.spark.api.python.{ChainedPythonFunctions, PythonException, PythonRunner, SimplePythonFunction}
+import org.apache.spark.api.python.{ChainedPythonFunctions, PythonException, PythonRunner, PythonUtils}
 import org.apache.spark.internal.config.Python.PYTHON_UDF_PIPELINED_EXECUTION
 import org.apache.spark.sql.{AnalysisException, DataFrame, IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -258,8 +257,7 @@ class PythonUDFSuite extends SharedSparkSession {
   test("default compute does not pull row input when worker initialization fails") {
     assume(shouldTestPythonUDFs)
     // A real worker rejects the empty pickled command during initialization.
-    val function = SimplePythonFunction(Seq.empty, new java.util.HashMap[String, String](),
-      Collections.emptyList(), pythonExec, pythonVer, Collections.emptyList(), null)
+    val function = PythonUtils.createPythonFunction(Array.emptyByteArray)
     val runner = new PythonRunner(Seq(ChainedPythonFunctions(Seq(function))), None)
     val context = TaskContext.empty()
     val inputPulls = new AtomicInteger(0)
