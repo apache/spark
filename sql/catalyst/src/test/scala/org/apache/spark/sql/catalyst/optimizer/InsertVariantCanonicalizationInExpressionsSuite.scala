@@ -289,19 +289,6 @@ class InsertVariantCanonicalizationInExpressionsSuite extends VariantCanonicaliz
     }
   }
 
-  test("canonicalize conditional and lambda comparisons through the standalone hook") {
-    val element = NamedLambdaVariable("element", VariantType, nullable = true)
-    val expression = If(Literal(false),
-      ArrayExists(a, LambdaFunction(EqualTo(element, v), Seq(element))), Literal(false))
-    val rewritten = InsertVariantCanonicalizationInExpressions.canonicalizeExpression(expression)
-    assertCanonicalEquality(rewritten)
-    assert(rewritten.asInstanceOf[If].predicate == Literal(false))
-    withSQLConf(enabledKey -> "false") {
-      assert(InsertVariantCanonicalizationInExpressions.canonicalizeExpression(expression) eq
-        expression)
-    }
-  }
-
   test("leave ordering comparisons, map keys and Variant-free inputs unchanged") {
     val expressions = Seq(
       GreaterThan(v, w),

@@ -76,20 +76,6 @@ object InsertVariantCanonicalizationInExpressions extends Rule[LogicalPlan] {
   }
 
   /**
-   * Applies this rule to a single expression. EvalInlineTables uses it, because an inline table
-   * can be evaluated during analysis, before this rule has run.
-   */
-  private[optimizer] def canonicalizeExpression(expression: Expression): Expression = {
-    if (conf.insertVariantCanonicalizationEnabled) {
-      expression.transformUpWithPruning(
-        e => !e.isInstanceOf[SubqueryExpression])(
-        canonicalizeOperands(() => AttributeSet.empty, AttributeSet.empty))
-    } else {
-      expression
-    }
-  }
-
-  /**
    * Rewrites the expressions this rule covers. `known` returns the attributes whose Variants the
    * plan below has already canonicalized, and is called only for an operand that holds a Variant.
    */
