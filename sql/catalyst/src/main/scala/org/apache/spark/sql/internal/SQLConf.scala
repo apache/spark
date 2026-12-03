@@ -2557,8 +2557,25 @@ object SQLConf {
     .bytesConf(ByteUnit.BYTE)
     .createWithDefault(8L << 30)
 
+  val JOIN_EXTERNAL_LOOKUP_ENABLED =
+    buildConf("spark.sql.join.externalLookup.enabled")
+      .internal()
+      // The hint resolves to a marker only when this is true, so it changes how the body of a
+      // view resolves, and a view follows the session of its caller, as for the cache options.
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("When true, Spark runs a stream-static join as an external lookup join when its " +
+        "right side reads a table that supports only lookups (a table with the EXTERNAL_LOOKUP " +
+        "capability and without BATCH_READ), or when its right side carries the " +
+        "EXTERNAL_LOOKUP hint. When false, Spark ignores the EXTERNAL_LOOKUP hint with a " +
+        "warning and plans such a join as an ordinary join, and a query that reads a table " +
+        "that supports only lookups fails because the table does not support batch reads.")
+      .version("4.4.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val JOIN_EXTERNAL_LOOKUP_MAX_BATCH_BYTES =
     buildConf("spark.sql.join.externalLookup.maxBatchBytes")
+      .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("Size in bytes of input rows at which an external lookup join stops adding rows to " +
         "a lookup request. The row that reaches this size stays in the request, so a request " +
@@ -2572,6 +2589,7 @@ object SQLConf {
 
   val JOIN_EXTERNAL_LOOKUP_REAL_TIME_MODE_MAX_BATCH_ROWS =
     buildConf("spark.sql.join.externalLookup.realTimeMode.maxBatchRows")
+      .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("Number of stream rows at which an external lookup join stops adding rows to a " +
         "lookup request in Real-Time Mode. A Real-Time Mode batch runs until its duration " +
@@ -2606,6 +2624,7 @@ object SQLConf {
 
   val JOIN_EXTERNAL_LOOKUP_CACHE_ENABLED =
     buildConf("spark.sql.join.externalLookup.cache.enabled")
+      .internal()
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .doc("When true, external lookup join caches the complete lookup result of each key, " +
         "including a key with no result, within a task, per input partition (a task that reads " +
@@ -2623,6 +2642,7 @@ object SQLConf {
 
   val JOIN_EXTERNAL_LOOKUP_CACHE_MAX_BYTES =
     buildConf("spark.sql.join.externalLookup.cache.maxBytes")
+      .internal()
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .doc("Maximum size of one external lookup join cache, that is per input partition of a " +
         "task: the binary size of its lookup keys and of their result rows, after lookup-side " +
@@ -2638,6 +2658,7 @@ object SQLConf {
 
   val JOIN_EXTERNAL_LOOKUP_CACHE_TTL =
     buildConf("spark.sql.join.externalLookup.cache.ttl")
+      .internal()
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .doc("Time-to-live of a cached external lookup join result, such as 30s or 10m, counted " +
         "from when the result is cached, not from its last use. A number without a unit is in " +
