@@ -112,9 +112,8 @@ class HadoopRDD[K, V](
     ignoreMissingFiles: Boolean)
   extends RDD[(K, V)](sc, Nil) with Logging {
 
-  // Use the closure returned by `clean` rather than the original one: the clone-based closure
-  // cleaner (e.g. on Java 22+) returns a new cleaned closure instead of cleaning it in place.
-  // The original closure is only referenced here, so it does not become a field of this RDD.
+  // `clean` may return a new closure instead of cleaning it in place, so keep the returned
+  // one. Referencing `initLocalJobConfFuncOpt` only here keeps it out of the RDD's fields.
   private val cleanedInitLocalJobConfFuncOpt: Option[JobConf => Unit] =
     initLocalJobConfFuncOpt.map(sparkContext.clean(_))
 

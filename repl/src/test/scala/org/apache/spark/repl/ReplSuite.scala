@@ -27,7 +27,6 @@ import org.apache.spark.{SparkContext, SparkFunSuite}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
-import org.apache.spark.util.Utils
 
 class ReplSuite extends SparkFunSuite {
 
@@ -488,14 +487,13 @@ class ReplSuite extends SparkFunSuite {
   }
 
   test("SPARK-62574: HadoopRDD should use the cleaned initLocalJobConfFunc") {
-    val tempDir = Files.createTempDirectory("spark-repl-hadooprdd").toFile
-    try {
+    withTempDir { tempDir =>
       val inputFile = new File(tempDir, "input.txt")
       Files.writeString(inputFile.toPath, "a\nb\nc\n")
       val key = "spark.cloneBasedClosureCleaner.enabled"
       val oldValue = System.getProperty(key)
       // Force the clone-based closure cleaner, which returns a new cleaned closure instead of
-      // modifying the given one in place. It is the only mode on Java 22+.
+      // cleaning the given one in place, regardless of the JDK and its options.
       System.setProperty(key, "true")
       try {
         // `ns` is not serializable and lives in the same REPL line object as `f`, so `f` is
@@ -503,27 +501,34 @@ class ReplSuite extends SparkFunSuite {
         // be defined in a single line.
         val sameLine = s"""val ns = new NotSer(1); val path = "${inputFile.toURI}"; """ +
           "val f = (jc: JobConf) => FileInputFormat.setInputPaths(jc, path)"
-        val output = runInterpreter("local",
-          s"""
-            |import org.apache.hadoop.io.{LongWritable, Text}
-            |import org.apache.hadoop.mapred.{FileInputFormat, JobConf, TextInputFormat}
-            |import org.apache.spark.rdd.HadoopRDD
-            |import org.apache.spark.util.SerializableConfiguration
-            |class NotSer(val v: Int)
-            |$sameLine
-            |val bc = sc.broadcast(new SerializableConfiguration(sc.hadoopConfiguration))
-            |val rdd = new HadoopRDD(sc, bc, Some(f), classOf[TextInputFormat],
-            |  classOf[LongWritable], classOf[Text], 1)
-            |val count = rdd.count()
-          """.stripMargin)
-        assertDoesNotContain("error:", output)
-        assertDoesNotContain("Exception", output)
-        assertContains("val count: Long = 3", output)
+        // With `spark.hadoop.cloneConf=true`, every `getJobConf()` call, on the driver and the
+        // executor, runs the closure, so the deserialized cleaned closure is also invoked.
+        Seq(false, true).foreach { cloneConf =>
+          Main.conf.set("spark.hadoop.cloneConf", cloneConf.toString)
+          try {
+            val output = runInterpreter("local",
+              s"""
+                |import org.apache.hadoop.io.{LongWritable, Text}
+                |import org.apache.hadoop.mapred.{FileInputFormat, JobConf, TextInputFormat}
+                |import org.apache.spark.rdd.HadoopRDD
+                |import org.apache.spark.util.SerializableConfiguration
+                |class NotSer(val v: Int)
+                |$sameLine
+                |val bc = sc.broadcast(new SerializableConfiguration(sc.hadoopConfiguration))
+                |val rdd = new HadoopRDD(sc, bc, Some(f), classOf[TextInputFormat],
+                |  classOf[LongWritable], classOf[Text], 1)
+                |val count = rdd.count()
+              """.stripMargin)
+            assertDoesNotContain("error:", output)
+            assertDoesNotContain("Exception", output)
+            assertContains("count: Long = 3", output)
+          } finally {
+            Main.conf.remove("spark.hadoop.cloneConf")
+          }
+        }
       } finally {
         if (oldValue != null) System.setProperty(key, oldValue) else System.clearProperty(key)
       }
-    } finally {
-      Utils.deleteRecursively(tempDir)
     }
   }
 }
