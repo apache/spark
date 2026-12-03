@@ -17,16 +17,18 @@
 
 package org.apache.spark.sql.catalyst
 
+import org.scalatest.time.{Seconds, Span}
+
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Cast, CollationAwareMurmur3Hash, Expression, GetStructField, Literal, Pmod, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, AttributeReference, Cast, CollationAwareMurmur3Hash, ElementAt, Expression, GetArrayItem, GetArrayStructFields, GetStructField, Literal, Pmod, Rand, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, IntegerType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class DistributionSuite extends SparkFunSuite with SQLHelper {
@@ -549,6 +551,89 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     checkSatisfied(transformedBy(GetStructField(struct, 1)), onStruct, false)
     checkSatisfied(transformedBy(GetStructField(struct, 2)), onStruct, false)
     checkSatisfied(transformedBy(struct), onStruct, false)
+
+    // The same through an array: an element at a constant index, and the field of each element.
+    val array = AttributeReference("arr", ArrayType(StructType(Seq(StructField("a", IntegerType),
+      StructField("s", lcase)))))()
+    val onArray = ClusteredDistribution(Seq(array))
+    val firstA = GetStructField(GetArrayItem(array, Literal(0)), 0)
+    checkSatisfied(KeyedPartitioning(Seq(firstA), Seq(InternalRow(1), InternalRow(2))), onArray,
+      true)
+    checkSatisfied(transformedBy(firstA), onArray, true)
+    checkSatisfied(transformedBy(GetStructField(GetArrayItem(array, Literal(0)), 1)), onArray,
+      false)
+    checkSatisfied(transformedBy(GetArrayStructFields(array, StructField("s", lcase), 1, 2, true)),
+      onArray, false)
+    val eachA = GetArrayStructFields(array, StructField("a", IntegerType), 0, 2, true)
+    checkSatisfied(KeyedPartitioning(Seq(eachA), Seq(InternalRow(1), InternalRow(2))), onArray,
+      true)
+    checkSatisfied(transformedBy(eachA), onArray, true)
+    val firstByElementAt = GetStructField(ElementAt(array, Literal(1)), 0)
+    checkSatisfied(transformedBy(firstByElementAt), onArray, true)
+    checkSatisfied(KeyedPartitioning(Seq(GetStructField(ElementAt(array, Literal(1)), 1)),
+      Seq(InternalRow(UTF8String.fromString("a")), InternalRow(UTF8String.fromString("b")))),
+      onArray, true)
+    // An element at an index taken from another column is a function of both: it covers a
+    // clustering on both, not one on the array alone.
+    val i = AttributeReference("i", IntegerType)()
+    val byColumn = transformedBy(GetStructField(GetArrayItem(array, i), 0))
+    checkSatisfied(byColumn, ClusteredDistribution(Seq(array, i)), true)
+    checkSatisfied(byColumn, onArray, false)
+    // Not an index computed from a collated or floating point column, which can pick different
+    // elements for equal values, as a key of its own or under a transform.
+    Seq(AttributeReference("c", lcase)(), AttributeReference("f", DoubleType)()).foreach { col =>
+      val index = Cast(col, IntegerType)
+      val onBoth = ClusteredDistribution(Seq(array, col))
+      checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, index), 0)),
+        Seq(InternalRow(1), InternalRow(2))), onBoth, false)
+      checkSatisfied(transformedBy(GetStructField(ElementAt(array, index), 0)), onBoth, false)
+      // Nor one that reads such a column along with a stable one.
+      val mixedIndex = Add(i, Cast(col, IntegerType))
+      checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, mixedIndex), 0)),
+        Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, i, col)), false)
+    }
+    // Nor an element of a map, which `element_at` also reads, nor one with a default value.
+    val map = AttributeReference("m", MapType(IntegerType, DoubleType))()
+    checkSatisfied(KeyedPartitioning(Seq(ElementAt(map, Literal(1))),
+      Seq(InternalRow(0.5), InternalRow(1.5))), ClusteredDistribution(Seq(map)), false)
+    checkSatisfied(transformedBy(GetStructField(ElementAt(array, Literal(1),
+      Some(Literal.create(null, array.dataType.asInstanceOf[ArrayType].elementType))), 0)),
+      onArray, false)
+
+    // Nor an element at an index that is not deterministic.
+    checkSatisfied(transformedBy(GetStructField(GetArrayItem(array,
+      Cast(Rand(Literal(1L)), IntegerType)), 0)), onArray, false)
+
+    // An index nested in indexes is read once per level, so a deep chain of unstable indexes is
+    // decided in linear time. A walk that reads an index's paths again at each level doubles its
+    // work per level, and would take minutes here.
+    val ints = AttributeReference("ints", ArrayType(IntegerType))()
+    val collated = AttributeReference("cs", lcase)()
+    val deep = (1 to 30).foldLeft(Cast(collated, IntegerType): Expression) { (index, _) =>
+      GetArrayItem(ints, Cast(index, IntegerType))
+    }
+    failAfter(Span(10, Seconds)) {
+      checkSatisfied(transformedBy(deep), ClusteredDistribution(Seq(ints, collated)), false)
+    }
+
+    // Only what an expression reads of a reference decides whether that reference is covered: a
+    // function of `id` and of a DOUBLE `d` covers `id`, though not `d`.
+    val ofBoth = TransformExpression(TestYearsFunction, Seq(Add(id, Cast(d, IntegerType))))
+    assert(KeyedPartitioning(Seq(ofBoth), Seq(InternalRow(1), InternalRow(2)))
+      .positionsCoveringClusterKeys(ClusteredDistribution(Seq(id))) == Set(0))
+
+    // A position over several columns covers a key through one of them, but is not one to project
+    // onto, since no single cluster key stands for it: `(a, bucket(b + c))` clustered on `(a, b)`
+    // projects onto `a` alone.
+    val (a, b, c) = (AttributeReference("a", IntegerType)(), AttributeReference("b", IntegerType)(),
+      AttributeReference("c", IntegerType)())
+    val overTwo = KeyedPartitioning(Seq(a, transformOf(Add(b, c))),
+      Seq(InternalRow(1, 1), InternalRow(2, 2)))
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val spec = overTwo.createShuffleSpec(ClusteredDistribution(Seq(a, b)))
+      assert(spec.joinKeyPositions == Some(Seq(0)))
+      assert(spec.partitioning.expressions == Seq(a))
+    }
   }
 
   test("SPARK-56877: fromPartitionings reuses already-consistent nested collections") {

@@ -3528,6 +3528,50 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62150: a one-side shuffle's layout over a collated key does not cluster it") {
+    // With `spark.sql.sources.v2.bucketing.shuffle.enabled`, the unpartitioned side is shuffled
+    // onto the keyed side's layout, which is then reported over its own join key, here
+    // `c.s COLLATE UTF8_BINARY` or `CAST(c.d AS STRING)`: a function of `c.s` that tells 'A' from
+    // 'a', or of `c.d` that tells 0.0 from -0.0. If it clustered the column, an aggregate over it
+    // would skip its shuffle and split the pair.
+    def check(query: String): Unit = {
+      val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      assert(expected.length == 1, query)
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val exchanges = collectAllShuffles(df.queryExecution.executedPlan)
+        assert(exchanges.exists(_.outputPartitioning.isInstanceOf[KeyedPartitioning]),
+          s"the unpartitioned side is shuffled onto the keyed layout: $query")
+        assert(exchanges.size == 2, query)
+      }
+    }
+    Seq(bucket(separatingBucketCount, "b"), identity("b")).foreach { partitioning =>
+      withFunction(UnboundStringBucketFunction) {
+        createTable("f", Array(Column.create("b", StringType), Column.create("k", IntegerType)),
+          Array(partitioning))
+        createTable("c", Array(Column.create("s", StringType("UTF8_LCASE")),
+          Column.create("k", IntegerType)), Array.empty)
+        sql("INSERT INTO testcat.ns.f VALUES ('A', 1), ('a', 2), ('A', 3)")
+        sql("INSERT INTO testcat.ns.c VALUES ('A', 1), ('a', 2), ('a', 3), ('A', 4)")
+        check("SELECT count(*) FROM testcat.ns.f JOIN testcat.ns.c " +
+          "ON f.b = c.s COLLATE UTF8_BINARY GROUP BY c.s")
+        catalog.clearTables()
+      }
+    }
+    withFunction(UnboundStringBucketFunction) {
+      createTable("f", Array(Column.create("str", StringType)),
+        Array(bucket(separatingBucketCount, "str")))
+      createTable("c", Array(Column.create("d", DoubleType)), Array.empty)
+      sql("INSERT INTO testcat.ns.f VALUES ('0.0'), ('-0.0')")
+      sql("INSERT INTO testcat.ns.c VALUES (0.0D), (-0.0D)")
+      check("SELECT count(*) FROM testcat.ns.f JOIN testcat.ns.c " +
+        "ON f.str = CAST(c.d AS STRING) GROUP BY c.d")
+    }
+  }
+
   test("SPARK-62150: a transform of a floating point column does not cluster it") {
     // `0.0` and `-0.0` are equal, but `sign_bit` keys them apart, and so does a bucket of their
     // strings, the layout a broadcast join on `f.str = CAST(c.d AS STRING)` reports over `c.d`.
@@ -3535,12 +3579,12 @@ class KeyGroupedPartitioningSuite
     withFunction(SignBitFunction) {
       createTable("signed", Array(Column.create("d", DoubleType)),
         Array(Expressions.apply("sign_bit", Expressions.column("d"))))
-      sql("INSERT INTO testcat.ns.signed VALUES (0.0D), (-0.0D)")
+      sql("INSERT INTO testcat.ns.signed VALUES (0.0D), (-0.0D), (NULL)")
       val aggregate = sql("SELECT count(*) FROM testcat.ns.signed GROUP BY d")
-      checkAnswer(aggregate, Seq(Row(2L)))
+      checkAnswer(aggregate, Seq(Row(2L), Row(1L)))
       assert(shuffleCount(aggregate) == 1)
       checkAnswer(
-        sql("SELECT count(*) FROM (SELECT DISTINCT d FROM testcat.ns.signed)"), Seq(Row(1L)))
+        sql("SELECT count(*) FROM (SELECT DISTINCT d FROM testcat.ns.signed)"), Seq(Row(2L)))
     }
     withFunction(UnboundStringBucketFunction) {
       createTable("f", Array(Column.create("str", StringType)),
@@ -3605,6 +3649,54 @@ class KeyGroupedPartitioningSuite
         }
         catalog.clearTables()
       }
+    }
+  }
+
+  test("SPARK-62150: a layout over a part of a column as a key of its own still clusters it") {
+    // A broadcast hash join reports the streamed side's layout over the build side's key, here a
+    // field of a struct or of an array's element. Such a part keeps rows that share the struct or
+    // the array together, since equal structs have equal fields and equal arrays equal elements,
+    // whatever the other fields hold: a DOUBLE with 0.0 and -0.0, and a collated string.
+    createTable("x_id", Array(Column.create("id", LongType)), Array(identity("id")))
+    createTable("x_b4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    Seq("x_id", "x_b4").foreach(t => sql(s"INSERT INTO testcat.ns.$t VALUES (1), (2)"))
+    val lcase = StringType("UTF8_LCASE")
+    createTable("ps", Array(Column.create("st", StructType(Seq(StructField("a", LongType),
+      StructField("d", DoubleType), StructField("c", lcase))))), Array.empty)
+    sql("INSERT INTO testcat.ns.ps VALUES (named_struct('a', 1L, 'd', 0.0D, 'c', 'A')), " +
+      "(named_struct('a', 1L, 'd', -0.0D, 'c', 'a')), (named_struct('a', 2L, 'd', 1.0D, 'c', 'b'))")
+    createTable("pa", Array(Column.create("arr", ArrayType(StructType(Seq(
+      StructField("a", LongType), StructField("c", lcase)))))), Array.empty)
+    sql("INSERT INTO testcat.ns.pa VALUES (array(named_struct('a', 1L, 'c', 'A'))), " +
+      "(array(named_struct('a', 1L, 'c', 'a'))), (array(named_struct('a', 2L, 'c', 'b')))")
+    for (
+      fact <- Seq("x_id", "x_b4");
+      (dim, key, group) <- Seq(("ps", "ps.st.a", "ps.st"), ("pa", "pa.arr[0].a", "pa.arr"),
+        ("pa", "element_at(pa.arr, 1).a", "pa.arr"),
+        ("pa", "try_element_at(pa.arr, 1).a", "pa.arr"))
+    ) {
+      val query = s"SELECT /*+ BROADCAST($dim) */ count(*) FROM testcat.ns.$fact x " +
+        s"JOIN testcat.ns.$dim $dim ON x.id = $key GROUP BY $group"
+      val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      assert(expected.map(_.getLong(0)).sorted == Seq(1L, 2L), query)
+      val df = sql(query)
+      checkAnswer(df, expected)
+      assert(shuffleCount(df) == 0, query)
+    }
+
+    // An element picked by an index computed from a collated column is not such a part: 'A' and
+    // 'a' pick different elements, here the first and the second, so the rows of one group would
+    // be laid out apart.
+    createTable("pc", Array(Column.create("arr", ArrayType(StructType(Seq(
+      StructField("a", LongType))))), Column.create("s", lcase)), Array.empty)
+    sql("INSERT INTO testcat.ns.pc VALUES (array(named_struct('a', 1L), named_struct('a', 2L)), " +
+      "'A'), (array(named_struct('a', 1L), named_struct('a', 2L)), 'a')")
+    Seq("x_id", "x_b4").foreach { fact =>
+      val query = s"SELECT /*+ BROADCAST(pc) */ count(*) FROM testcat.ns.$fact x " +
+        "JOIN testcat.ns.pc pc ON x.id = pc.arr[ascii(pc.s) div 32 - 2].a GROUP BY pc.arr, pc.s"
+      checkAnswer(sql(query), Seq(Row(2L)))
     }
   }
 
