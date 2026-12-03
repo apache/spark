@@ -4814,7 +4814,8 @@ class DataFrameAggregateSuite extends SharedSparkSession
       }
       // Conf off: the k of the first input read. One partition and one shuffle partition
       // keep the read order.
-      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+          SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
         val rows = None +: (sketches ++ sketches)
         val distinct = spark.sparkContext.parallelize(rows, 1).toDF("s")
           .agg(expr(s"kll_merge_agg_$t(DISTINCT s)")).head().getAs[Array[Byte]](0)
@@ -5101,7 +5102,8 @@ class DataFrameAggregateSuite extends SharedSparkSession
     // partition keep the row order.
     val expectedOff = expected.updated(4, (1000, 13L))
     for (t <- types) {
-      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+          SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
         val df = spark.sparkContext.parallelize(rowsOf(t), 1).toDF("g", "s").groupBy("g")
           .agg(expr(s"kll_merge_agg_$t(s)").as("m"),
             expr(s"kll_merge_agg_$t(DISTINCT s)").as("d"))
