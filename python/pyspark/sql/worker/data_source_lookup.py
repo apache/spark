@@ -161,7 +161,10 @@ class LookupServer:
                 write_int(0, self.outfile)
                 return
             else:
-                raise AssertionError(f"Unexpected message from the JVM: {message}")
+                raise PySparkAssertionError(
+                    errorClass="DATA_SOURCE_LOOKUP_UNEXPECTED_MESSAGE",
+                    messageParameters={"message": str(message)},
+                )
 
     def lookup(self) -> None:
         parameters = self.read_parameters()

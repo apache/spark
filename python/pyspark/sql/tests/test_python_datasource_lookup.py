@@ -633,6 +633,17 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         client.thread.join(30)
         self.assertEqual(client.error.getCondition(), "DATA_SOURCE_TYPE_MISMATCH")
 
+    def test_unexpected_message_fails_with_its_condition(self):
+        client = self.client(EchoLookupReader())
+        client.send(42)
+        client.thread.join(30)
+        self.assertEqual(client.error.getCondition(), "DATA_SOURCE_LOOKUP_UNEXPECTED_MESSAGE")
+        self.assertEqual(
+            str(client.error),
+            "[DATA_SOURCE_LOOKUP_UNEXPECTED_MESSAGE] The Python data source lookup worker got an "
+            "unexpected message from Spark: 42.",
+        )
+
     def test_imports_without_time_zone_data(self):
         # An executor may have neither the IANA time zone database nor the tzdata package, which
         # PySpark does not require, so the worker must not need them to start.
