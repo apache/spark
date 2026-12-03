@@ -213,6 +213,37 @@ public class ExternalShuffleBlockResolverSuite {
   }
 
   @Test
+  public void canonicalLocalDirsOfReplacedRegistrationEvictedOnApplicationRemoved()
+      throws IOException {
+    TransportConf noReadVerification = new TransportConf("shuffle", new MapConfigProvider(
+      Map.of(Constants.SHUFFLE_SERVICE_VERIFY_BLOCK_PATHS_AT_READ, "false")));
+    String root = new File(System.getProperty("java.io.tmpdir"), UUID.randomUUID().toString())
+      .getAbsolutePath();
+    String sharedDir = root + "/shared";
+    for (TransportConf resolverConf : new TransportConf[] { conf, noReadVerification }) {
+      ExternalShuffleBlockResolver resolver =
+        new ExternalShuffleBlockResolver(resolverConf, null, Runnable::run);
+      resolver.registerExecutor("app0", "exec0",
+        new ExecutorShuffleInfo(new String[] { root + "/first", sharedDir }, 64, SORT_MANAGER));
+      resolver.registerExecutor("app1", "exec0",
+        new ExecutorShuffleInfo(new String[] { sharedDir }, 64, SORT_MANAGER));
+      resolver.registerExecutor("app0", "exec0",
+        new ExecutorShuffleInfo(new String[] { root + "/second" }, 64, SORT_MANAGER));
+      // The dirs of the replaced registration stay pinned while its application runs.
+      assertEquals(Set.of(root + "/first", root + "/second", sharedDir),
+        resolver.canonicalLocalDirs.keySet());
+
+      // They are evicted with the application's other dirs, except a dir that another
+      // application's executor still references.
+      resolver.applicationRemoved("app0", false);
+      assertEquals(Set.of(sharedDir), resolver.canonicalLocalDirs.keySet());
+
+      resolver.applicationRemoved("app1", false);
+      assertTrue(resolver.canonicalLocalDirs.isEmpty());
+    }
+  }
+
+  @Test
   public void jsonSerializationOfExecutorRegistration() throws IOException {
     ObjectMapper mapper = new ObjectMapper();
     AppExecId appId = new AppExecId("foo", "bar");

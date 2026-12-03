@@ -100,10 +100,15 @@ public class ExternalShuffleBlockResolver {
   // Canonical forms of registered executor local dirs, cached because they are checked on
   // every block open and before every block removal. Keyed by the raw registered path string.
   // Only registration and reload add entries, so a block check never pins a dir again after
-  // applicationRemoved() evicted it. Entries are evicted when the last registered executor
-  // referencing the dir is removed in applicationRemoved().
+  // applicationRemoved() evicted it. Entries are evicted in applicationRemoved() once no
+  // registered executor references the dir, also the dirs of a replaced registration.
   @VisibleForTesting
   final ConcurrentMap<String, Path> canonicalLocalDirs = new ConcurrentHashMap<>();
+
+  // Local dirs of registrations that a later registration of the same executor replaced, by
+  // application. No registered executor references them any more, so applicationRemoved() evicts
+  // their pins with the application's other dirs.
+  private final ConcurrentMap<String, Set<String>> replacedLocalDirs = new ConcurrentHashMap<>();
 
   // Reloaded executors that the validator rejected. They are not served, but their state store
   // rows stay until their application is removed, so a restart after the local dirs are fixed
@@ -226,7 +231,11 @@ public class ExternalShuffleBlockResolver {
     } catch (Exception e) {
       logger.error("Error saving registered executors", e);
     }
-    executors.put(fullId, executorInfo);
+    ExecutorShuffleInfo previous = executors.put(fullId, executorInfo);
+    if (previous != null && previous.localDirs != null) {
+      replacedLocalDirs.computeIfAbsent(appId, k -> ConcurrentHashMap.newKeySet())
+        .addAll(Arrays.asList(previous.localDirs));
+    }
     pinCanonicalLocalDirs(executorInfo.localDirs);
   }
 
@@ -349,6 +358,10 @@ public class ExternalShuffleBlockResolver {
       }
       return true;
     });
+    Set<String> replaced = replacedLocalDirs.remove(appId);
+    if (replaced != null) {
+      removedLocalDirs.addAll(replaced);
+    }
     evictCanonicalLocalDirs(removedLocalDirs);
   }
 
