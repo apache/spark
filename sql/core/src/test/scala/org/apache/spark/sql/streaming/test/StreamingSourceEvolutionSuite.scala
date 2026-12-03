@@ -29,7 +29,7 @@ import org.scalatest.Tag
 
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql._
-import org.apache.spark.sql.catalyst.streaming.UserProvided
+import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, UserProvided}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.{StreamingQueryWrapper, StreamingRelation}
 import org.apache.spark.sql.internal.SQLConf
@@ -1074,7 +1074,7 @@ class StreamingSourceEvolutionSuite extends StreamTest {
     }
   }
 
-  gridTest("streaming temporary views cannot be assigned a source name")(Seq(false, true)) {
+  gridTest("a source name passes through a streaming temporary view")(Seq(false, true)) {
     enabled =>
       withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> enabled.toString) {
         withTempView("named_streaming_view") {
@@ -1084,13 +1084,34 @@ class StreamingSourceEvolutionSuite extends StreamTest {
             () => spark.readStream.name("view_name").table("named_streaming_view"),
             () => sql("SELECT * FROM STREAM named_streaming_view IDENTIFIED BY view_name"))
             .foreach { read =>
-              checkError(
-                exception = intercept[AnalysisException](read()),
-                condition = "STREAMING_QUERY_EVOLUTION_ERROR.UNSUPPORTED_SOURCE_NAMING",
-                parameters = Map("sourceName" -> "view_name", "sourceType" -> "SubqueryAlias"))
+              // The name on the view replaces the name of the source it reads.
+              val names = read().queryExecution.analyzed.collect {
+                case r: StreamingRelationV2 => r.sourceIdentifyingName
+              }
+              assert(names == Seq(UserProvided("view_name")))
             }
         }
       }
+  }
+
+  gridTest("a streaming temporary view over several sources cannot be assigned a source name")(
+      Seq(false, true)) { enabled =>
+    withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> enabled.toString) {
+      withTempView("union_streaming_view") {
+        spark.readStream.format("rate").name("first").load()
+          .union(spark.readStream.format("rate").name("second").load())
+          .createOrReplaceTempView("union_streaming_view")
+        Seq[() => DataFrame](
+          () => spark.readStream.name("view_name").table("union_streaming_view"),
+          () => sql("SELECT * FROM STREAM union_streaming_view IDENTIFIED BY view_name"))
+          .foreach { read =>
+            checkError(
+              exception = intercept[AnalysisException](read()),
+              condition = "STREAMING_QUERY_EVOLUTION_ERROR.UNSUPPORTED_SOURCE_NAMING",
+              parameters = Map("sourceName" -> "view_name", "sourceType" -> "Union"))
+          }
+      }
+    }
   }
 
   gridTest("stream TVF naming fails with a user error")(Seq(false, true)) { enabled =>
