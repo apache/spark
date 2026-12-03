@@ -31058,6 +31058,8 @@ def kll_merge_agg_bigint(
     merged sketch. The optional k parameter controls the size and accuracy of the merged
     sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
     among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31103,6 +31105,8 @@ def kll_merge_agg_float(
     merged sketch. The optional k parameter controls the size and accuracy of the merged
     sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
     among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31148,6 +31152,8 @@ def kll_merge_agg_double(
     merged sketch. The optional k parameter controls the size and accuracy of the merged
     sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
     among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 

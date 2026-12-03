@@ -994,6 +994,7 @@ FROM (
 **Notes:**
 - The merge operation can handle input sketches with different k values.
 - NULL values are ignored during aggregation.
+- Without `k`, a small sketch that never compacted can lower the k of the result, so the result can be less exact than the larger input. Pass `k` to keep a larger k.
 - Use this function when you need to merge multiple sketches in an aggregation context. For merging exactly two sketches, use the scalar `kll_sketch_merge_*` functions instead.
 
 ---
