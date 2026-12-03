@@ -19,6 +19,7 @@ package org.apache.spark.graph
 
 import scala.collection.mutable
 
+import org.apache.spark.SparkContext
 import org.apache.spark.sql.{Column, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GetStructField}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
@@ -73,5 +74,24 @@ private[graph] object GraphUtils {
       case node => node.expressions.foreach(visit)
     }
     refs.map { case (name, fields) => name -> fields.toSet }.toMap
+  }
+
+  // Spark job descriptions of iterative algorithms.
+
+  /**
+   * Sets the description of the next Spark jobs of the current thread to "<prefix>: <phase>".
+   */
+  def setJobDescription(spark: SparkSession, prefix: String, phase: String): Unit =
+    spark.sparkContext.setJobDescription(s"$prefix: $phase")
+
+  /** Runs `body`, then restores the job description of the caller, also when `body` throws. */
+  def withRestoredJobDescription[T](spark: SparkSession)(body: => T): T = {
+    val sc = spark.sparkContext
+    val previous = sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION)
+    try {
+      body
+    } finally {
+      sc.setLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION, previous)
+    }
   }
 }

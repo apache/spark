@@ -396,6 +396,7 @@ object Connect {
       .version("4.1.0")
       .internal()
       .timeConf(TimeUnit.MINUTES)
+      .checkValue(_ >= 0, "The expiration time must be non-negative.")
       .createWithDefault(30)
 
   val CONNECT_AUTHENTICATE_TOKEN =
@@ -444,6 +445,7 @@ object Connect {
       .version("4.1.0")
       .internal()
       .timeConf(TimeUnit.MINUTES)
+      .checkValue(_ >= 0, "The offloading timeout must be non-negative.")
       .createWithDefault(15)
 
   val CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE =
