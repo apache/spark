@@ -19,6 +19,8 @@ package org.apache.spark.sql.catalyst.analysis
 
 import java.util.Locale
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
@@ -602,20 +604,25 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("Global watermark limit - the removed config cannot turn the check off") {
-    val key = "spark.sql.streaming.statefulOperator.checkCorrectness.enabled"
-    val conf = new SQLConf
-    conf.setConfString(key, "true")
-    val e = intercept[AnalysisException] {
-      conf.setConfString(key, "false")
+  test("Global watermark limit - the retired config does not skip the check") {
+    val key = SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key
+    val plan = Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation))
+    val logAppender = new LogAppender("retired config")
+    withLogAppender(logAppender) {
+      withSQLConf(key -> "false") {
+        val e = intercept[AnalysisException] {
+          UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
+            wrapInStreaming(plan), Update)
+        }
+        assert(e.message.contains("Detected pattern of possible 'correctness' issue"))
+      }
     }
-    checkError(
-      exception = e,
-      condition = "_LEGACY_ERROR_TEMP_1226",
-      parameters = Map(
-        "configName" -> key,
-        "version" -> "4.5.0",
-        "comment" -> SQLConf.removedSQLConfigs(key).comment))
+    assert(logAppender.loggingEvents.exists { event =>
+      event.getLevel == Level.WARN &&
+        event.getMessage.getFormattedMessage.contains(s"The SQL config '$key' has been " +
+          "deprecated in Spark v4.5") &&
+        event.getMessage.getFormattedMessage.contains("setting it to false no longer skips")
+    })
   }
 
   assertPassOnGlobalWatermarkLimit(

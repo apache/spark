@@ -4732,6 +4732,28 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  // Retired, and kept only so that applications that set it keep starting. Do not use this
+  // config to gate new correctness checks or fixes, and do not reintroduce a way to skip the
+  // check in UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit. A new check
+  // must fail queries that would return wrong results; if it changes behavior for existing
+  // queries, use a dedicated legacy conf recorded in the offset log, true only for checkpoints
+  // written before the change.
+  val STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED =
+    buildConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled")
+      .internal()
+      .doc("Retired since Spark 4.5.0 (SPARK-62617). This config no longer has any effect. " +
+        "Spark always fails a streaming query that the correctness check for chained stateful " +
+        "operators rejects, because such a query can drop rows as late and return wrong " +
+        "results. Setting this config only logs a warning. Do not use this config to gate new " +
+        "correctness checks or fixes, and do not reintroduce a way to skip this check. A new " +
+        "check must fail queries that would return wrong results; if it changes behavior for " +
+        "existing queries, use a dedicated legacy conf recorded in the offset log, true only " +
+        "for checkpoints written before the change.")
+      .version("3.1.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
       .internal()
@@ -10264,7 +10286,12 @@ object SQLConf {
       DeprecatedConfig(ALLOW_ZERO_INDEX_IN_FORMAT_STRING.key, "4.0", "Increase indexes by 1 " +
         "in `strfmt` of the `format_string` function. Refer to the first argument by \"1$\"."),
       DeprecatedConfig(SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key, "4.1",
-        s"Use '${CONNECT_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key}' instead.")
+        s"Use '${CONNECT_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key}' instead."),
+      DeprecatedConfig(STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key, "4.5",
+        "It is retired (SPARK-62617) and is ignored: setting it to false no longer skips the " +
+          "correctness check for chained stateful operators. Spark always fails a streaming " +
+          "query that the check rejects, because such a query can drop rows as late and " +
+          "return wrong results.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
@@ -10338,11 +10365,7 @@ object SQLConf {
         s"Use '${AVRO_REBASE_MODE_IN_WRITE.key}' instead."),
       RemovedConfig("spark.sql.legacy.avro.datetimeRebaseModeInRead", "4.0.0",
         LegacyBehaviorPolicy.CORRECTED.toString,
-        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead."),
-      RemovedConfig("spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "4.5.0",
-        "true",
-        "It was removed so that a streaming query whose stateful operators can drop rows as " +
-          "late, and return wrong results, always fails. The error says how to fix the query.")
+        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)

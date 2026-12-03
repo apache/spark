@@ -147,6 +147,13 @@ object UnsupportedOperationChecker {
    * Checks for possible correctness issue in chained stateful operators: an operator that can
    * emit rows older than the watermark, followed by a stateful operator that would drop those
    * rows as late. Such a query always fails, as it can return wrong results.
+   *
+   * The retired config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` used to
+   * turn this check into a warning; it no longer has any effect. Do not use that config to gate
+   * new correctness checks or fixes, and do not reintroduce a way to skip this check. A new check
+   * must fail queries that would return wrong results; if it changes behavior for existing
+   * queries, use a dedicated legacy conf recorded in the offset log, true only for checkpoints
+   * written before the change.
    */
   def checkStreamingQueryGlobalWatermarkLimit(plan: LogicalPlan, outputMode: OutputMode): Unit = {
     plan.foreach { subPlan =>

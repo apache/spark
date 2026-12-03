@@ -82,18 +82,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     the single join for such a query, start it from a new checkpoint location.
 
 - Since Spark 4.5, the internal config
-  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` is removed. Spark always fails a
-  streaming query in which a stateful operator follows an operator that can emit rows older than the
-  watermark: a streaming aggregation or `distinct` in Update or Complete output mode, or
-  `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an event time
-  timeout. The downstream operator would drop those rows as late, so the query could return wrong
-  results. Earlier versions let such a query run, with only a warning, when the config was set to
-  `false`. Setting the config to `false` now fails with an error, including when it is set in the
-  Spark configuration of an application; remove the setting. To fix a query that now fails, follow
-  the error message: run the query in Append output mode, use `transformWithState` with an event
-  time column instead of the event time timeout, or run the downstream stateful operator in a
-  separate query. (See [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) for more
-  details.)
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` is retired and has no effect.
+  Spark always fails a streaming query in which a stateful operator follows an operator that can
+  emit rows older than the watermark: a streaming aggregation or `distinct` in Update or Complete
+  output mode, or `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an
+  event time timeout. The downstream operator would drop those rows as late, so the query could
+  return wrong results. Earlier versions let such a query run, with only a warning, when the config
+  was set to `false`. Setting the config no longer skips the check; it only logs a warning that the
+  config is retired and ignored. To fix a query that now fails, follow the error message: run the
+  query in Append output mode, use `transformWithState` with an event time column instead of the
+  event time timeout, or run the downstream stateful operator in a separate query. (See
+  [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) for more details.)
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
@@ -252,7 +251,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 3.0 to 3.1
 
-- In Spark 3.0 and before, for the queries that have stateful operation which can emit rows older than the current watermark plus allowed late record delay, which are "late rows" in downstream stateful operations and these rows can be discarded, Spark only prints a warning message. Since Spark 3.1, Spark will check for such queries with possible correctness issue and throw AnalysisException for it by default. For the users who understand the possible risk of correctness issue and still decide to run the query, please disable this check by setting the config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false. This config was removed in Spark 4.5, and such queries always fail.
+- In Spark 3.0 and before, for the queries that have stateful operation which can emit rows older than the current watermark plus allowed late record delay, which are "late rows" in downstream stateful operations and these rows can be discarded, Spark only prints a warning message. Since Spark 3.1, Spark will check for such queries with possible correctness issue and throw AnalysisException for it by default. For the users who understand the possible risk of correctness issue and still decide to run the query, please disable this check by setting the config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false. Since Spark 4.5, this config is retired and has no effect, and such queries always fail.
 
 - In Spark 3.0 and before Spark uses `KafkaConsumer` for offset fetching which could cause infinite wait in the driver.
   In Spark 3.1 a new configuration option added `spark.sql.streaming.kafka.useDeprecatedOffsetFetching` (default: `true`)
