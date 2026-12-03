@@ -17,8 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions.aggregate
 
-import org.apache.datasketches.kll.{KllDoublesSketch, KllFloatsSketch, KllLongsSketch, KllSketch}
-import org.apache.datasketches.memory.Memory
+import org.apache.datasketches.kll.KllSketch
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
@@ -31,31 +30,6 @@ class KllMergeAggSuite extends SparkFunSuite {
 
   // Sketch bytes in order, with None for a NULL.
   private type Rows = Seq[Option[Array[Byte]]]
-
-  // A sketch over [0, n). It compacts iff n > k, and n = 0 gives an empty sketch.
-  private def sketch(t: String, k: Int, n: Int): Array[Byte] = t match {
-    case "bigint" =>
-      val s = KllLongsSketch.newHeapInstance(k)
-      (0 until n).foreach(i => s.update(i.toLong))
-      s.toByteArray
-    case "float" =>
-      val s = KllFloatsSketch.newHeapInstance(k)
-      (0 until n).foreach(i => s.update(i.toFloat))
-      s.toByteArray
-    case "double" =>
-      val s = KllDoublesSketch.newHeapInstance(k)
-      (0 until n).foreach(i => s.update(i.toDouble))
-      s.toByteArray
-  }
-
-  private def heapify(t: String, bytes: Any): KllSketch = {
-    val mem = Memory.wrap(bytes.asInstanceOf[Array[Byte]])
-    t match {
-      case "bigint" => KllLongsSketch.heapify(mem)
-      case "float" => KllFloatsSketch.heapify(mem)
-      case "double" => KllDoublesSketch.heapify(mem)
-    }
-  }
 
   private def newAgg(t: String, lowestK: Boolean): KllMergeAggBase[_ <: KllSketch] = {
     val child = BoundReference(0, BinaryType, nullable = true)
@@ -72,11 +46,11 @@ class KllMergeAggSuite extends SparkFunSuite {
       t: String,
       lowestK: Boolean,
       partitions: Seq[Rows]): KllSketch =
-    heapify(t, updateAndMerge(newAgg(t, lowestK), partitions))
+    KllSketchTestUtils.heapify(t, updateAndMerge(newAgg(t, lowestK), partitions))
 
   private def updateAndMerge[T <: KllSketch](
       agg: KllMergeAggBase[T],
-      partitions: Seq[Rows]): Any = {
+      partitions: Seq[Rows]): Array[Byte] = {
     val partials = partitions.map { rows =>
       val buffer = rows.foldLeft(agg.createAggregationBuffer()) { (buffer, row) =>
         agg.update(buffer, InternalRow(row.orNull))
@@ -84,7 +58,7 @@ class KllMergeAggSuite extends SparkFunSuite {
       agg.deserialize(agg.serialize(buffer))
     }
     val merged = partials.foldLeft(agg.createAggregationBuffer())((b, p) => agg.merge(b, p))
-    agg.eval(merged)
+    agg.eval(merged).asInstanceOf[Array[Byte]]
   }
 
   test("SPARK-61368: every order and partitioning of the inputs gives the same k") {
@@ -99,7 +73,7 @@ class KllMergeAggSuite extends SparkFunSuite {
       // The partitions are the order split at the cut positions.
       val bounds = 0 +: cuts.toSeq.sorted :+ order.size
       val partitions = bounds.zip(bounds.tail).map { case (from, until) =>
-        order.slice(from, until).map { case (k, n) => Option(sketch(t, k, n)) }
+        order.slice(from, until).map { case (k, n) => Option(KllSketchTestUtils.sketch(t, k, n)) }
       }
       val merged = updateAndMerge(t, lowestK = true, partitions)
       assert((merged.getK, merged.getN) == ((k, inputs.map(_._2.toLong).sum)), (t, order, cuts))
@@ -116,11 +90,11 @@ class KllMergeAggSuite extends SparkFunSuite {
         assert(agg.deserialize(serialized).isEmpty, t)
       } else {
         // With the conf off, it is an empty sketch with the default k, as before.
-        val sketch = heapify(t, serialized)
+        val sketch = KllSketchTestUtils.heapify(t, serialized)
         assert(sketch.isEmpty && sketch.getK == 200, t)
       }
       // The result without input is an empty sketch with the default k.
-      val result = heapify(t, agg.eval(None))
+      val result = KllSketchTestUtils.heapify(t, agg.eval(None).asInstanceOf[Array[Byte]])
       assert(result.isEmpty && result.getK == 200, (t, on))
     }
   }
