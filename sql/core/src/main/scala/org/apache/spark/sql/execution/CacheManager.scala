@@ -234,7 +234,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       plan: LogicalPlan,
       cascade: Boolean,
       blocking: Boolean): Unit = {
-    val matches = matchesAcrossReadModes(plan) _
+    // Both checks share the plans without their read modes, so each is derived at most once.
+    val matches = matchesAcrossReadModes(plan)
     uncacheByEntryCondition(
       spark,
       shouldRemove = matches { (entryPlan, target) =>
@@ -362,7 +363,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         //    will keep it as it is. It means the physical plan has been re-compiled already in the
         //    other thread.
         val cacheAlreadyLoaded = cd.cachedRepresentation.cacheBuilder.isCachedColumnBuffersLoaded
-        refersToRemoved(cd.plan) && !cacheAlreadyLoaded
+        !cacheAlreadyLoaded && refersToRemoved(cd.plan)
       })
     }
   }
@@ -438,12 +439,20 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    * plans are compared again with each such relation replaced by that projection, which reaches
    * an entry built under either value of the setting. Cache lookup compares the plans as they are,
    * so a scan that normalizes and a projection never share an entry.
+   *
+   * The checks returned for one `target` share the plans without their read modes: the target's
+   * and each entry plan's are derived at most once, so one invalidation can apply several checks
+   * to the same entries. The checks are not thread-safe.
    */
-  private def matchesAcrossReadModes(target: LogicalPlan)(
-      entryMatches: (LogicalPlan, LogicalPlan) => Boolean): LogicalPlan => Boolean = {
+  private def matchesAcrossReadModes(target: LogicalPlan)
+      : ((LogicalPlan, LogicalPlan) => Boolean) => LogicalPlan => Boolean = {
     lazy val targetWithoutReadModes = withoutReadModes(target)
-    entryPlan => entryMatches(entryPlan, target) || {
-      val entryWithoutReadModes = withoutReadModes(entryPlan)
+    // Keyed by identity: the checks see the plan objects of the entries, and hashing a plan by
+    // value would walk it.
+    val entriesWithoutReadModes = new IdentityHashMap[LogicalPlan, Option[LogicalPlan]]()
+    entryMatches => entryPlan => entryMatches(entryPlan, target) || {
+      val entryWithoutReadModes = entriesWithoutReadModes.computeIfAbsent(
+        entryPlan, (p: LogicalPlan) => withoutReadModes(p))
       (entryWithoutReadModes.isDefined || targetWithoutReadModes.isDefined) &&
         entryMatches(
           entryWithoutReadModes.getOrElse(entryPlan),

@@ -198,30 +198,43 @@ private[sql] object CharVarcharReadNormalization {
     })
   }
 
-  /** The output attributes that a scan of a relation with read mode `mode` normalizes. */
-  def normalizedAttributes(
+  /**
+   * The normalization of the output of a relation with read mode `mode`, or None if the relation
+   * has no read mode or no column of its output needs it. A planning rule that sees the relation
+   * derives it once and passes it to [[normalizedAttributes]] and [[refNormalizer]].
+   */
+  def ofRelation(
       mode: Option[CharVarcharReadMode],
-      output: Seq[Attribute]): Seq[Attribute] = {
-    mode.flatMap(fromOutput(_, output)).map(_.columns.map(column => output(column.ordinal)))
-      .getOrElse(Nil)
+      output: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    mode.flatMap(fromOutput(_, output))
   }
 
   /**
-   * Returns a function that replaces each normalized column of `output` in a filter by its
-   * normalized value, the value the scan returns. Partition pruning uses it, since the reader sees
-   * only the raw partition values. The normalized values are derived once, for all the filters of
-   * a relation.
+   * The output attributes that `normalization` normalizes. It must have been derived from
+   * `output`, as [[ofRelation]] derives it.
+   */
+  def normalizedAttributes(
+      normalization: Option[CharVarcharReadNormalization],
+      output: Seq[Attribute]): Seq[Attribute] = {
+    normalization.map(_.columns.map(column => output(column.ordinal))).getOrElse(Nil)
+  }
+
+  /**
+   * Returns a function that replaces each column of `output` that `normalization` normalizes in a
+   * filter by its normalized value, the value the scan returns. `normalization` must have been
+   * derived from `output`, as [[ofRelation]] derives it. Partition pruning uses it, since the
+   * reader sees only the raw partition values. The normalized values are derived once, for all
+   * the filters of a relation.
    */
   def refNormalizer(
-      mode: Option[CharVarcharReadMode],
+      normalization: Option[CharVarcharReadNormalization],
       output: Seq[Attribute]): Expression => Expression = {
     val exprs: Map[ExprId, Expression] = (for {
-      m <- mode.toSeq
-      n <- fromOutput(m, output).toSeq
+      n <- normalization.toSeq
       column <- n.columns
     } yield {
       val attr = output(column.ordinal)
-      attr.exprId -> CharVarcharUtils.addPaddingForScan(attr, column.rawType, m,
+      attr.exprId -> CharVarcharUtils.addPaddingForScan(attr, column.rawType, n.mode,
         CharVarcharUtils.hasCharVarchar(attr.dataType))
     }).toMap
     if (exprs.isEmpty) {

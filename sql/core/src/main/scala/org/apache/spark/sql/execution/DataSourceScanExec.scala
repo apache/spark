@@ -311,6 +311,11 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
 
   // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
   def normalization: Option[CharVarcharReadNormalization] = None
+
+  // The conjuncts of the filter above a scan that normalizes, on columns that it does not
+  // normalize, which the scan evaluates on the rows it reads before it normalizes them, so that
+  // it normalizes only the rows they keep. They stay in the filter above too.
+  def preNormalizationFilters: Seq[Expression] = Nil
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
   def disableBucketedScan: Boolean
@@ -585,7 +590,9 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
       normalization.map { norm =>
         "ReadSideNormalization" ->
           s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
-      }
+      } ++
+      Option.when(preNormalizationFilters.nonEmpty)(
+        "PreNormalizationFilters" -> seqToString(preNormalizationFilters))
 
     relation.bucketSpec.map { spec =>
       val bucketedKey = "Bucketed"
@@ -755,6 +762,11 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  * @param storageFilters Filters evaluated by the storage layer (e.g. parquet reader) to drive
  *                       value-column IO pruning based on key-column evaluation. May contain
  *                       subqueries, which `preparedStorageFilters` materializes on the driver.
+ * @param normalization The normalization of the CHAR/VARCHAR values that the scan returns.
+ * @param preNormalizationFilters Deterministic conjuncts without subqueries, on columns that
+ *                                `normalization` does not normalize, that the scan evaluates on
+ *                                the rows it reads before it normalizes them. Only set together
+ *                                with `normalization`.
  */
 case class FileSourceScanExec(
     @transient override val relation: HadoopFsRelation,
@@ -769,7 +781,8 @@ case class FileSourceScanExec(
     override val disableBucketedScan: Boolean = false,
     override val markedForSingleTaskExecution: Boolean = false,
     override val storageFilters: Seq[Expression] = Nil,
-    override val normalization: Option[CharVarcharReadNormalization] = None)
+    override val normalization: Option[CharVarcharReadNormalization] = None,
+    override val preNormalizationFilters: Seq[Expression] = Nil)
   extends FileSourceScanLike {
 
   override def normalizedAttributeIds: Set[ExprId] =
@@ -848,12 +861,20 @@ case class FileSourceScanExec(
 
   // The normalization is applied per partition, as its projection is not thread-safe. Like the
   // rows of a reader, the projected rows are reused, and a consumer that keeps them copies them.
+  // The rows that `preNormalizationFilters` reject are dropped before the projection, which reads
+  // their raw values, so that they are not normalized, nor checked.
   lazy val inputRDD: RDD[InternalRow] = normalization match {
     case Some(norm) =>
+      val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
       fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
         val projection = norm.rowProjection(output)
         projection.initialize(index)
-        iter.map(row => projection(row): InternalRow)
+        val rows = preNormalizationCondition.fold(iter) { condition =>
+          val predicate = Predicate.create(condition, output)
+          predicate.initialize(index)
+          iter.filter(predicate.eval)
+        }
+        rows.map(row => projection(row): InternalRow)
       }
     case None => fileRDD
   }
@@ -1076,7 +1097,8 @@ case class FileSourceScanExec(
       disableBucketedScan,
       markedForSingleTaskExecution,
       QueryPlan.normalizePredicates(storageFilters, output),
-      normalization)
+      normalization,
+      QueryPlan.normalizePredicates(preNormalizationFilters, output))
   }
 
   override def getStream: Option[SparkDataStream] = stream

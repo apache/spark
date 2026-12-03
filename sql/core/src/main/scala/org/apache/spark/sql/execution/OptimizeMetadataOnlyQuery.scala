@@ -172,7 +172,7 @@ case class OptimizeMetadataOnlyQuery(catalog: SessionCatalog) extends Rule[Logic
           // metadata, which holds the values as stored in the directory names. Leaving it out of
           // the partition attributes rejects only the queries that read it.
           val normalizedAttrs = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
-            l.charVarcharReadMode, l.output))
+            CharVarcharReadNormalization.ofRelation(l.charVarcharReadMode, l.output), l.output))
           Some((partAttrs -- normalizedAttrs, l))
 
         case relation: HiveTableRelation if relation.tableMeta.partitionColumnNames.nonEmpty =>

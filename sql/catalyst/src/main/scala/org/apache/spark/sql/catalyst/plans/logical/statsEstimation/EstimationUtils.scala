@@ -123,10 +123,12 @@ object EstimationUtils {
    * estimates the size of the padding projection.
    */
   def padCharColumnStats(stats: Statistics, output: Seq[Attribute]): Statistics = {
-    val padded = output.flatMap { attr =>
-      (CharVarcharUtils.getRawType(attr.metadata), stats.attributeStats.get(attr)) match {
-        case (Some(CharType(n, _)), Some(stat)) => Some(attr -> padToCharLength(stat, n))
-        case _ => None
+    // The raw type of a column is parsed from its metadata only when the column has statistics.
+    val padded = if (stats.attributeStats.isEmpty) Nil else output.flatMap { attr =>
+      stats.attributeStats.get(attr).flatMap { stat =>
+        CharVarcharUtils.getRawType(attr.metadata).collect {
+          case CharType(n, _) => attr -> padToCharLength(stat, n)
+        }
       }
     }
     if (padded.isEmpty) {

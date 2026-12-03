@@ -64,11 +64,13 @@ private[sql] object PruneFileSourcePartitions extends Rule[LogicalPlan] {
         if filters.nonEmpty && fsRelation.partitionSchema.nonEmpty =>
       // Like FileSourceStrategy, a filter on a normalized column prunes through its normalized
       // value.
+      val relationNormalization = CharVarcharReadNormalization.ofRelation(
+        logicalRelation.charVarcharReadMode, logicalRelation.output)
       val normalizedOutput = AttributeSet(
         CharVarcharReadNormalization.normalizedAttributes(
-          logicalRelation.charVarcharReadMode, logicalRelation.output))
+          relationNormalization, logicalRelation.output))
       val normalizeRefs = CharVarcharReadNormalization.refNormalizer(
-        logicalRelation.charVarcharReadMode, logicalRelation.output)
+        relationNormalization, logicalRelation.output)
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
         filters.filter { f =>
           f.deterministic &&
