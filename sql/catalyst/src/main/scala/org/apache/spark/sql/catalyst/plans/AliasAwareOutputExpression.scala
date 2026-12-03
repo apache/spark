@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.plans
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Empty2Null, Expression, NamedExpression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Empty2Null, Expression, NamedExpression, SortOrder, TransformExpression}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -70,8 +70,32 @@ trait AliasAwareOutputExpression extends SQLConfHelper {
   @transient
   protected lazy val hasFoldableAlias = aliasMap.keys.exists(isFoldableLeaf)
 
-  protected def keepsFoldable(expr: Expression): Boolean =
-    hasFoldableAlias && expr.exists(e => isFoldableLeaf(e) && aliasMap.contains(e.canonicalized))
+  protected def keepsFoldable(expr: Expression): Boolean = hasFoldableAlias && {
+    val params = transformParameters(expr)
+    expr.exists(e =>
+      isFoldableLeaf(e) && aliasMap.contains(e.canonicalized) && !params.contains(e))
+  }
+
+  /**
+   * The literal parameters of the transforms in `expr`, by identity. A transform's literal
+   * parameters say what it computes, so they are not aliasable values, e.g. `2 AS w` would
+   * otherwise turn `truncate(data, 2)` into `truncate(d, w)`, and they have no constant spelling to
+   * keep either, since they stay as they are. Any other literal maps to its alias, as a cached
+   * `repartition(a, lit(0))` projected through `0 AS z` needs. Kept by identity, since
+   * `multiTransformDown` also rewrites the children of what an arm returns, so a check on the
+   * node's type alone would still reach the parameter one level down.
+   */
+  private def transformParameters(expr: Expression): java.util.Set[Expression] = {
+    val transforms = expr.collect { case t: TransformExpression => t }
+    if (transforms.isEmpty) {
+      java.util.Set.of[Expression]()
+    } else {
+      val params = java.util.Collections.newSetFromMap(
+        new java.util.IdentityHashMap[Expression, java.lang.Boolean])
+      transforms.foreach(_.literalChildren.foreach(params.add))
+      params
+    }
+  }
 
   /**
    * Return a stream of expressions in which the original expression is projected with `aliasMap`.
@@ -114,14 +138,15 @@ trait AliasAwareOutputExpression extends SQLConfHelper {
       expr: Expression,
       outputSet: AttributeSet,
       keepFoldable: Boolean): LazyList[Expression] = {
+    val params = transformParameters(expr)
     expr.multiTransformDown {
       // The second pass leaves a matched foldable leaf in place: the constant spelling.
       case e: Expression
           if keepFoldable && isFoldableLeaf(e) && aliasMap.contains(e.canonicalized) =>
         Seq(e)
 
-      // Mapping with aliases
-      case e: Expression if aliasMap.contains(e.canonicalized) =>
+      // Mapping with aliases, but not a transform's literal parameter.
+      case e: Expression if !params.contains(e) && aliasMap.contains(e.canonicalized) =>
         aliasMap(e.canonicalized).toSeq ++ (if (e.containsChild.nonEmpty) Seq(e) else Seq.empty)
 
       // Prune if we encounter an attribute that we can't map and it is not in output set.

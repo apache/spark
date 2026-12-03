@@ -645,7 +645,7 @@ private[sql] object GroupPartitionsExec {
 
   /**
    * What a node with this `grouping` over `child` reports. Derived once, at planning time, because
-   * this rebuilds every `KeyedPartitioning` of the child's on top of the grouping, and the planner
+   * this rebuilds the `KeyedPartitioning`s of the child's on top of the grouping, and the planner
    * asks a node for its partitioning many times. Reads no live config, or storing it would freeze
    * one.
    */
@@ -660,7 +660,8 @@ private[sql] object GroupPartitionsExec {
     // `PartitioningCollection`). So the grouping is computed once, and the layout it describes
     // is shared by the members below.
     // When reducers are applied, the stored reduced expressions are rebuilt over each
-    // `KeyedPartitioning`'s own argument and reported instead of the original ones. Their
+    // `KeyedPartitioning`'s own argument and reported instead of the original ones, except for a
+    // member whose argument at a reduced position reads no column, which is left out. Their
     // data types match the reduced partition keys for the identity-vs-transform and
     // single-side-transform reducers; for the both-sides-reduce shape no single transform
     // describes the keys, so the reduce marks it (see `KeyedShuffleSpec.reducersBothWays`).
@@ -685,7 +686,34 @@ private[sql] object GroupPartitionsExec {
       // child's marker, and the guard above is what lets that carry over, and the origin this
       // node's producer stamped, which `computeGrouping` wrote into it.
       val layout = grouping.layout
-      p.transform {
+      // A member whose argument at a reduced position reads no column, e.g. a side shuffled onto
+      // an identity layout over the literal of an as-of join's `ON i.id = 1`, cannot have the
+      // reduced transform rebuilt over it, since the literal would read as one of its parameters.
+      // Such a member says nothing about the reduced keys, so it is left out of what this node
+      // reports, and the other members still describe them.
+      def readsNoColumnAtReducedPosition(k: KeyedPartitioning): Boolean = reducers.exists { rs =>
+        joinKeyPositions.fold(k.expressions)(_.map(k.expressions)).zip(rs).exists {
+          case (expr, Some(_: KeyReducer)) => expr.references.isEmpty
+          case _ => false
+        }
+      }
+      val members = PartitioningCollection.flatten(p)
+      val reported: Partitioning with Expression = if (members.exists {
+        case k: KeyedPartitioning => readsNoColumnAtReducedPosition(k)
+        case _ => false
+      }) {
+        members.filter {
+          case k: KeyedPartitioning => !readsNoColumnAtReducedPosition(k)
+          case _ => true
+        } match {
+          case Seq(single: Partitioning with Expression) => single
+          case Seq() | Seq(_) => return UnknownPartitioning(grouping.partitions.size)
+          case several => PartitioningCollection.fromPartitionings(several)
+        }
+      } else {
+        p
+      }
+      reported.transform {
         case k: KeyedPartitioning =>
           val projectedExpressions = joinKeyPositions.fold(k.expressions)(_.map(k.expressions))
           val effectiveExpressions = reducers match {
@@ -700,11 +728,18 @@ private[sql] object GroupPartitionsExec {
                   // argument takes the place of `reduced`'s. A side shuffled onto this layout
                   // reports `bucket(8, b + 1)` next to `bucket(8, id)`, or `b + 1` next to an
                   // identity `id`.
+                  // Only the column argument is replaced; `reduced` keeps its own literal
+                  // parameters, e.g. the reduced bucket count, and `rewriteColumnSlots` gives
+                  // the partner it was reduced together with the same argument shape.
                   val argument = expr match {
-                    case t: TransformExpression => t.children
-                    case e => Seq(e)
+                    case t: TransformExpression => t.columnSlots match {
+                      case Seq(slot) => slot
+                      case slots => throw SparkException.internalError(
+                        s"Expected one column argument in $t, got ${slots.length}")
+                    }
+                    case e => e
                   }
-                  reduced.copy(children = argument)
+                  reduced.rewriteColumnSlots(_ => argument)
                 case (expr, None) => expr
               }
             case None => projectedExpressions
