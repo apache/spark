@@ -352,6 +352,9 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
   }
 
   private def canSkipExtraRepartition(p: LogicalPlan): Boolean = p match {
+    // A coalesce does not shuffle, so it leaves no shuffle for the references to reuse, and each
+    // of them would evaluate the body again.
+    case Repartition(_, false, _) => false
     case _: RepartitionOperation => true
     case _: RebalancePartitions => true
     case _ => false
@@ -359,13 +362,14 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
 
   /**
    * The plain lowering of a CTE definition: no plan-reuse id, and no extra shuffle when the body
-   * already repartitions or hosts a merged scalar subquery.
+   * already repartitions or hosts a merged scalar subquery. Any other body is wrapped as
+   * `sealableRoot` wraps it, so a coalesce root keeps its partition count.
    */
   private def plainLowering(cteDef: CTERelationDef, inlined: LogicalPlan): LogicalPlan = {
     if (canSkipExtraRepartition(inlined) || cteDef.underSubquery) {
       inlined
     } else {
-      RepartitionByExpression(Seq.empty, inlined, None)
+      sealableRoot(inlined)
     }
   }
 
