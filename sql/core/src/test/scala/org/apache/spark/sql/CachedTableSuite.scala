@@ -1523,6 +1523,25 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62274: truncate a V1 partition after the cache has been rebuilt") {
+    withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+      withTable("cached_partition_truncate") {
+        sql("CREATE TABLE cached_partition_truncate (id INT) USING parquet PARTITIONED BY (p INT)")
+        sql("INSERT INTO cached_partition_truncate VALUES (1, 1), (2, 2), (3, 2)")
+        sql("CACHE TABLE cached_partition_truncate")
+        def rows = sql("SELECT id, p FROM cached_partition_truncate")
+        checkAnswer(rows, Seq(Row(1, 1), Row(2, 2), Row(3, 2)))
+
+        sql("INSERT INTO cached_partition_truncate PARTITION (p = 3) SELECT 4")
+        checkAnswer(rows, Seq(Row(1, 1), Row(2, 2), Row(3, 2), Row(4, 3)))
+
+        sql("TRUNCATE TABLE cached_partition_truncate PARTITION (p = 2)")
+        assert(spark.catalog.isCached("cached_partition_truncate"))
+        checkAnswer(rows, Seq(Row(1, 1), Row(4, 3)))
+      }
+    }
+  }
+
   test("SPARK-34027: refresh cache in partitions recovering") {
     withTable("t") {
       sql("CREATE TABLE t (id int, part int) USING parquet PARTITIONED BY (part)")
