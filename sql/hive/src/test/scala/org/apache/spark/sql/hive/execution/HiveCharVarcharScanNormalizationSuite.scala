@@ -383,6 +383,31 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
     }
   }
 
+  test("the metadata-only optimization answers a partition column next to a normalized one") {
+    withSemantics(padding) {
+      withTempDir { dir =>
+        write(new File(dir, "p=a/q=1/data.txt"), "1,x")
+        write(new File(dir, "p=b/q=2/data.txt"), "2,y")
+        withTable("pq") {
+          sql(s"CREATE TABLE pq (id INT, c CHAR(5), p CHAR(3), q INT) USING hive " +
+            s"OPTIONS (fileFormat 'textfile', fieldDelim ',') PARTITIONED BY (p, q) " +
+            s"LOCATION '${dir.getAbsolutePath}'")
+          sql("ALTER TABLE pq RECOVER PARTITIONS")
+          withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true", scanOn) {
+            def readsTable(df: DataFrame): Boolean =
+              df.queryExecution.optimizedPlan.exists(_.isInstanceOf[HiveTableRelation])
+            val df = sql("SELECT DISTINCT q FROM pq")
+            checkAnswer(df, Seq(Row(1), Row(2)))
+            assert(!readsTable(df))
+            val normalized = sql("SELECT DISTINCT p FROM pq")
+            checkAnswer(normalized, Seq(Row("a  "), Row("b  ")))
+            assert(readsTable(normalized))
+          }
+        }
+      }
+    }
+  }
+
   test("a partition column that the query does not read is not normalized or checked") {
     withSemantics(standard) {
       // The value of p is longer than CHAR(3), and its directory is not trimmed by the metastore.
