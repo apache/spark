@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Metric Views Programming Guide
-displayTitle: Metric Views Programming Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -24,17 +23,19 @@ license: |
 
 ## What is a Metric View?
 
-A metric view is a view that defines business metrics once, as aggregate expressions over a source table or query, so that every query can ask for them at whatever level of detail it needs without restating the aggregation. The definition names the **dimensions** a query may group and filter by (region, day, product) and the **measures** it may ask for (revenue, distinct customers, a return rate). A query reads a measure with the `MEASURE()` aggregate function, and Spark evaluates the measure's expression over the source rows, grouped by whatever the query groups by.
+A metric view is a view that defines business metrics one time. Each metric is an aggregate expression over a source table or a source query. A query can ask for a metric at any level of detail, and the query does not repeat the aggregation.
 
-Consider a `return_rate` defined as returned orders divided by all orders. Written by hand, it has to be restated in every report (`SUM(CAST(returned AS INT)) / COUNT(1)`), and a report that averages per-region rates to get a company-wide rate gets a different, wrong, answer. In a metric view, the ratio is written once as a measure. `SELECT MEASURE(return_rate) FROM order_metrics` returns the company-wide rate; add `GROUP BY region` and it returns each region's rate, computed from that region's rows. A distinct count works the same way: `COUNT(DISTINCT customer_id)` counts each customer once at whichever grain the query asks for, and never sums daily counts into an inflated monthly one.
+The definition names the **dimensions** and the **measures**. A query can group and filter by a dimension, for example a region, a day or a product. A query can ask for a measure, for example revenue, the number of distinct customers or a return rate. A query reads a measure with the `MEASURE()` aggregate function. Spark then calculates the expression of the measure over the source rows, grouped by the `GROUP BY` of the query.
 
-Metric views are ordinary catalog objects. They are created with [`CREATE VIEW ... WITH METRICS LANGUAGE YAML`](sql-ref-syntax-ddl-create-metric-view.html), listed by `SHOW VIEWS`, described by `DESCRIBE`, and dropped by `DROP VIEW`. They store no data: each query is rewritten into an aggregation over the source and runs as any Spark SQL query does. Any client that sends SQL to Spark, whether `spark-sql`, Spark Connect, or a BI tool over the Thrift JDBC/ODBC server, can query them with plain SQL.
+For example, `return_rate` is the number of returned orders divided by the number of all orders. Without a metric view, each report must repeat the expression `SUM(CAST(returned AS INT)) / COUNT(1)`. In a metric view, the definition contains the ratio one time, as a measure. `SELECT MEASURE(return_rate) FROM order_metrics` returns the rate for all orders. With `GROUP BY region`, the same query returns the rate of each region, calculated from the rows of that region. `COUNT(DISTINCT customer_id)` works in the same way, and counts each customer one time at the grain of the query.
+
+A metric view is a catalog object, the same as other views. [`CREATE VIEW ... WITH METRICS LANGUAGE YAML`](sql-ref-syntax-ddl-create-metric-view.html) creates a metric view. `SHOW VIEWS` lists it, `DESCRIBE` describes it, and `DROP VIEW` drops it. A metric view stores no data. Spark rewrites each query into an aggregation over the source, and runs it as a usual Spark SQL query. Any client that sends SQL to Spark can query a metric view (see [From BI and JDBC Clients](#from-bi-and-jdbc-clients)).
 
 Metric views are available since Spark 4.2.0.
 
 ## Quick Start
 
-Create a table of orders, define a metric view over it, and query it with and without `GROUP BY`.
+Create a table of orders and a metric view over the table. Then query the view with and without `GROUP BY`.
 
 ```sql
 CREATE TABLE orders (
@@ -78,7 +79,7 @@ measures:
 $$;
 ```
 
-Without a `GROUP BY`, each measure is evaluated over every order:
+Without a `GROUP BY`, Spark calculates each measure over all orders:
 
 ```sql
 SELECT MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM order_metrics;
@@ -89,7 +90,7 @@ SELECT MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM order_m
 +-------+---------+
 ```
 
-Group by a dimension and the same measures are evaluated once per group:
+With a `GROUP BY` on a dimension, Spark calculates the same measures one time for each group:
 
 ```sql
 SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers
@@ -104,7 +105,7 @@ ORDER BY region;
 +------+-------+---------+
 ```
 
-Filter by one dimension and group by another:
+This query filters by one dimension and groups by a different dimension:
 
 ```sql
 SELECT order_date, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers
@@ -121,31 +122,37 @@ ORDER BY order_date;
 +----------+-------+---------+
 ```
 
-Customer 3 ordered on each of the three days. Each daily count counts them once, and the regional count of 4 counts them once, because each query evaluates `COUNT(DISTINCT customer_id)` over its own groups.
+Customer 3 has orders on all three days. Each count for a day includes customer 3 one time. The count of 4 for the region also includes customer 3 one time. The counts are correct because each query calculates `COUNT(DISTINCT customer_id)` over its own groups.
 
 ## Key Concepts
 
 ### Source
 
-The source is the relation the measures aggregate over. It is either the name of a table or of a view other than a metric view, or a SQL query. A query source can join tables, derive columns, or aggregate another metric view (see [Modeling Patterns](#modeling-patterns)). The source's columns are not exposed by the view; a query sees only dimensions and measures.
+The source is the relation that the measures aggregate. The source is one of these:
+
+- The name of a table.
+- The name of a view that is not a metric view.
+- A SQL query.
+
+A query source can join tables, add derived columns, or aggregate a different metric view (see [Modeling Patterns](#modeling-patterns)). The view does not show the columns of the source. A query sees only the dimensions and the measures.
 
 ### Dimensions
 
-A dimension is a named, non-aggregate expression over the source: a column, or an expression such as `date_format(order_date, 'yyyy-MM')`. Dimensions are the columns a query may select, group by, filter on, and order by.
+A dimension is a named expression over the source that is not an aggregate. A dimension can be a column, or an expression such as `date_format(order_date, 'yyyy-MM')`. A query can select, group by, filter on and order by the dimensions.
 
 ### Measures
 
-A measure is a named aggregate expression over the source, such as `SUM(amount)`, `COUNT(DISTINCT customer_id)`, or a ratio of aggregates such as `SUM(amount) / COUNT(1)`. A query reads it with `MEASURE(name)`, and only inside an aggregation.
+A measure is a named aggregate expression over the source. Examples are `SUM(amount)`, `COUNT(DISTINCT customer_id)` and a ratio of aggregates such as `SUM(amount) / COUNT(1)`. A query reads a measure with `MEASURE(name)`, and only in an aggregation.
 
 ### Filter
 
-An optional boolean expression over the source, applied to every query before the query's own `WHERE`. It can use source columns that are not dimensions, which keeps rows out of the view without exposing the column.
+The filter is an optional boolean expression over the source. Spark applies the filter to each query before the `WHERE` clause of the query. The filter can use source columns that are not dimensions. Thus the filter can remove rows from the view, and the view does not show the column.
 
 ### Grain
 
-The grain of a query is the set of dimensions it groups by. A measure is always evaluated at the grain of the query that calls `MEASURE()`: Spark replaces each `MEASURE(name)` in the query's `SELECT` list with the measure's expression, and the resulting aggregation runs over the source rows, grouped by the query's `GROUP BY`. `SELECT region, MEASURE(revenue) FROM order_metrics GROUP BY region` runs as `SELECT region, SUM(amount) FROM orders GROUP BY region`, which `EXPLAIN` shows.
+The grain of a query is the set of dimensions in its `GROUP BY`. Spark always calculates a measure at the grain of the query that calls `MEASURE()`. Spark replaces each `MEASURE(name)` in the `SELECT` list with the expression of the measure. The aggregation then runs over the source rows, grouped by the `GROUP BY` of the query. For example, Spark runs `SELECT region, MEASURE(revenue) FROM order_metrics GROUP BY region` as `SELECT region, SUM(amount) FROM orders GROUP BY region`. `EXPLAIN` shows this plan.
 
-The output of `MEASURE()` is an ordinary column to an enclosing query, so aggregating it again is ordinary arithmetic over the inner result, not a re-evaluation of the measure. For a rate, the regional rates and their average:
+For an outer query, the output of `MEASURE()` is a column, the same as other columns. If the outer query aggregates this column again, Spark does arithmetic on the inner result. Spark does not calculate the measure again. This example shows the rate of each region, and then the average of these rates:
 
 ```sql
 SELECT region, ROUND(MEASURE(return_rate), 2) AS return_rate
@@ -170,7 +177,7 @@ FROM (SELECT region, MEASURE(return_rate) AS return_rate
 +-----------------------+
 ```
 
-The average of the two regional rates is 0.25. The overall rate is 0.22, two returned orders out of nine, because west has twice as many orders as east and its lower rate carries more weight. The average of rates is a different number from the rate, so ask for a measure at the grain you report, rather than computing it at a finer grain and aggregating the results.
+The average of the two rates for the regions is 0.25. The rate for all orders is 0.22, which is two returned orders out of nine. The two numbers are different because west has twice as many orders as east. Thus the lower rate of west has a larger effect on the rate for all orders. To get the correct value, ask for the measure at the grain of the report. Do not calculate the measure at a more detailed grain and then aggregate the results.
 
 ```sql
 SELECT ROUND(MEASURE(return_rate), 2) AS return_rate FROM order_metrics;
@@ -183,7 +190,15 @@ SELECT ROUND(MEASURE(return_rate), 2) AS return_rate FROM order_metrics;
 
 ## Defining a Metric View
 
-A metric view is created with `CREATE VIEW ... WITH METRICS LANGUAGE YAML`. The body is a YAML document inside a dollar-quoted string, `$$ ... $$`, with the keys `version` (`0.1`), `source`, an optional `filter`, and lists of `dimensions` and `measures`, each entry a `name` and an `expr`; the [reference page](sql-ref-syntax-ddl-create-metric-view.html) describes each key. The view's columns are the dimensions followed by the measures. Their types are fixed when the view is created, from the result types of the expressions: `COUNT` is `BIGINT`, `SUM` of a `DECIMAL(10, 2)` is `DECIMAL(20, 2)`, and `AVG` is `DOUBLE`.
+`CREATE VIEW ... WITH METRICS LANGUAGE YAML` creates a metric view. The body is a YAML document in a dollar-quoted string, `$$ ... $$`. The document has these keys:
+
+- `version`, with the value `0.1`.
+- `source`.
+- `filter`, which is optional.
+- `dimensions`, a list of entries. Each entry has a `name` and an `expr`.
+- `measures`, a list of entries. Each entry has a `name` and an `expr`.
+
+The [reference page](sql-ref-syntax-ddl-create-metric-view.html) describes each key. The columns of the view are the dimensions, then the measures. Spark sets the column types when it creates the view, from the result types of the expressions. For example, `COUNT` gives `BIGINT`, `SUM` of a `DECIMAL(10, 2)` gives `DECIMAL(20, 2)`, and `AVG` gives `DOUBLE`.
 
 ```sql
 DESCRIBE order_metrics;
@@ -201,11 +216,11 @@ DESCRIBE order_metrics;
 
 ### A Table as the Source
 
-The Quick Start view names a table. The name may be qualified (`spark_catalog.default.orders`). A persistent metric view cannot read a temporary view or a session variable, for the same reason an ordinary persistent view cannot: the definition outlives the session.
+The view in the Quick Start uses the name of a table as the source. The source can be a qualified name, for example `spark_catalog.default.orders`. A persistent metric view cannot read a temporary view or a session variable. This rule is the same as for other persistent views, because the definition stays after the session ends.
 
 ### A SQL Query as the Source, with a Filter
 
-A query source lets the definition derive columns that the table does not have, and a filter keeps rows out of every query. Here the source classifies each order as large or small, and the filter excludes returned orders:
+With a query source, the definition can add columns that the table does not have. A filter removes rows from all queries. In this example, the source gives each order the size `large` or `small`, and the filter removes the returned orders:
 
 ```sql
 CREATE VIEW kept_order_metrics
@@ -241,11 +256,17 @@ ORDER BY region, size;
 +------+-----+-------+
 ```
 
-The YAML `|` block scalar keeps a multi-line query readable. `returned` is not a dimension, so no query can select it, but the filter can use it.
+The YAML `|` block scalar keeps a query on multiple lines easy to read. `returned` is not a dimension. Thus no query can select `returned`, but the filter can use it.
 
 ### Column Names, Comments and Properties
 
-The statement accepts the clauses an ordinary `CREATE VIEW` does. A column list renames the view's columns in definition order (dimensions, then measures) and may comment them; `COMMENT` describes the view; `TBLPROPERTIES` attaches metadata. A query uses the names from the column list.
+The statement accepts the same clauses as other `CREATE VIEW` statements:
+
+- A column list gives new names to the columns of the view, in the order of the definition: the dimensions, then the measures. The column list can also give a comment for each column.
+- `COMMENT` gives a description of the view.
+- `TBLPROPERTIES` adds metadata.
+
+A query uses the names from the column list.
 
 ```sql
 CREATE VIEW sales_metrics
@@ -292,15 +313,15 @@ SELECT sales_region, MEASURE(orders) AS orders FROM sales_metrics GROUP BY sales
 
 ### In SQL
 
-A query over a metric view is an aggregate query. The rules follow from the rewrite described under [Grain](#grain):
+A query over a metric view is an aggregate query. These rules come from the rewrite in [Grain](#grain):
 
-- Read a measure with `MEASURE(name)` in the `SELECT` list, optionally inside another expression (`ROUND(MEASURE(return_rate), 2)`). Selecting a measure by name alone, or `SELECT *`, is not supported.
-- Every dimension in the `SELECT` list must be in `GROUP BY` (`GROUP BY ALL` works). A query with only `MEASURE()` calls needs no `GROUP BY`.
-- Filter with `WHERE` on dimensions. Source columns that are not dimensions are not part of the view; to filter on one, use the view's `filter` key or a query source.
-- To filter or sort on a measure, alias it in the `SELECT` list and use the alias in `HAVING` and `ORDER BY` (`ORDER BY` also takes the column's position, as in `ORDER BY 2`). `MEASURE()` itself is not resolved in `WHERE`, `HAVING` or `ORDER BY`.
-- `COUNT(*)` counts source rows (after the view's filter); it does not go through `MEASURE()`.
-- A metric view cannot be joined with another relation in the same query. Aggregate it first, in a subquery or common table expression, and join the result.
-- `MEASURE()` applies only to a metric view's measures, not to a column of a table or an ordinary view.
+- Read a measure with `MEASURE(name)` in the `SELECT` list. `MEASURE(name)` can be part of a different expression, for example `ROUND(MEASURE(return_rate), 2)`. A query cannot select a measure by its name alone. A query also cannot use `SELECT *`.
+- Each dimension in the `SELECT` list must be in the `GROUP BY` clause. `GROUP BY ALL` also works. A query that has only `MEASURE()` calls does not need a `GROUP BY` clause.
+- Use `WHERE` to filter on dimensions. Source columns that are not dimensions are not part of the view. To filter on such a column, use the `filter` key of the view or a query source.
+- To filter or sort on a measure, give the measure an alias in the `SELECT` list. Then use the alias in `HAVING` and `ORDER BY`. `ORDER BY` also accepts the position of the column, for example `ORDER BY 2`. Spark does not resolve `MEASURE()` in `WHERE`, `HAVING` or `ORDER BY`.
+- `COUNT(*)` counts the source rows after the filter of the view. `COUNT(*)` does not use `MEASURE()`.
+- A query cannot join a metric view with a different relation. First aggregate the metric view in a subquery or a common table expression. Then join the result.
+- `MEASURE()` applies only to the measures of a metric view. It does not apply to a column of a table or of a view of a different type.
 
 ```sql
 -- HAVING and ORDER BY use the alias.
@@ -349,7 +370,11 @@ SELECT COUNT(*) AS source_rows FROM order_metrics;
 
 ### In Python
 
-`spark.table()` returns a DataFrame over the metric view. `MEASURE()` is reached through SQL expressions, with `F.expr` inside `agg` or with `selectExpr`, and the SQL rules carry over: a measure needs `MEASURE()` inside an aggregation, dimension filters go in `where` before the aggregation, and measure filters go in `where` after it, on the alias.
+`spark.table()` returns a DataFrame over the metric view. To use `MEASURE()`, use a SQL expression: `F.expr` in `agg`, or `selectExpr`. The SQL rules also apply in Python:
+
+- A measure needs `MEASURE()` in an aggregation.
+- A filter on a dimension goes in `where` before the aggregation.
+- A filter on a measure goes in `where` after the aggregation, on the alias.
 
 ```python
 from pyspark.sql import functions as F
@@ -400,13 +425,13 @@ metrics.count()
 # 9
 ```
 
-`metrics.show()` and `metrics.select("revenue")` fail, as `SELECT *` and a bare measure do in SQL, and `metrics.filter(F.expr("MEASURE(revenue) > 300"))` is rejected, as `MEASURE()` in `WHERE` is in SQL.
+`metrics.show()` and `metrics.select("revenue")` fail, the same as `SELECT *` and a measure without `MEASURE()` in SQL. Spark rejects `metrics.filter(F.expr("MEASURE(revenue) > 300"))`, the same as `MEASURE()` in a SQL `WHERE` clause.
 
 ### From BI and JDBC Clients
 
-A metric view needs nothing beyond SQL, so any client that submits SQL to Spark can use one: the Thrift JDBC/ODBC server, Spark Connect, or a BI tool's custom-SQL query. Dashboards that group by different dimensions issue the same `SELECT ... MEASURE(...) ... GROUP BY ...` shape, and each gets the measure at its own grain.
+A metric view needs only SQL. Thus any client that sends SQL to Spark can use a metric view. Examples are `spark-sql`, the Thrift JDBC/ODBC server, Spark Connect, and a custom SQL query in a BI tool. Dashboards that group by different dimensions send queries of the same shape, `SELECT ... MEASURE(...) ... GROUP BY ...`. Each query gets the measure at its own grain.
 
-The YAML body depends on indentation. Beeline drops the leading whitespace of each line when it reads a statement from a file (`-f`) or at its prompt, so in beeline write the definition in YAML flow style:
+The YAML body uses indentation. If you use Beeline, write the definition in the YAML flow style. Beeline removes the whitespace at the start of each line when it reads a statement from a file (`-f`) or from its prompt:
 
 ```sql
 CREATE VIEW revenue_by_region WITH METRICS LANGUAGE YAML AS
@@ -417,7 +442,7 @@ $${version: 0.1, source: orders, dimensions: [{name: region, expr: region}], mea
 
 ### Ratios and Rates as Single Measures
 
-A ratio belongs in one measure, as a ratio of aggregates, so every grain computes it from that grain's totals. Rounding can live in the definition as well. `ROUND(SUM(amount) / COUNT(1), 2)` gives `avg_order_value` a `DECIMAL(21, 2)` type instead of the wide decimal the bare division produces. This definition replaces the Quick Start view, so drop that one first (see [Changing a Definition](#changing-a-definition)).
+Put a ratio in one measure, as a ratio of aggregates. Then each grain calculates the ratio from the totals of that grain. The definition can also round the value. `ROUND(SUM(amount) / COUNT(1), 2)` gives `avg_order_value` the type `DECIMAL(21, 2)`. Without `ROUND`, the division gives a wider decimal type. This definition replaces the view from the Quick Start, so drop that view first (see [Changing a Definition](#changing-a-definition)).
 
 ```sql
 DROP VIEW order_metrics;
@@ -464,11 +489,11 @@ ORDER BY region;
 +------+---------------+--------------------+
 ```
 
-A measure's expression can reference the source's columns, not other measures, so `revenue_per_customer` repeats `SUM(amount)` rather than referring to `revenue`.
+The expression of a measure can refer to the columns of the source, but not to other measures. Thus `revenue_per_customer` repeats `SUM(amount)` and does not refer to `revenue`.
 
 ### Date Dimensions
 
-A dimension can be any non-aggregate expression, so a date column can be exposed at several calendar grains without a source query. The definition in [Ratios and Rates as Single Measures](#ratios-and-rates-as-single-measures) adds `order_month` and `weekday` from `order_date`.
+A dimension can be any expression that is not an aggregate. Thus the view can show a date column at different calendar grains, without a query source. The definition in [Ratios and Rates as Single Measures](#ratios-and-rates-as-single-measures) adds `order_month` and `weekday` from `order_date`.
 
 ```sql
 SELECT weekday, MEASURE(order_count) AS orders, MEASURE(avg_order_value) AS avg_order_value
@@ -495,11 +520,11 @@ GROUP BY order_month;
 
 ### Derived Dimensions in a SQL Source
 
-When a dimension needs more than an expression over one row, such as a join to a lookup table or a window over the source, put it in a query source, as `size` is in [kept_order_metrics](#a-sql-query-as-the-source-with-a-filter).
+If a dimension needs more than an expression over one row, put it in a query source. Examples are a join to a lookup table and a window over the source. The `size` column in [kept_order_metrics](#a-sql-query-as-the-source-with-a-filter) is an example.
 
 ### A Metric View over a Metric View
 
-A query source may aggregate another metric view with `MEASURE()`; naming a metric view directly as the source is not supported. Use this to define metrics about groups, such as the average revenue of a region, where the inner grain is fixed by the source and the outer measures aggregate over those groups:
+A query source can aggregate a different metric view with `MEASURE()`. The source cannot be the name of a metric view. Use this pattern to define metrics about groups, for example the average revenue of a region. The source sets the inner grain, and the outer measures aggregate over the groups:
 
 ```sql
 CREATE VIEW region_metrics
@@ -535,7 +560,7 @@ FROM region_metrics;
 
 ### Changing a Definition
 
-To change the YAML, replace the view with `CREATE OR REPLACE VIEW ... WITH METRICS`. Replacing an existing view with `OR REPLACE` requires a catalog that implements `ViewCatalog`; in the session catalog (`spark_catalog`), drop the view and create it again:
+To change the YAML, replace the view with `CREATE OR REPLACE VIEW ... WITH METRICS`. To replace an existing view with `OR REPLACE`, the catalog must implement `ViewCatalog`. In the session catalog (`spark_catalog`), drop the view and create it again:
 
 ```sql
 DROP VIEW order_metrics;
@@ -557,11 +582,17 @@ $$;
 
 ### Inspecting a Definition
 
-`DESCRIBE EXTENDED` shows the view's type (`METRIC_VIEW`), the YAML document as `View Text`, and properties that record the source and filter; the [reference page](sql-ref-syntax-ddl-create-metric-view.html#examples) shows the output. `SHOW CREATE TABLE` is not supported on a metric view, so `View Text` is the way to read a definition back.
+`DESCRIBE EXTENDED` shows these items:
+
+- The type of the view, `METRIC_VIEW`.
+- The YAML document, as `View Text`.
+- Properties that record the source and the filter.
+
+The [reference page](sql-ref-syntax-ddl-create-metric-view.html#examples) shows the output. `SHOW CREATE TABLE` does not support metric views. To read a definition, use `View Text`.
 
 ### Renaming, Properties and Dropping
 
-`ALTER VIEW ... RENAME TO`, `SET TBLPROPERTIES` and `UNSET TBLPROPERTIES` work as they do for other views. To change the definition, see [Changing a Definition](#changing-a-definition). `DROP VIEW` removes the view. A metric view keeps no data, so dropping it removes only the definition.
+`ALTER VIEW ... RENAME TO`, `SET TBLPROPERTIES` and `UNSET TBLPROPERTIES` work the same as for other views. To change the definition, see [Changing a Definition](#changing-a-definition). `DROP VIEW` removes the view. A metric view has no data, so `DROP VIEW` removes only the definition.
 
 ```sql
 ALTER VIEW order_metrics SET TBLPROPERTIES ('team' = 'finance');

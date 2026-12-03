@@ -46,9 +46,9 @@ Please refer to the [Built-in Aggregation Functions](sql-ref-functions-builtin.h
 ### MEASURE
 
 `MEASURE(measure_name)` reads a measure of a [metric view](sql-ref-syntax-ddl-create-metric-view.html) in the
-`SELECT` list of a query over the view; Spark replaces it with the measure's aggregate expression, evaluated at the
-grain of the query's `GROUP BY`. See [Querying Metric Views](metric-views-programming-guide.html#querying-metric-views)
-for where it may appear.
+`SELECT` list of a query over the view. Spark replaces it with the aggregate expression of the measure, and
+calculates that expression at the grain of the `GROUP BY` of the query. See
+[Querying Metric Views](metric-views-programming-guide.html#querying-metric-views) for where `MEASURE()` can occur.
 
 #### Syntax
 
