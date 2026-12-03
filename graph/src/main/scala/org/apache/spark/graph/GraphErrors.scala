@@ -121,6 +121,18 @@ private[graph] object GraphErrors {
         Map("operation" -> operation, "methods" -> methods.map(m => s"`$m`").mkString(", ")))
   }
 
+  def missingParameterError(
+      operation: String,
+      parameter: String,
+      methods: Seq[String]): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "GRAPH_MISSING_PARAMETER",
+      messageParameters = Map(
+        "operation" -> operation,
+        "parameter" -> parameter,
+        "methods" -> methods.map(m => s"`$m`").mkString(", ")))
+  }
+
   private def toSQLType(dataType: DataType): String = "\"" + dataType.sql + "\""
 
   def nullIdsError(dataFrameKind: String, columns: Seq[String]): SparkRuntimeException = {

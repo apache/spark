@@ -19,7 +19,7 @@ package org.apache.spark.graph
 
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
-import org.apache.spark.graph.lib.AggregateMessages
+import org.apache.spark.graph.lib.{AggregateMessages, BFS}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
@@ -499,6 +499,18 @@ class GraphFrame private (
     checkProperties(properties, Seq(SRC, DST), edges, EDGE_PROPERTIES)
     GraphFrame(vertices, edges.join(properties, Seq(SRC, DST), "left"))
   }
+
+  /**
+   * Breadth-first search: the shortest paths from the vertices matching one condition to the
+   * vertices matching another one. See `BFS` for detailed documentation.
+   *
+   * @return
+   *   a new `BFS` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def bfs: BFS = new BFS(this)
 
   /**
    * This is a primitive for implementing graph algorithms. This method aggregates values from the
