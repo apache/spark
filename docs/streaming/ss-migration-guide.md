@@ -87,19 +87,24 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   `CAST(ts AS BIGINT)` as exact, although it drops the fraction of a second. Such a join could
   remove a row too early, so it lost a match, and an outer join emitted the row with nulls
   before the match arrived. Now the join keeps these rows longer, in every time zone:
-  - 36 hours longer for each interval of whole days in the condition, such as
-    `INTERVAL 1 DAY` or `INTERVAL 24 HOURS`;
+  - 36 hours longer for each addition or subtraction of a day-time interval of 24 hours or
+    more, such as `INTERVAL 1 DAY`, `INTERVAL 24 HOURS` or `INTERVAL 36 HOURS`, or of a calendar
+    interval with days;
   - one unit of the target type longer for each cast to an integral type, or to a DECIMAL with
     fewer fractional digits, such as one second for `CAST(ts AS BIGINT)`;
-  - 256 seconds longer for each cast to FLOAT, and each FLOAT addition or subtraction, for a time
-    between 2004 and 2038, since FLOAT rounds such a time to a multiple of 128 seconds.
+  - between 256 and 512 seconds longer for each cast to FLOAT, and each FLOAT addition or
+    subtraction, in a comparison of two times between 2004 and 2038, about 425 seconds for a
+    time in 2026, since FLOAT rounds such a time to a multiple of 128 seconds.
   The join keeps more state, emits unmatched outer rows later, and its output watermark, which
-  later stateful operators use, moves later by the same amount. The join also derives a cutoff
-  through `unix_seconds`, `unix_millis` and `unix_micros` of a timestamp now, keeping a row one
-  second or one millisecond longer for the first two. An inner join with such a condition now
-  evicts its state, and an outer join whose only range condition uses them is no longer
-  rejected. Queries restarted from checkpoints written by earlier Spark versions keep their
-  previous behavior.
+  later stateful operators use, can fall further behind, by up to the same amount. The join also
+  derives a cutoff through `unix_seconds`, `unix_millis` and `unix_micros` of a timestamp now,
+  keeping a row one second or one millisecond longer for each call of the first two, so two
+  seconds for `unix_seconds(rt) >= unix_seconds(lt)`. An inner join with such a condition now
+  evicts its state, and its output watermark now follows those cutoffs, so a stateful operator
+  after it emits later. An outer or left semi join that such a condition bounds is no longer
+  rejected, unless the condition adds the times of both inputs, as in
+  `unix_seconds(lt) + unix_seconds(rt) > c`, which bounds neither. Queries restarted from
+  checkpoints written by earlier Spark versions keep their previous behavior.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

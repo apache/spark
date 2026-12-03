@@ -4729,8 +4729,9 @@ object SQLConf {
         "through unix_seconds, unix_millis or unix_micros. When false, the cutoff is lowered " +
         "by 36 hours, the largest change in UTC offset, for each addition of whole days; by " +
         "one unit of the target type for each cast to an integral type, or to a DECIMAL with " +
-        "fewer fractional digits than its input; by one FLOAT ulp at the largest value " +
-        "rounded for each cast to FLOAT and each FLOAT addition or subtraction; and by one " +
+        "fewer fractional digits than its input; by 2^-23 of a bound on the values rounded, " +
+        "about twice the largest of them, for each cast to FLOAT and each FLOAT addition or " +
+        "subtraction; and by one " +
         "unit for each unix_seconds or unix_millis. The checkpoint pins the value across " +
         "restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")

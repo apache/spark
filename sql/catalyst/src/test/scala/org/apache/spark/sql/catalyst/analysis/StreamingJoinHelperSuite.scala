@@ -325,7 +325,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       // A cast of a DOUBLE to an integral type drops a fraction too.
       "CAST(CAST(leftTime AS DOUBLE) AS LONG) > CAST(rightTime AS LONG)" ->
         (Some(10000L), Some(8000L)),
-      // Each rounding to FLOAT: one FLOAT ulp at the largest value rounded, here a few us.
+      // Each rounding to FLOAT: 2^-23 of a bound on the values rounded, here a few us.
       "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT)" -> (Some(10000L), Some(9999L)),
       "CAST(leftTime AS DOUBLE) > CAST(rightTime AS FLOAT)" -> (Some(10000L), Some(9999L)),
       "leftOther > rightOther AND CAST(leftTime AS DOUBLE) > CAST(rightTime AS FLOAT) AND " +
@@ -357,14 +357,15 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       assert(watermarkFrom(condition, inexactTermsAsExact = false) === conservative, condition)
     }
 
-    // Near 2023, the values rounded to FLOAT are below 2^32 s, where a FLOAT ulp is 256 s.
+    // Near 2023, the bound on the values rounded to FLOAT is about 3.4e9 s, twice the largest of
+    // them, so each rounding lowers the cutoff by about 405 s.
     val now = Some(1700000000000L)
     Seq(
       "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT)" ->
-        (Some(1700000000000L), Some(1700000000000L - 2 * 256000L)),
+        (Some(1700000000000L), Some(1699999189376L)),
       // The FLOAT addition rounds too.
       "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT) + CAST(3600 AS FLOAT)" ->
-        (Some(1700003600000L), Some(1700003600000L - 3 * 256000L)),
+        (Some(1700003600000L), Some(1700002384062L)),
       "CAST(leftTime AS LONG) > CAST(rightTime AS LONG)" ->
         (Some(1700000000000L), Some(1700000000000L - 2000L))
     ).foreach { case (condition, (exact, conservative)) =>
@@ -383,8 +384,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact)
     def plusOneSecond(t: Expression): Expression =
       TimestampAddInterval(t, Literal(1000000L, DayTimeIntervalType()), Some("UTC"))
-    // unix_millis and unix_seconds floor, so each lowers the cutoff by one of its unit. A number
-    // next to them is in their unit.
+    // unix_millis and unix_seconds floor, so each lowers the cutoff by one unit. A number next
+    // to them is in their unit.
     Seq[(Expression, Option[Long])](
       (UnixMicros(leftTime) > UnixMicros(rightTime), Some(10000L)),
       (UnixMicros(leftTime) > UnixMicros(rightTime) + 1000000L, Some(11000L)),
@@ -392,6 +393,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       (UnixMillis(leftTime) > UnixMillis(rightTime) + 1000L, Some(11000L - 2)),
       (UnixMillis(leftTime) >= UnixMillis(rightTime) - 500L, Some(9500L - 2 - 1)),
       (UnixMillis(leftTime) > UnixMillis(plusOneSecond(rightTime)), Some(11000L - 2)),
+      (UnixMillis(leftTime) > UnixMillis(rightTime) + 500.0, Some(10500L - 2)),
+      (UnixMicros(leftTime) > UnixMicros(rightTime) + 500000.0, Some(10500L)),
       (UnixSeconds(leftTime) > UnixSeconds(rightTime) + 1L, Some(11000L - 2000)),
       // A cast to BIGINT is in seconds too.
       (UnixSeconds(leftTime) > rightTime.cast(LongType) + 1L, Some(11000L - 2000)),
@@ -401,11 +404,50 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       // Numbers of different units give no cutoff.
       (UnixMillis(leftTime) > UnixSeconds(rightTime), None),
       (UnixMillis(leftTime) > rightTime.cast(LongType), None),
+      // A bound on leftTime from above gives no cutoff.
       (UnixMicros(leftTime) < UnixMicros(rightTime), None)
     ).foreach { case (condition, expected) =>
       assert(cutoff(condition, inexactTermsAsExact = false) === expected, condition.sql)
       // The earlier rules give no cutoff through these functions.
       assert(cutoff(condition, inexactTermsAsExact = true) === None, condition.sql)
+    }
+  }
+
+  test("SPARK-61381: no cutoff through unix_* functions of both times with one sign") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    def cutoff(condition: Expression, inexactTermsAsExact: Boolean): Option[Long] =
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(1700000000000L), inexactTermsAsExact)
+    // A later rightTime far above the watermark lowers the bound on leftTime without limit.
+    Seq(
+      UnixSeconds(leftTime) + UnixSeconds(rightTime) > 3400000000L,
+      UnixSeconds(leftTime) > Literal(3400000000L) - UnixSeconds(rightTime),
+      UnixMillis(leftTime) + UnixMillis(rightTime) > 3400000000000L).foreach { condition =>
+      assert(cutoff(condition, inexactTermsAsExact = false) === None, condition.sql)
+      assert(cutoff(condition, inexactTermsAsExact = true) === None, condition.sql)
+    }
+    // TODO(SPARK-61985): the same form through casts, which the earlier rules solve, still gets
+    // a cutoff under both rules.
+    val castSum = leftTime.cast(LongType) + rightTime.cast(LongType) > 3400000000L
+    assert(cutoff(castSum, inexactTermsAsExact = true) === Some(1700000000000L))
+    assert(cutoff(castSum, inexactTermsAsExact = false) === Some(1699999998000L))
+  }
+
+  test("SPARK-61381: the FLOAT cutoff never falls as the watermark rises") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    // Three roundings to FLOAT. Their bound crosses 2^32 s near a watermark of 2^31 s.
+    val condition =
+      leftTime.cast(FloatType) >= rightTime.cast(FloatType) - Literal(600.0f)
+    val cutoffs = (2147483448L to 2147483698L by 10L).map { seconds =>
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(seconds * 1000), false).get
+    }
+    cutoffs.sliding(2).foreach { case Seq(earlier, later) =>
+      assert(earlier <= later, cutoffs)
     }
   }
 

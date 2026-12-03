@@ -21,8 +21,9 @@ import java.time.Instant
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
+import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreSaveExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
@@ -30,9 +31,12 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.tags.SlowSQLTest
 
 /**
- * Stream-stream joins whose range condition adds whole days or casts an event time to a number.
- * The solver counts such a term as exact, so the cutoff it derives can be above a row that a
- * later row of the other input still matches.
+ * Stream-stream joins whose range condition adds whole days to an event time, casts it to a
+ * number, or bounds it through unix_seconds, unix_millis or unix_micros. The earlier rules count a
+ * whole day or a cast as exact, which can put the cutoff above a row that a later row of the other
+ * input still matches, and derive no cutoff through those functions. A checkpoint written without
+ * spark.sql.streaming.join.legacy.inexactCutoffTermsAsExact keeps the earlier rules after a
+ * restart, and a new checkpoint keeps the new ones.
  */
 @SlowSQLTest
 class StreamingJoinInexactCutoffSuite extends StreamTest {
@@ -103,7 +107,8 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
       testStream(joined)(
         MultiAddData((leftInput, Seq((1, 15500L), (7, 20000L))), (rightInput, Seq((9, 10900L)))),
         CheckNewAnswer(),
-        // The watermark is 10.9 s, so the solver puts the left cutoff at 15.899 s.
+        // The watermark is 10.9 s. Counting the casts as exact would put the left cutoff at
+        // 15.899 s and evict the left row at 15.5 s; each cast lowers it by a second, to 13.899 s.
         AddData(rightInput, (8, 10910L)),
         CheckNewAnswer(),
         // CAST(15.5 s AS BIGINT) = 15 >= CAST(10.95 s AS BIGINT) + 5 = 15.
@@ -165,8 +170,8 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
         CheckNewAnswer(),
         MultiAddData((leftInput, Seq((2, 20000L))), (rightInput, Seq((2, 25000L)))),
         CheckNewAnswer(),
-        // At a watermark of 20 s, a right row can match only a left row above it, so the right
-        // row at 5 s is evicted.
+        // At a watermark of 20 s, every left row of a later batch is above 20 s, and the right
+        // row at 5 s matches only left rows below 5 s, so it is evicted.
         AddData(leftInput, (3, 30000L)),
         CheckNewAnswer(Row(0L, 1L)),
         Execute { query =>
@@ -196,6 +201,100 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
             CheckNewAnswer(Row(1, 1000L, null, null)))
         }
       }
+  }
+
+  /** Inputs of (key, time in ms), each with a 0 second watermark on its time, lt or rt. */
+  private def watermarkedInputs(
+      leftInput: MemoryStream[(Int, Long)],
+      rightInput: MemoryStream[(Int, Long)]): (DataFrame, DataFrame) = {
+    val left = leftInput.toDF().toDF("lk", "ms")
+      .select($"lk", timestamp_millis($"ms").as("lt"))
+      .withWatermark("lt", "0 seconds")
+    val right = rightInput.toDF().toDF("rk", "ms")
+      .select($"rk", timestamp_millis($"ms").as("rt"))
+      .withWatermark("rt", "0 seconds")
+    (left, right)
+  }
+
+  private val sameSignBound = "lk = rk AND unix_seconds(lt) + unix_seconds(rt) > 100"
+
+  testWithStateFormats("an inner join bounded by unix_seconds of both times keeps its matches") {
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val leftInput = MemoryStream[(Int, Long)]
+      val rightInput = MemoryStream[(Int, Long)]
+      val (left, right) = watermarkedInputs(leftInput, rightInput)
+      val joined = left.join(right, expr(sameSignBound))
+        .select($"lk", unix_millis($"lt"), unix_millis($"rt"))
+      testStream(joined)(
+        MultiAddData((leftInput, Seq((1, 35000L), (8, 60000L))), (rightInput, Seq((9, 60000L)))),
+        CheckNewAnswer(),
+        // At a watermark of 60 s, a later right row can be far above it, so it can match a left
+        // row of any time.
+        AddData(rightInput, (7, 61000L)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, 70000L)),
+        CheckNewAnswer(Row(1, 35000L, 70000L)))
+    }
+  }
+
+  testWithStateFormats("a left outer join bounded only by unix_seconds of both times fails") {
+    val (left, right) = watermarkedInputs(MemoryStream[(Int, Long)], MemoryStream[(Int, Long)])
+    val joined = left.join(right, expr(sameSignBound), "left_outer")
+    try {
+      val e = intercept[AnalysisException] {
+        joined.writeStream.format("memory").queryName("sameSignOuterJoin").start()
+      }
+      assert(e.getMessage.contains("is not supported without a watermark in the join keys"))
+    } finally {
+      spark.streams.active.foreach(_.stop())
+    }
+  }
+
+  Seq(true, false).foreach { oldCheckpoint =>
+    val rules = if (oldCheckpoint) "the earlier" else "the conservative"
+    testWithStateFormats(s"the join hands $rules cutoff on to the operator after it") {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withTempDir { checkpointDir =>
+          val checkpoint = checkpointDir.getCanonicalPath
+          val leftInput = MemoryStream[(Int, Long)]
+          val rightInput = MemoryStream[(Int, Long)]
+          val (left, right) = watermarkedInputs(leftInput, rightInput)
+          val counts = left
+            .join(right, expr("lk = rk AND rt BETWEEN lt AND lt + INTERVAL 1 DAY"), "left_outer")
+            .groupBy(window($"lt", "1 hour")).count()
+          val leftTime = 1000000L
+          testStream(counts)(
+            StartStream(
+              additionalConfs = Map(legacyConf -> "false"),
+              checkpointLocation = checkpoint),
+            AddData(leftInput, (1, leftTime)),
+            CheckNewAnswer(),
+            StopStream)
+
+          if (oldCheckpoint) removeConfFromOffsetLog(checkpoint, legacyConf)
+
+          // The left cutoff is below the right one and the input watermark, so it is the output
+          // watermark of the join.
+          val watermark = leftTime + 3 * day
+          val outputWatermark = watermark - day - (if (oldCheckpoint) 0L else margin) - 1
+          testStream(counts)(
+            StartStream(
+              additionalConfs = Map(legacyConf -> (!oldCheckpoint).toString),
+              checkpointLocation = checkpoint),
+            moveWatermark(leftInput, rightInput, watermark),
+            ProcessAllAvailable(),
+            AddData(rightInput, (9, watermark + 1)),
+            ProcessAllAvailable(),
+            Execute { query =>
+              val aggregation = query.lastExecution.executedPlan.collect {
+                case s: StateStoreSaveExec => s
+              }.head
+              assert(aggregation.eventTimeWatermarkForEviction === Some(outputWatermark))
+            },
+            StopStream)
+        }
+      }
+    }
   }
 
   /** Removes `key` from the confs in every offset log entry of the checkpoint. */
