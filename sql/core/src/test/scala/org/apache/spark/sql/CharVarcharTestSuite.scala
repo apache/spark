@@ -24,6 +24,7 @@ import scala.util.Try
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.expressions.{
@@ -4167,6 +4168,144 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           }
         }
       }
+    }
+  }
+
+  private val keepStaleMergeConf = SQLConf.LEGACY_SCHEMA_MERGE_KEEP_STALE_CHAR_VARCHAR_TYPE_STRING
+  // The CHAR/VARCHAR mode the files are written and read in: CHAR stored as STRING plus the
+  // declared type in metadata.
+  private val legacyCharModeConfs = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+    SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false")
+  private val narrowAddr = "struct<country:char(3),zip:int>"
+  private val wideAddr = "struct<country:char(3),zip:int,city:string>"
+  // The schemas written to the files: CHAR replaced by STRING, the declared type in metadata.
+  private def writtenSchema(addrType: String): StructType = withSQLConf(legacyCharModeConfs: _*) {
+    CharVarcharUtils.replaceCharVarcharWithStringInSchema(new StructType()
+      .add("id", IntegerType).add("tag", CharType(2))
+      .add("addr", CatalystSqlParser.parseDataType(addrType)))
+  }
+
+  // Writes one file per row under p=<i>, in that order: the merge takes p=1 as the left side.
+  private def writeFiles(path: String, files: (String, Seq[Row])*): Unit =
+    files.zipWithIndex.foreach { case ((addrType, rows), i) =>
+      spark.createDataFrame(spark.sparkContext.parallelize(rows, rows.length),
+        writtenSchema(addrType)).write.format(format).save(s"$path/p=${i + 1}")
+    }
+
+  private def writeNarrowAndWideFiles(path: String): Unit = writeFiles(path,
+    narrowAddr -> Seq(Row(1, "ab", Row("USA", 94105))),
+    wideAddr -> Seq(
+      Row(2, "cd", Row("USA", 94105, "San Francisco")), Row(3, "ef", Row("USA", 94105, "Oakland"))))
+
+  // The declared type of `addr` after merging the written schemas, left first.
+  private def mergedAddr(left: String, right: String): Option[String] =
+    CharVarcharUtils.getRawTypeString(
+      writtenSchema(left).merge(writtenSchema(right))("addr").metadata)
+
+  private def readMerged(path: String): Unit =
+    spark.read.option("mergeSchema", "true").format(format).load(path)
+      .createOrReplaceTempView("merged")
+
+  // Reads `path` with schema merging into the view `merged`, and copies it into the table
+  // `copied` with CTAS. Returns the declared schema of `copied`.
+  private def readMergedAndCopy(path: String): StructType = {
+    readMerged(path)
+    sql(s"CREATE TABLE copied USING $format AS SELECT id, tag, addr FROM merged")
+    CharVarcharUtils.getRawSchema(
+      spark.sessionState.catalog.getTableMetadata(TableIdentifier("copied")).schema)
+  }
+
+  private val selfJoinOnAddr =
+    "SELECT a.id, b.id FROM merged a JOIN merged b ON a.addr = b.addr WHERE a.id < b.id"
+
+  // Same struct shape, different CHAR lengths: the CHAR(2) declaration of the first file must
+  // not truncate the CHAR(4) value of the second one in comparisons.
+  private def checkSelfJoinOfCharLengths(expected: Seq[Row]): Unit =
+    withSQLConf(legacyCharModeConfs :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"): _*) {
+      withTempPath { dir =>
+        writeFiles(dir.getCanonicalPath,
+          "struct<country:char(2),zip:int>" -> Seq(Row(1, "ab", Row("ab", 94105))),
+          "struct<country:char(4),zip:int>" -> Seq(Row(2, "ab", Row("abcd", 94105))))
+        withTempView("merged") {
+          readMerged(dir.getCanonicalPath)
+          checkAnswer(sql(selfJoinOnAddr), expected)
+        }
+      }
+    }
+
+  test("SPARK-62603: schema merge keeps nested fields added after a CHAR struct") {
+    withSQLConf(keepStaleMergeConf.key -> "false") {
+      withSQLConf(legacyCharModeConfs :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"): _*) {
+        withTempPath { dir =>
+          writeNarrowAndWideFiles(dir.getCanonicalPath)
+          withTempView("merged") {
+            withTable("copied") {
+              val copiedSchema = readMergedAndCopy(dir.getCanonicalPath)
+              assert(copiedSchema("addr").dataType == CatalystSqlParser.parseDataType(wideAddr))
+              // Control: `tag` has the same CHAR(2) type in every file and keeps it.
+              assert(copiedSchema("tag").dataType == CharType(2))
+              val expected = Seq(
+                Row(1, "ab", Row("USA", 94105, null)),
+                Row(2, "cd", Row("USA", 94105, "San Francisco")),
+                Row(3, "ef", Row("USA", 94105, "Oakland")))
+              checkAnswer(sql("SELECT id, tag, addr FROM merged"), expected)
+              checkAnswer(sql("SELECT id, tag, addr FROM copied"), expected)
+              checkAnswer(sql(selfJoinOnAddr), Nil)
+            }
+          }
+        }
+      }
+      checkSelfJoinOfCharLengths(Nil)
+      // (left, right, merged declared type): None keeps the field STRING-based.
+      Seq(
+        (narrowAddr, wideAddr, Some(wideAddr)),
+        (wideAddr, narrowAddr, Some(wideAddr)),
+        ("array<struct<sku:char(4),qty:int>>", "array<struct<sku:char(4),qty:int,n:varchar(5)>>",
+          Some("array<struct<sku:char(4),qty:int,n:varchar(5)>>")),
+        ("map<string,struct<c:char(3)>>", "map<string,struct<c:char(3),d:int>>",
+          Some("map<string,struct<c:char(3),d:int>>")),
+        ("struct<country:char(2),zip:int>", "struct<country:char(4),zip:int>", None),
+        (narrowAddr, "struct<country:string,zip:int,city:string>", None),
+        // `new field` would not parse back from the type string.
+        ("struct<c:char(3)>", "struct<c:char(3),`new field`:int>", None),
+        (wideAddr, wideAddr, Some(wideAddr))
+      ).foreach { case (left, right, expected) =>
+        assert(mergedAddr(left, right) == expected, s"$left, $right")
+      }
+      // The first-class CHAR/VARCHAR modes keep the declared type of files written in the legacy
+      // mode.
+      Seq(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS)
+        .foreach { mode =>
+          withSQLConf(mode.key -> "true") {
+            assert(mergedAddr(narrowAddr, wideAddr) == Some(wideAddr), mode.key)
+          }
+        }
+    }
+  }
+
+  test("SPARK-62603: schema merge keeps the first declared CHAR type with the legacy conf") {
+    withSQLConf(legacyCharModeConfs ++ Seq(
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true", keepStaleMergeConf.key -> "true"): _*) {
+      withTempPath { dir =>
+        writeNarrowAndWideFiles(dir.getCanonicalPath)
+        withTempView("merged") {
+          withTable("copied") {
+            val copiedSchema = readMergedAndCopy(dir.getCanonicalPath)
+            // The copy keeps the first file's declared type and silently drops `city`.
+            assert(copiedSchema("addr").dataType == CatalystSqlParser.parseDataType(narrowAddr))
+            checkAnswer(
+              sql("SELECT id, addr FROM copied"),
+              Seq(Row(1, Row("USA", 94105)), Row(2, Row("USA", 94105)), Row(3, Row("USA", 94105))))
+            checkAnswer(sql(selfJoinOnAddr), Seq(Row(1, 2), Row(1, 3), Row(2, 3)))
+          }
+        }
+      }
+      assert(mergedAddr(narrowAddr, wideAddr) == Some(narrowAddr))
+      assert(mergedAddr("struct<country:char(2),zip:int>", "struct<country:char(4),zip:int>") ==
+        Some("struct<country:char(2),zip:int>"))
+      checkSelfJoinOfCharLengths(Seq(Row(1, 2)))
     }
   }
 
