@@ -513,9 +513,11 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
   }
 
   test("SPARK-62086: custom driver log url with invalid attribute, no driver log urls recorded") {
-    // {{NON_EXISTING}} is not available in the attributes, so Spark falls back to the original
-    // driver log urls, which are empty.
+    // {{NON_EXISTING}} is not available in the attributes, so the custom executor log url applies
+    // to the driver. APP_ID is only provided for the custom driver log url, so the custom executor
+    // log url cannot be filled either, and the driver keeps its original log urls, which are empty.
     val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, "http://newhost:9999/logs/{{APP_ID}}")
       .set(CUSTOM_DRIVER_LOG_URL, "http://newhost:9999/logs/{{APP_ID}}/{{NON_EXISTING}}")
 
     testHandlingDriverLogUrl(conf, driverLogs = None, driverAttributes = None,
@@ -535,8 +537,8 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
 
   test("SPARK-62086: custom driver log url, " +
     "APP_ID is not provided if driver log urls are recorded") {
-    // The driver recorded log urls but no APP_ID attribute, so Spark keeps the original driver
-    // log urls.
+    // The driver recorded log urls but no APP_ID attribute, and no custom executor log url is set,
+    // so Spark keeps the original driver log urls.
     val conf = createTestConf()
       .set(CUSTOM_DRIVER_LOG_URL, "http://newhost:9999/logs/{{APP_ID}}/driver")
     val driverLogs = Map("stdout" -> "http://driverhost:8888/stdout")
@@ -547,9 +549,9 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
   }
 
   test("SPARK-62086: custom driver log url with invalid attribute " +
-    "ignores custom executor log url") {
-    // {{NON_EXISTING}} is not available in the attributes, so Spark falls back to the original
-    // driver log urls, not to the custom executor log url.
+    "falls back to custom executor log url") {
+    // {{NON_EXISTING}} is not available in the attributes, so the custom executor log url applies
+    // to the driver, as if the custom driver log url were not set.
     val conf = createTestConf()
       .set(CUSTOM_EXECUTOR_LOG_URL, getCustomExecutorLogUrl(includeFileName = false))
       .set(CUSTOM_DRIVER_LOG_URL, "http://newhost:9999/logs/{{CONTAINER_ID}}/{{NON_EXISTING}}")
@@ -559,8 +561,37 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     val expectedExecutorLogs = Map("log" -> getExpectedExecutorLogUrl(execInfo.attributes, None))
 
     testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
-      driverAttributes = Some(driverInfo.attributes), expectedDriverLogs = driverInfo.logUrlMap,
+      driverAttributes = Some(driverInfo.attributes),
+      expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)),
       expectedExecutorLogUrlMap = Map(execInfo -> expectedExecutorLogs))
+  }
+
+  test("SPARK-62086: custom driver log url using APP_ID " +
+    "falls back to custom executor log url for a driver that recorded log urls") {
+    // In a history server that reads the event logs of several cluster managers, a YARN
+    // cluster-mode driver records log urls and attributes but no APP_ID attribute, and APP_ID is
+    // not provided because it recorded log urls. So the driver pattern meant for Kubernetes cannot
+    // be filled, and the driver gets the link from the custom executor log url.
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, getCustomExecutorLogUrl(includeFileName = false))
+      .set(CUSTOM_DRIVER_LOG_URL, "http://newhost:9999/logs/{{APP_ID}}/driver")
+    val driverInfo = createTestExecutorInfo("app1", "user1", 0)
+
+    testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
+      driverAttributes = Some(driverInfo.attributes),
+      expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)))
+  }
+
+  test("SPARK-62086: neither custom driver log url nor custom executor log url " +
+    "can be filled") {
+    // Neither log url pattern can be filled, so the driver keeps its original log urls.
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, "http://newhost:9999/logs/{{NON_EXISTING}}")
+      .set(CUSTOM_DRIVER_LOG_URL, "http://newhost:9999/logs/{{CONTAINER_ID}}/{{NON_EXISTING}}")
+    val driverInfo = createTestExecutorInfo("app1", "user1", 0)
+
+    testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
+      driverAttributes = Some(driverInfo.attributes), expectedDriverLogs = driverInfo.logUrlMap)
   }
 
   test("SPARK-62086: custom executor log url applies to the driver " +
@@ -637,10 +668,11 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     val execInfo = createTestExecutorInfo("app1", "user1", 1)
     val expectedExecutorLogs = Map("log" -> getExpectedExecutorLogUrl(execInfo.attributes, None))
 
-    // the custom executor log url is applied to the executors, but neither custom log url is
-    // applied to the driver
+    // the driver is handled as if the custom driver log url were not set, so the custom executor
+    // log url applies to the driver as well as to the executors
     testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
-      driverAttributes = Some(driverInfo.attributes), expectedDriverLogs = driverInfo.logUrlMap,
+      driverAttributes = Some(driverInfo.attributes),
+      expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)),
       expectedExecutorLogUrlMap = Map(execInfo -> expectedExecutorLogs),
       isCompletedApp = false)
   }
@@ -668,6 +700,39 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     // ensure the custom driver log url is applied to incomplete application
     testHandlingDriverLogUrl(conf, driverLogs = None, driverAttributes = None,
       expectedDriverLogs = Map("log" -> "http://newhost:9999/logs/app1/driver"),
+      isCompletedApp = false)
+  }
+
+  test("SPARK-62086: custom driver log url with invalid attribute, app not finished, " +
+    "executor applyIncompleteApplication: false") {
+    // The driver pattern cannot be filled, and the custom executor log url is not applied to
+    // incomplete applications, so the driver keeps its original log urls.
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, getCustomExecutorLogUrl(includeFileName = false))
+      .set(APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP, false)
+      .set(CUSTOM_DRIVER_LOG_URL, "http://newhost:9999/logs/{{APP_ID}}/driver")
+      .set(APPLY_CUSTOM_DRIVER_LOG_URL_TO_INCOMPLETE_APP, true)
+    val driverInfo = createTestExecutorInfo("app1", "user1", 0)
+
+    testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
+      driverAttributes = Some(driverInfo.attributes), expectedDriverLogs = driverInfo.logUrlMap,
+      isCompletedApp = false)
+  }
+
+  test("SPARK-62086: driver applyIncompleteApplication has no effect " +
+    "if custom driver log url is not set") {
+    // spark.history.custom.driver.log.url is not set, so the driver follows
+    // spark.history.custom.executor.log.url.applyIncompleteApplication, and the custom executor
+    // log url applies to the driver of an incomplete application.
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, getCustomExecutorLogUrl(includeFileName = false))
+      .set(APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP, true)
+      .set(APPLY_CUSTOM_DRIVER_LOG_URL_TO_INCOMPLETE_APP, false)
+    val driverInfo = createTestExecutorInfo("app1", "user1", 0)
+
+    testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
+      driverAttributes = Some(driverInfo.attributes),
+      expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)),
       isCompletedApp = false)
   }
 

@@ -450,12 +450,16 @@ Security options for the Spark History Server are covered more detail in the
     <td>
         Specifies custom spark driver log URL for supporting external log service instead of using
         cluster managers' driver log URLs in the history server. The pattern can use the attributes
-        recorded together with the driver log URLs in the event log. If the driver recorded no log
-        URLs, the pattern can use <code>&#123;&#123;APP_ID&#125;&#125;</code>, which is replaced
-        with the application ID. If an attribute used in the pattern is not available, the original
-        driver log URLs are shown. If this is not set,
-        <code>spark.history.custom.executor.log.url</code> also applies to the driver. Whether this
-        applies to incomplete applications is controlled by
+        recorded together with the driver log URLs in the event log.
+        <code>&#123;&#123;APP_ID&#125;&#125;</code>, the application ID, is provided to every
+        driver that recorded no log URLs, e.g. on Kubernetes and in client or local mode. So in a
+        history server that reads the event logs of several cluster managers, a pattern that uses
+        only <code>&#123;&#123;APP_ID&#125;&#125;</code> links all of these drivers, and in local
+        mode, where tasks run on the driver, also their task rows. If this is not set or not
+        applied to an incomplete application, or if the pattern cannot be filled,
+        <code>spark.history.custom.executor.log.url</code> applies to the driver as to the
+        executors, and if that cannot be filled either, the original driver log URLs are shown.
+        Whether this applies to incomplete applications is controlled by
         <code>spark.history.custom.driver.log.url.applyIncompleteApplication</code>.
         This configuration has no effect on a live application, it only affects the history server.
         <p/>
@@ -469,8 +473,12 @@ Security options for the Spark History Server are covered more detail in the
     <td><code>spark.history.custom.executor.log.url.applyIncompleteApplication</code></td>
     <td>
         Specifies whether to apply custom spark driver log URL to incomplete applications as well.
-        If driver logs for running applications should be provided as the original log URLs, set
-        this to `false`. Please note that incomplete applications may include applications which
+        If this is set to `false`, the driver of an incomplete application is handled as if
+        <code>spark.history.custom.driver.log.url</code> were not set, so
+        <code>spark.history.custom.executor.log.url</code> applies to it as specified by
+        <code>spark.history.custom.executor.log.url.applyIncompleteApplication</code>. This has no
+        effect if <code>spark.history.custom.driver.log.url</code> is not set.
+        Please note that incomplete applications may include applications which
         didn't shut down gracefully. Even if this is set to `true`, this configuration has no effect
         on a live application, it only affects the history server.
     </td>

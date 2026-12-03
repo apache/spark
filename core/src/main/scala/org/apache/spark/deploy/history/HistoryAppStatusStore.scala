@@ -42,11 +42,8 @@ private[spark] class HistoryAppStatusStore(
     }
   }
 
-  // If set, the custom driver log url replaces the custom executor log url for the driver, even
-  // if it is not applied to this application (an incomplete application with
-  // spark.history.custom.driver.log.url.applyIncompleteApplication set to false).
-  private val isCustomDriverLogUrlSet: Boolean = conf.get(CUSTOM_DRIVER_LOG_URL).isDefined
-
+  // None if spark.history.custom.driver.log.url is not set or is not applied to this incomplete
+  // application. The driver row is then handled like the executor rows.
   private val driverLogUrlPattern: Option[String] = {
     if (applicationCompleted || conf.get(APPLY_CUSTOM_DRIVER_LOG_URL_TO_INCOMPLETE_APP)) {
       conf.get(CUSTOM_DRIVER_LOG_URL)
@@ -58,9 +55,10 @@ private[spark] class HistoryAppStatusStore(
   private val hasCustomLogUrlPattern: Boolean =
     logUrlPattern.nonEmpty || driverLogUrlPattern.nonEmpty
 
-  private val logUrlHandler = new ExecutorLogUrlHandler(logUrlPattern)
+  private val logUrlHandler = new ExecutorLogUrlHandler(logUrlPattern, CUSTOM_EXECUTOR_LOG_URL.key)
 
-  private val driverLogUrlHandler = new ExecutorLogUrlHandler(driverLogUrlPattern)
+  private val driverLogUrlHandler =
+    new ExecutorLogUrlHandler(driverLogUrlPattern, CUSTOM_DRIVER_LOG_URL.key)
 
   override def executorList(activeOnly: Boolean): Seq[v1.ExecutorSummary] = {
     val execList = super.executorList(activeOnly)
@@ -81,22 +79,30 @@ private[spark] class HistoryAppStatusStore(
   }
 
   private def replaceLogUrls(exec: v1.ExecutorSummary): v1.ExecutorSummary = {
-    val newLogUrlMap = if (isCustomDriverLogUrlSet && SparkContext.isDriver(exec.id)) {
-      // Not every cluster manager records log urls for the driver, and driver attributes are only
-      // recorded together with them. APP_ID from the application info is provided only if the
-      // driver recorded no log urls, so that log urls the cluster manager recorded (e.g. in YARN or
-      // standalone cluster mode) are never replaced by a link that only the application ID could
-      // fill. Recorded attributes always take precedence over the provided APP_ID.
-      val attributes = if (exec.executorLogs.isEmpty) {
-        Map("APP_ID" -> appInfo.id) ++ exec.attributes
-      } else {
-        exec.attributes
-      }
-      driverLogUrlHandler.applyPattern(exec.executorLogs, attributes)
+    val newLogUrlMap = if (driverLogUrlPattern.isDefined && SparkContext.isDriver(exec.id)) {
+      replaceDriverLogUrls(exec)
     } else {
       logUrlHandler.applyPattern(exec.executorLogs, exec.attributes)
     }
     replaceExecutorLogs(exec, newLogUrlMap)
+  }
+
+  private def replaceDriverLogUrls(exec: v1.ExecutorSummary): Map[String, String] = {
+    // Not every cluster manager records log urls for the driver, and driver attributes are only
+    // recorded together with them. APP_ID from the application info is provided only if the
+    // driver recorded no log urls, so that log urls the cluster manager recorded (e.g. in YARN or
+    // standalone cluster mode) are never replaced by a link that only the application ID could
+    // fill. Recorded attributes always take precedence over the provided APP_ID.
+    val attributes = if (exec.executorLogs.isEmpty) {
+      Map("APP_ID" -> appInfo.id) ++ exec.attributes
+    } else {
+      exec.attributes
+    }
+    // If the driver pattern cannot be filled, e.g. for the driver of another cluster manager in a
+    // history server that reads the event logs of several cluster managers, the custom executor
+    // log url applies to the driver as if the custom driver log url were not set.
+    driverLogUrlHandler.tryApplyPattern(attributes)
+      .getOrElse(logUrlHandler.applyPattern(exec.executorLogs, exec.attributes))
   }
 
   private def replaceExecutorLogs(
