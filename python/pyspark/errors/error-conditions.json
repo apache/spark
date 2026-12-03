@@ -224,7 +224,7 @@
   },
   "DATA_SOURCE_RETURN_SCHEMA_MISMATCH": {
     "message": [
-      "Return schema mismatch in the result from 'read' method. Expected: <expected> columns, Found: <actual> columns. Make sure the returned values match the required output schema."
+      "Return schema mismatch in the result from '<method>' method. Expected: <expected> columns, Found: <actual> columns. Make sure the returned values match the required output schema."
     ]
   },
   "DATA_SOURCE_TYPE_MISMATCH": {

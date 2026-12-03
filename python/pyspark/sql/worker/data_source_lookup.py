@@ -20,8 +20,8 @@ import select
 import socket
 import sys
 import time
+from datetime import timezone
 from typing import IO, Any, Iterator, List
-from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 
@@ -73,8 +73,9 @@ CANCEL_CHECK_SECONDS = 0.005
 
 
 # The time zone of a TIMESTAMP lookup parameter: UTC, as for the TIMESTAMP values of the filters
-# that `pushFilters` receives, which `VariantVal.toPython()` gives.
-_UTC = ZoneInfo("UTC")
+# that `pushFilters` receives, whose `ZoneInfo("UTC")` it equals. `timezone.utc` needs no time
+# zone data, which an executor may not have, unlike `ZoneInfo`.
+_UTC = timezone.utc
 
 
 def _utc_timestamp(value: Any) -> Any:
@@ -133,7 +134,7 @@ class LookupServer:
             for field in param_schema.fields
         ]
         self.rows_converter = RowsToArrowConverter(
-            read_schema, lambda: self.reader_name, "tuple, list, `pyspark.sql.types.Row`"
+            read_schema, lambda: self.reader_name, "tuple, list, `pyspark.sql.types.Row`", "lookup"
         )
         self.response_schema = pa.schema(
             [pa.field("ordinal", pa.int32(), nullable=False)] + list(self.rows_converter.pa_schema)

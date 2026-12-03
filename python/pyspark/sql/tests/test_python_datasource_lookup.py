@@ -629,6 +629,48 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
         client.thread.join(30)
         self.assertEqual(client.error.getCondition(), "DATA_SOURCE_TYPE_MISMATCH")
 
+    def test_imports_without_time_zone_data(self):
+        # An executor may have neither the IANA time zone database nor the tzdata package, which
+        # PySpark does not require, so the worker must not need them to start.
+        with tempfile.TemporaryDirectory(prefix="no_tz_data") as empty:
+            env = dict(os.environ, SPARK_PYTHON_RUNTIME="PYTHON_WORKER", PYTHONTZPATH=empty)
+            code = (
+                "import sys; sys.modules['tzdata'] = None; "
+                "import pyspark.sql.worker.data_source_lookup"
+            )
+            subprocess.run([sys.executable, "-c", code], check=True, env=env)
+
+    def test_schema_mismatch_errors_name_their_method(self):
+        from pyspark.sql.worker.plan_data_source_read import (
+            RowsToArrowConverter,
+            records_to_arrow_batches,
+        )
+
+        def message(method, expected, actual):
+            return (
+                "[DATA_SOURCE_RETURN_SCHEMA_MISMATCH] Return schema mismatch in the result from "
+                f"'{method}' method. Expected: {expected} columns, Found: {actual} columns. Make "
+                "sure the returned values match the required output schema."
+            )
+
+        # A lookup names `lookup`.
+        client = self.client(PairLookupReader((0, (1, "one", "extra"))))
+        self.assertEqual(str(client.lookup_error((1,))), message("lookup", 2, 3))
+
+        # A batch read keeps its message, for a row and for a RecordBatch.
+        class Source:
+            @staticmethod
+            def name():
+                return "TestSource"
+
+        with self.assertRaises(PySparkException) as row_error:
+            RowsToArrowConverter(READ_SCHEMA, Source.name).convert([(1, "one", "extra")])
+        self.assertEqual(str(row_error.exception), message("read", 2, 3))
+        batch = pa.RecordBatch.from_pydict({"id": [1]})
+        with self.assertRaises(PySparkException) as batch_error:
+            list(records_to_arrow_batches(iter([batch]), 10, READ_SCHEMA, Source()))
+        self.assertEqual(str(batch_error.exception), message("read", 2, 1))
+
     def test_runs_without_numpy(self):
         # NumPy is checked for only when it is imported, so a lookup works without it.
         with mock.patch.dict(sys.modules, {"numpy": None}):
@@ -742,7 +784,27 @@ class BasePythonDataSourceLookupTestsMixin:
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class PythonDataSourceLookupTests(BasePythonDataSourceLookupTestsMixin, ReusedSQLTestCase):
-    pass
+    def test_lookup_workers_are_not_profiled(self):
+        # The data source profiler covers the driver-side planning of a lookup, but not the
+        # executors' lookup workers, as the `lookup()` documentation says.
+        import contextlib
+        import io
+
+        with self.sql_conf(
+            {
+                "spark.sql.python.externalLookup.enabled": "true",
+                "spark.sql.pyspark.dataSource.profiler": "perf",
+            }
+        ):
+            self.register_lookup_source()
+            rows = self.run_lookup_join([1, 3])
+            with contextlib.redirect_stdout(io.StringIO()) as stdout_io:
+                self.spark.profile.show(type="perf")
+            self.spark.profile.clear()
+        self.assertEqual([r.sid for r in rows], [1, 3])
+        stdout = stdout_io.getvalue()
+        self.assertIn("Profile of plan_data_source_lookup", stdout)
+        self.assertNotIn("Profile of data_source_lookup", stdout)
 
 
 if __name__ == "__main__":

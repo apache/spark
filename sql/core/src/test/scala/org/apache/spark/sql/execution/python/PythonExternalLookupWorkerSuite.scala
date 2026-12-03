@@ -334,19 +334,37 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
       val start = System.nanoTime()
       val failure = intercept[SparkException] {
         inTask() { context =>
+          val before = ArrowUtils.rootAllocator.getAllocatedMemory
           val reader = factory.createReader()
           val cursor = reader.lookupBatch(parameterRows(Seq(1L)))
+          // As the join does: the reader's close runs after a failed close of the cursor, and
+          // frees the Arrow memory that the timed-out read left.
           context.addTaskCompletionListener[Unit] { _ =>
-            cursor.close()
-            reader.close()
+            try {
+              cursor.close()
+            } finally {
+              try {
+                reader.close()
+              } catch {
+                case e: Throwable => throw new IllegalStateException("the reader's close failed", e)
+              }
+              val leaked = ArrowUtils.rootAllocator.getAllocatedMemory - before
+              if (leaked != 0) {
+                throw new IllegalStateException(s"$leaked bytes of Arrow memory leaked")
+              }
+            }
           }
           assert(cursor.next())
         }
       }
       val millis = (System.nanoTime() - start) / 1000000
       assert(millis < 20000, s"the task took $millis ms")
-      assert(Utils.stackTraceToString(failure).contains(
+      val trace = Utils.stackTraceToString(failure)
+      assert(trace.contains(
         "lookup() did not stop within 2000 ms after Spark stopped reading its result"), failure)
+      // The failure is the cursor's close, and the reader's close added none of its own.
+      assert(trace.contains("PythonExternalLookupResultCursor.close"), failure)
+      assert(!trace.contains("the reader's close failed") && !trace.contains("leaked"), failure)
       val Seq((pid, "stall")) = events(markerDir)
       assert(eventuallyDead(pid))
       // Python ran neither the generator's finally nor close().

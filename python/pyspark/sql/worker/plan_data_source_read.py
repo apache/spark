@@ -56,9 +56,10 @@ class RowsToArrowConverter:
     """
     Converts the rows that a data source returns, Python tuples, lists or named `Row` objects,
     to PyArrow record batches of `return_type`, checking the length and the type of each row,
-    and the field names of a named `Row`. `name` returns the name of the data source for error
-    messages, and is called only for one, and `supported_types` lists the types that it may
-    return.
+    and the field names of a named `Row`. For error messages: `name` returns the name of the
+    data source for a read and the class name of the lookup reader for a lookup, and is called
+    only for one, `supported_types` lists the types that it may return, and `method` is the
+    method whose rows it checks.
     """
 
     def __init__(
@@ -66,6 +67,7 @@ class RowsToArrowConverter:
         return_type: StructType,
         name: Callable[[], str],
         supported_types: str = "tuple, list, `pyspark.sql.types.Row`, `pyarrow.RecordBatch`",
+        method: str = "read",
     ):
         self.pa_schema = to_arrow_schema(return_type, timezone="UTC")
         self.column_names = return_type.fieldNames()
@@ -78,6 +80,7 @@ class RowsToArrowConverter:
         self.col_name_set = set(self.column_names)
         self.name = name
         self.supported_types = supported_types
+        self.method = method
 
     def convert(self, rows: Iterable[Any]) -> pa.RecordBatch:
         # Bound to locals, as the loop reads them for every row.
@@ -93,6 +96,7 @@ class RowsToArrowConverter:
                 raise PySparkRuntimeError(
                     errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                     messageParameters={
+                        "method": self.method,
                         "expected": str(num_cols),
                         "actual": str(len(result)),
                     },
@@ -117,6 +121,7 @@ class RowsToArrowConverter:
                     raise PySparkRuntimeError(
                         errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                         messageParameters={
+                            "method": self.method,
                             "expected": str(column_names),
                             "actual": str(result.__fields__),
                         },
@@ -163,6 +168,7 @@ def records_to_arrow_batches(
             raise PySparkRuntimeError(
                 errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                 messageParameters={
+                    "method": "read",
                     "expected": str(num_cols),
                     "actual": str(num_columns),
                 },
@@ -172,6 +178,7 @@ def records_to_arrow_batches(
                 raise PySparkRuntimeError(
                     errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                     messageParameters={
+                        "method": "read",
                         "expected": str(column_names),
                         "actual": str(first_element.schema.names),
                     },
@@ -183,6 +190,7 @@ def records_to_arrow_batches(
             raise PySparkRuntimeError(
                 errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                 messageParameters={
+                    "method": "read",
                     "expected": str(pa_schema),
                     "actual": str(first_element.schema),
                 },
