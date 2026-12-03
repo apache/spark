@@ -3451,6 +3451,35 @@
     },
     "sqlState" : "23000"
   },
+  "GRAPH_INVALID_ACCUMULATOR_NAME" : {
+    "message" : [
+      "The accumulator name <accumulatorName> cannot be used."
+    ],
+    "subClass" : {
+      "DUPLICATE" : {
+        "message" : [
+          "Another accumulator has the same name."
+        ]
+      },
+      "RESERVED" : {
+        "message" : [
+          "The name is reserved for internal columns of <operation>. Reserved names: <reservedNames>."
+        ]
+      },
+      "VERTEX_COLUMN" : {
+        "message" : [
+          "The vertices DataFrame has a column with the same name. Rename the accumulator or the vertex column."
+        ]
+      }
+    },
+    "sqlState" : "42711"
+  },
+  "GRAPH_MISSING_PARAMETER" : {
+    "message" : [
+      "<operation> requires <parameter>. Set it with <methods>."
+    ],
+    "sqlState" : "42601"
+  },
   "GRAPH_NO_MESSAGES" : {
     "message" : [
       "<operation> needs at least one message. Set messages with <methods>."
