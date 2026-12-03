@@ -188,27 +188,27 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     that input, the restart only logs a warning, and the rows stored before it are never
     evicted.
 
-- Since Spark 4.5, a range condition of a stream-stream join bounds the state of one input only
-  if it can be rearranged to `leftTime > rightTime + c` (or `>=`), where `rightTime` is the other
-  input's watermarked column, so that the cutoff rises with that watermark. For example,
-  `leftTime > rightTime - INTERVAL 5 SECONDS` bounds the state of the left input.
-  `CAST(leftTime AS LONG) > 10` no longer gives a cutoff, so it no longer holds back the cutoff of
-  other range conditions. `CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100` no longer
-  evicts state that later rows of the other input can still match. As a result, new outer joins
-  without a watermark in the join keys, whose only range condition has one of these forms, fail
-  analysis. To run such a query, add a range condition that bounds the state, or a watermark in
-  the join keys. A query restarted from a checkpoint of an earlier version keeps the earlier rule,
-  so it is accepted and returns the same rows as before; start it from a new checkpoint to use the
-  new rule. A left
-  semi join of that kind still runs, as in earlier versions, but its state is not evicted. Such
-  conjuncts still hold back, as in earlier versions, a cutoff that goes through a cast that can
-  round or drop digits, such as `CAST(leftTime AS LONG) >= CAST(rightTime AS LONG) - 5`, a cutoff
-  that applies to the event time but is solved for another column, a cutoff that adds a whole
-  number of days to a TIMESTAMP, such as `rightTime <= leftTime + INTERVAL 1 DAY`, since a day can
-  last 23 or 25 hours in the session time zone, the check of a left semi join on new right rows,
-  and the output watermark of the join for an input that gets no cutoff. So an input bounded only
-  by such conjuncts does not make the check of an operator that drops late rows, described in the
-  previous item, fail the query.
+- Since Spark 4.5, a stream-stream join removes a row from its state only by a time range in
+  which the other input's watermarked time is added, such as
+  `leftTime > rightTime - INTERVAL 5 SECONDS`, so that the range moves forward with that
+  watermark. Two other kinds of conditions no longer remove rows:
+  - A condition without the other input's time, such as `CAST(leftTime AS LONG) > 10`. Earlier
+    versions kept every row above that fixed time, whatever the other conditions allowed, so a
+    left outer join with `leftTime > rightTime - INTERVAL 5 SECONDS AND
+    CAST(leftTime AS LONG) > 10` never output its unmatched left rows. It now outputs them.
+  - A condition in which the other input's time is subtracted, such as
+    `CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100`. Earlier versions removed rows that
+    later rows of the other input still matched, so the join lost those matches. It now keeps
+    them.
+
+  A new outer join without a watermark in the join keys whose only time ranges are of these two
+  kinds now fails in its first micro-batch, because it would never output its unmatched rows. A
+  new query in which an operator that drops late rows follows a join whose only time range on an
+  input subtracts the other input's time fails too, as described above for an input whose state
+  is never evicted. To run such a query, add a time range such as
+  `leftTime > rightTime - INTERVAL 5 SECONDS`, or a watermark in the join keys. An inner or left
+  semi join with only such conditions keeps every row in its state. Queries restarted from
+  checkpoints written by earlier Spark versions keep their previous behavior.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

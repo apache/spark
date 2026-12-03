@@ -560,6 +560,9 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         "the nullable side and an appropriate range condition"))
 
     // A range condition bounds state only if it can be rearranged to `attribute > watermark + c`.
+    // The check at query start runs before the confs of a checkpoint are restored, so it takes
+    // every conjunct, as earlier versions do. The check at the first batch takes only the
+    // conjuncts that the restored confs take.
     assertSupportedInStreamingPlan(
       s"$joinType join with stream-stream relations and an extra constant-only bound",
       leftRelation.join(rightRelation, joinType = joinType,
@@ -571,16 +574,27 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     ).foreach { case (name, condition) =>
       val plan =
         leftRelation.join(rightRelation, joinType = joinType, condition = Some(condition))
-      // A left semi join keeps the earlier acceptance, although such a bound evicts nothing.
-      if (joinType == LeftSemi) {
-        assertSupportedInStreamingPlan(
-          s"$joinType join with stream-stream relations and $name", plan, OutputMode.Append())
-      } else {
-        assertNotSupportedInStreamingPlan(
-          s"$joinType join with stream-stream relations and $name", plan, OutputMode.Append(),
-          Seq("is not supported without a watermark in the join keys, or a watermark on " +
-            "the nullable side and an appropriate range condition"))
+      assertSupportedInStreamingPlan(
+        s"$joinType join with stream-stream relations and $name", plan, OutputMode.Append())
+      test(s"outer join cutoffs: $joinType join with stream-stream relations and $name") {
+        val check = () => UnsupportedOperationChecker.checkStreamStreamOuterJoinCutoffs(plan)
+        // A left semi join emits no unmatched rows, so such a bound only keeps its state.
+        if (joinType == LeftSemi) {
+          check()
+        } else {
+          val e = intercept[AnalysisException](check())
+          assert(e.getMessage.contains("only through conjuncts whose bound does not rise"))
+          assert(e.getMessage.contains("so it would never output its unmatched rows"))
+        }
+        withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS.key -> "true") {
+          check()
+        }
       }
+    }
+    test(s"outer join cutoffs: $joinType join with stream-stream relations and a rising bound") {
+      UnsupportedOperationChecker.checkStreamStreamOuterJoinCutoffs(
+        leftRelation.join(rightRelation, joinType = joinType,
+          condition = Some(attribute > timeWithWatermark + 10 && attribute > 10)))
     }
   }
 
@@ -1158,6 +1172,32 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
           "the state of the left input of a stream-stream join has no cutoff"))
         assert(e.getMessage.contains("Add a watermark in the join keys or a range condition"))
       } else {
+        check()
+      }
+    }
+  }
+
+  // A conjunct in which the other input's watermark has a negative sign bounds no row that the
+  // left input keeps, so it gives no cutoff for the join's output watermark. A constant-only one
+  // bounds every row that the left input emits through a match.
+  Seq(
+    ("a negative watermark term", leftTime.cast(LongType) + rightTime.cast(LongType) > 100, true),
+    ("a constant-only bound", leftTime.cast(LongType) > 10, false)
+  ).foreach { case (name, bound, rejected) =>
+    test(s"join output watermark: inner join bounded only by $name before deduplication") {
+      val join = joinOf(Seq(leftKey, leftTime), Seq(rightKey, rightTime),
+        leftKey === rightKey && bound)
+      val check = () => UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+        DeduplicateWithinWatermark(Seq(leftKey), join.select(leftKey, leftTime)))
+      if (rejected) {
+        val e = intercept[AnalysisException](check())
+        assert(e.getMessage.contains(
+          "the state of the left input of a stream-stream join has no cutoff"))
+      } else {
+        check()
+      }
+      // A checkpoint that keeps the rule of earlier versions takes every conjunct.
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS.key -> "true") {
         check()
       }
     }
