@@ -405,7 +405,8 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       case (wholeStage, factoryMode) =>
         withSQLConf(
           SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
-          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode) {
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode,
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
           val df = spark.range(0, 20, 1, 1)
           val draws = df.selectExpr("id", "CAST(rand(0) * 2 AS INT)").collect()
           checkAnswer(
@@ -434,6 +435,17 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         "SELECT v FROM t WHERE p = 1 AND nullifzero(CAST(rand(0) * 2 AS INT)) IS NOT NULL")
       val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
       assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
+    }
+  }
+
+  test("SPARK-62540: nullifzero reads a nondeterministic scalar subquery once") {
+    // The two copies of the subquery get different expression IDs in analysis. Inlined as its
+    // expression, the subquery is evaluated on every row, where two reads fall out of step.
+    withSQLConf(SQLConf.OPTIMIZE_ONE_ROW_RELATION_SUBQUERY.key -> "true") {
+      checkAnswer(
+        sql("SELECT count(*) FROM (SELECT nullifzero((SELECT CAST(rand(0) * 2 AS INT))) AS v " +
+          "FROM range(0, 1000, 1, 1)) WHERE v = 0"),
+        Row(0))
     }
   }
 

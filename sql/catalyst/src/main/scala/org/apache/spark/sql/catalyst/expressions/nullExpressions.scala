@@ -322,10 +322,11 @@ private case class NullIfZeroResult(predicate: Expression, value: Expression)
     }
     val input = withoutHolders(value)
     val isZero = withoutHolders(predicate).transformDown {
-      case e if e == input => NullIfZeroInput(value.dataType)
+      case e if e.canonicalized == input.canonicalized => NullIfZeroInput(value.dataType)
     }
-    // Analysis treats both copies of the input alike, so the comparison holds an equal one. Should
-    // it not, the comparison still reads the input, and the plain `If` is kept.
+    // The copies of the input can differ in expression IDs, as the two copies of a subquery do,
+    // so they are matched by their canonical form. Should none match, the comparison still reads
+    // the input, and the plain `If` is kept.
     if (isZero.deterministic && isZero.references.isEmpty) {
       NullIfZeroOnce(value, isZero)
     } else {
