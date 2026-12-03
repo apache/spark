@@ -433,4 +433,26 @@ abstract class MetricViewSuite extends QueryTest {
       checkAnswer(unionDf.distinct(), df)
     }
   }
+
+  test("SPARK-62595: measure() fails analysis unless it reads a measure of a metric view") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count) FROM $testTableName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure(count)\""),
+        queryContext = Array(ExpectedContext(fragment = "measure(count)", start = 7, stop = 20)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count_sum + 1) FROM $testMetricViewName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure((count_sum + 1))\""),
+        queryContext = Array(
+          ExpectedContext(fragment = "measure(count_sum + 1)", start = 7, stop = 28)))
+    }
+  }
 }
