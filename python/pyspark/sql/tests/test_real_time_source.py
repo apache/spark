@@ -45,10 +45,10 @@ class RealTimeSourceTests(unittest.TestCase):
             self.closed = False
 
         def planInputPartitions(self, start):
-            return [(InputPartition(start), start)]
+            return [InputPartition(start)]
 
-        def open(self, partition, start):
-            self.start = start
+        def open(self, partition):
+            self.start = partition.value
             self.partition = partition
 
         def poll(self, timeout):
@@ -58,9 +58,39 @@ class RealTimeSourceTests(unittest.TestCase):
         def close(self):
             self.closed = True
 
+    def test_public_api_matches_approved_signatures_and_defaults(self):
+        import inspect
+
+        self.assertEqual(SupportsRealTimeMode.__abstractmethods__, {"planInputPartitions", "poll"})
+        for method, parameters in (
+            ("planInputPartitions", ["self", "start"]),
+            ("open", ["self", "partition"]),
+            ("poll", ["self", "timeout"]),
+            ("close", ["self"]),
+            ("mergeOffsets", ["self", "offsets"]),
+        ):
+            self.assertEqual(
+                list(inspect.signature(getattr(SupportsRealTimeMode, method)).parameters),
+                parameters,
+            )
+        reader = self.Reader([])
+        self.assertIsNone(SupportsRealTimeMode.open(reader, InputPartition("opaque")))
+        self.assertIsNone(SupportsRealTimeMode.close(reader))
+
+    def test_default_merge_contains_only_completed_reports_including_null(self):
+        reader = self.Reader([])
+        self.assertEqual(reader.mergeOffsets([]), {})
+        self.assertEqual(reader.mergeOffsets([{"partition": 1, "offset": None}]), {"1": None})
+        self.assertEqual(
+            reader.mergeOffsets([{"partition": 0, "offset": {"cursor": "opaque"}}]),
+            {"0": {"cursor": "opaque"}},
+        )
+        # The documented default omits unread partitions rather than inferring their starts.
+        self.assertNotIn("1", reader.mergeOffsets([{"partition": 0, "offset": 18}]))
+
     def test_zero_delay_admits_one_complete_poll(self):
         reader = self.Reader([(iter([(1,), (2,), (3,)]), 3)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
         rows = list(helper.pollBatch(1000, lambda: 0))
         offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,), (3,)])
@@ -69,17 +99,17 @@ class RealTimeSourceTests(unittest.TestCase):
         helper.close()
         self.assertTrue(reader.closed)
 
-    def test_unconsumed_response_preserves_start(self):
+    def test_unconsumed_response_has_no_completed_offset(self):
         reader = self.Reader([])
-        helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+        helper = _RealTimePartitionReader(reader, InputPartition(17))
         rows = helper.pollBatch(100, lambda: self.fail())
         rows.close()
         self.assertEqual(reader.calls, [])
-        self.assertEqual(helper.offset, 17)
+        self.assertIsNone(helper.offset)
 
     def test_coalescing_window_starts_before_lazy_iteration(self):
         reader = self.Reader([(iter([(1,)]), 1)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
         # Delaying conversion must consume the original response's coalescing window.
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic",
@@ -92,7 +122,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
     def test_deadline_checked_before_each_additional_poll(self):
         reader = self.Reader([(iter([(1,)]), 1)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
         # A deterministic clock makes the first admitted poll exceed the admission budget.
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.020]
@@ -105,7 +135,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
     def test_completed_null_replaces_start_and_empty_poll_is_valid(self):
         reader = self.Reader([(iter([]), None)])
-        helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(17), 0)
         rows = list(helper.pollBatch(100, lambda: 0))
         offset = helper.offset
         self.assertEqual(list(rows), [])
@@ -114,7 +144,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
     def test_submillisecond_delay_is_preserved(self):
         reader = self.Reader([(iter([(1,)]), 1)])
-        helper = _RealTimePartitionReader(reader, InputPartition(None), None, 500000)
+        helper = _RealTimePartitionReader(reader, InputPartition(None), 500000)
         self.assertEqual(helper.batch_delay_seconds, 0.0005)
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.001]
@@ -127,14 +157,14 @@ class RealTimeSourceTests(unittest.TestCase):
         for result in [iter([]), ([], 1), (iter([]), 1, 2)]:
             with self.subTest(result=result):
                 reader = self.Reader([result])
-                helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
                 with self.assertRaises(TypeError):
                     list(helper.pollBatch(100, lambda: 0))
 
     def test_poll_response_finishes_arrow_before_success_status(self):
         position = {"id": "A", "position": None}
         reader = self.Reader([(iter([(1,), (2,)]), position)])
-        helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(17), 0)
         request = io.BytesIO()
         write_long(1000, request)
         request.seek(0)
@@ -158,7 +188,7 @@ class RealTimeSourceTests(unittest.TestCase):
         for position in (1, None):
             with self.subTest(position=position):
                 reader = self.Reader([(iter([(1,)]), position), (iter([(2,)]), 2)])
-                helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+                helper = _RealTimePartitionReader(reader, InputPartition(17))
                 permissions = []
 
                 def authorize():
@@ -178,7 +208,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
     def test_additional_poll_requires_one_grant_and_can_complete_with_none(self):
         reader = self.Reader([(iter([(1,)]), 1), (iter([(2,)]), None)])
-        helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+        helper = _RealTimePartitionReader(reader, InputPartition(17))
         permissions = []
 
         def authorize():
@@ -196,7 +226,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
     def test_positive_grant_delayed_past_local_window_still_admits_one_poll(self):
         reader = self.Reader([(iter([(1,)]), 1), (iter([(2,)]), 2)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
         permissions = []
 
         def authorize():
@@ -218,7 +248,7 @@ class RealTimeSourceTests(unittest.TestCase):
         for delay, last_time in [(0, 0.0), (10_000_000, 0.01)]:
             with self.subTest(delay=delay):
                 reader = self.Reader([(iter([(1,)]), 1)])
-                helper = _RealTimePartitionReader(reader, InputPartition(0), 0, delay)
+                helper = _RealTimePartitionReader(reader, InputPartition(0), delay)
                 permissions = []
 
                 def authorize():
@@ -237,7 +267,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
     def test_permission_frame_and_success_footer_are_unambiguous(self):
         reader = self.Reader([(iter([(1,)]), 1)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
         request = io.BytesIO()
         write_long(2, request)
         write_long(0, request)
@@ -305,7 +335,7 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
             batch = next(ArrowStreamSerializer().load_stream(arrow_data))
             self.assertEqual(batch.to_pydict(), {"id": [1, 2, 3, 4]})
-            self.assertEqual(helper.offset, 0)
+            self.assertIsNone(helper.offset)
             yield (5,)
             yield (6,)
             yield (7,)
@@ -313,7 +343,7 @@ class RealTimeSourceTests(unittest.TestCase):
             yield (9,)
 
         reader = self.Reader([(iter([(1,)]), 1), (later_records(), None)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
         request = io.BytesIO()
         write_long(1000, request)
         write_long(1000, request)
@@ -367,7 +397,7 @@ class RealTimeSourceTests(unittest.TestCase):
                             (records(first_count, second_count, last=True), None),
                         ]
                     )
-                    helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+                    helper = _RealTimePartitionReader(reader, InputPartition(17))
                     request, response = io.BytesIO(), io.BytesIO()
                     write_long(1000, request)
                     write_long(1000, request)
@@ -467,7 +497,7 @@ class RealTimeSourceTests(unittest.TestCase):
                             (records(first_count, second_count, second_native, last=True), total),
                         ]
                     )
-                    helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 1_000_000_000)
+                    helper = _RealTimePartitionReader(reader, InputPartition(0), 1_000_000_000)
                     request = io.BytesIO()
                     for budget in (1000, 1000, 0):
                         write_long(budget, request)
@@ -525,7 +555,7 @@ class RealTimeSourceTests(unittest.TestCase):
                             (records(5, not first_native), first_count + 5),
                         ]
                     )
-                    helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+                    helper = _RealTimePartitionReader(reader, InputPartition(0))
                     request, response = io.BytesIO(), io.BytesIO()
                     for budget in (1000, 1000, 0):
                         write_long(budget, request)
@@ -566,7 +596,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     first = iter([(1,), (2,)])
                 bad = pa.record_batch([pa.array(["wrong type"])], names=["id"])
                 reader = self.Reader([(first, 2), (iter([bad]), 3)])
-                helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
                 request, response = io.BytesIO(), io.BytesIO()
                 for budget in (1000, 1000, 0):
                     write_long(budget, request)
@@ -585,7 +615,7 @@ class RealTimeSourceTests(unittest.TestCase):
                             response,
                         )
                 self.assertIn("schema", str(error.exception).lower())
-                self.assertEqual(helper.offset, 0)
+                self.assertIsNone(helper.offset)
                 response.seek(0)
                 self.assertEqual(read_int(response), worker.POLL_RESULT)
                 while response.tell() < len(response.getvalue()):
@@ -609,7 +639,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
                 offset = float("nan") if failure == "offset" else 2
                 reader = self.Reader([(records(), offset)])
-                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 0)
                 response = io.BytesIO()
                 request = io.BytesIO()
                 write_long(1000, request)
@@ -623,7 +653,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     self.assertEqual(read_int(response), worker.POLL_DATA)
                     response.read(read_int(response))
                 if failure != "offset":
-                    self.assertEqual(helper.offset, 17)
+                    self.assertIsNone(helper.offset)
                 helper.close()
                 self.assertTrue(reader.closed)
 
@@ -634,7 +664,7 @@ class RealTimeSourceTests(unittest.TestCase):
         ]:
             with self.subTest(rows=rows):
                 reader = self.Reader([(iter(rows), position)])
-                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 0)
                 response = io.BytesIO()
                 request = io.BytesIO()
                 write_long(1000, request)
@@ -675,7 +705,7 @@ class RealTimeSourceTests(unittest.TestCase):
                         yield ()
 
                 reader = self.Reader([(records(), None)])
-                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 0)
                 request = io.BytesIO()
                 write_long(1000, request)
                 request.seek(0)
@@ -699,7 +729,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
         native = pa.RecordBatch.from_arrays([pa.nulls(7)], names=["unused"]).select([])
         reader = self.Reader([(iter([(), (), (), native, (), (), ()]), 13)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
         request = io.BytesIO()
         write_long(1000, request)
         request.seek(0)
@@ -738,7 +768,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 first = [batch(count) for count in first_sizes]
                 second = batch(4)
                 reader = self.Reader([(iter(first), 1), (iter([second]), 2)])
-                helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 1_000_000_000)
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 1_000_000_000)
                 grants = []
 
                 def authorize():
@@ -768,7 +798,7 @@ class RealTimeSourceTests(unittest.TestCase):
         for batches in [[empty], [empty, data, empty]]:
             with self.subTest(sizes=[batch.num_rows for batch in batches]):
                 reader = self.Reader([(iter(batches), None)])
-                helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
+                helper = _RealTimePartitionReader(reader, InputPartition(17), 0)
                 request, response = io.BytesIO(), io.BytesIO()
                 write_long(1000, request)
                 request.seek(0)
@@ -800,15 +830,13 @@ class RealTimeSourceTests(unittest.TestCase):
             write_with_length(b'{"A":17,"B":29}', request)
         return request
 
-    def test_driver_pairs_opaque_starts_and_merges_reordered_mixed_progress(self):
+    def test_driver_transports_partition_embedded_starts_and_merges_opaque_offsets(self):
         class Reader(DataSourceStreamReader, SupportsRealTimeMode):
             def read(self, partition):
                 raise AssertionError("The driver must not read records")
 
             def planInputPartitions(self, start):
-                return [
-                    (InputPartition(key), {"id": key, "position": start[key]}) for key in ("B", "A")
-                ]
+                return [InputPartition({"id": key, "position": start[key]}) for key in ("B", "A")]
 
             def poll(self, timeout):
                 raise AssertionError("The driver must not poll")
@@ -844,21 +872,20 @@ class RealTimeSourceTests(unittest.TestCase):
         response.seek(0)
         self.assertEqual([read_int(response), read_int(response), read_int(response)], [0, 0, 2])
         for key, position in [("B", 29), ("A", 17)]:
-            self.assertEqual(pickleSer._read_with_length(response).value, key)
             self.assertEqual(
-                json.loads(response.read(read_int(response))), {"id": key, "position": position}
+                pickleSer._read_with_length(response).value, {"id": key, "position": position}
             )
         self.assertEqual(json.loads(response.read(read_int(response))), {"B": None, "A": 17})
         self.assertEqual(read_int(response), 0)
         self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
 
-    def test_driver_rejects_malformed_planning_pairs_before_partition_transport(self):
+    def test_driver_rejects_unapproved_planning_pairs_before_partition_transport(self):
         class Reader(DataSourceStreamReader, SupportsRealTimeMode):
             def read(self, partition):
                 raise AssertionError("The driver must not read records")
 
             def planInputPartitions(self, start):
-                return [InputPartition(17)]
+                return [(InputPartition(17), 17)]
 
             def poll(self, timeout):
                 raise AssertionError("The driver must not poll")
@@ -886,7 +913,7 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
         message = response.read(read_int(response)).decode()
         self.assertIn("DATA_SOURCE_TYPE_MISMATCH", message)
-        self.assertIn("InputPartition, start", message)
+        self.assertIn("an InputPartition", message)
 
     def test_invalid_global_initial_and_merged_offsets_fail_before_success(self):
         from pyspark.core.files import SparkFiles

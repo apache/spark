@@ -49,9 +49,9 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     |    def read(self, partition):
     |        raise AssertionError("Use poll")
     |    def planInputPartitions(self, start):
-    |        return [(InputPartition(start["0"]), start["0"])]
-    |    def open(self, partition, start):
-    |        assert partition.value == start
+    |        return [InputPartition(start["0"])]
+    |    def open(self, partition):
+    |        start = partition.value
     |        self.calls = 0
     |    def poll(self, timeout):
     |        self.calls += 1
@@ -107,11 +107,11 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
       val factory = new PythonRealTimePartitionReaderFactory(
         function, schema, if (mode == "block_after_grant") 2 else 1,
         if (mode == "block_after_grant") 1000000000L else 0L, function.envVars.asScala.toMap)
-      (factory, PythonRealTimeInputPartition(0, pair._1, pair._2))
+      (factory, PythonRealTimeInputPartition(0, pair))
     } finally driver.stop()
   }
 
-  test("serialization failure preserves planned progress and its Python traceback") {
+  test("serialization failure reports no completed offset and preserves its Python traceback") {
     val (factory, partition) = input("bad")
     val result = spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
       val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
@@ -122,10 +122,10 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
         } catch {
           case error: Exception => error.getMessage
         }
-        (reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json, error)
+        (reader.completedOffset, error)
       } finally reader.close()
     }.collect().head
-    assert(result._1 == """{"partition":0,"offset":17}""")
+    assert(result._1.isEmpty)
     assert(result._2.contains("Traceback"))
     assert(result._2.contains("wrong type"))
   }
@@ -153,11 +153,11 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
           case error: SparkException => error
         }
         assert(finalization eq first)
-        (reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
+        (reader.completedOffset,
           first.getMessage)
       } finally reader.close()
     }.collect().head
-    assert(result._1 == """{"partition":0,"offset":17}""")
+    assert(result._1.isEmpty)
     assert(result._2.contains("wrong type"))
     assert(!result._2.contains("EOF"))
   }

@@ -208,8 +208,8 @@ private[sql] trait PythonMicroBatchStreamWithRealTimeMode extends SupportsRealTi
     plannedStart = start
     val partitions: Array[InputPartition] =
       runner.planRealTimePartitions(start.json()).zipWithIndex.map {
-        case ((partition, position), index) =>
-          PythonRealTimeInputPartition(index, partition, position)
+        case (partition, index) =>
+          PythonRealTimeInputPartition(index, partition)
       }
     restoredRealTimeOffset = None
     partitions

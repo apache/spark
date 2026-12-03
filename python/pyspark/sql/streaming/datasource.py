@@ -142,27 +142,27 @@ class SupportsRealTimeMode(ABC):
     If a successful operator finishes reading early, Spark consumes the remaining records from
     the current finite response and records its completed offset. It denies additional polls.
     Completing the admitted finite poll can extend task completion past the trigger deadline.
-    A partition that was never read keeps its planned starting position. Failed or canceled
-    attempts can replay records from their last committed offset. If worker termination interrupts
-    an open response, the connector's ``close()`` callback may be skipped.
+    If no partition completes a poll, the stream keeps its starting offset. Partial reports
+    contain only completed poll positions; the default merger omits unreported partitions.
+    Failed or canceled attempts can replay records from their last committed offset. If worker
+    termination interrupts an open response, the connector's ``close()`` callback may be skipped.
     """
 
     @abstractmethod
-    def planInputPartitions(self, start: dict) -> Sequence[Tuple["InputPartition", Any]]:
+    def planInputPartitions(self, start: dict) -> Sequence["InputPartition"]:
         """
         Plan input partitions for the trigger interval.
 
         ``start`` is the stream offset at the beginning of the interval. Use it to set the
-        starting position paired with each input partition. The position must be JSON-compatible.
-        Each ordinal identifies a partition in this plan only.
+        starting position in each ``InputPartition``.
 
         Note: Invoked on the driver once per trigger interval.
         """
         ...
 
-    def open(self, partition: "InputPartition", start: Any) -> None:
+    def open(self, partition: "InputPartition") -> None:
         """
-        Prepare the reader to poll the input partition from its paired starting position.
+        Prepare the reader to poll the input partition.
 
         Note: Invoked on an executor once before polling starts.
         """
@@ -171,7 +171,7 @@ class SupportsRealTimeMode(ABC):
     @abstractmethod
     def poll(self, timeout: float) -> Tuple[Iterator[Tuple], Any]:
         """
-        Return records available within the timeout and their source-defined resume position.
+        Return records available within the timeout and their next unread offset.
 
         The iterator must be finite and may be empty. The offset is a source-defined resume
         position corresponding to consumption of the entire batch. For a source without offsets,
@@ -202,12 +202,11 @@ class SupportsRealTimeMode(ABC):
 
     def mergeOffsets(self, offsets: Sequence[dict]) -> dict:
         """
-        Combine the effective positions of all planned partitions into one stream offset.
+        Combine the offsets returned by partition tasks into one stream offset.
 
-        Entries contain ``partition`` as the current plan ordinal and ``offset`` as the
-        completed poll position, or planned start when no poll completed. A completed
-        ``None`` replaces the start. Override this default for source partition reordering
-        or changes in partition count, using durable source identities in the tokens.
+        Entries contain ``partition`` as the task partition index and ``offset`` as the
+        completed poll position, including ``None``. Partitions with no completed poll
+        have no entry. The default result contains only reported partitions.
 
         Note: Invoked on the driver at the end of each trigger interval.
         """

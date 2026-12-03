@@ -56,7 +56,7 @@ private[sql] trait SupportsRealTimeBatchRead extends PartitionReader[InternalRow
   def readNext(deadlineMs: Long): Boolean
   def hasPendingRecords: Boolean
   def stopPolling(): Unit
-  def completedOffset: PartitionOffset
+  def completedOffset: Option[PartitionOffset]
 }
 
 private[sql] class RealTimeBatchReaderWrap(
@@ -83,7 +83,9 @@ private[sql] class RealTimeBatchReaderWrap(
         reader.readNext(0L)
       }
       if (!context.isInterrupted() && !context.isFailed()) {
-        offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, reader.completedOffset))
+        reader.completedOffset.foreach { offset =>
+          offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, offset))
+        }
         finished = true
       }
     }
@@ -245,14 +247,12 @@ case class RealTimeStreamScanExec(
 }
 
 object RealTimeStreamScanExec {
-  private[sql] def completeBatchReports(
-      starts: Seq[PartitionOffset],
-      reports: Seq[PartitionOffsetWithIndex]): Seq[PartitionOffsetWithIndex] = {
-    val byIndex = reports.map(report => report.index -> report.partitionOffset).toMap
-    require(byIndex.size == reports.size && byIndex.keys.forall(i => i >= 0 && i < starts.size),
+  private[sql] def validateBatchReports(
+      plannedCount: Int,
+      reports: Seq[PartitionOffsetWithIndex]): Unit = {
+    val indices = reports.map(_.index)
+    require(indices.distinct.size == indices.size &&
+      indices.forall(i => i >= 0 && i < plannedCount),
       "Python real-time source received duplicate or out-of-range partition reports")
-    starts.indices.map { index =>
-      PartitionOffsetWithIndex(index, byIndex.getOrElse(index, starts(index)))
-    }
   }
 }

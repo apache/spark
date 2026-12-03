@@ -45,7 +45,7 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, RealTimeStreamScanExec, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation, StreamWriterCommitProgress, WriteToDataSourceV2Exec}
-import org.apache.spark.sql.execution.datasources.v2.python.{PythonMicroBatchStreamWithRealTimeMode, PythonRealTimeInputPartition, PythonStreamingSourcePartitionOffset}
+import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStreamWithRealTimeMode
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, Offset, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, Sink, Source, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CheckpointVersionManager, CommitLog, CommitLogType, CommitMetadataV3, OffsetLogType, OffsetSeqBase, OffsetSeqLog, OffsetSeqMetadata, OffsetSeqMetadataBase, OffsetSeqMetadataV2, SinkMetadataInfo}
@@ -1765,16 +1765,10 @@ class MicroBatchExecution(
       val lowLatencyExec = e.asInstanceOf[RealTimeStreamScanExec]
       val accus: Seq[PartitionOffsetWithIndex] =
         lowLatencyExec.endOffsetsAccumulator.value.asScala.toSeq
-      val reports = if (e.stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]) {
-        val starts = lowLatencyExec.inputPartitions.map { partition =>
-          val input = partition.asInstanceOf[PythonRealTimeInputPartition]
-          PythonStreamingSourcePartitionOffset(
-            s"""{"partition":${input.index},"offset":${input.startOffset}}""")
-        }
-        if (accus.isEmpty) Seq.empty
-        else RealTimeStreamScanExec.completeBatchReports(starts, accus)
-      } else accus
-      val sortedPartitionOffsets = reports.sortBy(_.index).map(_.partitionOffset).toArray
+      if (e.stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]) {
+        RealTimeStreamScanExec.validateBatchReports(lowLatencyExec.inputPartitions.size, accus)
+      }
+      val sortedPartitionOffsets = accus.sortBy(_.index).map(_.partitionOffset).toArray
       val source = e.stream
       val endOffset = source
         .asInstanceOf[SupportsRealTimeMode]

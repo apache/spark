@@ -104,9 +104,9 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     |    def planInputPartitions(self, start):
     |        if start["0"] >= int(self.options.get("end", "3")):
     |            return []
-    |        return [(InputPartition(start["0"]), start["0"])]
-    |    def open(self, partition, start):
-    |        assert partition.value == start
+    |        return [InputPartition(start["0"])]
+    |    def open(self, partition):
+    |        start = partition.value
     |        self.start = start
     |        self.polled = False
     |        self.idle = self.options.get("idle", "false") == "true"
@@ -397,7 +397,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
   Seq("initialize", "records", "footer", "close", "close-body").foreach { failureMode =>
     test(s"caught source failures still fail the task and preserve the checkpoint - $failureMode") {
       val script = if (failureMode == "initialize") {
-        sourceScript.replace("assert partition.value == start",
+        sourceScript.replace("start = partition.value",
           "raise RuntimeError('source initialization failed')")
       } else if (failureMode.startsWith("close")) {
         sourceScript.replace(s"class $sourceName(DataSource):", s"""
@@ -547,7 +547,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           LowLatencyClock.setClock(clock)
           val reader = new PythonRealTimePartitionReaderFactory(
             function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
-            .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+            .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {
             val rows = Vector.newBuilder[Int]
@@ -559,7 +559,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             }
             while (reader.readNext(2000L)) rows += reader.get().getInt(0)
             (rows.result(),
-              reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
+              reader.completedOffset.get.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
               samples.get())
           } finally {
             try reader.close() finally LowLatencyClock.setClock(previous)
@@ -614,14 +614,14 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val previous = LowLatencyClock.getClock
           val reader = new PythonRealTimePartitionReaderFactory(
             function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
-            .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+            .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           LowLatencyClock.setClock(clock)
           try {
             val rows = Vector.newBuilder[Int]
             while (reader.readNext(2000L)) rows += reader.get().getInt(0)
             (rows.result(),
-              reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
+              reader.completedOffset.get.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
               samples.get())
           } finally {
             try reader.close() finally LowLatencyClock.setClock(previous)
@@ -654,7 +654,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
         val reader = new PythonRealTimePartitionReaderFactory(
           function, schema, 1, 1000000000L, function.envVars.asScala.toMap)
-          .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+          .createReader(PythonRealTimeInputPartition(0, input))
           .asInstanceOf[SupportsRealTimeBatchRead]
         val wrapper = new RealTimeBatchReaderWrap(
           reader, LowLatencyClock.getTimeMillis() + 60000L, reports)
@@ -707,11 +707,12 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
           val reader = new PythonRealTimePartitionReaderFactory(
             function, schema, if (mode == "empty") 2 else 1, 0L, function.envVars.asScala.toMap)
-            .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+            .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
-          def position: String = reader.completedOffset
-            .asInstanceOf[PythonStreamingSourcePartitionOffset].json
+          def position: Option[String] = reader.completedOffset.map(
+            _.asInstanceOf[PythonStreamingSourcePartitionOffset].json)
           val start = position
+          assert(start.isEmpty)
           try {
             val deadline = LowLatencyClock.getTimeMillis() + 10000L
             if (mode == "native-empty" || mode == "native-empty-offset") {
@@ -720,7 +721,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                 assert(position == start)
               } else {
                 assert(!reader.readNext(deadline))
-                assert(position == """{"partition":0,"offset":3}""")
+                assert(position.contains("""{"partition":0,"offset":3}"""))
               }
               0
             } else {
@@ -753,7 +754,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                     assert(position == start)
                   } else {
                     assert(!reader.readNext(deadline))
-                    assert(position == """{"partition":0,"offset":3}""")
+                    assert(position.contains("""{"partition":0,"offset":3}"""))
                   }
                   3
                 }
@@ -1431,7 +1432,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           Thread.currentThread().interrupt()
           val pairs = runner.planRealTimePartitions("""{"0":0}""")
           restored.set(Thread.currentThread().isInterrupted)
-          assert(pairs.length == 1 && pairs.head._2 == "0")
+          assert(pairs.length == 1)
           Thread.interrupted()
           assert(parse(runner.mergeOffsets(Array("""{"partition":0,"offset":3}"""))) ==
             parse("""{"0":3}"""))
@@ -1498,7 +1499,134 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  test("planned starts and completed None remain distinct through worker transport") {
+  test("approved API preserves opaque and null offsets across checkpoint restart") {
+    registerSource(s"""
+      |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+      |from pyspark.sql.streaming.datasource import SupportsRealTimeMode
+      |
+      |class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+      |    def __init__(self, options):
+      |        self.end = int(options["end"])
+      |    def initialOffset(self):
+      |        return {"shards": {"a": {"cursor": 17}, "b": None}}
+      |    def read(self, partition):
+      |        raise AssertionError("Use poll")
+      |    def planInputPartitions(self, start):
+      |        if start["shards"]["a"]["cursor"] >= self.end:
+      |            return []
+      |        return [InputPartition({"id": key, "position": start["shards"][key]})
+      |                for key in ("b", "a")]
+      |    def open(self, partition):
+      |        self.id = partition.value["id"]
+      |        self.position = partition.value["position"]
+      |        self.polled = False
+      |    def poll(self, timeout):
+      |        if self.polled:
+      |            return iter([]), {"id": self.id, "position": self.position}
+      |        self.polled = True
+      |        value = -1 if self.position is None else self.position["cursor"] + 1
+      |        if self.position is not None:
+      |            self.position = {"cursor": value}
+      |        return iter([(value,)]), {"id": self.id, "position": self.position}
+      |    def mergeOffsets(self, offsets):
+      |        return {"shards": {entry["offset"]["id"]: entry["offset"]["position"]
+      |                           for entry in offsets}}
+      |
+      |class $sourceName(DataSource):
+      |    def schema(self):
+      |        return "id INT"
+      |    def streamReader(self, schema):
+      |        return Reader(self.options)
+      |""".stripMargin)
+    withSQLConf(
+      SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+      SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+      SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key -> "false") {
+      withTempDir { directory =>
+        val previousClock = LowLatencyClock.getClock
+        val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
+        try {
+          Seq(18, 19).foreach { end =>
+            val clock = new ManualClock(0L)
+            LowLatencyClock.setClock(clock)
+            PythonRealTimeSinkGate.firstRow = new CountDownLatch(2)
+            PythonRealTimeSinkGate.release = new CountDownLatch(1)
+            val query = spark.readStream.format(sourceName).option("end", end).load()
+              .writeStream.outputMode("update").option("checkpointLocation", directory.toString)
+              .option("mode", "atLeastOnce").foreach(new ForeachWriter[Row] {
+                override def open(partitionId: Long, epochId: Long): Boolean = true
+                override def process(row: Row): Unit = {
+                  seen.add(row.getInt(0))
+                  PythonRealTimeSinkGate.firstRow.countDown()
+                  require(PythonRealTimeSinkGate.release.await(90, TimeUnit.SECONDS))
+                }
+                override def close(errorOrNull: Throwable): Unit = {}
+              }).trigger(RealTimeTrigger("1 second")).start()
+            try {
+              assert(PythonRealTimeSinkGate.firstRow.await(60, TimeUnit.SECONDS),
+                query.exception.toString)
+              clock.setTime(2000L)
+              PythonRealTimeSinkGate.release.countDown()
+              eventually(timeout(45.seconds)) {
+                assert(query.exception.isEmpty, query.exception.toString)
+                val expected = if (end == 18) Vector(-1, 18) else Vector(-1, -1, 18, 19)
+                assert(seen.value.asScala.map(_.intValue()).toVector.sorted == expected.sorted)
+                assert(query.lastProgress != null)
+                assert(parse(query.lastProgress.sources.head.endOffset) ==
+                  parse(s"""{"shards":{"a":{"cursor":$end},"b":null}}"""))
+              }
+            } finally {
+              PythonRealTimeSinkGate.release.countDown()
+              query.stop()
+            }
+          }
+        } finally {
+          LowLatencyClock.setClock(previousClock)
+        }
+      }
+    }
+  }
+
+  test("approved default merge omits an unread peer and replans only reported positions") {
+    val source = registerSource(sourceScript.replace(
+      "return [InputPartition(start[\"0\"])]",
+      "return [InputPartition(value) for value in start.values()]"))
+    val ds = new PythonDataSourceV2
+    ds.setShortName(sourceName)
+    val schema = StructType.fromDDL("id INT")
+    val options = new CaseInsensitiveStringMap(Map("end" -> "100").asJava)
+    val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+      ds, sourceName, schema, options)
+    try {
+      driver.init()
+      driver.prepareForRealTimeMode()
+      val plan = driver.planRealTimePartitions("""{"0":17,"1":29}""")
+      assert(plan.length == 2)
+      val function = source.createPythonFunction(
+        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
+      // Only one planned partition runs; the documented merger receives its completed position.
+      val position = spark.sparkContext.parallelize(Seq(plan.head), 1).map { partition =>
+        val reader = new PythonRealTimePartitionReaderFactory(
+          function, schema, 1, 0L, function.envVars.asScala.toMap)
+          .createReader(PythonRealTimeInputPartition(0, partition))
+          .asInstanceOf[SupportsRealTimeBatchRead]
+        val previousClock = LowLatencyClock.getClock
+        LowLatencyClock.setClock(new ManualClock(0L))
+        try {
+          while (reader.readNext(1000L)) {}
+          assert(reader.completedOffset.nonEmpty)
+          reader.completedOffset.get.asInstanceOf[PythonStreamingSourcePartitionOffset].json
+        } finally {
+          try reader.close() finally LowLatencyClock.setClock(previousClock)
+        }
+      }.collect().head
+      val merged = driver.mergeOffsets(Array(position))
+      assert(parse(merged) == parse("""{"0":20}"""))
+      assert(driver.planRealTimePartitions(merged).length == 1)
+    } finally driver.stop()
+  }
+
+  test("missing completion and completed None remain distinct through worker transport") {
     val source = registerSource(sourceScript.replace(
       "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
       "return iter([]), None"))
@@ -1513,24 +1641,23 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         runner.init()
         runner.prepareForRealTimeMode()
         val pairs = runner.planRealTimePartitions("""{"0": 2}""")
-        assert(pairs.length == 1 && pairs.head._2 == "2")
+        assert(pairs.length == 1)
         val function = source.createPythonFunction(
           ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
         val positions = spark.sparkContext.parallelize(pairs.toSeq, 1).map { pair =>
           val reader = new PythonRealTimePartitionReaderFactory(
             function, schema, 1, 500000L, function.envVars.asScala.toMap)
-            .createReader(PythonRealTimeInputPartition(0, pair._1, pair._2))
+            .createReader(PythonRealTimeInputPartition(0, pair))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {
             val start = reader.completedOffset
-              .asInstanceOf[PythonStreamingSourcePartitionOffset].json
             assert(!reader.readNext(LowLatencyClock.getTimeMillis() + 1000L))
-            val end = reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json
+            val end = reader.completedOffset.get
+              .asInstanceOf[PythonStreamingSourcePartitionOffset].json
             (start, end)
           } finally reader.close()
         }.collect()
-        assert(positions.head == ("""{"partition":0,"offset":2}""",
-          """{"partition":0,"offset":null}"""))
+        assert(positions.head == (None, """{"partition":0,"offset":null}"""))
         assert(runner.mergeOffsets(Array(positions.head._2,
           """{"partition":1,"offset":17}""")) == """{"0": null, "1": 17}""")
         runner.planRealTimePartitions("""{"0": 3}""")

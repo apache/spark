@@ -309,15 +309,14 @@ class PythonStreamingSourceRunner(
     realTimeMode = true
   }
 
-  def planRealTimePartitions(start: String): Array[(Array[Byte], String)] = withRealTimeExchange() {
+  def planRealTimePartitions(start: String): Array[Array[Byte]] = withRealTimeExchange() {
     dataOut.writeInt(PLAN_REAL_TIME_PARTITIONS_FUNC_ID)
     PythonWorkerUtils.writeUTF(start, dataOut)
     dataOut.flush()
     val count = readStatus(dataIn, "plan real-time partitions")
     require(count >= 0)
     Array.fill(count) {
-      val partition = PythonWorkerUtils.readBytes(dataIn)
-      (partition, PythonWorkerUtils.readUTF(dataIn))
+      PythonWorkerUtils.readBytes(dataIn)
     }
   }
 

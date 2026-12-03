@@ -28,8 +28,7 @@ import org.apache.spark.util.TaskCompletionListener
 
 private[sql] case class PythonRealTimeInputPartition(
     index: Int,
-    pickledPartition: Array[Byte],
-    startOffset: String) extends InputPartition
+    pickledPartition: Array[Byte]) extends InputPartition
 
 private[sql] class PythonRealTimePartitionReaderFactory(
     function: PythonFunction,
@@ -43,7 +42,7 @@ private[sql] class PythonRealTimePartitionReaderFactory(
       override val partitionIndex: Int = input.index
       private val runner = new PythonRealTimeSourceRunner(
         function, schema, maxRecords, input.pickledPartition, input.index, None,
-        workerEnvVars, input.startOffset, batchDelayNs)
+        workerEnvVars, batchDelayNs)
       private var row: InternalRow = _
       try {
         runner.init()
@@ -68,8 +67,8 @@ private[sql] class PythonRealTimePartitionReaderFactory(
       override def get(): InternalRow = row
       override def stopPolling(): Unit = runner.stopPolling()
       override def hasPendingRecords: Boolean = runner.hasPendingRecords
-      override def completedOffset: PartitionOffset =
-        PythonStreamingSourcePartitionOffset(runner.getOffset())
+      override def completedOffset: Option[PartitionOffset] =
+        runner.getOffset().map(PythonStreamingSourcePartitionOffset)
       override def close(): Unit = runner.stop()
     }
   }

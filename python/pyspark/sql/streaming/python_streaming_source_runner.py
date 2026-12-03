@@ -481,18 +481,9 @@ def main(infile: IO, outfile: IO) -> None:
                         start = json.loads(utf8_deserializer.loads(infile))
                         _encode_real_time_offset(start)
                         latest_offset = dict(start)
-                        pairs = reader.planInputPartitions(start)
+                        partitions = reader.planInputPartitions(start)
                         serialized = []
-                        for pair in pairs:
-                            if not isinstance(pair, tuple) or len(pair) != 2:
-                                raise PySparkTypeError(
-                                    errorClass="DATA_SOURCE_TYPE_MISMATCH",
-                                    messageParameters={
-                                        "expected": "an (InputPartition, start) tuple",
-                                        "actual": type(pair).__name__,
-                                    },
-                                )
-                            partition, position = pair
+                        for partition in partitions:
                             if not isinstance(partition, InputPartition):
                                 raise PySparkTypeError(
                                     errorClass="DATA_SOURCE_TYPE_MISMATCH",
@@ -501,16 +492,14 @@ def main(infile: IO, outfile: IO) -> None:
                                         "actual": type(partition).__name__,
                                     },
                                 )
-                            serialized.append((partition, json.dumps(position, allow_nan=False)))
+                            serialized.append(partition)
                         write_int(len(serialized), outfile)
-                        for partition, position in serialized:
+                        for partition in serialized:
                             pickleSer._write_with_length(partition, outfile)
-                            write_with_length(position.encode("utf-8"), outfile)
                     elif func_id == INITIALIZE_REAL_TIME_PARTITION_FUNC_ID:
                         partition = read_command(pickleSer, infile)
-                        start = json.loads(utf8_deserializer.loads(infile))
                         partition_reader = _RealTimePartitionReader(
-                            reader, partition, start, batch_delay_ns
+                            reader, partition, batch_delay_ns
                         )
                         write_int(0, outfile)
                     elif func_id == POLL_FUNC_ID:

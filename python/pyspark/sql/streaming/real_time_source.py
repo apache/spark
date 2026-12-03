@@ -31,12 +31,11 @@ class _RealTimePartitionReader:
         self,
         reader: "SupportsRealTimeMode",
         partition: "InputPartition",
-        start: Any,
         batch_delay_ns: int = 10_000_000,
     ) -> None:
         self.reader = reader
-        self.offset = start
-        self.reader.open(partition, start)
+        self.offset: Any = None
+        self.reader.open(partition)
         self.batch_delay_seconds = batch_delay_ns / 1_000_000_000.0
 
     def poll(self, timeout_ms: float) -> Tuple[Iterator[Tuple], Any]:

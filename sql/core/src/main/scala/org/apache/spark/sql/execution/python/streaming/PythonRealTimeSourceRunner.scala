@@ -53,7 +53,6 @@ class PythonRealTimeSourceRunner(
     partitionIndex: Int,
     jobArtifactUUID: Option[String],
     workerEnvVars: Map[String, String],
-    startOffset: String,
     batchDelayNs: Long) extends Logging {
 
   import PythonStreamingSourceRunner._
@@ -79,7 +78,7 @@ class PythonRealTimeSourceRunner(
   private var pollFailure: Option[Throwable] = None
   private var pollingStopped = false
   private var gracefulStopAllowed = true
-  private var currentOffset: String = startOffset
+  private var currentOffset: Option[String] = None
   private var responseInput: DataInputStream = _
   private val allocator = ArrowUtils.rootAllocator.newChildAllocator(
     "Python real-time source reader", 0, Long.MaxValue)
@@ -168,7 +167,6 @@ class PythonRealTimeSourceRunner(
 
     dataOut.writeInt(INITIALIZE_REAL_TIME_PARTITION_FUNC_ID)
     PythonWorkerUtils.writeBytes(pickledPartition, dataOut)
-    PythonWorkerUtils.writeUTF(startOffset, dataOut)
     dataOut.flush()
     require(readStatus(dataIn, "initialize real-time partition") == 0)
     initialized = true
@@ -221,8 +219,9 @@ class PythonRealTimeSourceRunner(
 
   def hasPendingRecords: Boolean = arrowRows.nonEmpty
 
-  def getOffset(): String =
-    s"""{"partition":$partitionIndex,"offset":$currentOffset}"""
+  def getOffset(): Option[String] = currentOffset.map { offset =>
+    s"""{"partition":$partitionIndex,"offset":$offset}"""
+  }
 
   private def startArrowResponse(): Unit = {
     try {
@@ -263,7 +262,7 @@ class PythonRealTimeSourceRunner(
   private def completePoll(): Unit = {
     try {
       require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
-      currentOffset = PythonRealTimePollCompletion.read(dataIn)
+      currentOffset = Some(PythonRealTimePollCompletion.read(dataIn))
       responseInput = null
     } catch {
       case error: Throwable =>
