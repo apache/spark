@@ -112,15 +112,15 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
   }
 
   /**
-   * Drive a union barrier the way a preparation would: the rules take one `UnionConfSnapshot` for
-   * the whole pipeline, so a test driving them by hand samples it where the rule it is standing in
-   * for runs, which is what the surrounding `withSQLConf` decides.
+   * Drive a union barrier the way a preparation would: the rules take one
+   * `PreparationConfSnapshot` for the whole pipeline, so a test driving them by hand samples it
+   * where the rule it is standing in for runs, which is what the surrounding `withSQLConf` decides.
    */
   private def stampUnionDecisions(plan: SparkPlan): SparkPlan =
-    new StampUnionDecisions(UnionConfSnapshot(SQLConf.get))(plan)
+    new StampUnionDecisions(PreparationConfSnapshot(SQLConf.get))(plan)
 
   private def snapshotUnionPreparationConf(plan: SparkPlan): SparkPlan =
-    new SnapshotUnionPreparationConf(UnionConfSnapshot(SQLConf.get))(plan)
+    new SnapshotPreparationConf(PreparationConfSnapshot(SQLConf.get))(plan)
 
   /**
    * Run `buildDf()` with union codegen on, then again with it off, and assert the two agree.
@@ -1187,7 +1187,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     // `EnsureRequirements` asks the union what it reports, and the barrier behind it freezes that
     // answer one rule later in classic preparation. `conf` is live, so another thread turning
     // `UNION_OUTPUT_PARTITIONING` off in between would leave the parent's elided exchange standing
-    // over a union that then concatenates. `SnapshotUnionPreparationConf` records the value ahead
+    // over a union that then concatenates. `SnapshotPreparationConf` records the value ahead
     // of `EnsureRequirements` for both to use. Driven rule by rule, because the two sit next to
     // each other in the pipeline and no injected rule can run in the window.
     withSQLConf(
@@ -1197,7 +1197,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       // cannot land between them, but an edit to the list can. AQE builds its own list, and
       // `AdaptiveQueryExecSuite` asserts the same order there.
       val rules = QueryExecution.preparations(spark, subquery = false)
-      val snapshot = rules.indexWhere(_.isInstanceOf[SnapshotUnionPreparationConf])
+      val snapshot = rules.indexWhere(_.isInstanceOf[SnapshotPreparationConf])
       val ensureRequirements = rules.indexWhere(_.isInstanceOf[EnsureRequirements])
       assert(snapshot >= 0 && snapshot == ensureRequirements - 1,
         s"expected the conf snapshot right before EnsureRequirements at $ensureRequirements, " +
@@ -1228,7 +1228,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     // `copyTagsFrom` gives nothing to a node already carrying a tag, so such a replacement reaches
     // the barrier behind the extension hooks with no record of the value the exchanges above it
     // were planned against. Every barrier in one preparation answers from the same
-    // `UnionConfSnapshot`, so that is still the value the replacement is stamped with.
+    // `PreparationConfSnapshot`, so that is still the value the replacement is stamped with.
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true") {
@@ -1241,7 +1241,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       assert(union.size == 1)
       // The value a preparation would carry to its late barrier, taken while the conf still says
       // what `EnsureRequirements` read above.
-      val prepConf = UnionConfSnapshot(SQLConf.get)
+      val prepConf = PreparationConfSnapshot(SQLConf.get)
 
       // What `transformUp` leaves behind for a rule that replaced the node: `copyTagsFrom` is
       // all-or-nothing, so one unrelated tag of its own costs the replacement both of ours.
@@ -1276,7 +1276,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     val prepConf = withSQLConf(
         SQLConf.WHOLESTAGE_UNION_CODEGEN_ENABLED.key -> "true",
         SQLConf.WHOLESTAGE_UNION_MAX_CHILDREN.key -> "3") {
-      UnionConfSnapshot(SQLConf.get)
+      PreparationConfSnapshot(SQLConf.get)
     }
 
     Seq(
@@ -1298,9 +1298,9 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     // reads either codegen conf live there would deny fusion, and the copy would come back with
     // empty `metrics`. What this case does not pin is where the stamp took its values, because AQE
     // stamps the union while it builds `initialPlan`, which is still inside the outer conf; the
-    // case above is what pins that. That AQE reads its `UnionConfSnapshot` once, at construction,
-    // rather than per re-planning round is visible only in the code, since reaching a per-stage
-    // barrier with an unstamped union takes an injected rule.
+    // case above is what pins that. That AQE reads its `PreparationConfSnapshot` once, at
+    // construction, rather than per re-planning round is visible only in the code, since reaching a
+    // per-stage barrier with an unstamped union takes an injected rule.
     Seq(
       SQLConf.WHOLESTAGE_UNION_CODEGEN_ENABLED.key -> "false",
       SQLConf.WHOLESTAGE_UNION_MAX_CHILDREN.key -> "2").foreach { flipped =>
@@ -1331,7 +1331,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
 
   test("SPARK-59122: a snapshot pass ahead of each injected rule fills in what one created") {
     // The barrier sits after the whole injected list, so between two injected rules a fresh union
-    // used to carry no record and answer live. `SnapshotUnionPreparationConf.before` lists a pass
+    // used to carry no record and answer live. `SnapshotPreparationConf.before` lists a pass
     // ahead of each of them. Driven by hand here; `SparkSessionExtensionSuite` runs it through real
     // injected rules.
     withSQLConf(SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true") {
@@ -1343,7 +1343,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       val kids = prepared.collect { case u: UnionExec => u }.head.children
       // What a preparation carries to the rules below it, taken while the conf still says what
       // `EnsureRequirements` above read.
-      val prepConf = UnionConfSnapshot(SQLConf.get)
+      val prepConf = PreparationConfSnapshot(SQLConf.get)
 
       // Stands for an injected rule that returns a `UnionExec` of its own, twice over: the pass
       // between the two is what the rule listed second would otherwise be missing.
@@ -1351,10 +1351,10 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       val injected = new Rule[SparkPlan] {
         override def apply(plan: SparkPlan): SparkPlan = fresh
       }
-      val listed = SnapshotUnionPreparationConf.before(prepConf, Seq(injected, injected))
+      val listed = SnapshotPreparationConf.before(prepConf, Seq(injected, injected))
       assert(listed.size == 4 &&
-        listed.head.isInstanceOf[SnapshotUnionPreparationConf] &&
-        listed(2).isInstanceOf[SnapshotUnionPreparationConf],
+        listed.head.isInstanceOf[SnapshotPreparationConf] &&
+        listed(2).isInstanceOf[SnapshotPreparationConf],
         s"a snapshot pass must sit ahead of each injected rule, got ${listed.map(_.getClass)}")
 
       withSQLConf(SQLConf.UNION_OUTPUT_PARTITIONING.key -> "false") {
@@ -1377,7 +1377,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     val prepConf = withSQLConf(
         SQLConf.WHOLESTAGE_UNION_CODEGEN_ENABLED.key -> "true",
         SQLConf.WHOLESTAGE_UNION_MAX_CHILDREN.key -> "3") {
-      UnionConfSnapshot(SQLConf.get)
+      PreparationConfSnapshot(SQLConf.get)
     }
 
     Seq(
@@ -1385,7 +1385,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       "the child cap" -> (SQLConf.WHOLESTAGE_UNION_MAX_CHILDREN.key -> "2")
     ).foreach { case (what, flipped) =>
       val union = UnionExec(kids)
-      new SnapshotUnionPreparationConf(prepConf)(union)
+      new SnapshotPreparationConf(prepConf)(union)
       withSQLConf(flipped) {
         assert(union.supportCodegen, s"the record must answer $what, not the value read now")
       }
@@ -1395,7 +1395,7 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     // gate stays provisional and the metric has to be there whichever way the stamp lands. Recorded
     // with fusion off, so the gate denies and only the unstamped term can register it.
     val denied = UnionExec(kids)
-    new SnapshotUnionPreparationConf(prepConf.copy(codegenEnabled = false))(denied)
+    new SnapshotPreparationConf(prepConf.copy(codegenEnabled = false))(denied)
     assert(!denied.supportCodegen, "this half needs the gate to deny, or it pins nothing")
     assert(denied.metrics.contains("numOutputRows"),
       "a recorded but unstamped union must register the metric even where its gate denies")

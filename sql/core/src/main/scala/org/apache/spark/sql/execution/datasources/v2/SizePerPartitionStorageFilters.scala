@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquer
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection, REPLICATED_FOR_JOIN, SPLIT_FOR_JOIN}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.PER_PARTITION_RUNTIME_FILTER_SUBQUERY
-import org.apache.spark.sql.execution.{SnapshotUnionPreparationConf, SparkPlan, UnionConfSnapshot}
+import org.apache.spark.sql.execution.{PreparationConfSnapshot, SnapshotPreparationConf, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.exchange.{EnsureRequirements, Exchange}
 
@@ -53,7 +53,7 @@ import org.apache.spark.sql.execution.exchange.{EnsureRequirements, Exchange}
  * scan with several splits for a key, a task reads only some of them, so the scan reads without
  * its bloom filters. To tell, this asks `ensureRequirements`, the one the preparation plans with,
  * how it would plan the query. That planning asks a `UnionExec` what it reports, so this first
- * records `unionConf` on each union, as the preparation does ahead of `EnsureRequirements`.
+ * records `preparationConf` on each union, as the preparation does ahead of `EnsureRequirements`.
  *
  * A `PerPartitionRuntimeFilterSubquery` that no scan took gives way to `true` here, since it cannot
  * be evaluated. The join above it checks its rows anyway. `CleanupPerPartitionRuntimeFilters`
@@ -62,7 +62,7 @@ import org.apache.spark.sql.execution.exchange.{EnsureRequirements, Exchange}
  */
 case class SizePerPartitionStorageFilters(
     ensureRequirements: EnsureRequirements,
-    unionConf: UnionConfSnapshot) extends Rule[SparkPlan] {
+    preparationConf: PreparationConfSnapshot) extends Rule[SparkPlan] {
 
   override def apply(plan: SparkPlan): SparkPlan = {
     // A plan without per-partition bloom filters needs only the walk that finds none.
@@ -134,7 +134,7 @@ case class SizePerPartitionStorageFilters(
     if (!plan.exists(hasBloomFilters)) {
       plan
     } else {
-      new SnapshotUnionPreparationConf(unionConf).apply(plan)
+      new SnapshotPreparationConf(preparationConf).apply(plan)
       val kept = scansReadOnce(ensureRequirements.apply(plan), readOnceAbove = false).toSet
       plan.transformUp {
         case scan: BatchScanExec
