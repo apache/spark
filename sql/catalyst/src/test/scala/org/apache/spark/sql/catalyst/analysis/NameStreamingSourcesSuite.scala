@@ -291,14 +291,18 @@ class NameStreamingSourcesSuite extends AnalysisTest {
     val source = createStreamingRelationV2()
     val boundary = SubqueryAlias("changelog", Project(source.output, source))
     withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> "false") {
-      Seq(UserProvided("cdc"), FlowAssigned("cdc")).foreach { name =>
-        checkError(
-          intercept[AnalysisException] {
-            NameStreamingSources(NamedStreamingRelation(boundary, name))
-          },
-          condition = "STREAMING_QUERY_EVOLUTION_ERROR.SOURCE_NAMING_NOT_SUPPORTED",
-          parameters = Map("name" -> "cdc"))
-      }
+      // A user-provided name opts the query in without the config, so it reaches the source.
+      val named = NameStreamingSources(NamedStreamingRelation(boundary, UserProvided("cdc")))
+      assert(named.resolved)
+      assert(named.collect {
+        case source: StreamingRelationV2 => source.sourceIdentifyingName
+      } == Seq(UserProvided("cdc")))
+      checkError(
+        intercept[AnalysisException] {
+          NameStreamingSources(NamedStreamingRelation(boundary, FlowAssigned("cdc")))
+        },
+        condition = "STREAMING_QUERY_EVOLUTION_ERROR.SOURCE_NAMING_NOT_SUPPORTED",
+        parameters = Map("name" -> "cdc"))
       assert(NameStreamingSources(NamedStreamingRelation(boundary, Unassigned))
         .fastEquals(boundary))
     }
@@ -480,16 +484,24 @@ class NameStreamingSourcesSuite extends AnalysisTest {
     }
   }
 
-  gridTest("resolved children that cannot carry a name fail with a user error")(
+  gridTest("a name left on a child that cannot carry it fails analysis with a user error")(
       Seq(false, true)) { enabled =>
     withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> enabled.toString) {
-      checkError(
-        exception = intercept[AnalysisException] {
-          NameStreamingSources(NamedStreamingRelation(
-            createStreamingRelation(), UserProvided("events")))
-        },
-        condition = "STREAMING_QUERY_EVOLUTION_ERROR.UNSUPPORTED_SOURCE_NAMING",
-        parameters = Map("sourceName" -> "events", "sourceType" -> "LocalRelation"))
+      Seq(
+        createStreamingRelation() -> "LocalRelation",
+        Union(Seq(createStreamingRelationV2(), createStreamingRelationV2())) -> "Union")
+        .foreach { case (child, sourceType) =>
+          val plan = NamedStreamingRelation(child, UserProvided("events"))
+          // The rule keeps the wrapper, since a later iteration could still resolve below it.
+          val result = NameStreamingSources(plan)
+          assert(result.fastEquals(plan))
+          checkError(
+            exception = intercept[AnalysisException] {
+              SimpleAnalyzer.checkAnalysis(result)
+            },
+            condition = "STREAMING_QUERY_EVOLUTION_ERROR.UNSUPPORTED_SOURCE_NAMING",
+            parameters = Map("sourceName" -> "events", "sourceType" -> sourceType))
+        }
     }
   }
 

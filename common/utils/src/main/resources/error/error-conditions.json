@@ -8802,7 +8802,7 @@
       },
       "UNSUPPORTED_SOURCE_NAMING" : {
         "message" : [
-          "Source name '<sourceName>' cannot be assigned to <sourceType>. Assign names directly to streaming source relations instead of views or table-valued functions."
+          "Source name '<sourceName>' cannot be assigned to <sourceType>. A source name must apply to exactly one streaming source, such as a table or a view over one source. Name each source of a union separately; table-valued functions cannot be named."
         ]
       }
     },

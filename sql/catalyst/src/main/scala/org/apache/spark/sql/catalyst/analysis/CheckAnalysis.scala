@@ -474,6 +474,12 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           u.multipartIdentifier,
           searchPathForUnresolvedRelation(u.multipartIdentifier))
 
+      // NameStreamingSources leaves a named wrapper in place when it cannot carry the name down
+      // to a single streaming source, such as a table-valued function or a union of sources.
+      case NamedStreamingRelation(child, name) if child.resolved && name.nameOpt.isDefined =>
+        throw QueryCompilationErrors.unsupportedStreamingSourceNamingError(
+          name.nameOpt.get, child.nodeName)
+
       case u: UnresolvedFunctionName =>
         val searchPath = fullSearchPathForError(catalogPathForError)
         throw QueryCompilationErrors.unresolvedRoutineError(

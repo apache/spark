@@ -125,13 +125,10 @@ object NameStreamingSources extends Rule[LogicalPlan] {
       // - LocalRelation (used in tests with isStreaming=true)
       // Real streaming sources from the DataFrame API (Delta, Kafka, etc.) resolve to
       // StreamingRelation or StreamingRelationV2 which both support naming.
-      // Only safe when Unassigned (no name to propagate).
+      // Only safe when Unassigned (no name to propagate). A named wrapper stays, because a later
+      // iteration may still resolve below it; CheckAnalysis rejects one that is left over.
       case NamedStreamingRelation(child, Unassigned) if child.resolved =>
         child
-
-      case NamedStreamingRelation(child, name) if child.resolved =>
-        throw QueryCompilationErrors.unsupportedStreamingSourceNamingError(
-          name.nameOpt.get, child.nodeName)
     }
   }
 
