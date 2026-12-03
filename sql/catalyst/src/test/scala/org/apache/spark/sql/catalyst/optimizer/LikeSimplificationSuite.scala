@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -466,6 +467,32 @@ class LikeSimplificationSuite extends PlanTest {
     // duplicating one re-evaluates it (and a nondeterministic child would yield two values).
     val originalQuery = testRelation.where($"a".substring(1, 5) like "a%b%").analyze
     comparePlans(Optimize.execute(originalQuery), originalQuery)
+  }
+
+  test("SPARK-59185: no StartsWith prefix guard over a nondeterministic input") {
+    // The guard reads the input twice, and each read could see a different value. A Python UDF
+    // passes the cheap-child gate, so only its determinism decides.
+    def udf(deterministic: Boolean): Expression = PythonUDF(
+      "f", null, StringType, testRelation.output, PythonEvalType.SQL_BATCHED_UDF, deterministic)
+    val nondeterministic = udf(deterministic = false)
+    val originalQuery = testRelation.where(nondeterministic like "a%b%").analyze
+    comparePlans(Optimize.execute(originalQuery), originalQuery)
+
+    val deterministic = udf(deterministic = true)
+    comparePlans(
+      Optimize.execute(testRelation.where(deterministic like "a%b%").analyze),
+      testRelation.where(StartsWith(deterministic, "a") && (deterministic like "a%b%")).analyze)
+  }
+
+  test("SPARK-59185: the prefix guard is derived again for a plan optimized before") {
+    // The idempotence tag must not be left on the plan that the optimized one is derived from,
+    // as a DataFrame keeps that plan for its later queries.
+    val originalQuery = testRelation.where($"a" like "a%b%").analyze
+    val correctAnswer = testRelation
+      .where(StartsWith($"a", "a") && ($"a" like "a%b%"))
+      .analyze
+    comparePlans(Optimize.execute(originalQuery), correctAnswer)
+    comparePlans(Optimize.execute(originalQuery), correctAnswer)
   }
 
   test("SPARK-59185: prefix guard derivation is idempotent under a fixed-point batch") {

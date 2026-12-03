@@ -1749,14 +1749,16 @@ object LikeSimplification extends Rule[LogicalPlan] with PredicateHelper {
       input: Expression,
       pattern: String,
       escapeChar: Char,
-      like: Expression): Option[Expression] = {
+      like: Like): Option[Expression] = {
     val binaryCollation = input.dataType match {
       case st: StringType => st.supportsBinaryEquality
       case _ => false
     }
     // An escape char that is itself a wildcard character means `%`/`_` no longer act as
     // wildcards, so the prefix cannot be read off the pattern; skip, as `simplifyLike` does.
-    if (!binaryCollation || !CollapseProject.isCheap(input) ||
+    // The guard reads the input twice, so it is derived only for a deterministic input; a
+    // nondeterministic one could give each read a different value.
+    if (!binaryCollation || !input.deterministic || !CollapseProject.isCheap(input) ||
         escapeChar == '%' || escapeChar == '_' || like.containsTag(LIKE_PREFIX_GUARDED)) {
       None
     } else {
@@ -1770,8 +1772,12 @@ object LikeSimplification extends Rule[LogicalPlan] with PredicateHelper {
         // the first wildcard, e.g. 'ab%c\%d%', keeps the clean prefix 'ab').
         None
       } else {
-        like.setTagValue(LIKE_PREFIX_GUARDED, ())
-        Some(And(StartsWith(input, Literal.create(prefix, input.dataType)), like))
+        // Tag a copy. `like` is shared with the plan this one is derived from, and a tag on it
+        // would keep a later optimization of that plan from deriving the guard.
+        val guarded = like.copy()
+        guarded.copyTagsFrom(like)
+        guarded.setTagValue(LIKE_PREFIX_GUARDED, ())
+        Some(And(StartsWith(input, Literal.create(prefix, input.dataType)), guarded))
       }
     }
   }
