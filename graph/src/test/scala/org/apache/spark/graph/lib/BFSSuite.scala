@@ -27,7 +27,7 @@ import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.functions.{array, col}
-import org.apache.spark.sql.graph.GraphConf
+import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 
 class BFSSuite extends QueryTest with GraphFrameTestBase {
@@ -95,16 +95,11 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
     }
   }
 
-  // The checkpointed result owns its blocks and files; release them like the context cleaner
-  // would do once the result is garbage collected.
-  private def release(df: DataFrame): Unit = df.queryExecution.analyzed match {
-    case relation: LogicalRDD =>
-      relation.rdd.unpersist(blocking = true)
-      relation.rdd.getCheckpointFile.foreach { file =>
-        val path = new Path(file)
-        path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true)
-      }
-    case plan => fail(s"The result is not checkpointed:\n$plan")
+  private def release(df: DataFrame): Unit = {
+    assert(
+      df.queryExecution.analyzed.isInstanceOf[LogicalRDD],
+      s"The result is not checkpointed:\n${df.queryExecution.analyzed}")
+    GraphCheckpointer.releaseResult(df)
   }
 
   private def vertexIds(paths: DataFrame, length: Int): DataFrame = {
@@ -151,7 +146,9 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
           assert(id === "b")
         case row => fail(s"Unexpected row: $row")
       }
-      checkAnswer(vertexIds(paths, 3), Seq(Row(Seq("e", "d", "a", "b")), Row(Seq("e", "f", "c", "b"))))
+      checkAnswer(
+        vertexIds(paths, 3),
+        Seq(Row(Seq("e", "d", "a", "b")), Row(Seq("e", "f", "c", "b"))))
     }
   }
 
@@ -209,14 +206,13 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("string expressions") {
-    withPaths(g.bfs.fromExpr("id = 'e'").toExpr("id = 'b'").edgeFilter("src != 'd'")) {
-      paths1 =>
-        assert(paths1.count() === 1)
-        paths1.select("e0.dst").collect().foreach {
-          case Row(id: String) =>
-            assert(id === "f")
-          case row => fail(s"Unexpected row: $row")
-        }
+    withPaths(g.bfs.fromExpr("id = 'e'").toExpr("id = 'b'").edgeFilter("src != 'd'")) { paths1 =>
+      assert(paths1.count() === 1)
+      paths1.select("e0.dst").collect().foreach {
+        case Row(id: String) =>
+          assert(id === "f")
+        case row => fail(s"Unexpected row: $row")
+      }
     }
   }
 
@@ -235,19 +231,15 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
         g.bfs.toExpr("id = 'b'").run()
       },
       condition = "GRAPH_MISSING_PARAMETER",
-      parameters = Map(
-        "operation" -> "bfs",
-        "parameter" -> "a start condition",
-        "methods" -> "`fromExpr`"))
+      parameters =
+        Map("operation" -> "bfs", "parameter" -> "a start condition", "methods" -> "`fromExpr`"))
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
         g.bfs.fromExpr("id = 'e'").run()
       },
       condition = "GRAPH_MISSING_PARAMETER",
-      parameters = Map(
-        "operation" -> "bfs",
-        "parameter" -> "a target condition",
-        "methods" -> "`toExpr`"))
+      parameters =
+        Map("operation" -> "bfs", "parameter" -> "a target condition", "methods" -> "`toExpr`"))
   }
 
   test("long IDs") {
@@ -276,9 +268,8 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
 
   test("several start and target vertices") {
     // The shortest paths over all the pairs: 1 -> 2 and 3 -> 2 (length 1), not 0 -> 2.
-    withPaths(grid.bfs.fromExpr(col(ID).isin(0L, 1L, 3L)).toExpr(col(ID).isin(2L, 8L))) {
-      paths =>
-        checkAnswer(vertexIds(paths, 1), Seq(Row(Seq(1L, 2L))))
+    withPaths(grid.bfs.fromExpr(col(ID).isin(0L, 1L, 3L)).toExpr(col(ID).isin(2L, 8L))) { paths =>
+      checkAnswer(vertexIds(paths, 1), Seq(Row(Seq(1L, 2L))))
     }
   }
 
@@ -287,9 +278,7 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
       Seq("a", "b", "c").toDF("id"),
       Seq(("a", "b", "x"), ("a", "b", "y"), ("b", "c", "z")).toDF("src", "dst", "label"))
     withPaths(multi.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "c")) { paths =>
-      checkAnswer(
-        paths.select("e0.label", "e1.label"),
-        Seq(Row("x", "z"), Row("y", "z")))
+      checkAnswer(paths.select("e0.label", "e1.label"), Seq(Row("x", "z"), Row("y", "z")))
     }
     // The edge filter removes one of the parallel edges.
     withPaths(
@@ -336,6 +325,22 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
         }
       }
       assert(workDirs.isEmpty)
+    }
+  }
+
+  for (interval <- Seq(0, 100)) {
+    test(s"long paths with MEMORY static data and checkpoint interval $interval") {
+      // 0 <-> 1 <-> ... <-> 8: a path of 8 hops, and every hop can go back.
+      val line = GraphFrame(
+        (0L to 8L).toDF(ID),
+        (0L until 8L).flatMap(i => Seq((i, i + 1), (i + 1, i))).toDF(SRC, DST))
+      withSQLConf(
+        GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.MEMORY.toString,
+        GraphConf.CHECKPOINT_INTERVAL.key -> interval.toString) {
+        withPaths(line.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 8L)) { paths =>
+          checkAnswer(vertexIds(paths, 8), Row((0L to 8L).toSeq))
+        }
+      }
     }
   }
 

@@ -87,11 +87,15 @@ object BFSExample {
       .toExpr(col("country") === "Japan")
       .run()
     routes(fewestFlights).show(truncate = false)
-    // +---------------+--------------------------------+
-    // |route          |airlines                        |
-    // +---------------+--------------------------------+
-    // |LIS -> CDG -> HND|Air France, Air France          |
-    // +---------------+--------------------------------+
+    // +-----------------+----------------------------------+
+    // |route            |airlines                          |
+    // +-----------------+----------------------------------+
+    // |LIS -> CDG -> HND|Air France, Air France            |
+    // |LIS -> CDG -> NRT|Air France, Japan Airlines        |
+    // |LIS -> DXB -> KIX|Emirates, Emirates                |
+    // |LIS -> FRA -> HND|Lufthansa, Lufthansa              |
+    // |LIS -> IST -> NRT|Turkish Airlines, Turkish Airlines|
+    // +-----------------+----------------------------------+
 
     // The same search with the flights of the oneworld alliance only. The shortest connection is
     // longer now.
@@ -102,6 +106,11 @@ object BFSExample {
       .edgeFilter(col("airline").isin(oneworld: _*))
       .run()
     routes(oneworldOnly).show(truncate = false)
+    // +------------------------+------------------------------------+
+    // |route                   |airlines                            |
+    // +------------------------+------------------------------------+
+    // |LIS -> MAD -> DOH -> HND|Iberia, Qatar Airways, Qatar Airways|
+    // +------------------------+------------------------------------+
 
     spark.stop()
   }
@@ -113,7 +122,9 @@ object BFSExample {
       col("to.id")
     val airlines = (0 until numFlights).map(i => col(s"e$i.airline"))
     paths
-      .select(concat_ws(" -> ", stops: _*).as("route"), concat_ws(", ", airlines: _*).as("airlines"))
+      .select(
+        concat_ws(" -> ", stops: _*).as("route"),
+        concat_ws(", ", airlines: _*).as("airlines"))
       .orderBy("route")
   }
 }

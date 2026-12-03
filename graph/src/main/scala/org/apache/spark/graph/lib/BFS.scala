@@ -17,6 +17,8 @@
 
 package org.apache.spark.graph.lib
 
+import scala.collection.mutable
+
 import org.apache.spark.SparkException
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.{GraphErrors, GraphFrame}
@@ -72,9 +74,10 @@ import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpoi
  *   - The number of shortest paths can grow exponentially with their length, e.g. on grids.
  *   - Costs: two Spark jobs before the search, at least one join and two jobs per hop.
  *   - "spark.graph.staticDataMode" for the edges and the intermediate paths, and
- *     "spark.graph.checkpointMode" for the result: the result is checkpointed, it does not
- *     depend on the released intermediate data and the caller releases nothing. A local
- *     checkpoint is lost together with the executors that store it.
+ *     "spark.graph.checkpointMode" for the paths of every hop and the result: the result is
+ *     checkpointed, it does not depend on the released intermediate data and the caller releases
+ *     nothing. A local checkpoint is lost together with the executors that store it.
+ *     "spark.graph.checkpointInterval" does not apply: the paths are checkpointed every hop.
  *   - The conditions and the edge filter are evaluated more than once: use deterministic
  *     expressions.
  *
@@ -219,36 +222,36 @@ class BFS private[graph] (private val graph: GraphFrame) {
     val sameVertex = starts.filter(to)
     // Two cheap jobs that can save the whole search.
     if (starts.isEmpty || vertices.filter(to).isEmpty) {
-      checkpointResult(spark, zeroLengthPaths(vertices.where(lit(false))))
+      GraphCheckpointer.checkpointResult(zeroLengthPaths(vertices.where(lit(false))))
     } else if (!sameVertex.isEmpty) {
-      checkpointResult(spark, zeroLengthPaths(sameVertex))
+      GraphCheckpointer.checkpointResult(zeroLengthPaths(sameVertex))
     } else if (maxLength == 0) {
-      checkpointResult(spark, zeroLengthPaths(vertices.where(lit(false))))
+      GraphCheckpointer.checkpointResult(zeroLengthPaths(vertices.where(lit(false))))
     } else {
       val edges = edgeCondition.fold(graph.edges)(graph.edges.filter)
-      val mode = GraphConf.staticDataMode(spark)
-      val static = newCheckpointer(spark, mode)
+      val storage = newCheckpointer(spark, GraphConf.staticDataMode(spark))
+      // The paths and the visited vertices of the current hop, checkpointed.
+      val state = mutable.Set.empty[DataFrame]
       try {
-        val state = newCheckpointer(spark, mode)
-        try {
-          searchPaths(spark, static, state, starts, edges, to)
-        } finally {
-          state.close()
-        }
+        searchPaths(storage, state, starts, edges, to)
       } finally {
-        static.close()
+        state.foreach(GraphCheckpointer.releaseResult)
+        storage.close()
       }
     }
   }
 
   /**
-   * The hops of the search. The result is checkpointed before the checkpointers are closed, so
-   * it does not read their data.
+   * The hops of the search. The result is checkpointed before `storage` and `state` are released,
+   * so it does not read their data.
+   *
+   * Every hop reads both the paths and the visited vertices of the previous hop, so their plans
+   * would grow exponentially with the number of hops. They are checkpointed in every hop, and
+   * released once the next hop is checkpointed: the checkpoints do not read them.
    */
   private def searchPaths(
-      spark: SparkSession,
-      static: GraphCheckpointer,
-      state: GraphCheckpointer,
+      storage: GraphCheckpointer,
+      state: mutable.Set[DataFrame],
       starts: DataFrame,
       edges: DataFrame,
       to: Column): DataFrame = {
@@ -265,17 +268,27 @@ class BFS private[graph] (private val graph: GraphFrame) {
         col(DST) === col(TARGET_ID))
       .select(col(SRC), col(DST), col(IS_TARGET))
     // Partitioned by "src", so that the join of every hop does not shuffle the links.
-    val storedLinks = static.pushPartitioned(links, "links", SRC)
+    val storedLinks = storage.pushPartitioned(links, "links", SRC)
 
-    // The stack of `state` is the paths and the visited vertices of the last hop.
-    var paths = state.push(starts.select(col(ID).as(vertexId(0))), "paths-0")
-    var visited = state.push(paths.select(col(vertexId(0)).as(VISITED_ID)), "visited-0")
+    def checkpoint(df: DataFrame): DataFrame = {
+      val checkpointed = GraphCheckpointer.checkpointResult(df)
+      state += checkpointed
+      checkpointed
+    }
+
+    def release(df: DataFrame): Unit = {
+      state -= df
+      GraphCheckpointer.releaseResult(df)
+    }
+
+    var paths = checkpoint(starts.select(col(ID).as(vertexId(0))))
+    var visited = checkpoint(paths.select(col(vertexId(0)).as(VISITED_ID)))
     var length = 0
     var found: Option[DataFrame] = None
     var exhausted = false
     while (found.isEmpty && !exhausted && length < maxLength) {
       length += 1
-      val next = state.push(nextHop(paths, storedLinks, visited, length), s"paths-$length")
+      val next = checkpoint(nextHop(paths, storedLinks, visited, length))
       // NULL if there is no path left, true if a path reached a target.
       val reachedTarget = next.agg(max(col(IS_TARGET))).head()
       if (reachedTarget.isNullAt(0)) {
@@ -285,18 +298,19 @@ class BFS private[graph] (private val graph: GraphFrame) {
       } else {
         // The new vertices are not visited yet, but several paths can reach the same one.
         val reached = next.select(col(vertexId(length)).as(VISITED_ID)).distinct()
-        visited = state.push(visited.union(reached), s"visited-$length")
-        // Release the paths and the visited vertices of the previous hop.
-        state.evict(2)
+        val nextVisited = checkpoint(visited.union(reached))
+        release(paths)
+        release(visited)
         paths = next
+        visited = nextVisited
       }
     }
 
     val result = found match {
-      case Some(targetPaths) => withAttributes(state, targetPaths, length, edges)
+      case Some(targetPaths) => withAttributes(storage, targetPaths, length, edges)
       case None => zeroLengthPaths(vertices.where(lit(false)))
     }
-    checkpointResult(spark, result)
+    GraphCheckpointer.checkpointResult(result)
   }
 
   /**
@@ -325,7 +339,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
    * small.
    */
   private def withAttributes(
-      state: GraphCheckpointer,
+      storage: GraphCheckpointer,
       paths: DataFrame,
       length: Int,
       edges: DataFrame): DataFrame = {
@@ -334,8 +348,8 @@ class BFS private[graph] (private val graph: GraphFrame) {
       .map(i => paths.select(col(vertexId(i)).as(KEY_ID)))
       .reduce(_.union(_))
       .distinct()
-    val neededVertexIds = state.push(vertexIds, "path-vertex-ids")
-    val vertexStructs = state.push(
+    val neededVertexIds = storage.push(vertexIds, "path-vertex-ids")
+    val vertexStructs = storage.push(
       vertices
         .join(neededVertexIds, col(ID) === col(KEY_ID), "left_semi")
         .select(col(ID).as(KEY_ID), nest(vertices).as(ATTRIBUTES)),
@@ -345,8 +359,8 @@ class BFS private[graph] (private val graph: GraphFrame) {
       .map(i => paths.select(col(vertexId(i)).as(KEY_SRC), col(vertexId(i + 1)).as(KEY_DST)))
       .reduce(_.union(_))
       .distinct()
-    val neededLinks = state.push(links, "path-links")
-    val edgeStructs = state.push(
+    val neededLinks = storage.push(links, "path-links")
+    val edgeStructs = storage.push(
       edges
         .join(neededLinks, col(SRC) === col(KEY_SRC) && col(DST) === col(KEY_DST), "left_semi")
         .select(col(SRC).as(KEY_SRC), col(DST).as(KEY_DST), nest(edges).as(ATTRIBUTES)),
@@ -384,15 +398,6 @@ class BFS private[graph] (private val graph: GraphFrame) {
 
   private def nest(df: DataFrame): Column =
     struct(df.columns.map(c => col(quoteIdentifier(c))).toSeq: _*)
-
-  // The result must not read the data that the checkpointers release.
-  private def checkpointResult(spark: SparkSession, df: DataFrame): DataFrame = {
-    if (GraphConf.checkpointMode(spark) == GraphConf.CheckpointMode.LOCAL) {
-      df.localCheckpoint(eager = true, storageLevel = GraphConf.storageLevel(spark))
-    } else {
-      df.checkpoint(eager = true)
-    }
-  }
 
   private def newCheckpointer(
       spark: SparkSession,
