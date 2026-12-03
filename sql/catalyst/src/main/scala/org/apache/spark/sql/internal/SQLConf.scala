@@ -885,10 +885,12 @@ object SQLConf {
       .internal()
       .doc("When true, the FILE data type is supported. This is a preview feature under " +
         "SPARK-59132 and may change in future releases. The default is false in production; " +
-        "tests enable it by default via Utils.isTesting. Enabling this flag does not " +
-        "guarantee full SQL support: the physical representation, casts, Parquet read and " +
-        "write, and other operations may still fail until their respective features are " +
-        "implemented.")
+        "tests enable it by default via Utils.isTesting. It also decides whether the Parquet " +
+        "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
+        "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
+        "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. Enabling " +
+        "this flag does not guarantee full SQL support: casts and other operations may still " +
+        "fail until their respective features are implemented.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -1030,7 +1032,7 @@ object SQLConf {
         "more. Adaptive query execution does that again on each re-planning. Each bloom filter " +
         "is sized for an even share of the creation side over its partition keys. A " +
         "per-partition bloom filter is also dropped when that share is over " +
-        "spark.sql.optimizer.runtime.bloomFilter.creationSideThreshold. " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.creationSideThreshold. " +
         "The read of a DELETE, UPDATE or MERGE that rewrites whole groups of rows, such as " +
         "files, gets none. " +
         "The number of per-partition bloom filters has a limit of its own, the value of " +
@@ -1045,8 +1047,9 @@ object SQLConf {
     buildConf("spark.sql.optimizer.runtime.bloomFilter.creationSideThreshold")
       .doc("Size threshold of the bloom filter creation side plan. Estimated size needs to be " +
         "under this value to try to inject a bloom filter, unless the creation side is fully " +
-        "materialized and has accurate statistics. A per-partition bloom filter needs only an " +
-        "even share of the creation side over its partition keys to be under it.")
+        "materialized and has accurate statistics. A creation side over it can get a " +
+        "per-partition bloom filter instead, see " +
+        s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_ENABLED.key}.")
       .version("3.3.0")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("10MB")
@@ -1075,6 +1078,7 @@ object SQLConf {
       .doc("The default number of expected items for the runtime bloomfilter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The expected number of items must be positive.")
       .createWithDefault(1000000L)
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS =
@@ -1082,14 +1086,17 @@ object SQLConf {
       .doc("The max allowed number of expected items for the runtime bloom filter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The max number of expected items must be positive.")
       .createWithDefault(4000000L)
 
 
   val RUNTIME_BLOOM_FILTER_NUM_BITS =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.numBits")
-      .doc("The default number of bits to use for the runtime bloom filter")
+      .doc("The default number of bits to use for the runtime bloom filter, when " +
+        "spark.sql.optimizer.runtime.bloomFilter.fpp is not set.")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The number of bits must be positive.")
       .createWithDefault(8388608L)
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_BITS =
@@ -1097,6 +1104,7 @@ object SQLConf {
       .doc("The max number of bits to use for the runtime bloom filter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The max number of bits must be positive.")
       .createWithDefault(67108864L)
 
   val LEGACY_BLOOM_FILTER_AGGREGATE_VERSION =
@@ -1112,6 +1120,67 @@ object SQLConf {
       .intConf
       .checkValues(Set(2, 3))
       .createWithDefault(3)
+
+  val RUNTIME_BLOOM_FILTER_FPP =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.fpp")
+      .doc("The expected false positive probability of a runtime bloom filter. When set, a " +
+        "bloom filter of all the keys of a creation side gets the number of bits its expected " +
+        s"number of items needs for it, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}. Its " +
+        "expected number of items is the creation side's row count when known, or else " +
+        s"${RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key}. When not set, one without a row count " +
+        s"gets ${RUNTIME_BLOOM_FILTER_NUM_BITS.key}. One with a row count gets the number of " +
+        "bits its row count needs for a false positive probability of 3% at " +
+        s"${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key} items, and lower for fewer items. " +
+        "Per-partition bloom filters take this value too, unless " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp is set.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doubleConf
+      .checkValue(p => p > 0 && p < 1, "The false positive probability must be in (0, 1).")
+      .createOptional
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.creationSideThreshold")
+      .doc("Size threshold of the input of a per-partition bloom filter, an even share of the " +
+        "creation side over its partition keys. A per-partition bloom filter is dropped when " +
+        "that share is over it. A creation side gets a per-partition bloom filter only when " +
+        s"it is over ${RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key}. For a creation side " +
+        "with no row count, it is also the unit of " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems and " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.numBits. So raising it also gives " +
+        "each per-partition bloom filter fewer expected items and bits.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems")
+      .doc("The expected number of items of a creation side with no row count, for each " +
+        s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
+        "per-partition bloom filters share them evenly.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp")
+      .doc("The expected false positive probability of each per-partition bloom filter. When " +
+        s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
+        "per-partition bloom filter gets the number of bits its share of the expected items " +
+        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.numBits")
+      .doc("The number of bits for a creation side with no row count, for each " +
+        s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
+        "per-partition bloom filters share them evenly. Not used when " +
+        s"${RUNTIME_BLOOM_FILTER_FPP.key} or ${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key} is set.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(RUNTIME_BLOOM_FILTER_NUM_BITS)
 
   val RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED =
     buildConf("spark.sql.optimizer.runtime.rowLevelOperationGroupFilter.enabled")
@@ -3714,6 +3783,86 @@ object SQLConf {
     .checkValue(v => v > 0, "The maximum number of partitions must be a positive integer.")
     .createOptional
 
+  val V2_SCAN_PARTITION_PACKING_ENABLED =
+    buildConf("spark.sql.sources.v2.scanPartitionPacking.enabled")
+      .doc("When true, Spark packs adjacent input partitions of a batch DataSource V2 scan into " +
+        "fewer tasks below a shuffle, by the size each input reports through " +
+        "HasPartitionStatistics.sizeInBytes() plus an opening cost per file. It applies when the " +
+        "shuffle reads one scan through projections, filters, sorts, partial aggregates or the " +
+        "streamed side of a broadcast hash join, with or without V2 bucketing. Scans of " +
+        "file-based V2 sources are left to the spark.sql.files.* settings. If any input of a " +
+        "scan reports no valid size, its inputs are grouped only when " +
+        "spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum is set. Inputs that runtime " +
+        "filtering emptied always join a neighboring task. A packed task prefers the host that " +
+        "more of its inputs prefer than any other host or, when no host is ahead, the hosts of " +
+        "the first of its inputs that reports any, so inputs that prefer other hosts can be " +
+        "read remotely. Off by default, " +
+        "because packing can reduce useful parallelism and limit how finely AQE can split " +
+        "skewed shuffle partitions.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val V2_SCAN_PARTITION_PACKING_MAX_PARTITION_BYTES =
+    buildConf("spark.sql.sources.v2.scanPartitionPacking.maxPartitionBytes")
+      .doc("The maximum number of bytes to pack into a single V2 scan task, as " +
+        s"${FILES_MAX_PARTITION_BYTES.key} does for files. Spark does not split connector " +
+        "inputs, so a single input larger than this limit is never divided. Takes effect when " +
+        s"${V2_SCAN_PARTITION_PACKING_ENABLED.key} is true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ > 0, "The maximum partition size must be positive.")
+      .createWithDefaultString("128MB")
+
+  val V2_SCAN_PARTITION_PACKING_OPEN_COST_IN_BYTES =
+    buildConf("spark.sql.sources.v2.scanPartitionPacking.openCostInBytes")
+      .internal()
+      .doc("Estimated cost of opening a file, expressed as equivalent scanned bytes. Added to " +
+        "each input's reported size when packing, once for each file the input reports through " +
+        "HasPartitionStatistics.filesCount(), and at least once. Takes effect when " +
+        s"${V2_SCAN_PARTITION_PACKING_ENABLED.key} is true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "The opening cost must be non-negative.")
+      .createWithDefaultString("4MB")
+
+  val V2_SCAN_PARTITION_PACKING_MIN_PARTITION_NUM =
+    buildConf("spark.sql.sources.v2.scanPartitionPacking.minPartitionNum")
+      .doc("Suggested minimum number of size-packed V2 scan tasks. If not set, the default " +
+        s"value is `${LEAF_NODE_DEFAULT_PARALLELISM.key}`. Input boundaries, size limits and " +
+        "opening costs mean the resulting count is not guaranteed. Takes effect when " +
+        s"${V2_SCAN_PARTITION_PACKING_ENABLED.key} is true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ > 0, "The minimum partition count must be positive.")
+      .createOptional
+
+  val V2_SCAN_PARTITION_PACKING_MAX_PARTITION_NUM =
+    buildConf("spark.sql.sources.v2.scanPartitionPacking.maxPartitionNum")
+      .doc("The suggested (not guaranteed) maximum number of packed tasks for a V2 scan. As " +
+        s"with ${FILES_MAX_PARTITION_NUM.key}, if packing by size gives more tasks than this, " +
+        "Spark packs the scan's inputs again with a target of their total size divided by this " +
+        s"value, ignoring ${V2_SCAN_PARTITION_PACKING_MAX_PARTITION_BYTES.key}, but unlike for " +
+        "files only when that target is larger than the first. A scan with an input that " +
+        "reports no valid size, such as a scan of a Python data source or of a connector whose " +
+        "inputs do not implement HasPartitionStatistics, is grouped by count into at most this " +
+        "many tasks of consecutive inputs, which cannot bound the bytes per task; when unset, " +
+        "such a scan's inputs are left as they are, " +
+        "except that partitions that runtime filtering emptied still join a neighboring task. " +
+        "With spark.python.worker.reuse set to false, a task that groups the partitions of a " +
+        "Python data source keeps a Python worker for each of them until it ends. Scans of " +
+        "file-based V2 sources are left to the spark.sql.files.* settings. Takes effect when " +
+        s"${V2_SCAN_PARTITION_PACKING_ENABLED.key} is true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ > 0, "The maximum partition count must be positive.")
+      .createOptional
+
   val IGNORE_CORRUPT_FILES = buildConf("spark.sql.files.ignoreCorruptFiles")
     .doc("Whether to ignore corrupt files. If true, the Spark jobs will continue to run when " +
       "encountering corrupted files and the contents that have been read will still be returned. " +
@@ -3722,6 +3871,18 @@ object SQLConf {
     .version("2.1.1")
     .booleanConf
     .createWithDefault(false)
+
+  val LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS =
+    buildConf("spark.sql.legacy.files.ignoreCorruptFilesSkipsUpgradeErrors")
+      .internal()
+      .doc("When true, restores the old behavior where the configuration " +
+        "'spark.sql.files.ignoreCorruptFiles' or the data source option 'ignoreCorruptFiles' " +
+        "also skips the rest of a file whose read raises a SparkUpgradeException. When false, " +
+        "the upgrade error is raised, since it is not file corruption.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val IGNORE_MISSING_FILES = buildConf("spark.sql.files.ignoreMissingFiles")
     .doc("Whether to ignore missing files. If true, the Spark jobs will continue to run when " +
@@ -10424,6 +10585,20 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def filesMinPartitionNum: Option[Int] = getConf(FILES_MIN_PARTITION_NUM)
 
   def filesMaxPartitionNum: Option[Int] = getConf(FILES_MAX_PARTITION_NUM)
+
+  def v2ScanPartitionPackingEnabled: Boolean = getConf(V2_SCAN_PARTITION_PACKING_ENABLED)
+
+  def v2ScanPartitionPackingMaxPartitionBytes: Long =
+    getConf(V2_SCAN_PARTITION_PACKING_MAX_PARTITION_BYTES)
+
+  def v2ScanPartitionPackingOpenCostInBytes: Long =
+    getConf(V2_SCAN_PARTITION_PACKING_OPEN_COST_IN_BYTES)
+
+  def v2ScanPartitionPackingMinPartitionNum: Option[Int] =
+    getConf(V2_SCAN_PARTITION_PACKING_MIN_PARTITION_NUM)
+
+  def v2ScanPartitionPackingMaxPartitionNum: Option[Int] =
+    getConf(V2_SCAN_PARTITION_PACKING_MAX_PARTITION_NUM)
 
   def ignoreCorruptFiles: Boolean = getConf(IGNORE_CORRUPT_FILES)
 

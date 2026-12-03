@@ -1055,6 +1055,24 @@
     ],
     "sqlState" : "22003"
   },
+  "CAST_TO_FILE_TYPE" : {
+    "message" : [
+      "Cannot cast <sourceType> to FILE."
+    ],
+    "subClass" : {
+      "DUPLICATE_FIELD" : {
+        "message" : [
+          "Source contains a duplicate FILE field <fieldName>."
+        ]
+      },
+      "NULL_URI" : {
+        "message" : [
+          "The source value is missing the required `uri` field or it is NULL."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
   "CATALOG_NOT_FOUND" : {
     "message" : [
       "The catalog <catalogName> not found. Consider to set the SQL config <config> to a catalog plugin."
@@ -8998,6 +9016,12 @@
     ],
     "sqlState" : "0AKD0"
   },
+  "TABLE_DATABASE_NOT_SPECIFIED" : {
+    "message" : [
+      "Table <identifier> did not specify database."
+    ],
+    "sqlState" : "42601"
+  },
   "TABLE_LOCATION_URI_NOT_SPECIFIED" : {
     "message" : [
       "Table <identifier> did not specify locationUri."
@@ -11266,11 +11290,6 @@
   "_LEGACY_ERROR_TEMP_1071" : {
     "message" : [
       "Some existing schema fields (<nonExistentColumnNames>) are not present in the new schema. We don't support dropping columns yet."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1080" : {
-    "message" : [
-      "Table <identifier> did not specify database."
     ]
   },
   "_LEGACY_ERROR_TEMP_1089" : {
