@@ -26,7 +26,8 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.RealTimeTrigger
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.runtime.{SerializedOffset, StreamExecution}
+import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, MicroBatchExecution, SerializedOffset, StreamExecution}
+import org.apache.spark.sql.execution.streaming.runtime.AsyncProgressTrackingMicroBatchExecution.ASYNC_PROGRESS_TRACKING_ENABLED
 import org.apache.spark.sql.execution.streaming.sources.ContinuousMemorySink
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode.Update
@@ -146,6 +147,27 @@ class KafkaRealTimeModeSourceEvolutionSuite extends KafkaSourceTest with Matcher
   private def kafkaOffset(topic: String, numRecords: Long): KafkaSourceOffset =
     KafkaSourceOffset((topic, 0, numRecords))
 
+  /**
+   * One of the two writers that persist RTM's end-of-batch offsets. A stateless RTM query uses
+   * async progress tracking by default and writes through
+   * [[AsyncProgressTrackingMicroBatchExecution]]; a stateful RTM query, or one that turns async
+   * progress tracking off, writes synchronously through [[MicroBatchExecution]].
+   */
+  private case class OffsetWriter(
+      name: String,
+      extraOptions: Map[String, String],
+      executionClass: Class[_ <: StreamExecution]) {
+
+    /** Fails unless the running query writes its offsets through this writer. */
+    def assertUsedBy: StreamAction = Execute { q => assert(q.getClass === executionClass) }
+  }
+
+  private val offsetWriters = Seq(
+    OffsetWriter("async offset write", Map.empty,
+      classOf[AsyncProgressTrackingMicroBatchExecution]),
+    OffsetWriter("sync offset write", Map(ASYNC_PROGRESS_TRACKING_ENABLED -> "false"),
+      classOf[MicroBatchExecution]))
+
   // =============================================
   // Named sources drive the RTM checkpoint layout
   // =============================================
@@ -214,48 +236,57 @@ class KafkaRealTimeModeSourceEvolutionSuite extends KafkaSourceTest with Matcher
   // Restarts that change the Kafka sources
   // ===========================================
 
-  testWithSourceEvolution("RTM named Kafka sources keep their offsets when reordered") {
-    withTempDir { checkpointDir =>
-      val checkpointPath = checkpointDir.getAbsolutePath
-      val topic1 = newTopic()
-      val topic2 = newTopic()
-      testUtils.createTopic(topic1, partitions = 1)
-      testUtils.createTopic(topic2, partitions = 1)
-      // The sources read different numbers of records, so their committed offsets differ.
-      testUtils.sendMessages(topic1, Array("10"), Some(0))
-      testUtils.sendMessages(topic2, Array("20", "21", "22"), Some(0))
+  // The reorder restart runs through both offset writers: they share the name resolution in
+  // `StreamProgress.toOffsets`, but each persists the result through its own offset log call.
+  offsetWriters.foreach { writer =>
+    testWithSourceEvolution(
+        s"RTM named Kafka sources keep their offsets when reordered (${writer.name})") {
+      withTempDir { checkpointDir =>
+        val checkpointPath = checkpointDir.getAbsolutePath
+        val topic1 = newTopic()
+        val topic2 = newTopic()
+        testUtils.createTopic(topic1, partitions = 1)
+        testUtils.createTopic(topic2, partitions = 1)
+        // The sources read different numbers of records, so their committed offsets differ.
+        testUtils.sendMessages(topic1, Array("10"), Some(0))
+        testUtils.sendMessages(topic2, Array("20", "21", "22"), Some(0))
 
-      // Run 1: alpha then beta.
-      testStream(
-        namedKafka(topic1, Some("alpha")).union(namedKafka(topic2, Some("beta"))),
-        Update,
-        sink = new ContinuousMemorySink())(
-        StartStream(checkpointLocation = checkpointPath),
-        CheckAnswerWithTimeout(rtmTimeoutMs, 10, 20, 21, 22),
-        WaitUntilCurrentBatchProcessed,
-        StopStream
-      )
-      assert(committedOffsets(checkpointDir) ===
-        Map("alpha" -> kafkaOffset(topic1, 1), "beta" -> kafkaOffset(topic2, 3)))
+        // Run 1: alpha then beta.
+        testStream(
+          namedKafka(topic1, Some("alpha")).union(namedKafka(topic2, Some("beta"))),
+          Update,
+          writer.extraOptions,
+          sink = new ContinuousMemorySink())(
+          StartStream(checkpointLocation = checkpointPath),
+          writer.assertUsedBy,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 10, 20, 21, 22),
+          WaitUntilCurrentBatchProcessed,
+          StopStream
+        )
+        assert(committedOffsets(checkpointDir) ===
+          Map("alpha" -> kafkaOffset(topic1, 1), "beta" -> kafkaOffset(topic2, 3)))
 
-      testUtils.sendMessages(topic1, Array("11"), Some(0))
-      testUtils.sendMessages(topic2, Array("23"), Some(0))
+        testUtils.sendMessages(topic1, Array("11"), Some(0))
+        testUtils.sendMessages(topic2, Array("23"), Some(0))
 
-      // Run 2: beta then alpha. Each name must resume from its own topic's offset, so the fresh
-      // sink holds exactly the two new records.
-      testStream(
-        namedKafka(topic2, Some("beta")).union(namedKafka(topic1, Some("alpha"))),
-        Update,
-        sink = new ContinuousMemorySink())(
-        StartStream(checkpointLocation = checkpointPath),
-        CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
-        Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha", "beta")) },
-        WaitUntilCurrentBatchProcessed,
-        CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
-        StopStream
-      )
-      assert(committedOffsets(checkpointDir) ===
-        Map("alpha" -> kafkaOffset(topic1, 2), "beta" -> kafkaOffset(topic2, 4)))
+        // Run 2: beta then alpha. Each name must resume from its own topic's offset, so the
+        // fresh sink holds exactly the two new records.
+        testStream(
+          namedKafka(topic2, Some("beta")).union(namedKafka(topic1, Some("alpha"))),
+          Update,
+          writer.extraOptions,
+          sink = new ContinuousMemorySink())(
+          StartStream(checkpointLocation = checkpointPath),
+          writer.assertUsedBy,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
+          Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha", "beta")) },
+          WaitUntilCurrentBatchProcessed,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
+          StopStream
+        )
+        assert(committedOffsets(checkpointDir) ===
+          Map("alpha" -> kafkaOffset(topic1, 2), "beta" -> kafkaOffset(topic2, 4)))
+      }
     }
   }
 

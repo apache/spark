@@ -25,7 +25,8 @@ import org.apache.spark.sql.catalyst.streaming.UserProvided
 import org.apache.spark.sql.classic.{DataFrame => ClassicDataFrame, Dataset => ClassicDataset}
 import org.apache.spark.sql.execution.datasources.v2.{StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.runtime.StreamExecution
+import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, MicroBatchExecution, StreamExecution}
+import org.apache.spark.sql.execution.streaming.runtime.AsyncProgressTrackingMicroBatchExecution.ASYNC_PROGRESS_TRACKING_ENABLED
 import org.apache.spark.sql.execution.streaming.sources.{ContinuousMemorySink, LowLatencyMemoryStream, LowLatencyMemoryStreamOffset}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.tags.SlowSQLTest
@@ -89,9 +90,33 @@ class RealTimeModeSourceEvolutionSuite extends StreamRealTimeModeSuiteBase {
   }
 
   /** Runs an RTM query over `df` against a fresh in-memory sink. */
-  private def testRealTimeStream(df: ClassicDataFrame)(actions: StreamAction*): Unit = {
-    testStream(df, OutputMode.Update, sink = new ContinuousMemorySink())(actions: _*)
+  private def testRealTimeStream(
+      df: ClassicDataFrame,
+      extraOptions: Map[String, String] = Map.empty)(actions: StreamAction*): Unit = {
+    testStream(df, OutputMode.Update, extraOptions, sink = new ContinuousMemorySink())(
+      actions: _*)
   }
+
+  /**
+   * One of the two writers that persist RTM's end-of-batch offsets. A stateless RTM query uses
+   * async progress tracking by default and writes through
+   * [[AsyncProgressTrackingMicroBatchExecution]]; a stateful RTM query, or one that turns async
+   * progress tracking off, writes synchronously through [[MicroBatchExecution]].
+   */
+  private case class OffsetWriter(
+      name: String,
+      extraOptions: Map[String, String],
+      executionClass: Class[_ <: StreamExecution]) {
+
+    /** Fails unless the running query writes its offsets through this writer. */
+    def assertUsedBy: StreamAction = Execute { q => assert(q.getClass === executionClass) }
+  }
+
+  private val offsetWriters = Seq(
+    OffsetWriter("async offset write", Map.empty,
+      classOf[AsyncProgressTrackingMicroBatchExecution]),
+    OffsetWriter("sync offset write", Map(ASYNC_PROGRESS_TRACKING_ENABLED -> "false"),
+      classOf[MicroBatchExecution]))
 
   /**
    * The per-source checkpoint path suffixes the query resolved, read off the `metadataPath` of
@@ -200,76 +225,92 @@ class RealTimeModeSourceEvolutionSuite extends StreamRealTimeModeSuiteBase {
     }
   }
 
-  testWithSourceEvolution("RTM named sources keep their offsets when reordered in the union") {
-    withTempDir { checkpointDir =>
-      val checkpointPath = checkpointDir.getAbsolutePath
-      val input1 = LowLatencyMemoryStream.singlePartition[Int]
-      val input2 = LowLatencyMemoryStream.singlePartition[Int]
+  // Restarts run through both offset writers: they share the name resolution in
+  // `StreamProgress.toOffsets`, but each persists the result through its own offset log call.
+  offsetWriters.foreach { writer =>
+    testWithSourceEvolution(
+        s"RTM named sources keep their offsets when reordered in the union (${writer.name})") {
+      withTempDir { checkpointDir =>
+        val checkpointPath = checkpointDir.getAbsolutePath
+        val input1 = LowLatencyMemoryStream.singlePartition[Int]
+        val input2 = LowLatencyMemoryStream.singlePartition[Int]
 
-      // Run 1: alpha then beta. The sources read different numbers of records, so their
-      // committed offsets differ and a swap between them is observable.
-      testRealTimeStream(namedStream(input1, "alpha").union(namedStream(input2, "beta")))(
-        AddData(input1, 10),
-        AddData(input2, 20, 21, 22),
-        StartStream(checkpointLocation = checkpointPath),
-        CheckAnswerWithTimeout(rtmTimeoutMs, 10, 20, 21, 22),
-        WaitUntilCurrentBatchProcessed,
-        StopStream
-      )
-      assert(committedOffsets(checkpointDir) ===
-        Map("alpha" -> memoryOffset(1), "beta" -> memoryOffset(3)))
+        // Run 1: alpha then beta. The sources read different numbers of records, so their
+        // committed offsets differ and a swap between them is observable.
+        testRealTimeStream(
+            namedStream(input1, "alpha").union(namedStream(input2, "beta")),
+            writer.extraOptions)(
+          AddData(input1, 10),
+          AddData(input2, 20, 21, 22),
+          StartStream(checkpointLocation = checkpointPath),
+          writer.assertUsedBy,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 10, 20, 21, 22),
+          WaitUntilCurrentBatchProcessed,
+          StopStream
+        )
+        assert(committedOffsets(checkpointDir) ===
+          Map("alpha" -> memoryOffset(1), "beta" -> memoryOffset(3)))
 
-      // Run 2: beta then alpha. The plan's leaf order changed, but names are position-independent,
-      // so each source must resume from its own offset. If the offsets were swapped, alpha would
-      // skip its new record and beta would re-read records 21 and 22, so the fresh sink must hold
-      // exactly the two new records.
-      testRealTimeStream(namedStream(input2, "beta").union(namedStream(input1, "alpha")))(
-        AddData(input1, 11),
-        AddData(input2, 23),
-        StartStream(checkpointLocation = checkpointPath),
-        CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
-        // Reordering must not fall back to positional source paths.
-        Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha", "beta")) },
-        WaitUntilCurrentBatchProcessed,
-        CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
-        StopStream
-      )
-      assert(committedOffsets(checkpointDir) ===
-        Map("alpha" -> memoryOffset(2), "beta" -> memoryOffset(4)))
+        // Run 2: beta then alpha. The plan's leaf order changed, but names are
+        // position-independent, so each source must resume from its own offset. If the offsets
+        // were swapped, alpha would skip its new record and beta would re-read records 21 and 22,
+        // so the fresh sink must hold exactly the two new records.
+        testRealTimeStream(
+            namedStream(input2, "beta").union(namedStream(input1, "alpha")),
+            writer.extraOptions)(
+          AddData(input1, 11),
+          AddData(input2, 23),
+          StartStream(checkpointLocation = checkpointPath),
+          writer.assertUsedBy,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
+          // Reordering must not fall back to positional source paths.
+          Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha", "beta")) },
+          WaitUntilCurrentBatchProcessed,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 11, 23),
+          StopStream
+        )
+        assert(committedOffsets(checkpointDir) ===
+          Map("alpha" -> memoryOffset(2), "beta" -> memoryOffset(4)))
+      }
     }
-  }
 
-  testWithSourceEvolution("RTM restart with an added named source keeps existing source state") {
-    withTempDir { checkpointDir =>
-      val checkpointPath = checkpointDir.getAbsolutePath
-      val input1 = LowLatencyMemoryStream.singlePartition[Int]
+    testWithSourceEvolution(
+        s"RTM restart with an added named source keeps existing source state (${writer.name})") {
+      withTempDir { checkpointDir =>
+        val checkpointPath = checkpointDir.getAbsolutePath
+        val input1 = LowLatencyMemoryStream.singlePartition[Int]
 
-      // Run 1: only alpha.
-      testRealTimeStream(namedStream(input1, "alpha"))(
-        AddData(input1, 1),
-        StartStream(checkpointLocation = checkpointPath),
-        CheckAnswerWithTimeout(rtmTimeoutMs, 1),
-        Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha")) },
-        WaitUntilCurrentBatchProcessed,
-        StopStream
-      )
-      assert(committedOffsets(checkpointDir) === Map("alpha" -> memoryOffset(1)))
+        // Run 1: only alpha.
+        testRealTimeStream(namedStream(input1, "alpha"), writer.extraOptions)(
+          AddData(input1, 1),
+          StartStream(checkpointLocation = checkpointPath),
+          writer.assertUsedBy,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 1),
+          Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha")) },
+          WaitUntilCurrentBatchProcessed,
+          StopStream
+        )
+        assert(committedOffsets(checkpointDir) === Map("alpha" -> memoryOffset(1)))
 
-      // Run 2: add beta. alpha must resume from its committed offset, so the fresh sink must not
-      // contain record 1 again; beta, which has no committed offset, reads from the start.
-      val input2 = LowLatencyMemoryStream.singlePartition[Int]
-      testRealTimeStream(namedStream(input1, "alpha").union(namedStream(input2, "beta")))(
-        AddData(input1, 2),
-        AddData(input2, 3),
-        StartStream(checkpointLocation = checkpointPath),
-        CheckAnswerWithTimeout(rtmTimeoutMs, 2, 3),
-        Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha", "beta")) },
-        WaitUntilCurrentBatchProcessed,
-        CheckAnswerWithTimeout(rtmTimeoutMs, 2, 3),
-        StopStream
-      )
-      assert(committedOffsets(checkpointDir) ===
-        Map("alpha" -> memoryOffset(2), "beta" -> memoryOffset(1)))
+        // Run 2: add beta. alpha must resume from its committed offset, so the fresh sink must
+        // not contain record 1 again; beta, which has no committed offset, reads from the start.
+        val input2 = LowLatencyMemoryStream.singlePartition[Int]
+        testRealTimeStream(
+            namedStream(input1, "alpha").union(namedStream(input2, "beta")),
+            writer.extraOptions)(
+          AddData(input1, 2),
+          AddData(input2, 3),
+          StartStream(checkpointLocation = checkpointPath),
+          writer.assertUsedBy,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 2, 3),
+          Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("alpha", "beta")) },
+          WaitUntilCurrentBatchProcessed,
+          CheckAnswerWithTimeout(rtmTimeoutMs, 2, 3),
+          StopStream
+        )
+        assert(committedOffsets(checkpointDir) ===
+          Map("alpha" -> memoryOffset(2), "beta" -> memoryOffset(1)))
+      }
     }
   }
 
