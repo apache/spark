@@ -921,7 +921,7 @@ See the [configuration page](configuration.html) for information on Spark config
     Container image to use for the Spark application.
     This is usually of the form <code>example.com/repo/spark:v1.0.0</code>.
     This configuration is required and must be provided by the user, unless explicit
-    images are provided for each different container type. Note that <code>{{SPARK_VERSION}}</code> 
+    images are provided for each different container type. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -930,7 +930,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.driver.container.image</code></td>
   <td><code>(value of spark.kubernetes.container.image)</code></td>
   <td>
-    Custom container image to use for the driver. Note that <code>{{SPARK_VERSION}}</code> 
+    Custom container image to use for the driver. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -939,7 +939,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.container.image</code></td>
   <td><code>(value of spark.kubernetes.container.image)</code></td>
   <td>
-    Custom container image to use for executors. Note that <code>{{SPARK_VERSION}}</code> 
+    Custom container image to use for executors. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
