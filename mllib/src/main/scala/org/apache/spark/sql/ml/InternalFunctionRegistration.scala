@@ -21,15 +21,13 @@ import org.apache.spark.sql.{SparkSessionExtensions, SparkSessionExtensionsProvi
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 
 /**
- * Register array_to_vector and aggregate_metrics in the internal function registry.
+ * Register aggregate_metrics in the internal function registry.
  *
  * This is a bit of a hack because we use the [[SparkSessionExtensions]] mechanism to register
  * functions in a global registry. The use of a Scala object makes sure we only do this once.
  */
 object InternalFunctionRegistration {
   def apply(): Unit = ()
-
-  FunctionRegistry.registerInternalExpression[ArrayToVector]("array_to_vector")
 
   FunctionRegistry
     .registerInternalExpression[SummaryBuilderImpl.MetricsAggregate]("aggregate_metrics")

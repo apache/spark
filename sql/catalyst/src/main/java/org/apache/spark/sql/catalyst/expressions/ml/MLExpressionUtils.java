@@ -30,6 +30,17 @@ public class MLExpressionUtils {
 
   private MLExpressionUtils() {}
 
+  public static InternalRow arrayToVector(ArrayData values, boolean containsNull) {
+    if (containsNull) {
+      for (int i = 0; i < values.numElements(); i++) {
+        if (values.isNullAt(i)) {
+          throw new IllegalArgumentException("array_to_vector requires non-null array elements.");
+        }
+      }
+    }
+    return new GenericInternalRow(new Object[] {DENSE_VECTOR_TYPE, null, null, values});
+  }
+
   public static ArrayData vectorToArray(InternalRow vector, boolean asFloat) {
     boolean dense = vector.getByte(0) == DENSE_VECTOR_TYPE;
     if (vector.isNullAt(3) || (!dense && (vector.isNullAt(1) || vector.isNullAt(2)))) {

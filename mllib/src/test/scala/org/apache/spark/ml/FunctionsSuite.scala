@@ -24,10 +24,9 @@ import org.apache.spark.mllib.linalg.{Matrices => OldMatrices, MatrixUDT => OldM
   Vector => OldVector, Vectors => OldVectors, VectorUDT => OldVectorUDT}
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{ScalaUDF, With}
-import org.apache.spark.sql.catalyst.expressions.ml.{VectorPosExplode, VectorScaleShift, VectorToArray}
+import org.apache.spark.sql.catalyst.expressions.ml.{ArrayToVector, VectorPosExplode, VectorScaleShift, VectorToArray}
 import org.apache.spark.sql.functions.{col, from_json, lit, posexplode, rand, struct, transform, typedLit, udf, unwrap_udt, when, wrap_udt}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.ml.ArrayToVector
 import org.apache.spark.sql.types.{ArrayType, BooleanType, DoubleType, FloatType, IntegerType, StringType, StructField, StructType, UserDefinedType}
 
 class FunctionsSuite extends MLTest {
@@ -318,9 +317,8 @@ class FunctionsSuite extends MLTest {
       withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
         for ((input, name) <- Seq(df -> "arr", nested -> "nested.arr")) {
           val result = input.select(array_to_vector(col(name)))
-          assert(result.columns.toSeq === Seq(s"array_to_vector($name)"))
           assert(result.schema.head.dataType === new VectorUDT)
-          assert(!result.schema.head.nullable)
+          assert(result.schema.head.nullable)
           assert(result.queryExecution.analyzed.exists(_.expressions.exists(
             _.exists(_.isInstanceOf[ArrayToVector]))))
           assert(!result.queryExecution.optimizedPlan.exists(_.expressions.exists(
@@ -338,18 +336,20 @@ class FunctionsSuite extends MLTest {
     }
   }
 
-  test("array_to_vector rejects null arrays, null elements, and nonnumeric inputs") {
+  test("array_to_vector propagates null arrays and rejects null elements and nonnumeric inputs") {
     for (codegen <- Seq(true, false)) {
       withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
         val schema = StructType(Seq(StructField("arr", ArrayType(DoubleType), nullable = true)))
-        for (value <- Seq(null, Seq(1.0, null))) {
-          val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(value))), schema)
-          val error = intercept[Exception] {
-            df.select(array_to_vector($"arr")).collect()
-          }
-          assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
-            .exists(_.isInstanceOf[org.apache.spark.SparkRuntimeException]))
+        val nullArray = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(null))), schema)
+        checkAnswer(nullArray.select(array_to_vector($"arr")), Row(null))
+        val df = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(Seq(1.0, null)))), schema)
+        val error = intercept[Exception] {
+          df.select(array_to_vector($"arr")).collect()
         }
+        assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
+          .exists(_.isInstanceOf[IllegalArgumentException]))
       }
     }
     for (dataType <- Seq(IntegerType, ArrayType(StringType), ArrayType(BooleanType))) {

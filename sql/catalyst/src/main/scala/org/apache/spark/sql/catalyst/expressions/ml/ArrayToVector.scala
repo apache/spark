@@ -14,25 +14,25 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.ml
+package org.apache.spark.sql.catalyst.expressions.ml
 
-import org.apache.spark.ml.linalg.VectorUDT
-import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, Cast, CreateNamedStruct, ExpectsInputTypes, Expression, LambdaFunction, Literal, NamedLambdaVariable, RuntimeReplaceable, WrapUDT}
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.catalyst.expressions.{Cast, ExpectsInputTypes, Expression, Literal, RuntimeReplaceable}
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.internal.types.AbstractArrayType
 import org.apache.spark.sql.types._
 
 /**
- * Converts a numeric array to an MLlib dense vector without constructing a JVM vector. Null arrays
- * and null elements are rejected, as in the previous Scala UDF implementation.
+ * Converts a numeric array to the SQL struct of an MLlib dense vector. Null arrays produce null
+ * vectors. Nullable array elements are validated; non-nullable elements need no validation scan.
+ * The ML APIs wrap the result with VectorUDT using wrap_udt.
  */
 case class ArrayToVector(child: Expression)
   extends RuntimeReplaceable with ExpectsInputTypes with UnaryLike[Expression] {
 
-  override val dataType: VectorUDT = new VectorUDT
+  override def dataType: DataType = VectorScaleShift.vectorSqlType
 
-  override def nullable: Boolean = false
+  override def nullable: Boolean = child.nullable
 
   override def prettyName: String = "array_to_vector"
 
@@ -40,20 +40,13 @@ case class ArrayToVector(child: Expression)
     Seq(TypeCollection(AbstractArrayType(NumericType), ArrayType(NullType), NullType))
 
   override lazy val replacement: Expression = {
-    val input = AssertNotNull(child, Seq("array_to_vector input"))
-    val values = child.dataType match {
-      case ArrayType(_, false) => Cast(input, ArrayType(DoubleType, containsNull = false))
-      case _ =>
-        val array = Cast(input, ArrayType(DoubleType, containsNull = true))
-        val element = NamedLambdaVariable("element", DoubleType, nullable = true)
-        ArrayTransform(array, LambdaFunction(
-          AssertNotNull(element, Seq("array_to_vector element")), Seq(element)))
+    val containsNull = child.dataType match {
+      case ArrayType(_, nullable) => nullable
+      case _ => true
     }
-    WrapUDT(CreateNamedStruct(Seq(
-      Literal("type"), Literal(1.toByte),
-      Literal("size"), Literal.create(null, IntegerType),
-      Literal("indices"), Literal.create(null, ArrayType(IntegerType, containsNull = false)),
-      Literal("values"), values)), dataType)
+    StaticInvoke(classOf[MLExpressionUtils], dataType, "arrayToVector",
+      Seq(Cast(child, ArrayType(DoubleType, containsNull)), Literal(containsNull)),
+      returnNullable = false)
   }
 
   override protected def withNewChildInternal(newChild: Expression): ArrayToVector = {

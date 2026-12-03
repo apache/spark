@@ -14,10 +14,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.ml
+package org.apache.spark.sql.catalyst.expressions.ml
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.ml.linalg.VectorUDT
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
@@ -39,8 +38,9 @@ class ArrayToVectorSuite extends SparkFunSuite with ExpressionEvalHelper {
       val inputType = input.dataType.asInstanceOf[ArrayType].copy(containsNull = containsNull)
       val expression = ArrayToVector(BoundReference(0, inputType, nullable = true))
       assert(expression.checkInputDataTypes().isSuccess)
-      assert(expression.dataType === new VectorUDT)
-      assert(!expression.nullable)
+      assert(expression.dataType === VectorScaleShift.vectorSqlType)
+      assert(expression.nullable)
+      assert(expression.replacement.nullable)
       assert(!expression.replacement.exists(_.isInstanceOf[ScalaUDF]))
       val vector = InternalRow(1.toByte, null, null,
         UnsafeArrayData.fromPrimitiveArray(expected.toArray))
@@ -60,12 +60,35 @@ class ArrayToVectorSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("array to vector rejects null arrays and elements") {
-    for (input <- Seq(Literal.create(null, ArrayType(DoubleType)),
-        Literal.create(Seq(1.0, null), ArrayType(DoubleType)))) {
-      checkExceptionInExpression[org.apache.spark.SparkRuntimeException](
-        ArrayToVector(input).replacement, "NOT_NULL_ASSERT_VIOLATION")
+  test("array to vector propagates null arrays") {
+    val inputTypes = Seq(NullType, ArrayType(DoubleType),
+      ArrayType(IntegerType, containsNull = false), ArrayType(NullType))
+    for (inputType <- inputTypes) {
+      val expression = ArrayToVector(BoundReference(0, inputType, nullable = true))
+      assert(expression.nullable)
+      checkEvaluation(expression.replacement, null, InternalRow(null))
     }
+  }
+
+  test("array to vector rejects null elements in nullable arrays") {
+    val input = BoundReference(0, ArrayType(DoubleType), nullable = true)
+    val vector = ArrayToVector(input)
+    val row = InternalRow(Literal.create(Seq(1.0, null), ArrayType(DoubleType)).value)
+    val toUnsafe = org.apache.spark.sql.catalyst.expressions.UnsafeProjection.create(Seq(input))
+    for (data <- Seq(row, toUnsafe(row).copy())) {
+      checkExceptionInExpression[IllegalArgumentException](
+        vector.replacement, data, "array_to_vector requires non-null array elements")
+    }
+  }
+
+  test("array to vector reuses double arrays with non-nullable elements") {
+    val array = UnsafeArrayData.fromPrimitiveArray(Array(1.0, 2.0))
+    val input = BoundReference(0, ArrayType(DoubleType, containsNull = false), nullable = false)
+    val expression = ArrayToVector(input)
+    assert(!expression.nullable)
+    assert(!expression.replacement.nullable)
+    val result = expression.replacement.eval(InternalRow(array)).asInstanceOf[InternalRow]
+    assert(result.getArray(3) eq array)
   }
 
   test("array to vector validates input types") {
@@ -79,7 +102,6 @@ class ArrayToVectorSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("array to vector is registered only as an internal function") {
-    InternalFunctionRegistration()
     val name = FunctionIdentifier("array_to_vector")
     val input = BoundReference(0, ArrayType(DoubleType), nullable = true)
     assert(!FunctionRegistry.builtin.functionExists(name))
