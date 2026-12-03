@@ -82,6 +82,13 @@ trait FunctionResolverUtils {
         case RoutedSqlJsonStarOwner.NoBinding =>
           if (!unresolvedFunction.isDistinct && resolvesToCountBuiltin &&
               hasSingleSimpleStarArgument(unresolvedFunction)) {
+            // Resolve `df("*")` by plan id first, so an unknown or ambiguous plan id fails like in
+            // the fixed-point Analyzer instead of being replaced with `count(1)`.
+            unresolvedFunction.arguments match {
+              case Seq(unresolvedDataFrameStar: UnresolvedDataFrameStar) =>
+                scopes.current.planIdTargetRegistry.resolveStar(unresolvedDataFrameStar)
+              case _ =>
+            }
             normalizeCountExpression(unresolvedFunction)
           } else {
             assertSingleTableStarNotInCountFunction(unresolvedFunction, resolvesToCountBuiltin)

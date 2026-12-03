@@ -31,7 +31,7 @@ import org.apache.spark.sql.types.{DataType, StringType}
  * This type coercion object is only used in the single-pass analyzer and is not part of the
  * [[TypeCoercion]] rules used in the fixed-point analyzer.
  *
- * When the database object (e.g. [[View]]) or the session has a custom default collation and a
+ * When the database object (e.g. [[View]]) has a custom default collation and a
  * resolving expression's dataType is the companion object [[StringType]], we need to treat the
  * dataType as a collated [[StringType]]. To do this, we wrap the expression with a cast to a
  * [[StringType]] with the default collation or change the dataType to [[StringType]] with the
@@ -42,7 +42,9 @@ import org.apache.spark.sql.types.{DataType, StringType}
 object DefaultCollationTypeCoercion {
 
   /**
-   * Apply default collation from a [[View]] or session to the expression.
+   * Apply the default collation of the enclosing database object to the expression. Only
+   * [[ViewResolver]] pushes a default collation; at the root it is `None`, so no default
+   * collation is applied.
    *
    * If the default collation is UTF8_BINARY, it does not need to be applied since it's a noop.
    */

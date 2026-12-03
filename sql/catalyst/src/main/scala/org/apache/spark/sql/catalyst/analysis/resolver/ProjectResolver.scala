@@ -101,6 +101,7 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
           resolvedChildWithMetadataColumns = resolvedChildWithMetadataColumns
         )
       } else if (resolvedProjectList.hasLateralColumnAlias) {
+        queryBlockScopes.current.clearAggregateState()
         buildProjectWithLca(
           resolvedProjectList = resolvedProjectList,
           resolvedChildWithMetadataColumns = resolvedChildWithMetadataColumns,
@@ -110,6 +111,9 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
           )
         )
       } else {
+        // A [[Project]] that does not become an [[Aggregate]] hides the [[Aggregate]] below it from
+        // a [[Sort]] above, like in the fixed-point Analyzer.
+        queryBlockScopes.current.clearAggregateState()
         val resolvedProject =
           Project(resolvedProjectList.expressions, resolvedChildWithMetadataColumns)
 

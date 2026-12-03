@@ -1643,10 +1643,12 @@ class ExpressionResolver(
   /**
    * Records the attribute in [[ExpressionTreeTraversal.referencedAttributes]], and additionally
    * in [[OperatorResolutionContext.referencedMetadataColumns]] if it is a metadata column present
-   * in [[NameScope.hiddenOutput]]. Both maps are keyed by [[ExprId]] and consumers only test key
-   * membership (e.g. [[NameScope.resolveMissingAttributesByHiddenOutput]] inserts the instance from
-   * hidden output, not the recorded one), so re-recording the same [[ExprId]] with a differently
-   * decorated instance is immaterial.
+   * in [[NameScope.hiddenOutput]]. Both maps are keyed by [[ExprId]] and a later reference to
+   * the same [[ExprId]] replaces the recorded instance, so the last one is kept. For metadata
+   * columns this matters: [[InsertsMetadataColumns]] inserts `referencedMetadataColumns.values()`
+   * into the child, so the kept instance (with its qualifier and other decorations) is the one
+   * that appears in the plan. [[NameScope.resolveMissingAttributesByHiddenOutput]] only tests key
+   * membership of `referencedAttributes` and inserts the instance from hidden output.
    */
   private def addReferencedAttribute(attribute: Attribute): Unit = {
     traversals.current.referencedAttributes.put(attribute.exprId, attribute)

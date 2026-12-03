@@ -317,9 +317,14 @@ class NameScope(
    *
    * In this case, even though `col1` is not in the main output, we should resolve it from the
    * hidden one.
+   *
+   * Also resets [[shouldPreferHiddenOutput]]: [[overwrite]] copies the marks forward, so a
+   * [[Filter]] or [[RepartitionByExpression]] above a HAVING clause would otherwise inherit its
+   * preference for hidden output over the SELECT list aliases.
    */
   def markScopeForHiddenOutputResolution(): Unit = {
     canResolveNameByHiddenOutput = true
+    shouldPreferHiddenOutput = false
   }
 
   /**

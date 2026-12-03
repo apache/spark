@@ -490,10 +490,12 @@ class ResolverGuard(
 
   /**
    * [[SetOperationLikeResolver]] always deduplicates [[Union]] child outputs after type coercion,
-   * which matches the fixed-point [[Analyzer]] only when the legacy flags
+   * which is what the fixed-point [[Analyzer]] does with the default values of
    * [[SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED]] and
-   * [[SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION]] are enabled. Otherwise the
-   * fixed-point [[Analyzer]] can keep duplicate expression IDs in the [[Union]] output.
+   * [[SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION]]. Both settings are internal and
+   * default to true. Setting either to false selects the legacy deduplication, which the
+   * single-pass resolver does not implement, so the plan falls back to the fixed-point
+   * [[Analyzer]].
    */
   private def checkUnion(union: Union) = {
     if (union.byName) {
