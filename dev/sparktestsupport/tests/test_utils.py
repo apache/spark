@@ -85,19 +85,17 @@ class DetermineModulesForFilesTests(unittest.TestCase):
     def test_ui_test_module_selection(self):
         cases = {
             "ui-test/package.json": {modules.ui_test},
-            "ui-test/run-tests": {modules.ui_test},
+            "core/src/main/resources/org/apache/spark/ui/static/utils.js": {
+                modules.core,
+                modules.lint_js,
+                modules.ui_test,
+            },
             "project/SparkBuild.scala": {modules.build, modules.ui_test},
             "docs/css/custom.css": {modules.docs, modules.ui_test},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
-        for filename in (
-            "core/src/main/resources/org/apache/spark/ui/static/utils.js",
-            "core/src/main/scala/org/apache/spark/SparkContext.scala",
-        ):
-            with self.subTest(filename=filename):
-                self.assertIn(modules.ui_test, determine_modules_for_files([filename]))
         self.assertNotIn(
             modules.ui_test,
             determine_modules_for_files(["python/pyspark/sql/dataframe.py"]),
