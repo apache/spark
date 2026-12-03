@@ -64,6 +64,7 @@ private[sql] class RealTimeBatchReaderWrap(
     deadlineMs: Long,
     offsets: CollectionAccumulator[PartitionOffsetWithIndex]) extends PartitionReader[InternalRow] {
   private var finished = false
+  private var readAttempted = false
   private var closeFailure: Option[Throwable] = None
 
   TaskContext.get().addTaskPreCompletionListener(new TaskCompletionListener {
@@ -93,7 +94,9 @@ private[sql] class RealTimeBatchReaderWrap(
 
   override def next(): Boolean = {
     if (finished) return false
-    while (reader.hasPendingRecords || LowLatencyClock.getTimeMillis() < deadlineMs) {
+    while (reader.hasPendingRecords || LowLatencyClock.getTimeMillis() < deadlineMs ||
+        (!readAttempted && reader.completedOffset.isEmpty)) {
+      readAttempted = true
       if (reader.readNext(deadlineMs)) {
         return true
       }

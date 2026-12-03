@@ -32,7 +32,7 @@ import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{CollectionAccumulator, ThreadUtils}
 
 class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
   private val sourceName = "PythonFailureSource"
@@ -253,11 +253,12 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  Seq("block", "block_after_grant").foreach { mode =>
+  Seq("block", "block_after_grant", "late_block").foreach { mode =>
     test(s"task cancellation stops a Python process blocked inside poll - mode=$mode") {
       withTempDir { directory =>
         val marker = new File(directory, "pid")
-        val (factory, partition) = input(mode, marker.getCanonicalPath)
+        val (factory, partition) = input(
+          if (mode == "late_block") "block" else mode, marker.getCanonicalPath)
         val sc = spark.sparkContext
         val group = s"cancel-python-real-time-poll-$mode"
         implicit val ec: ExecutionContext = ExecutionContext.global
@@ -266,7 +267,11 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
           try {
             sc.parallelize(Seq(partition), 1).map { p =>
               val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
-              try reader.readNext(LowLatencyClock.getTimeMillis() + 1000L) finally reader.close()
+              val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+              val wrapper = new RealTimeBatchReaderWrap(reader,
+                if (mode == "late_block") 0L else LowLatencyClock.getTimeMillis() + 1000L,
+                reports)
+              try wrapper.next() finally wrapper.close()
             }.collect()
           } finally sc.clearJobGroup()
         }

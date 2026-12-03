@@ -142,8 +142,11 @@ class SupportsRealTimeMode(ABC):
     If a successful operator finishes reading early, Spark consumes the remaining records from
     the current finite response and records its completed offset. It denies additional polls.
     Completing the admitted finite poll can extend task completion past the trigger deadline.
-    If no partition completes a poll, the stream keeps its starting offset. Partial reports
-    contain only completed poll positions; the default merger omits unreported partitions.
+    If initialization passes the trigger deadline, the first read still admits one poll with zero
+    timeout. Its records are delivered normally and its offset is reported after the finite
+    response completes. Zero timeout does not interrupt connector code or bound response duration.
+    A reader that is never created sends no report; the default merger omits unreported partitions.
+    If no partition reports, the stream keeps its starting offset.
     Failed or canceled attempts can replay records from their last committed offset. If worker
     termination interrupts an open response, the connector's ``close()`` callback may be skipped.
     """

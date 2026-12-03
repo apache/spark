@@ -31,6 +31,7 @@ import org.apache.hadoop.fs.Path
 import org.json4s.jackson.JsonMethods.parse
 import org.mockito.Mockito._
 
+import org.apache.spark.SparkException
 import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory}
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF, TestScalarPandasUDF}
@@ -1585,6 +1586,139 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         }
       }
     }
+  }
+
+  Seq("rows", "empty", "null", "poll-error", "iterator-error", "offset-error").foreach { mode =>
+    test(s"initial zero-timeout response after deadline uses normal transport - $mode") {
+      val response = mode match {
+        case "empty" => "return iter([]), self.start"
+        case "null" => "return iter([]), None"
+        case "poll-error" => "raise RuntimeError('initial poll failed')"
+        case "iterator-error" =>
+          """def records():
+            |            yield (1,)
+            |            raise RuntimeError('initial iterator failed')
+            |        return records(), 3""".stripMargin
+        case "offset-error" => "return iter([(1,)]), float('nan')"
+        case _ => "return iter([(1,), (2,), (3,)]), 3"
+      }
+      val source = registerSource(sourceScript.replace(
+        "assert timeout <= float(self.options.get(\"maxpolltimeout\", \"1\"))",
+        "assert timeout == 0").replace(
+        "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3", response))
+      val ds = new PythonDataSourceV2
+      ds.setShortName(sourceName)
+      val schema = StructType.fromDDL("id INT")
+      val options = new CaseInsensitiveStringMap(Map("end" -> "100").asJava)
+      val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+        ds, sourceName, schema, options)
+      try {
+        driver.init()
+        driver.prepareForRealTimeMode()
+        val partition = driver.planRealTimePartitions("""{"0":5}""").head
+        val function = source.createPythonFunction(
+          ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
+        val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
+        def run(): Vector[Vector[Int]] =
+          spark.sparkContext.parallelize(Seq(partition), 1).map { input =>
+            val previousClock = LowLatencyClock.getClock
+            LowLatencyClock.setClock(new ManualClock(1000L))
+            try {
+              // A replacement attempt must also succeed with the same already expired deadline.
+              (1 to 2).map { _ =>
+                val reader = new PythonRealTimePartitionReaderFactory(
+                  function, schema, 1, 10000000L, function.envVars.asScala.toMap)
+                  .createReader(PythonRealTimeInputPartition(0, input))
+                  .asInstanceOf[SupportsRealTimeBatchRead]
+                val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+                try {
+                  assert(reader.completedOffset.isEmpty)
+                  val rows = Vector.newBuilder[Int]
+                  val outcome = Try {
+                    while (wrapper.next()) rows += wrapper.get().getInt(0)
+                  }
+                  if (mode.endsWith("error")) {
+                    val message = outcome.failed.get.getMessage
+                    assert(message.contains(if (mode == "offset-error") "JSON" else "initial"))
+                    assert(reader.completedOffset.isEmpty)
+                    assert(Try(wrapper.close()).isFailure)
+                    assert(Try(reader.stopPolling()).isFailure)
+                    throw outcome.failed.get
+                  } else {
+                    outcome.get
+                    assert(!wrapper.next())
+                    assert(reader.completedOffset.nonEmpty)
+                    wrapper.close()
+                  }
+                  rows.result()
+                } finally reader.close()
+              }.toVector
+            } finally LowLatencyClock.setClock(previousClock)
+          }.collect().head
+        if (mode.endsWith("error")) {
+          val error = intercept[SparkException] { run() }
+          assert(error.getMessage.contains(if (mode == "offset-error") "JSON" else "initial"))
+          assert(reports.value.isEmpty)
+        } else {
+          val expectedRows = if (mode == "rows") Vector(1, 2, 3) else Vector.empty
+          assert(run() == Vector(expectedRows, expectedRows))
+          val token = if (mode == "null") "null" else if (mode == "empty") "5" else "3"
+          assert(reports.value.size() == 2)
+          reports.value.asScala.foreach { report =>
+            assert(parse(report.partitionOffset.asInstanceOf[PythonStreamingSourcePartitionOffset]
+              .json) == parse(s"""{"partition":0,"offset":$token}"""))
+          }
+        }
+      } finally driver.stop()
+    }
+  }
+
+  test("late empty initial response preserves its peer alongside completed progress") {
+    val source = registerSource(sourceScript.replace(
+      "return [InputPartition(start[\"0\"])]",
+      "return [InputPartition(value) for value in start.values()]").replace(
+      "assert timeout <= float(self.options.get(\"maxpolltimeout\", \"1\"))",
+      "assert timeout == 0").replace(
+      "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
+      "return (iter([]), self.start) if self.start == 9 else (iter([(8,)]), 8)"))
+    val ds = new PythonDataSourceV2
+    ds.setShortName(sourceName)
+    val schema = StructType.fromDDL("id INT")
+    val options = new CaseInsensitiveStringMap(Map("end" -> "100").asJava)
+    val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+      ds, sourceName, schema, options)
+    try {
+      driver.init()
+      driver.prepareForRealTimeMode()
+      val partitions = driver.planRealTimePartitions("""{"0":5,"1":9}""")
+      val function = source.createPythonFunction(
+        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
+      val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
+      val rows = spark.sparkContext.parallelize(partitions.zipWithIndex.toSeq, 1)
+        .flatMap { case (partition, index) =>
+          val reader = new PythonRealTimePartitionReaderFactory(
+            function, schema, 1, 10000000L, function.envVars.asScala.toMap)
+            .createReader(PythonRealTimeInputPartition(index, partition))
+            .asInstanceOf[SupportsRealTimeBatchRead]
+          val previousClock = LowLatencyClock.getClock
+          LowLatencyClock.setClock(new ManualClock(1000L))
+          val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+          try {
+            val result = Vector.newBuilder[Int]
+            while (wrapper.next()) result += wrapper.get().getInt(0)
+            result.result()
+          } finally {
+            try wrapper.close() finally LowLatencyClock.setClock(previousClock)
+          }
+        }.collect().toVector
+      assert(rows == Vector(8))
+      val positions = reports.value.asScala.map(_.partitionOffset
+        .asInstanceOf[PythonStreamingSourcePartitionOffset].json).toArray
+      assert(positions.length == 2)
+      val merged = driver.mergeOffsets(positions)
+      assert(parse(merged) == parse("""{"0":8,"1":9}"""))
+      assert(driver.planRealTimePartitions(merged).length == 2)
+    } finally driver.stop()
   }
 
   test("approved default merge omits an unread peer and replans only reported positions") {

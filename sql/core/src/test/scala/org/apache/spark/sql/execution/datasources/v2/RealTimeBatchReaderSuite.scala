@@ -67,6 +67,42 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
     }
   }
 
+  Seq(0, 3).foreach { count =>
+    test(s"initial response after deadline delivers every row exactly once - rows=$count") {
+      withClock { clock =>
+        clock.setTime(1000L)
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        var calls = 0
+        val reader = new SupportsRealTimeBatchRead {
+          override val partitionIndex: Int = 0
+          override def readNext(deadlineMs: Long): Boolean = {
+            assert(deadlineMs == 20L)
+            calls += 1
+            assert(calls <= count + 1)
+            calls <= count
+          }
+          override def hasPendingRecords: Boolean = calls > 0 && calls <= count
+          override def completedOffset: Option[PartitionOffset] =
+            if (calls == count + 1) Some(Position(count)) else None
+          override def stopPolling(): Unit = {}
+          override def next(): Boolean = fail("Unexpected row-reader call")
+          override def get(): InternalRow = InternalRow(calls)
+          override def close(): Unit = {}
+        }
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        try {
+          val rows = Iterator.continually(wrapper.next()).takeWhile(identity)
+            .map(_ => wrapper.get().getInt(0)).toVector
+          assert(rows == (1 to count).toVector)
+          assert(calls == count + 1)
+          assert(reports.value.get(0).partitionOffset == Position(count))
+          assert(!wrapper.next())
+          assert(calls == count + 1)
+        } finally wrapper.close()
+      }
+    }
+  }
+
   test("empty responses retry before deadline and report their completed offset") {
     withClock { clock =>
       val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
@@ -192,7 +228,6 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
           override def close(): Unit = {}
         }
         val wrapper = new RealTimeBatchReaderWrap(reader, 0L, reports)
-        assert(!wrapper.next())
         wrapper.close()
         assert(reports.value.size() == completed.size)
         if (completed.nonEmpty) assert(reports.value.get(0).partitionOffset == null)
