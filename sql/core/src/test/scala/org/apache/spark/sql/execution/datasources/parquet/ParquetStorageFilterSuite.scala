@@ -614,7 +614,7 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
         createFilter(Seq(GreaterThanOrEqual(key, Literal(10L))), requested)
       def read(key: Expression): Unit = readAll(path, filterOn(key))._2.close()
       def assertPropagates(thrown: SparkException, original: Class[_]): Unit = {
-        assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown),
+        assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown, skipUpgradeErrors = false),
           s"ignoreCorruptFiles must not be able to read this as a corrupt file; got $thrown")
         assert(original.isInstance(thrown.getCause) &&
           thrown.getCause.getMessage.contains("refuses 7"),
@@ -645,7 +645,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       val internal = intercept[UnknownError] {
         read(OnKey(bound, at = 7L, error = new InternalError(_)))
       }
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(internal) &&
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(internal,
+          skipUpgradeErrors = false) &&
         internal.getCause.isInstanceOf[InternalError], s"got $internal")
 
       // An AssertionError is not fatal, so the reader falls back on it as on any other error.
@@ -710,7 +711,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
     Seq(new InternalError("expression"), under(1, new InternalError("expression"))).foreach { e =>
       val thrown = intercept[UnknownError](rethrow(e, fromRead = false))
       assert(thrown.getCause.isInstanceOf[InternalError], s"got $thrown")
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown), s"got $thrown")
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown,
+          skipUpgradeErrors = false), s"got $thrown")
     }
     fallsBack(new AssertionError("not fatal"), fromRead = false)
 
@@ -789,7 +791,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
           }
         }
         assert(killed.getMessage.contains("task kill") &&
-          !DataSourceUtils.shouldIgnoreCorruptFileException(killed), s"got $killed")
+          !DataSourceUtils.shouldIgnoreCorruptFileException(killed,
+              skipUpgradeErrors = false), s"got $killed")
       }
     }
   }
@@ -844,7 +847,7 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       }
       assert(thrown.getCause.isInstanceOf[TaskKilledException],
         s"the kill must reach the task; got $thrown")
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown),
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown, skipUpgradeErrors = false),
         s"and ignoreCorruptFiles must not be able to swallow it; got $thrown")
     }
   }
@@ -1593,7 +1596,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       assert(killed.isInstanceOf[SparkException] && killed.getMessage.contains("task kill") &&
         killed.getCause != null && killed.getCause.getClass == plainError.getClass,
         s"the kill must go out from the decoding catch, around the decoding error; got $killed")
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(killed), s"got $killed")
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(killed,
+          skipUpgradeErrors = false), s"got $killed")
     }
   }
 
@@ -2270,7 +2274,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       assert(!ParquetStorageFilter.isSupportedKeyType(dt),
         s"$dt should NOT be a supported key type")
       val e = intercept[SparkException](ValueCopier.forType(dt))
-      assert(e.isInternalError && !DataSourceUtils.shouldIgnoreCorruptFileException(e),
+      assert(e.isInternalError && !DataSourceUtils.shouldIgnoreCorruptFileException(e,
+          skipUpgradeErrors = false),
         s"an unsupported key type is the reader's bug, which must fail loudly; got $e")
     }
   }
