@@ -43,7 +43,8 @@ import org.apache.spark.util.SystemClock
  * wrapping the logical plan, which is how a user actually names a Kafka source. The checks confirm
  * that named Kafka sources get name-keyed checkpoint paths and a v2 name-keyed offset log under
  * RTM, that restarts which reorder sources or change their topics keep each name tied to its own
- * offsets, and that the naming enforcement rules fire on the RTM path.
+ * offsets, that duplicate source names are rejected when an RTM query starts, and that an unnamed
+ * Kafka source is rejected at load(), before any trigger applies.
  */
 class KafkaRealTimeModeSourceEvolutionSuite extends KafkaSourceTest with Matchers {
   import testImplicits._
@@ -70,8 +71,10 @@ class KafkaRealTimeModeSourceEvolutionSuite extends KafkaSourceTest with Matcher
   }
 
   /**
-   * Timeout for RTM answer checks. RTM batches are time-boxed rather than data-driven, so a check
-   * has to wait for at least one batch boundary.
+   * Timeout for RTM answer checks. `ContinuousMemorySink` receives each row as the task writes
+   * it, before the batch ends, so the timeout only needs to cover query and task startup and
+   * processing latency; tests that need a batch boundary wait for one with
+   * `WaitUntilCurrentBatchProcessed`.
    */
   private val rtmTimeoutMs = 60000L
 
@@ -103,8 +106,8 @@ class KafkaRealTimeModeSourceEvolutionSuite extends KafkaSourceTest with Matcher
   }
 
   /**
-   * The per-source checkpoint path suffixes the query resolved, read off the executed plan's
-   * `StreamingDataSourceV2Relation.metadataPath`.
+   * The per-source checkpoint path suffixes the query resolved, read off the `metadataPath` of
+   * each `StreamingDataSourceV2Relation` in the query's logical plan.
    */
   private def sourceMetadataPathSuffixes(query: StreamExecution): Set[String] = {
     val paths = query.logicalPlan.collect {
@@ -365,10 +368,11 @@ class KafkaRealTimeModeSourceEvolutionSuite extends KafkaSourceTest with Matcher
   }
 
   // ==========================
-  // Enforcement under RTM
+  // Naming enforcement
   // ==========================
 
-  testWithSourceEvolution("RTM rejects an unnamed Kafka source when enforcement is enabled") {
+  testWithSourceEvolution(
+      "unnamed Kafka source is rejected at load() when enforcement is enabled") {
     val topic = newTopic()
     testUtils.createTopic(topic, partitions = 1)
 

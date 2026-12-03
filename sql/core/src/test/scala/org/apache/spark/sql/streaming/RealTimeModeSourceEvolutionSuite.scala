@@ -51,8 +51,10 @@ class RealTimeModeSourceEvolutionSuite extends StreamRealTimeModeSuiteBase {
   import testImplicits._
 
   /**
-   * Timeout for RTM answer checks. RTM batches are time-boxed rather than data-driven, so a check
-   * has to wait for at least one batch boundary.
+   * Timeout for RTM answer checks. `ContinuousMemorySink` receives each row as the task writes
+   * it, before the batch ends, so the timeout only needs to cover query and task startup and
+   * processing latency; tests that need a batch boundary wait for one with
+   * `WaitUntilCurrentBatchProcessed`.
    */
   private val rtmTimeoutMs = 60000L
 
@@ -92,10 +94,10 @@ class RealTimeModeSourceEvolutionSuite extends StreamRealTimeModeSuiteBase {
   }
 
   /**
-   * The per-source checkpoint path suffixes the query resolved, read off the executed plan's
-   * `StreamingDataSourceV2Relation.metadataPath`. Read from the plan rather than the filesystem
-   * because a memory stream never writes anything under `sources/`, so the directories are not
-   * materialized on disk.
+   * The per-source checkpoint path suffixes the query resolved, read off the `metadataPath` of
+   * each `StreamingDataSourceV2Relation` in the query's logical plan. Read from the plan rather
+   * than the filesystem because a memory stream never writes anything under `sources/`, so the
+   * directories are not materialized on disk.
    */
   private def sourceMetadataPathSuffixes(query: StreamExecution): Set[String] = {
     val paths = query.logicalPlan.collect {
@@ -282,9 +284,7 @@ class RealTimeModeSourceEvolutionSuite extends StreamRealTimeModeSuiteBase {
 
       // Two distinct streams sharing one name would collide on a single `sources/<name>` path
       // and on a single offset-map key. The duplicate check runs during `start()` analysis and
-      // throws synchronously, so it surfaces out of `testStream`. `ContinuousMemorySink` is used
-      // because it is RTM-allowlisted; the RTM sink check runs before write analysis and would
-      // otherwise mask the error under test.
+      // throws synchronously, so it surfaces out of `testStream`.
       checkError(
         exception = intercept[AnalysisException] {
           testRealTimeStream(
