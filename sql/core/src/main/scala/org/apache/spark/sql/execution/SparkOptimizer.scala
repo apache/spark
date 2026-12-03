@@ -99,12 +99,11 @@ class SparkOptimizer(
         RewriteDistinctAggregates),
       Batch("Pushdown Filters from PartitionPruning", fixedPoint,
         PushDownPredicates),
-      // After the pushdown, which moves the placeholder of a per-partition runtime bloom filter
-      // along its key.
-      Batch("Insert per-partition runtime filter joins", Once,
-        InsertPerPartitionRuntimeFilterJoins),
       Batch("Cleanup filters that cannot be pushed down", Once,
         CleanupDynamicPruningFilters,
+        // After the pushdown, which moves the placeholder of a per-partition runtime bloom filter
+        // along its key.
+        CleanupPerPartitionRuntimeFilters,
         // cleanup the unnecessary TrueLiteral predicates
         BooleanSimplification,
         PruneFilters),
@@ -143,6 +142,7 @@ class SparkOptimizer(
         EliminateLimits),
       Batch("User Provided Optimizers", fixedPoint, experimentalMethods.extraOptimizations: _*),
       Batch("Replace CTE with Repartition", Once, ReplaceCTERefWithRepartition),
+      Batch("Replace Repartition with CTE Reuse", Once, ReplaceRepartitionWithCTEReuse),
       // Must run last: it inspects the final plan shape to mark scans that can run in a single
       // task, and no subsequent rule should reshape the plan or copy the marked scan nodes.
       Batch("MarkSingleTaskExecution", Once, MarkSingleTaskExecution)))
@@ -153,7 +153,7 @@ class SparkOptimizer(
       // ANALYZE needs the driver session; do not leave it to ConstantFolding.
       EvaluateParseSql.ruleName,
       // The placeholder of a per-partition runtime bloom filter cannot be evaluated.
-      InsertPerPartitionRuntimeFilterJoins.ruleName,
+      CleanupPerPartitionRuntimeFilters.ruleName,
       // A plan with a Python UDF in a higher-order function lambda passes analysis only because
       // this rule lifts the UDF out of the lambda.
       ExtractPythonUDFFromLambda.ruleName,
@@ -172,6 +172,7 @@ class SparkOptimizer(
       V2ScanPartitioningAndOrdering.ruleName,
       V2Writes.ruleName,
       ReplaceCTERefWithRepartition.ruleName,
+      ReplaceRepartitionWithCTEReuse.ruleName,
       // CleanupDynamicPruningFilters finalizes the DPP predicates inserted by PartitionPruning --
       // notably rewriting non-deterministic ones to `true` so they are not re-evaluated. That is
       // correctness behavior, not an optional optimization, so the rule must not be excludable.
