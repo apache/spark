@@ -188,10 +188,13 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     time, as before, so that its state stays bounded. Where it keeps the earlier eviction, it logs
     a warning at its first micro-batch, as that eviction can miss matches; start it from a new
     checkpoint to use the new eviction.
-  - State format version 4 orders the state of each input by the column that evicts it, and
-    records that order in the checkpoint. A restart that would order it differently, for example
-    after a change of the join condition, fails with
-    `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE`; start the query from a new checkpoint.
+  - State format version 4 orders the state of each input by the column or cast that evicts it,
+    and records that order in the checkpoint. For a cast, it also records the source type, and
+    the session time zone and the ANSI mode when they change the value of the cast or whether it
+    evicts. A restart that would order it differently, for example after a change of the join
+    condition, or of `spark.sql.session.timeZone` or `spark.sql.ansi.enabled` for such a cast,
+    fails with `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE`; start the query from a new
+    checkpoint.
     The exception is an input whose state is not indexed after the restart, because it no longer
     has an event time or a watermark in the join keys: when the join emits no unmatched rows of
     that input, the restart only logs a warning, and the rows stored before it are never
