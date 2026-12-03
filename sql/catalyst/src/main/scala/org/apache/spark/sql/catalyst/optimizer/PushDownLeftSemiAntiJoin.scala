@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * This rule is a variant of [[PushPredicateThroughNonJoin]] which can handle
@@ -83,9 +84,13 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
       val partitionAttrs = AttributeSet(w.partitionSpec.flatMap(_.references)) ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(partitionAttrs), _.reduce(And))
 
-    // LeftSemi/LeftAnti over Union
-    case Join(union: Union, rightOp, LeftSemiOrAnti(joinType), joinCond, hint)
-        if canPushThroughCondition(union.children, joinCond, rightOp) =>
+    // LeftSemi/LeftAnti over Union. A stream-stream join stays above a streaming Union: pushing
+    // it down plans one stateful join per Union child, and each owns state keyed by its operator
+    // id, so a checkpoint only fits the plan with the number of joins it was written with.
+    case join @ Join(union: Union, rightOp, LeftSemiOrAnti(joinType), joinCond, hint)
+        if canPushThroughCondition(union.children, joinCond, rightOp) &&
+          (!join.isStateful ||
+            conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION)) =>
       if (joinCond.isEmpty) {
         // Push down the Join below Union
         val newGrandChildren = union.children.map { Join(_, rightOp, joinType, joinCond, hint) }
