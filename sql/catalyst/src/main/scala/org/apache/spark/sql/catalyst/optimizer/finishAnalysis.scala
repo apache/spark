@@ -101,7 +101,8 @@ object EvalInlineTables extends Rule[LogicalPlan] with CastSupport {
     /** Evaluates one of the expressions of the given inline table. */
     def evalExpression(table: ResolvedInlineTable, e: Expression): Any = {
       try {
-        prepareForEval(e).eval()
+        // Inline tables can also be evaluated during analysis, before optimizer insertion runs.
+        InsertVariantCanonicalizationInExpressions.canonicalizeExpression(prepareForEval(e)).eval()
       } catch {
         case NonFatal(ex) =>
           table.failAnalysis(

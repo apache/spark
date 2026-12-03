@@ -1165,6 +1165,41 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     }
   }
 
+  test("equality-based aggregates compare Variants by value") {
+    // 1, 1.0 and 1.00 are one value in three encodings, and so are the two objects.
+    val numbers = Seq("1", "1.0", "1.00", "2", "2").toDF("json")
+      .selectExpr("parse_json(json) AS v")
+    val objects = Seq("""{"a":1,"b":2}""", """{"b":2,"a":1}""").toDF("json")
+      .selectExpr("parse_json(json) AS v")
+    def sorted(elements: String, field: String): String =
+      s"array_sort(transform($elements, x -> $field(x)))"
+
+    withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "true") {
+      Seq("collect_set(v)", "collect_set(DISTINCT v)", "collect_union(array(v))").foreach {
+        aggregate =>
+          checkAnswer(numbers.selectExpr(sorted(aggregate, "to_json")), Row(Seq("1", "2")))
+      }
+      checkAnswer(numbers.selectExpr("size(collect_set(array(v)))"), Row(2))
+      checkAnswer(numbers.selectExpr("size(collect_set(named_struct('v', v)))"), Row(2))
+      checkAnswer(numbers.selectExpr("size(collect_set(v) OVER ())"), Seq.fill(5)(Row(2)))
+      checkAnswer(numbers.selectExpr("to_json(mode(v))"), Row("1"))
+      checkAnswer(objects.selectExpr("size(collect_set(v))"), Row(1))
+      // The collected elements are returned in their canonical encoding.
+      checkAnswer(
+        numbers.selectExpr(sorted("collect_set(v)", "schema_of_variant")),
+        Row(Seq("BIGINT", "BIGINT")))
+      // An aggregate that does not compare its inputs keeps every value as it was written.
+      checkAnswer(
+        numbers.selectExpr(sorted("collect_list(v)", "schema_of_variant")),
+        Row(Seq("BIGINT", "BIGINT", "BIGINT", "DECIMAL(1,0)", "DECIMAL(1,0)")))
+    }
+    withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "false") {
+      checkAnswer(numbers.selectExpr("size(collect_set(v))"), Row(4))
+      checkAnswer(numbers.selectExpr("to_json(mode(v))"), Row("2"))
+      checkAnswer(objects.selectExpr("size(collect_set(v))"), Row(2))
+    }
+  }
+
   test("group/order/join variant are disabled") {
     checkError(
       exception = intercept[AnalysisException] {
