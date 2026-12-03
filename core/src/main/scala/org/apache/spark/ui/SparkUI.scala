@@ -78,8 +78,13 @@ private[spark] class SparkUI private (
 
   /**
    * Attach all existing handlers to ServerInfo.
+   *
+   * Synchronized like `attachHandler`, because `YarnSchedulerBackend.addWebUIFilter` adds
+   * filters to `handlers` under this lock. If it runs while `ServerInfo.addHandler` adds its
+   * own filters to the same handler, Jetty can lose the added filter but keep its mapping,
+   * and the handler start fails with "No filter named ...".
    */
-  def attachAllHandlers(): Unit = {
+  def attachAllHandlers(): Unit = synchronized {
     // Attach all handlers that have been added already, but not yet attached.
     serverInfo.foreach { server =>
       server.removeHandler(initHandler)
