@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.catalog.{
   TemporaryViewRelation,
   UnresolvedCatalogRelation
 }
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View => LogicalView}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
@@ -534,8 +534,21 @@ class RelationResolution(
         // them, so expose such view columns as "annotated" strings, as
         // `SessionCatalog.getTableMetadata` does for a v1 view.
         val viewTable = V1Table.toCatalogTable(catalog, ident, v)
-        createDataSourceV1Scan(viewTable.copy(
-          schema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)))
+        // A metric view does not use a schema mode, and `viewSchemaMode` rejects the one it stores.
+        val evolves = !CatalogTable.isMetricView(viewTable) &&
+          (viewTable.viewSchemaMode == SchemaEvolution ||
+            viewTable.viewSchemaMode == SchemaTypeEvolution)
+        val schema = if (evolves) {
+          // These views return the columns of their body, and the schema sync compares their
+          // schema with the body's output, so type it under the configs the body resolves under.
+          SQLConf.withExistingConf(LogicalView.effectiveSQLConf(
+              viewTable.viewSQLConfigs, isTempView = false, viewTable.createVersion)) {
+            CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
+          }
+        } else {
+          CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
+        }
+        createDataSourceV1Scan(viewTable.copy(schema = schema))
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,
       // either it must be session catalog, or tracksPartitionsInCatalog

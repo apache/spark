@@ -159,6 +159,37 @@ trait CreateViewSuiteBase extends QueryTest with DDLCommandTestUtils {
     }
   }
 
+  test("SPARK-62436: view created with first-class CHAR/VARCHAR types is read without them") {
+    // The body computes the CHAR/VARCHAR columns, because a view whose body reads them from a
+    // table cannot be read without first-class CHAR/VARCHAR types.
+    val body = "SELECT CAST('ab' AS CHAR(5)) AS c, CAST('xy' AS VARCHAR(3)) AS v"
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      Seq(
+        "preserve" -> SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key,
+        "standard" -> SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).foreach { case (mode, key) =>
+        val view = s"$catalog.$namespace.v_create_char_read_$mode"
+        withSQLConf(key -> "true") {
+          sql(s"CREATE VIEW $view AS $body")
+        }
+        checkAnswer(spark.table(view), Row("ab   ", "xy"))
+
+        // An evolution view returns the columns of its body, which keeps the first-class types
+        // it was created with, so only a query that does not return them works.
+        Seq("EVOLUTION", "TYPE EVOLUTION").foreach { schemaMode =>
+          val evolutionView = s"${view}_${schemaMode.toLowerCase(Locale.ROOT).replace(' ', '_')}"
+          withSQLConf(key -> "true") {
+            sql(s"CREATE VIEW $evolutionView WITH SCHEMA $schemaMode AS $body")
+          }
+          checkAnswer(sql(s"SELECT count(*) FROM $evolutionView"), Row(1))
+        }
+      }
+    }
+  }
+
   test("CREATE VIEW rejects too-few user-specified columns") {
     val view = s"$catalog.$namespace.v_create_few"
     withSourceTable(1) {
