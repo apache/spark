@@ -336,6 +336,7 @@ class LookupServer:
                 raise PySparkRuntimeError(
                     errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                     messageParameters={
+                        "method": "lookup",
                         "expected": str(num_columns),
                         "actual": str(batch.num_columns),
                     },

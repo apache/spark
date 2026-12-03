@@ -707,6 +707,8 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
                 client = self.client(BatchLookupReader(lambda p, s=second: iter([ok(), s])))
                 error = client.lookup_error((1,))
                 self.assertEqual(error.getCondition(), condition)
+                if condition == "DATA_SOURCE_RETURN_SCHEMA_MISMATCH":
+                    self.assertEqual(error.getMessageParameters()["method"], "lookup")
                 self.assertEqual(events[-1], "finally")
 
         # A batch after a first pair is a value of the other form too.

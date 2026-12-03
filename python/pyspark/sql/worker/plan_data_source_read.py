@@ -145,6 +145,7 @@ class RowsToArrowConverter:
             raise PySparkRuntimeError(
                 errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                 messageParameters={
+                    "method": self.method,
                     "expected": str(self.num_cols),
                     "actual": str(num_columns),
                 },
@@ -158,6 +159,7 @@ class RowsToArrowConverter:
                 raise PySparkRuntimeError(
                     errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                     messageParameters={
+                        "method": self.method,
                         "expected": str(self.column_names),
                         "actual": str(batch_names),
                     },
@@ -169,6 +171,7 @@ class RowsToArrowConverter:
             raise PySparkRuntimeError(
                 errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                 messageParameters={
+                    "method": self.method,
                     "expected": str(self.pa_schema),
                     "actual": str(batch.schema),
                 },
