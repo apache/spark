@@ -264,9 +264,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           case (union: Union, _) => isBoundedInEveryChild(a, union, computed)
           case _ => false
         }
-        // NOTE: We assume this is window struct, as same as WatermarkSupport.watermarkExpression
-        case GetStructField(a: AttributeReference, 1, _) =>
-          bases.contains(a.exprId) || isSlidingWindowEndBounded(a, plan, computed)
+        // The field of a watermarked struct that late-row filtering compares, its end.
+        case GetStructField(a: AttributeReference, ordinal, _) if isWindowEnd(a, ordinal) =>
+          bases.contains(a.exprId) || isSlidingWindowEndBounded(a, ordinal, plan, computed)
         // A session window's end is `t + gap` in two conversions that cancel out.
         case KnownNullable(child) => bounded(child)
         case PreciseTimestampConversion(
@@ -302,21 +302,23 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // drops the windows that end at or before that column.
     def isSlidingWindowEndBounded(
         window: Attribute,
+        endOrdinal: Int,
         plan: LogicalPlan,
         computed: Set[ExprId]): Boolean = producer(window, plan).exists {
       case (expand: Expand, filters) =>
         val windowIndex = expand.output.indexWhere(_.exprId == window.exprId)
         val ends = expand.projections.map(_(windowIndex) match {
           case struct: CreateNamedStruct if struct.valExprs.length == 2 =>
-            WindowEnd.unapply(struct.valExprs(1))
+            WindowEnd.unapply(struct.valExprs(endOrdinal))
           case _ => None
         })
+        def isEnd(e: Expression): Boolean = e match {
+          case GetStructField(w: Attribute, `endOrdinal`, _) => w.exprId == window.exprId
+          case _ => false
+        }
         lazy val endsAfterTime = filters.flatMap(splitConjunctivePredicates).collect {
-          case LessThan(time, GetStructField(w: Attribute, 1, _)) if w.exprId == window.exprId =>
-            time
-          case GreaterThan(GetStructField(w: Attribute, 1, _), time)
-              if w.exprId == window.exprId =>
-            time
+          case LessThan(time, end) if isEnd(end) => time
+          case GreaterThan(end, time) if isEnd(end) => time
         }
         ends.nonEmpty && ends.forall(_.isDefined) && (ends.flatten.head._1 match {
           // The Expand passes the time column through unchanged, so the column that late-row
@@ -335,6 +337,16 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     }
 
     isBounded(key, input, watermarked, firstAndRenamed)
+  }
+
+  /**
+   * Whether `ordinal` is the field of the struct `window` that late-row filtering and state
+   * eviction read as its event time, see [[EventTimeWatermark.windowEndOrdinalByName]].
+   */
+  private def isWindowEnd(window: Attribute, ordinal: Int): Boolean = window.dataType match {
+    case struct: StructType =>
+      ordinal == EventTimeWatermark.windowEndOrdinalByName(struct).getOrElse(1)
+    case _ => false
   }
 
   /**

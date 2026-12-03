@@ -577,8 +577,9 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       assertNotSupportedInStreamingPlan(
         s"$joinType join with stream-stream relations and state value watermark on one side",
         rangeJoin, OutputMode.Append(), Seq("without a watermark on the left input",
-          "the join never evicts the right input's state"),
-        condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.NO_EVICTION")
+          "The left input has no watermark", "the join never evicts the right input's state"),
+        condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE." +
+          "OTHER_INPUT_WITHOUT_WATERMARK")
     } else {
       assertSupportedInStreamingPlan(
         s"$joinType join with stream-stream relations and state value watermark",
@@ -902,6 +903,52 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
           "stateSide" -> "left",
           "otherSide" -> "right",
           "equality" -> "\"(lt = rt)\""))
+    }
+
+    // With a watermarked equality key, eviction uses only the key, so a range condition that
+    // bounds the left input does not make up for a backward-shifted key.
+    val (lbw, rbw) = (AttributeReference("lb", TimestampType)().withMetadata(watermarkMetadata),
+      AttributeReference("rb", TimestampType)().withMetadata(watermarkMetadata))
+    def plusSeconds(time: Expression, seconds: Int): Expression =
+      TimestampAddInterval(time, Literal(Duration.ofSeconds(seconds)), Some("UTC"))
+    assertNotSupportedInStreamingPlan(
+      "LeftOuter join on a backward-shifted watermarked key and a range condition",
+      new TestStreamingRelation(Seq(leftKey, lbw)).join(
+        new TestStreamingRelation(Seq(rightKey, rbw)),
+        joinType = LeftOuter, condition = Some(leftKey === rightKey &&
+          lbw === plusSeconds(rbw, -10) && lbw >= plusSeconds(rbw, -20) && lbw <= rbw)),
+      OutputMode.Append(), Seq("without a watermark on the right input"),
+      condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
+
+    // Without a watermarked equality key, a range condition that bounds only the left input
+    // leaves the right input of a full outer join without eviction.
+    assertNotSupportedInStreamingPlan(
+      "FullOuter join on a range condition that bounds only the left input",
+      new TestStreamingRelation(Seq(leftKey, lbw)).join(
+        new TestStreamingRelation(Seq(rightKey, rbw)),
+        joinType = FullOuter, condition = Some(leftKey === rightKey && lbw > plusSeconds(rbw, 10))),
+      OutputMode.Append(), Seq("without a watermark on the left input that bounds the state of " +
+        "the right input", "No range condition bounds the right input by the left input's " +
+        "watermark"),
+      condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.NO_EVICTION")
+
+    // Late-row filtering reads the first field of a watermarked struct named `end`, or the second
+    // field when spark.sql.streaming.watermark.readWindowEnd is false, see
+    // WatermarkSupport.windowEndField.
+    test("watermark direction check reads the struct field that late-row filtering compares") {
+      val endFirst = new StructType().add("end", TimestampType).add("start", TimestampType)
+      val rightStruct = AttributeReference("w", endFirst)().withMetadata(watermarkMetadata)
+      def check(field: Int): Unit = UnsupportedOperationChecker
+        .checkStreamStreamJoinWatermarkDirection(new TestStreamingRelation(Seq(leftKey, lt)).join(
+          new TestStreamingRelation(Seq(rightKey, rightStruct)), joinType = LeftOuter,
+          condition = Some(leftKey === rightKey &&
+            lt === GetStructField(rightStruct, field, Some(endFirst.fieldNames(field))))))
+      check(0)
+      intercept[AnalysisException](check(1))
+      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false") {
+        check(1)
+        intercept[AnalysisException](check(0))
+      }
     }
 
     test("watermark direction check fails with the correctness check disabled") {

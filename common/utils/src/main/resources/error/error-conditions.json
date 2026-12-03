@@ -8965,7 +8965,12 @@
       },
       "NO_EVICTION" : {
         "message" : [
-          "Without it, the join never evicts the <stateSide> input's state, so its unmatched rows are never output. To fix the query, define a watermark on the <otherSide> input's event-time column, and add an equality on that column or a range condition that bounds the <stateSide> input by it."
+          "No range condition bounds the <stateSide> input by the <otherSide> input's watermark, so the join never evicts the <stateSide> input's state, and its unmatched rows are never output. To fix the query, add a range condition that bounds the <stateSide> input's event-time column from below by the <otherSide> input's event-time column, or an equality on the <otherSide> input's event-time column."
+        ]
+      },
+      "OTHER_INPUT_WITHOUT_WATERMARK" : {
+        "message" : [
+          "The <otherSide> input has no watermark, so the join never evicts the <stateSide> input's state, and its unmatched rows are never output. To fix the query, define a watermark on the <otherSide> input's event-time column, and add an equality on that column or a range condition that bounds the <stateSide> input by it."
         ]
       }
     },

@@ -754,8 +754,7 @@ object UnsupportedOperationChecker extends Logging {
     val failWhenDetected =
       !SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION)
     plan.foreach {
-      case join @ Join(left, right, LeftOuter | LeftSemi | RightOuter | FullOuter, _, _)
-          if left.isStreaming && right.isStreaming =>
+      case join: Join if isJoinWithWatermarkDirectionCheck(join) =>
         try {
           checkJoinWatermarkDirection(join)
         } catch {
@@ -766,8 +765,22 @@ object UnsupportedOperationChecker extends Logging {
     }
   }
 
+  /** Whether the plan has a join that [[checkStreamStreamJoinWatermarkDirection]] checks. */
+  def hasStreamStreamJoinWithWatermarkDirectionCheck(plan: LogicalPlan): Boolean =
+    plan.exists(isJoinWithWatermarkDirectionCheck)
+
+  private def isJoinWithWatermarkDirectionCheck(plan: LogicalPlan): Boolean = plan match {
+    case Join(left, right, LeftOuter | LeftSemi | RightOuter | FullOuter, _, _) =>
+      left.isStreaming && right.isStreaming
+    case _ => false
+  }
+
   /**
    * Checks one join for [[checkStreamStreamJoinWatermarkDirection]].
+   *
+   * With a watermarked equality key, eviction uses only that key, and ignores any range
+   * condition, so only the key can bound the input. Without one, only a range condition on the
+   * other input's watermark can.
    *
    * TODO: [SPARK-62002] [SPARK-61989] [SPARK-61990] The check still accepts, as earlier versions
    *  did, joins whose eviction can lose matches or never output unmatched rows: an input without
@@ -793,24 +806,23 @@ object UnsupportedOperationChecker extends Logging {
         otherSide: String,
         other: LogicalPlan,
         otherKeys: Seq[Expression]): Unit = {
-      val boundedByKey = keyOrdinal.exists { ordinal =>
-        StreamingJoinHelper.isKeyBoundedByWatermark(otherKeys(ordinal), other)
+      val bounded = keyOrdinal match {
+        case Some(ordinal) =>
+          StreamingJoinHelper.isKeyBoundedByWatermark(otherKeys(ordinal), other)
+        case None => StreamingJoinHelper.getStateValueWatermark(
+          state.outputSet, other.outputSet, join.condition, Some(1000000)).isDefined
       }
-      // TODO: [SPARK-62002] [SPARK-61989] With a watermarked equality key, eviction uses the key
-      //  and ignores the range, yet this arm still accepts an input that a range condition
-      //  bounds. Make this arm precise for such keyed joins.
-      lazy val boundedByRange = StreamingJoinHelper.getStateValueWatermark(
-        state.outputSet, other.outputSet, join.condition, Some(1000000)).isDefined
-      if (!boundedByKey && !boundedByRange) {
+      if (!bounded) {
         val parameters = Map(
           "joinType" -> join.joinType.toString,
           "stateSide" -> stateSide,
           "otherSide" -> otherSide)
-        // Without a watermarked equality key, only a range condition evicts this input.
         val (subClass, equality) = keyOrdinal match {
           case Some(ordinal) =>
             ("EQUALITY_KEY",
               Map("equality" -> toSQLExpr(EqualTo(leftKeys(ordinal), rightKeys(ordinal)))))
+          case None if !other.output.exists(_.metadata.contains(EventTimeWatermark.delayKey)) =>
+            ("OTHER_INPUT_WITHOUT_WATERMARK", Map.empty[String, String])
           case None => ("NO_EVICTION", Map.empty[String, String])
         }
         throw new ExtendedAnalysisException(

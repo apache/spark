@@ -64,6 +64,8 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *                             StatefulOperatorStateInfo on every subsequent batch
  * @param pushedFilterRewrites the rewrites of the pushed filters of the query, which its
  *                             micro-batches share, see StreamingV2ScanPushDown.checkPushedFilters
+ * @param streamingPlanForChecks the query's streaming plan, in which every source is still its
+ *                               relation, for the checks of the first micro-batch of a run
  */
 class IncrementalExecution(
     sparkSession: SparkSession,
@@ -88,7 +90,8 @@ class IncrementalExecution(
     val isTerminatingTrigger: Boolean = false,
     val isRealTimeMode: Boolean = false,
     pushedFilterRewrites: StreamingV2ScanPushDown.PushedFilterRewrites =
-      new StreamingV2ScanPushDown.PushedFilterRewrites)
+      new StreamingV2ScanPushDown.PushedFilterRewrites,
+    streamingPlanForChecks: Option[LogicalPlan] = None)
   extends QueryExecution(sparkSession, logicalPlan, mode = mode,
     shuffleCleanupModeOpt =
       Some(QueryExecution.determineShuffleCleanupMode(sparkSession.sessionState.conf)),
@@ -141,11 +144,12 @@ class IncrementalExecution(
   override
   lazy val optimizedPlan: LogicalPlan = executePhase(QueryPlanningTracker.OPTIMIZATION) {
     // Performing streaming specific pre-optimization.
-    val preOptimized = withCachedData.transform {
+    def withoutSinkMarker(plan: LogicalPlan): LogicalPlan = plan.transform {
       // We eliminate the "marker" node for writer on DSv1 as it's only used as representation
       // of sink information.
       case w: WriteToMicroBatchDataSourceV1 => w.child
     }
+    val preOptimized = withoutSinkMarker(withCachedData)
     val optimized = sparkSession.sessionState.optimizer.executeAndTrack(preOptimized,
       tracker).transformAllExpressionsWithPruning(
       _.containsAnyPattern(CURRENT_LIKE, EXPRESSION_WITH_RANDOM_SEED)) {
@@ -160,8 +164,16 @@ class IncrementalExecution(
     StreamingV2ScanPushDown.checkPushedFilters(sparkSession, optimized, pushedFilterRewrites)
     // Unlike the other unsupported operation checks, which run when the query starts, this one
     // runs once the confs of the checkpoint are restored, on the join keys that eviction uses.
-    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
-      UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(optimized)
+    // It reads the optimized streaming plan, not this micro-batch's: a source without data in
+    // this micro-batch is an empty relation, into which the optimizer folds the columns that the
+    // input computes above it, so the verdict would depend on which sources have data.
+    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled &&
+        UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck(
+          streamingPlanForChecks.getOrElse(optimized))) {
+      val checkedPlan = streamingPlanForChecks.map { plan =>
+        sparkSession.sessionState.optimizer.execute(withoutSinkMarker(plan))
+      }.getOrElse(optimized)
+      UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(checkedPlan)
     }
     WidenStatefulOperatorAttributeNullability(optimized)
   }
