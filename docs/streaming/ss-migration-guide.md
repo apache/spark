@@ -140,24 +140,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   Queries restarted from checkpoints written by earlier Spark versions keep their previous
   behavior.
 
-- Since Spark 4.5, a new streaming query in append mode fails when its first micro-batch is
-  planned if an operator that drops late rows, such as a window aggregation, follows a
-  stream-stream join and its event time can come from an input of the join that has a watermark
-  but whose state is never evicted, for example an input of a join on a key without a watermark
-  and without a time range on that input, or an input that has its event time only inside a
-  struct, array or map column. Such a query could drop joined rows as late. The check
-  follows the event time down to the join through projections, unions and the operators that pass
-  their input's columns through, and leaves a path through another operator that drops late rows
-  to that operator's own check when the path carries only columns that check follows. When the
-  join emits such an input's rows, it also fails a query whose
-  path to the join passes another stateful operator, such as flatMapGroupsWithState without an
-  event-time timeout, or an operator none of whose inputs outputs all the columns it follows.
-  Add a watermark in the join keys, or a range condition that bounds that input by the other
-  input's watermark. An input that has its event time only inside a struct, array or map column
-  needs that event time kept as a top-level column before a range condition can bound it. Setting
-  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false runs such a query with
-  a warning, and also turns the existing check of chained stateful operators into a warning.
-  Queries restarted from checkpoints written before Spark 4.5 only log a warning.
+- Since Spark 4.5, a new streaming query fails when its first micro-batch is planned if an
+  aggregation, deduplication or other operator that drops late rows follows a stream-stream join,
+  and the operator's event time can come from an input of that join that has a watermark but whose
+  join state is never evicted: no watermark in the join keys and no time range that bounds it by
+  the other input's watermark. Such a query could drop joined rows as late. This applies in append
+  and update modes. An input that has its event time only inside a struct, array or map column
+  counts as never evicted. Add a watermark in the join keys or a time range on that input, with
+  the event time as a top-level column. Queries restarted from checkpoints written before Spark
+  4.5 only log a warning.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

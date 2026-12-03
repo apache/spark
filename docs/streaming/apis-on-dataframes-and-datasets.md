@@ -1888,6 +1888,15 @@ Some of them are as follows.
 
 - Chaining multiple stateful operations on streaming Datasets is not supported with Update and Complete mode.
   - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
+  - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
+    after a stream-stream join when its event time can come from an input of the join that has a
+    watermark but whose join state is never evicted: no watermark in the join keys and no time
+    range that bounds the input by the other input's watermark. The join can emit old rows of
+    that input, which the operator would drop as late. Spark follows the operator's event time
+    down to the join through projections, unions and the operators that pass their input's
+    columns through. Where it cannot follow it, for example through flatMapGroupsWithState
+    without an event-time timeout, every input of the join counts. An input that has its event
+    time only inside a struct, array or map column counts as never evicted.
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 

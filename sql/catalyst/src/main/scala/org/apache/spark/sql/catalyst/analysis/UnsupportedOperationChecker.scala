@@ -159,18 +159,15 @@ object UnsupportedOperationChecker extends Logging {
   }
 
   /**
-   * Checks, in append mode, for an operator that drops late rows after a stream-stream join, when
-   * its event time can come from an input of the join that has a watermark but no state cutoff, as
-   * [[checkStreamingQueryGlobalWatermarkLimit]] does for other operators. It takes the optimized
-   * plan, whose join conditions eviction uses, and in which the optimizer has replaced every CTE
-   * reference, MATERIALIZED ones included. Below `STREAMING_JOIN_CORRECTNESS_VERSION` 1, as for a
-   * query from a checkpoint without it, it only logs a warning.
+   * Checks for an operator that drops late rows after a stream-stream join, when its event time
+   * can come from an input of the join that has a watermark but no state cutoff. It runs in every
+   * output mode: aggregations drop late rows in update mode too, and a stream-stream join fails
+   * analysis in complete mode. It takes the optimized plan, whose join conditions eviction uses,
+   * and in which the optimizer has replaced every CTE reference, MATERIALIZED ones included. With
+   * `STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN`, which a checkpoint written before it
+   * existed restores, it only logs a warning.
    */
-  def checkStreamStreamJoinOutputWatermark(plan: LogicalPlan, outputMode: OutputMode): Unit = {
-    // TODO: Update mode is not checked, although its aggregations also drop late rows.
-    if (outputMode != InternalOutputModes.Append) {
-      return
-    }
+  def checkStreamStreamJoinOutputWatermark(plan: LogicalPlan): Unit = {
     // A stream-stream join without an equality predicate fails in planning with its own error.
     val hasJoinWithoutEquality = plan.exists {
       case j @ Join(l, r, _, _, _) => l.isStreaming && r.isStreaming &&
@@ -180,18 +177,22 @@ object UnsupportedOperationChecker extends Logging {
     if (hasJoinWithoutEquality) {
       return
     }
-    val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled &&
-      SQLConf.get.getConf(SQLConf.STREAMING_JOIN_CORRECTNESS_VERSION) >= 1
+    val failWhenDetected =
+      !SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN)
     try {
       plan.foreach { subPlan =>
         if (dropsLateRows(subPlan)) {
           subPlan.foreach {
             case j: Join if j ne subPlan =>
-              // An input counts unless the operator's event times come only from other inputs.
               lazy val sources = eventTimeSources(subPlan, j)
-              joinInputWithoutStateCutoff(j,
-                  input => sources.forall(_.exists(input.outputSet.contains))).foreach {
+              joinInputWithoutStateCutoff(j, input => sources.includes(input)).foreach {
                 case (side, nestedOnly) =>
+                  val untraced = sources match {
+                    case FromAnyJoinInput(node) => "The check counts every input of the join, " +
+                      "as it cannot follow the event time of the later operator through " +
+                      s"${node.nodeName}. "
+                    case _ => ""
+                  }
                   val fix = if (nestedOnly) {
                     "Its event time is only inside a struct, array or map column, which state " +
                       "eviction does not use, so keep it as a top-level column of that input " +
@@ -204,8 +205,7 @@ object UnsupportedOperationChecker extends Logging {
                   throwError("Detected pattern of possible 'correctness' issue: the state of " +
                     s"the $side input of a stream-stream join has no cutoff, so the join can " +
                     "emit its old rows below its output watermark, and a later stateful operator " +
-                    s"drops them as late. $fix, or set " +
-                    "`spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false.")(j)
+                    s"drops them as late. $untraced$fix.")(j)
               }
             case _ =>
           }
@@ -228,11 +228,14 @@ object UnsupportedOperationChecker extends Logging {
       join: Join, counts: LogicalPlan => Boolean): Option[(String, Boolean)] = join match {
     case Join(left, right, joinType, condition, _) if left.isStreaming && right.isStreaming &&
         !StreamingJoinHelper.isWatermarkInJoinKeys(join) =>
+      // The confs of the checkpoint are restored here, so this derives cutoffs as eviction does.
+      val inexactTermsAsExact =
+        SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT)
       Seq(("left", left, right), ("right", right, left)).take(if (joinType == LeftSemi) 1 else 2)
         .collectFirst {
           case (side, input, other) if input.output.exists(hasEventTimeCol) &&
-              StreamingJoinHelper.getStateValueWatermark(
-                input.outputSet, other.outputSet, condition, Some(1000000)).isEmpty &&
+              StreamingJoinHelper.getStateValueWatermark(input.outputSet, other.outputSet,
+                condition, Some(1000000), inexactTermsAsExact).isEmpty &&
               counts(input) => (side, false)
           case (side, input, _) if !input.output.exists(hasEventTimeCol) &&
               input.output.exists(a => nestsEventTime(a.dataType)) && counts(input) => (side, true)
@@ -249,24 +252,61 @@ object UnsupportedOperationChecker extends Logging {
     case _ => false
   }
 
-  // The columns of `join`'s output that the event-time columns by which `operator` drops late rows
-  // are computed from, traced from its `lateRowColumns` in each of its inputs.
-  // Projections and the expansion of a sliding window map their columns to the columns they read,
-  // and a union maps them by position into each of its inputs that contains the join; any other
-  // node that is not stateful is followed into the one child that outputs all the traced columns.
-  // A path ends at another operator that drops late rows if its own check traces every traced
-  // column: each is one of its `lateRowColumns`, or for an aggregation, computed only from them.
-  // A path that no longer carries a traced column or the join counts no input. None as soon as
-  // one path cannot be followed, such as one through any other stateful operator.
-  private def eventTimeSources(operator: LogicalPlan, join: Join): Option[AttributeSet] = {
-    def traceAll(paths: Seq[(LogicalPlan, Seq[Attribute])]): Option[AttributeSet] =
-      paths.foldLeft(Option(AttributeSet.empty)) { case (sources, (plan, attrs)) =>
-        sources.flatMap(s => trace(plan, AttributeSet(attrs)).map(s ++ _))
+  /**
+   * Where, in the output of a stream-stream join, a later operator's event times can come from.
+   * An input of the join counts when its rows can carry one of them.
+   */
+  private sealed trait JoinEventTimeSources {
+    def includes(input: LogicalPlan): Boolean
+    def ++(other: JoinEventTimeSources): JoinEventTimeSources
+  }
+
+  /** Every path was traced: the event times come only from these columns of the join output. */
+  private case class FromJoinColumns(columns: AttributeSet) extends JoinEventTimeSources {
+    override def includes(input: LogicalPlan): Boolean = columns.exists(input.outputSet.contains)
+    override def ++(other: JoinEventTimeSources): JoinEventTimeSources = other match {
+      case FromJoinColumns(more) => FromJoinColumns(columns ++ more)
+      case untraced: FromAnyJoinInput => untraced
+    }
+  }
+
+  /**
+   * A path could not be traced past `node`, so the event times can come from every input of the
+   * join.
+   */
+  private case class FromAnyJoinInput(node: LogicalPlan) extends JoinEventTimeSources {
+    override def includes(input: LogicalPlan): Boolean = true
+    override def ++(other: JoinEventTimeSources): JoinEventTimeSources = this
+  }
+
+  /**
+   * Traces the event-time columns by which `operator` drops late rows, its `lateRowColumns` in
+   * each of its inputs, down to the output of `join`. Each node on a path is handled by the first
+   * rule that applies:
+   *  - the join itself: the path ends at the traced columns;
+   *  - a node that the path reaches with no traced column, or that does not contain the join: the
+   *    path ends at no column;
+   *  - a projection, or the expansion of a sliding window: the path goes on with the columns that
+   *    the traced columns are computed from;
+   *  - a union: the path goes on into each of its inputs, with the columns at the same positions;
+   *  - another operator that drops late rows, whose own check traces every traced column (each
+   *    is one of its `lateRowColumns`, or for an aggregation, computed only from them): the path
+   *    ends at no column;
+   *  - any other node that is not stateful: the path goes on into the one input that outputs all
+   *    the traced columns;
+   *  - anything else, such as a stateful operator that does not drop late rows, or a node none of
+   *    whose inputs outputs all the traced columns: the trace gives up, with [[FromAnyJoinInput]]
+   *    of that node.
+   */
+  private def eventTimeSources(operator: LogicalPlan, join: Join): JoinEventTimeSources = {
+    def traceAll(paths: Seq[(LogicalPlan, Seq[Attribute])]): JoinEventTimeSources =
+      paths.foldLeft[JoinEventTimeSources](FromJoinColumns(AttributeSet.empty)) {
+        case (untraced: FromAnyJoinInput, _) => untraced
+        case (sources, (plan, attrs)) => sources ++ trace(plan, AttributeSet(attrs))
       }
-    def trace(plan: LogicalPlan, attrs: AttributeSet): Option[AttributeSet] = plan match {
-      case p if p eq join => Some(attrs)
-      // A path without traced columns, or without the join, carries none of its event times.
-      case p if attrs.isEmpty || !p.exists(_ eq join) => Some(AttributeSet.empty)
+    def trace(plan: LogicalPlan, attrs: AttributeSet): JoinEventTimeSources = plan match {
+      case p if p eq join => FromJoinColumns(attrs)
+      case p if attrs.isEmpty || !p.exists(_ eq join) => FromJoinColumns(AttributeSet.empty)
       case Project(list, child) =>
         trace(child, AttributeSet(list.filter(e => attrs.contains(e.toAttribute))
           .flatMap(_.references)))
@@ -285,13 +325,13 @@ object UnsupportedOperationChecker extends Logging {
             }
             case _ => own.contains(a)
           }
-        } => Some(AttributeSet.empty)
+        } => FromJoinColumns(AttributeSet.empty)
       case p if !isStatefulOperation(p) =>
         p.children.filter(c => attrs.subsetOf(c.outputSet)) match {
           case Seq(child) => trace(child, attrs)
-          case _ => None
+          case _ => FromAnyJoinInput(p)
         }
-      case _ => None
+      case p => FromAnyJoinInput(p)
     }
     traceAll(operator.children.map(c => c -> lateRowColumns(operator, c)))
   }

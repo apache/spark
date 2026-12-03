@@ -1127,7 +1127,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
   ).foreach { case (name, operator, rejected) =>
     test(s"join output watermark: key-only join before $name") {
       val check = () => UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
-        operator(keyOnlyJoin), Append)
+        operator(keyOnlyJoin))
       if (rejected) {
         val e = intercept[AnalysisException](check())
         assert(e.getMessage.contains(
@@ -1160,7 +1160,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
   ).foreach { case (name, plan) =>
     test(s"join output watermark: accept $name") {
-      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan, Append)
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan)
     }
   }
 
@@ -1182,7 +1182,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       Aggregate(Seq(dimTime), Seq(dimTime), joinWithStatic)
   ).foreach { case (name, plan) =>
     test(s"join output watermark: key-only join before $name") {
-      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan, Append)
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan)
     }
   }
 
@@ -1194,7 +1194,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     val e = intercept[AnalysisException](
       UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(Aggregate(Seq(leftTime),
         Seq(leftTime), Join(keyOnlyJoin, LocalRelation(start, end), Inner,
-          Some(leftTime >= start && leftTime < end), JoinHint.NONE)), Append))
+          Some(leftTime >= start && leftTime < end), JoinHint.NONE))))
     assert(e.getMessage.contains(
       "the state of the left input of a stream-stream join has no cutoff"))
   }
@@ -1203,14 +1203,23 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
   // would reject the plan without its early return.
   test("join output watermark: a stream-stream join without an equality predicate") {
     UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(Aggregate(Seq(rightTime),
-      Seq(rightTime), joinOf(Seq(leftTime), Seq(rightTime), leftTime > rightTime)), Append)
+      Seq(rightTime), joinOf(Seq(leftTime), Seq(rightTime), leftTime > rightTime)))
   }
 
-  // The check covers append mode only; this plan is rejected in append mode.
-  test("join output watermark: key-only join before an aggregation outside append mode") {
-    Seq(Update, Complete).foreach { mode =>
-      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
-        Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin), mode)
+  // Unlike the check of chained stateful operators, this check does not read
+  // `checkCorrectness.enabled`; only the conf that a checkpoint from an earlier version restores
+  // makes it log a warning instead.
+  test("join output watermark: the correctness check conf does not turn the check off") {
+    val plan = Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin)
+    withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
+      val e = intercept[AnalysisException](
+        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan))
+      assert(e.getMessage.contains(
+        "the state of the left input of a stream-stream join has no cutoff"))
+      assert(!e.getMessage.contains("checkCorrectness"))
+    }
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key -> "true") {
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan)
     }
   }
 
@@ -1232,9 +1241,9 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       Some(leftKey === rightKey), JoinHint.NONE))
   ).foreach { case (name, plan) =>
     test(s"join output watermark: one-sided range join through $name") {
-      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan(leftTime), Append)
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan(leftTime))
       val e = intercept[AnalysisException](
-        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan(rightTime), Append))
+        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan(rightTime)))
       assert(e.getMessage.contains(
         "the state of the right input of a stream-stream join has no cutoff"))
     }
@@ -1246,17 +1255,21 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
   test("join output watermark: one-sided range join through a path the trace cannot follow") {
     val narrowed = oneSidedJoin.select(leftKey, leftTime)
     UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
-      Aggregate(Seq(leftTime), Seq(leftTime), Deduplicate(Seq(leftTime), narrowed)), Append)
+      Aggregate(Seq(leftTime), Seq(leftTime), Deduplicate(Seq(leftTime), narrowed)))
     val generatedTime = AttributeReference("gt", TimestampType, metadata = watermarkMetadata)()
-    Seq(Aggregate(Seq(leftTime), Seq(leftTime), scalaTransformWithState(narrowed, ProcessingTime)),
+    Seq(Aggregate(Seq(leftTime), Seq(leftTime), scalaTransformWithState(narrowed, ProcessingTime))
+        -> "TransformWithState",
       Aggregate(Seq(generatedTime), Seq(generatedTime), Generate(
         Explode(CreateArray(Seq(leftTime))), Nil, outer = false, None, Seq(generatedTime),
-        narrowed))
-    ).foreach { plan =>
+        narrowed)) -> "Generate"
+    ).foreach { case (plan, untraced) =>
       val e = intercept[AnalysisException](
-        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan, Append))
+        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan))
       assert(e.getMessage.contains(
         "the state of the right input of a stream-stream join has no cutoff"))
+      assert(e.getMessage.contains("The check counts every input of the join, as it cannot " +
+        s"follow the event time of the later operator through $untraced."))
+      assert(e.getMessage.contains("Add a watermark in the join keys or a range condition"))
     }
   }
 
@@ -1293,7 +1306,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     test(s"join output watermark: key-only join of an input with its time only in $name") {
       val e = intercept[AnalysisException](
         UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
-          timeFromStruct(watermarkMetadata, holder, withCopy), Append))
+          timeFromStruct(watermarkMetadata, holder, withCopy)))
       assert(e.getMessage.contains(
         "the state of the left input of a stream-stream join has no cutoff"))
       assert(e.getMessage.contains("Its event time is only inside a struct, array or map column"))
@@ -1301,7 +1314,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
   }
   test("join output watermark: accept a join of an input with a struct without an event time") {
     UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
-      timeFromStruct(Metadata.empty, holder = "", withCopy = false), Append)
+      timeFromStruct(Metadata.empty, holder = "", withCopy = false))
   }
 
   // A path ends at another operator that drops late rows only if its own check traces the
@@ -1323,7 +1336,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       (Aggregate(Seq(extracted.toAttribute), Seq(extracted.toAttribute), aggregated), "right")
     ).foreach { case (plan, side) =>
       val e = intercept[AnalysisException](
-        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan, Append))
+        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan))
       assert(e.getMessage.contains(
         s"the state of the $side input of a stream-stream join has no cutoff"))
     }

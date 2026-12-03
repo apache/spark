@@ -161,7 +161,7 @@ class IncrementalExecution(
     // Unlike the other unsupported operation checks, which run when the query starts, this one
     // runs once the confs of the checkpoint are restored, on the plan that eviction derives from.
     if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
-      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(optimized, outputMode)
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(optimized)
     }
     WidenStatefulOperatorAttributeNullability(optimized)
   }
