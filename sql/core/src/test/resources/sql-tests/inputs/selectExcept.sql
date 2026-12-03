@@ -98,5 +98,21 @@ SELECT * EXCEPT (data.s2.c, data.s2.d) FROM nullable_struct;
 -- does not cover it
 SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data.b, data.s2;
 SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data IS NULL, data.b, data.s2;
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct GROUP BY id, data IS NULL, data.a, data.b, data.s2.d;
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct
+  GROUP BY id, data IS NULL, data.s2 IS NULL, data.a, data.b, data.s2.d;
 
 DROP VIEW nullable_struct;
+
+-- Grouping analytics makes a grouping column nullable only after the star expands, so a NOT NULL
+-- struct is rebuilt without the NULL guard and its subtotal rows return a struct of NULL fields
+CREATE TEMPORARY VIEW not_null_struct AS SELECT * FROM VALUES
+  (1, named_struct("a", 1, "b", 11)),
+  (2, named_struct("a", 2, "b", 22))
+AS not_null_struct(id, data);
+
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY ROLLUP (id, data);
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY CUBE (id, data);
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY GROUPING SETS ((id, data), ());
+
+DROP VIEW not_null_struct;
