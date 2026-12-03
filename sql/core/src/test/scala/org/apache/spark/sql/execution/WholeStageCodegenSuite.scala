@@ -3900,9 +3900,11 @@ class WholeStageCodegenSuite extends SharedSparkSession
       // without evaluating the cast. With codegen on, a check on an expression is generated
       // before the first conjunct that contains the expression (SPARK-51356), but a check on an
       // expression that can raise only when it is written before the conjunct, as `And.eval`
-      // evaluates it first then too. Written after the conjunct, a check on `cast(s AS INT)` is
-      // generated after all the conjuncts, so it does not raise on a row that the conjunct drops.
-      // No conjunct can be NULL, so the NULL-conjunct flag does not change the placement.
+      // evaluates it first then too, and together with the checks before it, in their order.
+      // Written after the conjunct, a check on `cast(s AS INT)` is generated after all the
+      // conjuncts, so it does not raise on a row that the conjunct drops. No conjunct can be
+      // NULL, so the NULL-conjunct flag does not change the placement. Codegen gives the same
+      // results as codegen off with and without `evaluateNotNullChecksInOrder`.
       //
       // The common `coalesce(b, 0) * 2` takes the CSE path of FilterExec.
       def query(table: String, cse: Boolean, conjuncts: String*): String = {
@@ -3928,21 +3930,26 @@ class WholeStageCodegenSuite extends SharedSparkSession
         // cast, which raises. The second row passes `a[i] IS NOT NULL` and the conjunct.
         sql("CREATE TABLE r USING parquet AS SELECT * FROM VALUES " +
           "(array(CAST(NULL AS INT)), 0, 1, 'x'), (array(1), 0, 1, '1') AS v(a, i, b, s)")
-        for (codegen <- Seq(true, false); cse <- Seq(true, false)) {
+        for (codegen <- Seq(true, false); cse <- Seq(true, false); inOrder <- Seq(true, false)) {
           withSQLConf(
               SQLConf.ANSI_ENABLED.key -> "true",
               SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
-              SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "false",
+              SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString,
               SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
               SQLConf.SUBEXPRESSION_ELIMINATION_FILTER_EXEC_ENABLED.key -> cse.toString) {
-            withClue(s"wholeStage=$codegen, cse=$cse: ") {
+            withClue(s"wholeStage=$codegen, cse=$cse, inOrder=$inOrder: ") {
               // The conjunct drops both rows before the check written after it.
               checkAnswer(sql(query("t", cse, drops, check)), Seq.empty)
               // The conjunct keeps both rows, and the check raises on the first one.
               checkCastInvalidInput(query("t", cse, keeps, check))
               // The check written first raises on the first row before the conjunct drops it.
               checkCastInvalidInput(query("t", cse, check, drops), first = true)
+              // `x IS NOT NULL`, which no conjunct references, drops the first row before the
+              // check written after it raises on it.
               checkAnswer(sql(query("t", cse, "x IS NOT NULL", check, drops)), Seq.empty)
+              // `y + 1 IS NOT NULL`, which can raise itself, is evaluated before the check written
+              // after it, so its overflow on the first row is raised, as with codegen off.
+              checkArithmeticOverflow(query("t", cse, "y + 1 IS NOT NULL", check, drops))
               // The check written first drops the first row before the conjunct raises on it,
               // though `a[i]` can raise, on an index out of bounds.
               checkAnswer(
