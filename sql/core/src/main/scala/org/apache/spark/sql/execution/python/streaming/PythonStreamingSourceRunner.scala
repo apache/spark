@@ -484,7 +484,7 @@ class PythonStreamingSourceRunner(
    * Stop the python worker process and invoke stop() on stream reader.
    */
   def stop(): Unit = {
-    if (!stopped.compareAndSet(false, true)) return
+    if (realTimeMode && !stopped.compareAndSet(false, true)) return
     logInfo(log"Stopping streaming runner for module: " +
       log"${MDC(LogKeys.MODULE_NAME, workerModule)}.")
     try {

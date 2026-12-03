@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.python.streaming
 
 import java.io.File
+import java.nio.file.Files
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
@@ -25,9 +26,10 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
-import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, SupportsRealTimeBatchRead}
+import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, RealTimeBatchReaderWrap, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
+import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ThreadUtils
@@ -58,6 +60,15 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     |            with open(self.options["path"], "w") as f:
     |                f.write(str(os.getpid()))
     |            time.sleep(600)
+    |        if self.options["mode"] == "block_footer":
+    |            import pyarrow as pa
+    |            def records():
+    |                yield pa.record_batch([pa.array([1], type=pa.int32())], names=["id"])
+    |                with open(self.options["path"], "w") as f:
+    |                    f.write(str(os.getpid()))
+    |                time.sleep(600)
+    |                yield pa.record_batch([pa.array([2], type=pa.int32())], names=["id"])
+    |            return records(), 2
     |        if self.options["mode"] == "bad":
     |            return iter([("wrong type",)]), 9
     |        if self.options["mode"] == "block_after_grant":
@@ -119,6 +130,38 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     assert(result._2.contains("wrong type"))
   }
 
+  test("caught poll failures remain terminal on repeated reads and finalization") {
+    val (factory, partition) = input("bad")
+    val result = spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
+      val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+      def failure(deadlineMs: Long): SparkException = {
+        try {
+          reader.readNext(deadlineMs)
+          throw new IllegalStateException("Expected the source failure")
+        } catch {
+          case error: SparkException => error
+        }
+      }
+      try {
+        val first = failure(LowLatencyClock.getTimeMillis() + 1000L)
+        assert(failure(LowLatencyClock.getTimeMillis() + 1000L) eq first)
+        assert(failure(Long.MinValue) eq first)
+        val finalization = try {
+          reader.stopPolling()
+          throw new IllegalStateException("Expected the source failure during finalization")
+        } catch {
+          case error: SparkException => error
+        }
+        assert(finalization eq first)
+        (reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
+          first.getMessage)
+      } finally reader.close()
+    }.collect().head
+    assert(result._1 == """{"partition":0,"offset":17}""")
+    assert(result._2.contains("wrong type"))
+    assert(!result._2.contains("EOF"))
+  }
+
   test("connector close failure fails a successful task") {
     val (factory, partition) = input("close")
     val failure = intercept[SparkException] {
@@ -154,6 +197,59 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
         val process = ProcessHandle.of(pid)
         assert(!process.isPresent || !process.get().isAlive)
       }
+    }
+  }
+
+  test("cancellation during early finalization stops the worker without thread interruption") {
+    withTempDir { directory =>
+      val marker = new File(directory, "pid")
+      val (factory, partition) = input("block_footer", marker.getCanonicalPath)
+      val sc = spark.sparkContext
+      val reports = sc.collectionAccumulator[PartitionOffsetWithIndex]
+      val group = "cancel-python-real-time-finalization"
+      val finalizing = new File(directory, "finalizing").getCanonicalPath
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val job = Future {
+        sc.setJobGroup(group, group, interruptOnCancel = false)
+        try {
+          sc.parallelize(Seq(partition), 1).map { p =>
+            val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+            val signaledReader = new SupportsRealTimeBatchRead {
+              override def partitionIndex: Int = reader.partitionIndex
+              override def readNext(deadlineMs: Long): Boolean = reader.readNext(deadlineMs)
+              override def next(): Boolean = reader.next()
+              override def get() = reader.get()
+              override def hasPendingRecords: Boolean = reader.hasPendingRecords
+              override def completedOffset = reader.completedOffset
+              override def stopPolling(): Unit = {
+                reader.stopPolling()
+                Files.writeString(new File(finalizing).toPath, "entered")
+              }
+              override def close(): Unit = reader.close()
+            }
+            val wrapper = new RealTimeBatchReaderWrap(
+              signaledReader, LowLatencyClock.getTimeMillis() + 1000L, reports)
+            assert(wrapper.next())
+            wrapper.get().getInt(0)
+          }.collect()
+        } finally sc.clearJobGroup()
+      }
+      try {
+        eventually(timeout(30.seconds)) {
+          assert(marker.exists() && marker.length() > 0)
+          assert(new File(finalizing).exists())
+        }
+        val file = scala.io.Source.fromFile(marker)
+        val pid = try file.mkString.toLong finally file.close()
+        sc.cancelJobGroup(group)
+        intercept[SparkException] { ThreadUtils.awaitResult(job, 30.seconds) }
+        eventually(timeout(30.seconds)) {
+          val process = ProcessHandle.of(pid)
+          assert(!process.isPresent || !process.get().isAlive)
+          assert(sc.statusTracker.getActiveStageIds().isEmpty)
+        }
+        assert(reports.value.isEmpty)
+      } finally sc.cancelJobGroup(group)
     }
   }
 

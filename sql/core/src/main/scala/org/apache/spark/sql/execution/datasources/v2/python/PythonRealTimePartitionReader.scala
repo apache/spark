@@ -24,6 +24,7 @@ import org.apache.spark.sql.connector.read.streaming.PartitionOffset
 import org.apache.spark.sql.execution.datasources.v2.SupportsRealTimeBatchRead
 import org.apache.spark.sql.execution.python.streaming.PythonRealTimeSourceRunner
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.util.TaskCompletionListener
 
 private[sql] case class PythonRealTimeInputPartition(
     index: Int,
@@ -48,6 +49,11 @@ private[sql] class PythonRealTimePartitionReaderFactory(
         runner.init()
       } catch {
         case error: Throwable =>
+          TaskContext.get().addTaskPreCompletionListener(new TaskCompletionListener {
+            override def onTaskCompletion(context: TaskContext): Unit = {
+              if (!context.isFailed() && !context.isInterrupted()) throw error
+            }
+          })
           runner.stop()
           throw error
       }
@@ -60,6 +66,7 @@ private[sql] class PythonRealTimePartitionReaderFactory(
       override def next(): Boolean = throw new UnsupportedOperationException(
         "Python real-time batches require the real-time scan")
       override def get(): InternalRow = row
+      override def stopPolling(): Unit = runner.stopPolling()
       override def hasPendingRecords: Boolean = runner.hasPendingRecords
       override def completedOffset: PartitionOffset =
         PythonStreamingSourcePartitionOffset(runner.getOffset())

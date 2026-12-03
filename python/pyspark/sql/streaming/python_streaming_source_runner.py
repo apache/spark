@@ -20,7 +20,7 @@ import io
 import json
 import os
 import sys
-from itertools import chain
+from itertools import chain, groupby
 from typing import IO, TYPE_CHECKING, Iterator, Optional, Tuple, Union
 
 import pyarrow as pa
@@ -281,9 +281,7 @@ def poll_func(
         outfile.flush()
         return read_long(infile)
 
-    records = partition_reader.pollBatch(
-        read_long(infile), max_arrow_batch_size, authorize_next_poll
-    )
+    records = partition_reader.pollBatch(read_long(infile), authorize_next_poll)
     write_int(POLL_RESULT, outfile)
     arrow_output = _RealTimeArrowOutput(outfile)
     records: Union[Iterator[Tuple], Iterator[pa.RecordBatch]]
@@ -311,7 +309,11 @@ def poll_func(
                 yield empty_batch(pending)
 
         records = normalize_empty_rows()
-    batches = iter(records_to_arrow_batches(records, max_arrow_batch_size, schema, data_source))
+    batches = (
+        batch
+        for _, run in groupby(records, lambda record: isinstance(record, pa.RecordBatch))
+        for batch in records_to_arrow_batches(run, max_arrow_batch_size, schema, data_source)
+    )
     first_batch = next(batches, None)
     if first_batch is None:
         write_int(EMPTY_PYARROW_RECORD_BATCHES, arrow_output)

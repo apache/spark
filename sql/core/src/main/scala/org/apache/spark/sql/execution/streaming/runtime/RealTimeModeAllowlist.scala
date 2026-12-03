@@ -21,11 +21,8 @@ import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.internal.{Logging, LogKeys, MessageWithContext}
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitioning}
 import org.apache.spark.sql.connector.catalog.Table
-import org.apache.spark.sql.connector.read.streaming.SparkDataStream
-import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
-import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStreamWithRealTimeMode
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.operators.stateful._
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
@@ -172,40 +169,6 @@ object RealTimeModeAllowlist extends Logging {
    */
   private def supportsPartitioning(partitioning: Partitioning): Boolean = {
     !partitioning.isInstanceOf[RangePartitioning]
-  }
-
-  private val pythonBatchConsumers = Set(
-    "org.apache.spark.sql.execution.ProjectExec",
-    "org.apache.spark.sql.execution.FilterExec",
-    "org.apache.spark.sql.execution.InputAdapter",
-    "org.apache.spark.sql.execution.WholeStageCodegenExec",
-    "org.apache.spark.sql.execution.UnionExec",
-    "org.apache.spark.sql.execution.datasources.v2.WriteToDataSourceV2Exec")
-
-  def checkPythonBatchConsumption(root: SparkPlan, sources: Seq[SparkDataStream]): Unit = {
-    val expected = sources.collect { case source: PythonMicroBatchStreamWithRealTimeMode => source }
-    if (expected.isEmpty) return
-    val scans = root.collect {
-      case scan: RealTimeStreamScanExec
-          if scan.stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode] => scan
-    }
-    if (scans.map(_.stream).toSet != expected.toSet) {
-      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
-        "plan", "Python real-time source scans must remain in the executed query")
-    }
-    def check(node: SparkPlan): Boolean = node match {
-      case scan: RealTimeStreamScanExec =>
-        scan.stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]
-      case _ =>
-        val consumesPythonBatch = node.children.map(check).contains(true)
-        if (consumesPythonBatch && !pythonBatchConsumers.contains(node.getClass.getName)) {
-          throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
-            "plan", s"${node.nodeName} cannot guarantee consuming each finite Python " +
-              "real-time poll. Use projections, filters, unions and a row V2 sink.")
-        }
-        consumesPythonBatch
-    }
-    check(root)
   }
 
   def checkAllowedPhysicalOperator(operator: SparkPlan, throwException: Boolean): Unit = {

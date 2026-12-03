@@ -138,9 +138,13 @@ class SupportsRealTimeMode(ABC):
     commits.
 
     Each executor task creates its own reader by calling ``streamReader(schema)``.
-    Queries must consume each admitted finite poll completely. Python real-time sources
-    support projections, filters, unions and conforming row V2 sinks. Iterator callbacks
-    such as ``mapPartitions`` are rejected before polling because they can stop early.
+    Operator and sink support follows the general Real-Time Mode compatibility checks.
+    If a successful operator finishes reading early, Spark consumes the remaining records from
+    the current finite response and records its completed offset. It denies additional polls.
+    Completing the admitted finite poll can extend task completion past the trigger deadline.
+    A partition that was never read keeps its planned starting position. Failed or canceled
+    attempts can replay records from their last committed offset. If worker termination interrupts
+    an open response, the connector's ``close()`` callback may be skipped.
     """
 
     @abstractmethod

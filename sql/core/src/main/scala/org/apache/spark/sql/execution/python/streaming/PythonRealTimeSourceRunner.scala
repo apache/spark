@@ -76,6 +76,8 @@ class PythonRealTimeSourceRunner(
   private var dataOut: DataOutputStream = _
   private var dataIn: DataInputStream = _
   private var arrowRows: Option[IncrementalArrowRows] = None
+  private var pollFailure: Option[Throwable] = None
+  private var pollingStopped = false
   private var gracefulStopAllowed = true
   private var currentOffset: String = startOffset
   private var responseInput: DataInputStream = _
@@ -173,6 +175,7 @@ class PythonRealTimeSourceRunner(
   }
 
   def poll(deadlineMs: Long): Option[InternalRow] = {
+    pollFailure.foreach(throw _)
     try {
       if (arrowRows.nonEmpty) {
         return readNextArrowRow()
@@ -202,13 +205,18 @@ class PythonRealTimeSourceRunner(
     } catch {
       case error: Throwable =>
         gracefulStopAllowed = false
+        pollFailure = Some(error)
         throw error
     }
   }
 
   private def remainingPollBudget(deadlineMs: Long): Long = {
-    val nowMs = LowLatencyClock.getTimeMillis()
-    math.max(0L, deadlineMs - nowMs)
+    if (pollingStopped) 0L else math.max(0L, deadlineMs - LowLatencyClock.getTimeMillis())
+  }
+
+  def stopPolling(): Unit = {
+    pollingStopped = true
+    pollFailure.foreach(throw _)
   }
 
   def hasPendingRecords: Boolean = arrowRows.nonEmpty

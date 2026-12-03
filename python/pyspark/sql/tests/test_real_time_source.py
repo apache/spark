@@ -61,7 +61,7 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_zero_delay_admits_one_complete_poll(self):
         reader = self.Reader([(iter([(1,), (2,), (3,)]), 3)])
         helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
-        rows = list(helper.pollBatch(1000, 1, lambda: 0))
+        rows = list(helper.pollBatch(1000, lambda: 0))
         offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,), (3,)])
         self.assertEqual(offset, 3)
@@ -69,12 +69,13 @@ class RealTimeSourceTests(unittest.TestCase):
         helper.close()
         self.assertTrue(reader.closed)
 
-    def test_no_poll_preserves_null_response_offset(self):
+    def test_unconsumed_response_preserves_start(self):
         reader = self.Reader([])
         helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
-        self.assertEqual(list(helper.pollBatch(100, 0, lambda: self.fail())), [])
+        rows = helper.pollBatch(100, lambda: self.fail())
+        rows.close()
         self.assertEqual(reader.calls, [])
-        self.assertIsNone(helper.offset)
+        self.assertEqual(helper.offset, 17)
 
     def test_coalescing_window_starts_before_lazy_iteration(self):
         reader = self.Reader([(iter([(1,)]), 1)])
@@ -84,7 +85,7 @@ class RealTimeSourceTests(unittest.TestCase):
             "pyspark.sql.streaming.real_time_source.time.monotonic",
             side_effect=[0.0, 0.02, 0.02],
         ):
-            rows = helper.pollBatch(1000, 2, lambda: self.fail())
+            rows = helper.pollBatch(1000, lambda: self.fail())
             self.assertEqual(list(rows), [(1,)])
         self.assertEqual(reader.calls, [0.0])
         self.assertEqual(helper.offset, 1)
@@ -96,7 +97,7 @@ class RealTimeSourceTests(unittest.TestCase):
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.020]
         ):
-            rows = list(helper.pollBatch(5, 100, lambda: 0))
+            rows = list(helper.pollBatch(5, lambda: 0))
             offset = helper.offset
         self.assertEqual(list(rows), [(1,)])
         self.assertEqual(offset, 1)
@@ -105,7 +106,7 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_completed_null_replaces_start_and_empty_poll_is_valid(self):
         reader = self.Reader([(iter([]), None)])
         helper = _RealTimePartitionReader(reader, InputPartition(17), 17, 0)
-        rows = list(helper.pollBatch(100, 1, lambda: 0))
+        rows = list(helper.pollBatch(100, lambda: 0))
         offset = helper.offset
         self.assertEqual(list(rows), [])
         self.assertIsNone(offset)
@@ -118,7 +119,7 @@ class RealTimeSourceTests(unittest.TestCase):
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.001]
         ):
-            rows = list(helper.pollBatch(1000, 100, lambda: 0))
+            rows = list(helper.pollBatch(1000, lambda: 0))
         self.assertEqual(list(rows), [(1,)])
         self.assertEqual(reader.calls, [0.0005])
 
@@ -128,7 +129,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 reader = self.Reader([result])
                 helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 0)
                 with self.assertRaises(TypeError):
-                    list(helper.pollBatch(100, 1, lambda: 0))
+                    list(helper.pollBatch(100, lambda: 0))
 
     def test_poll_response_finishes_arrow_before_success_status(self):
         position = {"id": "A", "position": None}
@@ -168,7 +169,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 with patch(
                     "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=9000.0
                 ):
-                    rows = list(helper.pollBatch(2, 2, authorize))
+                    rows = list(helper.pollBatch(2, authorize))
                     offset = helper.offset
                 self.assertEqual(list(rows), [(1,)])
                 self.assertEqual(offset, position)
@@ -181,15 +182,16 @@ class RealTimeSourceTests(unittest.TestCase):
         permissions = []
 
         def authorize():
-            permissions.append(3)
-            return 3
+            grant = 3 if not permissions else 0
+            permissions.append(grant)
+            return grant
 
         with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            rows = list(helper.pollBatch(1000, 2, authorize))
+            rows = list(helper.pollBatch(1000, authorize))
             offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,)])
         self.assertIsNone(offset)
-        self.assertEqual(permissions, [3])
+        self.assertEqual(permissions, [3, 0])
         self.assertEqual(reader.calls, [0.01, 0.003])
 
     def test_positive_grant_delayed_past_local_window_still_admits_one_poll(self):
@@ -203,9 +205,9 @@ class RealTimeSourceTests(unittest.TestCase):
 
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic",
-            side_effect=[0.0, 0.0, 0.002, 0.012],
+            side_effect=[0.0, 0.0, 0.002, 0.012, 0.012],
         ):
-            rows = list(helper.pollBatch(10, 2, authorize))
+            rows = list(helper.pollBatch(10, authorize))
             offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,)])
         self.assertEqual(offset, 2)
@@ -227,7 +229,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     "pyspark.sql.streaming.real_time_source.time.monotonic",
                     side_effect=[0.0, 0.0, last_time],
                 ):
-                    rows = list(helper.pollBatch(1000, 100, authorize))
+                    rows = list(helper.pollBatch(1000, authorize))
                     offset = helper.offset
                 self.assertEqual(list(rows), [(1,)])
                 self.assertEqual(offset, 1)
@@ -315,6 +317,7 @@ class RealTimeSourceTests(unittest.TestCase):
         request = io.BytesIO()
         write_long(1000, request)
         write_long(1000, request)
+        write_long(0, request)
         request.seek(0)
         schema = StructType([StructField("id", LongType())])
         with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
@@ -329,6 +332,268 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(read_int(response), 0)
         self.assertIsNone(json.loads(response.read(read_int(response))))
         self.assertEqual(len(reader.calls), 2)
+
+    def test_arrow_batch_size_does_not_limit_time_authorized_polls(self):
+        import pyarrow as pa
+
+        for mode in ("tuple", "native", "zero-column", "empty-tuple", "empty-native"):
+            for ending in ("denial", "deadline"):
+                with self.subTest(mode=mode, ending=ending):
+                    clock = [0.0]
+                    first_count = 0 if mode.startswith("empty") else 10001
+                    second_count = 10002
+                    native = mode.endswith("native")
+                    schema = (
+                        StructType([])
+                        if mode == "zero-column"
+                        else StructType([StructField("id", LongType())])
+                    )
+
+                    def records(start, count, last=False):
+                        if last and ending == "deadline":
+                            clock[0] = 0.02
+                        if native:
+                            yield pa.record_batch(
+                                [pa.array(range(start, start + count), type=pa.int64())],
+                                names=["id"],
+                            )
+                        else:
+                            for value in range(start, start + count):
+                                yield () if mode == "zero-column" else (value,)
+
+                    reader = self.Reader(
+                        [
+                            (records(0, first_count), 1),
+                            (records(first_count, second_count, last=True), None),
+                        ]
+                    )
+                    helper = _RealTimePartitionReader(reader, InputPartition(17), 17)
+                    request, response = io.BytesIO(), io.BytesIO()
+                    write_long(1000, request)
+                    write_long(1000, request)
+                    if ending == "denial":
+                        write_long(0, request)
+                    request.seek(0)
+                    # The clock changes inside an admitted poll to verify complete consumption.
+                    with patch(
+                        "pyspark.sql.streaming.real_time_source.time.monotonic",
+                        side_effect=lambda: clock[0],
+                    ):
+                        poll_func(helper, DataSource({}), schema, 10000, request, response)
+                    response.seek(0)
+                    self.assertEqual(read_int(response), worker.POLL_RESULT)
+                    permissions = []
+                    arrow_data = self._read_arrow_frames(response, permissions)
+                    self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+                    self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+                    batches = list(ArrowStreamSerializer().load_stream(arrow_data))
+                    expected_count = first_count + second_count
+                    expected_sizes = (
+                        [first_count, second_count]
+                        if native
+                        else ([10000] * (expected_count // 10000) + [expected_count % 10000])
+                    )
+                    self.assertEqual([batch.num_rows for batch in batches], expected_sizes)
+                    if mode == "zero-column":
+                        self.assertTrue(all(batch.num_columns == 0 for batch in batches))
+                    else:
+                        self.assertEqual(
+                            [value for batch in batches for value in batch.column(0).to_pylist()],
+                            list(range(expected_count)),
+                        )
+                    self.assertEqual(read_int(response), 0)
+                    self.assertIsNone(json.loads(response.read(read_int(response))))
+                    self.assertEqual(response.read(), b"")
+                    self.assertEqual(request.read(), b"")
+                    self.assertEqual(len(reader.calls), 2)
+                    self.assertEqual(len(permissions), 2 if ending == "denial" else 1)
+
+    def test_poll_formats_can_change_after_an_arrow_batch(self):
+        import pyarrow as pa
+
+        class Output(io.BytesIO):
+            flushed = b""
+
+            def flush(self):
+                self.flushed = self.getvalue()
+
+        def tuple_batch_sizes(count):
+            return [10000] * (count // 10000) + ([count % 10000] if count % 10000 else [])
+
+        schema = StructType([StructField("id", LongType())])
+        for first_native, second_native in (
+            (False, False),
+            (True, True),
+            (False, True),
+            (True, False),
+        ):
+            for first_count in (0, 1, 10000, 10001):
+                with self.subTest(formats=(first_native, second_native), first=first_count):
+                    response = Output()
+                    second_count = 10003
+                    total = first_count + second_count
+
+                    def records(start, count, native, last=False):
+                        if last and (first_native or first_count >= 10000):
+                            prefix = io.BytesIO(response.flushed)
+                            self.assertEqual(read_int(prefix), worker.POLL_RESULT)
+                            chunks = []
+                            while prefix.tell() < len(prefix.getvalue()):
+                                frame = read_int(prefix)
+                                if frame == worker.POLL_DATA:
+                                    chunks.append(prefix.read(read_int(prefix)))
+                                else:
+                                    self.assertEqual(frame, worker.REQUEST_POLL_PERMISSION)
+                            arrow_data = io.BytesIO(b"".join(chunks))
+                            self.assertEqual(
+                                read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES
+                            )
+                            self.assertEqual(
+                                read_int(arrow_data), SpecialLengths.START_ARROW_STREAM
+                            )
+                            first = next(ArrowStreamSerializer().load_stream(arrow_data))
+                            self.assertEqual(first.num_rows, first_count if first_native else 10000)
+                        if native:
+                            yield pa.record_batch(
+                                [pa.array(range(start, start + count), type=pa.int64())],
+                                names=["id"],
+                            )
+                        else:
+                            yield from ((value,) for value in range(start, start + count))
+
+                    reader = self.Reader(
+                        [
+                            (records(0, first_count, first_native), first_count),
+                            (records(first_count, second_count, second_native, last=True), total),
+                        ]
+                    )
+                    helper = _RealTimePartitionReader(reader, InputPartition(0), 0, 1_000_000_000)
+                    request = io.BytesIO()
+                    for budget in (1000, 1000, 0):
+                        write_long(budget, request)
+                    request.seek(0)
+                    # Fixed time keeps both format transitions inside the coalescing window.
+                    with patch(
+                        "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
+                    ):
+                        poll_func(helper, DataSource({}), schema, 10000, request, response)
+                    response.seek(0)
+                    self.assertEqual(read_int(response), worker.POLL_RESULT)
+                    permissions = []
+                    arrow_data = self._read_arrow_frames(response, permissions)
+                    self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+                    self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+                    batches = list(ArrowStreamSerializer().load_stream(arrow_data))
+                    if first_native == second_native:
+                        sizes = (
+                            [first_count, second_count]
+                            if first_native
+                            else tuple_batch_sizes(total)
+                        )
+                    else:
+                        sizes = [first_count] if first_native else tuple_batch_sizes(first_count)
+                        sizes += (
+                            [second_count] if second_native else tuple_batch_sizes(second_count)
+                        )
+                    self.assertEqual([batch.num_rows for batch in batches], sizes)
+                    self.assertEqual(
+                        [value for batch in batches for value in batch.column(0).to_pylist()],
+                        list(range(total)),
+                    )
+                    self.assertEqual(read_int(response), 0)
+                    self.assertEqual(json.loads(response.read(read_int(response))), total)
+                    self.assertEqual(response.read(), b"")
+                    self.assertEqual(request.read(), b"")
+                    self.assertEqual(permissions, [worker.REQUEST_POLL_PERMISSION] * 2)
+                    self.assertEqual(len(reader.calls), 2)
+
+    def test_zero_column_formats_can_change_between_polls(self):
+        import pyarrow as pa
+
+        def records(count, native):
+            if native:
+                yield pa.RecordBatch.from_arrays([pa.nulls(count)], names=["row"]).select([])
+            else:
+                yield from (() for _ in range(count))
+
+        for first_native in (False, True):
+            for first_count in (0, 3):
+                with self.subTest(first_native=first_native, first_count=first_count):
+                    reader = self.Reader(
+                        [
+                            (records(first_count, first_native), first_count),
+                            (records(5, not first_native), first_count + 5),
+                        ]
+                    )
+                    helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+                    request, response = io.BytesIO(), io.BytesIO()
+                    for budget in (1000, 1000, 0):
+                        write_long(budget, request)
+                    request.seek(0)
+                    # Fixed time makes the final denied grant end both polls.
+                    with patch(
+                        "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
+                    ):
+                        poll_func(helper, DataSource({}), StructType([]), 2, request, response)
+                    response.seek(0)
+                    self.assertEqual(read_int(response), worker.POLL_RESULT)
+                    permissions = []
+                    arrow_data = self._read_arrow_frames(response, permissions)
+                    self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+                    self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+                    batches = list(ArrowStreamSerializer().load_stream(arrow_data))
+                    sizes = (
+                        [first_count, 2, 2, 1]
+                        if first_native
+                        else ([2, 1, 5] if first_count else [5])
+                    )
+                    self.assertEqual([batch.num_rows for batch in batches], sizes)
+                    self.assertTrue(all(batch.num_columns == 0 for batch in batches))
+                    self.assertEqual(read_int(response), 0)
+                    self.assertEqual(json.loads(response.read(read_int(response))), first_count + 5)
+                    self.assertEqual(response.read(), b"")
+                    self.assertEqual(request.read(), b"")
+                    self.assertEqual(permissions, [worker.REQUEST_POLL_PERMISSION] * 2)
+                    self.assertEqual(len(reader.calls), 2)
+
+    def test_later_native_schema_error_has_no_success_footer(self):
+        import pyarrow as pa
+
+        for first_native in (False, True):
+            with self.subTest(first_native=first_native):
+                first = iter([pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])])
+                if not first_native:
+                    first = iter([(1,), (2,)])
+                bad = pa.record_batch([pa.array(["wrong type"])], names=["id"])
+                reader = self.Reader([(first, 2), (iter([bad]), 3)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+                request, response = io.BytesIO(), io.BytesIO()
+                for budget in (1000, 1000, 0):
+                    write_long(budget, request)
+                request.seek(0)
+                # Fixed time admits the poll with the invalid native schema.
+                with patch(
+                    "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
+                ):
+                    with self.assertRaises(Exception) as error:
+                        poll_func(
+                            helper,
+                            DataSource({}),
+                            StructType([StructField("id", LongType())]),
+                            2,
+                            request,
+                            response,
+                        )
+                self.assertIn("schema", str(error.exception).lower())
+                self.assertEqual(helper.offset, 0)
+                response.seek(0)
+                self.assertEqual(read_int(response), worker.POLL_RESULT)
+                while response.tell() < len(response.getvalue()):
+                    frame = read_int(response)
+                    if frame == worker.POLL_DATA:
+                        response.read(read_int(response))
+                    else:
+                        self.assertEqual(frame, worker.REQUEST_POLL_PERMISSION)
 
     def test_failed_response_has_no_completion_or_offset_footer(self):
         for failure in ("poll", "conversion", "offset"):
@@ -462,13 +727,13 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(response.read(read_int(response)), memoryview(value).tobytes())
         self.assertEqual(response.read(), b"")
 
-    def test_native_batch_rows_control_additional_poll_admission(self):
+    def test_native_batches_pass_through_until_permission_is_denied(self):
         import pyarrow as pa
 
         def batch(count):
             return pa.record_batch([pa.array(range(count), type=pa.int32())], names=["id"])
 
-        for first_sizes, expected_polls in [([0], 2), ([2], 2), ([3], 1), ([7], 1), ([2, 5], 1)]:
+        for first_sizes in ([0], [2], [3], [7], [2, 5]):
             with self.subTest(first_sizes=first_sizes):
                 first = [batch(count) for count in first_sizes]
                 second = batch(4)
@@ -477,21 +742,22 @@ class RealTimeSourceTests(unittest.TestCase):
                 grants = []
 
                 def authorize():
-                    grants.append(True)
-                    return 1000
+                    grant = 1000 if not grants else 0
+                    grants.append(grant)
+                    return grant
 
-                # Fixed time isolates the row threshold from the coalescing deadline.
+                # Fixed time makes permission denial end the response.
                 with patch(
                     "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
                 ):
-                    actual = list(helper.pollBatch(1000, 3, authorize))
-                expected = first + ([second] if expected_polls == 2 else [])
+                    actual = list(helper.pollBatch(1000, authorize))
+                expected = first + [second]
                 self.assertEqual(len(actual), len(expected))
                 for result, original in zip(actual, expected):
                     self.assertIs(result, original)
-                self.assertEqual(reader.calls, [1.0] * expected_polls)
-                self.assertEqual(len(grants), expected_polls - 1)
-                self.assertEqual(helper.offset, expected_polls)
+                self.assertEqual(reader.calls, [1.0, 1.0])
+                self.assertEqual(grants, [1000, 0])
+                self.assertEqual(helper.offset, 2)
 
     def test_native_empty_batches_preserve_response_rows_and_footer(self):
         import pyarrow as pa

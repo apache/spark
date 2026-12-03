@@ -28,7 +28,7 @@ import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, Par
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, PartitionOffset, SupportsRealTimeMode, SupportsRealTimeRead}
 import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
-import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock}
+import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock, TaskCompletionListener}
 import org.apache.spark.util.ArrayImplicits._
 
 /* The singleton object to control the time in testing */
@@ -55,6 +55,7 @@ private[sql] trait SupportsRealTimeBatchRead extends PartitionReader[InternalRow
   def partitionIndex: Int
   def readNext(deadlineMs: Long): Boolean
   def hasPendingRecords: Boolean
+  def stopPolling(): Unit
   def completedOffset: PartitionOffset
 }
 
@@ -63,6 +64,30 @@ private[sql] class RealTimeBatchReaderWrap(
     deadlineMs: Long,
     offsets: CollectionAccumulator[PartitionOffsetWithIndex]) extends PartitionReader[InternalRow] {
   private var finished = false
+  private var closeFailure: Option[Throwable] = None
+
+  TaskContext.get().addTaskPreCompletionListener(new TaskCompletionListener {
+    override def onTaskCompletion(context: TaskContext): Unit = {
+      if (!context.isInterrupted() && !context.isFailed()) {
+        closeFailure.foreach(throw _)
+        finish()
+      }
+    }
+  })
+
+  private def finish(): Unit = {
+    if (!finished) {
+      reader.stopPolling()
+      val context = TaskContext.get()
+      while (!context.isInterrupted() && !context.isFailed() && reader.hasPendingRecords) {
+        reader.readNext(0L)
+      }
+      if (!context.isInterrupted() && !context.isFailed()) {
+        offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, reader.completedOffset))
+        finished = true
+      }
+    }
+  }
 
   override def next(): Boolean = {
     if (finished) return false
@@ -71,8 +96,7 @@ private[sql] class RealTimeBatchReaderWrap(
         return true
       }
     }
-    offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, reader.completedOffset))
-    finished = true
+    finish()
     false
   }
 
@@ -80,10 +104,16 @@ private[sql] class RealTimeBatchReaderWrap(
 
   override def close(): Unit = {
     try {
-      require(finished || TaskContext.get().isInterrupted(),
-        "Python real-time source input was not fully consumed")
+      val context = TaskContext.get()
+      if (!context.isInterrupted() && !context.isFailed()) finish()
     } finally {
-      reader.close()
+      try {
+        reader.close()
+      } catch {
+        case error: Throwable =>
+          if (closeFailure.isEmpty) closeFailure = Some(error)
+          throw error
+      }
     }
   }
 }
@@ -215,10 +245,14 @@ case class RealTimeStreamScanExec(
 }
 
 object RealTimeStreamScanExec {
-  private[sql] def validateBatchReports(
-      plannedCount: Int,
-      reports: Seq[PartitionOffsetWithIndex]): Unit = {
-    require(reports.map(_.index).sorted == (0 until plannedCount),
-      "Python real-time source requires exactly one successful report per planned partition")
+  private[sql] def completeBatchReports(
+      starts: Seq[PartitionOffset],
+      reports: Seq[PartitionOffsetWithIndex]): Seq[PartitionOffsetWithIndex] = {
+    val byIndex = reports.map(report => report.index -> report.partitionOffset).toMap
+    require(byIndex.size == reports.size && byIndex.keys.forall(i => i >= 0 && i < starts.size),
+      "Python real-time source received duplicate or out-of-range partition reports")
+    starts.indices.map { index =>
+      PartitionOffsetWithIndex(index, byIndex.getOrElse(index, starts(index)))
+    }
   }
 }

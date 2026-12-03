@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import org.apache.spark.{SparkFunSuite, TaskContext}
+import org.apache.spark.{SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.streaming.PartitionOffset
 import org.apache.spark.sql.internal.SQLConf
@@ -47,6 +47,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
           clock.setTime(1000)
           calls <= 3
         }
+        override def stopPolling(): Unit = {}
         override def hasPendingRecords: Boolean = calls > 0 && calls < 4
         override def completedOffset: PartitionOffset = Position(if (calls == 4) 3 else 0)
         override def next(): Boolean = fail("The row-reader API was invoked")
@@ -76,6 +77,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
           clock.advance(10)
           false
         }
+        override def stopPolling(): Unit = {}
         override def hasPendingRecords: Boolean = false
         override def completedOffset: PartitionOffset = Position(17)
         override def next(): Boolean = fail("Unexpected row-reader call")
@@ -94,36 +96,88 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
     }
   }
 
-  test("early consumer close fails and never publishes pending progress") {
-    withClock { _ =>
-      val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
-      var closed = false
-      val reader = new SupportsRealTimeBatchRead {
-        override val partitionIndex: Int = 0
-        override def readNext(timeoutMs: Long): Boolean = true
-        override def hasPendingRecords: Boolean = true
-        override def completedOffset: PartitionOffset = Position(0)
-        override def next(): Boolean = fail("Unexpected row-reader call")
-        override def get(): InternalRow = InternalRow(1)
-        override def close(): Unit = { closed = true }
+  Seq("close", "complete", "failure", "cancel", "failure-during", "cancel-during", "footer-error")
+    .foreach { outcome =>
+    test(s"early consumer finalization - $outcome") {
+      withClock { _ =>
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        var calls = 0
+        var closed = false
+        var stopped = false
+        val reader = new SupportsRealTimeBatchRead {
+          override val partitionIndex: Int = 0
+          override def readNext(deadlineMs: Long): Boolean = {
+            calls += 1
+            if (calls > 1) {
+              assert(stopped)
+              assert(deadlineMs == 0L)
+            }
+            if (calls == 2 && outcome == "cancel-during") {
+              TaskContext.get().asInstanceOf[TaskContextImpl].markInterrupted("cancel")
+            }
+            if (calls == 2 && outcome == "failure-during") {
+              TaskContext.get().asInstanceOf[TaskContextImpl]
+                .markTaskFailed(new IllegalStateException("sink"))
+            }
+            if (calls == 4 && outcome == "footer-error") throw new IllegalStateException("footer")
+            calls <= 3
+          }
+          override def stopPolling(): Unit = { stopped = true }
+          override def hasPendingRecords: Boolean = calls > 0 && calls < 4
+          override def completedOffset: PartitionOffset = Position(if (calls == 4) 3 else 0)
+          override def next(): Boolean = fail("Unexpected row-reader call")
+          override def get(): InternalRow = InternalRow(calls)
+          override def close(): Unit = { closed = true }
+        }
+        val context = TaskContext.get().asInstanceOf[TaskContextImpl]
+        context.addTaskCompletionListener[Unit] { _ =>
+          if (outcome == "complete") assert(reports.value.size() == 1)
+        }
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20, reports)
+        assert(wrapper.next())
+        outcome match {
+          case "failure" => context.markTaskFailed(new IllegalStateException("sink"))
+          case "cancel" => context.markInterrupted("cancel")
+          case "complete" => context.markTaskCompleted(None)
+          case _ =>
+        }
+        if (outcome == "footer-error") {
+          intercept[IllegalStateException](wrapper.close())
+          assert(reports.value.isEmpty)
+        } else {
+          wrapper.close()
+          if (outcome.startsWith("failure") || outcome.startsWith("cancel")) {
+            assert(calls == (if (outcome.endsWith("during")) 2 else 1))
+            assert(reader.completedOffset == Position(0))
+            assert(reports.value.isEmpty)
+          } else {
+            assert(calls == 4)
+            assert(reports.value.get(0).partitionOffset == Position(3))
+            wrapper.close()
+            assert(reports.value.size() == 1)
+          }
+        }
+        assert(closed)
       }
-      val wrapper = new RealTimeBatchReaderWrap(reader, 20, reports)
-      assert(wrapper.next())
-      intercept[IllegalArgumentException](wrapper.close())
-      assert(closed)
-      assert(reports.value.isEmpty)
     }
   }
 
-  test("reports match the complete planned partition set including an empty plan") {
-    def report(index: Int): PartitionOffsetWithIndex =
-      PartitionOffsetWithIndex(index, Position(index))
-    RealTimeStreamScanExec.validateBatchReports(0, Seq.empty)
-    RealTimeStreamScanExec.validateBatchReports(2, Seq(report(1), report(0)))
-    Seq(Seq(report(0)), Seq(report(0), report(0)), Seq(report(0), report(2)))
+  test("unread partitions retain planned starts and invalid reports are rejected") {
+    def report(index: Int, position: Int): PartitionOffsetWithIndex =
+      PartitionOffsetWithIndex(index, Position(position))
+    assert(RealTimeStreamScanExec.completeBatchReports(Seq.empty, Seq.empty).isEmpty)
+    val starts = Seq(Position(10), Position(20))
+    assert(RealTimeStreamScanExec.completeBatchReports(starts, Seq.empty).map(_.partitionOffset) ==
+      starts)
+    assert(RealTimeStreamScanExec.completeBatchReports(starts, Seq(report(1, 25)))
+      .map(_.partitionOffset) == Seq(Position(10), Position(25)))
+    val explicitNull = RealTimeStreamScanExec.completeBatchReports(
+      starts, Seq(PartitionOffsetWithIndex(0, null)))
+    assert(explicitNull.head.partitionOffset == null)
+    Seq(Seq(report(0, 11), report(0, 12)), Seq(report(2, 30)), Seq(report(-1, 0)))
       .foreach { reports =>
         intercept[IllegalArgumentException] {
-          RealTimeStreamScanExec.validateBatchReports(2, reports)
+          RealTimeStreamScanExec.completeBatchReports(starts, reports)
         }
       }
   }

@@ -24,25 +24,29 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, At
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.json4s.jackson.JsonMethods.parse
+import org.mockito.Mockito._
 
-import org.apache.spark.sql.{ForeachWriter, Row}
-import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
+import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory}
+import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
+import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF, TestScalarPandasUDF}
 import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode}
-import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, SupportsRealTimeBatchRead}
+import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, RealTimeBatchReaderWrap, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.execution.streaming.RealTimeTrigger
+import org.apache.spark.sql.execution.streaming.checkpointing.{CommitLog, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager.CancellableFSDataOutputStream
-import org.apache.spark.sql.execution.streaming.checkpointing.CommitLog
 import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, StreamingQueryWrapper}
-import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager, FailureInjectionFileSystem}
-import org.apache.spark.sql.functions.broadcast
+import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager, FailureInjectionFileSystem, RocksDBStateStoreProvider}
+import org.apache.spark.sql.functions.{broadcast, udf}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress}
+import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
+import org.apache.spark.sql.streaming.{OutputMode, RunningCountStatefulProcessor, StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress, TimeMode, Trigger}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.{ManualClock, UninterruptibleThread}
@@ -262,31 +266,214 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  Seq(false, true).foreach { genericCheck =>
-    test(s"opaque iterator callback is rejected before poll - genericCheck=$genericCheck") {
-      registerSource()
+  for {
+    operation <- Seq("project-filter", "map", "take", "take-none", "generate", "scala-udf",
+      "python-udf", "pandas-udf", "union", "join", "empty-inner", "empty-semi", "empty-anti",
+      "shuffle", "watermark", "dedup", "aggregate", "processor", "pruned")
+    realTime <- Seq(false, true)
+    codegen <- if (realTime && operation.startsWith("empty-")) Seq(false, true) else Seq(true)
+  } {
+    test(s"Python source compatibility and restart - $operation " +
+        s"realTime=$realTime codegen=$codegen") {
+      val script = sourceScript.replace(
+        "        raise AssertionError(\"Use the real-time batch reader\")",
+        """        return iter([(partition.value + i,) for i in (1, 2, 3)])
+          |    def latestOffset(self):
+          |        return {"0": int(self.options.get("end", "3"))}
+          |    def partitions(self, start, end):
+          |        return [InputPartition(start["0"])] if end["0"] > start["0"] else []
+          |""".stripMargin)
+      registerSource(script)
       withSQLConf(
-        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> genericCheck.toString,
-        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms") {
+        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
+        SQLConf.PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> (operation == "pruned").toString,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+        SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          "false") {
         withTempDir { directory =>
-          val pollPath = new File(directory, "polls")
-          val query = spark.readStream.format(sourceName)
-            .option("pollPath", pollPath.getCanonicalPath).load()
-            .as[Int].mapPartitions(_.take(1)).writeStream.outputMode("update")
-            .option("checkpointLocation", new File(directory, "checkpoint").getCanonicalPath)
-            .option("mode", "atLeastOnce")
+          val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+          val seen = spark.sparkContext.collectionAccumulator[String]
+          def start(end: Int): StreamingQuery = {
+            val input = spark.readStream.format(sourceName).option("end", end)
+              .option("idleAfter", "true").load()
+            val frame: DataFrame = operation match {
+              case "project-filter" => input.selectExpr("id + 1 AS id").filter("id % 2 = 0")
+              case "map" => input.as[Int].mapPartitions(_.map(_ + 1)).toDF("id")
+              case "take" => input.as[Int].mapPartitions(_.take(1)).toDF("id")
+              case "take-none" => input.as[Int].mapPartitions(_.take(0)).toDF("id")
+              case "generate" => input.selectExpr("explode(array(id, id)) AS id")
+              case "scala-udf" => input.select(udf((id: Int) => id + 1).apply($"id").as("id"))
+              case "python-udf" =>
+                input.select(TestPythonUDF("identity").apply(input("id")).as("id"))
+              case "pandas-udf" =>
+                input.select(TestScalarPandasUDF("identity").apply(input("id")).as("id"))
+              case "union" => input.union(spark.readStream.format(sourceName).option("end", end)
+                .option("idleAfter", "true").option("tag", "right").load())
+              case "join" => input.join(broadcast(spark.range(1, 7)
+                .selectExpr("CAST(id AS INT) AS id")), "id")
+              case "empty-inner" | "empty-semi" | "empty-anti" =>
+                val kind = operation.stripPrefix("empty-") match {
+                  case "semi" => "left_semi"
+                  case "anti" => "left_anti"
+                  case _ => "inner"
+                }
+                input.join(broadcast(spark.range(0).selectExpr("CAST(id AS INT) AS id")),
+                  Seq("id"), kind)
+              case "pruned" => input.filter("false")
+              case "shuffle" => input.repartition(1, $"id")
+              case "watermark" => input.selectExpr("id", "timestamp_seconds(id) AS time")
+                .withWatermark("time", "1 second").select("id")
+              case "dedup" => input.selectExpr("id % 2 AS id").dropDuplicates("id")
+              case "aggregate" => input.selectExpr("id % 2 AS id").groupBy("id").count()
+              case "processor" => input.filter("id % 3 = 1")
+                .selectExpr("CAST(id % 3 AS STRING) AS value").as[String].groupByKey(identity)
+                .transformWithState(new RunningCountStatefulProcessor,
+                  TimeMode.None(), OutputMode.Update()).toDF("key", "count")
+            }
+            frame.writeStream.outputMode("update")
+              .option("checkpointLocation", checkpoint).option("mode", "atLeastOnce")
+              .foreach(new ForeachWriter[Row] {
+                override def open(partitionId: Long, epochId: Long): Boolean = true
+                override def process(row: Row): Unit = seen.add(row.toSeq.mkString(","))
+                override def close(errorOrNull: Throwable): Unit = {}
+              }).trigger(if (realTime) RealTimeTrigger("1 second")
+                else Trigger.ProcessingTime("1 second")).start()
+          }
+          def expected(end: Int): Vector[String] = {
+            val ids = (1 to end).toVector
+            operation match {
+              case "project-filter" => ids.map(_ + 1).filter(_ % 2 == 0).map(_.toString)
+              case "map" | "scala-udf" => ids.map(id => (id + 1).toString)
+              case "take" => ids.filter(_ % 3 == 1).map(_.toString)
+              case "generate" | "union" => ids.flatMap(id => Vector(id.toString, id.toString))
+              case "pruned" | "take-none" | "empty-inner" | "empty-semi" => Vector.empty
+              case "processor" => if (end == 3) Vector("1,1") else Vector("1,1", "1,2")
+              case "dedup" => Vector("0", "1")
+              case "aggregate" if realTime => ids.map(id => s"${id % 2},${(id + 1) / 2}")
+              case "aggregate" =>
+                val first = Vector("0,1", "1,2")
+                if (end == 3) first else first ++ Vector("0,3", "1,3")
+              case _ => ids.map(_.toString)
+            }
+          }
+          Seq(3, 6).foreach { end =>
+            val query = start(end)
+            try {
+              if (realTime && (operation == "python-udf" || operation == "pandas-udf")) {
+                val error = intercept[StreamingQueryException] { query.awaitTermination(60000) }
+                val operator = if (operation == "python-udf") "BatchEvalPythonExec"
+                  else "ArrowEvalPythonExec"
+                assert(error.getMessage.contains("OPERATOR_OR_SINK_NOT_IN_ALLOWLIST"))
+                assert(error.getMessage.contains(operator))
+              } else eventually(timeout(45.seconds)) {
+                assert(query.exception.isEmpty, query.exception.toString)
+                assert(seen.value.asScala.toVector.sorted == expected(end).sorted)
+                assert(query.lastProgress != null)
+                val unread = operation == "pruned" || operation == "take-none" || (!codegen &&
+                  (operation == "empty-inner" || operation == "empty-semi"))
+                val expectedOffset = if (realTime && unread) 0 else end
+                assert(query.lastProgress.sources.forall(source =>
+                  parse(source.endOffset) == parse(s"""{"0":$expectedOffset}""")))
+                if (end == 3) {
+                  val offsets = new OffsetSeqLog(
+                    spark, new File(checkpoint, "offsets").getCanonicalPath)
+                  val first = offsets.get(0).get.offsets.flatten
+                  assert(first.nonEmpty)
+                  assert(first.forall(offset =>
+                    parse(offset.json()) == parse(s"""{"0":$expectedOffset}""")))
+                }
+              }
+            } finally query.stop()
+          }
+        }
+      }
+    }
+  }
+
+  Seq("initialize", "records", "footer", "close", "close-body").foreach { failureMode =>
+    test(s"caught source failures still fail the task and preserve the checkpoint - $failureMode") {
+      val script = if (failureMode == "initialize") {
+        sourceScript.replace("assert partition.value == start",
+          "raise RuntimeError('source initialization failed')")
+      } else if (failureMode.startsWith("close")) {
+        sourceScript.replace(s"class $sourceName(DataSource):", s"""
+          |    def close(self):
+          |        raise RuntimeError('source close failed')
+          |
+          |class $sourceName(DataSource):""".stripMargin)
+      } else if (failureMode == "footer") {
+        sourceScript.replace("self.start + 3\n", "float('nan')\n")
+      } else {
+        sourceScript.replace(
+          "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
+          """def records():
+            |            yield (1,)
+            |            raise RuntimeError('source records failed')
+            |        return records(), 3""".stripMargin)
+      }
+      registerSource(script)
+      withSQLConf(
+        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
+        SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          "false") {
+        withTempDir { directory =>
+          val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+          val query = spark.readStream.format(sourceName).option("idleAfter", "true")
+            .load().as[Int].mapPartitions { input =>
+            try {
+              while (input.hasNext) input.next()
+            } catch {
+              case NonFatal(_) =>
+            }
+            if (failureMode == "close-body") {
+              throw new IllegalStateException("primary callback failed")
+            }
+            Iterator(1)
+          }.writeStream.outputMode("update")
+            .option("checkpointLocation", checkpoint).option("mode", "atLeastOnce")
             .foreach(new ForeachWriter[Int] {
               override def open(partitionId: Long, epochId: Long): Boolean = true
               override def process(row: Int): Unit = {}
               override def close(errorOrNull: Throwable): Unit = {}
             }).trigger(RealTimeTrigger("1 second")).start()
           try {
-            val failure = intercept[StreamingQueryException] { query.awaitTermination(60000) }
-            assert(failure.getMessage.contains("cannot guarantee consuming"))
-            assert(!pollPath.exists())
-          } finally {
-            query.stop()
-          }
+            val error = intercept[StreamingQueryException] { query.awaitTermination(60000) }
+            val expected = failureMode match {
+              case "initialize" => "source initialization failed"
+              case "records" => "source records failed"
+              case "footer" => "Out of range float"
+              case "close" => "source close failed"
+              case "close-body" => "primary callback failed"
+            }
+            assert(error.getMessage.contains(expected), error.getMessage)
+            val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+            assert(commits.getLatest().isEmpty)
+            val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+            assert(offsets.getLatest().isEmpty)
+          } finally query.stop()
+          registerSource()
+          val replayed = spark.sparkContext.collectionAccumulator[java.lang.Integer]
+          val replay = spark.readStream.format(sourceName).option("idleAfter", "true").load()
+            .writeStream.outputMode("update").option("checkpointLocation", checkpoint)
+            .option("mode", "atLeastOnce").foreach(new ForeachWriter[Row] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Row): Unit = replayed.add(row.getInt(0))
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+          try {
+            eventually(timeout(30.seconds)) {
+              assert(replay.exception.isEmpty, replay.exception.toString)
+              assert(replayed.value.asScala.map(_.intValue()).toVector == Vector(1, 2, 3))
+              assert(replay.lastProgress != null)
+              assert(parse(replay.lastProgress.sources.head.endOffset) == parse("""{"0":3}"""))
+            }
+          } finally replay.stop()
         }
       }
     }
@@ -359,8 +546,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val previous = LowLatencyClock.getClock
           LowLatencyClock.setClock(clock)
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, if (streamed) 4 else 2, 1000000000L,
-            function.envVars.asScala.toMap)
+            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
             .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {
@@ -384,6 +570,103 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         assert(result._3 == 2, "Expected one dispatch sample and one additional-poll grant sample")
       } finally driver.stop()
     }
+  }
+
+  for {
+    firstNative <- Seq(false, true)
+    secondNative <- Seq(false, true)
+  } {
+    test(s"JVM grants admit additional polls beyond the Arrow batch size - " +
+        s"native=$firstNative,$secondNative") {
+      def records(native: Boolean): String = if (native) {
+        "iter([pa.record_batch([pa.array(values, type=pa.int32())], names=['id'])])"
+      } else {
+        "iter([(value,) for value in values])"
+      }
+      val pollResult = s"return (${records(firstNative)} if self.start == 3 " +
+        s"else ${records(secondNative)}), self.start"
+      // Freeze Python time to isolate the JVM permission decisions.
+      val source = registerSource(sourceScript
+        .replace("import time", "import time\nimport pyarrow as pa")
+        .replace("self.start = start", "self.start = start\n        time.monotonic = lambda: 0.0")
+        .replace("time.sleep(0.02)", "pass")
+        .replace("assert not self.polled, \"A second poll was admitted\"", "pass")
+        .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
+          "values = [self.start + i for i in (1, 2, 3)]\n        self.start += 3\n        " +
+            pollResult))
+      val ds = new PythonDataSourceV2
+      ds.setShortName(sourceName)
+      val schema = StructType.fromDDL("id INT")
+      val options = CaseInsensitiveStringMap.empty()
+      val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+        ds, sourceName, schema, options)
+      try {
+        driver.init()
+        driver.prepareForRealTimeMode()
+        val pair = driver.planRealTimePartitions(driver.initialOffset()).head
+        val function = source.createPythonFunction(
+          ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
+        val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+          val samples = new AtomicInteger()
+          val clock = new ManualClock(0L) {
+            override def getTimeMillis(): Long = if (samples.getAndIncrement() < 2) 0L else 3000L
+          }
+          val previous = LowLatencyClock.getClock
+          val reader = new PythonRealTimePartitionReaderFactory(
+            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
+            .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+            .asInstanceOf[SupportsRealTimeBatchRead]
+          LowLatencyClock.setClock(clock)
+          try {
+            val rows = Vector.newBuilder[Int]
+            while (reader.readNext(2000L)) rows += reader.get().getInt(0)
+            (rows.result(),
+              reader.completedOffset.asInstanceOf[PythonStreamingSourcePartitionOffset].json,
+              samples.get())
+          } finally {
+            try reader.close() finally LowLatencyClock.setClock(previous)
+          }
+        }.collect().head
+        assert(result._1 == Vector(1, 2, 3, 4, 5, 6))
+        assert(result._2 == """{"partition":0,"offset":6}""")
+        assert(result._3 == 3, "Expected dispatch, one extra grant and one denied grant")
+      } finally driver.stop()
+    }
+  }
+
+  test("early successful finalization denies further polls and reports the completed response") {
+    val source = registerSource(sourceScript
+      .replace("time.sleep(0.02)", "pass")
+      .replace("self.start = start", "self.start = start\n        time.monotonic = lambda: 0.0"))
+    val ds = new PythonDataSourceV2
+    ds.setShortName(sourceName)
+    val schema = StructType.fromDDL("id INT")
+    val options = CaseInsensitiveStringMap.empty()
+    val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+      ds, sourceName, schema, options)
+    try {
+      driver.init()
+      driver.prepareForRealTimeMode()
+      val pair = driver.planRealTimePartitions(driver.initialOffset()).head
+      val function = source.createPythonFunction(
+        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
+      val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
+      val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+        val reader = new PythonRealTimePartitionReaderFactory(
+          function, schema, 1, 1000000000L, function.envVars.asScala.toMap)
+          .createReader(PythonRealTimeInputPartition(0, input._1, input._2))
+          .asInstanceOf[SupportsRealTimeBatchRead]
+        val wrapper = new RealTimeBatchReaderWrap(
+          reader, LowLatencyClock.getTimeMillis() + 60000L, reports)
+        assert(wrapper.next())
+        wrapper.get().getInt(0)
+      }.collect().toVector
+      assert(result == Vector(1))
+      assert(reports.value.size() == 1)
+      assert(reports.value.get(0).partitionOffset
+        .asInstanceOf[PythonStreamingSourcePartitionOffset].json ==
+        """{"partition":0,"offset":3}""")
+    } finally driver.stop()
   }
 
   Seq("success", "iterator", "offset", "cancel", "empty", "native-empty",
@@ -507,47 +790,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
           assert(commits.getLatest().isEmpty)
         } finally query.stop()
-      }
-    }
-  }
-
-  Seq(false, true).foreach { skipInput =>
-    test(s"zero admission is explicit or rejected before poll - emptyJoin=$skipInput") {
-      registerSource()
-      withSQLConf(
-        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "false") {
-        withTempDir { directory =>
-          val checkpoint = new File(directory, "checkpoint").getCanonicalPath
-          val pollPath = new File(directory, "polls")
-          val input = spark.readStream.format(sourceName).option("end", if (skipInput) 3 else 0)
-            .option("pollPath", pollPath.getCanonicalPath).load()
-          val frame = if (skipInput) {
-            input.join(broadcast(spark.range(0).selectExpr("CAST(id AS INT) AS id")), "id")
-          } else input
-          val query = frame.writeStream.outputMode("update")
-            .option("checkpointLocation", checkpoint).option("mode", "atLeastOnce")
-            .foreach(new ForeachWriter[Row] {
-              override def open(partitionId: Long, epochId: Long): Boolean = true
-              override def process(row: Row): Unit =
-                throw new IllegalStateException("unexpected row")
-              override def close(errorOrNull: Throwable): Unit = {}
-            }).trigger(RealTimeTrigger("1 second")).start()
-          try {
-            if (skipInput) {
-              val failure = intercept[StreamingQueryException] { query.awaitTermination(60000) }
-              assert(failure.getMessage.contains("cannot guarantee consuming"))
-            } else {
-              val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
-              eventually(timeout(30.seconds)) {
-                assert(query.exception.isEmpty, query.exception.toString)
-                assert(commits.getLatest().nonEmpty)
-                assert(parse(query.lastProgress.sources.head.endOffset) == parse("""{"0":0}"""))
-              }
-            }
-            assert(!pollPath.exists())
-          } finally query.stop()
-        }
       }
     }
   }
@@ -1123,6 +1365,52 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             spark.streams.removeListener(listener)
           }
         }
+      }
+    }
+  }
+
+  for {
+    realTime <- Seq(false, true)
+    firstFailure <- Seq("none", "stopWorker", "stop")
+  } {
+    test(s"driver cleanup retries only in MBM: realTime=$realTime, failure=$firstFailure") {
+      spark.sparkContext
+      // Mock process resources to inject cleanup failures without starting a Python process.
+      val factory = mock(classOf[PythonWorkerFactory])
+      val worker = mock(classOf[PythonWorker])
+      val runner = new PythonStreamingSourceRunner(
+        mock(classOf[PythonFunction]), StructType.fromDDL("id INT"))
+      // These private fields have no public setters; init would launch a real worker.
+      def setField(name: String, value: Any): Unit = {
+        val field = classOf[PythonStreamingSourceRunner].getDeclaredField(name)
+        field.setAccessible(true)
+        field.set(runner, value)
+      }
+      setField("pythonWorkerFactory", Some(factory))
+      setField("pythonWorker", Some(worker))
+      setField("realTimeMode", realTime)
+      firstFailure match {
+        case "stopWorker" =>
+          doThrow(new IllegalStateException("first worker stop failed")).doNothing()
+            .when(factory).stopWorker(worker)
+        case "stop" =>
+          doThrow(new IllegalStateException("first factory stop failed")).doNothing()
+            .when(factory).stop()
+        case _ =>
+      }
+      try {
+        runner.stop()
+        verify(factory).stopWorker(worker)
+        verify(factory, times(if (firstFailure == "stopWorker") 0 else 1)).stop()
+        clearInvocations(factory)
+        runner.stop()
+        val retryCount = if (realTime) 0 else 1
+        verify(factory, times(retryCount)).stopWorker(worker)
+        verify(factory, times(retryCount)).stop()
+        verifyNoMoreInteractions(factory)
+      } finally {
+        setField("pythonWorkerFactory", None)
+        runner.stop()
       }
     }
   }

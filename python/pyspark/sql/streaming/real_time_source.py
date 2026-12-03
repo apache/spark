@@ -19,8 +19,6 @@ import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, Tuple
 
-import pyarrow as pa
-
 from pyspark.errors import PySparkTypeError
 
 if TYPE_CHECKING:
@@ -65,7 +63,6 @@ class _RealTimePartitionReader:
     def pollBatch(
         self,
         timeout_ms: int,
-        max_records: int,
         authorize_next_poll: Callable[[], int],
     ) -> Iterator[Tuple]:
         deadline = time.monotonic() + min(
@@ -74,10 +71,9 @@ class _RealTimePartitionReader:
         )
 
         def records() -> Iterator[Tuple]:
-            num_records = 0
             latest_offset = None
             first_poll = True
-            while num_records < max_records:
+            while True:
                 now = time.monotonic()
                 if not first_poll and now >= deadline:
                     break
@@ -91,9 +87,7 @@ class _RealTimePartitionReader:
                     )
                 first_poll = False
                 poll_records, offset = self.poll(remaining_ms)
-                for record in poll_records:
-                    num_records += record.num_rows if isinstance(record, pa.RecordBatch) else 1
-                    yield record
+                yield from poll_records
                 latest_offset = offset
             self.offset = latest_offset
 
