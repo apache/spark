@@ -9597,14 +9597,15 @@ object SQLConf {
     buildConf("spark.sql.adaptive.pushDownShuffleThroughUnion.allowWithSubqueries.enabled")
       .internal()
       .doc("When false, a subquery plan is never rewritten, and a plan that embeds a " +
-        "subquery is left unrewritten while an embedded subquery holds a shuffle over a union " +
-        "the rewrite could move, or while the plan has a union whose direct child is a " +
-        "REPARTITION_BY_COL shuffle the rewrite may retarget. When true, push-down is allowed " +
-        "in all of them. Rewriting drops or retargets exchanges from the shared stage cache " +
-        "and from broadcast-only dynamic partition pruning reuse, which the other side still " +
-        "matches against; failed broadcast reuse can remove the pruning filter and scan all " +
-        "fact partitions. The reuse configs are not read: with reuse off the freeze only " +
-        "forgoes the rewrite.")
+        "subquery is left unrewritten while an embedded subquery holds a shuffle over a union, " +
+        "or while the plan has a union whose direct child is a REPARTITION_BY_COL shuffle. The " +
+        "gate reads the exchange alone, not its consumer, so it is conservative: a shuffle the " +
+        "rewrite would not move also freezes. When true, push-down is allowed in all of them. " +
+        "Rewriting drops or retargets exchanges from the shared stage cache and from " +
+        "broadcast-only dynamic partition pruning reuse, which the other side still matches " +
+        "against; failed broadcast reuse can remove the pruning filter and scan all fact " +
+        "partitions. The reuse configs are not read: with reuse off the freeze only forgoes " +
+        "the rewrite.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

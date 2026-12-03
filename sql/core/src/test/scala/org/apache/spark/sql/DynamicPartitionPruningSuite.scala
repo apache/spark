@@ -2947,6 +2947,14 @@ class DynamicPartitionPruningV1SuiteAEOn extends DynamicPartitionPruningV1Suite
       checkAnswer(df, expected)
       assert(factPartitions(df) === expectedPartitions)
       assert(unionShuffles(df) === 1, df.queryExecution.executedPlan)
+
+      // The override lifts the freeze, which shows the union is otherwise eligible.
+      withSQLConf(
+          SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED.key -> "true") {
+        val forced = sql(query)
+        checkAnswer(forced, expected)
+        assert(unionShuffles(forced) === 0, forced.queryExecution.executedPlan)
+      }
     }
   }
 
@@ -3114,7 +3122,7 @@ class DynamicPartitionPruningV1SuiteAEOn extends DynamicPartitionPruningV1Suite
         SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED.key -> "false") {
       // The build side holds a hash shuffle over a union with a branch already laid out on the
       // distinct-keys aggregate's keys, so only marking the pruning plan as a subquery keeps
-      // it unrewritten and matching the root plan's stages.
+      // it unrewritten.
       val query = """WITH d AS (
         | SELECT store_id, country, row_number() OVER
         | (PARTITION BY store_id, country ORDER BY country) rn FROM (

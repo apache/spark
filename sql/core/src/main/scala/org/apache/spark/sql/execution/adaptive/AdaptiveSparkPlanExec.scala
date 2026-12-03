@@ -120,15 +120,14 @@ case class AdaptiveSparkPlanExec(
   // One value for the rule, EnsureRequirements and the cost evaluator: a rule gated off adds no
   // marks, and treating those unions as pushed would skew the plan comparison. Unless
   // `allowWithSubqueries` is set, the rule runs only on the query's root plan, and not while the
-  // rewrite could break reuse in another adaptive subquery plan. The context's cached subquery
-  // flag skips the plan walk when the query has none.
+  // rewrite could break reuse in another adaptive subquery plan. A query without subqueries keeps
+  // the base behavior in all its plans, and the context's cached flag skips the plan walk.
   @transient private val pushDownShuffleThroughUnionEnabled = {
     unionConf.outputPartitioning &&
       conf.pushDownShuffleThroughUnionEnabled &&
-      (conf.getConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED) ||
-        (!isSubquery &&
-          (!context.queryContainsSubqueries ||
-            !PushDownShuffleExchangeThroughUnion.mayBreakReuse(inputPlan, conf))))
+      (!context.queryContainsSubqueries ||
+        conf.getConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED) ||
+        (!isSubquery && !PushDownShuffleExchangeThroughUnion.mayBreakReuse(inputPlan, conf)))
   }
 
   @transient private val costEvaluator =

@@ -111,12 +111,13 @@ import org.apache.spark.sql.internal.SQLConf
  * skew optimization can restore a union exchange after moved branches have shuffled, shuffling
  * them a second time.
  *
- * `AdaptiveSparkPlanExec` never rewrites a subquery's plan, and leaves the enclosing plan
- * unrewritten while an embedded subquery holds a shuffle this rewrite could move, or while the
- * plan has a `REPARTITION_BY_COL` union child this rewrite would retarget: either rewrite drops
- * or retargets exchanges another plan reuses (the shared stage cache and broadcast-only dynamic
- * pruning). A subquery without such a shuffle blocks the rewrite only when the plan has such a
- * union child. The internal
+ * By default, `AdaptiveSparkPlanExec` never rewrites a subquery's plan, and leaves the enclosing
+ * plan unrewritten while an embedded subquery holds a shuffle over a union, or while the plan has
+ * a `REPARTITION_BY_COL` union child this rewrite would retarget: either rewrite drops or
+ * retargets exchanges another plan reuses (the shared stage cache and broadcast-only dynamic
+ * pruning). The check reads the exchange alone, not its consumer, so it is conservative: a
+ * subquery shuffle the rewrite would not move also freezes. A subquery without such a shuffle
+ * blocks the rewrite only when the plan has such a union child. The internal
  * `spark.sql.adaptive.pushDownShuffleThroughUnion.allowWithSubqueries.enabled` override lifts
  * both.
  *
@@ -1064,18 +1065,24 @@ object PushDownShuffleExchangeThroughUnion {
 
   /**
    * Whether `plan` has a union whose direct child is a `REPARTITION_BY_COL` shuffle. The rewrite
-   * retargets such a child in place, changing its canonical form; whether another plan shares it
-   * cannot be decided here, so the gate treats the shape as a hazard. Conservative in one
-   * direction: a target equal to that child's own layout keeps it, and nothing changes, which is
-   * also not decidable here. A union child with `ENSURE_REQUIREMENTS` is retargeted too, but only
-   * appears after `EnsureRequirements`, so the caller cannot see it on the input plan.
+   * retargets such a child in place only when the target names the same partition keys and the
+   * exchange is not shared elsewhere in the plan, which changes the child's canonical form; on a
+   * key mismatch, or for a shared exchange, it keeps the child and adds an exchange above it, so
+   * the child keeps its canonical form. Whether another adaptive plan matches that child cannot
+   * be decided here, so the gate treats the shape as a hazard. A union child with
+   * `ENSURE_REQUIREMENTS` is retargeted too, but only appears after `EnsureRequirements`, so the
+   * caller cannot see it on the input plan. The same holds for a project a preparation rule
+   * removes between a union and a `REPARTITION_BY_COL` child: this pre-preparation check would
+   * not see the child. `RemoveRedundantProjects` keeps a project whose logical link is neither
+   * empty nor the child's, so the planner's projects stay.
    */
-  private[adaptive] def hasRetargetableShuffle(plan: SparkPlan): Boolean =
+  private def hasRetargetableShuffle(plan: SparkPlan): Boolean =
     plan.exists {
-      case union: UnionExec => union.children.exists {
-        case shuffle: ShuffleExchangeExec => shuffle.shuffleOrigin == REPARTITION_BY_COL
-        case _ => false
-      }
+      case UnionExec(children) =>
+        children.exists {
+          case shuffle: ShuffleExchangeExec => shuffle.shuffleOrigin == REPARTITION_BY_COL
+          case _ => false
+        }
       case _ => false
     }
 
