@@ -3724,10 +3724,29 @@ class KeyGroupedPartitioningSuite
           val df = sql(query)
           checkAnswer(df, expected)
           assert(collectAllShuffles(df.queryExecution.executedPlan).size === shuffles,
-            s"the second join must pair the output as it stands:\n${df.queryExecution.executedPlan}")
+            s"the second join must pair the output as it stands:\n" +
+              s"${df.queryExecution.executedPlan}")
           assert(satisfiesRequirements(df.queryExecution.executedPlan))
         }
       }
+    }
+  }
+
+  test("SPARK-62561: a one-side shuffle's struct-field layout is not shuffled again") {
+    // `s.a` has one reference, `s`, which is not a cluster key, so only the identity form places
+    // the layout. A re-plan has to pair it as it stands instead of shuffling it again.
+    createIdentityIdTable()
+    createStructTable()
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      val df = sql(
+        "SELECT i.id, ps.s FROM testcat.ns.ident i JOIN testcat.ns.ps ps ON i.id = ps.s.a")
+      checkAnswer(df, (0 until 8).map(i => Row(i.toLong, Row(i.toLong, (7 - i).toLong))))
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
     }
   }
 

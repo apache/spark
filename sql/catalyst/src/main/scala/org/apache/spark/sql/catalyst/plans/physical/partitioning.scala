@@ -1202,6 +1202,9 @@ case class KeyedPartitioning(
   override def createShuffleSpec(distribution: ClusteredDistribution): KeyedShuffleSpec = {
     val result = KeyedShuffleSpec(this, distribution)
     if (SQLConf.get.v2BucketingAllowKeysSubsetOfPartitionKeys) {
+      // TODO(SPARK-62614): `keyPositions` maps an own-key position to nothing, so the projection
+      // drops that position where another expression maps. Project onto the positions either
+      // form covers instead.
       val joinKeyPositions = result.keyPositions.map(_.nonEmpty).zipWithIndex.filter(_._1).map(_._2)
       // A marked claim is never projected. The claim says the undeclared rows sit at
       // `hash(key) % numPartitions` over *these* keys in *this* order, and both halves of the
@@ -1892,9 +1895,9 @@ sealed trait ShuffleSpec {
    *    and which is not that cluster key itself, e.g. `bucket(4, b + c)` clustered on `b`;
    *  - a [[KeyedShuffleSpec]] whose partition expression is neither a column nor a transform and
    *    is not its own clustering key, e.g. `b + 1` clustered on `b`, or `s.a` clustered on `s`;
-   *  - a [[KeyedShuffleSpec]] whose partition expression is a transform over an argument that is
-   *    not a bare column, e.g. `bucket(4, b + c)`, even when it is its own clustering key:
-   *    `canPairAsItsKey` refuses it, so it pairs with no spec, itself included.
+   *  - a [[KeyedShuffleSpec]] whose partition expression is its own clustering key and a transform
+   *    over an argument that is not a bare column, e.g. `bucket(4, b + c)` or `bucket(4, b + 1)`
+   *    clustered on itself: `canPairAsItsKey` refuses it and `keyPositions` maps it to nothing.
    * None of them answers [[canCreatePartitioning]], which keeps the planner from picking one as
    * the layout to shuffle the other children onto.
    */
@@ -2206,9 +2209,9 @@ case class KeyReducer(reducer: Reducer[_, _], reducedExpression: TransformExpres
  */
 case class IdentityReducer(transform: TransformExpression) extends Reducer[Any, Any] {
   // `transform` is over a single bare column, which is bound to ordinal 0 of the single-value row
-  // `reduce` evaluates it against. Both routes into the reduce ask for that: the identity clause
-  // through `canPairAsItsKey`, and `isTransformExpressionCompatible` through its argument shape.
-  // `keyPositions` maps an expression to a position only when it has one reference.
+  // `reduce` evaluates it against. `isTransformExpressionCompatible` asks for that argument shape
+  // before it admits the pair, and `keyPositions` maps an expression to a position only when it
+  // has one reference.
   @transient private lazy val bound: Expression =
     BindReferences.bindReference(transform, AttributeSeq(transform.references.toSeq))
 
@@ -2265,7 +2268,7 @@ case class KeyedShuffleSpec(
    * at the expression's reference and not at the expression itself. An expression that *is* a
    * cluster key therefore maps to nothing here, while
    * `KeyedPartitioning.positionsCoveringClusterKeys` counts it and `identityPositions` maps it for
-   * the pairing. See that method for why the two stay apart.
+   * the pairing. See `positionsCoveringClusterKeys` for why the two stay apart.
    *
    * Only an expression with a single reference maps to a position. With one reference, "some
    * reference is a cluster key" and "every reference is" are the same statement, which is what
@@ -2386,23 +2389,22 @@ case class KeyedShuffleSpec(
       // Both sides placed by their own cluster key at one common position sit in one key space
       // as they stand: the join equality puts matching rows in the same slot. `createPartitioning`
       // builds exactly this layout for a one-side shuffle, and `keysSatisfy` already admits the
-      // form. `canPairAsItsKey` keeps a reduced key space and a transform the reduce cannot
-      // rebuild out of it.
+      // form. `canPairAsItsKey` keeps a reduced key space and a transform whose argument is not a
+      // bare column.
       //
-      // TODO: a one-side shuffle onto a transform template lays the shuffled side out on the
-      // transform rebuilt over its join key (`createPartitioning`). When that key is not a bare
-      // column, e.g. `bucket(4, b + c)` or `bucket(4, cast(b AS BIGINT))` for a type-coerced key,
-      // the layout maps to no position in either form, so the pair is still refused here and
-      // `keysSatisfy` does not admit it for that clustering either. Only the identity form is
-      // handled so far.
-      val sameKeyAt = canPairAsItsKey(left) && canPairAsItsKey(right) &&
-        identityPositions(i).intersect(other.identityPositions(i)).nonEmpty
+      // TODO(SPARK-62615): a one-side shuffle onto a transform template lays the shuffled side
+      // out on the transform rebuilt over its join key (`createPartitioning`). When that key is
+      // not a bare column, e.g. `bucket(4, b + c)` or `bucket(4, cast(b AS BIGINT))` for a
+      // type-coerced key, the layout maps to no position in either form, so the pair is still
+      // refused here and `keysSatisfy` does not admit it for that clustering either. Only a
+      // transform rebuilt over a bare-column join key is handled so far.
       // The transform comparison describes one key space only where both sides are functions of
       // the shared cluster key, which is the reference form. A side placed by its own key is not
       // a function of it: pairing `f(a)` with `f(b)` on `f` alone, when the join is `f(a) = b`,
       // would put matching rows in different partitions.
-      sameKeyAt || (keyPositions(i).intersect(other.keyPositions(i)).nonEmpty &&
-        isTransformExpressionCompatible(left, right, allowReduce && !unknownKeys))
+      pairsAsItsKey(other, i) ||
+        (keyPositions(i).intersect(other.keyPositions(i)).nonEmpty &&
+          isTransformExpressionCompatible(left, right, allowReduce && !unknownKeys))
     } && {
       // An unknown-keyed side co-locates only its declared keys, and the out-of-set routing is a
       // deterministic hash, so it can pair only with a side whose keys are a subset of those
@@ -2509,14 +2511,24 @@ case class KeyedShuffleSpec(
     transform.children.forall(_.isInstanceOf[Attribute])
 
   /**
-   * Whether `e` can pair as its own cluster key. A transform has to take a bare column, so the
-   * reducer arm can rebuild it over the other side's key, and must not be in a reduced key space,
-   * which no expression of the pair describes.
+   * Whether `e` can pair as its own cluster key. A transform has to take a bare column, and must
+   * not be in a reduced key space, which no expression of the pair describes. A transform over
+   * any other argument is out of scope so far, see the TODO on `areKeysCompatible`.
    */
   private def canPairAsItsKey(e: Expression): Boolean = e match {
     case t: TransformExpression => t.reducedWith.isEmpty && argumentsAreColumns(t)
     case _ => true
   }
+
+  /**
+   * Whether position `i` pairs through the identity form, see `areKeysCompatible`: both sides'
+   * expressions are the shared cluster key, so their keys already equal the join key's values and
+   * nothing reduces them.
+   */
+  private def pairsAsItsKey(other: KeyedShuffleSpec, i: Int): Boolean =
+    canPairAsItsKey(partitioning.expressions(i)) &&
+      canPairAsItsKey(other.partitioning.expressions(i)) &&
+      identityPositions(i).intersect(other.identityPositions(i)).nonEmpty
 
   /**
    * Whether Spark can evaluate `transform`, see `TransformExpression.evaluableFunction`. An
@@ -2600,66 +2612,74 @@ case class KeyedShuffleSpec(
     // counts no longer match the groups it builds (SPARK-59234).
     if (!canReduceKeys) return (None, None)
     val results: Seq[(Option[KeyReducer], Option[KeyReducer])] =
-      partitioning.expressions.zip(other.partitioning.expressions).map {
-      // Keys an earlier join already reduced live in a key space that neither expression
-      // describes, so a reducer derived from those expressions would be applied to values it was
-      // not built for. `areKeysCompatible` admits only the pair that was reduced together, and
-      // that pair is already in one key space, so there is nothing left to reduce.
-      case (e1, e2)
-          if TransformExpression.hasReducedKeys(e1) || TransformExpression.hasReducedKeys(e2) =>
-        (None, None)
+      partitioning.expressions.indices.map { i =>
+        (partitioning.expressions(i), other.partitioning.expressions(i)) match {
+          // Both sides already hold the join key's values, so there is nothing to reduce.
+          case _ if pairsAsItsKey(other, i) => (None, None)
 
-      case (e1: TransformExpression, e2: TransformExpression) =>
-        val thisReducer = e1.reducers(e2)
-        val otherReducer = e2.reducers(e1)
+          // Keys an earlier join already reduced live in a key space that neither expression
+          // describes, so a reducer derived from those expressions would be applied to values it
+          // was not built for. `areKeysCompatible` admits only the pair that was reduced together,
+          // and that pair is already in one key space, so there is nothing left to reduce.
+          case (e1, e2)
+              if TransformExpression.hasReducedKeys(e1) || TransformExpression.hasReducedKeys(e2) =>
+            (None, None)
 
-        val thisResult = thisReducer.map { reducer =>
-          if (otherReducer.isEmpty) {
-            // Only this side reduces. The reducer contract is r(f1(x)) = f2(x) where "=" matches
-            // both value and data type, so the reduced keys equal the target transform applied to
-            // this side's child. Report the target transform (rebuilt over the reporting
-            // partitioning's own argument by `GroupPartitionsExec`) instead of the un-reduced
-            // `e1`, whose type can differ from the reduced keys. A connector that violates the
-            // contract with a reducer of a different result type fails the reduced-types check in
-            // `EnsureRequirements`, since the other side's keys are typed by the target transform.
-            KeyReducer(reducer, e2)
-          } else {
-            // Both sides reduce: the reduced keys are r1(f1(x)) = r2(f2(x)), which no single
-            // transform describes. Report `e1` and mark it with the pairing that produced that key
-            // space, so that whatever needs the keys' values refuses it, while the partitionings
-            // that share the space are still recognised. What the keys are typed at is the
-            // reducer's result type, and the layout carries it (`KeyLayout.dataTypes`).
-            KeyReducer(reducer, e1.reducedTogetherWith(e2))
-          }
+          case (e1: TransformExpression, e2: TransformExpression) =>
+            val thisReducer = e1.reducers(e2)
+            val otherReducer = e2.reducers(e1)
+
+            val thisResult = thisReducer.map { reducer =>
+              if (otherReducer.isEmpty) {
+                // Only this side reduces. The reducer contract is r(f1(x)) = f2(x) where "="
+                // matches both value and data type, so the reduced keys equal the target transform
+                // applied to this side's child. Report the target transform (rebuilt over the
+                // reporting partitioning's own argument by `GroupPartitionsExec`) instead of the
+                // un-reduced `e1`, whose type can differ from the reduced keys. A connector that
+                // violates the contract with a reducer of a different result type fails the
+                // reduced-types check in `EnsureRequirements`, since the other side's keys are
+                // typed by the target transform.
+                KeyReducer(reducer, e2)
+              } else {
+                // Both sides reduce: the reduced keys are r1(f1(x)) = r2(f2(x)), which no single
+                // transform describes. Report `e1` and mark it with the pairing that produced that
+                // key space, so that whatever needs the keys' values refuses it, while the
+                // partitionings that share the space are still recognised. What the keys are typed
+                // at is the reducer's result type, and the layout carries it
+                // (`KeyLayout.dataTypes`).
+                KeyReducer(reducer, e1.reducedTogetherWith(e2))
+              }
+            }
+
+            val otherResult = otherReducer.map { reducer =>
+              if (thisReducer.isEmpty) {
+                // Only the other side reduces; symmetric to the single-side case above.
+                KeyReducer(reducer, e1)
+              } else {
+                // Both sides reduce; symmetric to the both-sides case above.
+                KeyReducer(reducer, e2.reducedTogetherWith(e1))
+              }
+            }
+
+            (thisResult, otherResult)
+
+          // Identity transform on this side, arbitrary transform on the other side: create a
+          // reducer that applies the other's transform to the raw identity values.
+          // `areKeysCompatible` admitted this pair through the reference form, so `t`'s argument is
+          // one bare column, and Spark can evaluate `t`, as far as `canEvaluate` can tell.
+          // `isTransformExpressionCompatible` refuses any other argument or function here, and
+          // `keyPositions` maps an expression with more references to no position.
+          // `IdentityReducer` binds `a` to ordinal 0.
+          case (a: AttributeReference, t: TransformExpression) =>
+            (Some(KeyReducer(IdentityReducer(rebuiltOver(t, a)), t)), None)
+
+          // Symmetric: identity transform on the other side.
+          case (t: TransformExpression, a: AttributeReference) =>
+            (None, Some(KeyReducer(IdentityReducer(rebuiltOver(t, a)), t)))
+
+          case (_, _) => (None, None)
         }
-
-        val otherResult = otherReducer.map { reducer =>
-          if (thisReducer.isEmpty) {
-            // Only the other side reduces; symmetric to the single-side case above.
-            KeyReducer(reducer, e1)
-          } else {
-            // Both sides reduce; symmetric to the both-sides case above.
-            KeyReducer(reducer, e2.reducedTogetherWith(e1))
-          }
-        }
-
-        (thisResult, otherResult)
-
-      // Identity transform on this side, arbitrary transform on the other side: create a reducer
-      // that applies the other's transform to the raw identity values. `areKeysCompatible` admitted
-      // this pair, so `t`'s argument is one bare column, and Spark can evaluate `t`, as far as
-      // `canEvaluate` can tell. `isTransformExpressionCompatible` refuses any other argument or
-      // function here, and `keyPositions` maps an expression with more references to no position.
-      // `IdentityReducer` binds `a` to ordinal 0.
-      case (a: AttributeReference, t: TransformExpression) =>
-        (Some(KeyReducer(IdentityReducer(rebuiltOver(t, a)), t)), None)
-
-      // Symmetric: identity transform on the other side.
-      case (t: TransformExpression, a: AttributeReference) =>
-        (None, Some(KeyReducer(IdentityReducer(rebuiltOver(t, a)), t)))
-
-      case (_, _) => (None, None)
-    }
+      }
 
     // optimize to not return a value, if none of the partition expressions are reducible
     val thisReducers = results.map(_._1)

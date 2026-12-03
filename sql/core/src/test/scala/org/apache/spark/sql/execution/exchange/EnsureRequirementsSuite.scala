@@ -3576,11 +3576,40 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       SortMergeJoinExec(bucket(4, exprA) :: Nil, exprB :: Nil, Inner, None, left, right)
     withSQLConf(
         SQLConf.V2_BUCKETING_ENABLED.key -> "true",
-        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false") {
       val planned = EnsureRequirements.apply(smj)
       val shuffles = planned.collect { case s: ShuffleExchangeExec => s }
       assert(shuffles.size == 2,
         s"neither side can serve the pair, so both are shuffled, got ${shuffles.size}")
+      assert(ValidateRequirements.validate(planned),
+        "the planned tree has to satisfy its requirements")
+    }
+  }
+
+  test("SPARK-62561: the identity form does not reduce keys that already match") {
+    // `a` clustered on [a] against `bucket(4, b)` clustered on [bucket(4, b)] for a join
+    // `a = bucket(4, b)`: both expressions are their own cluster key, so each side's keys already
+    // are the join key's values on the other side. The push branch must not re-key one of them.
+    val left = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning =
+        KeyedPartitioning(Seq(exprA), Seq(InternalRow(1), InternalRow(5))))
+    val right = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning =
+        KeyedPartitioning(Seq(bucket(4, exprB)), Seq(InternalRow(1), InternalRow(2))))
+    val smj =
+      SortMergeJoinExec(exprA :: Nil, bucket(4, exprB) :: Nil, Inner, None, left, right)
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+      val planned = EnsureRequirements.apply(smj)
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.isEmpty,
+        "the pair is co-partitioned as it stands")
+      val groupings = planned.collect { case g: GroupPartitionsExec => g }
+      assert(groupings.forall(_.reducers.isEmpty),
+        "a key that already equals the other side's must not be re-keyed")
       assert(ValidateRequirements.validate(planned),
         "the planned tree has to satisfy its requirements")
     }

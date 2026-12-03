@@ -1461,19 +1461,19 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("SPARK-62561: a side placed by its own key does not pair with a function of the other key") {
-    // `byItsKey` places rows by `plusOneOfA`, its own join key, and `byFunctionOfKey` by
-    // `plusOneOfB`, a function of its join key `b`. The join `plusOneOfA = b` puts a matching row
-    // under `plusOneOfA` on one side and under `b` on the other, so the two transforms are not one
-    // key space and pairing them on the function alone loses the row.
+    // `byItsKey` places rows by `bucketOfA`, its own join key, and `byFunctionOfKey` by
+    // `bucketOfB`, a function of its join key `b`. The join `bucket(4, a) = b` puts a matching row
+    // under `bucket(4, a)` on one side and under `bucket(4, b)` on the other, so the two transforms
+    // are not one key space and pairing them on the function alone loses the row.
     val a = $"a".int
     val b = $"b".int
-    val plusOneOfA = TransformExpression(TestBucketFunction, Seq(a), Some(4))
-    val plusOneOfB = TransformExpression(TestBucketFunction, Seq(b), Some(4))
+    val bucketOfA = TransformExpression(TestBucketFunction, Seq(a), Some(4))
+    val bucketOfB = TransformExpression(TestBucketFunction, Seq(b), Some(4))
     val byItsKey = KeyedShuffleSpec(
-      KeyedPartitioning(Seq(plusOneOfA), Seq(InternalRow(1))),
-      ClusteredDistribution(Seq(plusOneOfA)))
+      KeyedPartitioning(Seq(bucketOfA), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(bucketOfA)))
     val byFunctionOfKey = KeyedShuffleSpec(
-      KeyedPartitioning(Seq(plusOneOfB), Seq(InternalRow(1))),
+      KeyedPartitioning(Seq(bucketOfB), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(b)))
 
     assert(byItsKey.keyPositions.forall(_.isEmpty),
@@ -1542,6 +1542,34 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(spec.isInstanceOf[ShuffleSpecCollection], "test setup: a collection builds a spec")
     assert(spec.isCompatibleWith(bare))
     assert(bare.isCompatibleWith(spec))
+  }
+
+  test("SPARK-62561: the identity form suppresses reducers for two own-key transforms") {
+    // Both sides are transforms that are their own cluster key, e.g. `bucket(8, a)` and
+    // `bucket(4, b)` for a join `bucket(8, a) = bucket(4, b)`. Their keys already are the join
+    // key's values, so no reducer re-keys either side, although the two bucket counts are
+    // reducible and would otherwise re-key one side onto the other's bucket space.
+    val fn = new FakeBucket
+    val a = $"a".long
+    val b = $"b".long
+    def ownKey(numBuckets: Int, argument: Expression): KeyedShuffleSpec = {
+      val expression = TransformExpression(fn, Seq(argument), Some(numBuckets))
+      KeyedShuffleSpec(
+        KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
+        ClusteredDistribution(Seq(expression)))
+    }
+    val left = ownKey(8, a)
+    val right = ownKey(4, b)
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      assert(left.areKeysCompatible(right, allowReduce = true))
+      assert(right.areKeysCompatible(left, allowReduce = true))
+      assert(left.reducersBothWays(right) == (None, None))
+      assert(right.reducersBothWays(left) == (None, None))
+    }
   }
 
   test("SPARK-60277: concat preserves routing only for one grouped nonempty leg") {
