@@ -23,7 +23,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.{AnalysisException, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.plans.logical.{CTEInChildren, CTERelationDef, LogicalPlan, WithCTE}
-import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.CommandExecutionMode
@@ -83,6 +83,12 @@ case class CreateDataSourceTableCommand(table: CatalogTable, ignoreIfExists: Boo
         catalogTable = Some(tableWithDefaultOptions))
         .resolveRelation(checkFilesExist = false,
           forceNullable = !sessionState.conf.getConf(SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL))
+
+    // A schema inferred from the files can hold a FILE of unknown mode, which a declared column
+    // cannot, as a table cannot store one.
+    if (table.schema.isEmpty) {
+      TypeUtils.checkNoUnknownFileTypeWrite(dataSource.schema)
+    }
 
     val partitionColumnNames = if (table.schema.nonEmpty) {
       table.partitionColumnNames

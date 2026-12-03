@@ -28,7 +28,7 @@ import scala.language.postfixOps
 import scala.reflect.ClassTag
 import scala.util.Random
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkArithmeticException, SparkDateTimeException, SparkException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
+import org.apache.spark.{SparkArithmeticException, SparkDateTimeException, SparkException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{getZoneId, TimeZoneUTC}
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.nanosVal
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
@@ -485,6 +486,20 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
           (child: Expression) => Minute(child, timeZoneId), dt)
       }
     }
+  }
+
+  // The DATETIME_OVERFLOW error of an expression built in a test carries the empty query context
+  // of its origin, which `checkErrorInExpression` cannot match, so the whole message is checked.
+  private def checkDateTimeOverflow(
+      expr: Expression,
+      inputRow: InternalRow,
+      operation: String): Unit = {
+    checkExceptionInExpression[SparkArithmeticException](expr, inputRow,
+      s"[DATETIME_OVERFLOW] Datetime operation overflow: $operation. SQLSTATE: 22008")
+  }
+
+  private def checkDateTimeOverflow(expr: Expression, operation: String): Unit = {
+    checkDateTimeOverflow(expr, EmptyRow, operation)
   }
 
   test("date_add") {
@@ -1436,6 +1451,48 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(
       DateDiff(Literal.create(null, DateType), Literal.create(null, DateType)),
       null)
+    checkConsistencyBetweenInterpretedAndCodegenAllowingException(DateDiff, DateType, DateType)
+  }
+
+  test("SPARK-60910: datediff fails on overflow instead of wrapping around") {
+    def date(days: Int): Literal = Literal(days, DateType)
+    checkEvaluation(DateDiff(date(Int.MaxValue), date(0)), Int.MaxValue)
+    checkEvaluation(DateDiff(date(-1), date(Int.MaxValue)), Int.MinValue)
+    checkDateTimeOverflow(
+      DateDiff(date(Int.MaxValue), date(-1)),
+      "subtract DATE '1969-12-31' from DATE '+5881580-07-11'")
+    checkDateTimeOverflow(
+      DateDiff(date(Int.MinValue), date(Int.MaxValue)),
+      "subtract DATE '+5881580-07-11' from DATE '-5877641-06-23'")
+  }
+
+  test("SPARK-60910: DATETIME_OVERFLOW formats its dates the same way under every parser policy") {
+    // The legacy formatter rebases a date to the Julian calendar, which overflows for the dates
+    // within about 44,500 days of the minimum DATE. The dates come from the input row: the legacy
+    // formatter would also fail on the `toString` of a DATE literal of them.
+    val end = BoundReference(0, DateType, nullable = false)
+    val start = BoundReference(1, DateType, nullable = false)
+    Seq("legacy", "corrected", "exception").foreach { legacyParserPolicy =>
+      withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> legacyParserPolicy) {
+        checkDateTimeOverflow(
+          DateDiff(end, start),
+          InternalRow(Int.MinValue, 1),
+          "subtract DATE '1970-01-02' from DATE '-5877641-06-23'")
+        checkDateTimeOverflow(
+          DateDiff(end, start),
+          InternalRow(Int.MaxValue, -1),
+          "subtract DATE '1969-12-31' from DATE '+5881580-07-11'")
+        checkDateTimeOverflow(
+          SubtractDates(end, start, legacyInterval = false),
+          InternalRow(Int.MinValue, 0),
+          "subtract DATE '1970-01-01' from DATE '-5877641-06-23'")
+        checkErrorInExpression[SparkArithmeticException](
+          TruncDate(end, Literal("QUARTER")),
+          InternalRow(Int.MinValue),
+          condition = "DATETIME_OVERFLOW",
+          parameters = Map("operation" -> "truncate DATE '-5877641-06-23' to QUARTER"))
+      }
+    }
   }
 
   test("to_utc_timestamp") {
@@ -1950,6 +2007,25 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         (end: Expression, start: Expression) => SubtractDates(end, start, ansiIntervals),
         DateType, DateType)
     }
+  }
+
+  test("SPARK-60910: subtracting dates fails with DATETIME_OVERFLOW on overflow") {
+    def date(days: Int): Literal = Literal(days, DateType)
+    // The largest number of days that a day-time interval can hold.
+    val maxDays = Long.MaxValue / MICROS_PER_DAY
+    assert(maxDays == 106751991L)
+    checkEvaluation(
+      SubtractDates(date(maxDays.toInt), date(0), legacyInterval = false),
+      Duration.ofDays(maxDays))
+    checkEvaluation(
+      SubtractDates(date(0), date(maxDays.toInt), legacyInterval = false),
+      Duration.ofDays(-maxDays))
+    checkDateTimeOverflow(
+      SubtractDates(date(maxDays.toInt + 1), date(0), legacyInterval = false),
+      "subtract DATE '1970-01-01' from DATE '+294247-01-11'")
+    checkDateTimeOverflow(
+      SubtractDates(date(Int.MaxValue), date(-1), legacyInterval = false),
+      "subtract DATE '1969-12-31' from DATE '+5881580-07-11'")
   }
 
   test("to_timestamp_ntz") {
@@ -4175,11 +4251,12 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         CurrentTimestampExpressionBuilder.build("current_timestamp", Seq(Literal(9), Literal(9)))
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`current_timestamp`",
         "expectedNum" -> "[0, 1]",
         "actualNum" -> "2",
-        "docroot" -> SPARK_DOC_ROOT))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("SPARK-57837: LocalTimestampExpressionBuilder") {
@@ -4207,11 +4284,12 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         LocalTimestampExpressionBuilder.build("localtimestamp", Seq(Literal(9), Literal(9)))
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`localtimestamp`",
         "expectedNum" -> "[0, 1]",
         "actualNum" -> "2",
-        "docroot" -> SPARK_DOC_ROOT))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("SPARK-61552: datetime functions with a foldable argument that fails to evaluate") {

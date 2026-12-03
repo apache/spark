@@ -3696,6 +3696,22 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     (input1, input2, rightInput, joined)
   }
 
+  // Removes a conf set to true from every offset log entry of the checkpoint. The checksum
+  // files are deleted, as they no longer match the edited entries.
+  private def removeConfFromOffsetLog(checkpointDir: File, key: String): Unit = {
+    new File(checkpointDir, "offsets").listFiles().foreach { file =>
+      if (file.getName.endsWith(".crc")) {
+        assert(file.delete())
+      } else {
+        val content = Files.readString(file.toPath)
+        val updated = content.replace(s""""$key":"true",""", "")
+          .replace(s""","$key":"true"""", "")
+        assert(!updated.contains(key))
+        Files.writeString(file.toPath, updated)
+      }
+    }
+  }
+
   private def assertNumJoins(expected: Int): AssertOnQuery = AssertOnQuery { q =>
     val plan = q.lastExecution.executedPlan
     assert(plan.collect { case j: StreamingSymmetricHashJoinExec => j }.size == expected, plan)
@@ -3704,7 +3720,8 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   test("SPARK-62057: left semi join over a union whose input starts late") {
     val (input1, input2, rightInput, joined) = leftSemiJoinOverUnion()
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true") {
       testStream(joined)(
         MultiAddData(input1, (1, 5))(rightInput, (1, 5)),
         CheckNewAnswer((1, 5L)),
@@ -3724,7 +3741,10 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     val key = SQLConf.PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key
     withTempDir { checkpointDir =>
       val (input1, _, rightInput, joined) = leftSemiJoinOverUnion()
-      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      // The join is pushed below the union, so pruning the empty input2 changes the number of
+      // joins.
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true") {
         // Write the checkpoint as earlier versions do: the empty input2 is pruned.
         testStream(joined)(
           StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
@@ -3735,17 +3755,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           StopStream)
 
         // Remove the conf from the offset log, as in a checkpoint written before it existed.
-        new File(checkpointDir, "offsets").listFiles().foreach { file =>
-          if (file.getName.endsWith(".crc")) {
-            assert(file.delete())
-          } else {
-            val content = Files.readString(file.toPath)
-            val updated = content.replace(s""""$key":"true",""", "")
-              .replace(s""","$key":"true"""", "")
-            assert(!updated.contains(key))
-            Files.writeString(file.toPath, updated)
-          }
-        }
+        removeConfFromOffsetLog(checkpointDir, key)
 
         // The legacy value applies, so the plan keeps a single join and finds its state.
         testStream(joined)(
@@ -3753,6 +3763,51 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           MultiAddData(input1, (3, 7))(rightInput, (3, 7)),
           CheckNewAnswer((3, 7L)),
           assertNumJoins(1))
+      }
+    }
+  }
+
+  test("SPARK-62478: a stream-stream join over a union is one stateful join") {
+    val (input1, input2, rightInput, joined) = leftSemiJoinOverUnion()
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      testStream(joined)(
+        MultiAddData(input1, (1, 5))(rightInput, (1, 5)),
+        CheckNewAnswer((1, 5L)),
+        assertNumJoins(1),
+        // The left row waits in the state of the one join for its match.
+        AddData(input2, (2, 6)),
+        CheckNewAnswer(),
+        AddData(rightInput, (2, 6)),
+        CheckNewAnswer((2, 6L)),
+        assertNumJoins(1))
+    }
+  }
+
+  test("SPARK-62478: a checkpoint without the conf keeps one join per union input") {
+    val key = SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key
+    withTempDir { checkpointDir =>
+      val (input1, input2, rightInput, joined) = leftSemiJoinOverUnion()
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        // Write the checkpoint as earlier versions do: one join per union input. The row of
+        // input2 waits in the state of the second join.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          MultiAddData((input1, Seq((1, 5))), (input2, Seq((2, 6))), (rightInput, Seq((1, 5)))),
+          CheckNewAnswer((1, 5L)),
+          assertNumJoins(2),
+          StopStream)
+
+        // Remove the conf from the offset log, as in a checkpoint written before it existed.
+        removeConfFromOffsetLog(checkpointDir, key)
+
+        // The legacy value applies, so the plan keeps both joins and the second one finds the
+        // row of input2 in its state.
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          AddData(rightInput, (2, 6)),
+          CheckNewAnswer((2, 6L)),
+          assertNumJoins(2))
       }
     }
   }
