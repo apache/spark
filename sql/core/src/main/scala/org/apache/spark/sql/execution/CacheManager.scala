@@ -274,7 +274,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         isSameName(name, catalogTable.identifier.nameParts, resolver) &&
           (includeTimeTravel || !isTimeTravelRelation(relation))
 
-      case DataSourceV2Relation(_, _, Some(catalog), Some(v2Ident), _, timeTravelSpec) =>
+      case DataSourceV2Relation(_, _, Some(catalog), Some(v2Ident), _, timeTravelSpec, _) =>
         val nameInCache = v2Ident.toQualifiedNameParts(catalog)
         isSameName(name, nameInCache, resolver) && (includeTimeTravel || timeTravelSpec.isEmpty)
 
@@ -467,11 +467,14 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private def withoutReadModes(plan: LogicalPlan): Option[LogicalPlan] = {
     val hasReadMode = existsWithSubqueries(plan) {
       case r: LogicalRelation => r.charVarcharReadMode.isDefined
+      case r: DataSourceV2Relation => r.charVarcharReadMode.isDefined
       case _ => false
     }
     Option.when(hasReadMode) {
       plan.transformUpWithSubqueries {
         case r: LogicalRelation if r.charVarcharReadMode.isDefined =>
+          ApplyCharTypePadding.withReadModeAsProjection(r)
+        case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
           ApplyCharTypePadding.withReadModeAsProjection(r)
       }
     }

@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils}
+import org.apache.spark.sql.connector.catalog.TableCapability
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
@@ -109,6 +110,13 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       case r: LogicalRelation =>
         ApplyCharTypePaddingHelper.readSidePadding(r, () =>
           r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+      // A DSv2 relation that records a read mode was analyzed already, and keeps the mode it was
+      // analyzed with, as a LogicalRelation does.
+      case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+        r -> Nil
+      case r: DataSourceV2Relation if scanOwned && isScanOwnedBatchRead(r) &&
+          CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
+        scanOwnedV2Read(r, mode)
       case r: DataSourceV2Relation =>
         ApplyCharTypePaddingHelper.readSidePadding(r, () =>
           r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
@@ -136,6 +144,22 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     relation.copy(charVarcharReadMode = Some(mode)) -> Nil
   }
 
+  // The batch scan of a DSv2 relation normalizes the values it returns. A row-level operation
+  // reads its table through a RowLevelOperationTable, whose conditions and assignments keep the
+  // padding projection, see padRowLevelConditions.
+  private def isScanOwnedBatchRead(relation: DataSourceV2Relation): Boolean = {
+    relation.table match {
+      case _: RowLevelOperationTable => false
+      case table => table.capabilities().contains(TableCapability.BATCH_READ)
+    }
+  }
+
+  private def scanOwnedV2Read(
+      relation: DataSourceV2Relation,
+      mode: CharVarcharReadMode): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
+    relation.copy(charVarcharReadMode = Some(mode)) -> Nil
+  }
+
   /**
    * The plan that analysis builds for `relation` when the scan does not normalize: the relation
    * without its read mode, below the padding projection of that mode. The projection keeps the
@@ -145,22 +169,46 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   private[sql] def withReadModeAsProjection(relation: LogicalRelation): LogicalPlan = {
     relation.charVarcharReadMode match {
       case Some(mode) =>
-        val projectList = relation.output.map { attr =>
-          CharVarcharUtils.getRawType(attr.metadata).map { rawType =>
-            CharVarcharUtils.addPaddingForScan(
-              attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType)) match {
-              case ne: NamedExpression => ne
-              case other =>
-                Alias(other, attr.name)(
-                  exprId = attr.exprId, explicitMetadata = Some(attr.metadata))
-            }
-          }.getOrElse(attr)
+        readModeAsProjection(relation.output, mode) { output =>
+          relation.copy(output = output, charVarcharReadMode = None)
         }
-        Project(projectList, relation.copy(
-          output = relation.output.map(CharVarcharUtils.cleanAttrMetadata),
-          charVarcharReadMode = None))
       case None => relation
     }
+  }
+
+  /**
+   * The plan that analysis builds for `relation` when the batch scan does not normalize: the
+   * relation without its read mode, below the padding projection of that mode. See
+   * [[withReadModeAsProjection]] for a file source relation.
+   */
+  private[sql] def withReadModeAsProjection(relation: DataSourceV2Relation): LogicalPlan = {
+    relation.charVarcharReadMode match {
+      case Some(mode) =>
+        readModeAsProjection(relation.output, mode) { output =>
+          relation.copy(output = output, charVarcharReadMode = None)
+        }
+      case None => relation
+    }
+  }
+
+  // The projection of `mode` over the output of a relation, over the relation that `child` builds
+  // from the output with the attributes cleaned of their raw types.
+  private def readModeAsProjection(
+      output: Seq[AttributeReference],
+      mode: CharVarcharReadMode)(
+      child: Seq[AttributeReference] => LogicalPlan): LogicalPlan = {
+    val projectList = output.map { attr =>
+      CharVarcharUtils.getRawType(attr.metadata).map { rawType =>
+        CharVarcharUtils.addPaddingForScan(
+          attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType)) match {
+          case ne: NamedExpression => ne
+          case other =>
+            Alias(other, attr.name)(
+              exprId = attr.exprId, explicitMetadata = Some(attr.metadata))
+        }
+      }.getOrElse(attr)
+    }
+    Project(projectList, child(output.map(CharVarcharUtils.cleanAttrMetadata)))
   }
 
   /**

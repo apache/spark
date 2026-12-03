@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUt
 import org.apache.spark.sql.catalyst.streaming.{StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.{fromAttributes, toAttributes}
-import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
@@ -111,6 +111,11 @@ abstract class DataSourceV2RelationBase(
 
 /**
  * A specialization of [[DataSourceV2RelationBase]] that supports batch scan.
+ *
+ * @param charVarcharReadMode the CHAR/VARCHAR read mode that the batch scan of this relation
+ *                            applies to the values it returns, when the scan normalizes them
+ *                            (see `spark.sql.charVarchar.readSideInScan.enabled`). None when the
+ *                            values are not normalized by the scan.
  */
 case class DataSourceV2Relation(
     table: Table,
@@ -118,7 +123,8 @@ case class DataSourceV2Relation(
     catalog: Option[CatalogPlugin],
     identifier: Option[Identifier],
     options: CaseInsensitiveStringMap,
-    timeTravelSpec: Option[TimeTravelSpec] = None)
+    timeTravelSpec: Option[TimeTravelSpec] = None,
+    charVarcharReadMode: Option[CharVarcharReadMode] = None)
   extends DataSourceV2RelationBase(table, output, catalog, identifier, options, timeTravelSpec)
   with ExposesMetadataColumns {
 
@@ -470,7 +476,14 @@ case class DataSourceV2ScanRelation(
   private def computeScanStats(): Statistics = {
     V2StatisticsUtils.computeStats(scan) match {
       case Some(v2Stats) =>
-        DataSourceV2Relation.transformV2Stats(v2Stats, conf.defaultSizeInBytes, output)
+        val stats = DataSourceV2Relation.transformV2Stats(v2Stats, conf.defaultSizeInBytes, output)
+        // The scan returns the padded values of the CHAR columns it normalizes, see
+        // `LogicalRelation.computeStats`.
+        if (relation.charVarcharReadMode.isEmpty) {
+          stats
+        } else {
+          EstimationUtils.padCharColumnStats(stats, output)
+        }
       case _ => defaultSizeOnlyStats
     }
   }
@@ -670,7 +683,7 @@ object ExtractV2Table {
 object ExtractV2CatalogAndIdentifier {
   def unapply(relation: DataSourceV2Relation): Option[(TableCatalog, Identifier)] = {
     relation match {
-      case DataSourceV2Relation(_, _, Some(catalog), Some(identifier), _, _) =>
+      case DataSourceV2Relation(_, _, Some(catalog), Some(identifier), _, _, _) =>
         Some((catalog.asTableCatalog, identifier))
       case _ =>
         None

@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquer
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, toPrettySQL, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, toPrettySQL, CharVarcharReadNormalization, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
@@ -194,6 +194,18 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // not support columnar, a projection is added to convert the rows to UnsafeRow.
       // A per-partition bloom filter is not planned as a filter above the scan. The scan applies
       // it, see below.
+      // The scan normalizes the CHAR/VARCHAR values it returns, if its relation records a read
+      // mode, see CharVarcharReadNormalization. The filters, bloom filters and key layout of the
+      // scan work on the raw values, so none of them over a normalized column is planned into the
+      // scan. The join above implies them.
+      val normalization = relation.relation.charVarcharReadMode.flatMap { mode =>
+        CharVarcharReadNormalization.fromScanOutput(mode, relation.output, relation.relation.output)
+      }
+      val normalizedAttrs = AttributeSet(
+        CharVarcharReadNormalization.normalizedAttributes(normalization, relation.output))
+      def onNormalized(expr: Expression): Boolean =
+        expr.references.intersect(normalizedAttrs).nonEmpty
+
       val placeholders = filters.collect { case p: PerPartitionRuntimeFilterSubquery => p }
       val scanFilters = filters.filterNot(_.isInstanceOf[PerPartitionRuntimeFilterSubquery])
       val (dynamicFilters, postScanFilters) = scanFilters.partition {
@@ -251,30 +263,32 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // too. With an IN subquery it lands on the read of the updated rows of an UPDATE. With a
       // NOT EXISTS subquery the negated condition becomes a semi join, so it lands on the read
       // of the rows to copy over.
-      val runtimeFilters = if (groupBasedRead) {
+      val runtimeFilters = (if (groupBasedRead) {
         usableDynamicFilters.filterNot(_.isInstanceOf[DynamicPruningSubquery])
       } else {
         usableDynamicFilters ++ scalarSubqueryFilters
-      }
+      }).filterNot(onNormalized)
 
       // Decide storage-partitioned join here, once, so a rebuild of the planned node (for instance
       // the copy PlanAdaptiveDynamicPruningFilters makes at stage creation) does not read the
       // config again and drop the keyed layout the join was planned with (SPARK-60260).
       val keyGroupedPartitioning = relation.keyGroupedPartitioning
         .filter(_ => session.sessionState.conf.v2BucketingEnabled)
+        .filterNot(_.exists(onNormalized))
 
       // Whether the scan gets the checked column does not depend on whether it is columnar. Asking
       // that can plan the scan's partitions, which the node built afterwards would plan again. A
       // row-based scan gets a Project for the UnsafeRow conversion anyway, so dropping the column
       // there copies nothing more.
       val filtersAbove = postScanFilters.diff(fullyPushedRuntimeFilters)
-      val storageFilters = storageFiltersFor(relation, filtersAbove)
+      val storageFilters =
+        if (normalization.isDefined) Nil else storageFiltersFor(relation, filtersAbove)
       val checked = StorageFilterPlanning.checkedColumn(
         session.sessionState.conf, storageFilters, relation.output)
       // With a per-partition bloom filter, the scan has the aggregate of the creation side as its
       // child. The join above the scan implies the filter. So one the scan cannot take is dropped,
       // as is a second one.
-      val perPartition = placeholders.iterator.flatMap { p =>
+      val perPartition = if (normalization.isDefined) None else placeholders.iterator.flatMap { p =>
         PerPartitionRuntimeFilterSubquery.aggregateOf(p, relation).map { aggregate =>
           (PerPartitionBloomFilter(PerPartitionRuntimeFilterSubquery.checkOf(p.key, aggregate),
             p.sizing), planLater(aggregate))
@@ -282,7 +296,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       }.nextOption()
       val scanExec = BatchScanExec(relation.output ++ checked, relation.scan, runtimeFilters,
         relation.ordering, relation.relation.table, keyGroupedPartitioning,
-        storageFilters, checked.isDefined, perPartition.map(_._1), perPartition.map(_._2))
+        storageFilters, checked.isDefined, perPartition.map(_._1), perPartition.map(_._2),
+        normalization)
       // With the checked column the scan's output differs from `project`, so a Project drops it.
       DataSourceV2Strategy.withProjectAndFilter(project,
         StorageFilterPlanning.skipCheckedRows(filtersAbove, storageFilters, checked),

@@ -26,8 +26,9 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionSizing
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{PartitioningCollection, SinglePartition}
-import org.apache.spark.sql.catalyst.util.truncatedString
+import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.catalog.Table
+import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.DELETE
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
@@ -59,6 +60,12 @@ import org.apache.spark.util.ArrayImplicits._
  * @param bloomFilterAggregate The aggregate of the creation side of `perPartitionBloomFilter`, with
  *                             a bloom filter for each group of its partition transform. The only
  *                             child of the scan, set only with `perPartitionBloomFilter`.
+ * @param charVarcharReadNormalization The CHAR/VARCHAR values of the output that the scan
+ *                                     normalizes, see [[CharVarcharReadNormalization]]. The readers
+ *                                     return the normalized values, as rows. Set only for a scan
+ *                                     whose relation records a read mode, and the planner keeps
+ *                                     the storage filters, checked column and bloom filters off
+ *                                     the normalized columns.
  */
 case class BatchScanExec(
     output: Seq[AttributeReference],
@@ -70,7 +77,8 @@ case class BatchScanExec(
     storageFilters: Seq[Expression] = Nil,
     appendsCheckedColumn: Boolean = false,
     perPartitionBloomFilter: Option[PerPartitionBloomFilter] = None,
-    bloomFilterAggregate: Option[SparkPlan] = None
+    bloomFilterAggregate: Option[SparkPlan] = None,
+    charVarcharReadNormalization: Option[CharVarcharReadNormalization] = None
   ) extends DataSourceV2ScanExecBase {
 
   // The readers are asked for the column only with storage filters, and append it last.
@@ -131,13 +139,15 @@ case class BatchScanExec(
           this.storageFilters == other.storageFilters &&
           this.appendsCheckedColumn == other.appendsCheckedColumn &&
           this.perPartitionBloomFilter == other.perPartitionBloomFilter &&
-          this.bloomFilterAggregate == other.bloomFilterAggregate
+          this.bloomFilterAggregate == other.bloomFilterAggregate &&
+          this.charVarcharReadNormalization == other.charVarcharReadNormalization
     case _ =>
       false
   }
 
   override def hashCode(): Int = Objects.hash(batch, runtimeFilters, prunedKeyGroupedPartitioning,
-    storageFilters, appendsCheckedColumn, perPartitionBloomFilter, bloomFilterAggregate)
+    storageFilters, appendsCheckedColumn, perPartitionBloomFilter, bloomFilterAggregate,
+    charVarcharReadNormalization)
 
   /**
    * The reported partitioning keys restricted to those still present in `output`. A key may
@@ -162,7 +172,18 @@ case class BatchScanExec(
       reportedKeyedPartitioning,
       inputPartitions)
 
-  override def readerFactory: PartitionReaderFactory = plannedScan.readerFactory
+  // A scan that normalizes CHAR/VARCHAR values reads rows, see `supportsColumnar`.
+  override def readerFactory: PartitionReaderFactory = charVarcharReadNormalization match {
+    case Some(normalization) =>
+      new CharVarcharNormalizingReaderFactory(plannedScan.readerFactory, normalization, scanOutput)
+    case None =>
+      plannedScan.readerFactory
+  }
+
+  // The readers of a normalizing scan return rows, which the normalization projects. A columnar
+  // scan would need the batches normalized in place, which is not done yet.
+  override def supportsColumnar: Boolean =
+    charVarcharReadNormalization.isEmpty && super.supportsColumnar
 
   // The storage filters ANDed into one. A runtime bloom arrives as a ScalarSubquery over the build
   // side, which SparkPlan has computed by the time this is forced. The readers get its result, so
@@ -321,4 +342,32 @@ private[v2] final class PlannedScan(val scan: Scan) {
   lazy val batch: Batch = scan.toBatch
   lazy val inputPartitions: Seq[InputPartition] = batch.planInputPartitions().toImmutableArraySeq
   lazy val readerFactory: PartitionReaderFactory = batch.createReaderFactory()
+}
+
+/**
+ * The reader factory of a scan that normalizes the CHAR/VARCHAR values it returns, see
+ * [[CharVarcharReadNormalization]]. Each reader projects the rows of `delegate` through the
+ * normalization of the columns of `input`, the output of the scan.
+ */
+private[v2] class CharVarcharNormalizingReaderFactory(
+    delegate: PartitionReaderFactory,
+    normalization: CharVarcharReadNormalization,
+    input: Seq[Attribute]) extends PartitionReaderFactory {
+
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    val reader = delegate.createReader(partition)
+    // The projection is not thread-safe, so each reader creates its own.
+    val projection = normalization.rowProjection(input)
+    projection.initialize(0)
+    new PartitionReader[InternalRow] {
+      override def next(): Boolean = reader.next()
+
+      override def get(): InternalRow = projection(reader.get())
+
+      override def currentMetricsValues(): Array[CustomTaskMetric] =
+        reader.currentMetricsValues()
+
+      override def close(): Unit = reader.close()
+    }
+  }
 }

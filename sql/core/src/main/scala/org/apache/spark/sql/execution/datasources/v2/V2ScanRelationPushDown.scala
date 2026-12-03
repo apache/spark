@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Lea
 import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -120,13 +121,18 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         DataSourceStrategy.normalizeExprs(filters, sHolder.relation.output)
       val (normalizedFiltersWithSubquery, normalizedFiltersWithoutSubquery) =
         normalizedFilters.partition(SubqueryExpression.hasSubquery)
+      // A filter on a column whose values the scan normalizes compares the normalized values, which
+      // the source does not return for pushed filters, so it stays above the scan.
+      val (normalizedFiltersOnNormalized, normalizedFiltersOnRaw) =
+        normalizedFiltersWithoutSubquery.partition(
+          _.references.intersect(sHolder.normalizedAttributes).nonEmpty)
 
       // `pushedFilters` will be pushed down and evaluated in the underlying data sources.
       // `postScanFilters` need to be evaluated after the scan.
       // `postScanFilters` and `pushedFilters` can overlap, e.g. the parquet row group filter.
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(sHolder.relation)
       val (pushedFilters, postScanFiltersWithoutSubquery) = PushDownUtils.pushFilters(
-        sHolder.builder, normalizedFiltersWithoutSubquery, partitionPredicateFields)
+        sHolder.builder, normalizedFiltersOnRaw, partitionPredicateFields)
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
           .getOrElse(throw new NoSuchElementException("The left node doesn't have pushedFilters"))
@@ -140,20 +146,21 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // Keep inferred filters off the plan until the other source pushdowns have run. Their
       // interactions with Spark-side filters vary, but they must not block an otherwise
       // independent pushdown.
-      val postScanFilters = postScanFiltersWithoutSubquery ++ normalizedFiltersWithSubquery
+      val postScanFilters = postScanFiltersWithoutSubquery ++ normalizedFiltersOnNormalized ++
+        normalizedFiltersWithSubquery
 
       // Compute the pushed filter expressions: the normalized filters that were fully pushed
       // down (i.e., not in postScanFilters). These are stored on the scan relation for potential
       // future use in constraint propagation, and are read by a Spark-side scan merge (see
       // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters.
       val postScanFilterSet = ExpressionSet(postScanFiltersWithoutSubquery)
-      sHolder.pushedFilterExpressions = normalizedFiltersWithoutSubquery
+      sHolder.pushedFilterExpressions = normalizedFiltersOnRaw
         .filterNot(postScanFilterSet.contains)
         .filter(_.deterministic)
       val fullyPushedFilterSet = ExpressionSet(sHolder.pushedFilterExpressions)
       // Collect inferred filters only after an eligible Catalyst callback; V1/V2 interfaces take
       // precedence when a builder implements multiple filter APIs.
-      val catalystFiltersPushed = normalizedFiltersWithoutSubquery.exists(_.deterministic) &&
+      val catalystFiltersPushed = normalizedFiltersOnRaw.exists(_.deterministic) &&
         pushedFilters.isRight &&
         sHolder.builder.isInstanceOf[SupportsPushDownCatalystFilters] &&
         !sHolder.builder.isInstanceOf[SupportsPushDownV2Filters]
@@ -205,6 +212,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       joinType,
       condition,
     _) if conf.dataSourceV2JoinPushdown &&
+        // A scan that normalizes the values of a side does not join them on the raw values.
+        !leftHolder.normalizesValues && !rightHolder.normalizesValues &&
         // We do not support pushing down anything besides AttributeReference.
         leftProjections.forall(_.isInstanceOf[AttributeReference]) &&
         rightProjections.forall(_.isInstanceOf[AttributeReference]) &&
@@ -640,9 +649,12 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   private def rewriteAggregate(agg: Aggregate): LogicalPlan = agg.child match {
+    // A scan that normalizes values aggregates the normalized values, which the source does not
+    // return, so the aggregate stays above the scan.
     case PhysicalOperation(project, Nil, holder @ ScanBuilderHolder(_, _,
-        r: SupportsPushDownAggregates)) if CollapseProject.canCollapseExpressions(
-        agg.aggregateExpressions, project, alwaysInline = true) =>
+        r: SupportsPushDownAggregates)) if !holder.normalizesValues &&
+        CollapseProject.canCollapseExpressions(agg.aggregateExpressions, project,
+          alwaysInline = true) =>
       val aliasMap = getAliasMap(project)
       val actualResultExprs = agg.aggregateExpressions.map(replaceAliasButKeepName(_, aliasMap))
       val actualGroupExprs = agg.groupingExpressions.map(replaceAlias(_, aliasMap))
@@ -1163,7 +1175,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       (operation, isPushed && !isPartiallyPushed)
     case s @ Sort(order, _,
     operation @ PhysicalOperation(project, Nil, sHolder: ScanBuilderHolder), _)
-      if CollapseProject.canCollapseExpressions(order, project, alwaysInline = true) =>
+      if !sHolder.normalizesValues &&
+        CollapseProject.canCollapseExpressions(order, project, alwaysInline = true) =>
       val aliasMap = getAliasMap(project)
       val aliasReplacedOrder = order.map(replaceAlias(_, aliasMap))
       val newOrder = if (sHolder.pushedAggregate.isDefined) {
@@ -1433,6 +1446,18 @@ case class ScanBuilderHolder(
     var output: Seq[AttributeReference],
     relation: DataSourceV2Relation,
     builder: ScanBuilder) extends LeafNode {
+  /**
+   * The attributes whose values the scan normalizes, see [[CharVarcharReadNormalization]]. The
+   * source returns the raw values of them, so the operators that compute on values are not pushed
+   * over them.
+   */
+  lazy val normalizedAttributes: AttributeSet = AttributeSet(
+    CharVarcharReadNormalization.normalizedAttributes(
+      CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+      relation.output))
+
+  def normalizesValues: Boolean = normalizedAttributes.nonEmpty
+
   var pushedLimit: Option[Int] = None
 
   var pushedOffset: Option[Int] = None
