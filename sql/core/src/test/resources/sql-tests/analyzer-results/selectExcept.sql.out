@@ -666,6 +666,96 @@ Aggregate [id#x, isnull(data#x), data#x.b, data#x.s2], [id#x, if (isnull(data#x)
 
 
 -- !query
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct GROUP BY id, data IS NULL, data.a, data.b, data.s2.d
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"data\"",
+    "expressionAnyValue" : "\"any_value(data)\""
+  }
+}
+
+
+-- !query
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct
+  GROUP BY id, data IS NULL, data.s2 IS NULL, data.a, data.b, data.s2.d
+-- !query analysis
+Aggregate [id#x, isnull(data#x), isnull(data#x.s2), data#x.a, data#x.b, data#x.s2.d], [id#x, if (isnull(data#x)) null else named_struct(a, data#x.a, b, data#x.b, s2, if (isnull(data#x.s2)) null else named_struct(d, data#x.s2.d)) AS data#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
 DROP VIEW nullable_struct
 -- !query analysis
 DropTempViewCommand nullable_struct, false
+
+
+-- !query
+CREATE TEMPORARY VIEW not_null_struct AS SELECT * FROM VALUES
+  (1, named_struct("a", 1, "b", 11)),
+  (2, named_struct("a", 2, "b", 22))
+AS not_null_struct(id, data)
+-- !query analysis
+CreateViewCommand `not_null_struct`, SELECT * FROM VALUES
+  (1, named_struct("a", 1, "b", 11)),
+  (2, named_struct("a", 2, "b", 22))
+AS not_null_struct(id, data), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [id#x, data#x]
+      +- SubqueryAlias not_null_struct
+         +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY ROLLUP (id, data)
+-- !query analysis
+Aggregate [id#x, data#x, spark_grouping_id#xL], [id#x, named_struct(b, data#x.b) AS data#x]
++- Expand [[id#x, data#x, id#x, data#x, 0], [id#x, data#x, id#x, null, 1], [id#x, data#x, null, null, 3]], [id#x, data#x, id#x, data#x, spark_grouping_id#xL]
+   +- Project [id#x, data#x, id#x AS id#x, data#x AS data#x]
+      +- SubqueryAlias not_null_struct
+         +- View (`not_null_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias not_null_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY CUBE (id, data)
+-- !query analysis
+Aggregate [id#x, data#x, spark_grouping_id#xL], [id#x, named_struct(b, data#x.b) AS data#x]
++- Expand [[id#x, data#x, id#x, data#x, 0], [id#x, data#x, id#x, null, 1], [id#x, data#x, null, data#x, 2], [id#x, data#x, null, null, 3]], [id#x, data#x, id#x, data#x, spark_grouping_id#xL]
+   +- Project [id#x, data#x, id#x AS id#x, data#x AS data#x]
+      +- SubqueryAlias not_null_struct
+         +- View (`not_null_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias not_null_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY GROUPING SETS ((id, data), ())
+-- !query analysis
+Aggregate [id#x, data#x, spark_grouping_id#xL], [id#x, named_struct(b, data#x.b) AS data#x]
++- Expand [[id#x, data#x, id#x, data#x, 0], [id#x, data#x, null, null, 3]], [id#x, data#x, id#x, data#x, spark_grouping_id#xL]
+   +- Project [id#x, data#x, id#x AS id#x, data#x AS data#x]
+      +- SubqueryAlias not_null_struct
+         +- View (`not_null_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias not_null_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+DROP VIEW not_null_struct
+-- !query analysis
+DropTempViewCommand not_null_struct, false

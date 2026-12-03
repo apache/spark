@@ -145,10 +145,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   previous behavior.
 
 - Since Spark 4.5, a struct that `SELECT * EXCEPT` or the `|> DROP` pipe operator rebuilds when it
-  excludes some of the struct's fields is NULL, and nullable, when the input struct is NULL.
-  Previously, it was a non-nullable struct whose remaining fields were NULL. As a result, an
-  existing query started before Spark 4.3 that keeps such a struct in its state, for example as a
-  grouping or deduplication key, fails to restart with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To
+  excludes some of the struct's fields is NULL when the input struct is NULL, and is nullable
+  whenever the input struct column is nullable, even if no input is NULL. Previously, it was a
+  non-nullable struct whose remaining fields were NULL. As a result, an existing query started
+  before Spark 4.3 that keeps such a struct in its state, for example as a grouping or
+  deduplication key, fails to restart with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. To
   recover, use a new checkpoint location, or set `spark.sql.streaming.stateStore.stateSchemaCheck`
   to `false`. Note that the state of such a query can hold a struct of NULL fields for NULL inputs.
   The same holds for a query started on Spark 4.3 or later, which restarts and then puts new NULL

@@ -605,7 +605,89 @@ struct<id:int,data:struct<b:int,s2:struct<c:int,d:int>>>
 
 
 -- !query
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct GROUP BY id, data IS NULL, data.a, data.b, data.s2.d
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"data\"",
+    "expressionAnyValue" : "\"any_value(data)\""
+  }
+}
+
+
+-- !query
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct
+  GROUP BY id, data IS NULL, data.s2 IS NULL, data.a, data.b, data.s2.d
+-- !query schema
+struct<id:int,data:struct<a:int,b:int,s2:struct<d:int>>>
+-- !query output
+0	NULL
+1	{"a":1,"b":11,"s2":null}
+2	{"a":2,"b":22,"s2":{"d":2222}}
+
+
+-- !query
 DROP VIEW nullable_struct
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY VIEW not_null_struct AS SELECT * FROM VALUES
+  (1, named_struct("a", 1, "b", 11)),
+  (2, named_struct("a", 2, "b", 22))
+AS not_null_struct(id, data)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY ROLLUP (id, data)
+-- !query schema
+struct<id:int,data:struct<b:int>>
+-- !query output
+1	{"b":11}
+1	{"b":null}
+2	{"b":22}
+2	{"b":null}
+NULL	{"b":null}
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY CUBE (id, data)
+-- !query schema
+struct<id:int,data:struct<b:int>>
+-- !query output
+1	{"b":11}
+1	{"b":null}
+2	{"b":22}
+2	{"b":null}
+NULL	{"b":11}
+NULL	{"b":22}
+NULL	{"b":null}
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY GROUPING SETS ((id, data), ())
+-- !query schema
+struct<id:int,data:struct<b:int>>
+-- !query output
+1	{"b":11}
+2	{"b":22}
+NULL	{"b":null}
+
+
+-- !query
+DROP VIEW not_null_struct
 -- !query schema
 struct<>
 -- !query output
