@@ -8960,12 +8960,12 @@
     "subClass" : {
       "EQUALITY_KEY" : {
         "message" : [
-          "The join evicts the state by the equality <equality>, whose <otherSide> side must be the <otherSide> input's event-time column or the end of its window, optionally shifted forward by a constant. Otherwise, a later row of the <otherSide> input can match a <stateSide> row that the join already evicted. The query fails on this only when <checkConfig> is true and its checkpoint records <directionConfig> as true, as a new checkpoint does; otherwise it only logs this as a warning."
+          "The join evicts the state by the equality <equality>, whose <otherSide> side must be the <otherSide> input's event-time column or the end of its window, optionally shifted forward by a constant. Otherwise, a later row of the <otherSide> input can match a <stateSide> row that the join already evicted. To fix the query, define a watermark on that column of the <otherSide> input and write the equality so that its <otherSide> side is that column, for example by moving a backward shift to the <stateSide> side. If the key is a function of that column, compute it in a projection of the <otherSide> input before the join, and define the watermark on the computed column."
         ]
       },
       "NO_EVICTION" : {
         "message" : [
-          "Add an equality on the <otherSide> input's event-time column, or a range condition that bounds the <stateSide> input by the <otherSide> input's watermark. Otherwise, the join never evicts the <stateSide> input's state, so its unmatched rows are never output. The query fails on this only when <checkConfig> is true and its checkpoint records <directionConfig> as true, as a new checkpoint does; otherwise it only logs this as a warning."
+          "Without it, the join never evicts the <stateSide> input's state, so its unmatched rows are never output. To fix the query, define a watermark on the <otherSide> input's event-time column, and add an equality on that column or a range condition that bounds the <stateSide> input by it."
         ]
       }
     },

@@ -23,14 +23,14 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, CurrentDate, CurrentTimestampLike, EqualTo, Expression, GroupingSets, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, CurrentDate, CurrentTimestampLike, EqualTo, Expression, GroupingSets, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLConf, toSQLExpr}
+import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLExpr
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
 
@@ -735,24 +735,39 @@ object UnsupportedOperationChecker extends Logging {
           "is not supported without a watermark in the join keys, or a watermark on " +
           "the nullable side and an appropriate range condition")(join)
     }
-
-    // A query restarted from a checkpoint written before this check reads the conf as false
-    // from its checkpoint, see StreamingQueryManager, so it only logs a warning.
-    val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled &&
-      SQLConf.get.getConf(SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED)
-    try {
-      checkStreamStreamJoinWatermarkDirection(join)
-    } catch {
-      case e: AnalysisException if !failWhenDetected =>
-        logWarning(log"${MDC(ANALYSIS_ERROR, e.message)};\n${MDC(QUERY_PLAN, join)}", e)
-    }
   }
 
   /**
+   * Checks each stream-stream left outer, left semi, right outer or full outer join of the plan.
    * When the join evicts an unmatched row of an input, an outer join outputs it with NULLs and a
    * left semi join drops it. Both are final only if later rows of the other input cannot match
    * the row. So the other input's watermark must bound this input's state, through the
    * equality key that eviction uses or through a range condition.
+   *
+   * Unlike the checks in [[checkForStreaming]], which run when the query starts, this one takes
+   * the optimized plan of the first micro-batch of each run. Its join keys and conditions are the
+   * ones eviction uses, and the session has the confs that the checkpoint records, so a query
+   * restarted from a checkpoint written before this check reads its legacy conf as true and only
+   * logs a warning.
+   */
+  def checkStreamStreamJoinWatermarkDirection(plan: LogicalPlan): Unit = {
+    val failWhenDetected =
+      !SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION)
+    plan.foreach {
+      case join @ Join(left, right, LeftOuter | LeftSemi | RightOuter | FullOuter, _, _)
+          if left.isStreaming && right.isStreaming =>
+        try {
+          checkJoinWatermarkDirection(join)
+        } catch {
+          case e: AnalysisException if !failWhenDetected =>
+            logWarning(log"${MDC(ANALYSIS_ERROR, e.message)};\n${MDC(QUERY_PLAN, join)}", e)
+        }
+      case _ =>
+    }
+  }
+
+  /**
+   * Checks one join for [[checkStreamStreamJoinWatermarkDirection]].
    *
    * TODO: [SPARK-62002] [SPARK-61989] [SPARK-61990] The check still accepts, as earlier versions
    *  did, joins whose eviction can lose matches or never output unmatched rows: an input without
@@ -760,25 +775,17 @@ object UnsupportedOperationChecker extends Logging {
    *  rows are not filtered, or, without such a key, is never evicted; a key at the eviction
    *  ordinal that its own input's watermark does not bound, such as `lt - INTERVAL 10 SECONDS =
    *  rt`; and, without a watermarked key, a range condition on a column other than the
-   *  watermarked one, which eviction does not compare. It also reads the analyzed keys, so a
-   *  later rewrite other than the removal of a no-op cast can still move the eviction ordinal.
+   *  watermarked one, which eviction does not compare.
    * TODO: [SPARK-61989] When eviction picks a key per input, read that per-input ordinal here
    *  under the same conditions, so the check accepts joins such as `la = ra AND lb = rb` with
    *  watermarks on `la` and `rb`, whose inputs that eviction bounds by `lb` and `ra`.
    */
-  private def checkStreamStreamJoinWatermarkDirection(join: Join): Unit = {
+  private def checkJoinWatermarkDirection(join: Join): Unit = {
     val (leftKeys, rightKeys) = join match {
       case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) => (leftKeys, rightKeys)
       case _ => (Nil, Nil)
     }
-    // Eviction reads the keys of the optimized plan, from which SimplifyCasts removes a cast to the
-    // type its input already has, so the ordinal is found through such casts too.
-    def withoutNoOpCasts(key: Expression): Expression = key match {
-      case Cast(child, dataType, _, _) if child.dataType == dataType => withoutNoOpCasts(child)
-      case _ => key
-    }
-    val keyOrdinal = StreamingJoinHelper.findJoinKeyOrdinalForWatermark(
-      leftKeys.map(withoutNoOpCasts), rightKeys.map(withoutNoOpCasts))
+    val keyOrdinal = StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
 
     def checkInput(
         stateSide: String,
@@ -798,10 +805,7 @@ object UnsupportedOperationChecker extends Logging {
         val parameters = Map(
           "joinType" -> join.joinType.toString,
           "stateSide" -> stateSide,
-          "otherSide" -> otherSide,
-          "checkConfig" -> toSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key),
-          "directionConfig" ->
-            toSQLConf(SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key))
+          "otherSide" -> otherSide)
         // Without a watermarked equality key, only a range condition evicts this input.
         val (subClass, equality) = keyOrdinal match {
           case Some(ordinal) =>

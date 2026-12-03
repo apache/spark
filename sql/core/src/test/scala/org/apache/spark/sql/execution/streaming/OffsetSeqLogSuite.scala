@@ -110,16 +110,16 @@ class OffsetSeqLogSuite extends SharedSparkSession {
   test("old checkpoints only warn on the stream-stream join watermark direction") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
-    val entry = SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION
     assert(!metadata.conf.contains(entry.key))
-    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
   }
 
   test("new checkpoints check the stream-stream join watermark direction") {
     val metadata = OffsetSeqMetadata(
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(
-      SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key).contains("true"))
+      SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key).contains("false"))
   }
 
   test("SPARK-62057: new checkpoints keep empty streaming union children") {

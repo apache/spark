@@ -25,7 +25,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EventTimeWatermark, Expand, LogicalPlan, Project, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EventTimeWatermark, Expand, Filter, LogicalPlan, Project, UnaryNode, Union}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -160,7 +160,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * then it will never consider joining keys that are < state key watermark (i.e. event time
    * watermark). On the other side (i.e. right side), even if there is no watermark defined,
    * there has to be an equivalent column (i.e., timestamp). And any right side data that has the
-   * timestamp < watermark will not match will not match with left side data, as the left side get
+   * timestamp < watermark will not match with left side data, as the left side get
    * filtered with the explicitly defined watermark. So, the watermark in timestamp column in
    * left side keys effectively causes the timestamp on the right side to have a watermark.
    * We will use the ordinal of the left timestamp in the left keys to find the corresponding
@@ -193,68 +193,187 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * can also be a column that the input computes before the join, in a Project or an Aggregate
    * below it. Its base must be the first watermarked column of the output, or a column that it
    * renames. The lookup passes through any other unary node whose child outputs the column, since
-   * a node that changes a column's values gives it a new expression ID, except an Expand, whose
-   * projections can change a column per row under the same ID. It stops at any other node.
+   * a node that changes a column's values gives it a new expression ID. It stops at an Expand,
+   * whose projections can change a column per row under the same ID, except for the windows of a
+   * sliding window, and at any other node except a Union, whose children must each compute the
+   * key from the column at the position that late-row filtering compares.
    *
-   * TODO: The join condition does not name the base of such a computed key, so column pruning can
-   *  drop it before the join, which then filters no late rows of that input, as in earlier
-   *  versions.
+   * The input is a child of a join in an optimized plan, whose keys eviction uses. So the key has
+   * no cast to the type that its input already has, and no interval subtraction, which the
+   * optimizer replaces by an addition of the negated interval. A base column that column pruning
+   * drops before the join is not in the input's output, so a key computed from it is not
+   * bounded. For a key that reads only the end of a window, the optimizer inlines the expression
+   * that TimeWindowResolution builds for that end, which the lookup recognizes, see [[WindowEnd]].
    */
   def isKeyBoundedByWatermark(key: Expression, input: LogicalPlan): Boolean = {
-    // The expression that defines `a` in a Project or an Aggregate of `plan`, and the plan that
-    // the expression reads.
-    def definition(a: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] = {
-      def aliasChild(namedExpressions: Seq[NamedExpression]): Option[Expression] =
-        namedExpressions.collectFirst { case al: Alias if al.exprId == a.exprId => al.child }
-      plan match {
-        case Project(projectList, child) if aliasChild(projectList).isDefined =>
-          aliasChild(projectList).map(_ -> child)
-        case aggregate: Aggregate if aliasChild(aggregate.aggregateExpressions).isDefined =>
-          aliasChild(aggregate.aggregateExpressions).map(_ -> aggregate.child)
-        case _: Expand => None
-        case node: UnaryNode if node.child.outputSet.contains(a) => definition(a, node.child)
-        case _ => None
-      }
+    def aliasChild(a: Attribute, namedExpressions: Seq[NamedExpression]): Option[Expression] =
+      namedExpressions.collectFirst { case al: Alias if al.exprId == a.exprId => al.child }
+    // The node at or below `plan` that produces `a`, with the conditions of the Filters above it:
+    // a Project or an Aggregate that computes it, or an Expand or a Union that outputs it.
+    def producer(a: Attribute, plan: LogicalPlan, filters: Seq[Expression] = Nil)
+        : Option[(LogicalPlan, Seq[Expression])] = plan match {
+      case Project(projectList, _) if aliasChild(a, projectList).isDefined => Some(plan -> filters)
+      case aggregate: Aggregate if aliasChild(a, aggregate.aggregateExpressions).isDefined =>
+        Some(plan -> filters)
+      case _: Expand | _: Union => Some(plan -> filters).filter(_ => plan.outputSet.contains(a))
+      case Filter(condition, child) if child.outputSet.contains(a) =>
+        producer(a, child, filters :+ condition)
+      case node: UnaryNode if node.child.outputSet.contains(a) => producer(a, node.child, filters)
+      case _ => None
     }
+    // The expression that defines `a` in a Project or an Aggregate, and the plan it reads.
+    def definition(a: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] =
+      producer(a, plan).collect {
+        case (Project(projectList, child), _) => aliasChild(a, projectList).get -> child
+        case (aggregate: Aggregate, _) =>
+          aliasChild(a, aggregate.aggregateExpressions).get -> aggregate.child
+      }
+    // `a` and the columns that it renames.
+    def renames(a: Attribute, plan: LogicalPlan): Set[ExprId] =
+      Iterator.iterate(Option[(Expression, LogicalPlan)]((a, plan))) {
+        case Some((attribute: Attribute, below)) => definition(attribute, below)
+        case _ => None
+      }.takeWhile(_.isDefined).flatten.collect { case (b: Attribute, _) => b.exprId }.toSet
     val watermarked = input.output.filter(_.metadata.contains(delayKey)).map(_.exprId).toSet
-    // The first watermarked column of the output and the columns it renames.
-    lazy val firstAndRenamed =
-      input.output.find(_.metadata.contains(delayKey)).toSeq.flatMap { first =>
-        Iterator.iterate(Option[(Expression, LogicalPlan)]((first, input))) {
-          case Some((a: Attribute, plan)) => definition(a, plan)
-          case _ => None
-        }.takeWhile(_.isDefined).flatten.collect { case (a: Attribute, _) => a.exprId }.toSeq
-      }.toSet
-    // A fresh copy: queries that start at the same time can check the same analyzed plan.
+    // The first watermarked column of the output, which late-row filtering compares, and the
+    // columns it renames.
+    val firstAndRenamed =
+      input.output.find(_.metadata.contains(delayKey)).map(renames(_, input)).getOrElse(Set.empty)
+    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
     def isNotBackward(shift: Expression): Boolean = shift.foldable &&
       (shift.freshCopyIfContainsStatefulExpression().eval() match {
         case i: CalendarInterval => i.months >= 0 && i.days >= 0 && i.microseconds >= 0
         case n: java.lang.Number => n.longValue >= 0
         case _ => false
       })
-    // `named` is whether the join condition names the key's columns, not a Project below it.
-    def isBounded(key: Expression, plan: LogicalPlan, named: Boolean): Boolean = {
-      def isWatermarked(a: Attribute): Boolean =
-        (if (named) watermarked else firstAndRenamed).contains(a.exprId)
+
+    // `bases` are the columns that count as the one late-row filtering compares for `key`, and
+    // `computed` the ones for an expression that defines a column of `key` below `plan`.
+    def isBounded(
+        key: Expression,
+        plan: LogicalPlan,
+        bases: Set[ExprId],
+        computed: Set[ExprId]): Boolean = {
+      def bounded(expression: Expression): Boolean = isBounded(expression, plan, bases, computed)
       key match {
-        case a: AttributeReference => isWatermarked(a) || definition(a, plan).exists {
-          case (expr, below) => isBounded(expr, below, named = false)
+        case a: AttributeReference => bases.contains(a.exprId) || producer(a, plan).exists {
+          case (Project(projectList, child), _) =>
+            isBounded(aliasChild(a, projectList).get, child, computed, computed)
+          case (aggregate: Aggregate, _) => isBounded(
+            aliasChild(a, aggregate.aggregateExpressions).get, aggregate.child, computed, computed)
+          case (union: Union, _) => isBoundedInEveryChild(a, union, computed)
+          case _ => false
         }
         // NOTE: We assume this is window struct, as same as WatermarkSupport.watermarkExpression
-        case GetStructField(a: AttributeReference, 1, _) => isWatermarked(a)
-        case Cast(child, dataType, _, _) if child.dataType == dataType =>
-          isBounded(child, plan, named)
-        case DatetimeSub(_, _, replacement) => isBounded(replacement, plan, named)
-        case TimestampAddInterval(start, interval, _) =>
-          isNotBackward(interval) && isBounded(start, plan, named)
+        case GetStructField(a: AttributeReference, 1, _) =>
+          bases.contains(a.exprId) || isSlidingWindowEndBounded(a, plan, computed)
+        // A session window's end is `t + gap` in two conversions that cancel out.
+        case KnownNullable(child) => bounded(child)
+        case PreciseTimestampConversion(
+            PreciseTimestampConversion(child, fromType, LongType), LongType, toType)
+            if fromType == toType =>
+          bounded(child)
+        case WindowEnd(time, size, slide, offset) if size - offset >= slide => bounded(time)
+        case TimestampAddInterval(start, interval, _) => isNotBackward(interval) && bounded(start)
         case TimestampAddYMInterval(start, interval, _) =>
-          isNotBackward(interval) && isBounded(start, plan, named)
-        case TimestampAdd(_, quantity, start, _) =>
-          isNotBackward(quantity) && isBounded(start, plan, named)
+          isNotBackward(interval) && bounded(start)
+        case TimestampAdd(_, quantity, start, _) => isNotBackward(quantity) && bounded(start)
         case _ => false
       }
     }
-    isBounded(key, input, named = true)
+
+    // A Union outputs the columns of its first child, with that child's watermark, so late-row
+    // filtering compares the column at one position for the rows of every child. Each child
+    // must compute the key at its position from its own column at that position.
+    def isBoundedInEveryChild(a: Attribute, union: Union, computed: Set[ExprId]): Boolean = {
+      val keyIndex = union.output.indexWhere(_.exprId == a.exprId)
+      union.output.indices.filter(i => computed.contains(union.output(i).exprId)) match {
+        case Seq(baseIndex) => union.children.forall { child =>
+          val childBases = renames(child.output(baseIndex), child)
+          isBounded(child.output(keyIndex), child, childBases, childBases)
+        }
+        case _ => false
+      }
+    }
+
+    // The windows of a sliding window come from an Expand, one projection per window, see
+    // TimeWindowResolution.buildTimeWindowRewrite. Each window's end is above its time column
+    // when its length minus its offset is at least the slide, or when a Filter above the Expand
+    // drops the windows that end at or before that column.
+    def isSlidingWindowEndBounded(
+        window: Attribute,
+        plan: LogicalPlan,
+        computed: Set[ExprId]): Boolean = producer(window, plan).exists {
+      case (expand: Expand, filters) =>
+        val windowIndex = expand.output.indexWhere(_.exprId == window.exprId)
+        val ends = expand.projections.map(_(windowIndex) match {
+          case struct: CreateNamedStruct if struct.valExprs.length == 2 =>
+            WindowEnd.unapply(struct.valExprs(1))
+          case _ => None
+        })
+        lazy val endsAfterTime = filters.flatMap(splitConjunctivePredicates).collect {
+          case LessThan(time, GetStructField(w: Attribute, 1, _)) if w.exprId == window.exprId =>
+            time
+          case GreaterThan(GetStructField(w: Attribute, 1, _), time)
+              if w.exprId == window.exprId =>
+            time
+        }
+        ends.nonEmpty && ends.forall(_.isDefined) && (ends.flatten.head._1 match {
+          // The Expand passes the time column through unchanged, so the column that late-row
+          // filtering compares has its value in every window's row.
+          case time: Attribute =>
+            val timeIndices = expand.output.indices.filter(expand.output(_).exprId == time.exprId)
+            computed.contains(time.exprId) && timeIndices.nonEmpty &&
+              timeIndices.forall(i => expand.projections.forall(_(i).semanticEquals(time))) &&
+              ends.flatten.forall { case (t, size, slide, offset) =>
+                t.semanticEquals(time) &&
+                  (size - offset >= slide || endsAfterTime.exists(_.semanticEquals(time)))
+              }
+          case _ => false
+        })
+      case _ => false
+    }
+
+    isBounded(key, input, watermarked, firstAndRenamed)
+  }
+
+  /**
+   * Extracts the time column `t`, the length, the slide and the offset from the end of a window,
+   * in the form that [[TimeWindowResolution.buildTimeWindowRewrite]] builds:
+   * `t - (r < 0 ? r + slide : r) - offset + length`, where `r = (t - startTime) % slide` and the
+   * offset is a multiple of the slide, 0 for the first window. The subtracted remainder term is
+   * in `[0, slide)`, so the end is above `t` when `length - offset >= slide`. Any other
+   * expression, including one from a changed rewrite, does not match, so the key is rejected.
+   */
+  private object WindowEnd {
+    private def isZero(e: Expression): Boolean = e match {
+      case Literal(n: java.lang.Number, _) => n.longValue == 0
+      case _ => false
+    }
+
+    def unapply(end: Expression): Option[(Expression, Long, Long, Long)] = end match {
+      case KnownNullable(child) => unapply(child)
+      case PreciseTimestampConversion(Add(start, Literal(size: Long, LongType), _), LongType, _) =>
+        val (lastStart, offset) = start match {
+          case Subtract(s, Literal(offset: Long, LongType), _) => (s, offset)
+          case _ => (start, 0L)
+        }
+        lastStart match {
+          case Subtract(time @ PreciseTimestampConversion(t, _, LongType), CaseWhen(
+              Seq((LessThan(r1, zero), Add(r2, Literal(slide: Long, LongType), _))), Some(r3)), _)
+              if isZero(zero) && r1.semanticEquals(r2) && r1.semanticEquals(r3) =>
+            r1 match {
+              case Remainder(Subtract(time2, Literal(_: Long, LongType), _),
+                  Literal(remainderSlide: Long, LongType), _)
+                  if time2.semanticEquals(time) && remainderSlide == slide && slide > 0 &&
+                    offset >= 0 =>
+                Some((t, size, slide, offset))
+              case _ => None
+            }
+          case _ => None
+        }
+      case _ => None
+    }
   }
 
   /**

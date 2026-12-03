@@ -2588,10 +2588,11 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
 
       // Without constraint propagation, no inferred IS NOT NULL filter removes the NULL keys
       // before the join, so every side of each join type sees them. The watermark direction
-      // check rejects an outer join with a right input without a watermark, so it is turned off.
+      // check rejects an outer join with a right input without a watermark, so the test runs it
+      // as a query restarted from a checkpoint of an earlier version, which only warns.
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
           SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
-          SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key -> "false") {
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(firstBatches ++ Seq(
           // The watermark moves to 90 seconds, and the next batch evicts the rows at 5 and 10.
           AddData(leftInput, (2, 100)),
@@ -2936,9 +2937,10 @@ abstract class StreamingFullOuterJoinBase extends StreamingJoinSuite {
       val (matchingStart, length) = if (windowKey) (0, 10L) else (5, 0L)
 
       // The watermark direction check rejects a full outer join with a right input without a
-      // watermark, so it is turned off.
+      // watermark, so the test runs it as a query restarted from a checkpoint of an earlier
+      // version, which only warns.
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-          SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key -> "false") {
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(
           StreamProgressLockedActions(Seq(
             AddData(leftInput, (1, 5)),
@@ -3180,9 +3182,10 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   test("left semi join skips evicted right rows below an exact key cutoff") {
     // The right input has no watermark, so its rows are not late-filtered. The watermark
-    // direction check rejects such a left semi join, so it is turned off.
+    // direction check rejects such a left semi join, so the test runs it as a query restarted
+    // from a checkpoint of an earlier version, which only warns.
     withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-        SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key -> "false") {
+        SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
       val (leftInput, rightInput, joined) =
         leftSemiJoin("leftTime = rightTime", rightWatermark = false)
       testStream(joined)(

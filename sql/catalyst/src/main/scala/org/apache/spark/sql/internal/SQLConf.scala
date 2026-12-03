@@ -4704,28 +4704,28 @@ object SQLConf {
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
       .createWithDefault(2)
 
-  val STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED =
-    buildConf("spark.sql.streaming.join.checkWatermarkDirection.enabled")
+  val STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION =
+    buildConf("spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection")
       .internal()
-      .doc("When true, a stream-stream left outer, left semi, right outer or full outer join " +
-        "fails analysis unless the other input's watermark bounds the state of each input " +
-        "whose unmatched rows the join outputs with NULLs or, in a left semi join, drops (the " +
-        "left input of a left outer or left semi join, the right input of a right outer join, " +
-        "and both inputs of a full outer join): through the equality that eviction uses, the " +
-        "first one whose key is a watermarked column, when its other-input side is that " +
-        "input's event-time column or the end of its window, optionally shifted forward by a " +
-        "constant, or through a range condition. " +
+      .doc("Keeps queries restarted from checkpoints written by earlier versions running. A " +
+        "streaming query with a stream-stream left outer, left semi, right outer or full outer " +
+        "join fails in the first micro-batch of each run unless the other input's watermark " +
+        "bounds the state of each input whose unmatched rows the join outputs with NULLs or, " +
+        "in a left semi join, drops (the left input of a left outer or left semi join, the " +
+        "right input of a right outer join, and both inputs of a full outer join): through " +
+        "the equality that eviction uses, the first one whose key is a watermarked column, " +
+        "when its other-input side is that input's event-time column or the end of its " +
+        "window, optionally shifted forward by a constant, or through a range condition. " +
         "Otherwise, later rows of the other input can match rows that were already evicted, " +
         "or, in a full outer join without a watermarked equality key, the join never evicts " +
-        "that input, so its unmatched rows are never output. A streaming query keeps the " +
-        "value recorded in its checkpoint, and one restarted from a checkpoint without it " +
-        "uses false. When false, or when " +
-        "spark.sql.streaming.statefulOperator.checkCorrectness.enabled is false, the check only " +
-        "logs a warning.")
+        "that input, so its unmatched rows are never output. When true, as in earlier " +
+        "versions, such a query runs, and the check only logs a warning. A streaming query " +
+        "keeps the value recorded in its checkpoint: a new checkpoint records false, and a " +
+        "checkpoint written by an earlier version restores true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
 
   val STREAMING_SESSION_WINDOW_MERGE_SESSIONS_IN_LOCAL_PARTITION =
     buildConf("spark.sql.streaming.sessionWindow.merge.sessions.in.local.partition")

@@ -81,19 +81,21 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
     the single join for such a query, start it from a new checkpoint location.
 
-- Since Spark 4.5, a stream-stream left outer, left semi, right outer or full outer join fails
-  analysis unless the watermark of the other input bounds the state of each input whose unmatched
-  rows the join outputs with NULLs or, in a left semi join, drops: the left input of a left outer
-  or left semi join, the right input of a right outer join, and both inputs of a full outer join,
-  as the join support table of the programming guide requires. For example,
-  a left outer join on `leftTime = rightTime` with a watermark only on `leftTime` is rejected:
-  a later right row could match a left row that was already output with NULLs. So are joins on
-  a key shifted backward, such as `leftTime = rightTime - INTERVAL 10 SECONDS`, and on a key in
-  any other form than the event-time column or the end of its window, optionally shifted forward
-  by constants, such as a UDF of that column. A full outer join needs watermarks on both inputs.
-  Queries restarted from checkpoints written by earlier versions only log a warning. To log a
-  warning instead of failing for a new query, set
-  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to `false`.
+- Since Spark 4.5, a streaming query with a stream-stream left outer, left semi, right outer or
+  full outer join fails in its first micro-batch unless the watermark of the other input bounds
+  the state of each input whose unmatched rows the join outputs with NULLs or, in a left semi
+  join, drops: the left input of a left outer or left semi join, the right input of a right outer
+  join, and both inputs of a full outer join, as the join support table of the programming guide
+  requires. For example, a left outer join on `leftTime = rightTime` with a watermark only on
+  `leftTime` is rejected: a later right row could match a left row that was already output with
+  NULLs. So are joins on a key shifted backward, such as
+  `leftTime = rightTime - INTERVAL 10 SECONDS`, and on a key in any other form than the event-time
+  column or the end of its window, optionally shifted forward by constants, such as a UDF of that
+  column. A full outer join needs watermarks on both inputs. To fix such a query, define a
+  watermark on the other input and join on its event-time column, or bound the state by a range
+  condition on it. For a key computed by a function of that column, compute it in a projection of
+  the other input before the join, and define the watermark on the computed column. Queries
+  restarted from checkpoints written by earlier versions keep running and only log a warning.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

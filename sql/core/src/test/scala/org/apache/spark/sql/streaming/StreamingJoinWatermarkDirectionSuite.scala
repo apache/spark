@@ -22,7 +22,7 @@ import java.nio.file.Files
 
 import org.apache.logging.log4j.Level
 
-import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -30,7 +30,18 @@ import org.apache.spark.sql.internal.SQLConf
 class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   import testImplicits._
 
-  test("left outer join on event time needs a watermark on the right input") {
+  // The check runs on the first micro-batch, so the query fails there instead of at start.
+  private def expectRejection(messages: String*): StreamAction =
+    ExpectFailure[AnalysisException](e => messages.foreach { message =>
+      assert(e.getMessage.contains(message), e.getMessage)
+    }, typeIsSuperClass = true)
+
+  private val leftStateUnbounded =
+    "without a watermark on the right input that bounds the state of the left input"
+
+  // The left watermark would finalize left rows that a late right row can still match.
+  private def joinWithoutRightWatermark()
+      : (MemoryStream[(Int, Int)], MemoryStream[(Int, Int)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Int)]
     val rightInput = MemoryStream[(Int, Int)]
     val left = leftInput.toDF().toDF("lk", "t")
@@ -38,72 +49,84 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       .withWatermark("lt", "10 seconds")
     val right = rightInput.toDF().toDF("rk", "t")
       .select($"rk", timestamp_seconds($"t").as("rt"))
-    // The left watermark would finalize left rows that a late right row can still match.
-    val joined = left.join(right, expr("lk = rk AND lt = rt"), "left_outer")
+    (leftInput, rightInput, left.join(right, expr("lk = rk AND lt = rt"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rt".cast("long")))
+  }
 
-    val e = intercept[AnalysisException] {
+  test("left outer join on event time needs a watermark on the right input") {
+    val (leftInput, _, joined) = joinWithoutRightWatermark()
+    testStream(joined)(
+      AddData(leftInput, (1, 5)),
+      expectRejection(leftStateUnbounded))
+  }
+
+  test("the correctness check conf does not turn the rejection into a warning") {
+    val (leftInput, _, joined) = joinWithoutRightWatermark()
+    withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
       testStream(joined)(
         AddData(leftInput, (1, 5)),
+        expectRejection(leftStateUnbounded))
+    }
+  }
+
+  private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key
+
+  // As a query restarted from a checkpoint of an earlier version, which only warns, runs it. If
+  // eviction stops losing this match, this test fails, and the check may be relaxed.
+  test("left outer join on event time without a right watermark loses a match when only " +
+      "warned") {
+    val (leftInput, rightInput, joined) = joinWithoutRightWatermark()
+    withSQLConf(legacyConf -> "true") {
+      testStream(joined)(
+        AddData(leftInput, (1, 5)),
+        CheckNewAnswer(),
+        // The left watermark moves to 10, so the join evicts (1, 5) and outputs it with NULLs.
+        AddData(leftInput, (2, 20)),
+        CheckNewAnswer(Row(1, 5L, null)),
+        // Without a right watermark, this row is not late, but it finds no left row to match.
+        AddData(rightInput, (1, 5)),
         CheckNewAnswer())
     }
-    assert(e.getMessage.contains("without a watermark on the right input that bounds the " +
-      "state of the left input"))
   }
 
-  // The join of the test above, which loses matches.
-  private def joinWithoutRightWatermark(): (MemoryStream[(Int, Int)], DataFrame) = {
-    val leftInput = MemoryStream[(Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val left = leftInput.toDF().toDF("lk", "t")
-      .select($"lk", timestamp_seconds($"t").as("lt"))
-      .withWatermark("lt", "10 seconds")
-    val right = rightInput.toDF().toDF("rk", "t")
-      .select($"rk", timestamp_seconds($"t").as("rt"))
-    (leftInput, left.join(right, expr("lk = rk AND lt = rt"), "left_outer"))
+  private def hasDirectionWarning(logAppender: LogAppender): Boolean =
+    logAppender.loggingEvents.exists { event =>
+      event.getLevel == Level.WARN && event.getMessage.getFormattedMessage.contains(
+        "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE")
+    }
+
+  test("a new checkpoint records the watermark direction check, which fails at restart") {
+    withTempDir { checkpoint =>
+      // The first micro-batch writes its offsets, which record the conf, before it fails.
+      val (leftInput, _, joined) = joinWithoutRightWatermark()
+      testStream(joined)(
+        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+        AddData(leftInput, (1, 5)),
+        expectRejection(leftStateUnbounded))
+      // The restart runs that micro-batch again, with the conf that its offsets record, over the
+      // same data in a new source.
+      withSQLConf(legacyConf -> "true") {
+        val (restartedInput, _, restarted) = joinWithoutRightWatermark()
+        testStream(restarted)(
+          AddData(restartedInput, (1, 5)),
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          expectRejection(leftStateUnbounded))
+      }
+    }
   }
 
-  private val directionWarning = "only logs this as a warning"
-
-  // Runs the join once with the correctness check off, so that it only logs a warning, and
-  // checks that warning.
-  private def writeCheckpoint(checkpoint: File): Unit = {
-    val (leftInput, joined) = joinWithoutRightWatermark()
-    val logAppender = new LogAppender("watermark direction warning")
-    withLogAppender(logAppender, level = Some(Level.WARN)) {
-      withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
+  test("a checkpoint written before the watermark direction check only warns at restart") {
+    withTempDir { checkpoint =>
+      val (leftInput, _, joined) = joinWithoutRightWatermark()
+      withSQLConf(legacyConf -> "true") {
         testStream(joined)(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           AddData(leftInput, (1, 5)),
           CheckNewAnswer(),
           StopStream)
       }
-    }
-    assert(logAppender.loggingEvents.exists { event =>
-      val message = event.getMessage.getFormattedMessage
-      message.contains("STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE") &&
-        message.contains(directionWarning)
-    })
-  }
-
-  test("a checkpoint that records the watermark direction check fails at restart") {
-    withTempDir { checkpoint =>
-      writeCheckpoint(checkpoint)
-      val (leftInput, joined) = joinWithoutRightWatermark()
-      val e = intercept[AnalysisException] {
-        testStream(joined)(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(leftInput, (2, 6)),
-          CheckNewAnswer())
-      }
-      assert(e.getMessage.contains("STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE"))
-    }
-  }
-
-  test("a checkpoint written before the watermark direction check only warns at restart") {
-    withTempDir { checkpoint =>
-      writeCheckpoint(checkpoint)
       // Remove the conf from the offset log, as in a checkpoint written before it existed.
-      val key = SQLConf.STREAMING_JOIN_CHECK_WATERMARK_DIRECTION_ENABLED.key
+      val key = legacyConf
       new File(checkpoint, "offsets").listFiles().foreach { file =>
         if (file.getName.endsWith(".crc")) {
           assert(file.delete())
@@ -115,16 +138,17 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
           Files.writeString(file.toPath, updated)
         }
       }
-      val (leftInput, joined) = joinWithoutRightWatermark()
+      val (restartedInput, _, restarted) = joinWithoutRightWatermark()
       val logAppender = new LogAppender("watermark direction warning at restart")
       withLogAppender(logAppender, level = Some(Level.WARN)) {
-        testStream(joined)(
+        testStream(restarted)(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(leftInput, (2, 6)),
+          // The new source starts at the offset that the checkpoint already committed.
+          AddData(restartedInput, (1, 5)),
+          AddData(restartedInput, (2, 6)),
           CheckNewAnswer())
       }
-      assert(logAppender.loggingEvents.exists(
-        _.getMessage.getFormattedMessage.contains(directionWarning)))
+      assert(hasDirectionWarning(logAppender))
     }
   }
 
@@ -147,17 +171,21 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     Seq("CAST(lt AS TIMESTAMP) = ra", "lt = ra").foreach { key =>
       val (leftInput, _, left, right) = watermarkedInputs()
       val joined = left.join(right, expr(s"lk = rk AND $key AND lb = rt"), "left_outer")
-      val e = intercept[AnalysisException] {
-        testStream(joined)(
-          AddData(leftInput, (1, 5, 5)),
-          CheckNewAnswer())
-      }
-      assert(e.getMessage.contains("without a watermark on the right input that bounds the " +
-        "state of the left input"), key)
-      // The message names the equality that eviction uses, not `lb = rt`.
-      assert(e.getMessage.contains("by the equality \"(") && e.getMessage.contains("= ra)\""),
-        e.getMessage)
+      testStream(joined)(
+        AddData(leftInput, (1, 5, 5)),
+        // The message names the equality that eviction uses, not `lb = rt`.
+        expectRejection(leftStateUnbounded, "by the equality \"(lt = ra)\""))
     }
+  }
+
+  test("a cast of the right event time to its own type bounds the left state") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val joined = left.join(right, expr("lk = rk AND lt = CAST(rt AS TIMESTAMP)"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rt".cast("long"))
+    testStream(joined)(
+      AddData(leftInput, (1, 5, 0)),
+      AddData(rightInput, (1, 5, 0)),
+      CheckNewAnswer((1, 5L, 5L)))
   }
 
   test("a key shifted forward from the right event time bounds the left state") {
@@ -170,6 +198,34 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
         AddData(rightInput, (1, 5, 0)),
         CheckNewAnswer((1, 15L, 5L)))
     }
+  }
+
+  test("a UDF of the right event time does not bound the left state, unless the right input " +
+      "computes it and defines its watermark on it") {
+    val shiftForward = udf((t: java.sql.Timestamp) => new java.sql.Timestamp(t.getTime + 10000))
+    val (leftInput, _, left, right) = watermarkedInputs()
+    testStream(left.join(right, $"lk" === $"rk" && $"lt" === shiftForward($"rt"), "left_outer"))(
+      AddData(leftInput, (1, 15, 0)),
+      expectRejection(leftStateUnbounded, "compute it in a projection of the right input"))
+
+    // Late-row filtering then compares the computed key itself. The watermark moves from rt to
+    // the key, since an input can't define a second one.
+    val (leftInput2, _, left2, _) = watermarkedInputs()
+    val rightInput2 = MemoryStream[(Int, Int)]
+    val keyed = rightInput2.toDF().toDF("rk", "t")
+      .select($"rk", timestamp_seconds($"t").as("rt"))
+      .withColumn("rs", shiftForward($"rt"))
+      .withWatermark("rs", "10 seconds")
+    val joined = left2.join(keyed, expr("lk = rk AND lt = rs"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rt".cast("long"))
+    testStream(joined)(
+      AddData(leftInput2, (1, 15, 0), (2, 16, 0)),
+      AddData(rightInput2, (1, 5)),
+      CheckNewAnswer((1, 15L, 5L)),
+      // The watermark moves to 30 seconds, so the join outputs (2, 16) with NULLs.
+      AddData(leftInput2, (3, 40, 0)),
+      AddData(rightInput2, (3, 30)),
+      CheckNewAnswer(Row(2, 16L, null), Row(3, 40L, 30L)))
   }
 
   test("a key that the right input computes before the join as a forward shift bounds the left " +
@@ -207,32 +263,82 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       CheckNewAnswer((1, 15L, 5L)))
   }
 
-  test("the end of a window that the right input adds beside its event time bounds the left " +
-      "state") {
-    val (leftInput, rightInput, left, right) = watermarkedInputs()
-    // Column pruning drops the unreferenced rt, so late-row filtering compares the window.
-    val windowed = right.withColumn("rw", window($"rt", "10 seconds"))
-    val joined = left.join(windowed, expr("lk = rk AND lt = rw.end"), "left_outer")
-      .select($"lk", $"lt".cast("long"), $"rw.end".cast("long"))
+  // The query reads only the end of the window, so the optimizer inlines the expression that
+  // TimeWindowResolution builds for it, or for a sliding window, reads it from the Expand that
+  // TimeWindowResolution builds.
+  Seq(
+    ("a tumbling window", window($"rt", "10 seconds")),
+    ("a sliding window", window($"rt", "10 seconds", "5 seconds")),
+    ("a sliding window whose length is not a multiple of its slide",
+      window($"rt", "10 seconds", "4 seconds")),
+    ("a session window", session_window($"rt", "5 seconds"))
+  ).foreach { case (name, windowColumn) =>
+    test(s"the end of $name that the right input adds beside its event time bounds the left " +
+        "state") {
+      val (leftInput, rightInput, left, right) = watermarkedInputs()
+      val windowed = right.withColumn("rw", windowColumn)
+      val joined = left.join(windowed, expr("lk = rk AND lt = rw.end"), "left_outer")
+        .select($"lk", $"lt".cast("long"), $"rw.end".cast("long"))
+      // A window of the right row at 5 seconds ends at 10 seconds; no other one does.
+      testStream(joined)(
+        AddData(leftInput, (1, 10, 0)),
+        AddData(rightInput, (1, 5, 0)),
+        CheckNewAnswer((1, 10L, 10L)))
+    }
+  }
+
+  // A union outputs its first input's columns, so late-row filtering compares rt for the rows of
+  // every input, and each input must compute the key from its own rt.
+  Seq(("forward", true), ("backward", false)).foreach { case (direction, supported) =>
+    test(s"a key that each input of a right union computes, the second one with a $direction " +
+        s"shift, ${if (supported) "bounds" else "does not bound"} the left state") {
+      val (leftInput, rightInput, left, right) = watermarkedInputs()
+      val (_, otherInput, _, otherRight) = watermarkedInputs()
+      val shift = if (supported) "+" else "-"
+      val union = right.withColumn("rs", expr("rt + INTERVAL 10 SECONDS")).select("rk", "rt", "rs")
+        .union(otherRight.withColumn("rs", expr(s"rt $shift INTERVAL 10 SECONDS"))
+          .select("rk", "rt", "rs"))
+      val joined = left.join(union, expr("lk = rk AND lt = rs"), "left_outer")
+        .select($"lk", $"lt".cast("long"), $"rt".cast("long"))
+      if (supported) {
+        testStream(joined)(
+          AddData(leftInput, (1, 15, 0), (2, 16, 0)),
+          AddData(rightInput, (1, 5, 0)),
+          AddData(otherInput, (2, 6, 0)),
+          CheckNewAnswer((1, 15L, 5L), (2, 16L, 6L)))
+      } else {
+        testStream(joined)(
+          AddData(leftInput, (1, 15, 0)),
+          expectRejection(leftStateUnbounded))
+      }
+    }
+  }
+
+  // The query reads only the shifted key of the right input, and the residual condition keeps
+  // column pruning from preserving the event time, so pruning drops rt before the join, which
+  // then filters no late right rows.
+  test("a key computed from the right event time that the join does not read does not bound " +
+      "the left state") {
+    val (leftInput, _, left, right) = watermarkedInputs()
+    val shifted = right.withColumn("rs", $"rt" + expr("INTERVAL 10 SECONDS"))
+    val joined = left.join(shifted, expr("lk = rk AND lt = rs AND lk + rk > 0"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rs".cast("long"))
     testStream(joined)(
-      AddData(leftInput, (1, 10, 0)),
-      AddData(rightInput, (1, 5, 0)),
-      CheckNewAnswer((1, 10L, 10L)))
+      AddData(leftInput, (1, 15, 0)),
+      expectRejection(leftStateUnbounded))
   }
 
   test("a key shifted backward from the right event time does not bound the left state") {
     val (leftInput, _, left, right) = watermarkedInputs()
     val joined = left.join(right, expr("lk = rk AND lt = rt - INTERVAL 10 SECONDS"), "left_outer")
-    val e = intercept[AnalysisException] {
-      testStream(joined)(
-        AddData(leftInput, (1, 5, 0)),
-        CheckNewAnswer())
-    }
-    assert(e.getMessage.contains("without a watermark on the right input that bounds the " +
-      "state of the left input"))
-    assert(e.getMessage.contains("optionally shifted forward by a constant"))
-    // Eviction uses the key and ignores a range condition, so the message does not offer one.
-    assert(!e.getMessage.contains("range condition"), e.getMessage)
+    testStream(joined)(
+      AddData(leftInput, (1, 5, 0)),
+      ExpectFailure[AnalysisException](e => {
+        assert(e.getMessage.contains(leftStateUnbounded))
+        assert(e.getMessage.contains("optionally shifted forward by a constant"))
+        // Eviction uses the key and ignores a range condition, so the message does not offer one.
+        assert(!e.getMessage.contains("range condition"), e.getMessage)
+      }, typeIsSuperClass = true))
   }
 
   // A DataFrame column reference keeps the metadata of the plan it was taken from, but late-row
@@ -268,12 +374,8 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     val watermarkedCopy = right.withWatermark("rt", "10 seconds")
     val joined = left.join(right,
       left("lk") === right("rk") && left("lt") === watermarkedCopy("rt"), "left_outer")
-    val e = intercept[AnalysisException] {
-      testStream(joined)(
-        AddData(leftInput, (1, 5)),
-        CheckNewAnswer())
-    }
-    assert(e.getMessage.contains("without a watermark on the right input that bounds the " +
-      "state of the left input"))
+    testStream(joined)(
+      AddData(leftInput, (1, 5)),
+      expectRejection(leftStateUnbounded))
   }
 }
