@@ -6582,6 +6582,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val KLL_MERGE_LOWEST_COMPACTING_K =
+    buildConf("spark.sql.function.kllMerge.lowestCompactingK.enabled")
+      .internal()
+      .doc("When true, kll_merge_agg_{bigint,float,double} without k return a sketch with the " +
+        "smallest k among the non-empty input sketches, or among all of them if every one is " +
+        "empty. When false, the result keeps the k of the first sketch that the merge reads, " +
+        "as in earlier versions.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val ELT_OUTPUT_AS_STRING = buildConf("spark.sql.function.eltOutputAsString")
     .doc("When this option is set to false and all inputs are binary, `elt` returns " +
       "an output as binary. Otherwise, it returns as a string.")
@@ -11196,6 +11208,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def concatBinaryAsString: Boolean = getConf(CONCAT_BINARY_AS_STRING)
 
   def parseSqlEnabled: Boolean = getConf(PARSE_SQL_ENABLED)
+
+  def kllMergeLowestCompactingK: Boolean = getConf(KLL_MERGE_LOWEST_COMPACTING_K)
 
   def eltOutputAsString: Boolean = getConf(ELT_OUTPUT_AS_STRING)
 
