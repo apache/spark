@@ -19,10 +19,12 @@ package org.apache.spark.sql.execution.datasources
 
 import java.io.File
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
-import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -34,6 +36,12 @@ import org.apache.spark.sql.test.SharedSparkSession
  */
 class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSession {
   import testImplicits._
+
+  // The read-side defaults and a DSv2 catalog are pinned, as the assertions depend on them.
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(SQLConf.READ_SIDE_CHAR_PADDING.key, "true")
+    .set(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key, "false")
+    .set("spark.sql.catalog.testcat", classOf[InMemoryTableCatalog].getName)
 
   // Stores raw values, as an external writer does, and reads them through a table that declares
   // CHAR and VARCHAR columns.
@@ -400,6 +408,268 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         withTable("plain") {
           sql(s"CREATE TABLE plain (i INT, s STRING) USING parquet LOCATION '$path'")
           assert(!scanNormalizes(sql("SELECT s FROM plain")))
+        }
+      }
+    }
+  }
+
+  test("a scalar subquery filter on a normalized partition column prunes partitions") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(flag) {
+          withTable("sf", "sd") {
+            sql("CREATE TABLE sf (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c)")
+            sql("INSERT INTO sf VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            sql("CREATE TABLE sd (k CHAR(3)) USING parquet")
+            sql("INSERT INTO sd VALUES ('b')")
+            val df = sql("SELECT v FROM sf WHERE c = (SELECT max(k) FROM sd)")
+            checkAnswer(df, Row(2))
+            val scan = df.queryExecution.executedPlan.collectFirst {
+              case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "sf") => s
+            }.getOrElse(fail(s"no scan of sf in:\n${df.queryExecution.executedPlan}"))
+            assert(scan.metrics("numPartitions").value == 1, flag)
+          }
+        }
+      }
+    }
+  }
+
+  test("a static filter on a normalized partition column does not stay above the scan") {
+    withSQLConf(scanOn) {
+      withTable("sp") {
+        sql("CREATE TABLE sp (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c)")
+        sql("INSERT INTO sp VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        val df = sql("SELECT v FROM sp WHERE c = 'a'")
+        checkAnswer(df, Row(1))
+        assert(!df.queryExecution.sparkPlan.exists(_.isInstanceOf[FilterExec]))
+      }
+    }
+  }
+
+  test("dynamic partition pruning prunes unpadded partition directories under both flags") {
+    withSQLConf(
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        // The directories hold the raw values, as an external writer leaves them.
+        val path = new File(dir, "data").getAbsolutePath
+        Seq((1, "a"), (2, "b"), (3, "c")).toDF("v", "c").write.partitionBy("c").parquet(path)
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            withTable("fu", "du") {
+              sql(s"CREATE TABLE fu (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c) " +
+                s"LOCATION '$path'")
+              sql("ALTER TABLE fu RECOVER PARTITIONS")
+              sql("CREATE TABLE du (k CHAR(3), w INT) USING parquet")
+              sql("INSERT INTO du VALUES ('a', 1), ('b', 2), ('c', 3)")
+              val df = sql("SELECT f.v FROM fu f JOIN du d ON f.c = d.k WHERE d.w = 2")
+              checkAnswer(df, Row(2))
+              val scan = df.queryExecution.executedPlan.collectFirst {
+                case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "fu") => s
+              }.getOrElse(fail(s"no scan of fu in:\n${df.queryExecution.executedPlan}"))
+              assert(scan.metrics("numPartitions").value == 1, flag)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a partition column that the query does not read is not normalized") {
+    withTable("pe") {
+      sql("CREATE TABLE pe (v INT, c CHAR(3)) USING parquet PARTITIONED BY (c)")
+      sql("INSERT INTO pe VALUES (1, 'a')")
+      withSQLConf(scanOn) {
+        Seq("SELECT v FROM pe", "SELECT count(*) FROM pe").foreach { query =>
+          val df = sql(query)
+          assert(!scanNormalizes(df), query)
+          checkAnswer(df, withSQLConf(scanOff) { sql(query).collect().toSeq })
+        }
+        val df = sql("SELECT c FROM pe")
+        assert(scanNormalizes(df))
+        checkAnswer(df, Row("a  "))
+      }
+    }
+  }
+
+  test("the metadata-only optimization answers a partition column that is not normalized") {
+    withSQLConf(scanOn, SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+      withTable("mp") {
+        sql("CREATE TABLE mp (c CHAR(5), p INT) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO mp VALUES ('a', 1), ('b', 2)")
+        val df = sql("SELECT max(p) FROM mp")
+        checkAnswer(df, Row(2))
+        assert(df.queryExecution.sparkPlan.collectFirst {
+          case s: FileSourceScanExec => s
+        }.isEmpty)
+      }
+    }
+  }
+
+  test("the scan normalizes nested CHAR fields, elements and values, with schema pruning") {
+    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        sql("SELECT named_struct('a', 'x', 'b', 1) AS s, array('x', 'yy') AS arr, " +
+          "map(1, 'z') AS m").write.parquet(path)
+        withTable("n") {
+          sql(s"CREATE TABLE n (s STRUCT<a: CHAR(3), b: INT>, arr ARRAY<CHAR(3)>, " +
+            s"m MAP<INT, CHAR(3)>) USING parquet LOCATION '$path'")
+          Seq("SELECT s.a FROM n", "SELECT arr FROM n", "SELECT m FROM n",
+              "SELECT s, arr, m FROM n").foreach { query =>
+            val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+            withSQLConf(scanOn) {
+              val df = sql(query)
+              assert(scanNormalizes(df), query)
+              checkAnswer(df, expected)
+            }
+          }
+          withSQLConf(scanOn) {
+            checkAnswer(sql("SELECT s.a, arr[1] FROM n"), Row("x  ", "yy "))
+          }
+        }
+      }
+    }
+  }
+
+  test("a view keeps the read mode it was analyzed with") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      Seq("ab").toDF("c").write.parquet(path)
+      withTable("tv") {
+        sql(s"CREATE TABLE tv (c CHAR(5)) USING parquet LOCATION '$path'")
+        withView("vw") {
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+            sql("CREATE VIEW vw AS SELECT c FROM tv")
+          }
+          // The view is read from a session with standard semantics, where a scan that took its
+          // read mode from the session would check the values instead of padding them.
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+            withSQLConf(scanOn) {
+              val df = sql("SELECT c FROM vw")
+              assert(scanOf(df).normalization.exists(_.mode == CharVarcharReadMode.Padding))
+              checkAnswer(df, Row("ab   "))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a cache over a normalizing scan is a repeatable read") {
+    // The read-side projection evaluates StaticInvoke expressions, which a cache does not trust
+    // to be repeatable; the normalization inside the scan is not an expression.
+    withTable("mr") {
+      sql("CREATE TABLE mr (c CHAR(5)) USING parquet")
+      sql("INSERT INTO mr VALUES ('ab')")
+      withSQLConf(scanOn) {
+        val df = sql("SELECT c FROM mr")
+        df.cache()
+        try {
+          val relation = df.queryExecution.withCachedData.collectFirst {
+            case r: InMemoryRelation => r
+          }.getOrElse(fail("no cache entry"))
+          relation.cacheBuilder.cachedColumnBuffers.count()
+          assert(relation.cacheBuilder.isCachedPlanRepeatable)
+          checkAnswer(df, Row("ab   "))
+        } finally {
+          spark.catalog.clearCache()
+        }
+      }
+    }
+  }
+
+  test("the statistics of a CHAR column describe the padded values the scan returns") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        // The files hold the raw values, so statistics collected without padding see length 2.
+        val path = new File(dir, "data").getAbsolutePath
+        Seq("ab").toDF("c").write.parquet(path)
+        withTable("st") {
+          sql(s"CREATE TABLE st (c CHAR(10)) USING parquet LOCATION '$path'")
+          withSQLConf(scanOff, SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+            sql("ANALYZE TABLE st COMPUTE STATISTICS FOR COLUMNS c")
+          }
+          Seq(scanOff, scanOn).foreach { flag =>
+            withSQLConf(flag, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+              val plan = sql("SELECT c FROM st").queryExecution.optimizedPlan
+              val stat = plan.stats.attributeStats.values.head
+              assert(stat.maxLen.contains(10L), flag)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("EXPLAIN shows the read mode of a scan that normalizes") {
+    withRawTable {
+      withSQLConf(scanOn) {
+        val df = sql("SELECT c FROM t")
+        assert(df.queryExecution.analyzed.toString.contains("ReadMode: Padding"))
+        assert(scanOf(df).metadata.get("ReadSideNormalization").contains("Padding(c)"))
+      }
+      withSQLConf(scanOff) {
+        val df = sql("SELECT c FROM t")
+        assert(!df.queryExecution.analyzed.toString.contains("ReadMode"))
+        assert(!scanOf(df).metadata.contains("ReadSideNormalization"))
+      }
+    }
+  }
+
+  // A DSv2 table keeps the padding projection, and the file tables of a write read like those of
+  // a query, so that a write that reads a cached table hits its cache entry.
+  private def withDsv2Table(name: String, schema: String)(f: => Unit): Unit = {
+    sql(s"CREATE TABLE testcat.$name ($schema) USING foo")
+    try f finally sql(s"DROP TABLE testcat.$name")
+  }
+
+  test("a V1 CTAS reads a CHAR column of a DSv2 table under both flags") {
+    withDsv2Table("src", "c CHAR(5)") {
+      sql("INSERT INTO testcat.src VALUES ('ab')")
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(flag) {
+          withTable("ctas") {
+            sql("CREATE TABLE ctas USING parquet AS SELECT c FROM testcat.src")
+            checkAnswer(sql("SELECT c FROM ctas"), Row("ab   "))
+          }
+        }
+      }
+    }
+  }
+
+  test("INSERT OVERWRITE DIRECTORY reads a CHAR column of a DSv2 table under both flags") {
+    withDsv2Table("src", "c CHAR(5)") {
+      sql("INSERT INTO testcat.src VALUES ('ab')")
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(flag) {
+          withTempDir { dir =>
+            val path = new File(dir, "out").getAbsolutePath
+            sql(s"INSERT OVERWRITE DIRECTORY '$path' USING parquet SELECT c FROM testcat.src")
+            checkAnswer(spark.read.parquet(path), Row("ab   "))
+          }
+        }
+      }
+    }
+  }
+
+  test("writes that read a cached table hit its cache entry under the flag") {
+    withSQLConf(scanOn) {
+      withTempDir { dir =>
+        // Cache a table, then remove its files so that only a cache hit can answer the writes.
+        val path = new File(dir, "data").getAbsolutePath
+        Seq("ab", "a").toDF("c").write.parquet(path)
+        withDsv2Table("dst", "c STRING") {
+          withTable("t", "ctas") {
+            sql(s"CREATE TABLE t (c CHAR(5)) USING parquet LOCATION '$path'")
+            sql("CACHE TABLE t")
+            val expected = sql("SELECT c FROM t").collect().map(r => Row(r.getString(0)))
+            new File(path).listFiles().filter(_.getName.endsWith(".parquet")).foreach(_.delete())
+            sql("INSERT INTO testcat.dst SELECT c FROM t")
+            checkAnswer(sql("SELECT c FROM testcat.dst"), expected.toSeq)
+            sql("CREATE TABLE ctas USING parquet AS SELECT c FROM t")
+            checkAnswer(sql("SELECT c FROM ctas"), expected.toSeq)
+          }
         }
       }
     }

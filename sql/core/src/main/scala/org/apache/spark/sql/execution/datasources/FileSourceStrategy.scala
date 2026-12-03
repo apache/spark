@@ -202,7 +202,8 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
 
       // A scan that normalizes a CHAR/VARCHAR column returns the normalized value, which a
       // filter on the column must compare. The reader only sees the raw value, so such a filter
-      // stays above the scan and is not used for partition pruning, buckets, or pushdown.
+      // is not used for bucket pruning or pushdown to the reader. It prunes partitions through its
+      // normalized value, see below, and stays above the scan if it cannot.
       val normalizedColumns =
         CharVarcharReadNormalization.normalizedAttributes(l.charVarcharReadMode, l.output)
       val normalizedOutput = AttributeSet(normalizedColumns)
@@ -216,26 +217,28 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       val partitionSet = AttributeSet(partitionColumns)
 
       // A filter on a normalized column prunes partitions through its normalized value, as it did
-      // above the padding projection. That includes a dynamic pruning filter, whose key becomes
-      // the normalized value. Any other subquery filter on one stays above the scan.
+      // above the padding projection. That includes a filter with a subquery, such as a dynamic
+      // pruning filter, whose key becomes the normalized value.
       // this partitionKeyFilters should be the same with the ones being executed in
       // PruneFileSourcePartitions
-      val partitionFilterPairs = filters.filter(_.deterministic).flatMap { f =>
-        if (!f.references.exists(normalizedOutput.contains)) {
-          Seq(f -> f)
-        } else if (SubqueryExpression.hasSubquery(f) && !f.isInstanceOf[DynamicPruningSubquery]) {
-          Nil
-        } else {
-          Seq(f -> CharVarcharReadNormalization.normalizeRefs(f, l.charVarcharReadMode, l.output))
-        }
+      val normalizeRefs =
+        CharVarcharReadNormalization.refNormalizer(l.charVarcharReadMode, l.output)
+      val partitionFilterPairs = filters.filter(_.deterministic).map { f =>
+        if (f.references.exists(normalizedOutput.contains)) f -> normalizeRefs(f) else f -> f
       }
       val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(partitionColumns,
-        DataSourceStrategy.normalizeExprs(partitionFilterPairs.map(_._2), l.output))
-      // A dynamic pruning filter does not broadcast its result, so only the scan can evaluate it.
-      // Its rewrite is not equal to the filter, so the filter is removed from the filters above
-      // the scan by its own identity once the rewrite is pushed into the scan.
-      val dynamicFiltersInScan = partitionFilterPairs.collect {
-        case (orig: DynamicPruningSubquery, rewritten) if partitionKeyFilters.contains(rewritten) =>
+        if (normalizedOutput.isEmpty) {
+          normalizedFilters
+        } else {
+          DataSourceStrategy.normalizeExprs(partitionFilterPairs.map(_._2), l.output)
+        })
+      // The rewrite of a filter on a normalized column is not equal to the filter, so the filter
+      // is removed from the filters above the scan by its own identity once the rewrite prunes
+      // partitions. A partition value is constant within a partition, so the pruning applies the
+      // filter completely. A dynamic pruning filter does not broadcast its result, so only the
+      // scan can evaluate it.
+      val rewrittenFiltersInScan = partitionFilterPairs.collect {
+        case (orig, rewritten) if (orig ne rewritten) && partitionKeyFilters.contains(rewritten) =>
           orig
       }
 
@@ -278,7 +281,7 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
 
       // Predicates with both partition keys and attributes need to be evaluated after the scan.
       val afterScanFilters = filterSet -- partitionKeyFilters.filter(_.references.nonEmpty) --
-        dynamicFiltersInScan
+        rewrittenFiltersInScan
       val maxToStringFields = fsRelation.sparkSession.conf.get(SQLConf.MAX_TO_STRING_FIELDS)
       logInfo(log"Post-Scan Filters: ${MDC(POST_SCAN_FILTERS,
         afterScanFilters.simpleString(maxToStringFields))}")
@@ -362,10 +365,15 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       // This runs here because eligibility depends on the data columns the reader reads.
       val readerDataColumns = readDataColumns ++ generatedMetadataColumns
       // A scan that normalizes its values returns rows, and the storage filters need a batch read.
-      val normalizesValues = l.charVarcharReadMode.exists { mode =>
-        CharVarcharReadNormalization.fromScanOutput(mode,
-          readerDataColumns ++ partitionColumns ++ constantMetadataColumns, l.output).isDefined
-      }
+      // It normalizes only the columns that the query reads: the projection above the scan drops
+      // the others, such as a partition column that the query does not use.
+      def scanNormalization(output: Seq[Attribute]): Option[CharVarcharReadNormalization] =
+        l.charVarcharReadMode.flatMap { mode =>
+          CharVarcharReadNormalization.fromScanOutput(
+            mode, output, l.output, requiredAttributes.contains)
+        }
+      val normalizesValues = scanNormalization(
+        readerDataColumns ++ partitionColumns ++ constantMetadataColumns).isDefined
       val storageFilters = if (normalizesValues) Nil else storageFiltersFor(
         normalizedFilters, fsRelation, readDataColumns, readerDataColumns.toStructType)
       // The column the reader marks the rows it checked in, see
@@ -428,9 +436,7 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
             normalizedColumns.exists(attr =>
               fsRelation.sparkSession.sessionState.analyzer.resolver(attr.name, name))
           }),
-          normalization = l.charVarcharReadMode.flatMap { mode =>
-            CharVarcharReadNormalization.fromScanOutput(mode, outputAttributes, l.output)
-          })
+          normalization = scanNormalization(outputAttributes))
 
       // extra Project node: wrap flat metadata columns to a metadata struct
       val withMetadataProjections = metadataStructOpt.map { metadataStruct =>

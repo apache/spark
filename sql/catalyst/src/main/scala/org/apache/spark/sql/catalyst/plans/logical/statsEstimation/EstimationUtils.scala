@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.plans.logical.statsEstimation
 import scala.collection.mutable.ArrayBuffer
 import scala.math.BigDecimal.RoundingMode
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, EmptyRow, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeSet, EmptyRow, Expression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types.{DecimalType, _}
@@ -121,6 +121,28 @@ object EstimationUtils {
    * the type's default size as the lengths). The distinct count is left as is. It is too high only
    * when stored values differ just in trailing spaces, which the padding makes equal.
    */
+  /**
+   * Adjusts the statistics of the CHAR columns of a relation whose scan pads their values, as
+   * `getAliasStats` does for the padding above a relation. The padding of a scan is not an
+   * expression of the plan, so the relation applies it to its own statistics.
+   */
+  def padCharColumnStats(stats: Statistics, output: Seq[Attribute]): Statistics = {
+    val padded = output.flatMap { attr =>
+      (CharVarcharUtils.getRawType(attr.metadata), stats.attributeStats.get(attr)) match {
+        case (Some(CharType(n, _)), Some(stat)) => Some(attr -> padToCharLength(stat, n))
+        case _ => None
+      }
+    }
+    if (padded.isEmpty) {
+      stats
+    } else {
+      val paddedSet = AttributeSet(padded.map(_._1))
+      stats.copy(attributeStats = AttributeMap(
+        stats.attributeStats.toSeq.filterNot { case (attr, _) => paddedSet.contains(attr) } ++
+          padded))
+    }
+  }
+
   private def padToCharLength(stat: ColumnStat, n: Int): ColumnStat = {
     if (stat.distinctCount.contains(BigInt(0))) {
       stat

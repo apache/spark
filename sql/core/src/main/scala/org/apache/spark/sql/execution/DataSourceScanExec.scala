@@ -308,6 +308,9 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // see `FileFormat.buildReaderWithStorageFilters`. Their subqueries are materialized on the
   // driver while the RDD is built.
   def storageFilters: Seq[Expression] = Nil
+
+  // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
+  def normalization: Option[CharVarcharReadNormalization] = None
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
   def disableBucketedScan: Boolean
@@ -577,7 +580,12 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
         "DataFilters" -> seqToString(dataFilters),
         "Location" -> locationDesc) ++
       // Only when there are some, since `simpleString` would render an empty entry too.
-      Option.when(storageFilters.nonEmpty)("StorageFilters" -> seqToString(storageFilters))
+      Option.when(storageFilters.nonEmpty)("StorageFilters" -> seqToString(storageFilters)) ++
+      // Only for a scan that normalizes CHAR/VARCHAR values, which has no projection to show it.
+      normalization.map { norm =>
+        "ReadSideNormalization" ->
+          s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
+      }
 
     relation.bucketSpec.map { spec =>
       val bucketedKey = "Bucketed"
@@ -761,8 +769,7 @@ case class FileSourceScanExec(
     override val disableBucketedScan: Boolean = false,
     override val markedForSingleTaskExecution: Boolean = false,
     override val storageFilters: Seq[Expression] = Nil,
-    // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
-    val normalization: Option[CharVarcharReadNormalization] = None)
+    override val normalization: Option[CharVarcharReadNormalization] = None)
   extends FileSourceScanLike {
 
   override def normalizedAttributeIds: Set[ExprId] =
@@ -782,6 +789,7 @@ case class FileSourceScanExec(
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
       // The normalization works on rows, so a scan that normalizes returns rows.
+      // TODO: normalize the columnar batches of the scan, which also lets it offer storage filters.
       val decision = requiredWholeStageCodegenSettings && normalization.isEmpty &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
@@ -889,7 +897,8 @@ case class FileSourceScanExec(
 
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
-    if (needsUnsafeRowConversion) {
+    // The projection of the normalization returns UnsafeRows already.
+    if (needsUnsafeRowConversion && normalization.isEmpty) {
       maybeCoalesceInputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
         val toUnsafe = UnsafeProjection.create(schema)
         toUnsafe.initialize(index)

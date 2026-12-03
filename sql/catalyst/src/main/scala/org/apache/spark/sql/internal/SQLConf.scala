@@ -8861,11 +8861,15 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a file source scan normalizes the CHAR and VARCHAR values it returns, " +
-        "instead of a projection above the scan. The read-side CHAR padding or checks apply " +
-        "as they do with the projection, with one difference: the scan checks every value it " +
-        "reads, so under standard CHAR/VARCHAR semantics an overlong value fails the query " +
-        "even if a filter on another column would have discarded its row.")
+      .doc("When true, a V1 file source scan normalizes the CHAR and VARCHAR values it returns, " +
+        "instead of a projection above the scan. Other relations keep the projection. The " +
+        "read-side CHAR padding or checks apply as they do with the projection, with one " +
+        "difference: the scan checks every value it reads, so under standard CHAR/VARCHAR " +
+        "semantics an overlong value fails the query even if a filter on another column would " +
+        "have discarded its row. A scan that normalizes a column returns rows instead of " +
+        "columnar batches, and is offered no storage filters, not even for a column it does " +
+        "not normalize. The metadata-only optimization does not answer from a normalized " +
+        "partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

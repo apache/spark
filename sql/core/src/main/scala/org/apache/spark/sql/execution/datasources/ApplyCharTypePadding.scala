@@ -23,13 +23,12 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.sql.catalyst.analysis.ApplyCharTypePaddingHelper
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Expression, NamedExpression, OuterReference, SubExprUtils, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CacheTable, Command, DeleteFromTable,
-  LogicalPlan, OverwriteByExpression, Project, ReplaceData, UncacheTable, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan,
+  OverwriteByExpression, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils}
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
-import org.apache.spark.sql.execution.command.CreateDataSourceTableAsSelectCommand
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
@@ -73,58 +72,18 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     if (CharVarcharReadMode.fromConf(conf).isDefined) {
       // A DELETE that is not rewritten as a row-level operation does not read its table, so the
       // table is not padded, and the condition gets the padding instead, see padDeleteConditions.
-      // A query without commands reads its file sources through the scan, which normalizes the
-      // values it returns. A write command keeps the projection, as its write and DML rules expect
-      // relations without raw types. CACHE and UNCACHE TABLE read like a query, so that their
-      // cache entries match the scans of the queries. The source query of a V1 INSERT or CTAS
-      // reads like a query too, so that a command that reads a cached table hits the cache entry
-      // that the scan of the query created. The target of the write is not a relation of that
-      // query, so it is not padded here.
+      // Under the flag, every plan reads its file sources through the scan, which normalizes the
+      // values it returns, so that all reads of a table have the same shape and a cache entry
+      // that one of them created answers the others. The source query of a V1 CTAS or INSERT is
+      // an inner child of its command, and is padded when the command runs and analyzes it.
       val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
-      val newPlan = plan match {
-        case c: InsertIntoHadoopFsRelationCommand if flagOn && !hasWriteCommand(c.query) =>
-          padWriteQuery(c, c.query)(q => c.copy(query = q))
-        case c: InsertIntoDataSourceCommand if flagOn && !hasWriteCommand(c.query) =>
-          padWriteQuery(c, c.query)(q => c.copy(query = q))
-        case c: CreateDataSourceTableAsSelectCommand if flagOn && !hasWriteCommand(c.query) =>
-          padWriteQuery(c, c.query)(q => c.copy(query = q))
-        case _ =>
-          padRelations(plan, scanOwned = flagOn && !hasWriteCommand(plan))
-      }
+      val newPlan = padRelations(plan, scanOwned = flagOn)
       padRowLevelConditions(padDeleteConditions(
         ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol = false)))
     } else {
       ApplyCharTypePaddingHelper.paddingForStringComparison(
         plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
     }
-  }
-
-  // The source query of a write reads like a query, see the case above. The write command is
-  // rebuilt only if the query changes, and keeps its tags: DataSource tags the command with the
-  // callback that prepares the write, and a rebuilt command without it would drop the table
-  // before a write that then fails.
-  private def padWriteQuery[C <: LogicalPlan](cmd: C, query: LogicalPlan)(
-      withQuery: LogicalPlan => C): C = {
-    val newQuery = padRelations(query, scanOwned = true)
-    // The command refers to the output of the query, for example by its partition columns, and
-    // only the query is rewritten here, so the output must keep its attribute IDs.
-    assert(newQuery.output.map(_.exprId) == query.output.map(_.exprId),
-      s"Padding the source query of a write changed its output:\n$newQuery")
-    if (newQuery eq query) {
-      cmd
-    } else {
-      val newCmd = withQuery(newQuery)
-      newCmd.copyTagsFrom(cmd)
-      newCmd
-    }
-  }
-
-  // Whether the plan contains a command that writes or changes data. CACHE and UNCACHE TABLE are
-  // commands too, but they read like a query.
-  private def hasWriteCommand(plan: LogicalPlan): Boolean = plan.exists {
-    case _: CacheTable | _: UncacheTable => false
-    case _: Command => true
-    case _ => false
   }
 
   // Pads the relations of `plan`. A scan-owned file relation is read through the scan, see
