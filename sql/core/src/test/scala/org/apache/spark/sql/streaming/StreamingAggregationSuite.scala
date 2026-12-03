@@ -1340,6 +1340,31 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
   // read by the other. The operator-name check in IncrementalExecution must therefore treat the
   // switch as a supported transition rather than a changed stateful operator (which would abort the
   // query on restart). Both directions are exercised.
+  test("SPARK-61368: kll_merge_agg keeps a group with only NULL inputs across a restart") {
+    def sketchOf(k: Int, n: Int): Array[Byte] =
+      spark.sql(s"SELECT kll_sketch_agg_bigint(id, $k) FROM range($n)").head().getAs[Array[Byte]](0)
+    val inputData = MemoryStream[(Int, Option[Array[Byte]])]
+    val aggregated = withSQLConf(SQLConf.KLL_MERGE_LOWEST_K.key -> "true") {
+      inputData.toDF().toDF("g", "s")
+        .groupBy("g")
+        .agg(expr("kll_merge_agg_bigint(s)").as("m"))
+        .select($"g", expr("kll_sketch_get_n_bigint(m)").as("n"),
+          expr("CAST(regexp_extract(kll_sketch_to_string_bigint(m), 'K +: ([0-9]+)', 1) AS INT)")
+            .as("k"))
+    }
+    val checkpointDir = Utils.createTempDir().getCanonicalFile
+    // Group 1 has only NULL inputs, so its state holds the zero-byte buffer.
+    testStream(aggregated, Complete)(
+      StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+      AddData(inputData, (1, None), (2, Some(sketchOf(1000, 10)))),
+      CheckAnswer((1, 0L, 200), (2, 10L, 1000)),
+      StopStream,
+      StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+      AddData(inputData, (1, Some(sketchOf(8, 3)))),
+      CheckAnswer((1, 3L, 8), (2, 10L, 1000))
+    )
+  }
+
   test("switching between the micro-batch and streamline aggregation operators keeps state") {
     Seq(false -> true, true -> false).foreach { case (firstStreamline, secondStreamline) =>
       withTempDir { dir =>

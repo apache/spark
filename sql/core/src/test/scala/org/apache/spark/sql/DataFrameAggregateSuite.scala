@@ -4812,6 +4812,18 @@ class DataFrameAggregateSuite extends SharedSparkSession
           .agg(expr(s"kll_merge_agg_$t(s) FILTER (WHERE keep)")).head().getAs[Array[Byte]](0)
         assert(kAndN(t, filtered) == ((k, n)), (t, inputs))
       }
+      // Conf off: the k of the first input read. One partition and one shuffle partition
+      // keep the read order.
+      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+        val rows = None +: (sketches ++ sketches)
+        val distinct = spark.sparkContext.parallelize(rows, 1).toDF("s")
+          .agg(expr(s"kll_merge_agg_$t(DISTINCT s)")).head().getAs[Array[Byte]](0)
+        assert(kAndN(t, distinct) == ((inputs.head._1, n)), (t, inputs))
+        val keep = Seq.fill(3)((false, Some(sketch(t, 8, c)))) ++ sketches.map((true, _))
+        val filtered = spark.sparkContext.parallelize(keep, 1).toDF("keep", "s")
+          .agg(expr(s"kll_merge_agg_$t(s) FILTER (WHERE keep)")).head().getAs[Array[Byte]](0)
+        assert(kAndN(t, filtered) == ((inputs.head._1, n)), (t, inputs))
+      }
     }
   }
 
@@ -4830,13 +4842,14 @@ class DataFrameAggregateSuite extends SharedSparkSession
     for (t <- types) {
       val sketchOf = kinds.flatMap(_._1).distinct.map { case (k, n) => (k, n) -> sketch(t, k, n) }
         .toMap
-      val rows = for (g <- 0 until groups; in <- kinds(g % kinds.size)._1) yield (g, sketchOf(in))
+      val inputs = for (g <- 0 until groups; in <- kinds(g % kinds.size)._1) yield (g, in)
       val expected = (0 until groups).map(g => g -> kinds(g % kinds.size)._2).toMap
       for (objectHash <- Seq(true, false); threshold <- Seq(1, 128); numPartitions <- Seq(1, 4)) {
         withSQLConf(confKey -> "true", SQLConf.USE_OBJECT_HASH_AGG.key -> objectHash.toString,
             SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> threshold.toString) {
-          val shuffled = new Random(threshold).shuffle(rows)
-          val df = spark.sparkContext.parallelize(shuffled, numPartitions).toDF("g", "s")
+          val shuffled = new Random(threshold).shuffle(inputs)
+          val rows = shuffled.map { case (g, in) => (g, sketchOf(in)) }
+          val df = spark.sparkContext.parallelize(rows, numPartitions).toDF("g", "s")
             .groupBy("g").agg(expr(s"kll_merge_agg_$t(s)").as("m"))
           val ks = df.collect().map(r => r.getInt(0) -> state(t, r.getAs[Array[Byte]](1))._1).toMap
           assert(ks == expected, (t, objectHash, threshold, numPartitions))
@@ -4844,6 +4857,19 @@ class DataFrameAggregateSuite extends SharedSparkSession
           assert(if (objectHash) plan.isInstanceOf[ObjectHashAggregateExec]
             else plan.isInstanceOf[SortAggregateExec], plan)
         }
+      }
+      // Conf off: the sort fallback does not keep the row order. Without the fallback, one
+      // partition reads the rows in order, so each group keeps the k of its first input.
+      withSQLConf(confKey -> "false", SQLConf.USE_OBJECT_HASH_AGG.key -> "true",
+          SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
+        val shuffled = new Random(1).shuffle(inputs)
+        val firstK = shuffled.groupBy(_._1).map { case (g, rs) => g -> rs.head._2._1 }
+        val rows = shuffled.map { case (g, in) => (g, sketchOf(in)) }
+        val df = spark.sparkContext.parallelize(rows, 1).toDF("g", "s")
+          .groupBy("g").agg(expr(s"kll_merge_agg_$t(s)").as("m"))
+        val ks = df.collect().map(r => r.getInt(0) -> state(t, r.getAs[Array[Byte]](1))._1).toMap
+        assert(ks == firstK, t)
+        assert(stripAQEPlan(df.queryExecution.executedPlan).isInstanceOf[ObjectHashAggregateExec])
       }
     }
   }
@@ -5048,12 +5074,15 @@ class DataFrameAggregateSuite extends SharedSparkSession
   test("SPARK-61368: kll_merge_agg k in a multi-stage DISTINCT plan with NULL partitions") {
     import KllMergeAggKRule._
     // Group 1: k 1000 data and NULLs. Group 2: an empty k 400 sketch and NULLs. Group 3: NULLs.
-    val expected = Map(1 -> ((1000, 10L)), 2 -> ((400, 0L)), 3 -> ((200, 0L)))
+    // Group 4: a k 1000 and a k 8 sketch, so the first input and the smallest k differ.
+    val expected = Map(1 -> ((1000, 10L)), 2 -> ((400, 0L)), 3 -> ((200, 0L)), 4 -> ((8, 13L)))
+    def rowsOf(t: String): Seq[(Int, Option[Array[Byte]])] = Seq(
+      1 -> Some(sketch(t, 1000, 10)), 1 -> None, 1 -> None,
+      2 -> Some(sketch(t, 400, 0)), 2 -> None,
+      3 -> None, 3 -> None,
+      4 -> Some(sketch(t, 1000, 10)), 4 -> Some(sketch(t, 8, 3)))
     for (t <- types; seed <- 0 until 3) {
-      val rows: Seq[(Int, Option[Array[Byte]])] = Seq(
-        1 -> Some(sketch(t, 1000, 10)), 1 -> None, 1 -> None,
-        2 -> Some(sketch(t, 400, 0)), 2 -> None,
-        3 -> None, 3 -> None)
+      val rows = rowsOf(t)
       withSQLConf(confKey -> "true") {
         // DISTINCT makes the plan multi-stage, so both merges go through partial merges.
         val df = spark.sparkContext.parallelize(new Random(seed).shuffle(rows), rows.size + seed)
@@ -5066,6 +5095,37 @@ class DataFrameAggregateSuite extends SharedSparkSession
         assert(ks == expected.map { case (g, k) => g -> (k, k) }, (t, seed))
         val plan = stripAQEPlan(df.queryExecution.executedPlan)
         assert(collect(plan) { case a: BaseAggregateExec => a }.size >= 3, plan)
+      }
+    }
+    // Conf off: each group keeps the k of its first non-NULL row. One partition and one shuffle
+    // partition keep the row order.
+    val expectedOff = expected.updated(4, (1000, 13L))
+    for (t <- types) {
+      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+        val df = spark.sparkContext.parallelize(rowsOf(t), 1).toDF("g", "s").groupBy("g")
+          .agg(expr(s"kll_merge_agg_$t(s)").as("m"),
+            expr(s"kll_merge_agg_$t(DISTINCT s)").as("d"))
+        val ks = df.collect().map { r =>
+          r.getInt(0) -> (kAndN(t, r.getAs[Array[Byte]](1)), kAndN(t, r.getAs[Array[Byte]](2)))
+        }.toMap
+        assert(ks == expectedOff.map { case (g, k) => g -> (k, k) }, t)
+      }
+    }
+  }
+
+  test("SPARK-61368: kll_merge_agg k rule through Dataset.observe over several partitions") {
+    import KllMergeAggKRule._
+    for (t <- types) {
+      // Partitions with a k 1000 sketch, only NULLs, an empty k 400 sketch, and a k 8 sketch.
+      val rows = Seq(Some(sketch(t, 1000, 10)), None, Some(sketch(t, 400, 0)), None,
+        Some(sketch(t, 8, 3)))
+      withSQLConf(confKey -> "true") {
+        val observation = Observation("kll")
+        spark.sparkContext.parallelize(rows, rows.size).toDF("s")
+          .observe(observation, expr(s"kll_merge_agg_$t(s)").as("m"))
+          .collect()
+        val merged = observation.get.apply("m").asInstanceOf[Array[Byte]]
+        assert(kAndN(t, merged) == ((8, 13L)), t)
       }
     }
   }
