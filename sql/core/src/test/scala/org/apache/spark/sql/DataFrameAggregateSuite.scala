@@ -5118,16 +5118,21 @@ class DataFrameAggregateSuite extends SharedSparkSession
   test("SPARK-61368: kll_merge_agg k rule through Dataset.observe over several partitions") {
     import KllMergeAggKRule._
     for (t <- types) {
-      // Partitions with a k 1000 sketch, only NULLs, an empty k 400 sketch, and a k 8 sketch.
-      val rows = Seq(Some(sketch(t, 1000, 10)), None, Some(sketch(t, 400, 0)), None,
-        Some(sketch(t, 8, 3)))
+      // An empty k 8 partition does not count, so the k 400 sketch sets k.
+      val mixed = Seq(Some(sketch(t, 1000, 10)), None, Some(sketch(t, 8, 0)), None,
+        Some(sketch(t, 400, 3)))
+      // Only NULL partitions and an empty k 400 sketch: the empty k 400 sets k.
+      val empties = Seq(None, Some(sketch(t, 400, 0)), None)
       withSQLConf(confKey -> "true") {
-        val observation = Observation("kll")
-        spark.sparkContext.parallelize(rows, rows.size).toDF("s")
-          .observe(observation, expr(s"kll_merge_agg_$t(s)").as("m"))
-          .collect()
-        val merged = observation.get.apply("m").asInstanceOf[Array[Byte]]
-        assert(kAndN(t, merged) == ((8, 13L)), t)
+        for ((name, rows, expected) <- Seq(("mixed", mixed, (400, 13L)),
+            ("empties", empties, (400, 0L)))) {
+          val observation = Observation(name)
+          spark.sparkContext.parallelize(rows, rows.size).toDF("s")
+            .observe(observation, expr(s"kll_merge_agg_$t(s)").as("m"))
+            .collect()
+          val merged = observation.get.apply("m").asInstanceOf[Array[Byte]]
+          assert(kAndN(t, merged) == expected, (t, name))
+        }
       }
     }
   }
