@@ -710,18 +710,16 @@ object UnsupportedOperationChecker extends Logging {
 
     // Check if the nullable side has a watermark, and there's a range condition which
     // implies a state value watermark on the first side.
+    // Only whether a cutoff exists matters here. The rules for new checkpoints give one for every
+    // condition the earlier rules give one for, and also through unix_seconds, unix_millis and
+    // unix_micros. This check runs before the confs of a checkpoint are restored.
+    def hasCutoff(stateSide: LogicalPlan, otherSide: LogicalPlan): Boolean =
+      StreamingJoinHelper.getStateValueWatermark(stateSide.outputSet, otherSide.outputSet,
+        join.condition, Some(1000000), inexactTermsAsExact = false).isDefined
     val hasValidWatermarkRange = join.joinType match {
-      case LeftOuter | LeftSemi => StreamingJoinHelper.getStateValueWatermark(
-        join.left.outputSet, join.right.outputSet, join.condition, Some(1000000)).isDefined
-      case RightOuter => StreamingJoinHelper.getStateValueWatermark(
-        join.right.outputSet, join.left.outputSet, join.condition, Some(1000000)).isDefined
-      case FullOuter =>
-        Seq((join.left.outputSet, join.right.outputSet),
-          (join.right.outputSet, join.left.outputSet)).exists {
-          case (attributesToFindStateWatermarkFor, attributesWithEventWatermark) =>
-            StreamingJoinHelper.getStateValueWatermark(attributesToFindStateWatermarkFor,
-              attributesWithEventWatermark, join.condition, Some(1000000)).isDefined
-        }
+      case LeftOuter | LeftSemi => hasCutoff(join.left, join.right)
+      case RightOuter => hasCutoff(join.right, join.left)
+      case FullOuter => hasCutoff(join.left, join.right) || hasCutoff(join.right, join.left)
       case _ =>
         throwError(
           s"Join type ${join.joinType} is not supported with streaming DataFrame/Dataset")(join)

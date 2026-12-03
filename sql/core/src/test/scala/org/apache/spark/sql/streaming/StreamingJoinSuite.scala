@@ -3203,13 +3203,16 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   // America/Los_Angeles has daylight saving time, so a day there can be 23 or 25 hours, and UTC
   // has a fixed offset, so a day there is 24 hours, as the solver counts it.
+  // The right rows are evicted in the batch that stores them only under the cutoffs of
+  // checkpoints written before SPARK-61381, which count a whole day as 24 hours.
   for ((zone, exact) <- Seq("America/Los_Angeles" -> false, "UTC" -> true);
       (condition, index) <- wholeDayBounds.zipWithIndex) {
     val action = if (exact) "skips" else "stores"
     test(s"left semi join $action evicted right rows under whole days in $zone, " +
         s"bound ${index + 1}") {
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone,
+          SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") {
         val (leftInput, rightInput, joined) = leftSemiJoin(condition)
         val day = 86400
         testStream(joined)(

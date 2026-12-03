@@ -169,7 +169,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
-      allowMultipleEventTimeColumns: Boolean): (Option[Long], Option[Long]) = {
+      allowMultipleEventTimeColumns: Boolean,
+      inexactTermsAsExact: Boolean): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -196,7 +197,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
-          eventTimeWatermarkForEviction)
+          eventTimeWatermarkForEviction,
+          inexactTermsAsExact)
       } else {
         None
       }
@@ -217,7 +219,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
-      useFirstEventTimeColumn: Boolean): JoinStateWatermarkPredicates = {
+      useFirstEventTimeColumn: Boolean,
+      inexactTermsAsExact: Boolean): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -270,7 +273,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
-          eventTimeWatermarkForEviction)
+          eventTimeWatermarkForEviction,
+          inexactTermsAsExact)
         // A row can pass late-input filtering but already be eligible for eviction in this batch.
         // When the previous join-derived state cutoff is ahead of the late-input watermark, a new
         // row can fall at or below that cutoff. V4 must scan from the beginning to find such rows.
@@ -279,7 +283,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
             attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
             condition,
-            eventTimeWatermarkForLateEvents).filter(_ <= lateWatermark)
+            eventTimeWatermarkForLateEvents,
+            inexactTermsAsExact).filter(_ <= lateWatermark)
         }
         val inputAttributeWithWatermark = oneSideInputAttributes.find(_.metadata.contains(delayKey))
         val expr = watermarkExpression(inputAttributeWithWatermark, stateValueWatermark)
@@ -373,8 +378,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             isExactShiftOf(c.left, left) && isExactShiftOf(c.right, right)
         case _ => false
       }.flatMap { conjunct =>
+        // These conjuncts have no term that the solver counts inexactly.
         StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(right)),
-          AttributeSet(Seq(left)), Some(conjunct), Some(watermark))
+          AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true)
       }.maxOption
       expr <- watermarkExpression(Some(right), Some(cutoff))
     } yield expr
