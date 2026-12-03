@@ -396,6 +396,8 @@ private case class PostgresDialect()
 
   override def supportsJoin: Boolean = true
 
+  override def getJoinValidationQuery(query: String): String = s"SELECT * FROM $query LIMIT 0"
+
   override def compileTableSample(sample: TableSampleInfo): Option[String] = {
     if (sample.withReplacement) return None
     Some(s"TABLESAMPLE ${sample.sampleMethod.toString.toUpperCase(Locale.ROOT)}" +

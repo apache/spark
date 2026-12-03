@@ -359,6 +359,8 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
   override def supportsLimit: Boolean = true
 
   override def supportsJoin: Boolean = true
+
+  override def getJoinValidationQuery(query: String): String = s"SELECT TOP (0) * FROM $query"
 }
 
 private object MsSqlServerDialect {

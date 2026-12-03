@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.datasources.v2.jdbc
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{JOIN_CONDITION, JOIN_TYPE, SCHEMA}
+import org.apache.spark.internal.LogKeys.{JOIN_CONDITION, JOIN_TYPE, SCHEMA, SQL_TEXT}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.V2ExpressionUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -282,8 +282,22 @@ case class JDBCScanBuilder(
 
     val newJdbcOptionsMap = jdbcOptions.parameters.originalMap +
       (JDBCOptions.JDBC_QUERY_STRING -> joinQuery) - JDBCOptions.JDBC_TABLE_NAME
+    val newJdbcOptions = new JDBCOptions(newJdbcOptionsMap)
 
-    jdbcOptions = new JDBCOptions(newJdbcOptionsMap)
+    if (session.sessionState.conf.dataSourceV2JoinPushdownValidation) {
+      val validationQuery =
+        newJdbcOptions.prepareQuery + dialect.getJoinValidationQuery(newJdbcOptions.tableOrQuery)
+      try {
+        JDBCRDD.getQueryOutputSchema(validationQuery, newJdbcOptions, dialect)
+      } catch {
+        case NonFatal(e) =>
+          logWarning(log"Remote database rejected the pushed-down join; running it in Spark. " +
+            log"Join query: ${MDC(SQL_TEXT, validationQuery)}", e)
+          return false
+      }
+    }
+
+    jdbcOptions = newJdbcOptions
     finalSchema = requiredSchema
     logInfo(log"Updated JDBC schema due to join pushdown. " +
       log"New schema: ${MDC(SCHEMA, finalSchema.toDDL)}")

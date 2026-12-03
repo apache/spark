@@ -378,6 +378,9 @@ private case class OracleDialect() extends JdbcDialect with SQLConfHelper with N
 
   override def supportsJoin: Boolean = true
 
+  override def getJoinValidationQuery(query: String): String =
+    s"SELECT * FROM $query WHERE rownum <= 0"
+
   override def classifyException(
       e: Throwable,
       condition: String,

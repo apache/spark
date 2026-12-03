@@ -2973,6 +2973,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(Utils.isTesting)
 
+  val DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION =
+    buildConf("spark.sql.optimizer.datasourceV2JoinPushdown.validation.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .version("4.5.0")
+      .doc("When true, Spark runs each pushed-down JDBC join as a zero-row query first and " +
+        "runs the join in Spark if the remote database rejects it.")
+      .booleanConf
+      .createWithDefault(true)
+
   // This is used to set the default data source
   val DEFAULT_DATA_SOURCE_NAME = buildConf("spark.sql.sources.default")
     .doc("The default data source to use in input/output.")
@@ -10442,6 +10452,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 
   def dataSourceV2JoinPushdown: Boolean = getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN)
+
+  def dataSourceV2JoinPushdownValidation: Boolean =
+    getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION)
 
   def dynamicPartitionPruningEnabled: Boolean = getConf(DYNAMIC_PARTITION_PRUNING_ENABLED)
 
