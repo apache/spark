@@ -532,6 +532,11 @@ class FunctionResolution(
       case agg: AggregateFunction =>
         // Note: PythonUDAF does not support these advanced clauses.
         if (agg.isInstanceOf[PythonUDAF]) checkUnsupportedAggregateClause(agg, unresolvedFunc)
+        // `ResolveMetricView` replaces `measure()` with the measure's own aggregate expression,
+        // which would silently drop DISTINCT and FILTER, so reject them.
+        if (agg.isInstanceOf[Measure]) {
+          checkUnsupportedAggregateClause(agg, unresolvedFunc)
+        }
         // After parse, the functions not set the ordering within group yet.
         val newAgg = agg match {
           case owg: SupportsOrderingWithinGroup
