@@ -935,7 +935,7 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
           "/stages/stage/?id=0&attempt=0&expandDagViz=true"))(_.mkString)
         assert(stage0.contains("""digraph G {
                                  |  id=&quot;graph_0&quot;;
-                                 |  subgraph graph_stage_0 {
+                                 |  subgraph &quot;graph_stage_0&quot; {
                                  |    id=&quot;graph_stage_0&quot;;
                                  |    isCluster=&quot;true&quot;;
                                  |    label=&quot;Stage 0&quot;;""".stripMargin))
@@ -956,7 +956,7 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
           "/stages/stage/?id=1&attempt=0&expandDagViz=true"))(_.mkString)
         assert(stage1.contains("""digraph G {
                                  |  id=&quot;graph_1&quot;;
-                                 |  subgraph graph_stage_1 {
+                                 |  subgraph &quot;graph_stage_1&quot; {
                                  |    id=&quot;graph_stage_1&quot;;
                                  |    isCluster=&quot;true&quot;;
                                  |    label=&quot;Stage 1&quot;;""".stripMargin))
@@ -975,7 +975,7 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
           "/stages/stage/?id=2&attempt=0&expandDagViz=true"))(_.mkString)
         assert(stage2.contains("""digraph G {
                                  |  id=&quot;graph_2&quot;;
-                                 |  subgraph graph_stage_2 {
+                                 |  subgraph &quot;graph_stage_2&quot; {
                                  |    id=&quot;graph_stage_2&quot;;
                                  |    isCluster=&quot;true&quot;;
                                  |    label=&quot;Stage 2&quot;;""".stripMargin))

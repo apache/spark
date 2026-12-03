@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.classic
 
-import java.io.{ByteArrayOutputStream, CharArrayWriter, DataOutputStream}
+import java.io.{CharArrayWriter, DataOutputStream}
 import java.util
 
 import scala.collection.mutable.{ArrayBuffer, HashSet}
@@ -33,8 +33,6 @@ import org.apache.spark.annotation.{DeveloperApi, Stable, Unstable}
 import org.apache.spark.api.java.JavaRDD
 import org.apache.spark.api.java.function._
 import org.apache.spark.api.python.{PythonRDD, SerDeUtil}
-import org.apache.spark.api.r.RRDD
-import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.sql.{AnalysisException, Column, Encoder, Encoders, Observation, Row, SQLContext, TableArg, TypedColumn}
@@ -843,12 +841,47 @@ class Dataset[T] private[sql](
       tolerance: Column,
       allowExactMatches: Boolean,
       direction: String): DataFrame = {
-    val joinConditions = usingColumns.map { name =>
-      this(name) === other(name)
+    // A join with a streaming input keeps the key column of both sides, so the state of an
+    // existing query keeps its schema when it restarts from its checkpoint. This check sees only
+    // the inputs of this join. A batch join that a streaming query reads later, such as the
+    // static side of a stream-static join, gets one column per name here. When the query
+    // restarts from a checkpoint of an earlier version, it gives that join both key columns
+    // back where a deduplication of the query keeps them in its state, but only up to the first
+    // step with its own column list, such as select, withColumn, drop or a regular join on
+    // column names. A stream-stream join above it can still store one key column, and no join
+    // gets them back when any such join in the query is under a union, INTERSECT, EXCEPT or CTE.
+    if (isStreaming || other.isStreaming || sparkSession.sessionState.conf.getConf(
+        SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS)) {
+      val joinConditions = usingColumns.map { name =>
+        this(name) === other(name)
+      }
+      val joinCondition = joinConditions.reduceOption(_ && _).orNull
+      joinAsOf(other, leftAsOf, rightAsOf, joinCondition, joinType,
+        tolerance, allowExactMatches, direction)
+    } else {
+      // An empty list means a join with no equality condition.
+      joinAsOfInternal(other, leftAsOf, rightAsOf, null,
+        if (usingColumns.isEmpty) None else Some(usingColumns), joinType,
+        tolerance, allowExactMatches, direction)
     }
-    val joinCondition = joinConditions.reduceOption(_ && _).orNull
-    joinAsOf(other, leftAsOf, rightAsOf, joinCondition, joinType,
-      tolerance, allowExactMatches, direction)
+  }
+
+  // Moves each column of a key from its Dataset's plan onto the same column of its join input.
+  // In a self join, the right input gets new attributes, also for metadata columns.
+  private def moveToJoinInput(
+      key: Expression,
+      plan: LogicalPlan,
+      joinInput: LogicalPlan): Expression = {
+    val metadataOutput = plan.metadataOutput
+    key.transformUp {
+      case a: AttributeReference if plan.outputSet.contains(a) =>
+        val index = plan.output.indexWhere(_.exprId == a.exprId)
+        joinInput.output(index)
+      case a: AttributeReference if metadataOutput.exists(_.exprId == a.exprId) =>
+        // Only when the names match, so a different column list never gives a wrong column.
+        val index = metadataOutput.indexWhere(_.exprId == a.exprId)
+        joinInput.metadataOutput.lift(index).filter(_.name == a.name).getOrElse(a)
+    }
   }
 
   // TODO(SPARK-22947): Fix the DataFrame API.
@@ -861,19 +894,26 @@ class Dataset[T] private[sql](
       tolerance: Column,
       allowExactMatches: Boolean,
       direction: String): DataFrame = {
+    joinAsOfInternal(other, leftAsOf, rightAsOf, joinExprs, None, joinType,
+      tolerance, allowExactMatches, direction)
+  }
+
+  // A join on using columns has no condition. The analyzer builds its condition and output.
+  private def joinAsOfInternal(
+      other: Dataset[_],
+      leftAsOf: Column,
+      rightAsOf: Column,
+      joinExprs: Column,
+      usingColumns: Option[Seq[String]],
+      joinType: String,
+      tolerance: Column,
+      allowExactMatches: Boolean,
+      direction: String): DataFrame = {
 
     def createAsOfJoinPlan(joinPlan: Join): AsOfJoin = {
-      val leftAsOfExpr = leftAsOf.expr.transformUp {
-        case a: AttributeReference if logicalPlan.outputSet.contains(a) =>
-          val index = logicalPlan.output.indexWhere(_.exprId == a.exprId)
-          joinPlan.left.output(index)
-      }
-      val rightAsOfExpr = rightAsOf.expr.transformUp {
-        case a: AttributeReference if other.logicalPlan.outputSet.contains(a) =>
-          val index = other.logicalPlan.output.indexWhere(_.exprId == a.exprId)
-          joinPlan.right.output(index)
-      }
-      AsOfJoin(
+      val leftAsOfExpr = moveToJoinInput(leftAsOf.expr, logicalPlan, joinPlan.left)
+      val rightAsOfExpr = moveToJoinInput(rightAsOf.expr, other.logicalPlan, joinPlan.right)
+      val asOfJoin = AsOfJoin(
         joinPlan.left, joinPlan.right,
         leftAsOfExpr, rightAsOfExpr,
         joinPlan.condition,
@@ -881,7 +921,8 @@ class Dataset[T] private[sql](
         Option(tolerance).map(_.expr),
         allowExactMatches,
         AsOfJoinDirection(direction)
-      )
+      ).copy(usingColumns = usingColumns, fromDataFrameUsingColumns = usingColumns.isDefined)
+      OptionalReferences.withResolvedNullReferenceOf(asOfJoin, joinPlan)
     }
 
     resolveSelfJoinCondition(other, Option(joinExprs), joinType) match {
@@ -1258,22 +1299,28 @@ class Dataset[T] private[sql](
 
   private def flattenUnion(u: Union, isUnionDistinct: Boolean): Union = {
     var changed = false
+    // The nodes that the flattening removes.
+    val removed = ArrayBuffer.empty[LogicalPlan]
     // We only need to look at the direct children of Union, as the nested adjacent Unions should
     // have been combined already by previous `Dataset#union` transformations.
     val newChildren = u.children.flatMap {
-      case Distinct(Union(children, byName, allowMissingCol))
+      case distinct @ Distinct(child @ Union(children, byName, allowMissingCol))
           if isUnionDistinct && byName == u.byName && allowMissingCol == u.allowMissingCol =>
         changed = true
+        removed ++= Seq(distinct, child)
         children
       // Only handle distinct-like 'Deduplicate', where the keys == output
-      case Deduplicate(keys: Seq[Attribute], child @ Union(children, byName, allowMissingCol), _)
+      case deduplicate @ Deduplicate(
+            keys: Seq[Attribute], child @ Union(children, byName, allowMissingCol), _)
           if AttributeSet(keys) == child.outputSet && isUnionDistinct && byName == u.byName &&
             allowMissingCol == u.allowMissingCol =>
         changed = true
+        removed ++= Seq(deduplicate, child)
         children
-      case Union(children, byName, allowMissingCol)
+      case child @ Union(children, byName, allowMissingCol)
           if !isUnionDistinct && byName == u.byName && allowMissingCol == u.allowMissingCol =>
         changed = true
+        removed += child
         children
       case other =>
         Seq(other)
@@ -1281,7 +1328,9 @@ class Dataset[T] private[sql](
     if (changed) {
       val newUnion = Union(newChildren)
       newUnion.copyTagsFrom(u)
-      newUnion
+      // A removed node can be the analyzed plan of a Dataset whose analysis resolved an optional
+      // reference to NULL.
+      OptionalReferences.withResolvedNullReferenceOf(newUnion, removed.toSeq: _*)
     } else {
       u
     }
@@ -1555,25 +1604,6 @@ class Dataset[T] private[sql](
   }
 
   /**
-   * Returns a new `DataFrame` that contains the result of applying a serialized R function
-   * `func` to each partition.
-   */
-  private[sql] def mapPartitionsInR(
-      func: Array[Byte],
-      packageNames: Array[Byte],
-      broadcastVars: Array[Broadcast[Object]],
-      schema: StructType): DataFrame = {
-    val rowEncoder: ExpressionEncoder[Row] = if (isUnTyped) {
-      exprEnc.asInstanceOf[ExpressionEncoder[Row]]
-    } else {
-      ExpressionEncoder(schema)
-    }
-    Dataset.ofRows(
-      sparkSession,
-      MapPartitionsInR(func, packageNames, broadcastVars, schema, rowEncoder, logicalPlan))
-  }
-
-  /**
    * Applies a Scalar iterator Pandas UDF to each partition. The user-defined function
    * defines a transformation: `iter(pandas.DataFrame)` -> `iter(pandas.DataFrame)`.
    * Each partition is each iterator consisting of DataFrames as batches.
@@ -1844,7 +1874,9 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def inputFiles: Array[String] = {
-    val files: Seq[String] = queryExecution.optimizedPlan.collect {
+    // A sealed forced CTE keeps its body in `CTEReuseRelation.sharedSubplan`, which is not a
+    // child, so descend into it explicitly.
+    def collectFiles(plan: LogicalPlan): Seq[String] = plan.collect {
       case LogicalRelationWithTable(fsBasedRelation: FileRelation, _) =>
         fsBasedRelation.inputFiles
       case fr: FileRelation =>
@@ -1853,8 +1885,10 @@ class Dataset[T] private[sql](
         r.tableMeta.storage.locationUri.map(_.toString).toArray
       case ExtractV2ScanInfo(ExtractV2Table(table: FileTable), _, _) =>
         table.fileIndex.inputFiles
+      case r: CTEReuseRelation =>
+        collectFiles(r.sharedSubplan).toArray
     }.flatten
-    files.toSet.toArray
+    collectFiles(queryExecution.optimizedPlan).toSet.toArray
   }
 
   /** @inheritdoc */
@@ -2235,63 +2269,6 @@ class Dataset[T] private[sql](
     val iter: Iterator[Array[Byte]] = new SerDeUtil.AutoBatchedPickler(
       rows.iterator.map(toJava))
     PythonRDD.serveIterator(iter, "serve-GetRows")
-  }
-
-  /**
-   * Collect a Dataset as Arrow batches and serve stream to SparkR. It sends
-   * arrow batches in an ordered manner with buffering. This is inevitable
-   * due to missing R API that reads batches from socket directly. See ARROW-4512.
-   * Eventually, this code should be deduplicated by `collectAsArrowToPython`.
-   */
-  private[sql] def collectAsArrowToR(): Array[Any] = {
-    val timeZoneId = sparkSession.sessionState.conf.sessionLocalTimeZone
-
-    RRDD.serveToStream("serve-Arrow") { outputStream =>
-      withAction("collectAsArrowToR", queryExecution) { plan =>
-        val buffer = new ByteArrayOutputStream()
-        val out = new DataOutputStream(outputStream)
-        val batchWriter =
-          new ArrowBatchStreamWriter(
-            schema, buffer, timeZoneId, errorOnDuplicatedFieldNames = true, largeVarTypes = false)
-        val arrowBatchRdd = toArrowBatchRdd(plan)
-        val numPartitions = arrowBatchRdd.partitions.length
-
-        // Store collection results for worst case of 1 to N-1 partitions
-        val results = new Array[Array[Array[Byte]]](Math.max(0, numPartitions - 1))
-        var lastIndex = -1  // index of last partition written
-
-        // Handler to eagerly write partitions to Python in order
-        def handlePartitionBatches(index: Int, arrowBatches: Array[Array[Byte]]): Unit = {
-          // If result is from next partition in order
-          if (index - 1 == lastIndex) {
-            batchWriter.writeBatches(arrowBatches.iterator)
-            lastIndex += 1
-            // Write stored partitions that come next in order
-            while (lastIndex < results.length && results(lastIndex) != null) {
-              batchWriter.writeBatches(results(lastIndex).iterator)
-              results(lastIndex) = null
-              lastIndex += 1
-            }
-            // After last batch, end the stream
-            if (lastIndex == results.length) {
-              batchWriter.end()
-              val batches = buffer.toByteArray
-              out.writeInt(batches.length)
-              out.write(batches)
-            }
-          } else {
-            // Store partitions received out of order
-            results(index - 1) = arrowBatches
-          }
-        }
-
-        sparkSession.sparkContext.runJob(
-          arrowBatchRdd,
-          (ctx: TaskContext, it: Iterator[Array[Byte]]) => it.toArray,
-          0 until numPartitions,
-          handlePartitionBatches)
-      }
-    }
   }
 
   /**
