@@ -3730,7 +3730,7 @@ object SQLConf {
         "'spark.sql.files.ignoreCorruptFiles' or the data source option 'ignoreCorruptFiles' " +
         "also skips the rest of a file whose read raises a SparkUpgradeException. When false, " +
         "the upgrade error is raised, since it is not file corruption.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
