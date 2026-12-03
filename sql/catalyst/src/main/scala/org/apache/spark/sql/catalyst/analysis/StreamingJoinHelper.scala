@@ -60,13 +60,22 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                           and restored checkpoints keep it: switching a restored input to no
  *                           eviction would change a running query from bounded state to state
  *                           that grows without limit.
+ * @param anySignCutoffs every range conjunct gives a cutoff, whatever the sign of the other
+ *                       input's watermark in it, see
+ *                       `spark.sql.streaming.join.legacy.anySignCutoffs`. Otherwise, outside the
+ *                       legacy mode, only the conjuncts of [[CutoffConjuncts.RisingOnly]] do.
  */
 case class JoinEvictionRules(
     legacyMode: Boolean,
     evictByBoundedColumn: Boolean,
     inexactTermsAsExact: Boolean,
     seesThroughUnixTimeFunctions: Boolean,
-    wholeInputFallback: Boolean)
+    wholeInputFallback: Boolean,
+    anySignCutoffs: Boolean) {
+  /** The conjuncts that give the cutoffs by which the join evicts its state. */
+  def cutoffConjuncts: CutoffConjuncts =
+    if (anySignCutoffs || legacyMode) CutoffConjuncts.AnySign else CutoffConjuncts.RisingOnly
+}
 
 object JoinEvictionRules {
   /**
@@ -75,7 +84,7 @@ object JoinEvictionRules {
    */
   val legacy: JoinEvictionRules = JoinEvictionRules(legacyMode = true,
     evictByBoundedColumn = false, inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
-    wholeInputFallback = true)
+    wholeInputFallback = true, anySignCutoffs = true)
 
   /**
    * The rules of a join, from the confs that the checkpoint restores.
@@ -98,8 +107,40 @@ object JoinEvictionRules {
         conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
       seesThroughUnixTimeFunctions =
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS),
-      wholeInputFallback = legacyMode || restoredEviction)
+      wholeInputFallback = legacyMode || restoredEviction,
+      anySignCutoffs = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS))
   }
+}
+
+/**
+ * Which range conjuncts of a stream-stream join give a state cutoff. After canonicalization, a
+ * conjunct that bounds `stateTime` reads `terms < stateTime`, where the terms can hold the other
+ * input's watermarked column, `otherTime`, which the solver replaces by its watermark.
+ */
+sealed trait CutoffConjuncts
+
+object CutoffConjuncts {
+  /**
+   * Only conjuncts in which every term of `otherTime` has a positive sign, as in
+   * `otherTime + c < stateTime`. Their cutoff rises with the watermark, and no later row of the
+   * other input matches a row at or below it.
+   */
+  case object RisingOnly extends CutoffConjuncts
+
+  /**
+   * Also conjuncts without `otherTime`, such as `CAST(stateTime AS LONG) > 10`. Their cutoff never
+   * rises, so it cannot evict state, but every row that the input emits through a match is above
+   * it. It bounds the join's output watermark for an input that no rising cutoff bounds.
+   */
+  case object RisingOrConstant extends CutoffConjuncts
+
+  /**
+   * Every conjunct, also one in which `otherTime` has a negative sign, as in
+   * `CAST(stateTime AS LONG) + CAST(otherTime AS LONG) > 100`, as in Spark 4.4 and earlier. Its
+   * cutoff falls as the watermark rises, and later rows of the other input can match rows below
+   * it.
+   */
+  case object AnySign extends CutoffConjuncts
 }
 
 /** How a stream-stream join evicts the state of one input, see [[StreamingJoinHelper]]. */
@@ -178,7 +219,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         // window gives no offset through them.
         def solve(watermark: Long): Option[Long] = getStateValueWatermark(
           AttributeSet(Seq(bounded)), AttributeSet(Seq(probing)), Some(comparison), Some(watermark),
-          inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false)
+          inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
+          cutoffConjuncts = CutoffConjuncts.RisingOnly)
         for {
           atZero <- solve(0L)
           atShift <- solve(rangeScanOffsetCheckMs)
@@ -289,6 +331,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * @param seesThroughUnixTimeFunctions  whether to derive cutoffs through the unix time
    *                                      functions of [[timestampToNumber]], which give none
    *                                      before SPARK-62662
+   * @param cutoffConjuncts               which conjuncts give a cutoff
    * @return state value watermark in milliseconds, is possible.
    */
   def getStateValueWatermark(
@@ -297,19 +340,20 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       joinCondition: Option[Expression],
       eventWatermark: Option[Long],
       inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
+      seesThroughUnixTimeFunctions: Boolean,
+      cutoffConjuncts: CutoffConjuncts): Option[Long] = {
 
     // If condition or event time watermark is not provided, then cannot calculate state watermark
-    if (joinCondition.isEmpty || eventWatermark.isEmpty) return Nil
+    if (joinCondition.isEmpty || eventWatermark.isEmpty) return None
 
     // If there is not watermark attribute, then cannot define state watermark
-    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return Nil
+    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return None
 
     def getStateWatermarkSafely(l: Expression, r: Expression): Option[Long] = {
       try {
         getStateWatermarkFromLessThenPredicate(l, r, attributesToFindStateWatermarkFor,
           attributesWithEventWatermark, eventWatermark, inexactTermsAsExact,
-          seesThroughUnixTimeFunctions)
+          seesThroughUnixTimeFunctions, cutoffConjuncts)
       } catch {
         case NonFatal(e) =>
           logWarning(log"Error trying to extract state constraint from condition " +
@@ -338,37 +382,16 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         logInfo(log"Condition ${MDC(JOIN_CONDITION, joinCondition)} generated " +
           log"watermark constraint = ${MDC(WATERMARK_CONSTRAINT, stateWatermark.get)}")
       }
-      stateWatermark.map(_ -> isInexactConjunct(predicate))
+      stateWatermark
     }
     allStateWatermarks.reduceOption((x, y) => Math.min(x, y))
-  }
-
-  // A query restarted from a checkpoint written before the join output watermark check keeps the
-  // cutoff rule of earlier versions, in which constant-only and negative-sign conjuncts give
-  // cutoffs, for its eviction, output watermark and analysis.
-  private def risingCutoffsByDefault: Boolean =
-    SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_CHECK_JOIN_OUTPUT_WATERMARK)
-
-  // Whether a cast can round or drop digits that the solver, which reads every cast as exact,
-  // keeps, so that a cutoff solved through it can evict rows that still match.
-  private def isInexactCast(cast: Cast): Boolean = (cast.child.dataType, cast.dataType) match {
-    case (_: IntegralType, _: IntegralType | _: DecimalType) => false
-    case (_, _: IntegralType) => true
-    case (from: DecimalType, to: DecimalType) => to.scale < from.scale
-    case (TimestampType | TimestampNTZType, to: DecimalType) => to.scale < 6
-    case (_, _: DecimalType) => true
-    case (ByteType | ShortType | FloatType, FloatType) => false
-    case (_, FloatType) => true
-    case _ => false
   }
 
   /**
    * Get the column that evicts the state of an input with its own watermark, with its state value
    * watermark. That is the event time if the condition bounds it, and otherwise the first other
    * TIMESTAMP column in input order that the condition bounds. Each column is solved on its own,
-   * so the cutoff applies to the column that the condition bounds. While the rising-only rule
-   * leaves the event time without the cutoff of earlier versions, a column whose cutoff goes
-   * through an inexact conjunct is skipped, so the result can be None.
+   * so the cutoff applies to the column that the condition bounds.
    */
   def getStateValueWatermarkColumn(
       inputAttributes: Seq[Attribute],
@@ -376,27 +399,18 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       joinCondition: Option[Expression],
       eventWatermark: Option[Long],
       inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): Option[(Attribute, Long)] = {
+      seesThroughUnixTimeFunctions: Boolean,
+      cutoffConjuncts: CutoffConjuncts): Option[(Attribute, Long)] = {
     val eventTime = inputAttributes.find(_.metadata.contains(delayKey))
     val references = joinCondition.map(_.references).getOrElse(AttributeSet.empty)
     val candidates = eventTime.toSeq ++ inputAttributes.filter { a =>
       a.dataType == TimestampType && !eventTime.exists(_.semanticEquals(a)) &&
         references.contains(a)
     }
-    // When the rising-only rule leaves the event time without the cutoff that earlier versions
-    // gave it, an inexact cutoff on another column would evict without that cap, so such a column
-    // is skipped, and without another one the input takes the cutoff solved over the whole input.
-    lazy val eventTimeHeldBack = eventTime.exists { e =>
-      getStateValueWatermark(AttributeSet(e), attributesWithEventWatermark, joinCondition,
-        eventWatermark, risingCutoffsOnly = false).isDefined
-    }
-    candidates.iterator.filter { a =>
-      eventTime.exists(_.semanticEquals(a)) || !eventTimeHeldBack ||
-        !conjunctCutoffs(AttributeSet(a), attributesWithEventWatermark, joinCondition,
-          eventWatermark, risingCutoffsOnly = true).exists(_._2)
-    }.flatMap { a =>
+    candidates.iterator.flatMap { a =>
       getStateValueWatermark(AttributeSet(a), attributesWithEventWatermark, joinCondition,
-        eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions).map(a -> _)
+        eventWatermark, inexactTermsAsExact, seesThroughUnixTimeFunctions, cutoffConjuncts)
+        .map(a -> _)
     }.nextOption()
   }
 
@@ -437,12 +451,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val other = AttributeSet(otherInputAttributes)
     def bounded: Option[Attribute] = if (rules.legacyMode) None else {
       getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
-        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).map(_._1)
+        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions, rules.cutoffConjuncts)
+        .map(_._1)
         .filter(c => rules.evictByBoundedColumn || eventTime.exists(_.semanticEquals(c)))
     }
     def wholeInput: Option[Attribute] = eventTime.filter { _ =>
       getStateValueWatermark(AttributeSet(inputAttributes), other, joinCondition,
-        anyWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).isDefined
+        anyWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions,
+        rules.cutoffConjuncts).isDefined
     }
     joinKeyOrdinalForWatermark.map(ByKey).getOrElse {
       eventTime.flatMap { _ =>
@@ -470,7 +486,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       AttributeSet(inputAttributes)
     }
     getStateValueWatermark(solvedFor, AttributeSet(otherInputAttributes), joinCondition,
-      eventWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions)
+      eventWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions,
+      rules.cutoffConjuncts)
   }
 
   /**
@@ -486,6 +503,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * Unless `inexactTermsAsExact`, the result is lowered by the most that the inexact terms of the
    * condition can be off; see [[collectTerms]]. With `seesThroughUnixTimeFunctions`, a
    * comparison through a unix time function also needs a positive term of rightTime.
+   *
+   * `cutoffConjuncts` decides whether a condition without a term of rightTime-with-watermark, or
+   * with a negative one, gives a value; see [[CutoffConjuncts]].
    */
   private def getStateWatermarkFromLessThenPredicate(
       leftExpr: Expression,
@@ -494,7 +514,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       attributesWithEventWatermark: AttributeSet,
       eventWatermark: Option[Long],
       inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
+      seesThroughUnixTimeFunctions: Boolean,
+      cutoffConjuncts: CutoffConjuncts): Option[Long] = {
 
     val attributesInCondition =
       leftExpr.collect { case a: AttributeReference => a } ++
@@ -551,13 +572,24 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
 
     // A term of rightTime with a minus sign makes the bound fall as rightTime rises, as in
     // unix_seconds(leftTime) + unix_seconds(rightTime) > c. A comparison through a unix time
-    // function, which the earlier rules did not solve, gives no cutoff then.
-    // TODO(SPARK-61985): the same for casts, which the earlier rules solve; then drop the
-    // condition on unix time functions, so that one rule covers both.
+    // function, which the earlier rules did not solve, gives no cutoff then. The check of
+    // `cutoffConjuncts` below rejects such a term through casts too, unless it takes every sign.
+    // TODO: drop this condition on unix time functions, so that one rule covers both unix time
+    //  functions and casts.
     val watermarkTerms = terms.filter(_.references.exists(attributesWithEventWatermark.contains))
-    if (seesThroughUnixTimeFunctions &&
-        watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) &&
+    val hasNegativeWatermarkTerm = watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus]))
+    if (seesThroughUnixTimeFunctions && hasNegativeWatermarkTerm &&
         (leftExpr.exists(isUnixTimeFunction) || rightExpr.exists(isUnixTimeFunction))) {
+      return None
+    }
+    val givesCutoff = cutoffConjuncts match {
+      case CutoffConjuncts.RisingOnly => watermarkTerms.nonEmpty && !hasNegativeWatermarkTerm
+      case CutoffConjuncts.RisingOrConstant => !hasNegativeWatermarkTerm
+      case CutoffConjuncts.AnySign => true
+    }
+    if (!givesCutoff) {
+      logDebug("Failed to extract state constraint terms: the watermark term does not have the " +
+        s"sign that $cutoffConjuncts takes\n\t" + terms.mkString("\n\t"))
       return None
     }
 

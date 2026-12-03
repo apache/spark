@@ -47,12 +47,39 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   val right = new LocalTableScanExec(Seq(rightAttributeC, rightAttributeD), Seq(), None)
 
   private val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-    inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
+    inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false,
+    anySignCutoffs = false)
   // The rules that a checkpoint of an earlier version restores.
   private val restoredRules =
     defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
   private def rules(legacyMode: Boolean): JoinEvictionRules =
     if (legacyMode) JoinEvictionRules.legacy else defaultRules
+
+  // The state watermarks bound the rows that each input can still emit, for the output watermark.
+  test("state watermark of an input that no rising cutoff bounds") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermark)()
+    def leftStateWatermark(condition: Expression, rules: JoinEvictionRules): Option[Long] =
+      StreamingSymmetricHashJoinHelper.getStateWatermark(Seq(leftTime), Seq(rightTime), Nil, Nil,
+        Some(condition), Some(200000L), allowMultipleEventTimeColumns = false, rules)._1
+    // The casts count as exact here, so the values show only which conjuncts give a cutoff.
+    val newRules = defaultRules.copy(inexactTermsAsExact = true)
+    val earlierRules = newRules.copy(anySignCutoffs = true)
+    // Every row that the left input emits through a match is above 10 s.
+    val constantOnly = leftTime.cast(LongType) > 10
+    assert(leftStateWatermark(constantOnly, newRules) === Some(10000L))
+    assert(leftStateWatermark(constantOnly, earlierRules) === Some(10000L))
+    // Earlier versions evicted the left rows at or below 100 s minus the watermark. The left
+    // input now keeps them, so the conjunct gives no state watermark.
+    val negativeSign = leftTime.cast(LongType) + rightTime.cast(LongType) > 100
+    assert(leftStateWatermark(negativeSign, newRules) === None)
+    assert(leftStateWatermark(negativeSign, earlierRules) === Some(-100000L))
+    // A rising cutoff is not capped by a constant-only conjunct.
+    val rising = leftTime > TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(-5)))
+    assert(leftStateWatermark(rising && constantOnly, newRules) === Some(195000L))
+    assert(leftStateWatermark(rising && constantOnly, earlierRules) === Some(10000L))
+  }
 
   test("value predicate tests the column that the condition bounds, except in the legacy mode") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()

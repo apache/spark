@@ -113,6 +113,20 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
   }
 
+  test("SPARK-61985: old checkpoints take join cutoffs from conjuncts of any sign") {
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS
+    val (_, offsets) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsets.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    val restored = new SQLConf
+    restored.setConf(entry, false)
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    assert(restored.getConf(entry))
+
+    assert(!spark.sessionState.conf.getConf(entry))
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+  }
+
   test("streaming EXCEPT compatibility defaults to legacy behavior for old checkpoints") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
