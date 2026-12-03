@@ -2826,7 +2826,9 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
         val options = Map(
           ParquetOutputFormat.ENABLE_DICTIONARY -> dictionary.toString,
           "compression" -> "zstd")
-        val e = readCorruptedFile("cast(id % 10 as int) as a", options) { bytes =>
+        // `nullif` keeps the column optional in ANSI mode too, where `%` over non-nullable
+        // inputs is not nullable.
+        val e = readCorruptedFile("cast(nullif(id % 10, -1) as int) as a", options) { bytes =>
           // The first page of the only column chunk starts right after the magic number.
           val start = ParquetFileWriter.MAGIC.length
           val in = new ByteArrayInputStream(bytes, start, bytes.length - start)

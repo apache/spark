@@ -19,6 +19,7 @@ package org.apache.spark.sql.errors
 import org.apache.spark._
 import org.apache.spark.SparkBuildInfo
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Cast, CheckOverflowInTableInsert, ExpressionProxy, Literal, SubExprEvaluationRuntime}
 import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
 import org.apache.spark.sql.classic.SparkSession
@@ -103,6 +104,30 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
       sqlState = "22012",
       parameters = Map("config" -> ansiConf),
       context = ExpectedContext(fragment = "pmod(6, 0)", start = 7, stop = 16))
+  }
+
+  test("SPARK-59639: a division by zero is not evaluated when only its nullness is needed") {
+    withTempView("t") {
+      Seq((1, 0)).toDF("a", "b").createOrReplaceTempView("t")
+      // `/`, `%`, `div` and `pmod` are not nullable over non-nullable inputs, so the optimizer
+      // answers these queries without evaluating them, as for any other non-nullable expression.
+      checkAnswer(
+        sql("SELECT count(a / b), count(a % b), count(a div b), count(pmod(a, b)) FROM t"),
+        Row(1, 1, 1, 1))
+      checkAnswer(sql("SELECT * FROM t WHERE (a / b) IS NULL OR (a % b) IS NULL"), Nil)
+      checkAnswer(sql("SELECT * FROM t WHERE (a div b) IS NOT NULL AND pmod(a, b) IS NOT NULL"),
+        Row(1, 0))
+
+      // The values themselves still fail.
+      Seq("a / b" -> "DIVIDE_BY_ZERO", "a % b" -> "REMAINDER_BY_ZERO",
+          "a div b" -> "DIVIDE_BY_ZERO", "pmod(a, b)" -> "REMAINDER_BY_ZERO").foreach {
+        case (expr, condition) =>
+          val e = intercept[SparkArithmeticException] {
+            sql(s"SELECT $expr FROM t").collect()
+          }
+          assert(e.getCondition === condition, expr)
+      }
+    }
   }
 
   test("INTERVAL_DIVIDED_BY_ZERO: interval divided by zero") {
