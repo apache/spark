@@ -6582,13 +6582,13 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val KLL_MERGE_LOWEST_COMPACTING_K =
-    buildConf("spark.sql.function.kllMerge.lowestCompactingK.enabled")
+  val KLL_MERGE_LOWEST_K =
+    buildConf("spark.sql.function.kllMerge.lowestK.enabled")
       .internal()
       .doc("When true, kll_merge_agg_{bigint,float,double} without k return a sketch with the " +
-        "smallest k among the non-empty input sketches, or among all of them if every one is " +
-        "empty. When false, the result keeps the k of the first sketch that the merge reads, " +
-        "as in earlier versions.")
+        "smallest k among the non-empty input sketches, whether they compacted or not. If every " +
+        "input is empty, they use the smallest k among all of them. When false, the result keeps " +
+        "the k of the first sketch that the merge reads, as in earlier versions.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -11209,7 +11209,7 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def parseSqlEnabled: Boolean = getConf(PARSE_SQL_ENABLED)
 
-  def kllMergeLowestCompactingK: Boolean = getConf(KLL_MERGE_LOWEST_COMPACTING_K)
+  def kllMergeLowestK: Boolean = getConf(KLL_MERGE_LOWEST_K)
 
   def eltOutputAsString: Boolean = getConf(ELT_OUTPUT_AS_STRING)
 

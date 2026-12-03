@@ -4583,7 +4583,7 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   private object KllMergeAggKRule {
-    val confKey = SQLConf.KLL_MERGE_LOWEST_COMPACTING_K.key
+    val confKey = SQLConf.KLL_MERGE_LOWEST_K.key
     val types = Seq("bigint", "float", "double")
     // An input with c items compacts for every k that the tests use with c.
     val c = 10000
@@ -4644,8 +4644,8 @@ class DataFrameAggregateSuite extends SharedSparkSession
     def mergedInOrder(
         t: String,
         cases: Seq[Seq[Option[Array[Byte]]]],
-        lowestCompactingK: Boolean): Seq[(Int, Long)] = {
-      withSQLConf(confKey -> lowestCompactingK.toString,
+        lowestK: Boolean): Seq[(Int, Long)] = {
+      withSQLConf(confKey -> lowestK.toString,
           SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
         val rows = for ((inputs, id) <- cases.zipWithIndex; s <- inputs) yield (id, s)
         val df = spark.sparkContext.parallelize(rows, 1).toDF("id", "s").groupBy("id")
@@ -4662,9 +4662,9 @@ class DataFrameAggregateSuite extends SharedSparkSession
         t: String,
         rows: Seq[Option[Array[Byte]]],
         numPartitions: Int,
-        lowestCompactingK: Boolean,
+        lowestK: Boolean,
         kArg: String = ""): Array[Byte] =
-      withSQLConf(confKey -> lowestCompactingK.toString) {
+      withSQLConf(confKey -> lowestK.toString) {
         spark.sparkContext.parallelize(rows, numPartitions).toDF("s")
           .agg(expr(s"kll_merge_agg_$t(s$kArg)")).head().getAs[Array[Byte]](0)
       }
@@ -4673,8 +4673,8 @@ class DataFrameAggregateSuite extends SharedSparkSession
         t: String,
         rows: Seq[(Int, Option[Array[Byte]])],
         numPartitions: Int,
-        lowestCompactingK: Boolean): Map[Int, (Int, Long)] =
-      withSQLConf(confKey -> lowestCompactingK.toString) {
+        lowestK: Boolean): Map[Int, (Int, Long)] =
+      withSQLConf(confKey -> lowestK.toString) {
         spark.sparkContext.parallelize(rows, numPartitions).toDF("g", "s").groupBy("g")
           .agg(expr(s"kll_merge_agg_$t(s)")).collect()
           .map(r => r.getInt(0) -> kAndN(t, r.getAs[Array[Byte]](1))).toMap
@@ -4757,7 +4757,7 @@ class DataFrameAggregateSuite extends SharedSparkSession
     // No input compacts, but the result does. It has the smallest k.
     for (inputs <- Seq(Seq((100, 60), (200, 60)), tenExact)) {
       val rows = inputs.map { case (k, n) => Some(sketch("bigint", k, n)) }
-      val merged = mergedGlobal("bigint", rows, 1, lowestCompactingK = true)
+      val merged = mergedGlobal("bigint", rows, 1, lowestK = true)
       assert(state("bigint", merged) == ((inputs.map(_._1).min, inputs.map(_._2.toLong).sum, true)))
     }
 
@@ -4770,8 +4770,8 @@ class DataFrameAggregateSuite extends SharedSparkSession
         assert(state(t, bytes)._3 == (n > k), (t, k, n))
         Some(bytes)
       })
-      assert(mergedInOrder(t, sketches, lowestCompactingK = true) == cases.map(_._2).zip(ns), t)
-      assert(mergedInOrder(t, sketches, lowestCompactingK = false) ==
+      assert(mergedInOrder(t, sketches, lowestK = true) == cases.map(_._2).zip(ns), t)
+      assert(mergedInOrder(t, sketches, lowestK = false) ==
         cases.map(_._1.head._1).zip(ns), t)
     }
   }
@@ -4786,7 +4786,7 @@ class DataFrameAggregateSuite extends SharedSparkSession
       val layouts = Seq(None +: sketches, sketches :+ None, None +: sketches.reverse,
         sketches.reverse :+ None)
       for (rows <- layouts) {
-        assert(kAndN(t, mergedGlobal(t, rows, rows.size + 2, lowestCompactingK = true)) ==
+        assert(kAndN(t, mergedGlobal(t, rows, rows.size + 2, lowestK = true)) ==
           ((k, n)), (t, inputs))
       }
     }
@@ -4992,7 +4992,7 @@ class DataFrameAggregateSuite extends SharedSparkSession
     import KllMergeAggKRule._
     for (t <- types; numPartitions <- Seq(1, 2)) {
       val rows = Seq(Some(sketch(t, 400, 50000)), Some(sketch(t, 100, 50000, 50000)))
-      val merged = mergedGlobal(t, rows, numPartitions, lowestCompactingK = true)
+      val merged = mergedGlobal(t, rows, numPartitions, lowestK = true)
       assert(kAndN(t, merged) == ((100, 100000L)), (t, numPartitions))
       val rank = Seq(merged).toDF("m")
         .selectExpr(s"kll_sketch_get_rank_$t(m, CAST(50000 AS $t))").head().getDouble(0)
@@ -5006,19 +5006,19 @@ class DataFrameAggregateSuite extends SharedSparkSession
     for (t <- types; nulls <- 1 to 3; pos <- 0 to nulls) {
       val rows = Seq.fill(nulls)(Option.empty[Array[Byte]])
         .patch(pos, Seq(Some(sketch(t, 1000, 10))), 0)
-      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, lowestCompactingK = true) ==
+      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, lowestK = true) ==
         Map(1 -> ((1000, 10L))), (t, nulls, pos))
       for (numPartitions <- Seq(rows.size, rows.size + 2)) {
-        val merged = mergedGlobal(t, rows, numPartitions, lowestCompactingK = true)
+        val merged = mergedGlobal(t, rows, numPartitions, lowestK = true)
         assert(kAndN(t, merged) == ((1000, 10L)), (t, nulls, pos, numPartitions))
       }
     }
     // With the conf off, the first input sets k: a NULL partition read first gives k 200.
     for (t <- types) {
       val data = Some(sketch(t, 1000, 10))
-      assert(kAndN(t, mergedGlobal(t, Seq(None, data), 2, lowestCompactingK = false)) ==
+      assert(kAndN(t, mergedGlobal(t, Seq(None, data), 2, lowestK = false)) ==
         ((200, 10L)), t)
-      assert(kAndN(t, mergedGlobal(t, Seq(data, None), 2, lowestCompactingK = false)) ==
+      assert(kAndN(t, mergedGlobal(t, Seq(data, None), 2, lowestK = false)) ==
         ((1000, 10L)), t)
     }
   }
@@ -5028,9 +5028,9 @@ class DataFrameAggregateSuite extends SharedSparkSession
     for (t <- types; nulls <- 1 to 2; pos <- 0 to nulls) {
       val rows = Seq.fill(nulls)(Option.empty[Array[Byte]])
         .patch(pos, Seq(Some(sketch(t, 400, 0))), 0)
-      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, lowestCompactingK = true) ==
+      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, lowestK = true) ==
         Map(1 -> ((400, 0L))), (t, nulls, pos))
-      assert(kAndN(t, mergedGlobal(t, rows, rows.size, lowestCompactingK = true)) ==
+      assert(kAndN(t, mergedGlobal(t, rows, rows.size, lowestK = true)) ==
         ((400, 0L)), (t, nulls, pos))
     }
   }
@@ -5039,9 +5039,9 @@ class DataFrameAggregateSuite extends SharedSparkSession
     import KllMergeAggKRule._
     for (t <- types) {
       val rows = Seq.fill(3)(Option.empty[Array[Byte]])
-      assert(mergedByGroup(t, rows.map(1 -> _), 3, lowestCompactingK = true) ==
+      assert(mergedByGroup(t, rows.map(1 -> _), 3, lowestK = true) ==
         Map(1 -> ((200, 0L))), t)
-      assert(kAndN(t, mergedGlobal(t, rows, 5, lowestCompactingK = true)) == ((200, 0L)), t)
+      assert(kAndN(t, mergedGlobal(t, rows, 5, lowestK = true)) == ((200, 0L)), t)
     }
   }
 

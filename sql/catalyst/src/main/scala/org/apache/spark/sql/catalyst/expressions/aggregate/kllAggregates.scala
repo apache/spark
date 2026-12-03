@@ -533,7 +533,7 @@ case class KllMergeAggBigint(
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
     override val inputAggBufferOffset: Int = 0,
-    lowestCompactingK: Boolean = SQLConf.get.kllMergeLowestCompactingK)
+    lowestK: Boolean = SQLConf.get.kllMergeLowestK)
     extends KllMergeAggBase[KllLongsSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -617,7 +617,7 @@ case class KllMergeAggFloat(
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
     override val inputAggBufferOffset: Int = 0,
-    lowestCompactingK: Boolean = SQLConf.get.kllMergeLowestCompactingK)
+    lowestK: Boolean = SQLConf.get.kllMergeLowestK)
     extends KllMergeAggBase[KllFloatsSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -701,7 +701,7 @@ case class KllMergeAggDouble(
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
     override val inputAggBufferOffset: Int = 0,
-    lowestCompactingK: Boolean = SQLConf.get.kllMergeLowestCompactingK)
+    lowestK: Boolean = SQLConf.get.kllMergeLowestK)
     extends KllMergeAggBase[KllDoublesSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -745,9 +745,9 @@ abstract class KllMergeAggBase[T <: KllSketch]
 
   def child: Expression
 
-  def lowestCompactingK: Boolean
+  def lowestK: Boolean
 
-  // Leaves out `lowestCompactingK`, so plan strings do not change.
+  // Leaves out `lowestK`, so plan strings do not change.
   override protected def stringArgs: Iterator[Any] =
     Iterator(child, kExpr, mutableAggBufferOffset, inputAggBufferOffset)
 
@@ -833,7 +833,7 @@ abstract class KllMergeAggBase[T <: KllSketch]
         sketch
     }
 
-  private def takesLowestK: Boolean = kExpr.isEmpty && lowestCompactingK
+  private def takesLowestK: Boolean = kExpr.isEmpty && lowestK
 
   // A non-empty sketch wins over an empty one, then the smaller k wins.
   private def inputWins(buffer: T, input: T): Boolean =

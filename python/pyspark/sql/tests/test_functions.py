@@ -2652,7 +2652,7 @@ class FunctionsTestsMixin:
 
     def test_kll_merge_agg_with_different_k(self):
         """Test kll_merge_agg with different k values"""
-        with self.sql_conf({"spark.sql.function.kllMerge.lowestCompactingK.enabled": True}):
+        with self.sql_conf({"spark.sql.function.kllMerge.lowestK.enabled": True}):
             df1 = self.spark.createDataFrame([1, 2, 3], "INT")
             df2 = self.spark.createDataFrame([4, 5, 6], "INT")
 

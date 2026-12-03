@@ -57,12 +57,12 @@ class KllMergeAggSuite extends SparkFunSuite {
     }
   }
 
-  private def newAgg(t: String, lowestCompactingK: Boolean): KllMergeAggBase[_ <: KllSketch] = {
+  private def newAgg(t: String, lowestK: Boolean): KllMergeAggBase[_ <: KllSketch] = {
     val child = BoundReference(0, BinaryType, nullable = true)
     t match {
-      case "bigint" => KllMergeAggBigint(child, lowestCompactingK = lowestCompactingK)
-      case "float" => KllMergeAggFloat(child, lowestCompactingK = lowestCompactingK)
-      case "double" => KllMergeAggDouble(child, lowestCompactingK = lowestCompactingK)
+      case "bigint" => KllMergeAggBigint(child, lowestK = lowestK)
+      case "float" => KllMergeAggFloat(child, lowestK = lowestK)
+      case "double" => KllMergeAggDouble(child, lowestK = lowestK)
     }
   }
 
@@ -70,9 +70,9 @@ class KllMergeAggSuite extends SparkFunSuite {
   // and deserialize, and merges them in order. Returns the result.
   private def updateAndMerge(
       t: String,
-      lowestCompactingK: Boolean,
+      lowestK: Boolean,
       partitions: Seq[Rows]): KllSketch =
-    heapify(t, updateAndMerge(newAgg(t, lowestCompactingK), partitions))
+    heapify(t, updateAndMerge(newAgg(t, lowestK), partitions))
 
   private def updateAndMerge[T <: KllSketch](
       agg: KllMergeAggBase[T],
@@ -101,7 +101,7 @@ class KllMergeAggSuite extends SparkFunSuite {
       val partitions = bounds.zip(bounds.tail).map { case (from, until) =>
         order.slice(from, until).map { case (k, n) => Option(sketch(t, k, n)) }
       }
-      val merged = updateAndMerge(t, lowestCompactingK = true, partitions)
+      val merged = updateAndMerge(t, lowestK = true, partitions)
       assert((merged.getK, merged.getN) == ((k, inputs.map(_._2.toLong).sum)), (t, order, cuts))
     }
   }
