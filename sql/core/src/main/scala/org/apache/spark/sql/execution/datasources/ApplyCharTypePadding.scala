@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeMap, Attribute
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan, OverwriteByExpression, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
@@ -64,7 +64,11 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       warnReadSidePaddingOverride()
     }
 
-    if (conf.readSideCharPadding || conf.charVarcharStandardSemantics) {
+    // fromConf re-reads configs that the checks above already read, so that this rule decides
+    // through the same mode resolver as ResolveRowLevelCommandAssignments and the scan-side
+    // normalization. That costs up to two in-memory config lookups per analysis; do not inline
+    // the old condition to save them.
+    if (CharVarcharReadMode.fromConf(conf).isDefined) {
       // A DELETE that is not rewritten as a row-level operation does not read its table, so the
       // table is not padded, and the condition gets the padding instead, see padDeleteConditions.
       val newPlan = plan.transformUpWithNewOutput({

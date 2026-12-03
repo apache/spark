@@ -701,7 +701,7 @@ connect = Module(
 
 examples = Module(
     name="examples",
-    dependencies=[graphx, mllib, streaming, hive],
+    dependencies=[graph, graphx, mllib, streaming, hive],
     source_file_regexes=[
         # The Rust examples are tested by the rust-sdk module instead.
         "examples/(?!src/main/rust/)",
@@ -736,6 +736,7 @@ pyspark_core = Module(
         "pyspark.serializers",
         "pyspark.profiler",
         "pyspark.shuffle",
+        "pyspark.storagelevel",
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
@@ -864,6 +865,7 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_zip",
         "pyspark.sql.tests.test_subquery",
         "pyspark.sql.tests.test_types",
+        "pyspark.sql.tests.test_geo_utils",
         "pyspark.sql.tests.test_geographytype",
         "pyspark.sql.tests.test_geometrytype",
         "pyspark.sql.tests.test_python_worker_env",
