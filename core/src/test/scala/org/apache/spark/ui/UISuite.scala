@@ -508,7 +508,7 @@ class UISuite extends SparkFunSuite {
           attacher.start()
           // Wait until the attacher is blocked on this UI's monitor, not on some other lock.
           eventually(timeout(10.seconds), interval(10.milliseconds)) {
-            val lock = Option(ManagementFactory.getThreadMXBean.getThreadInfo(attacher.threadId))
+            val lock = Option(ManagementFactory.getThreadMXBean.getThreadInfo(attacher.getId))
               .flatMap(info => Option(info.getLockInfo))
             assert(lock.map(_.getIdentityHashCode) === Some(System.identityHashCode(sparkUI)))
           }
