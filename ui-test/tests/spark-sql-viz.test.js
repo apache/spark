@@ -105,8 +105,12 @@ test('postprocessForAdditionalMetrics does not stack click handlers across rende
 // getPlanVizStylesheetText backs the SVG download: it must read the CSS the live page
 // already loaded instead of issuing a fresh fetch, which a reverse proxy in front of the
 // Spark UI (e.g. YARN's ResourceManager application proxy) can mishandle. It must also
-// pull in every loaded stylesheet (not just spark-sql-viz.css) since detailed-mode node
-// labels and the details panel use Bootstrap's `table`/`table-bordered` classes.
+// pull in bootstrap.min.css alongside spark-sql-viz.css since detailed-mode node labels
+// and the details panel use Bootstrap's `table`/`table-bordered` classes, while skipping
+// other loaded stylesheets (DataTables, vis-timeline, webui.css) that the plan SVG never
+// uses. Within those two stylesheets, when given the cloned SVG about to be exported, it
+// further keeps only rules whose class is actually used in that SVG (plus warns, rather
+// than silently producing an unstyled download, if an expected stylesheet never loaded).
 function withStyleSheets(sheets, fn) {
   const original = Object.getOwnPropertyDescriptor(Document.prototype, 'styleSheets');
   Object.defineProperty(document, 'styleSheets', { value: sheets, configurable: true });
@@ -121,18 +125,38 @@ function withStyleSheets(sheets, fn) {
   }
 }
 
+// Builds a stand-in for the cloned plan SVG: a plain element exposing the given class names
+// via descendants, which is all getPlanVizStylesheetText needs (querySelectorAll + classList).
+function makeSvgStub(classNames) {
+  const container = document.createElement('div');
+  classNames.forEach((cls) => {
+    const el = document.createElement('div');
+    el.className = cls;
+    container.appendChild(el);
+  });
+  return container;
+}
+
+const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+afterEach(() => {
+  warnSpy.mockClear();
+});
+
 test('getPlanVizStylesheetText returns "" when there are no stylesheets', function () {
   withStyleSheets([], function () {
     expect(getPlanVizStylesheetText()).toBe('');
   });
 });
 
-test('getPlanVizStylesheetText concatenates cssText across all loaded stylesheets',
+test('getPlanVizStylesheetText concatenates cssText across the plan viz stylesheets',
   function () {
     const sparkSqlVizSheet = {
+      href: 'http://localhost:4040/static/sql/spark-sql-viz.css',
       cssRules: [{ cssText: '.node rect { fill: #cfe8fa; }' }]
     };
     const bootstrapSheet = {
+      href: 'http://localhost:4040/static/bootstrap.min.css',
       cssRules: [{ cssText: '.table-bordered td { border: 1px solid #dee2e6; }' }]
     };
 
@@ -142,12 +166,30 @@ test('getPlanVizStylesheetText concatenates cssText across all loaded stylesheet
     });
   });
 
+test('getPlanVizStylesheetText skips stylesheets unrelated to the plan viz', function () {
+  const sparkSqlVizSheet = {
+    href: 'http://localhost:4040/static/sql/spark-sql-viz.css',
+    cssRules: [{ cssText: '.node rect { fill: #cfe8fa; }' }]
+  };
+  const dataTablesSheet = {
+    href: 'http://localhost:4040/static/dataTables.bootstrap5.min.css',
+    cssRules: [{ cssText: '.dataTables_wrapper { color: red; }' }]
+  };
+  const inlineSheet = { href: null, cssRules: [{ cssText: '.inline { color: blue; }' }] };
+
+  withStyleSheets([sparkSqlVizSheet, dataTablesSheet, inlineSheet], function () {
+    expect(getPlanVizStylesheetText()).toBe('.node rect { fill: #cfe8fa; }\n');
+  });
+});
+
 test('getPlanVizStylesheetText skips a cross-origin stylesheet instead of throwing',
   function () {
     const blockedSheet = {
+      href: 'http://localhost:4040/static/bootstrap.min.css',
       get cssRules() { throw new DOMException('blocked', 'SecurityError'); }
     };
     const accessibleSheet = {
+      href: 'http://localhost:4040/static/sql/spark-sql-viz.css',
       cssRules: [{ cssText: '.cluster rect { fill: #f5f5f5; }' }]
     };
 
@@ -155,3 +197,112 @@ test('getPlanVizStylesheetText skips a cross-origin stylesheet instead of throwi
       expect(getPlanVizStylesheetText()).toBe('.cluster rect { fill: #f5f5f5; }\n');
     });
   });
+
+test('getPlanVizStylesheetText skips a stylesheet whose cssRules is falsy without throwing',
+  function () {
+    const nullRulesSheet = {
+      href: 'http://localhost:4040/static/sql/spark-sql-viz.css',
+      cssRules: null
+    };
+    const accessibleSheet = {
+      href: 'http://localhost:4040/static/bootstrap.min.css',
+      cssRules: [{ cssText: '.table { width: 100%; }' }]
+    };
+
+    withStyleSheets([nullRulesSheet, accessibleSheet], function () {
+      expect(getPlanVizStylesheetText()).toBe('.table { width: 100%; }\n');
+    });
+  });
+
+test('getPlanVizStylesheetText warns when an expected stylesheet never loaded', function () {
+  const dataTablesSheet = {
+    href: 'http://localhost:4040/static/dataTables.bootstrap5.min.css',
+    cssRules: []
+  };
+
+  withStyleSheets([dataTablesSheet], function () {
+    getPlanVizStylesheetText();
+  });
+
+  expect(warnSpy).toHaveBeenCalledWith(
+    'Plan viz SVG download: expected stylesheet not found: /static/sql/spark-sql-viz.css');
+  expect(warnSpy).toHaveBeenCalledWith(
+    'Plan viz SVG download: expected stylesheet not found: /static/bootstrap.min.css');
+});
+
+test('getPlanVizStylesheetText does not warn when both expected stylesheets are present',
+  function () {
+    const sparkSqlVizSheet = {
+      href: 'http://localhost:4040/static/sql/spark-sql-viz.css', cssRules: []
+    };
+    const bootstrapSheet = {
+      href: 'http://localhost:4040/static/bootstrap.min.css', cssRules: []
+    };
+
+    withStyleSheets([sparkSqlVizSheet, bootstrapSheet], function () {
+      getPlanVizStylesheetText();
+    });
+
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+// With an svg argument, getPlanVizStylesheetText(svg) narrows further to rules whose class
+// is actually used in that SVG -- most of bootstrap.min.css (grid, navbar, modal, ...) would
+// otherwise be embedded in every download even though the plan viz only ever uses a handful
+// of table/spacing utility classes.
+test('getPlanVizStylesheetText(svg) keeps a class rule only if the class is used in the svg',
+  function () {
+    const bootstrapSheet = {
+      href: 'http://localhost:4040/static/bootstrap.min.css',
+      cssRules: [
+        { selectorText: '.table-bordered', cssText: '.table-bordered { border: 1px solid; }' },
+        { selectorText: '.modal-backdrop', cssText: '.modal-backdrop { position: fixed; }' }
+      ]
+    };
+
+    withStyleSheets([bootstrapSheet], function () {
+      const svg = makeSvgStub(['table-bordered']);
+      expect(getPlanVizStylesheetText(svg)).toBe('.table-bordered { border: 1px solid; }\n');
+    });
+  });
+
+test('getPlanVizStylesheetText(svg) keeps rules with no class in their selector', function () {
+  const sparkSqlVizSheet = {
+    href: 'http://localhost:4040/static/sql/spark-sql-viz.css',
+    cssRules: [{ selectorText: ':root', cssText: ':root { --bs-body-color: #212529; }' }]
+  };
+
+  withStyleSheets([sparkSqlVizSheet], function () {
+    const svg = makeSvgStub([]);
+    expect(getPlanVizStylesheetText(svg)).toBe(':root { --bs-body-color: #212529; }\n');
+  });
+});
+
+test('getPlanVizStylesheetText(svg) keeps a :not() selector even when the negated class ' +
+  'is absent from the svg', function () {
+  const selectorText = 'svg text :first-child:not(.stageId-and-taskId-metrics)';
+  const sparkSqlVizSheet = {
+    href: 'http://localhost:4040/static/sql/spark-sql-viz.css',
+    cssRules: [{ selectorText, cssText: selectorText + ' { font-weight: bold; }' }]
+  };
+
+  withStyleSheets([sparkSqlVizSheet], function () {
+    // The common case: no node in the exported SVG carries .stageId-and-taskId-metrics.
+    // Gating on class presence would invert the :not() selector's meaning and drop it here.
+    const svg = makeSvgStub([]);
+    expect(getPlanVizStylesheetText(svg)).toBe(selectorText + ' { font-weight: bold; }\n');
+  });
+});
+
+test('getPlanVizStylesheetText(svg) drops rules with no selector of their own (e.g. inside ' +
+  'an @media block)', function () {
+  const bootstrapSheet = {
+    href: 'http://localhost:4040/static/bootstrap.min.css',
+    cssRules: [{ cssText: '@media (min-width: 768px) { .d-md-none { display: none; } }' }]
+  };
+
+  withStyleSheets([bootstrapSheet], function () {
+    const svg = makeSvgStub([]);
+    expect(getPlanVizStylesheetText(svg)).toBe('');
+  });
+});
