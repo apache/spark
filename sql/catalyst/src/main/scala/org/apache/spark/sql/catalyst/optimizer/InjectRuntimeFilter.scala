@@ -48,7 +48,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     def rowCount: Option[BigInt] =
       materializedRowCount.orElse(plan.stats.rowCount).filter(_ > 0)
 
-    // The creation side's size, and the threshold the input of one bloom filter must not exceed.
+    // The creation side's size, and the threshold it must be within for a bloom filter of all its
+    // keys.
     def sizeInBytes: BigInt = materializedSizeInBytes.getOrElse(plan.stats.sizeInBytes)
     def sizeThreshold: Long = if (useMaterializedThreshold) {
       conf.runtimeFilterMaterializedCreationSideThreshold
@@ -191,22 +192,26 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   /**
    * The sizing of a per-partition bloom filter of the creation side. Each of its bloom filters
    * holds the keys of one partition key and is built in its own task. The creation side needs at
-   * least one partition key for each threshold's worth of its size. Without a row count, the
-   * default expected number of items and number of bits are for a creation side within the
-   * threshold. A bigger one gets them once for each threshold's worth of its size.
+   * least one partition key for each per-partition threshold's worth of its size. Without a row
+   * count, the per-partition expected number of items and number of bits are for a creation side
+   * within that threshold. A bigger one gets them once for each threshold's worth of its size.
+   * With an expected false positive probability, the number of bits comes from it instead.
    */
   private def perPartitionSizing(filterCreationSide: FilterCreationSide): PerPartitionSizing = {
-    val threshold = math.max(1L, filterCreationSide.sizeThreshold)
+    val threshold = math.max(1L,
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD))
     val thresholds = ((filterCreationSide.sizeInBytes + threshold - 1) / threshold).max(1)
-    def capped(n: BigInt): Long = n.min(Long.MaxValue).longValue
     val rowCount = filterCreationSide.rowCount
     PerPartitionSizing(
       capped(rowCount.getOrElse(
-        thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS))),
+        thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS))),
       Option.when(rowCount.isEmpty)(
-        capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS))),
+        capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS))),
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP),
       capped(thresholds))
   }
+
+  private def capped(n: BigInt): Long = n.min(Long.MaxValue).longValue
 
   private def injectBloomFilter(
       filterApplicationSideKey: Expression,
@@ -219,9 +224,14 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       return filterApplicationSidePlan
     }
     val hash = new XxHash64(Seq(filterCreationSideKey))
-    val bloomFilterAgg = filterCreationSide.rowCount
-      .map(rowCount => new BloomFilterAggregate(hash, rowCount.longValue))
-      .getOrElse(new BloomFilterAggregate(hash))
+    val rowCount = filterCreationSide.rowCount
+    val expectedNumItems = BigInt(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS))
+    // With an expected false positive probability, the bits are for all the expected items, even
+    // over the max number of items. The aggregate caps them at the max number of bits.
+    val bloomFilterAgg = BloomFilterAggregate.sized(hash,
+      capped(rowCount.getOrElse(expectedNumItems)),
+      Option.when(rowCount.isEmpty)(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS)),
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP))
 
     val alias = Alias(bloomFilterAgg.toAggregateExpression(), "bloomFilter")()
     val aggregate =
