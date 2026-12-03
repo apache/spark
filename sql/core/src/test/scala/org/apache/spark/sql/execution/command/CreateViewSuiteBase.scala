@@ -149,7 +149,8 @@ trait CreateViewSuiteBase extends QueryTest with DDLCommandTestUtils {
           val schema = spark.table(view).schema
           assert(schema.map(_.dataType) === Seq(CharType(5), VarcharType(3)), mode)
           checkAnswer(spark.table(view), Row("ab   ", "xy"))
-          // The two modes compare CHAR values differently, so compare with the source table.
+          // These modes compare CHAR values differently from the default mode, so compare the
+          // view with its source table.
           Seq("c = 'ab'", "c = 'ab   '").foreach { cond =>
             checkAnswer(sql(s"SELECT c FROM $view WHERE $cond"),
               sql(s"SELECT c FROM $src WHERE $cond"))
