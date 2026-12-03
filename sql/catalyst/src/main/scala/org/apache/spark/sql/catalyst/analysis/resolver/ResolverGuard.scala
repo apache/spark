@@ -773,6 +773,8 @@ object ResolverGuard {
     // Functions that are not resolved properly.
     // Functions that produce wrong schemas/plans because of alias assignment.
     map += ("from_json", ())
+    // Metric view functions, as the single-pass resolver does not support metric views.
+    map += ("measure", ())
   }
 
   /**
