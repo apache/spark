@@ -454,7 +454,10 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
   test("a cursor closed at the task's completion reads the rest before the join's metrics") {
     // The join closes its cursor, then reports the reader's metrics, then closes the reader. The
     // rest of the cancelled response is read by the cursor's close, so the metrics count it.
-    withLookup("matches" -> "1000")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") {
+    // After its first 20 rows, each row takes 50 ms, so Python writes the end of the response
+    // only after it reads the cancel, and no read can take it in before the cursor's close.
+    withLookup("matches" -> "100000", "behavior" -> "slow", "seconds" -> "0.05",
+        "fastRows" -> "20")(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") {
       (factory, markerDir) =>
         inTask() { context =>
           val reader = factory.createReader()

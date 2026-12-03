@@ -72,9 +72,10 @@ INT_MAX = 2**31 - 1
 CANCEL_CHECK_SECONDS = 0.005
 
 
-# The time zone of a TIMESTAMP lookup parameter: UTC, as for the TIMESTAMP values of the filters
-# that `pushFilters` receives, whose `ZoneInfo("UTC")` it equals. `timezone.utc` needs no time
-# zone data, which an executor may not have, unlike `ZoneInfo`.
+# The time zone of a TIMESTAMP lookup parameter: UTC. A parameter compares and hashes equal to
+# the value of the same instant in the TIMESTAMP filters that `pushFilters` receives, whose
+# tzinfo is `ZoneInfo("UTC")`, although `timezone.utc` itself does not equal `ZoneInfo("UTC")`.
+# `timezone.utc` needs no time zone data, which an executor may not have, unlike `ZoneInfo`.
 _UTC = timezone.utc
 
 

@@ -54,8 +54,8 @@ events: List[str] = []
 
 class EchoLookupReader(DataSourceLookupReader):
     """
-    Returns two rows for each parameter row whose first field is even, a named `Row` for the
-    others, and records its calls in `events`.
+    Returns two rows for each parameter row whose first field is even, no row for one whose
+    first field is None, and a named `Row` for the others, and records its calls in `events`.
     """
 
     def __init__(self) -> None:
@@ -418,13 +418,17 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
             datetime.datetime(2026, 11, 1, 5, 30, tzinfo=utc),
             datetime.datetime(2026, 11, 1, 6, 30, tzinfo=utc),
         ]
-        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
-            time.tzset()
-            try:
-                client = self.client(TimestampLookupReader(), param_schema=param_schema)
-                batches = client.lookup(*[(instant, ntz) for instant in instants])
-            finally:
+        original_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        try:
+            client = self.client(TimestampLookupReader(), param_schema=param_schema)
+            batches = client.lookup(*[(instant, ntz) for instant in instants])
+        finally:
+            if original_tz is None:
                 os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_tz
             time.tzset()
         self.assertEqual(
             self.rows(batches),
