@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.command.v2
 
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.analysis.SchemaUnsupported
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, TableCatalog, View}
 import org.apache.spark.sql.execution.command
 import org.apache.spark.sql.internal.SQLConf
@@ -99,6 +100,24 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         checkAnswer(spark.table(view), Row("ab   ", "xy"))
         checkAnswer(spark.table(evolutionView), Row("ab   ", "xy"))
       }
+    }
+  }
+
+  test("SPARK-62436: streaming read of a V2 view created with view schema binding disabled") {
+    val name = "v2_stream_no_schema_binding"
+    val view = s"$catalog.$namespace.$name"
+    withSQLConf(SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "false") {
+      sql(s"CREATE VIEW $view AS SELECT 1 AS c")
+    }
+    assert(viewCatalog.getStoredView(Array(namespace), name).schemaMode() ===
+      SchemaUnsupported.toString)
+    withSQLConf(SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.readStream.table(view)
+        },
+        condition = "_LEGACY_ERROR_TEMP_1018",
+        parameters = Map("quoted" -> s"$namespace.$name"))
     }
   }
 }
