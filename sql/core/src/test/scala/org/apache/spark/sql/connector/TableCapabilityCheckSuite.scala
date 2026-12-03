@@ -86,11 +86,16 @@ class TableCapabilityCheckSuite extends AnalysisTest with SharedSparkSession {
     val relation = DataSourceV2Relation.create(
       CapabilityTable(EXTERNAL_LOOKUP), None, None, emptyMap)
     withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
-      val e = intercept[AnalysisException] { TableCapabilityCheck.apply(relation) }
-      assert(e.getCondition === "UNSUPPORTED_FEATURE.TABLE_OPERATION")
-      assert(e.message.contains("does not support batch scan"))
+      // So does the placeholder of a lookup-only table that a DataFrame read while external
+      // lookup joins were enabled.
+      Seq(relation, ExternalLookupRelation(relation)).foreach { plan =>
+        val e = intercept[AnalysisException] { TableCapabilityCheck.apply(plan) }
+        assert(e.getCondition === "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+        assert(e.message.contains("does not support batch scan"))
+      }
     }
     TableCapabilityCheck.apply(relation)
+    TableCapabilityCheck.apply(ExternalLookupRelation(relation))
   }
 
   test("external lookup relation: a lookup-only table passes the check") {

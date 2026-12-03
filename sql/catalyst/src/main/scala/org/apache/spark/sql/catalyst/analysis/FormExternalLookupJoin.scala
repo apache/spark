@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.annotation.tailrec
 import scala.collection.mutable
 
+import org.apache.spark.internal.LogKeys.CONFIG
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.optimizer.{EliminateResolvedHint, InlineCTE}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi}
@@ -538,19 +539,19 @@ object FormExternalLookupJoin extends Rule[LogicalPlan] {
 
   // A join with the hint on its lookup side has been converted or has failed, so a hint that is
   // left is not on the lookup side of any join. With external lookup joins disabled, no join was
-  // converted, and a hint is left only in a plan analyzed while they were enabled.
-  private def stripHints(plan: LogicalPlan): LogicalPlan =
-    if (!plan.containsPattern(EXTERNAL_LOOKUP_HINT)) plan else {
-      val enabled = ExternalLookupRelations.lookupJoinsEnabled
-      plan.transformUpWithPruning(_.containsPattern(EXTERNAL_LOOKUP_HINT)) {
-        case hint: ExternalLookupHint =>
-          if (enabled) {
-            logWarning(
-              "An EXTERNAL_LOOKUP hint is not on the lookup side of a join and is ignored.")
-          } else {
-            ResolveExternalLookupHint.logDisabledHint()
-          }
-          hint.child
-      }
+  // converted, and a hint is left only in a plan analyzed while they were enabled. The optimizer
+  // runs this for every micro-batch of a stream, so that case is logged at debug level only.
+  private def stripHints(plan: LogicalPlan): LogicalPlan = {
+    lazy val enabled = ExternalLookupRelations.lookupJoinsEnabled
+    plan.transformUpWithPruning(_.containsPattern(EXTERNAL_LOOKUP_HINT)) {
+      case hint: ExternalLookupHint =>
+        if (enabled) {
+          logWarning("An EXTERNAL_LOOKUP hint is not on the lookup side of a join and is ignored.")
+        } else {
+          logDebug(log"An EXTERNAL_LOOKUP hint is ignored because " +
+            log"${MDC(CONFIG, SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key)} is false.")
+        }
+        hint.child
     }
+  }
 }

@@ -65,6 +65,7 @@ import org.apache.spark.sql.connector.read.{Batch, ExternalLookup, ExternalLooku
   PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsExternalLookup,
   SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.execution.{CoalesceExec, LocalTableScanExec}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{FileFormat, SaveIntoDataSourceCommand}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
@@ -1822,22 +1823,19 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           }
         }
 
-        // A table that supports only lookups fails as a table without batch reads: when the
-        // DataFrame is built for a catalog table, and when the stream runs for a DataFrame that
-        // was analyzed while external lookup joins were enabled.
-        val batchScanError = Map(
-          "tableName" -> "`SimpleExternalLookupTable`",
-          "operation" -> "batch scan")
-        checkError(
-          exception = intercept[AnalysisException] {
-            join(spark.table(s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup"))
-          },
-          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
-          parameters = batchScanError)
-        checkError(
-          exception = streamFailure[AnalysisException](join(lookupOnlyWhileEnabled)),
-          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
-          parameters = batchScanError)
+        // A table that supports only lookups fails as a table without batch reads when the join
+        // is built, whether the table is read from a catalog or by a DataFrame that was analyzed
+        // while external lookup joins were enabled.
+        Seq(
+          () => join(spark.table(s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup")),
+          () => join(lookupOnlyWhileEnabled)).foreach { joined =>
+          checkError(
+            exception = intercept[AnalysisException](joined()),
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map(
+              "tableName" -> "`SimpleExternalLookupTable`",
+              "operation" -> "batch scan"))
+        }
         assert(SimpleExternalLookupDataSource.requestCount.get() === 0)
         // A data source that supports only lookups has no batch read to fall back to.
         checkError(
@@ -1862,10 +1860,16 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         // Changes the directory after the cache has read it.
         SimpleExternalLookupDataSource.departmentsById.set(
           Map(1 -> Seq("legal"), 2 -> Seq("sales")))
+        // Analyzed while external lookup joins are enabled, so its plan keeps the hint marker.
+        val hinted = spark.table(dualTable).hint("external_lookup")
         withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
-          val hinted = spark.table(dualTable).hint("external_lookup")
-          val run = runStream(swipes.join(hinted, swipes("employee") === hinted("id"))
-            .select(swipes("employee"), hinted("department")))
+          val joined = swipes.join(hinted, swipes("employee") === hinted("id"))
+            .select(swipes("employee"), hinted("department"))
+          assert(joined.queryExecution.analyzed.exists(_.isInstanceOf[ExternalLookupHint]))
+          // The cache replaces the lookup side, as for an ordinary join.
+          assert(spark.sharedState.cacheManager.useCachedData(joined.queryExecution.analyzed)
+            .exists(_.isInstanceOf[InMemoryRelation]))
+          val run = runStream(joined)
           assert(run.plan.exists(_.isInstanceOf[PreparedExternalLookupJoin]) === false)
           QueryTest.sameRows(Seq(Row(1, "engineering"), Row(1, "research")), run.rows)
             .foreach(fail(_))
@@ -5898,13 +5902,16 @@ class ExternalLookupJoinRealTimeModeSuite extends StreamRealTimeModeE2ESuiteBase
 
   test("with external lookup joins disabled, real-time mode plans a hinted join as an ordinary " +
       "join") {
+    val input = LowLatencyMemoryStream[Long](2)
+    val left = input.toDF().toDF("id")
+    // Analyzed while external lookup joins are enabled, so its plan keeps the hint marker. With
+    // them enabled, the query stops when it starts, as above.
+    val lookup = spark.read.format(classOf[DualCapabilityExternalLookupDataSource].getName)
+      .load().hint("external_lookup")
+    val joined = left.join(lookup, left("id") === lookup("id")).select(col("department"))
+    assert(joined.queryExecution.analyzed.exists(_.isInstanceOf[ExternalLookupHint]))
     withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
-      val input = LowLatencyMemoryStream[Long](2)
-      val left = input.toDF().toDF("id")
-      val lookup = spark.read.format(classOf[DualCapabilityExternalLookupDataSource].getName)
-        .load().hint("external_lookup")
-      val query = runStreamingQuery("external_lookup_rtm_disabled",
-        left.join(lookup, left("id") === lookup("id")).select(col("department")))
+      val query = runStreamingQuery("external_lookup_rtm_disabled", joined)
       try {
         // The hint is ignored, so the join is a sort-merge join, which real-time mode does not
         // run, as for the same join without the hint.
