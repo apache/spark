@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Spark Configuration
 title: Configuration
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
