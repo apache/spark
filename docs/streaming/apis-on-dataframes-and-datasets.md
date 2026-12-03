@@ -965,7 +965,7 @@ These are listed at the [end of this Join section](#support-matrix-for-joins-in-
 ##### External Lookup Joins
 
 An ordinary stream-static join reads the whole static side in every micro-batch. Since Spark
-4.4.0, a stream-static join can *look up* rows instead: in each micro-batch, Spark sends the join
+4.5.0, a stream-static join can *look up* rows instead: in each micro-batch, Spark sends the join
 keys of the stream rows to the data source of the static side, and joins only the rows that come
 back. This is an *external lookup join*. Use it when the static side is a key-value store, a
 database or a service that is too large to read in full in every micro-batch, or that changes

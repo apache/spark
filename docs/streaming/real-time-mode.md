@@ -353,7 +353,7 @@ The following operations, sources, and sinks are supported:
     side must be broadcast (use the `broadcast(...)` hint), because a stream-static join must not
     introduce a shuffle.
   + [External lookup joins](./apis-on-dataframes-and-datasets.html#external-lookup-joins)
-    (supported since Spark 4.4.0), where Spark looks up the stream's keys in the data source of the
+    (supported since Spark 4.5.0), where Spark looks up the stream's keys in the data source of the
     static side instead of reading it in full. By default, each lookup request holds one stream
     row, so a row does not wait for other rows. See
     [External Lookup Joins in Real-time Mode](./apis-on-dataframes-and-datasets.html#external-lookup-joins-in-real-time-mode)
