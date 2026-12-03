@@ -1369,8 +1369,6 @@ jobs:
     needs: [precondition]
     if: fromJson(needs.precondition.outputs.required).rust-sdk == 'true'
     name: Run Rust SDK tests
-    # `ubuntu-slim` is lighter than `ubuntu-latest`.
-    # Please see https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job#standard-github-hosted-runners-for-public-repositories
     runs-on: ubuntu-slim
     timeout-minutes: 15
     steps:
