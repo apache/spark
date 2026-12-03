@@ -69,28 +69,38 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     // through the same mode resolver as ResolveRowLevelCommandAssignments and the scan-side
     // normalization. That costs up to two in-memory config lookups per analysis; do not inline
     // the old condition to save them.
-    if (CharVarcharReadMode.fromConf(conf).isDefined) {
-      // A DELETE that is not rewritten as a row-level operation does not read its table, so the
-      // table is not padded, and the condition gets the padding instead, see padDeleteConditions.
-      // Under the flag, every plan reads its file sources through the scan, which normalizes the
-      // values it returns, so that all reads of a table have the same shape and a cache entry
-      // that one of them created answers the others. The source query of a V1 CTAS or INSERT is
-      // an inner child of its command, and is padded when the command runs and analyzes it.
-      val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
-      val newPlan = padRelations(plan, scanOwned = flagOn)
-      padRowLevelConditions(padDeleteConditions(
-        ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol = false)))
-    } else {
-      ApplyCharTypePaddingHelper.paddingForStringComparison(
-        plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+    CharVarcharReadMode.fromConf(conf) match {
+      case Some(mode) =>
+        // A DELETE that is not rewritten as a row-level operation does not read its table, so
+        // the table is not padded, and the condition gets the padding instead, see
+        // padDeleteConditions. Under the flag, every plan reads its file sources through the
+        // scan, which normalizes the values it returns, so that all reads of a table have the
+        // same shape and a cache entry that one of them created answers the others. The source
+        // query of a V1 CTAS or INSERT is an inner child of its command, and is padded when the
+        // command runs and analyzes it.
+        val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
+        val newPlan = padRelations(plan, mode, scanOwned = flagOn)
+        padRowLevelConditions(padDeleteConditions(
+          ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol = false)))
+      case None =>
+        ApplyCharTypePaddingHelper.paddingForStringComparison(
+          plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
     }
   }
 
   // Pads the relations of `plan`. A scan-owned file relation is read through the scan, see
   // scanOwnedRead; the other relations keep the projection of readSidePadding.
-  private def padRelations(plan: LogicalPlan, scanOwned: Boolean): LogicalPlan = {
-    val mode = CharVarcharReadMode.fromConf(conf).get
+  private def padRelations(
+      plan: LogicalPlan,
+      mode: CharVarcharReadMode,
+      scanOwned: Boolean): LogicalPlan = {
     plan.transformUpWithNewOutput({
+      // A relation that records a read mode was analyzed already, and keeps the mode it was
+      // analyzed with, whatever the session configs are now. A copy that DeduplicateRelations
+      // renews for the second side of a self-join reaches this rule again, and must read the
+      // files as the first side does.
+      case r: LogicalRelation if r.charVarcharReadMode.isDefined =>
+        r -> Nil
       case r: LogicalRelation if scanOwned && r.relation.isInstanceOf[HadoopFsRelation] &&
           CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
         scanOwnedRead(r, mode)
@@ -121,10 +131,33 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   private def scanOwnedRead(
       relation: LogicalRelation,
       mode: CharVarcharReadMode): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
-    if (relation.charVarcharReadMode.contains(mode)) {
-      relation -> Nil
-    } else {
-      relation.copy(charVarcharReadMode = Some(mode)) -> Nil
+    relation.copy(charVarcharReadMode = Some(mode)) -> Nil
+  }
+
+  /**
+   * The plan that analysis builds for `relation` when the scan does not normalize: the relation
+   * without its read mode, below the padding projection of that mode. The projection keeps the
+   * attributes of the relation, so the plan can replace the relation in a plan above it. A
+   * relation without a read mode is returned as it is.
+   */
+  private[sql] def withReadModeAsProjection(relation: LogicalRelation): LogicalPlan = {
+    relation.charVarcharReadMode match {
+      case Some(mode) =>
+        val projectList = relation.output.map { attr =>
+          CharVarcharUtils.getRawType(attr.metadata).map { rawType =>
+            CharVarcharUtils.addPaddingForScan(
+              attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType)) match {
+              case ne: NamedExpression => ne
+              case other =>
+                Alias(other, attr.name)(
+                  exprId = attr.exprId, explicitMetadata = Some(attr.metadata))
+            }
+          }.getOrElse(attr)
+        }
+        Project(projectList, relation.copy(
+          output = relation.output.map(CharVarcharUtils.cleanAttrMetadata),
+          charVarcharReadMode = None))
+      case None => relation
     }
   }
 

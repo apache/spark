@@ -116,15 +116,11 @@ object EstimationUtils {
   }
 
   /**
-   * Raises the lengths of a column to the length N of the CHAR its non-null values are padded to.
-   * A distinct count of 0 means no non-null values, so there is nothing to pad (ANALYZE then stores
-   * the type's default size as the lengths). The distinct count is left as is. It is too high only
-   * when stored values differ just in trailing spaces, which the padding makes equal.
-   */
-  /**
    * Adjusts the statistics of the CHAR columns of a relation whose scan pads their values, as
    * `getAliasStats` does for the padding above a relation. The padding of a scan is not an
-   * expression of the plan, so the relation applies it to its own statistics.
+   * expression of the plan, so the relation applies it to its own statistics. When the statistics
+   * have a row count, the size is estimated again from the padded lengths, as `ProjectEstimation`
+   * estimates the size of the padding projection.
    */
   def padCharColumnStats(stats: Statistics, output: Seq[Attribute]): Statistics = {
     val padded = output.flatMap { attr =>
@@ -137,12 +133,21 @@ object EstimationUtils {
       stats
     } else {
       val paddedSet = AttributeSet(padded.map(_._1))
-      stats.copy(attributeStats = AttributeMap(
+      val attributeStats = AttributeMap(
         stats.attributeStats.toSeq.filterNot { case (attr, _) => paddedSet.contains(attr) } ++
-          padded))
+          padded)
+      val sizeInBytes = stats.rowCount.fold(stats.sizeInBytes)(
+        getOutputSize(output, _, attributeStats))
+      stats.copy(sizeInBytes = sizeInBytes, attributeStats = attributeStats)
     }
   }
 
+  /**
+   * Raises the lengths of a column to the length N of the CHAR its non-null values are padded to.
+   * A distinct count of 0 means no non-null values, so there is nothing to pad (ANALYZE then stores
+   * the type's default size as the lengths). The distinct count is left as is. It is too high only
+   * when stored values differ just in trailing spaces, which the padding makes equal.
+   */
   private def padToCharLength(stat: ColumnStat, n: Int): ColumnStat = {
     if (stat.distinctCount.contains(BigInt(0))) {
       stat

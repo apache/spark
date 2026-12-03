@@ -168,11 +168,12 @@ case class OptimizeMetadataOnlyQuery(catalog: SessionCatalog) extends Rule[Logic
         case l @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, _)
             if fsRelation.partitionSchema.nonEmpty =>
           val partAttrs = AttributeSet(getPartitionAttrs(fsRelation.partitionSchema.map(_.name), l))
-          // A scan that normalizes CHAR/VARCHAR partition values must not answer from the raw
-          // partition metadata, which holds the values as stored in the directory names.
+          // A normalized CHAR/VARCHAR partition column is not answered from the raw partition
+          // metadata, which holds the values as stored in the directory names. Leaving it out of
+          // the partition attributes rejects only the queries that read it.
           val normalizedAttrs = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
             l.charVarcharReadMode, l.output))
-          if (normalizedAttrs.intersect(partAttrs).isEmpty) Some((partAttrs, l)) else None
+          Some((partAttrs -- normalizedAttrs, l))
 
         case relation: HiveTableRelation if relation.tableMeta.partitionColumnNames.nonEmpty =>
           val partAttrs = AttributeSet(

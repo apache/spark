@@ -18,15 +18,18 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.io.File
+import java.nio.file.Files
 
 import org.apache.spark.{SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, EqualTo, Literal, Or}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -89,6 +92,62 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         assert(scan.dataFilters.isEmpty)
         assert(scan.partitionFilters.isEmpty)
         assert(scan.storageFilters.isEmpty)
+      }
+    }
+  }
+
+  test("a normalizing scan pushes a filter on a column that it does not normalize") {
+    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("np", "nb") {
+        sql("CREATE TABLE np (k INT, c CHAR(5)) USING parquet")
+        sql("INSERT INTO np VALUES (1, 'a'), (2, 'b')")
+        val df = sql("SELECT c FROM np WHERE k = 1")
+        checkAnswer(df, Row("a    "))
+        val scan = scanOf(df)
+        assert(scan.normalization.isDefined)
+        assert(scan.dataFilters.exists {
+          case EqualTo(k: Attribute, Literal(1, _)) => k.name == "k"
+          case _ => false
+        }, scan.dataFilters)
+        assert(scan.metadata("PushedFilters").contains("EqualTo(k,1)"), scan.metadata)
+
+        sql("CREATE TABLE nb (k INT, c CHAR(5)) USING parquet CLUSTERED BY (k) INTO 4 BUCKETS")
+        sql("INSERT INTO nb VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        val bucketDf = sql("SELECT c FROM nb WHERE k = 1")
+        checkAnswer(bucketDf, Row("a    "))
+        val bucketScan = scanOf(bucketDf)
+        assert(bucketScan.normalization.isDefined)
+        assert(bucketScan.optionalBucketSet.map(_.cardinality()).contains(1),
+          bucketScan.optionalBucketSet)
+      }
+    }
+  }
+
+  test("a filter on a normalized partition column gives the reader its data part") {
+    withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("pd") {
+        sql("CREATE TABLE pd (d INT, c CHAR(3)) USING parquet PARTITIONED BY (c)")
+        sql("INSERT INTO pd VALUES (1, 'a'), (2, 'a'), (1, 'b'), (2, 'b'), (1, 'c')")
+        val query = "SELECT d, c FROM pd WHERE (c = 'a' AND d = 1) OR (c = 'b' AND d = 2)"
+        val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+        assert(expected.map(_.getInt(0)).sorted === Seq(1, 2))
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            val df = sql(query)
+            checkAnswer(df, expected)
+            val scan = scanOf(df)
+            assert(scan.normalization.isDefined === (flag == scanOn), flag)
+            assert(scan.dataFilters.exists {
+              case Or(EqualTo(d1: Attribute, Literal(1, _)),
+                  EqualTo(d2: Attribute, Literal(2, _))) =>
+                d1.name == "d" && d2.name == "d"
+              case _ => false
+            }, s"$flag: ${scan.dataFilters}")
+            assert(scan.metadata("PushedFilters").contains("Or(EqualTo(d,1),EqualTo(d,2))"),
+              s"$flag: ${scan.metadata}")
+            assert(scan.selectedPartitions.partitionCount == 2, flag)
+          }
+        }
       }
     }
   }
@@ -209,6 +268,54 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         spark.catalog.cacheTable("t")
         sql("UNCACHE TABLE t")
         assert(!spark.catalog.isCached("t"))
+      }
+    }
+  }
+
+  test("REFRESH, DROP and UNCACHE TABLE reach a cache entry built under the other flag value") {
+    val cacheManager = spark.sharedState.cacheManager
+    for {
+      cacheFlag <- Seq(scanOn, scanOff)
+      commandFlag <- Seq(scanOff, scanOn)
+    } {
+      val desc = s"cached with ${cacheFlag._2}, command with ${commandFlag._2}"
+      spark.catalog.clearCache()
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        Seq("ab").toDF("c").write.parquet(path)
+        withTable("rt") {
+          sql(s"CREATE TABLE rt (c CHAR(5)) USING parquet LOCATION '$path'")
+          withSQLConf(cacheFlag) {
+            sql("CACHE TABLE rt")
+            checkAnswer(sql("SELECT c FROM rt"), Row("ab   "))
+          }
+          // A file that only a REFRESH TABLE makes visible to the cache entry. It is moved in
+          // rather than appended, as an append by Spark re-caches the entries of its path.
+          val extra = new File(dir, "extra").getAbsolutePath
+          Seq("cd").toDF("c").coalesce(1).write.parquet(extra)
+          val file = new File(extra).listFiles().filter(_.getName.endsWith(".parquet")).head
+          Files.move(file.toPath, new File(path, "extra-" + file.getName).toPath)
+          withSQLConf(commandFlag) {
+            sql("REFRESH TABLE rt")
+          }
+          withSQLConf(cacheFlag) {
+            val df = sql("SELECT c FROM rt")
+            assert(df.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation]),
+              desc)
+            checkAnswer(df, Seq(Row("ab   "), Row("cd   ")))
+          }
+          withSQLConf(commandFlag) {
+            sql("UNCACHE TABLE rt")
+          }
+          assert(cacheManager.isEmpty, desc)
+          withSQLConf(cacheFlag) {
+            sql("CACHE TABLE rt")
+          }
+          withSQLConf(commandFlag) {
+            sql("DROP TABLE rt")
+          }
+          assert(cacheManager.isEmpty, desc)
+        }
       }
     }
   }
@@ -353,6 +460,44 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               checkAnswer(df, Row(1))
               assert(scanOf(df).selectedPartitions.totalNumberOfFiles == 1, flag)
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("standard semantics: filters on CHAR and VARCHAR partition columns prune as without " +
+      "the flag") {
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      withTempDir { dir =>
+        // The directories hold the raw values, as an external writer leaves them: unpadded CHAR
+        // values, and a VARCHAR(3) value longer than 3 only by trailing blanks, which the check
+        // trims. Under standard semantics a CHAR column is compared with a STRING as a STRING,
+        // so the filters on c compare the padded values.
+        val path = new File(dir, "data").getAbsolutePath
+        Seq((1, "a", "abc  "), (2, "b", "abc"), (3, "a", "x")).toDF("id", "c", "v")
+          .write.partitionBy("c", "v").parquet(path)
+        withTable("sv") {
+          sql(s"CREATE TABLE sv (id INT, c CHAR(3), v VARCHAR(3)) USING parquet " +
+            s"PARTITIONED BY (c, v) LOCATION '$path'")
+          sql("ALTER TABLE sv RECOVER PARTITIONS")
+          Seq(
+            "SELECT id, c, v FROM sv WHERE v = 'abc'" -> 2,
+            "SELECT id, c, v FROM sv WHERE c = 'a  '" -> 2,
+            "SELECT id, c, v FROM sv WHERE c = 'b  ' AND v = 'abc'" -> 1).foreach {
+            case (query, numPartitions) =>
+              val expected = withSQLConf(scanOff) {
+                val df = sql(query)
+                assert(scanOf(df).selectedPartitions.partitionCount == numPartitions, query)
+                df.collect().toSeq
+              }
+              assert(expected.size == numPartitions, query)
+              withSQLConf(scanOn) {
+                val df = sql(query)
+                assert(scanNormalizes(df), query)
+                assert(scanOf(df).selectedPartitions.partitionCount == numPartitions, query)
+                checkAnswer(df, expected)
+              }
           }
         }
       }
@@ -506,6 +651,25 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("the metadata-only optimization answers a partition column next to a normalized one") {
+    withSQLConf(scanOn, SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("mt") {
+        sql("CREATE TABLE mt (v INT, c CHAR(5), y INT) USING parquet PARTITIONED BY (c, y)")
+        sql("INSERT INTO mt VALUES (1, 'a', 10), (2, 'bc', 20)")
+        val maxY = sql("SELECT max(y) FROM mt")
+        checkAnswer(maxY, Row(20))
+        assert(maxY.queryExecution.sparkPlan.collectFirst {
+          case s: FileSourceScanExec => s
+        }.isEmpty)
+        val maxC = sql("SELECT max(c) FROM mt")
+        checkAnswer(maxC, Row("bc   "))
+        // The metadata-only rule would replace the scan with the partition metadata.
+        scanOf(maxC)
+      }
+    }
+  }
+
   test("the scan normalizes nested CHAR fields, elements and values, with schema pruning") {
     withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
       withTempDir { dir =>
@@ -556,6 +720,64 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  private def readModesOf(df: DataFrame): Seq[Option[CharVarcharReadMode]] =
+    df.queryExecution.optimizedPlan.collect { case r: LogicalRelation => r.charVarcharReadMode }
+
+  private val standardOn = SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true"
+  private val standardOff = SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false"
+
+  test("both sides of a self-join over a view keep the read mode the view was analyzed with") {
+    // 'abc  ' is longer than VARCHAR(3) only by trailing blanks: the check trims it, the padding
+    // keeps it, so a side read with the check would join one row less.
+    withRawTable {
+      withView("vw") {
+        withSQLConf(standardOff) {
+          sql("CREATE VIEW vw AS SELECT c, v FROM t")
+        }
+        val query = "SELECT a.v, b.v FROM vw a JOIN vw b ON a.v = b.v"
+        withSQLConf(standardOn) {
+          val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+          assert(expected.size == 3)
+          withSQLConf(scanOn) {
+            val df = sql(query)
+            assert(readModesOf(df) === Seq.fill(2)(Some(CharVarcharReadMode.Padding)))
+            checkAnswer(df, expected)
+          }
+        }
+      }
+    }
+  }
+
+  test("both sides of a self-join of a DataFrame keep the read mode it was analyzed with") {
+    withRawTable {
+      def selfJoin(df: DataFrame): DataFrame = df.alias("a").join(df.alias("b"),
+        col("a.v") === col("b.v")).select(col("a.v"), col("b.v"))
+      withSQLConf(scanOn) {
+        val df = withSQLConf(standardOff) { spark.table("t") }
+        withSQLConf(standardOn) {
+          val joined = selfJoin(df)
+          assert(readModesOf(joined) === Seq.fill(2)(Some(CharVarcharReadMode.Padding)))
+          assert(joined.collect().length == 3)
+          // A fresh query under standard semantics checks the values.
+          assert(scanOf(sql("SELECT c, v FROM t")).normalization
+            .exists(_.mode == CharVarcharReadMode.Check))
+        }
+      }
+      // With the flag off, a DataFrame analyzed with it on still reads through the scan, and the
+      // renewed side gets no padding projection either.
+      val df = withSQLConf(scanOn) { spark.table("t") }
+      withSQLConf(scanOff) {
+        val joined = selfJoin(df)
+        assert(!joined.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+          case _: StaticInvoke => true
+          case _ => false
+        })))
+        assert(readModesOf(joined) === Seq.fill(2)(Some(CharVarcharReadMode.Padding)))
+        assert(joined.collect().length == 3)
+      }
+    }
+  }
+
   test("a cache over a normalizing scan is a repeatable read") {
     // The read-side projection evaluates StaticInvoke expressions, which a cache does not trust
     // to be repeatable; the normalization inside the scan is not an expression.
@@ -590,13 +812,34 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
           withSQLConf(scanOff, SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
             sql("ANALYZE TABLE st COMPUTE STATISTICS FOR COLUMNS c")
           }
-          Seq(scanOff, scanOn).foreach { flag =>
+          val sizes = Seq(scanOff, scanOn).map { flag =>
             withSQLConf(flag, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
               val plan = sql("SELECT c FROM st").queryExecution.optimizedPlan
               val stat = plan.stats.attributeStats.values.head
               assert(stat.maxLen.contains(10L), flag)
+              plan.stats.sizeInBytes
             }
           }
+          // The size is estimated from the padded lengths too, as for the projection.
+          assert(sizes.distinct.size == 1, sizes)
+        }
+      }
+    }
+  }
+
+  test("without plan statistics, a read mode does not change the statistics of a relation") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "false", SQLConf.PLAN_STATS_ENABLED.key -> "false") {
+      withTable("ns") {
+        sql("CREATE TABLE ns (c CHAR(10), i INT) USING parquet")
+        sql("INSERT INTO ns VALUES ('ab', 1)")
+        sql("ANALYZE TABLE ns COMPUTE STATISTICS FOR COLUMNS c, i")
+        withSQLConf(scanOn) {
+          val relation = sql("SELECT * FROM ns").queryExecution.analyzed.collectFirst {
+            case r: LogicalRelation => r
+          }.getOrElse(fail("no relation"))
+          assert(relation.charVarcharReadMode.isDefined)
+          assert(relation.computeStats() ===
+            relation.copy(charVarcharReadMode = None).computeStats())
         }
       }
     }

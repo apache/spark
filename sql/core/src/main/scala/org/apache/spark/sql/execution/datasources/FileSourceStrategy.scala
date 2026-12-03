@@ -202,8 +202,8 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
 
       // A scan that normalizes a CHAR/VARCHAR column returns the normalized value, which a
       // filter on the column must compare. The reader only sees the raw value, so such a filter
-      // is not used for bucket pruning or pushdown to the reader. It prunes partitions through its
-      // normalized value, see below, and stays above the scan if it cannot.
+      // is not offered to the reader as it is. It prunes partitions through its normalized value,
+      // see below, and stays above the scan if it cannot.
       val normalizedColumns =
         CharVarcharReadNormalization.normalizedAttributes(l.charVarcharReadMode, l.output)
       val normalizedOutput = AttributeSet(normalizedColumns)
@@ -241,10 +241,24 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
         case (orig, rewritten) if (orig ne rewritten) && partitionKeyFilters.contains(rewritten) =>
           orig
       }
+      // A filter whose normalized columns are all partition columns still gives bucket pruning
+      // and the reader its parts on the other columns, such as `d = 1 OR d = 2` of
+      // `(c = 'a' AND d = 1) OR (c = 'b' AND d = 2)` for a normalized partition column c. They
+      // get its rewrite, whose parts on partition columns the data filters drop. A filter on a
+      // normalized data column stays out of both.
+      val readerFilters = if (normalizedOutput.isEmpty) {
+        normalizedFilters
+      } else {
+        DataSourceStrategy.normalizeExprs(partitionFilterPairs.collect {
+          case (orig, rewritten)
+              if orig.references.filter(normalizedOutput.contains).subsetOf(partitionSet) =>
+            rewritten
+        }, l.output)
+      }
 
       val bucketSpec: Option[BucketSpec] = fsRelation.bucketSpec
       val bucketSet = if (shouldPruneBuckets(bucketSpec)) {
-        genBucketSet(normalizedFilters, bucketSpec.get)
+        genBucketSet(readerFilters, bucketSpec.get)
       } else {
         None
       }
@@ -258,7 +272,7 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       // Scalar subquery can be pushed down as data filter at runtime, since we always
       // execute subquery first.
       // It has no meaning to push down bloom filter, so skip it.
-      val normalizedFiltersWithScalarSubqueries = normalizedFilters
+      val normalizedFiltersWithScalarSubqueries = readerFilters
         .filterNot(e => e.containsPattern(PLAN_EXPRESSION) && !e.containsPattern(SCALAR_SUBQUERY))
         .filterNot(_.isInstanceOf[BloomFilterMightContain])
       val dataFilters = normalizedFiltersWithScalarSubqueries.flatMap { f =>
