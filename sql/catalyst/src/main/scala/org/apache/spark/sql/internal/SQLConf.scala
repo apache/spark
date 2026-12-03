@@ -4732,21 +4732,6 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED =
-    buildConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled")
-      .internal()
-      .doc("When true, the stateful operators for streaming query will be checked for possible " +
-        "correctness issue due to global watermark. The correctness issue comes from queries " +
-        "containing stateful operation which can emit rows older than the current watermark " +
-        "plus allowed late record delay, which are \"late rows\" in downstream stateful " +
-        "operations and these rows can be discarded. Please refer the programming guide doc for " +
-        "more details. Once the issue is detected, Spark will throw analysis exception. " +
-        "When this config is disabled, Spark will just print warning message for users. " +
-        "Prior to Spark 3.1.0, the behavior is disabling this config.")
-      .version("3.1.0")
-      .booleanConf
-      .createWithDefault(true)
-
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
       .internal()
@@ -10353,7 +10338,11 @@ object SQLConf {
         s"Use '${AVRO_REBASE_MODE_IN_WRITE.key}' instead."),
       RemovedConfig("spark.sql.legacy.avro.datetimeRebaseModeInRead", "4.0.0",
         LegacyBehaviorPolicy.CORRECTED.toString,
-        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead.")
+        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead."),
+      RemovedConfig("spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "4.5.0",
+        "true",
+        "It was removed so that a streaming query whose stateful operators can drop rows as " +
+          "late, and return wrong results, always fails. The error says how to fix the query.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
@@ -10532,9 +10521,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def isUnsupportedOperationCheckEnabled: Boolean = getConf(UNSUPPORTED_OPERATION_CHECK_ENABLED)
 
   def useDeprecatedKafkaOffsetFetching: Boolean = getConf(USE_DEPRECATED_KAFKA_OFFSET_FETCHING)
-
-  def statefulOperatorCorrectnessCheckEnabled: Boolean =
-    getConf(STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED)
 
   def fileStreamSinkMetadataIgnored: Boolean = getConf(FILESTREAM_SINK_METADATA_IGNORED)
 

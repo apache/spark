@@ -257,7 +257,6 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     expectedMsgs = Seq("flatMapGroupsWithState in append mode", "update"))
 
   // FlatMapGroupsWithState(Append) in streaming with aggregation
-  // Only supported when `spark.sql.streaming.statefulOperator.correctnessCheck` is disabled.
   for (outputMode <- Seq(Append, Update, Complete)) {
     assertSupportedInStreamingPlan(
       "flatMapGroupsWithState - flatMapGroupsWithState(Append) " +
@@ -268,8 +267,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         TestFlatMapGroupsWithState(
           null, att, att, Seq(att), Seq(att), att, null, Append, isMapGroupsWithState = false, null,
           streamRelation)),
-      outputMode = outputMode,
-      SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false")
+      outputMode = outputMode)
   }
 
   assertNotSupportedInStreamingPlan(
@@ -298,7 +296,6 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
   }
 
   // multiple FlatMapGroupsWithStates
-  // Only supported when `spark.sql.streaming.statefulOperator.correctnessCheck` is disabled.
   assertSupportedInStreamingPlan(
     "flatMapGroupsWithState - multiple flatMapGroupsWithStates on streaming relation and all are " +
       "in append mode",
@@ -306,8 +303,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       isMapGroupsWithState = false, null,
       TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null, Append,
         isMapGroupsWithState = false, null, streamRelation)),
-    outputMode = Append,
-    SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false")
+    outputMode = Append)
 
   assertNotSupportedInStreamingPlan(
     "flatMapGroupsWithState -  multiple flatMapGroupsWithStates on s streaming relation but some" +
@@ -574,6 +570,53 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     "aggregate - multiple streaming aggregations - complete",
     Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)),
     outputMode = Complete)
+
+  test("Global watermark limit - the error says how to fix each rejected shape") {
+    def eventTimeTimeoutFmgws(child: LogicalPlan): LogicalPlan =
+      TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null, Append,
+        isMapGroupsWithState = false, GroupStateTimeout.EventTimeTimeout(), child)
+    val eventTimeTimeoutPandas = FlatMapGroupsInPandasWithState(att, Seq(att), Seq(att),
+      new StructType(), Append, GroupStateTimeout.EventTimeTimeout(), streamRelation)
+    val cases = Seq(
+      (Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)), Update,
+        "after a streaming aggregation in Update output mode",
+        "run the query in Append output mode"),
+      (Aggregate(Nil, aggExprs("c"), Distinct(streamRelation)), Complete,
+        "after a streaming distinct in Complete output mode",
+        "run the query in Append output mode"),
+      (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(streamRelation)), Append,
+        "after flatMapGroupsWithState or mapGroupsWithState with an event time timeout",
+        "use transformWithState with an event time column instead"),
+      (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutPandas), Append,
+        "after applyInPandasWithState with an event time timeout",
+        "use transformWithState with an event time column instead"))
+    cases.foreach { case (plan, outputMode, source, fix) =>
+      val e = intercept[AnalysisException] {
+        UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
+          wrapInStreaming(plan), outputMode)
+      }
+      assert(e.message.contains(s"The query has a stateful operator $source"), e.message)
+      assert(e.message.contains(s"To fix the query, $fix"), e.message)
+      assert(e.message.contains("run the downstream stateful operator in a separate query"))
+      assert(!e.message.contains("checkCorrectness"), e.message)
+    }
+  }
+
+  test("Global watermark limit - the removed config cannot turn the check off") {
+    val key = "spark.sql.streaming.statefulOperator.checkCorrectness.enabled"
+    val conf = new SQLConf
+    conf.setConfString(key, "true")
+    val e = intercept[AnalysisException] {
+      conf.setConfString(key, "false")
+    }
+    checkError(
+      exception = e,
+      condition = "_LEGACY_ERROR_TEMP_1226",
+      parameters = Map(
+        "configName" -> key,
+        "version" -> "4.5.0",
+        "comment" -> SQLConf.removedSQLConfigs(key).comment))
+  }
 
   assertPassOnGlobalWatermarkLimit(
     "flatMapGroupsWithState - flatMapGroupsWithState(Append) " +
@@ -1385,13 +1428,12 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       outputMode: OutputMode): Unit = {
     test(s"Global watermark limit - $testNamePostfix") {
       if (expectFailure) {
-        withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "true") {
-          val e = intercept[AnalysisException] {
-            UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
-              wrapInStreaming(plan), outputMode)
-          }
-          assert(e.message.contains("Detected pattern of possible 'correctness' issue"))
+        val e = intercept[AnalysisException] {
+          UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
+            wrapInStreaming(plan), outputMode)
         }
+        assert(e.message.contains("Detected pattern of possible 'correctness' issue"))
+        assert(e.message.contains("To fix the query"))
       } else {
         UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
           wrapInStreaming(plan), outputMode)

@@ -19,8 +19,6 @@ package org.apache.spark.sql.catalyst.analysis
 
 import java.util.Locale
 
-import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, CurrentDate, CurrentTimestampLike, Expression, GroupingSets, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
@@ -35,7 +33,7 @@ import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
 /**
  * Analyzes the presence of unsupported operations in a logical plan.
  */
-object UnsupportedOperationChecker extends Logging {
+object UnsupportedOperationChecker {
 
   // Pipeline definition commands are always root plans and must reach SparkStrategies.Pipelines
   // for their dedicated errors. Materialized views are intentionally excluded because their
@@ -124,35 +122,50 @@ object UnsupportedOperationChecker extends Logging {
   }
 
   /**
-   * Checks for possible correctness issue in chained stateful operators. The behavior is
-   * controlled by SQL config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled`.
-   * Once it is enabled, an analysis exception will be thrown. Otherwise, Spark will just
-   * print a warning message.
+   * Describes an operator that [[ifCannotBeFollowedByStatefulOperation]] matches, and how to
+   * change the query so that no stateful operator follows it.
+   */
+  private def describeLateRowsSource(
+      p: LogicalPlan, outputMode: OutputMode): (String, String) = p match {
+    case _: FlatMapGroupsWithState | _: FlatMapGroupsInPandasWithState =>
+      val api = p match {
+        case _: FlatMapGroupsWithState => "flatMapGroupsWithState or mapGroupsWithState"
+        case _ => "applyInPandasWithState"
+      }
+      (s"$api with an event time timeout",
+        "use transformWithState with an event time column instead, so that downstream " +
+          "operators get the event time of its output; or, if the logic does not need event " +
+          "time, use a processing time timeout or no timeout")
+    case _ =>
+      val op = if (p.isInstanceOf[Distinct]) "distinct" else "aggregation"
+      (s"a streaming $op in $outputMode output mode",
+        "run the query in Append output mode, which needs a watermark on a grouping column " +
+          s"of the $op")
+  }
+
+  /**
+   * Checks for possible correctness issue in chained stateful operators: an operator that can
+   * emit rows older than the watermark, followed by a stateful operator that would drop those
+   * rows as late. Such a query always fails, as it can return wrong results.
    */
   def checkStreamingQueryGlobalWatermarkLimit(plan: LogicalPlan, outputMode: OutputMode): Unit = {
-    val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled
-    try {
-      plan.foreach { subPlan =>
-        if (isStatefulOperation(subPlan)) {
-          subPlan.find { p =>
-            (p ne subPlan) && ifCannotBeFollowedByStatefulOperation(p, outputMode)
-          }.foreach { _ =>
-            val errorMsg = "Detected pattern of possible 'correctness' issue " +
-              "due to global watermark. " +
-              "The query contains stateful operation which can emit rows older than " +
-              "the current watermark plus allowed late record delay, which are \"late rows\"" +
-              " in downstream stateful operations and these rows can be discarded. " +
-              "Please refer the programming guide doc for more details. If you understand " +
-              "the possible risk of correctness issue and still need to run the query, " +
-              "you can disable this check by setting the config " +
-              "`spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false."
-            throwError(errorMsg)(plan)
-          }
+    plan.foreach { subPlan =>
+      if (isStatefulOperation(subPlan)) {
+        subPlan.find { p =>
+          (p ne subPlan) && ifCannotBeFollowedByStatefulOperation(p, outputMode)
+        }.foreach { p =>
+          val (source, fix) = describeLateRowsSource(p, outputMode)
+          val errorMsg = "Detected pattern of possible 'correctness' issue " +
+            s"due to global watermark. The query has a stateful operator after $source, " +
+            "which can emit rows older than the watermark. The downstream stateful operator " +
+            "treats those rows as late and drops them, so the query can return wrong " +
+            s"results. To fix the query, $fix. Alternatively, write the output of the " +
+            "upstream operator to a sink, and run the downstream stateful operator in a " +
+            "separate query that reads from it. See the Structured Streaming programming " +
+            "guide for details."
+          throwError(errorMsg)(plan)
         }
       }
-    } catch {
-      case e: AnalysisException if !failWhenDetected =>
-        logWarning(log"${MDC(ANALYSIS_ERROR, e.message)};\n${MDC(QUERY_PLAN, plan)}", e)
     }
   }
 
