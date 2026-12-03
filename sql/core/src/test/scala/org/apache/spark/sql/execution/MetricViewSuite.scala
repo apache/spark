@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.{AnalysisException, QueryTest}
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -166,6 +166,31 @@ abstract class MetricViewSuite extends QueryTest {
           sql("SELECT sum(count), avg(price) FROM test_table WHERE upper(region) = 'REGION_1'")
         )
       }
+    }
+  }
+
+  test("SPARK-62275: apply a measure filter to the underlying aggregates") {
+    val columns = testMetricViewColumns :+ Column(
+      "filtered_count",
+      MeasureExpression("sum(count) FILTER (WHERE product = 'product_1') + count(price)"),
+      testMetricViewColumns.size)
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, columns)
+    withMetricView(testMetricViewName, metricView) {
+      checkAnswer(
+        sql("SELECT measure(count_sum), " +
+          "measure(filtered_count) FILTER (WHERE region = 'region_1') FROM test_metric_view"),
+        sql("SELECT sum(count), " +
+          "sum(count) FILTER (WHERE product = 'product_1' AND region = 'region_1') + " +
+          "count(price) FILTER (WHERE region = 'region_1') FROM test_table"))
+
+      checkAnswer(
+        sql(s"""
+           |SELECT measure(count_sum) FILTER (WHERE region = 'region_1'),
+           |       measure(count_sum) FILTER (WHERE region = 'region_2'),
+           |       measure(count_sum)
+           |FROM $testMetricViewName
+           |""".stripMargin),
+        Row(150L, 70L, 360L))
     }
   }
 
