@@ -1562,8 +1562,8 @@ class DataSourceLookupReader(ABC):
             :meth:`selectLookupPredicates` returned. Spark sends no two equal parameter rows.
             Only the fields of `<=>` predicates can be `None`; a `None` there matches a stored
             NULL. When a selected range predicate reads a stream column, each request holds
-            exactly one parameter row. The list and its tuples are read-only. Each value has the Python
-            type for the data type of its :class:`LookupParameter`:
+            exactly one parameter row. The list and its tuples are read-only. Each value has the
+            Python type for the data type of its :class:`LookupParameter`:
 
             - an integral type: `int`
             - BOOLEAN: `bool`
