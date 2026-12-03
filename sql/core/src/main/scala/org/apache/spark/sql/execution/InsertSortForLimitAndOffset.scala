@@ -76,11 +76,27 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
     case p: UnaryExecNode if
         p.isInstanceOf[LocalLimitExec] ||
           p.isInstanceOf[WholeStageCodegenExec] ||
-          p.isInstanceOf[FilterExec] ||
-          // It outputs every column of its child, so the ordering columns pass through it.
-          p.isInstanceOf[EvalColumnarUDFsExec] =>
+          p.isInstanceOf[FilterExec] =>
       extractOrderingAndPropagateOrderingColumns(p.child) match {
         case Some((ordering, newChild)) => Some((ordering, p.withNewChildren(Seq(newChild))))
+        case _ => None
+      }
+    case p: EvalColumnarUDFsExec =>
+      extractOrderingAndPropagateOrderingColumns(p.child) match {
+        case Some((ordering, newChild)) =>
+          // As the evaluation of Python UDFs below, it passes on only the columns of its child
+          // that its parent uses, so the ordering columns that it does not are added.
+          val newEval = p.withNewChildren(Seq(newChild)).asInstanceOf[EvalColumnarUDFsExec]
+          val missingCols = ordering.flatMap(_.references).distinct
+            .filterNot(newEval.outputSet.contains)
+          if (missingCols.isEmpty) {
+            Some((ordering, newEval))
+          } else {
+            val newEvalWithCols =
+              newEval.copy(requiredChildOutput = newEval.requiredChildOutput ++ missingCols)
+            newEvalWithCols.copyTagsFrom(p)
+            Some((ordering, newEvalWithCols))
+          }
         case _ => None
       }
     case p: EvalPythonExec =>

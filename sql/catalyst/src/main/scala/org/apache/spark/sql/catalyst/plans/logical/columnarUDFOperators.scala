@@ -21,15 +21,20 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Colum
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EVAL_COLUMNAR_UDF, TreePattern}
 
 /**
- * Evaluates calls of columnar user-defined functions: its output is the output of its child
- * followed by one column per call. The arguments of the calls are attributes of the child.
+ * Evaluates calls of columnar user-defined functions: its output is the columns of its child
+ * that it passes on (`requiredChildOutput`), followed by one column per call. The arguments of
+ * the calls are attributes of the child.
+ *
+ * `ColumnPruning` narrows `requiredChildOutput` to the columns that are used above, so that no
+ * projection, which is a row-based operator, is needed above the node to drop the others.
  */
 case class EvalColumnarUDFs(
     udfs: Seq[ColumnarUDF],
     resultAttrs: Seq[Attribute],
+    requiredChildOutput: Seq[Attribute],
     child: LogicalPlan) extends UnaryNode {
 
-  override def output: Seq[Attribute] = child.output ++ resultAttrs
+  override def output: Seq[Attribute] = requiredChildOutput ++ resultAttrs
 
   override def producedAttributes: AttributeSet = AttributeSet(resultAttrs)
 
@@ -42,4 +47,14 @@ case class EvalColumnarUDFs(
 
   override protected def withNewChildInternal(newChild: LogicalPlan): EvalColumnarUDFs =
     copy(child = newChild)
+}
+
+object EvalColumnarUDFs {
+  /** A node that passes on every column of its child. */
+  def apply(
+      udfs: Seq[ColumnarUDF],
+      resultAttrs: Seq[Attribute],
+      child: LogicalPlan): EvalColumnarUDFs = {
+    EvalColumnarUDFs(udfs, resultAttrs, child.output, child)
+  }
 }

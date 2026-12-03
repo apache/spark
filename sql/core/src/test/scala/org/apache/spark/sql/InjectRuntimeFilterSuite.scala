@@ -2352,7 +2352,8 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     spark.udf.registerColumnar(ColumnarUserDefinedFunction.create(
       "col_udf", Seq(LongType), LongType, new AddOneFunction))
     withUserDefinedFunction("col_udf" -> true) {
-      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
         val queries = Seq(
           // In a filter of the creation side.

@@ -17,11 +17,15 @@
 
 package org.apache.spark.sql.execution.columnar.udf
 
-import java.util.{Collections, IdentityHashMap}
+import java.nio.ByteBuffer
+import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
+import scala.collection.mutable
 import scala.util.control.NonFatal
 
-import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.{SparkEnv, SparkException, TaskContext}
+import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BindReferences, BoundReference, ColumnarUDF, SortOrder}
@@ -33,23 +37,25 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
-import org.apache.spark.sql.types.{DataType, StructType, UserDefinedType}
+import org.apache.spark.sql.types.{DataType, DayTimeIntervalType, StringType, StructType, TimeType, UserDefinedType, YearMonthIntervalType}
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{TaskInputThreads, Utils}
 
 /** Plans the evaluation of columnar user-defined functions. */
 object ColumnarUDFEvals extends SparkStrategy {
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case EvalColumnarUDFs(udfs, resultAttrs, child) =>
-      EvalColumnarUDFsExec(udfs, resultAttrs, planLater(child)) :: Nil
+    case EvalColumnarUDFs(udfs, resultAttrs, requiredChildOutput, child) =>
+      EvalColumnarUDFsExec(udfs, resultAttrs, requiredChildOutput, planLater(child)) :: Nil
     case _ => Nil
   }
 }
 
 /**
  * Evaluates calls of columnar user-defined functions, one batch at a time. The input and the
- * output are columnar: an output batch is the columns of the input batch, as they are, followed
- * by one column per call. The arguments of the calls are columns of the child.
+ * output are columnar: an output batch is the columns of the input batch that the node passes
+ * on (`requiredChildOutput`), as they are, followed by one column per call. The arguments of
+ * the calls are columns of the child. The node finds the columns of its child by their
+ * attributes, so the child can have more columns than the node reads, in any order.
  *
  * This node runs the implementation of each function that Spark can run, its
  * [[ColumnarScalarFunction]]. An engine that replaces Spark's operators can replace this node
@@ -60,9 +66,10 @@ object ColumnarUDFEvals extends SparkStrategy {
 case class EvalColumnarUDFsExec(
     udfs: Seq[ColumnarUDF],
     resultAttrs: Seq[Attribute],
+    requiredChildOutput: Seq[Attribute],
     child: SparkPlan) extends UnaryExecNode {
 
-  override def output: Seq[Attribute] = child.output ++ resultAttrs
+  override def output: Seq[Attribute] = requiredChildOutput ++ resultAttrs
 
   override def producedAttributes: AttributeSet = AttributeSet(resultAttrs)
 
@@ -72,10 +79,21 @@ case class EvalColumnarUDFsExec(
 
   override def supportsColumnar: Boolean = true
 
+  // The ordinals, in the input batch, of the columns that are passed on.
+  private def requiredChildOrdinals: Seq[Int] = requiredChildOutput.map { attr =>
+    val ordinal = child.output.indexWhere(_.exprId == attr.exprId)
+    if (ordinal < 0) {
+      throw SparkException.internalError(s"$attr is not a column of the child of $nodeName.")
+    }
+    ordinal
+  }
+
   // The columns of the child are passed on as they are, so they keep the classes that the
   // child declares, which the generated code of the operators above reads them with.
-  override def vectorTypes: Option[Seq[String]] = child.vectorTypes.map(
-    _ ++ Seq.fill(resultAttrs.length)(classOf[ColumnVector].getName))
+  override def vectorTypes: Option[Seq[String]] = child.vectorTypes.map { types =>
+    requiredChildOrdinals.map(types) ++
+      Seq.fill(resultAttrs.length)(classOf[ColumnVector].getName)
+  }
 
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
@@ -93,26 +111,38 @@ case class EvalColumnarUDFsExec(
           udf.name, udf.engineImplementations.map(_.kind))
       }
     }.toArray
+    // The instances that the calls of this node use: the calls of one instance share it. The
+    // index of the instance of each call, and the first call of each instance, which names the
+    // instance in an error.
+    val instanceIndexes = new IdentityHashMap[ColumnarScalarFunction, Integer]
+    val firstCallOfInstance = mutable.ArrayBuffer[Int]()
+    val instanceOfCall: Array[Int] = driverFunctions.zipWithIndex.map { case (function, i) =>
+      instanceIndexes.computeIfAbsent(function, _ => {
+        firstCallOfInstance += i
+        firstCallOfInstance.length - 1
+      }).intValue()
+    }
+    val firstCalls: Array[Int] = firstCallOfInstance.toArray
     // The closures of the nodes of a stage are serialized together, so the nodes would share one
     // instance of a function that several of them call, and an operator between them can read
-    // its child from another thread. The functions are serialized apart here, so that each
-    // partition of this node reads its own instances, which only this node calls.
-    // They are serialized together, so that the calls of one instance still share it.
-    val serializedFunctions: Array[Byte] = try {
-      Utils.serialize(driverFunctions)
-    } catch {
-      case NonFatal(e) =>
-        // The failure is reported for the function that cannot be serialized on its own.
-        val failed = driverFunctions.indices.find { i =>
-          try {
-            Utils.serialize(driverFunctions(i))
-            false
-          } catch {
-            case NonFatal(_) => true
-          }
-        }.getOrElse(0)
-        throw QueryExecutionErrors.columnarUDFNotSerializableError(udfs(failed).name, e)
+    // its child from another thread. The instances are serialized apart here, so that each
+    // partition of this node reads its own instances, which only this node calls. They are
+    // written and read by the closure serializer, as the function of a Scala UDF is.
+    val serializedInstances: Array[Array[Byte]] = {
+      val serializer = SparkEnv.get.closureSerializer.newInstance()
+      firstCalls.map { i =>
+        try {
+          val buffer = serializer.serialize[ColumnarScalarFunction](driverFunctions(i))
+          val bytes = new Array[Byte](buffer.remaining())
+          buffer.get(bytes)
+          bytes
+        } catch {
+          case NonFatal(e) =>
+            throw QueryExecutionErrors.columnarUDFNotSerializableError(udfs(i).name, e)
+        }
+      }
     }
+    val passedOnOrdinals: Array[Int] = requiredChildOrdinals.toArray
     // The ordinals, in the input batch, of the arguments of each call.
     val argOrdinals: Array[Array[Int]] = udfs.map { udf =>
       udf.children.map { arg =>
@@ -135,13 +165,23 @@ case class EvalColumnarUDFsExec(
     val numOutputRows = longMetric("numOutputRows")
     val numOutputBatches = longMetric("numOutputBatches")
     val evalTime = longMetric("evalTime")
-    val numInputColumns = child.output.length
+    val numPassedOn = passedOnOrdinals.length
     val numFunctions = udfs.length
 
     child.executeColumnar().mapPartitionsInternal { batches =>
+      // The state of the iterator is guarded by its lock. A task completion listener runs on
+      // the thread of the task, while the iterator can be read by a thread that the task does
+      // not wait for, as under a script transformation or `RDD.pipe`. The lock keeps the
+      // listener from closing an instance that is evaluating a batch, and a batch from being
+      // evaluated by an instance that is closed.
       new Iterator[ColumnarBatch] {
-        private val functions = Utils.deserialize[Array[ColumnarScalarFunction]](
-          serializedFunctions, Utils.getContextOrSparkClassLoader)
+        // The instances of this partition, which are read when its first batch is evaluated,
+        // and dropped once they are closed: a task can read several partitions, as below a
+        // coalesce, and holds this iterator until it ends.
+        private var instances: Array[ColumnarScalarFunction] = null
+
+        // The instance of each call.
+        private var functions: Array[ColumnarScalarFunction] = null
 
         // The results of the current batch, which this node owns.
         private var results: Array[ColumnVector] = Array.empty
@@ -150,31 +190,103 @@ case class EvalColumnarUDFsExec(
         // function that returns one of them again.
         private var previousResults: Array[ColumnVector] = Array.empty
 
-        private var functionsClosed = false
+        // Whether the task has completed. No batch is evaluated afterwards.
+        private var taskCompleted = false
 
+        // Whether the results and the instances are released, at the end of the input or
+        // once the task has completed.
+        private var released = false
+
+        // Set once a thread that the task does not wait for reads the input of the task (see
+        // `TaskInputThreads`).
+        private val unawaitedInputThread: Option[AtomicBoolean] =
+          Option(TaskContext.get()).map(TaskInputThreads.unawaitedFlag)
+
+        // Closes every result, also when the close of one of them fails, and fails with the
+        // first failure then.
         private def closeResults(): Unit = {
-          results.foreach(r => if (r != null) r.close())
-          if (results.nonEmpty) previousResults = results
+          val toClose = results
+          if (toClose.nonEmpty) previousResults = toClose
           results = Array.empty
+          var failure: Throwable = null
+          toClose.foreach { result =>
+            if (result != null) {
+              try {
+                result.close()
+              } catch {
+                case NonFatal(e) =>
+                  if (failure == null) failure = e else failure.addSuppressed(e)
+              }
+            }
+          }
+          if (failure != null) throw failure
         }
 
-        // Releases what the instances hold, after the results that they returned are closed.
-        // The calls of this node can share an instance, which is closed once.
+        // Releases what the instances hold. A failure is logged, and does not fail a task that
+        // has computed its result.
         private def closeFunctions(): Unit = {
-          if (!functionsClosed) {
-            functionsClosed = true
-            val closed = Collections.newSetFromMap(new IdentityHashMap[AnyRef, java.lang.Boolean])
-            functions.foreach {
-              case c: AutoCloseable if closed.add(c) => Utils.tryLogNonFatalError(c.close())
+          val toClose = instances
+          instances = null
+          functions = null
+          previousResults = Array.empty
+          if (toClose != null) {
+            toClose.foreach {
+              case c: AutoCloseable =>
+                try {
+                  c.close()
+                } catch {
+                  case e @ (NonFatal(_) | _: LinkageError) =>
+                    EvalColumnarUDFsExec.logCloseFailure(e)
+                }
               case _ =>
             }
           }
         }
 
+        // Closes the results, and then the instances that returned them.
+        private def release(): Unit = {
+          released = true
+          try {
+            closeResults()
+          } finally {
+            closeFunctions()
+          }
+        }
+
         Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit] { _ =>
-          closeResults()
-          closeFunctions()
+          synchronized {
+            taskCompleted = true
+            // A thread that the task does not wait for may still read the last batch. Its
+            // results, and the instances whose memory they may use, are then left to that
+            // thread, which releases them when it asks for the next batch. If it never does,
+            // they are not released.
+            if (!(results.nonEmpty && unawaitedInputThread.exists(_.get()))) {
+              release()
+            }
+          }
         })
+
+        // Reads the instances of this partition. A failure, such as the one of a native library
+        // that a class loads when it is initialized, names the function.
+        private def readFunctions(): Unit = {
+          val serializer = SparkEnv.get.closureSerializer.newInstance()
+          val loader = Utils.getContextOrSparkClassLoader
+          instances = new Array[ColumnarScalarFunction](serializedInstances.length)
+          var k = 0
+          while (k < instances.length) {
+            instances(k) = try {
+              serializer.deserialize[ColumnarScalarFunction](
+                ByteBuffer.wrap(serializedInstances(k)), loader)
+            } catch {
+              case e @ (NonFatal(_) | _: LinkageError) =>
+                val i = firstCalls(k)
+                throw QueryExecutionErrors.failedExecuteUserDefinedFunctionError(
+                  names(i), inputTypeStrings(i), resultTypes(i).catalogString, e)
+            }
+            k += 1
+          }
+          functions = instanceOfCall.map(instances(_))
+        }
 
         // Whether the two results are one vector, or two Arrow vectors over one value vector.
         private def isSameVector(a: ColumnVector, b: ColumnVector): Boolean = {
@@ -217,30 +329,51 @@ case class EvalColumnarUDFsExec(
 
         private def isInputColumn(batch: ColumnarBatch, vector: ColumnVector): Boolean = {
           var i = 0
-          while (i < numInputColumns) {
+          while (i < batch.numCols()) {
             if (isPartOf(batch.column(i), vector)) return true
             i += 1
           }
           false
         }
 
+        // Whether a batch can still be evaluated. Once the task has completed, the thread that
+        // asks is done with the last batch, which is released if the listener left it.
+        private def canEvaluate: Boolean = {
+          if (taskCompleted && !released) release()
+          !taskCompleted && !released
+        }
+
+        // The child is read outside of the lock, so that the completion listener only waits
+        // for a function, not for the child.
         override def hasNext: Boolean = {
-          val more = batches.hasNext
-          if (!more) {
-            closeResults()
-            closeFunctions()
+          if (!synchronized(canEvaluate)) {
+            false
+          } else {
+            val more = batches.hasNext
+            if (!more) synchronized(release())
+            more
           }
-          more
         }
 
         override def next(): ColumnarBatch = {
-          closeResults()
+          synchronized {
+            if (!canEvaluate) throw new NoSuchElementException("The task has completed.")
+            closeResults()
+          }
           val batch = batches.next()
+          synchronized {
+            if (!canEvaluate) throw new NoSuchElementException("The task has completed.")
+            evaluate(batch)
+          }
+        }
+
+        private def evaluate(batch: ColumnarBatch): ColumnarBatch = {
+          if (functions == null) readFunctions()
           val numRows = batch.numRows()
-          val columns = new Array[ColumnVector](numInputColumns + numFunctions)
+          val columns = new Array[ColumnVector](numPassedOn + numFunctions)
           var i = 0
-          while (i < numInputColumns) {
-            columns(i) = batch.column(i)
+          while (i < numPassedOn) {
+            columns(i) = batch.column(passedOnOrdinals(i))
             i += 1
           }
           val start = System.nanoTime()
@@ -288,7 +421,7 @@ case class EvalColumnarUDFsExec(
                   names(i), a.getValueVector.getValueCount, numRows)
               case _ =>
             }
-            columns(numInputColumns + i) = newResults(i)
+            columns(numPassedOn + i) = newResults(i)
             i += 1
           }
           evalTime += System.nanoTime() - start
@@ -304,18 +437,36 @@ case class EvalColumnarUDFsExec(
     copy(child = newChild)
 }
 
-object EvalColumnarUDFsExec {
+object EvalColumnarUDFsExec extends Logging {
 
-  /** The type that the vector of a result of the given type has. */
+  // Logged here, so that the iterator of a partition does not refer to the node.
+  private def logCloseFailure(e: Throwable): Unit = {
+    logWarning("Failed to close an instance of a columnar function.", e)
+  }
+
+  // The details of a type that a vector does not always tell, and that do not change how its
+  // values are stored. An Arrow vector has the default bounds of an interval type and the
+  // default collation of a string, and tells the precision of a TIME only with Spark's own
+  // field metadata. The function makes sure that the values fit the declared type, as it does
+  // for the length of CHAR and VARCHAR.
+  private def withoutVectorDetails(dataType: DataType): DataType = {
+    CharVarcharUtils.replaceCharVarcharWithStringAlways(dataType).transformRecursively {
+      case _: StringType => StringType
+      case _: DayTimeIntervalType => DayTimeIntervalType.DEFAULT
+      case _: YearMonthIntervalType => YearMonthIntervalType.DEFAULT
+      case _: TimeType => TimeType(TimeType.DEFAULT_PRECISION)
+    }
+  }
+
+  /** The type that the vector of a result of the given type is compared by. */
   private def vectorType(dataType: DataType): DataType = {
-    CharVarcharUtils.replaceCharVarcharWithStringAlways(dataType.transformRecursively {
+    withoutVectorDetails(dataType.transformRecursively {
       case udt: UserDefinedType[_] => udt.sqlType
     })
   }
 
   /** Whether the result has the given type, which is the `vectorType` of a declared type. */
   private def hasType(result: ColumnVector, expected: DataType): Boolean = {
-    DataType.equalsStructurally(
-      CharVarcharUtils.replaceCharVarcharWithStringAlways(result.dataType()), expected, true)
+    DataType.equalsStructurally(withoutVectorDetails(result.dataType()), expected, true)
   }
 }

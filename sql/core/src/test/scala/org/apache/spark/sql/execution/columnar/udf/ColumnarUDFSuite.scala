@@ -17,29 +17,31 @@
 
 package org.apache.spark.sql.execution.columnar.udf
 
-import java.io.NotSerializableException
+import java.io.{NotSerializableException, ObjectInputStream}
 import java.util.Locale
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
-import org.apache.arrow.vector.BigIntVector
+import org.apache.arrow.vector.{BigIntVector, DurationVector, IntervalYearVector, VarCharVector}
+import org.apache.arrow.vector.types.TimeUnit
+import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType}
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkRuntimeException, SparkUnsupportedOperationException, TestUtils}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.analysis.StoredExpressionFunctions
 import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, ColumnarUDF, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.plans.NormalizePlan
 import org.apache.spark.sql.catalyst.plans.logical.{EvalColumnarUDFs, Filter, Join, LogicalPlan}
 import org.apache.spark.sql.columnar.{ColumnarScalarFunction, ColumnarUDFImplementation, ColumnarUserDefinedFunction}
-import org.apache.spark.sql.execution.{FileSourceScanExec, RowToColumnarExec, SparkPlan}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, ProjectExec, RowToColumnarExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.MarkSingleTaskExecution
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.functions.{array, col, count, lit, map, struct, sum}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT, SharedSparkSession}
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, FileType, LongType, MapType, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, FileType, LongType, MapType, StringType, StructField, StructType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.sql.util.ArrowUtils
-import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarArray, ColumnarBatch, ColumnarMap, ColumnVector}
 import org.apache.spark.unsafe.types.UTF8String
 
 /** Adds one to a bigint, and keeps nulls. */
@@ -216,13 +218,119 @@ class ReusedArrowVectorFunction extends ColumnarScalarFunction {
   }
 }
 
-/** Counts the instances that Spark closes. */
+/** Counts the instances that Spark closes, and the batches that a closed instance gets. */
 object ClosingFunction {
   val closed = new AtomicInteger()
+  val evaluatedAfterClose = new AtomicInteger()
 }
 
 class ClosingFunction extends AddOneFunction with AutoCloseable {
+  @volatile private var isClosed = false
+
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    if (isClosed) ClosingFunction.evaluatedAfterClose.incrementAndGet()
+    super.eval(args)
+  }
+
+  override def close(): Unit = {
+    isClosed = true
+    ClosingFunction.closed.incrementAndGet()
+  }
+}
+
+/** Returns a vector of its own class, which counts its closes, or fails to close. */
+object PlainVector {
+  val created = new AtomicInteger()
+  val closed = new AtomicInteger()
+}
+
+class PlainVector(values: Array[Long], failOnClose: Boolean) extends ColumnVector(LongType) {
+  PlainVector.created.incrementAndGet()
+
+  override def close(): Unit = {
+    PlainVector.closed.incrementAndGet()
+    if (failOnClose) throw new IllegalStateException("cannot close")
+  }
+  override def hasNull: Boolean = false
+  override def numNulls(): Int = 0
+  override def isNullAt(rowId: Int): Boolean = false
+  override def getLong(rowId: Int): Long = values(rowId)
+  override def getBoolean(rowId: Int): Boolean = throw new UnsupportedOperationException
+  override def getByte(rowId: Int): Byte = throw new UnsupportedOperationException
+  override def getShort(rowId: Int): Short = throw new UnsupportedOperationException
+  override def getInt(rowId: Int): Int = throw new UnsupportedOperationException
+  override def getFloat(rowId: Int): Float = throw new UnsupportedOperationException
+  override def getDouble(rowId: Int): Double = throw new UnsupportedOperationException
+  override def getArray(rowId: Int): ColumnarArray = throw new UnsupportedOperationException
+  override def getMap(ordinal: Int): ColumnarMap = throw new UnsupportedOperationException
+  override def getDecimal(rowId: Int, precision: Int, scale: Int): Decimal =
+    throw new UnsupportedOperationException
+  override def getUTF8String(rowId: Int): UTF8String = throw new UnsupportedOperationException
+  override def getBinary(rowId: Int): Array[Byte] = throw new UnsupportedOperationException
+  override def getChild(ordinal: Int): ColumnVector = throw new UnsupportedOperationException
+}
+
+class PlainVectorFunction(failOnClose: Boolean) extends ColumnarScalarFunction
+  with AutoCloseable {
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    new PlainVector(Array.tabulate(args.numRows())(args.column(0).getLong), failOnClose)
+  }
+
   override def close(): Unit = ClosingFunction.closed.incrementAndGet()
+}
+
+/** Holds the class of a primitive type, which a plain `ObjectInputStream` cannot resolve. */
+class PrimitiveClassFunction extends AddOneFunction {
+  private val primitive: Class[_] = classOf[Long]
+
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    assert(primitive == java.lang.Long.TYPE)
+    super.eval(args)
+  }
+}
+
+/** Fails when it is read on an executor, as a class whose native library is missing does. */
+class NotReadableFunction extends AddOneFunction {
+  private def readObject(in: ObjectInputStream): Unit = {
+    // scalastyle:off throwerror
+    throw new UnsatisfiedLinkError("no such library")
+    // scalastyle:on throwerror
+  }
+}
+
+/** Returns its argument in an Arrow vector of microseconds, months or strings. */
+class ArrowDurationFunction extends ColumnarScalarFunction {
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    val n = args.numRows()
+    val vector = new DurationVector("result",
+      FieldType.nullable(new ArrowType.Duration(TimeUnit.MICROSECOND)), ArrowUtils.rootAllocator)
+    vector.allocateNew(n)
+    (0 until n).foreach(i => vector.set(i, args.column(0).getLong(i)))
+    vector.setValueCount(n)
+    new ArrowColumnVector(vector)
+  }
+}
+
+class ArrowMonthsFunction extends ColumnarScalarFunction {
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    val n = args.numRows()
+    val vector = new IntervalYearVector("result", ArrowUtils.rootAllocator)
+    vector.allocateNew(n)
+    (0 until n).foreach(i => vector.set(i, args.column(0).getLong(i).toInt))
+    vector.setValueCount(n)
+    new ArrowColumnVector(vector)
+  }
+}
+
+class ArrowStringFunction extends ColumnarScalarFunction {
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    val n = args.numRows()
+    val vector = new VarCharVector("result", ArrowUtils.rootAllocator)
+    vector.allocateNew(n)
+    (0 until n).foreach(i => vector.setSafe(i, args.column(0).getUTF8String(i).getBytes))
+    vector.setValueCount(n)
+    new ArrowColumnVector(vector)
+  }
 }
 
 /** Holds an object that cannot be serialized. */
@@ -335,19 +443,24 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
   }
 
   test("a call over a columnar scan has no transition from rows") {
-    withTempPath { path =>
-      spark.range(100).selectExpr("id", "cast(id as string) as s")
-        .write.parquet(path.getCanonicalPath)
-      val df = spark.read.parquet(path.getCanonicalPath).select(col("s"), addOne(col("id")))
-      checkAnswer(df, (0 until 100).map(i => Row(i.toString, i + 1L)))
-      val plan = df.queryExecution.executedPlan
-      val eval = evalNodes(plan)
-      assert(eval.length == 1)
-      assert(collect(plan) { case r: RowToColumnarExec => r }.isEmpty)
-      // The columns of the scan keep their classes for the generated code above the node.
-      val scanTypes = eval.head.child.vectorTypes.get
-      assert(scanTypes.forall(_ == classOf[OnHeapColumnVector].getName))
-      assert(eval.head.vectorTypes.get == scanTypes :+ classOf[ColumnVector].getName)
+    withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.COLUMN_VECTOR_OFFHEAP_ENABLED.key -> "false") {
+      withTempPath { path =>
+        spark.range(100).selectExpr("id", "cast(id as string) as s")
+          .write.parquet(path.getCanonicalPath)
+        val df = spark.read.parquet(path.getCanonicalPath).select(col("s"), addOne(col("id")))
+        checkAnswer(df, (0 until 100).map(i => Row(i.toString, i + 1L)))
+        val plan = df.queryExecution.executedPlan
+        val eval = evalNodes(plan)
+        assert(eval.length == 1)
+        assert(collect(plan) { case r: RowToColumnarExec => r }.isEmpty)
+        // The columns of the scan keep their classes for the generated code above the node.
+        val scanTypes = eval.head.child.vectorTypes.get
+        assert(scanTypes.forall(_ == classOf[OnHeapColumnVector].getName))
+        assert(eval.head.vectorTypes.get ==
+          Seq(classOf[OnHeapColumnVector].getName, classOf[ColumnVector].getName))
+      }
     }
   }
 
@@ -551,6 +664,7 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
   test("a call in the creation side of a runtime bloom filter") {
     withFunctions(addOne) {
       withSQLConf(
+          SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
           SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
           SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") {
         withTempPath { path =>
@@ -743,31 +857,37 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
   }
 
   test("a function that returns a vector that is too short fails") {
-    val short = ColumnarUserDefinedFunction.create(
-      "short", Seq(LongType), LongType, new ShortVectorFunction)
-    checkError(
-      exception = intercept[SparkRuntimeException] {
-        spark.range(0, 10, 1, 1).select(short(col("id"))).collect()
-      },
-      condition = "COLUMNAR_UDF_RESULT_TOO_SHORT",
-      parameters = Map("name" -> "`short`", "actualRows" -> "1", "expectedRows" -> "10"))
-    // A batch of one row fits.
-    assert(spark.range(0, 1, 1, 1).select(short(col("id"))).collect().length == 1)
+    withSQLConf(
+        SQLConf.COLUMN_BATCH_SIZE.key -> "10000") {
+      val short = ColumnarUserDefinedFunction.create(
+        "short", Seq(LongType), LongType, new ShortVectorFunction)
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          spark.range(0, 10, 1, 1).select(short(col("id"))).collect()
+        },
+        condition = "COLUMNAR_UDF_RESULT_TOO_SHORT",
+        parameters = Map("name" -> "`short`", "actualRows" -> "1", "expectedRows" -> "10"))
+      // A batch of one row fits.
+      assert(spark.range(0, 1, 1, 1).select(short(col("id"))).collect().length == 1)
+    }
   }
 
   test("a function that returns an Arrow vector with too few values fails") {
-    // The vector has room for every row, but its value count is 1.
-    val short = ColumnarUserDefinedFunction.create(
-      "short_arrow", Seq(LongType), LongType, new ArrowCopyFunction(Some(1)))
-    checkError(
-      exception = intercept[SparkRuntimeException] {
-        spark.range(0, 10, 1, 1).select(short(col("id"))).collect()
-      },
-      condition = "COLUMNAR_UDF_RESULT_TOO_SHORT",
-      parameters = Map("name" -> "`short_arrow`", "actualRows" -> "1", "expectedRows" -> "10"))
-    val copy = ColumnarUserDefinedFunction.create(
-      "copy_arrow", Seq(LongType), LongType, new ArrowCopyFunction(None))
-    checkAnswer(spark.range(0, 10, 1, 1).select(copy(col("id"))), (0L until 10L).map(Row(_)))
+    withSQLConf(
+        SQLConf.COLUMN_BATCH_SIZE.key -> "10000") {
+      // The vector has room for every row, but its value count is 1.
+      val short = ColumnarUserDefinedFunction.create(
+        "short_arrow", Seq(LongType), LongType, new ArrowCopyFunction(Some(1)))
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          spark.range(0, 10, 1, 1).select(short(col("id"))).collect()
+        },
+        condition = "COLUMNAR_UDF_RESULT_TOO_SHORT",
+        parameters = Map("name" -> "`short_arrow`", "actualRows" -> "1", "expectedRows" -> "10"))
+      val copy = ColumnarUserDefinedFunction.create(
+        "copy_arrow", Seq(LongType), LongType, new ArrowCopyFunction(None))
+      checkAnswer(spark.range(0, 10, 1, 1).select(copy(col("id"))), (0L until 10L).map(Row(_)))
+    }
   }
 
   test("a function that returns a vector of another type fails") {
@@ -830,20 +950,23 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
   }
 
   test("a function that returns one vector from two calls fails") {
-    val input = spark.range(0, 10, 1, 1).select(col("id").as("a"), (col("id") * 10).as("b"))
-    Seq(
-      "reused" -> new ReusedVectorFunction,
-      "reused_arrow" -> new ReusedArrowVectorFunction).foreach { case (name, function) =>
-      val reused = ColumnarUserDefinedFunction.create(name, Seq(LongType), LongType, function)
-      // The calls of one node share the instance, so the second call returns the vector of
-      // the first one again.
-      checkError(
-        exception = intercept[SparkRuntimeException] {
-          input.select(reused(col("a")), reused(col("b"))).collect()
-        },
-        condition = "COLUMNAR_UDF_RESULT_REUSED",
-        parameters = Map("name" -> s"`$name`"))
-      checkAnswer(input.select(reused(col("a"))), (1L to 10L).map(Row(_)))
+    withSQLConf(
+        SQLConf.COLUMN_BATCH_SIZE.key -> "10000") {
+      val input = spark.range(0, 10, 1, 1).select(col("id").as("a"), (col("id") * 10).as("b"))
+      Seq(
+        "reused" -> new ReusedVectorFunction,
+        "reused_arrow" -> new ReusedArrowVectorFunction).foreach { case (name, function) =>
+        val reused = ColumnarUserDefinedFunction.create(name, Seq(LongType), LongType, function)
+        // The calls of one node share the instance, so the second call returns the vector of
+        // the first one again.
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            input.select(reused(col("a")), reused(col("b"))).collect()
+          },
+          condition = "COLUMNAR_UDF_RESULT_REUSED",
+          parameters = Map("name" -> s"`$name`"))
+        checkAnswer(input.select(reused(col("a"))), (1L to 10L).map(Row(_)))
+      }
     }
   }
 
@@ -923,6 +1046,177 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
       condition = "COLUMNAR_UDF_NOT_SERIALIZABLE",
       parameters = Map("name" -> "`not_serializable`"))
     assert(e.getCause.isInstanceOf[NotSerializableException])
+  }
+
+  test("a closeable function below a coalesce is closed once for each input partition") {
+    val closing = ColumnarUserDefinedFunction.create(
+      "closing", Seq(LongType), LongType, new ClosingFunction)
+    ClosingFunction.closed.set(0)
+    // One task reads the three partitions, each with instances of its own.
+    val df = spark.range(0, 10, 1, 3).select(closing(col("id"))).coalesce(1)
+    checkAnswer(df, (1L to 10L).map(Row(_)))
+    assert(df.rdd.getNumPartitions == 1)
+    ClosingFunction.closed.set(0)
+    df.collect()
+    assert(ClosingFunction.closed.get() == 3)
+  }
+
+  test("a task that ends before a thread that reads its input") {
+    assume(TestUtils.testCommandAvailable("head"))
+    val closing = ColumnarUserDefinedFunction.create(
+      "closing", Seq(LongType), LongType, new ClosingFunction)
+    withSQLConf(SQLConf.COLUMN_BATCH_SIZE.key -> "7") {
+      ClosingFunction.evaluatedAfterClose.set(0)
+      // The task ends once the command has read a line, while the thread that writes to the
+      // command still reads the node.
+      val lines = spark.range(0, 100000, 1, 1).select(closing(col("id"))).rdd
+        .map(_.getLong(0).toString).pipe("head -n 1").collect()
+      assert(lines.toSeq == Seq("1"))
+      Thread.sleep(500)
+      assert(ClosingFunction.evaluatedAfterClose.get() == 0)
+    }
+  }
+
+  test("a result vector can be closed more than once") {
+    val plain = ColumnarUserDefinedFunction.create(
+      "plain", Seq(LongType), LongType, new PlainVectorFunction(failOnClose = false))
+    withSQLConf(SQLConf.COLUMN_BATCH_SIZE.key -> "7") {
+      PlainVector.created.set(0)
+      PlainVector.closed.set(0)
+      // The operator above frees the vectors of a batch that it has read, and the node closes
+      // what it owns.
+      val rows = spark.range(0, 30, 1, 1).select(plain(col("id"))).collect()
+      assert(rows.toSeq == (0L until 30L).map(Row(_)))
+      assert(PlainVector.created.get() == 5)
+      assert(PlainVector.closed.get() >= 5)
+    }
+  }
+
+  test("a result vector that fails to close") {
+    val plain = ColumnarUserDefinedFunction.create(
+      "plain", Seq(LongType), LongType, new PlainVectorFunction(failOnClose = true))
+    withSQLConf(SQLConf.COLUMN_BATCH_SIZE.key -> "7") {
+      ClosingFunction.closed.set(0)
+      val e = intercept[SparkException] {
+        spark.range(0, 30, 1, 1).select(plain(col("id"))).collect()
+      }
+      assert(e.getMessage.contains("cannot close"))
+      // The instance is closed all the same.
+      assert(ClosingFunction.closed.get() == 1)
+    }
+  }
+
+  test("a function that holds the class of a primitive type") {
+    val primitive = ColumnarUserDefinedFunction.create(
+      "primitive", Seq(LongType), LongType, new PrimitiveClassFunction)
+    checkAnswer(spark.range(3).select(primitive(col("id"))), (1L to 3L).map(Row(_)))
+  }
+
+  test("a function that cannot be read on an executor") {
+    val notReadable = ColumnarUserDefinedFunction.create(
+      "not_readable", Seq(LongType), LongType, new NotReadableFunction)
+    val e = intercept[SparkException] {
+      spark.range(0, 3, 1, 1).select(addOne(col("id")), notReadable(col("id"))).collect()
+    }
+    checkError(
+      exception = e,
+      condition = "FAILED_EXECUTE_UDF",
+      parameters = Map(
+        "functionName" -> "`not_readable`",
+        "signature" -> "bigint",
+        "result" -> "bigint",
+        "reason" -> "java.lang.UnsatisfiedLinkError: no such library"))
+  }
+
+  test("an Arrow result of an interval or collated string type") {
+    val days = ColumnarUserDefinedFunction.create("days", Seq(LongType),
+      DayTimeIntervalType(DayTimeIntervalType.DAY), new ArrowDurationFunction)
+    val daysDf = spark.range(1, 3).select(days(col("id") * 86400000000L).as("r"))
+    assert(daysDf.schema("r").dataType == DayTimeIntervalType(DayTimeIntervalType.DAY))
+    checkAnswer(daysDf, Seq(Row(java.time.Duration.ofDays(1)), Row(java.time.Duration.ofDays(2))))
+
+    val years = ColumnarUserDefinedFunction.create("years", Seq(LongType),
+      YearMonthIntervalType(YearMonthIntervalType.YEAR), new ArrowMonthsFunction)
+    val yearsDf = spark.range(1, 3).select(years(col("id") * 12).as("r"))
+    assert(yearsDf.schema("r").dataType == YearMonthIntervalType(YearMonthIntervalType.YEAR))
+    checkAnswer(yearsDf, Seq(Row(java.time.Period.ofYears(1)), Row(java.time.Period.ofYears(2))))
+
+    val lcase = StringType("UTF8_LCASE")
+    val collated = ColumnarUserDefinedFunction.create(
+      "collated", Seq(StringType), lcase, new ArrowStringFunction)
+    val collatedDf = Seq("a", "B").toDF("s").select(collated(col("s")).as("r"))
+    assert(collatedDf.schema("r").dataType == lcase)
+    checkAnswer(collatedDf.where(col("r") === "b"), Row("B"))
+    val nested = ColumnarUserDefinedFunction.create("days_wrong", Seq(LongType),
+      LongType, new ArrowDurationFunction)
+    // A vector of another type is still rejected.
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        spark.range(1).select(nested(col("id"))).collect()
+      },
+      condition = "COLUMNAR_UDF_RESULT_TYPE_MISMATCH",
+      parameters = Map(
+        "name" -> "`days_wrong`",
+        "actualType" -> "\"INTERVAL DAY TO SECOND\"",
+        "expectedType" -> "\"BIGINT\""))
+  }
+
+  test("a call under another kind of function has no result id in its column name") {
+    withFunctions(addOne) {
+      withUserDefinedFunction("twice" -> true) {
+        spark.udf.register("twice", (x: Long) => x * 2)
+        val query = "SELECT twice(add_one(id)) FROM range(3)"
+        assert(sql(query).columns.toSeq == Seq("twice(add_one(id))"))
+        assert(sql("SELECT add_one(add_one(id)) FROM range(3)").columns.toSeq ==
+          Seq("add_one(add_one(id))"))
+        // The name that a view stores does not change when its text is analyzed again.
+        withTempView("v") {
+          sql(s"CREATE TEMPORARY VIEW v AS $query")
+          checkAnswer(sql("SELECT * FROM v"), Seq(Row(2L), Row(4L), Row(6L)))
+        }
+      }
+    }
+  }
+
+  test("calls stay columnar over a partitioned table and between nested calls") {
+    def rowBasedBelow(df: DataFrame): Seq[SparkPlan] = {
+      evalNodes(df.queryExecution.executedPlan).flatMap { eval =>
+        collect(eval.child) {
+          case p: ProjectExec => p
+          case r: RowToColumnarExec => r
+          case c: ColumnarToRowExec => c
+        }
+      }
+    }
+    Seq("true", "false").foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+        withTempPath { path =>
+          spark.range(100).selectExpr("id", "id % 4 as p")
+            .write.partitionBy("p").parquet(path.getCanonicalPath)
+          val table = spark.read.parquet(path.getCanonicalPath)
+          // The partition column is not selected, and the scan still outputs it.
+          val overPartitioned = table.select(addOne(col("id")))
+          checkAnswer(overPartitioned, (1L to 100L).map(Row(_)))
+          assert(evalNodes(overPartitioned.queryExecution.executedPlan).length == 1)
+          assert(rowBasedBelow(overPartitioned).isEmpty)
+          val filtered = table.where(col("p") === 1).select(addOne(col("id")))
+          checkAnswer(filtered, (0L until 100L).filter(_ % 4 == 1).map(i => Row(i + 1)))
+          assert(rowBasedBelow(filtered).isEmpty)
+          val aggregated = table.select(sum(addOne(col("id"))))
+          checkAnswer(aggregated, Row((1L to 100L).sum))
+          assert(rowBasedBelow(aggregated).isEmpty)
+          // The node of the argument passes on only its result.
+          val nested = table.select(addOne(addOne(col("id"))), col("p"))
+          checkAnswer(nested, (0L until 100L).map(i => Row(i + 2, i % 4)))
+          val nodes = evalNodes(nested.queryExecution.executedPlan)
+          assert(nodes.length == 2)
+          assert(rowBasedBelow(nested).isEmpty)
+          assert(nodes.map(_.output.length).sorted == Seq(2, 2))
+        }
+      }
+    }
   }
 
   test("a function that fails") {
@@ -1070,56 +1364,61 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
   }
 
   test("CHAR and VARCHAR in the types of a function") {
-    val result = ColumnarUserDefinedFunction.create(
-      "varchar_result", Seq(StringType), VarcharType(3), new ShoutFunction)
-    val argument = ColumnarUserDefinedFunction.create(
-      "char_argument", Seq(ArrayType(CharType(3))), LongType, new AddOneFunction)
-    Seq(result, argument).foreach { udf =>
-      checkError(
-        exception = intercept[AnalysisException](udf(col("s"))),
-        condition = "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING",
-        parameters = Map.empty)
-    }
-    withUserDefinedFunction("varchar_result" -> true) {
-      spark.udf.registerColumnar(result)
-      checkError(
-        exception = intercept[AnalysisException](sql("SELECT varchar_result('a')")),
-        condition = "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING",
-        parameters = Map.empty,
-        context = ExpectedContext(fragment = "varchar_result('a')", start = 7, stop = 25))
-    }
-    // With the legacy conf, they are replaced with STRING.
-    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
-      val df = spark.range(1).select(result(lit("abc")).as("r"))
-      assert(df.schema("r").dataType == StringType)
-      assert(evalNodes(df.queryExecution.executedPlan).head.udfs.head.inputTypes ==
-        Seq(StringType))
-      assert(df.collect().length == 1)
-      val call = argument(array(lit("a"))).expr.asInstanceOf[ColumnarUDF]
-      assert(call.inputTypes == Seq(ArrayType(StringType)))
-    }
-    // As first-class types, they are kept, and the vector of a result can be of the declared
-    // type or of the STRING type.
-    withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
-      Seq(StringType, VarcharType(3)).foreach { vectorType =>
-        val copy = ColumnarUserDefinedFunction.create(
-          "copy", Seq(StringType), VarcharType(3), new StringCopyFunction(vectorType))
-        val df = Seq("abc").toDF("s").select(copy(col("s")).as("r"))
-        assert(df.schema("r").dataType == VarcharType(3))
-        checkAnswer(df, Row("abc"))
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      val result = ColumnarUserDefinedFunction.create(
+        "varchar_result", Seq(StringType), VarcharType(3), new ShoutFunction)
+      val argument = ColumnarUserDefinedFunction.create(
+        "char_argument", Seq(ArrayType(CharType(3))), LongType, new AddOneFunction)
+      Seq(result, argument).foreach { udf =>
+        checkError(
+          exception = intercept[AnalysisException](udf(col("s"))),
+          condition = "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING",
+          parameters = Map.empty)
       }
-      // A vector of another type is still rejected.
-      val wrongType = ColumnarUserDefinedFunction.create(
-        "wrong_type", Seq(LongType), VarcharType(3), new AddOneFunction)
-      checkError(
-        exception = intercept[SparkRuntimeException] {
-          spark.range(1).select(wrongType(col("id"))).collect()
-        },
-        condition = "COLUMNAR_UDF_RESULT_TYPE_MISMATCH",
-        parameters = Map(
-          "name" -> "`wrong_type`",
-          "actualType" -> "\"BIGINT\"",
-          "expectedType" -> "\"VARCHAR(3)\""))
+      withUserDefinedFunction("varchar_result" -> true) {
+        spark.udf.registerColumnar(result)
+        checkError(
+          exception = intercept[AnalysisException](sql("SELECT varchar_result('a')")),
+          condition = "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING",
+          parameters = Map.empty,
+          context = ExpectedContext(fragment = "varchar_result('a')", start = 7, stop = 25))
+      }
+      // With the legacy conf, they are replaced with STRING.
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        val df = spark.range(1).select(result(lit("abc")).as("r"))
+        assert(df.schema("r").dataType == StringType)
+        assert(evalNodes(df.queryExecution.executedPlan).head.udfs.head.inputTypes ==
+          Seq(StringType))
+        assert(df.collect().length == 1)
+        val call = argument(array(lit("a"))).expr.asInstanceOf[ColumnarUDF]
+        assert(call.inputTypes == Seq(ArrayType(StringType)))
+      }
+      // As first-class types, they are kept, and the vector of a result can be of the declared
+      // type or of the STRING type.
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        Seq(StringType, VarcharType(3)).foreach { vectorType =>
+          val copy = ColumnarUserDefinedFunction.create(
+            "copy", Seq(StringType), VarcharType(3), new StringCopyFunction(vectorType))
+          val df = Seq("abc").toDF("s").select(copy(col("s")).as("r"))
+          assert(df.schema("r").dataType == VarcharType(3))
+          checkAnswer(df, Row("abc"))
+        }
+        // A vector of another type is still rejected.
+        val wrongType = ColumnarUserDefinedFunction.create(
+          "wrong_type", Seq(LongType), VarcharType(3), new AddOneFunction)
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            spark.range(1).select(wrongType(col("id"))).collect()
+          },
+          condition = "COLUMNAR_UDF_RESULT_TYPE_MISMATCH",
+          parameters = Map(
+            "name" -> "`wrong_type`",
+            "actualType" -> "\"BIGINT\"",
+            "expectedType" -> "\"VARCHAR(3)\""))
+      }
     }
   }
 

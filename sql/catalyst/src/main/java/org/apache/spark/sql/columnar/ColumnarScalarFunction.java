@@ -30,7 +30,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
  * {@link ColumnarUDFImplementation}.
  * <p>
  * Spark serializes the function to the executors. There, each operator that evaluates calls of
- * the function gets its own instance for each task, and calls it from one thread at a time.
+ * the function gets its own instance for each input partition that a task reads, which is one
+ * for most tasks and several below a coalesce, and calls it from one thread at a time.
  * The batches of a task can be evaluated by different threads, as below a script
  * transformation, so an implementation must not rely on state that is bound to a thread. The
  * calls that one operator evaluates share that instance. Two calls in one projection are
@@ -40,12 +41,18 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
  * A function that holds resources that have to be released, such as native memory, can
  * implement {@link AutoCloseable}. Spark then closes each instance once, when the operator has
  * read all its input or when the task ends, after it has closed the results that the instance
- * returned. Whatever a returned vector uses must stay valid until Spark closes the vector, so
- * a function does not release it from a task completion listener of its own.
+ * returned, and does not call the instance afterwards. Whatever a returned vector uses must
+ * stay valid until Spark closes the vector, so a function does not release it from a task
+ * completion listener of its own. There is one exception: when a task ends before a thread
+ * that reads its input on its own, as the one of a script transformation or of
+ * {@code RDD.pipe}, that thread may still read the last results. Spark then leaves these
+ * results and the instance open until the thread asks for the next batch, and does not close
+ * them if it never does.
  * <p>
  * An exception that the function throws fails the query with the error condition
  * {@code FAILED_EXECUTE_UDF}, with the exception as its cause. So does a {@code LinkageError},
- * such as the one of a native library that cannot be loaded.
+ * such as the one of a native library that cannot be loaded, also when it is thrown while the
+ * instance is read on an executor, where its class is initialized.
  * <p>
  * Unless the function is declared not deterministic, its result must not depend on how the
  * rows are split into batches, nor on the order of the rows or of the batches. Spark evaluates
@@ -73,7 +80,13 @@ public interface ColumnarScalarFunction extends Serializable {
    *         Each call returns a new vector, which shares no memory with a vector that the
    *         function returned before, and which the function does not use after it returns
    *         it. The calls that share an instance each need a vector of their own for one
-   *         batch, so an instance does not keep one vector for its results.
+   *         batch, so an instance does not keep one vector for its results. Spark can call
+   *         {@code close()} on a result more than once, as the vectors of Spark and of Arrow
+   *         allow: the operator that reads a batch frees its vectors, and the operator that
+   *         evaluates the function closes what it got from the function. For the type of the
+   *         vector, the bounds of an interval type, the collation of a string type and the
+   *         precision of a TIME type are not compared, since an Arrow vector does not tell
+   *         them: the column has the declared type.
    */
   ColumnVector eval(ColumnarBatch args);
 }
