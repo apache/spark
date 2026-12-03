@@ -1353,13 +1353,16 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
             .as("k"))
     }
     val checkpointDir = Utils.createTempDir().getCanonicalFile
-    // Group 1 has only NULL inputs, so its state holds the zero-byte buffer.
+    // Group 1 has only NULL inputs, so its state holds the zero-byte buffer. After the restart, an
+    // empty k 400 input keeps k 400, not the default k 200 of an empty state.
     testStream(aggregated, Complete)(
       StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
       AddData(inputData, (1, None), (2, Some(sketchOf(1000, 10)))),
       CheckAnswer((1, 0L, 200), (2, 10L, 1000)),
       StopStream,
       StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+      AddData(inputData, (1, Some(sketchOf(400, 0)))),
+      CheckAnswer((1, 0L, 400), (2, 10L, 1000)),
       AddData(inputData, (1, Some(sketchOf(8, 3)))),
       CheckAnswer((1, 3L, 8), (2, 10L, 1000))
     )
