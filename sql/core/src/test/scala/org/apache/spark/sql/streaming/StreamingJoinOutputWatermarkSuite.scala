@@ -22,7 +22,7 @@ import java.io.File
 import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
 
-import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
@@ -82,6 +82,59 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         AddData(rightInput, (3, 101L)), CheckNewAnswer((40L, 2L)))
       val (otherLeftInput, _, rejected) = countJoined(oneSidedRange, "rightTime")
       testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
+    }
+  }
+
+  // The traced window column leads through the Expand of a sliding window, and through a second
+  // window aggregation that groups by the window of the first, to the join's time columns. Each
+  // shape runs with the batch answer on the left time, and is rejected on the right time.
+  Seq[(String, (DataFrame, String) => DataFrame, Seq[Row], Seq[Row])](
+    ("a sliding window", (joined, t) => joined
+      .groupBy(window(col(t), "10 seconds", "5 seconds")).count()
+      .select($"window.start".cast("long"), $"count"),
+      Seq(Row(0L, 1L), Row(5L, 1L)), Seq(Row(35L, 2L), Row(40L, 2L))),
+    ("two window aggregations", (joined, t) => joined
+      .groupBy(window(col(t), "5 seconds").as("w")).count()
+      .groupBy(window($"w", "10 seconds")).agg(sum("count").as("count"))
+      .select($"window.start".cast("long"), $"count"),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 2L))),
+    // A generated column keeps the watermark of the struct field it comes from.
+    ("a generator", (joined, t) => joined.select(inline(array(struct(col(t)))))
+      .groupBy(window(col(t), "10 seconds")).count()
+      .select($"window.start".cast("long"), $"count"),
+      Seq(Row(0L, 1L)), Seq(Row(40L, 2L)))
+  ).foreach { case (shape, query, firstWindows, secondWindows) =>
+    test(s"a range join bounded on one side only before $shape") {
+      withJoinConf {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        testStream(query(left.join(right, expr(oneSidedRange)), "leftTime"))(
+          MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer(),
+          MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
+          AddData(rightInput, (2, 41L)), CheckNewAnswer(firstWindows: _*),
+          MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
+          AddData(rightInput, (3, 101L)), CheckNewAnswer(secondWindows: _*))
+        val (otherLeftInput, otherLeft) = input("left")
+        val (_, otherRight) = input("right")
+        testStream(query(otherLeft.join(otherRight, expr(oneSidedRange)), "rightTime"))(
+          AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
+      }
+    }
+  }
+
+  // The left watermark is on a join key, so eviction removes right rows by their key rightTs,
+  // which does not bound their event time rightTime.
+  test("reject a join with a watermark in its keys before a window on another time") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (_, right) = input("right")
+      val joined = left.join(
+        right.withColumn("rightTs", $"rightTime" + expr("INTERVAL 1 SECOND")),
+        expr("leftKey = rightKey AND leftTime = rightTs"))
+      val result = joined.groupBy(window($"rightTime", "10 seconds")).count()
+      testStream(result)(AddData(leftInput, (1, 5L)), ExpectFailure[AnalysisException](
+        e => assert(e.getMessage.contains("Its state is evicted by its join key rightTs")),
+        typeIsSuperClass = true))
     }
   }
 

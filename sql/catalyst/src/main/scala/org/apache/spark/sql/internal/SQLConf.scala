@@ -4844,9 +4844,10 @@ object SQLConf {
       .internal()
       .doc("When true, a streaming query in which an operator that drops late rows follows a " +
         "stream-stream join, and the operator's event time can come from an input of the join " +
-        "whose state is never evicted, only logs a warning instead of failing. Such a query can " +
-        "drop joined rows as late. A new checkpoint records false. A checkpoint written before " +
-        "this conf existed restores true, so that a query restarted from it keeps running.")
+        "that has a watermark but whose state is never evicted, only logs a warning instead of " +
+        "failing. Such a query can drop joined rows as late. The checkpoint records the session " +
+        "value, false by default, and pins it across restarts. A checkpoint written before this " +
+        "conf existed restores true, so that a query restarted from it keeps running.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
