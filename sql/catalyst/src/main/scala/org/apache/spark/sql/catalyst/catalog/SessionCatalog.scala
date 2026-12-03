@@ -1214,7 +1214,9 @@ class SessionCatalog(
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
     // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
-    // returned by a subquery; the stored metadata wins here until their schema is migrated.
+    // returned by a subquery, and views stored before SPARK-62512 can lack the CHAR/VARCHAR type
+    // of a column that has a comment in the CREATE VIEW column list; the stored metadata wins
+    // here until their schema is migrated.
     Alias(cast, toField.name)(explicitMetadata = Some(toField.metadata))
   }
   private def fromCatalogTable(metadata: CatalogTable, isTempView: Boolean): View = {
