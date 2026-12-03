@@ -546,11 +546,11 @@ struct<k:string>
 
 
 -- !query
-SET spark.sql.function.kllMerge.lowestCompactingK.enabled=false
+SET spark.sql.function.kllMerge.lowestK.enabled=false
 -- !query schema
 struct<key:string,value:string>
 -- !query output
-spark.sql.function.kllMerge.lowestCompactingK.enabled	false
+spark.sql.function.kllMerge.lowestK.enabled	false
 
 
 -- !query
@@ -566,7 +566,7 @@ struct<k:string>
 
 
 -- !query
-RESET spark.sql.function.kllMerge.lowestCompactingK.enabled
+RESET spark.sql.function.kllMerge.lowestK.enabled
 -- !query schema
 struct<>
 -- !query output

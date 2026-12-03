@@ -640,9 +640,9 @@ Aggregate [regexp_extract(kll_sketch_to_string_bigint(kll_merge_agg_bigint(s#x, 
 
 
 -- !query
-SET spark.sql.function.kllMerge.lowestCompactingK.enabled=false
+SET spark.sql.function.kllMerge.lowestK.enabled=false
 -- !query analysis
-SetCommand (spark.sql.function.kllMerge.lowestCompactingK.enabled,Some(false))
+SetCommand (spark.sql.function.kllMerge.lowestK.enabled,Some(false))
 
 
 -- !query
@@ -665,9 +665,9 @@ Aggregate [regexp_extract(kll_sketch_to_string_bigint(kll_merge_agg_bigint(s#x, 
 
 
 -- !query
-RESET spark.sql.function.kllMerge.lowestCompactingK.enabled
+RESET spark.sql.function.kllMerge.lowestK.enabled
 -- !query analysis
-ResetCommand spark.sql.function.kllMerge.lowestCompactingK.enabled
+ResetCommand spark.sql.function.kllMerge.lowestK.enabled
 
 
 -- !query
