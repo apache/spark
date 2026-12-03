@@ -549,6 +549,14 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         condition = Some(attribute > timeWithWatermark + 10)),
       OutputMode.Append())
 
+    // SPARK-62622: also with a column that appears more than once
+    assertSupportedInStreamingPlan(
+      s"$joinType join with stream-stream relations and state value watermark " +
+        "from a repeated column",
+      leftRelation.join(rightRelation, joinType = joinType,
+        condition = Some(attribute + attribute > timeWithWatermark + timeWithWatermark + 10)),
+      OutputMode.Append())
+
     // stream-stream not allowed with insufficient range condition
     assertNotSupportedInStreamingPlan(
       s"$joinType join with stream-stream relations and state value watermark",

@@ -227,6 +227,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * Canonical form:        rightTime-with-watermark + c1 + (-c2) + (-leftTime) < 0
    * Solving for rightTime: rightTime-with-watermark + c1 + (-c2) < leftTime
    * With watermark value:  watermark-value + c1 + (-c2) < leftTime
+   *
+   * A column can appear more than once. Each of its terms must have the sign that a single term
+   * would have, and the solver divides by the number of terms of leftTime:
+   * `rightTime-with-watermark < leftTime + leftTime` gives `watermark-value / 2 < leftTime`.
    */
   private def getStateWatermarkFromLessThenPredicate(
       leftExpr: Expression,
@@ -235,12 +239,13 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       attributesWithEventWatermark: AttributeSet,
       eventWatermark: Option[Long]): Option[Long] = {
 
-    val attributesInCondition =
+    val attributesInCondition = AttributeSet(
       leftExpr.collect { case a: AttributeReference => a } ++
       rightExpr.collect { case a: AttributeReference => a }
+    )
     if (attributesInCondition.count(attributesToFindStateWatermarkFor.contains) > 1 ||
         attributesInCondition.count(attributesWithEventWatermark.contains) > 1) {
-      // Multiple attribute occurrences on either side require coefficient handling.
+      // Two different columns from one side cannot be solved; one column more than once can.
       return None
     }
 
@@ -264,20 +269,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Find the term that has leftTime (i.e. the one present in attributesToFindConstraintFor
     val constraintTerms = terms.filter(containsAttributeToFindStateConstraintFor)
 
-    // Verify there is only one correct constraint term and of the correct type
-    if (constraintTerms.size > 1) {
-      logWarning(
-        log"Failed to extract state constraint terms: multiple time terms in condition\n\t" +
-          log"${MDC(EXPR_TERMS, terms.mkString("\n\t"))}")
-      return None
-    }
     if (constraintTerms.isEmpty) {
       logDebug("Failed to extract state constraint terms: no time terms in condition\n\t" +
         terms.mkString("\n\t"))
       return None
     }
-    val constraintTerm = constraintTerms.head
-    if (!constraintTerm.exists(_.isInstanceOf[UnaryMinus])) {
+    if (!constraintTerms.forall(_.exists(_.isInstanceOf[UnaryMinus]))) {
       // Incorrect condition. We want the constraint term in canonical form to be `-leftTime`
       // so that resolve for it as `-leftTime + watermark + c < 0` ==> `watermark + c < leftTime`.
       // Now, if the original conditions is `rightTime-with-watermark > leftTime` and watermark
@@ -287,15 +284,36 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       return None
     }
 
+    // A repeated rightTime needs every term positive, so that their sum is smallest at the
+    // watermark. With a negative term, the sum can fall without limit as rightTime rises.
+    val watermarkTerms = terms.filter(_.references.exists(attributesWithEventWatermark.contains))
+    if (watermarkTerms.size > 1 && watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus]))) {
+      return None
+    }
+
+    // Times cannot be added, so a column can appear more than once only through casts to numbers,
+    // as in CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT). The solver reads each cast as its
+    // input, but a cast to an integral type or a DECIMAL moves a time by less than one second, and
+    // the error adds up over the terms. So in that case the solver rounds the watermark down to a
+    // whole second, which no such cast of a later rightTime falls below, and lowers the cutoff by
+    // one second, which covers the error of every term of leftTime once divided by their number.
+    // A condition with each column once keeps the earlier rules.
+    val hasRepeatedColumn = constraintTerms.size > 1 || watermarkTerms.size > 1
+    val watermarkMs = if (hasRepeatedColumn) {
+      Math.floorDiv(eventWatermark.get, 1000L) * 1000L
+    } else {
+      eventWatermark.get
+    }
+
     // Replace watermark attribute with watermark value, and generate the resolved expression
     // from the other terms. That is,
     // rightTime-with-watermark, c1, -c2  =>  watermark, c1, -c2  =>  watermark + c1 + (-c2)
-    logDebug(s"Constraint term from join condition:\t$constraintTerm")
-    val exprWithWatermarkSubstituted = terms.filterNot(_ eq constraintTerm).map { term =>
+    logDebug(s"Constraint terms from join condition:\t${constraintTerms.mkString(", ")}")
+    val exprWithWatermarkSubstituted = terms.filterNot(constraintTerms.contains).map { term =>
       term.transform {
         case a @ AttributeReference(_, _, _, metadata)
           if attributesWithEventWatermark.contains(a) && metadata.contains(delayKey) =>
-          Multiply(Literal(eventWatermark.get.toDouble), Literal(1000.0))
+          Multiply(Literal(watermarkMs.toDouble), Literal(1000.0))
       }
     }.reduceLeft(Add(_, _))
 
@@ -303,7 +321,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     logInfo(log"Final expression to evaluate " +
       log"constraint:\t${MDC(WATERMARK_CONSTRAINT, exprWithWatermarkSubstituted)}")
     val constraintValue = exprWithWatermarkSubstituted.eval().asInstanceOf[java.lang.Double]
-    Some((Double2double(constraintValue) / 1000.0).toLong)
+    if (hasRepeatedColumn) {
+      // n terms of leftTime give n * leftTime > value, that is leftTime > value / n. Rounding
+      // down keeps the cutoff at or below the bound.
+      val boundMs = Double2double(constraintValue) / constraintTerms.size / 1000.0
+      Some(math.floor(boundMs).toLong - 1000L)
+    } else {
+      Some((Double2double(constraintValue) / 1000.0).toLong)
+    }
   }
 
   /**

@@ -38,14 +38,55 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val cases = Seq(
       (left > right + 2 + 2, Some(14000L)),
       (left > right - 2 - 2, Some(6000L)),
-      (left + left > right, None),
-      (left > right + right, None),
       (left > right - right, None))
     cases.foreach { case (condition, expected) =>
       withClue(condition.sql) {
         assert(StreamingJoinHelper.getStateValueWatermark(
           AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
           Some(condition), Some(10000L)) === expected)
+      }
+    }
+  }
+
+  test("SPARK-62622: state watermark extraction solves a repeated column by its coefficient") {
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = leftTime.cast(LongType)
+    val right = rightTime.cast(LongType)
+
+    // A repeated column gives the bound divided by the number of terms of leftTime, with the
+    // watermark rounded down to a whole second, then one second lower, since each cast to BIGINT
+    // can drop up to a second.
+    val cases = Seq(
+      // 2 * leftTime > 10 s: leftTime > 5 s. Counting leftTime once, as before SPARK-60336, gave
+      // 10 s, which evicts leftTime = 10 s although rightTime = 15 s still matches it.
+      (left + left > right, 10000L, Some(4000L)),
+      (right < left + left, 10000L, Some(4000L)),
+      (left + left >= right, 10000L, Some(3999L)),
+      (left + left > right - 2, 10000L, Some(3000L)),
+      // 10 s / 3, rounded down to 3333 ms.
+      (left + left + left > right, 10000L, Some(2333L)),
+      (left > right + right, 10000L, Some(19000L)),
+      (left + left > right + right, 10000L, Some(9000L)),
+      // A watermark of 10.5 s counts as 10 s: CAST(rightTime AS BIGINT) can be 10 for every
+      // rightTime from 10.5 s to 11 s, so the sum of two such terms can be 20.
+      (left + left > right, 10500L, Some(4000L)),
+      (left > right + right, 10500L, Some(19000L)),
+      // A column that appears once keeps the earlier rules.
+      (left > right + 2, 10500L, Some(12500L)),
+      // The terms of leftTime cancel, or bound it from above, or have both signs.
+      (left - left > right, 10000L, None),
+      (-left - left > right, 10000L, None),
+      (left + left - left > right, 10000L, None),
+      // The terms of rightTime cancel, or fall as rightTime rises.
+      (left > right + right - right, 10000L, None),
+      (left > -right - right, 10000L, None))
+    cases.foreach { case (condition, watermark, expected) =>
+      withClue(s"${condition.sql} at watermark $watermark") {
+        assert(StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
+          Some(condition), Some(watermark)) === expected)
       }
     }
   }
