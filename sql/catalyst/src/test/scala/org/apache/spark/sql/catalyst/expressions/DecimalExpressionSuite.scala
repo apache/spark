@@ -86,11 +86,15 @@ class DecimalExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(CheckOverflow.ifNeeded(Literal(d), LongType, EvalMode.ANSI) === Literal(d))
 
     // Different, wider decimal type: widens without overflowing.
-    checkEvaluation(CheckOverflow.ifNeeded(Literal(d), DecimalType(10, 2), EvalMode.ANSI), d)
+    val widened = CheckOverflow.ifNeeded(Literal(d), DecimalType(10, 2), EvalMode.ANSI)
+    assert(widened.isInstanceOf[CheckOverflow] && widened.dataType === DecimalType(10, 2))
+    checkEvaluation(widened, d)
 
     // Different, narrower decimal type that the value still fits in: narrows without overflowing.
     val wide = Literal(d, DecimalType(10, 2))
-    checkEvaluation(CheckOverflow.ifNeeded(wide, DecimalType(6, 2), EvalMode.ANSI), d)
+    val narrowed = CheckOverflow.ifNeeded(wide, DecimalType(6, 2), EvalMode.ANSI)
+    assert(narrowed.isInstanceOf[CheckOverflow] && narrowed.dataType === DecimalType(6, 2))
+    checkEvaluation(narrowed, d)
 
     // Different decimal type that the value overflows: null outside ANSI, throws under ANSI.
     checkEvaluation(
