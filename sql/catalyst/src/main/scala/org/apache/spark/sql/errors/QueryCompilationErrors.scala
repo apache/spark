@@ -1161,6 +1161,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("functionName" -> toSQLId(functionName)))
   }
 
+  /**
+   * The documentation root used by the `WRONG_NUM_ARGS.WITHOUT_SUGGESTION` error to point users
+   * at the SQL built-in functions reference (`<docroot>/sql-ref-functions.html`).
+   */
+  def sqlFunctionsDocumentationRoot: String = "https://spark.apache.org/docs/latest"
+
   def wrongNumArgsError(
       name: String,
       validParametersCount: Seq[Any],
@@ -1182,7 +1188,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
           "functionName" -> toSQLId(name),
           "expectedNum" -> expectedNumberOfParameters,
           "actualNum" -> actualNumber.toString,
-          "docroot" -> SPARK_DOC_ROOT))
+          "docroot" -> sqlFunctionsDocumentationRoot))
     } else {
       new AnalysisException(
         errorClass = "WRONG_NUM_ARGS.WITH_SUGGESTION",
@@ -1514,7 +1520,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def tableNotSpecifyDatabaseError(identifier: TableIdentifier): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1080",
+      errorClass = "TABLE_DATABASE_NOT_SPECIFIED",
       messageParameters = Map("identifier" -> identifier.toString))
   }
 
@@ -1526,7 +1532,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def partitionNotSpecifyLocationUriError(specString: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1082",
+      errorClass = "PARTITION_LOCATION_URI_NOT_SPECIFIED",
       messageParameters = Map("specString" -> specString))
   }
 
@@ -4739,6 +4745,80 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "NULLABLE_ROW_ID_ATTRIBUTES",
       messageParameters = Map("nullableRowIdAttrs" -> nullableRowIdAttrs.mkString(", ")))
+  }
+
+  private def columnSQLId(parts: Seq[String]): String =
+    if (parts.isEmpty) "<empty>" else toSQLId(parts)
+
+  private def columnSQLIds(columns: Seq[Seq[String]]): String =
+    columns.map(columnSQLId).mkString("[", ", ", "]")
+
+  def duplicateRequiredDataAttributeError(
+      connectorClass: String,
+      duplicateAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_DUPLICATE_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "duplicateAttributes" -> columnSQLIds(duplicateAttributes)))
+  }
+
+  def metadataRequiredDataAttributeError(
+      connectorClass: String,
+      metadataAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_METADATA_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "metadataAttributes" -> columnSQLIds(metadataAttributes)))
+  }
+
+  def nestedRequiredDataAttributeError(
+      connectorClass: String,
+      nestedAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_NESTED_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "nestedAttributes" -> columnSQLIds(nestedAttributes)))
+  }
+
+  def requiredDataAttributesMissingUpdatedColumnsError(
+      connectorClass: String,
+      missingColumns: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_REQUIRED_DATA_ATTRIBUTES_MISSING_UPDATED_COLUMNS",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "missingColumns" -> columnSQLIds(missingColumns)))
+  }
+
+  def unknownRequiredDataAttributeError(
+      connectorClass: String,
+      unknownAttributes: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_UNKNOWN_REQUIRED_DATA_ATTRIBUTE",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "unknownAttributes" -> columnSQLIds(unknownAttributes)))
+  }
+
+  /**
+   * `columns` holds the name parts of each column with, when resolving it failed with an error
+   * instead of finding no column, that error's condition.
+   */
+  def undeclaredWriteRequirementColumnsError(
+      connectorClass: String,
+      columns: Seq[(Seq[String], Option[String])]): Throwable = {
+    val names = columns.map {
+      case (parts, Some(condition)) => s"${toSQLId(parts)} ($condition)"
+      case (parts, _) => columnSQLId(parts)
+    }
+    new AnalysisException(
+      errorClass = "COLUMN_UPDATE_UNDECLARED_WRITE_REQUIREMENT_COLUMNS",
+      messageParameters = Map(
+        "connector" -> connectorClass,
+        "columns" -> names.mkString("[", ", ", "]")))
   }
 
   def cannotRenameTableAcrossSchemaError(): Throwable = {

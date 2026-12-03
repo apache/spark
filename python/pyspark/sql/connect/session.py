@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 import functools
-import json
 import os
 import sys
 import threading
@@ -76,6 +75,7 @@ from pyspark.sql.connect.profiler import ProfilerCollector
 from pyspark.sql.connect.readwriter import DataFrameReader
 from pyspark.sql.connect.streaming.query import StreamingQueryManager
 from pyspark.sql.connect.streaming.readwriter import DataStreamReader
+from pyspark.sql.connect.utils import remote_init_conf_from_env
 from pyspark.sql.dataframe import DataFrame as ParentDataFrame
 from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
@@ -241,9 +241,7 @@ class SparkSession:
             )
 
         def _apply_options(self, session: "SparkSession") -> None:
-            init_opts = {}
-            for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-                init_opts = json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"])
+            init_opts = remote_init_conf_from_env()
 
             # The options are applied after session creation,
             # so options ["spark.remote", "spark.master"] always take no effect.
@@ -428,6 +426,15 @@ class SparkSession:
         return self.read.table(tableName)
 
     table.__doc__ = PySparkSession.table.__doc__
+
+    def getOrCreateDataFrame(
+        self, path: str, create: Callable[[], ParentDataFrame]
+    ) -> ParentDataFrame:
+        raise PySparkNotImplementedError(
+            errorClass="NOT_IMPLEMENTED", messageParameters={"feature": "getOrCreateDataFrame"}
+        )
+
+    getOrCreateDataFrame.__doc__ = PySparkSession.getOrCreateDataFrame.__doc__
 
     @property
     def read(self) -> "DataFrameReader":
@@ -1295,9 +1302,7 @@ class SparkSession:
 
         session = PySparkSession._instantiatedSession
         if session is None or session._sc._jsc is None:
-            init_opts = {}
-            for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-                init_opts = json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"])
+            init_opts = remote_init_conf_from_env()
             init_opts.update(opts)
             opts = init_opts
 
@@ -1484,6 +1489,8 @@ def _test() -> None:
     # Spark Connect does not support to set master together.
     pyspark.sql.connect.session.SparkSession.__doc__ = None
     del pyspark.sql.connect.session.SparkSession.Builder.master.__doc__
+    # Classic only.
+    del pyspark.sql.connect.session.SparkSession.getOrCreateDataFrame.__doc__
 
     failure_count, test_count = doctest.testmod(
         pyspark.sql.connect.session,
