@@ -22,14 +22,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 if ! type "npm" > /dev/null; then
-  echo "ERROR: You should install npm"
+  echo "ERROR: Install npm to run the UI tests"
   exit 1
 fi
 
-# package-lock.json comes from npm 11 (Node 24). Older npm resolves the `overrides` in
-# package.json differently and `npm ci` rejects the lockfile as out of sync.
 if [ "$(npm --version | cut -d. -f1)" -lt 11 ]; then
-  echo "ERROR: You need npm 11 or later (Node 24 or later)"
+  echo "ERROR: Install npm 11 or later (Node 24 or later) to run the UI tests"
   exit 1
 fi
 
