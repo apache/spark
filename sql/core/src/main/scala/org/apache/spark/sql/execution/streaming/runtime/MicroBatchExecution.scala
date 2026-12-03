@@ -510,14 +510,24 @@ class MicroBatchExecution(
     }
     enforceNamedInCheckpoint match {
       case Some(false) if namedSources.nonEmpty =>
-        // A positional checkpoint cannot start tracking sources by name. Spark 4.2 ran the named
-        // sources of catalog tables by position, with their metadata in sources/<name>, and a
-        // checkpoint written that way keeps running as before.
+        // A positional checkpoint cannot start tracking sources by name. Spark 4.2 and 4.3 ran
+        // the named sources of catalog tables by position, with their metadata in
+        // sources/<name>, and a checkpoint written that way keeps running as before. A name
+        // counts as written there only if it is not spelled like a source id and its directory
+        // holds files: an unnamed source keeps its metadata under its decimal id, the directory
+        // such a name maps to, and a source creates its directory before writing to it, so a run
+        // that stopped or was rejected before writing leaves it empty.
+        // Not detected, as on earlier versions: a directory with files left by a named run that
+        // never logged an offset, and a restart that drops the names. Both need offset metadata
+        // that records the names positional runs used, which existing checkpoints lack.
         val fileManager = CheckpointFileManager.create(
           new Path(resolvedCheckpointRoot), sparkSession.sessionState.newHadoopConf())
         val writtenUnderNames = namedSources.forall { name =>
-          fileManager.exists(new Path(
-            StreamingUtils.getMetadataPath(name, new AtomicLong(0L), resolvedCheckpointRoot)))
+          val metadataPath = new Path(
+            StreamingUtils.getMetadataPath(name, new AtomicLong(0L), resolvedCheckpointRoot))
+          val sourceName = name.nameOpt.get
+          sourceName.nonEmpty && !isPositionalSourceId(sourceName) &&
+            fileManager.exists(metadataPath) && fileManager.list(metadataPath).nonEmpty
         }
         if (!writtenUnderNames) {
           throw QueryCompilationErrors.cannotEnableSourceEvolutionOnExistingCheckpointError()
@@ -531,6 +541,10 @@ class MicroBatchExecution(
       case _ =>
     }
   }
+
+  /** Whether `name` is spelled as `StreamingUtils.getMetadataPath` writes an unnamed source id. */
+  private def isPositionalSourceId(name: String): Boolean =
+    name.forall(c => c >= '0' && c <= '9') && (name == "0" || !name.startsWith("0"))
 
   /**
    * Align new stream-stream joins with the selected state store before checkpoint configuration

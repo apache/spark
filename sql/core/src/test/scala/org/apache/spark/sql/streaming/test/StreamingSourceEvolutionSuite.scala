@@ -916,6 +916,69 @@ class StreamingSourceEvolutionSuite extends StreamTest {
     }
   }
 
+  test("legacy recovery does not attribute positional metadata directories to source id names") {
+    withTable("legacy_first", "legacy_second") {
+      sql("CREATE TABLE legacy_first (id INT) USING parquet")
+      sql("CREATE TABLE legacy_second (id INT) USING parquet")
+      sql("INSERT INTO legacy_first VALUES (1)")
+      sql("INSERT INTO legacy_second VALUES (10)")
+      withTempDir { checkpoint =>
+        withTempDir { output =>
+          // The unnamed run keeps legacy_first's metadata in sources/0 and legacy_second's in
+          // sources/1, so these names would give each source the other's metadata.
+          runFileQuery(sql("SELECT * FROM STREAM legacy_first UNION ALL " +
+            "SELECT * FROM STREAM legacy_second"), checkpoint, output)
+          sql("INSERT INTO legacy_first VALUES (2)")
+          sql("INSERT INTO legacy_second VALUES (20)")
+          val crossed = sql("SELECT * FROM STREAM legacy_first IDENTIFIED BY `1` UNION ALL " +
+            "SELECT * FROM STREAM legacy_second IDENTIFIED BY `0`")
+          checkError(
+            exception = startExpectingFailure(crossed, new Path(checkpoint.getCanonicalPath)),
+            condition = "STREAMING_QUERY_EVOLUTION_ERROR.CANNOT_ENABLE_ON_EXISTING_CHECKPOINT",
+            parameters = Map.empty)
+          runFileQuery(sql("SELECT * FROM STREAM legacy_first UNION ALL " +
+            "SELECT * FROM STREAM legacy_second"), checkpoint, output)
+          checkAnswer(spark.read.parquet(output.getCanonicalPath),
+            Seq(Row(1), Row(10), Row(2), Row(20)))
+          // No source id is spelled with a leading zero, so sources/01 can only hold the metadata
+          // of the source named 01. This is the layout a legacy run named that way writes.
+          assert(new File(checkpoint, "sources/0").renameTo(new File(checkpoint, "sources/01")))
+          assert(new File(checkpoint, "sources/1").renameTo(new File(checkpoint, "sources/0")))
+          sql("INSERT INTO legacy_first VALUES (3)")
+          runFileQuery(sql("SELECT * FROM STREAM legacy_first IDENTIFIED BY `01` UNION ALL " +
+            "SELECT * FROM STREAM legacy_second"), checkpoint, output)
+          checkAnswer(spark.read.parquet(output.getCanonicalPath),
+            Seq(Row(1), Row(10), Row(2), Row(20), Row(3)))
+        }
+      }
+    }
+  }
+
+  test("legacy recovery does not attribute an empty metadata directory to a source name") {
+    withTable("legacy_source") {
+      sql("CREATE TABLE legacy_source (id INT) USING parquet")
+      sql("INSERT INTO legacy_source VALUES (1)")
+      withTempDir { checkpoint =>
+        withTempDir { output =>
+          runFileQuery(sql("SELECT * FROM STREAM legacy_source"), checkpoint, output)
+          // A named run that created its source and stopped before writing to it, such as one
+          // rejected after creating its sources, leaves an empty sources/<name> behind.
+          assert(new File(checkpoint, "sources/src").mkdirs())
+          sql("INSERT INTO legacy_source VALUES (2)")
+          checkError(
+            exception = startExpectingFailure(
+              sql("SELECT * FROM STREAM legacy_source IDENTIFIED BY src"),
+              new Path(checkpoint.getCanonicalPath)),
+            condition = "STREAMING_QUERY_EVOLUTION_ERROR.CANNOT_ENABLE_ON_EXISTING_CHECKPOINT",
+            parameters = Map.empty)
+          assert(new File(checkpoint, "sources/src").list().isEmpty)
+          runFileQuery(sql("SELECT * FROM STREAM legacy_source"), checkpoint, output)
+          checkAnswer(spark.read.parquet(output.getCanonicalPath), Seq(Row(1), Row(2)))
+        }
+      }
+    }
+  }
+
   test("SQL source names are validated before a new named source is created") {
     withTable("sql_name_validation") {
       sql("CREATE TABLE sql_name_validation (id INT) USING parquet")
