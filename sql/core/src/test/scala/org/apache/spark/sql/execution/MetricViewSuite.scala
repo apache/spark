@@ -464,6 +464,32 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62597: reject DISTINCT and FILTER of measure() instead of ignoring them") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(DISTINCT count_sum) FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "DISTINCT"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(DISTINCT count_sum)", start = 7, stop = 33)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(count_sum) FILTER (WHERE region = 'region_1') " +
+            "FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "FILTER CLAUSE"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(count_sum) FILTER (WHERE region = 'region_1')",
+          start = 7,
+          stop = 59)))
+    }
+  }
+
   test("test union of same aggregated metric view dataframe") {
     val metricView = MetricView(
       "0.1", AssetSource(testTableName), None, testMetricViewColumns)
