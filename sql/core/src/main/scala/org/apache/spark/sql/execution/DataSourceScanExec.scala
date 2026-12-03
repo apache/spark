@@ -161,18 +161,29 @@ case class RowDataSourceScanExec(
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
 
-    normalizedRdd.mapPartitionsWithIndexInternal { (index, iter) =>
-      val proj = UnsafeProjection.create(schema)
-      proj.initialize(index)
-      iter.map( r => {
-        numOutputRows += 1
-        proj(r)
-      })
+    // The projection of the normalization returns UnsafeRows already.
+    if (normalization.isDefined) {
+      normalizedRdd.mapPartitionsInternal { iter =>
+        iter.map { r =>
+          numOutputRows += 1
+          r
+        }
+      }
+    } else {
+      normalizedRdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val proj = UnsafeProjection.create(schema)
+        proj.initialize(index)
+        iter.map( r => {
+          numOutputRows += 1
+          proj(r)
+        })
+      }
     }
   }
 
-  // Input can be InternalRow, has to be turned into UnsafeRows.
-  override protected val createUnsafeProjection: Boolean = true
+  // Input can be InternalRow, has to be turned into UnsafeRows, unless the normalization
+  // returns UnsafeRows already.
+  override protected val createUnsafeProjection: Boolean = normalization.isEmpty
 
   override def inputRDD: RDD[InternalRow] = normalizedRdd
 
@@ -222,6 +233,11 @@ case class RowDataSourceScanExec(
 
     Map("ReadSchema" -> requiredSchema.catalogString,
       "PushedFilters" -> pushedFilters) ++
+      // Only for a scan that normalizes CHAR/VARCHAR values, which has no projection to show it.
+      normalization.map { norm =>
+        "ReadSideNormalization" ->
+          s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
+      } ++
       pushedDownOperators.aggregation.fold(Map[String, String]()) { v =>
         Map("PushedAggregates" -> seqToString(
           v.aggregateExpressions.map(_.describe()).toImmutableArraySeq),

@@ -74,13 +74,13 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       case Some(mode) =>
         // A DELETE that is not rewritten as a row-level operation does not read its table, so
         // the table is not padded, and the condition gets the padding instead, see
-        // padDeleteConditions. Under the flag, every plan reads its file sources through the
-        // scan, which normalizes the values it returns, so that all reads of a table have the
-        // same shape and a cache entry that one of them created answers the others. The source
-        // query of a V1 CTAS, of an INSERT into an InsertableRelation and of INSERT OVERWRITE
-        // DIRECTORY is an inner child of its command, and is padded when the command runs and
-        // analyzes it; the source query of an INSERT into a file source table is a child of its
-        // command, and this rule pads it in the same run.
+        // padDeleteConditions. Under the flag, every plan reads its file and legacy sources
+        // through the scan, which normalizes the values it returns, so that all reads of a table
+        // have the same shape and a cache entry that one of them created answers the others. The
+        // source query of a V1 CTAS, of an INSERT into an InsertableRelation and of INSERT
+        // OVERWRITE DIRECTORY is an inner child of its command, and is padded when the command
+        // runs and analyzes it; the source query of an INSERT into a file source table is a child
+        // of its command, and this rule pads it in the same run.
         val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
         val newPlan = padRelations(plan, mode, scanOwned = flagOn)
         padRowLevelConditions(padDeleteConditions(

@@ -86,6 +86,32 @@ class CharVarcharRowScanNormalizationSuite extends QueryTest with SharedSparkSes
     }
   }
 
+  test("standard semantics: a TableScan does not check a column that the query does not read") {
+    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      withRawTable("table", Seq((1, "abcdefgh", "ab"))) {
+        val expected = withSQLConf(scanOff) { sql("SELECT id FROM t").collect().toSeq }
+        checkAnswer(sql("SELECT id FROM t"), expected)
+        checkAnswer(sql("SELECT count(*) FROM t"), Row(1L))
+        // The query reads c, so the scan checks it and the overlong value fails the query.
+        val e = intercept[SparkRuntimeException] { sql("SELECT c FROM t").collect() }
+        assert(e.getCondition === "EXCEED_LIMIT_LENGTH")
+      }
+    }
+  }
+
+  test("a TableScan normalizes a column that only a filter reads") {
+    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withRawTable("table", defaultValues) {
+        val query = "SELECT id FROM t WHERE c = 'a'"
+        val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assert(rowScanOf(df).normalization.map(_.columns.map(_.ordinal)) === Some(Seq(1)))
+      }
+    }
+  }
+
   test("a CatalystScan returns normalized CHAR values") {
     withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
       withRawTable("catalyst", defaultValues) {

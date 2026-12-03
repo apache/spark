@@ -411,6 +411,30 @@ object DataSourceStrategy
         filters,
         (a, _) => toCatalystRDD(l, a, t.buildScan(a.map(_.name).toArray))) :: Nil
 
+    // A TableScan returns every column and filters nothing, so the filters stay above the scan.
+    // The scan normalizes only the columns that the query references, as a pruned scan does.
+    case PhysicalOperation(projects, filters,
+                           l @ LogicalRelationWithTable(baseRelation: TableScan, _))
+        if l.charVarcharReadMode.isDefined =>
+      val required = AttributeSet(projects.flatMap(_.references) ++ filters.flatMap(_.references))
+      val normalization = l.charVarcharReadMode.flatMap { mode =>
+        CharVarcharReadNormalization.fromScanOutput(mode, l.output, l.output, required.contains)
+      }
+      val scan = RowDataSourceScanExec(
+        l.output,
+        l.output.toStructType,
+        Set.empty,
+        Set.empty,
+        PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
+        toCatalystRDD(l, baseRelation.buildScan()),
+        baseRelation,
+        l.stream,
+        None,
+        normalization)
+      val filtered = filters.reduceLeftOption(expressions.And)
+        .map(execution.FilterExec(_, scan)).getOrElse(scan)
+      (if (projects == l.output) filtered else execution.ProjectExec(projects, filtered)) :: Nil
+
     case l @ LogicalRelationWithTable(baseRelation: TableScan, _) =>
       RowDataSourceScanExec(
         l.output,
@@ -422,7 +446,7 @@ object DataSourceStrategy
         baseRelation,
         l.stream,
         None,
-        scanNormalization(l, l.output)) :: Nil
+        None) :: Nil
 
     case _ => Nil
   }
