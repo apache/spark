@@ -112,10 +112,11 @@ abstract class DataSourceV2RelationBase(
 /**
  * A specialization of [[DataSourceV2RelationBase]] that supports batch scan.
  *
- * @param charVarcharReadMode the CHAR/VARCHAR read mode that the batch scan of this relation
- *                            applies to the values it returns, when the scan normalizes them
- *                            (see `spark.sql.charVarchar.readSideInScan.enabled`). None when the
- *                            values are not normalized by the scan.
+ * @param charVarcharReadMode the CHAR/VARCHAR read mode that the scan of this relation applies to
+ *                            the values it returns, when the scan normalizes them (see
+ *                            `spark.sql.charVarchar.readSideInScan.enabled`). A batch scan
+ *                            normalizes them in its readers, a V1 fallback or local scan in the
+ *                            rows it returns. None when the scan does not normalize them.
  */
 case class DataSourceV2Relation(
     table: Table,

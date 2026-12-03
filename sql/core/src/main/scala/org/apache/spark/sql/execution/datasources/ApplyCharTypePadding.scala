@@ -74,10 +74,10 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       case Some(mode) =>
         // A DELETE that is not rewritten as a row-level operation does not read its table, so
         // the table is not padded, and the condition gets the padding instead, see
-        // padDeleteConditions. Under the flag, every plan reads its file sources through the
-        // scan, which normalizes the values it returns, so that all reads of a table have the
-        // same shape and a cache entry that one of them created answers the others. The source
-        // query of a V1 CTAS, of an INSERT into an InsertableRelation and of INSERT OVERWRITE
+        // padDeleteConditions. Under the flag, every plan reads its file sources and DSv2 batch
+        // sources through the scan, which normalizes the values it returns, so that all reads of
+        // a table have the same shape and a cache entry that one of them created answers the
+        // others. The source query of a V1 CTAS, of an INSERT into an InsertableRelation and of INSERT OVERWRITE
         // DIRECTORY is an inner child of its command, and is padded when the command runs and
         // analyzes it; the source query of an INSERT into a file source table is a child of its
         // command, and this rule pads it in the same run.
@@ -91,8 +91,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     }
   }
 
-  // Pads the relations of `plan`. A scan-owned file relation is read through the scan, see
-  // scanOwnedRead; the other relations keep the projection of readSidePadding.
+  // Pads the relations of `plan`. A scan-owned file or DSv2 batch relation is read through the
+  // scan, see scanOwnedRead and isScanOwnedBatchRead; the other relations keep the projection of
+  // readSidePadding.
   private def padRelations(
       plan: LogicalPlan,
       mode: CharVarcharReadMode,
@@ -116,7 +117,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         r -> Nil
       case r: DataSourceV2Relation if scanOwned && isScanOwnedBatchRead(r) &&
           CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
-        scanOwnedV2Read(r, mode)
+        r.copy(charVarcharReadMode = Some(mode)) -> Nil
       case r: DataSourceV2Relation =>
         ApplyCharTypePaddingHelper.readSidePadding(r, () =>
           r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
@@ -144,20 +145,15 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     relation.copy(charVarcharReadMode = Some(mode)) -> Nil
   }
 
-  // The batch scan of a DSv2 relation normalizes the values it returns. A row-level operation
-  // reads its table through a RowLevelOperationTable, whose conditions and assignments keep the
-  // padding projection, see padRowLevelConditions.
+  // The scan of a DSv2 relation normalizes the values it returns: the readers of a batch scan do,
+  // and DataSourceV2Strategy normalizes the rows of a V1 fallback or local scan. A row-level
+  // operation reads its table through a RowLevelOperationTable, whose conditions and assignments
+  // keep the padding projection, see padRowLevelConditions.
   private def isScanOwnedBatchRead(relation: DataSourceV2Relation): Boolean = {
     relation.table match {
       case _: RowLevelOperationTable => false
       case table => table.capabilities().contains(TableCapability.BATCH_READ)
     }
-  }
-
-  private def scanOwnedV2Read(
-      relation: DataSourceV2Relation,
-      mode: CharVarcharReadMode): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
-    relation.copy(charVarcharReadMode = Some(mode)) -> Nil
   }
 
   /**
@@ -177,8 +173,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   }
 
   /**
-   * The plan that analysis builds for `relation` when the batch scan does not normalize: the
-   * relation without its read mode, below the padding projection of that mode. See
+   * The plan that analysis builds for `relation` when the scan does not normalize: the relation
+   * without its read mode, below the padding projection of that mode. See
    * [[withReadModeAsProjection]] for a file source relation.
    */
   private[sql] def withReadModeAsProjection(relation: DataSourceV2Relation): LogicalPlan = {

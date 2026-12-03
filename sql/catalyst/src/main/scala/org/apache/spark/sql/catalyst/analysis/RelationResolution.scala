@@ -684,14 +684,16 @@ class RelationResolution(
       output = ref.output,
       catalog = Some(resolvedCatalog),
       identifier = Some(ref.identifier),
-      options = ref.options)
+      options = ref.options,
+      charVarcharReadMode = ref.charVarcharReadMode)
   }
 
   private def adaptCachedRelation(cached: LogicalPlan, ref: V2TableReference): LogicalPlan = {
     cached transform {
       case r: DataSourceV2Relation if matchesReference(r, ref) =>
         V2ReferenceUtils.validateLoadedTable(r.table, ref)
-        r.copy(output = ref.output, options = ref.options)
+        r.copy(output = ref.output, options = ref.options,
+          charVarcharReadMode = ref.charVarcharReadMode)
     }
   }
 

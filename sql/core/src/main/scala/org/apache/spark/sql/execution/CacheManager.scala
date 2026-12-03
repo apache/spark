@@ -433,8 +433,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
   /**
    * Returns whether `entryMatches` holds for the plan of a cache entry and `target`, the plan that
-   * invalidation by plan looks for. A file relation that records a CHAR/VARCHAR read mode reads
-   * the same files as the padding projection that analysis builds without the read mode, see
+   * invalidation by plan looks for. A file or DSv2 relation that records a CHAR/VARCHAR read mode
+   * reads the same data as the padding projection that analysis builds without the read mode, see
    * spark.sql.charVarchar.readSideInScan.enabled. So when either plan has such a relation, the
    * plans are compared again with each such relation replaced by that projection, which reaches
    * an entry built under either value of the setting. Cache lookup compares the plans as they are,

@@ -80,9 +80,10 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * A scan is meant to derive it from its output attributes and to apply it to the rows or the
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
- * without a normalization projection above it. FileSourceScanExec uses it (SPARK-62526) when
- * spark.sql.charVarchar.readSideInScan.enabled is on, and only for V1 file source relations. With
- * the setting off, and for DSv2, Hive table, other V1 and external lookup relations,
+ * without a normalization projection above it. FileSourceScanExec (SPARK-62526), BatchScanExec,
+ * and the planning of a DSv2 V1 fallback scan (RowDataSourceScanExec) and local scan use it when
+ * spark.sql.charVarchar.readSideInScan.enabled is on, for V1 file source relations and DSv2
+ * relations. With the setting off, and for Hive table, other V1 and external lookup relations,
  * ApplyCharTypePadding normalizes in a projection above the relation. The descriptor holds no
  * attributes, so it does not depend on the attribute IDs of the scan. It is only valid for the
  * output it was derived from, which a scan passes where the layout of its rows matters.
@@ -214,12 +215,12 @@ private[sql] object CharVarcharReadNormalization {
   }
 
   /**
-   * The normalization of a file scan with output attributes `scanOutput`, given the output of its
-   * relation. The scan's attributes take their metadata from the file schema, which may lack the
-   * raw types that the relation output carries, so the raw types come from the relation attribute
-   * with the same exprId. A column that `isRead` rejects, such as a partition column that the
-   * query does not use, is left as it is: nothing consumes its value, so the scan does not pay
-   * for its normalization, or fail on its check.
+   * The normalization of a scan with output attributes `scanOutput`, given the output of its
+   * relation. The scan's attributes may take their metadata from the schema of the data, which may
+   * lack the raw types that the relation output carries, so the raw types come from the relation
+   * attribute with the same exprId. A column that `isRead` rejects, such as a partition column
+   * that the query does not use, is left as it is: nothing consumes its value, so the scan does
+   * not pay for its normalization, or fail on its check.
    */
   def fromScanOutput(
       mode: CharVarcharReadMode,

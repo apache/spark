@@ -119,7 +119,9 @@ case class RowDataSourceScanExec(
     rdd: RDD[InternalRow],
     @transient relation: BaseRelation,
     @transient stream: Option[SparkDataStream],
-    tableIdentifier: Option[TableIdentifier])
+    tableIdentifier: Option[TableIdentifier],
+    normalization: Option[CharVarcharReadNormalization] = None,
+    preNormalizationFilters: Seq[Expression] = Nil)
   extends DataSourceScanExec with InputRDDCodegen {
 
   override lazy val metrics: Map[String, SQLMetric] = {
@@ -147,7 +149,7 @@ case class RowDataSourceScanExec(
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
 
-    rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+    inputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
       val proj = UnsafeProjection.create(schema)
       proj.initialize(index)
       iter.map( r => {
@@ -160,7 +162,23 @@ case class RowDataSourceScanExec(
   // Input can be InternalRow, has to be turned into UnsafeRows.
   override protected val createUnsafeProjection: Boolean = true
 
-  override def inputRDD: RDD[InternalRow] = rdd
+  // The rows of `rdd` with their CHAR/VARCHAR values normalized, if the scan normalizes some. The
+  // conjuncts of `preNormalizationFilters` drop rows first, so a dropped row is not checked. `rdd`
+  // stays the source's own, which the metrics and the description of the scan read.
+  override def inputRDD: RDD[InternalRow] = normalization.fold(rdd) { norm =>
+    val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
+    rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+      // The projection and the predicate are not thread-safe, so each partition creates its own.
+      val projection = norm.rowProjection(output)
+      projection.initialize(index)
+      val rows = preNormalizationCondition.fold(iter) { condition =>
+        val predicate = Predicate.create(condition, output)
+        predicate.initialize(index)
+        iter.filter(predicate.eval)
+      }
+      rows.map(row => projection(row): InternalRow)
+    }
+  }
 
   private def seqToString(seq: Seq[Any]): String = seq.mkString("[", ", ", "]")
 
@@ -295,7 +313,8 @@ case class RowDataSourceScanExec(
       output.map(QueryPlan.normalizeExpressions(_, output)),
       rdd = null,
       tableIdentifier = None,
-      stream = None)
+      stream = None,
+      preNormalizationFilters = QueryPlan.normalizePredicates(preNormalizationFilters, output))
 
   override def getStream: Option[SparkDataStream] = stream
 }

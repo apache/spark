@@ -165,7 +165,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         sHolder.builder.isInstanceOf[SupportsPushDownCatalystFilters] &&
         !sHolder.builder.isInstanceOf[SupportsPushDownV2Filters]
       sHolder.inferredFilterExpressions = if (catalystFiltersPushed) {
+        // An inferred filter holds on the raw values the source returns, so one over a normalized
+        // column would drop rows above the scan.
         getInferredFilters(sHolder).filterNot(fullyPushedFilterSet.contains)
+          .filter(_.references.intersect(sHolder.normalizedAttributes).isEmpty)
       } else {
         Nil
       }
@@ -421,7 +424,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       case p@PhysicalOperation(projectList, filters, sHolder @ ScanBuilderHolder(_, _,
           builder: SupportsPushDownVariantExtractions))
           if conf.getConf(org.apache.spark.sql.internal.SQLConf.PUSH_VARIANT_INTO_SCAN) &&
-             sHolder.pushedVariants.isEmpty =>
+             sHolder.pushedVariants.isEmpty && !sHolder.normalizesVariantColumn =>
         pushVariantExtractions(p, projectList, filters, sHolder, builder)
     }
   }
@@ -1457,6 +1460,15 @@ case class ScanBuilderHolder(
       relation.output))
 
   def normalizesValues: Boolean = normalizedAttributes.nonEmpty
+
+  /**
+   * Whether the scan normalizes a column that holds a variant, such as a struct with a variant and
+   * a CHAR field. A variant extraction rewrites the type of such a column, so the scan could not
+   * derive its normalization from the raw type of the column any more.
+   */
+  def normalizesVariantColumn: Boolean = normalizedAttributes.exists { attr =>
+    attr.dataType.existsRecursively(_.isInstanceOf[VariantType])
+  }
 
   var pushedLimit: Option[Int] = None
 
