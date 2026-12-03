@@ -1756,6 +1756,8 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     }
     // String.split splits around a single-char delimiter with indexOf rather than a regex, which
     // beats matching even a pre-compiled Pattern, so only use `compiled` where it would not.
+    // This is checked for every call on purpose: it is cheap, and keeps the choice out of the
+    // callers that cache `compiled`.
     String[] splits =
       compiled == null || (compiled.flags() == 0 && splitsWithoutRegex(delimiter)) ?
         toString().split(delimiter, limit) : compiled.split(toString(), limit);
@@ -1769,8 +1771,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   /**
    * Mirrors the check String.split uses to split around `regex` with indexOf instead of compiling
    * it: a single char that is not a regex metacharacter, or a backslash followed by a char that
-   * is not an ASCII letter or digit, and in both cases not a surrogate. This only picks the faster
-   * of two equivalent calls: otherwise String.split is Pattern.compile(regex).split(this, limit).
+   * is not an ASCII letter or digit, and in both cases not a surrogate. It is the "fastpath"
+   * condition at the top of java.lang.String.split(String, int), which is the same in JDK 17 to
+   * 25. This only picks the faster of two equivalent calls: otherwise String.split is
+   * Pattern.compile(regex).split(this, limit), so a difference from the JDK's own check can
+   * affect speed, but not results.
    */
   private static boolean splitsWithoutRegex(String regex) {
     char ch;

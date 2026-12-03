@@ -652,7 +652,14 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Seq(
         ("a1b2c", "[0-9]", Seq("a", "b", "c")),
         ("a,b;c", "[,;]+", Seq("a", "b", "c")),
-        ("a1b,c", "[0-9]", Seq("a", "b,c"))))
+        ("a1b,c", "[0-9]", Seq("a", "b,c")),
+        // "-", "," and "\\|" take the single-char path, which does not use the cached pattern,
+        // and "," is the same length as the "-" before it.
+        ("a-b,c", "-", Seq("a", "b,c")),
+        ("a-b,c", ",", Seq("a-b", "c")),
+        ("a|b,c", "\\|", Seq("a", "b,c")),
+        ("a1b|c", "[0-9]", Seq("a", "b|c")),
+        ("a-b-c", "-", Seq("a", "b", "c"))))
   }
 
   test("SPARK-59961: split with legacy truncate and UTF8_LCASE refreshes its cached pattern") {
