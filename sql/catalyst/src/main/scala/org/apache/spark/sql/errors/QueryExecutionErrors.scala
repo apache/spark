@@ -3501,6 +3501,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "functionName" -> toSQLId(functionName)))
   }
 
+  def jsonTextCharacterLimitExceededError(sizeLimit: Long): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS",
+      messageParameters = Map("sizeLimit" -> sizeLimit.toString))
+  }
+
   def invalidVariantCast(value: String, dataType: DataType): Throwable = {
     new SparkRuntimeException(
       errorClass = "INVALID_VARIANT_CAST",

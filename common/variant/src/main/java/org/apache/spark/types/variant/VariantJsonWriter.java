@@ -22,6 +22,7 @@ import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.StreamWriteConstraints;
 
 import java.io.IOException;
+import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.io.Writer;
 import java.time.LocalDate;
@@ -38,6 +39,7 @@ import static org.apache.spark.types.variant.VariantUtil.*;
  * text.
  *
  * <p>An instance reuses its generator and buffers across calls, so it is not thread-safe.
+ * {@link #forCurrentThread} returns one per thread, for callers that keep no writer of their own.
  */
 public final class VariantJsonWriter {
   // Passes the generator's text to the writer of the current call.
@@ -68,9 +70,22 @@ public final class VariantJsonWriter {
           StreamWriteConstraints.builder().maxNestingDepth(Integer.MAX_VALUE).build())
       .build();
 
+  // Kept for the life of its thread: a generator with its buffers and the bounded scratch of a
+  // ChunkedUtf8Writer, under 40 KiB in all, whatever size of value the thread has written.
+  private static final ThreadLocal<VariantJsonWriter> THREAD_WRITER =
+      ThreadLocal.withInitial(VariantJsonWriter::new);
+
   private final Target target = new Target();
   private JsonGenerator gen;
   private ChunkedUtf8Writer utf8;
+
+  /**
+   * Returns this thread's writer, which keeps its generator and scratch between calls. A call that
+   * fails leaves it ready for the next one.
+   */
+  public static VariantJsonWriter forCurrentThread() {
+    return THREAD_WRITER.get();
+  }
 
   /** Writes the same text as {@code v.toJson(zoneId)} to {@code out}. */
   public void write(Variant v, ZoneId zoneId, Writer out) throws IOException {
@@ -90,19 +105,6 @@ public final class VariantJsonWriter {
       target.out = null;
       // A variant that failed part-way leaves the generator inside one of its values.
       if (!done) gen = null;
-    }
-  }
-
-  /**
-   * Returns the same bytes as {@code v.toJson(zoneId).getBytes(StandardCharsets.UTF_8)}, from a
-   * writer that is dropped afterwards, so a caller keeps no buffer between values.
-   */
-  public static byte[] toJsonUtf8Once(Variant v, ZoneId zoneId) {
-    VariantJsonWriter writer = new VariantJsonWriter();
-    try {
-      return writer.toJsonUtf8(v, zoneId);
-    } finally {
-      writer.close();
     }
   }
 
@@ -143,6 +145,20 @@ public final class VariantJsonWriter {
     } finally {
       if (!done) utf8.reset();
     }
+  }
+
+  /**
+   * Returns the same {@code String} as {@code v.toJson(zoneId)}, without toJson's escaped copy of
+   * each key and string.
+   */
+  public String toJsonString(Variant v, ZoneId zoneId) {
+    StringWriter out = new StringWriter();
+    try {
+      write(v, zoneId, out);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    return out.toString();
   }
 
   // Writes `v` into `utf8`, which holds only `v`'s text afterwards; on failure it holds part of it.

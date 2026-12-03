@@ -128,8 +128,7 @@ class JacksonGenerator(
     override def write(cbuf: Array[Char], off: Int, len: Int): Unit = {
       variantJsonChars += len
       if (variantJsonChars > maxVariantJsonChars) {
-        throw new UnsupportedOperationException(s"Cannot write a variant as JSON text of more " +
-          s"than $maxVariantJsonChars chars")
+        throw QueryExecutionErrors.jsonTextCharacterLimitExceededError(maxVariantJsonChars)
       }
       gen.writeRaw(cbuf, off, len)
     }

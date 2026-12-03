@@ -29,6 +29,9 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Map;
+
+import org.apache.spark.SparkUnsupportedOperationException;
 
 /**
  * A {@code Writer} that returns what was written as UTF-8 bytes, without holding long text as
@@ -41,10 +44,10 @@ import java.util.Arrays;
  * chunks of up to 1 MiB, which are copied once into the result. Between texts it keeps at most
  * 8 KiB of short text, 4 KiB of encoder output and 8 KiB of chunk storage.
  *
- * <p>Text longer than the byte limit (by default the largest array the JVM allocates) fails with an
- * {@code UnsupportedOperationException}, like {@code UTF8StringBuilder}, instead of the writer
- * requesting an array past the JVM's limit. The bytes held before the limit is reached (up to the
- * limit, plus the same again for the result) still have to fit in the heap.
+ * <p>Text longer than the byte limit (by default the largest array the JVM allocates) fails with
+ * {@code JSON_TEXT_SIZE_LIMIT_EXCEEDED}, an {@code UnsupportedOperationException}, instead of the
+ * writer requesting an array past the JVM's limit. The bytes held before the limit is reached (up
+ * to the limit, plus the same again for the result) still have to fit in the heap.
  *
  * <p>Meant to be reused for many texts. Not thread-safe.
  */
@@ -193,7 +196,7 @@ public final class ChunkedUtf8Writer extends Writer {
     try {
       if (!streaming) {
         byte[] bytes = new String(shortText, 0, shortTextLength).getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > chunks.maxBytes) throw chunks.tooLong(bytes.length);
+        if (bytes.length > chunks.maxBytes) throw chunks.tooLong();
         return bytes;
       }
       finishEncoding();
@@ -207,8 +210,10 @@ public final class ChunkedUtf8Writer extends Writer {
 
   /**
    * Returns everything written since the last reset as a {@code String}, with the same size-limit
-   * failure as {@link #toByteArrayAndReset}, and resets. Short text is returned from its chars,
-   * without encoding it to UTF-8 and back; longer text is decoded from its bytes once.
+   * failure as {@link #toByteArrayAndReset}, and resets. Text of up to 4096 chars is returned from
+   * its chars as written, without encoding it to UTF-8 and back. Longer text is decoded once from
+   * its UTF-8 bytes, so an unpaired surrogate in it comes back as {@code '?'}, as from
+   * {@code new String(text.getBytes(UTF_8), UTF_8)}.
    */
   public String toStringAndReset() {
     if (streaming) {
@@ -220,7 +225,7 @@ public final class ChunkedUtf8Writer extends Writer {
       // the text might exceed the limit.
       if (3L * shortTextLength > chunks.maxBytes) {
         int bytes = text.getBytes(StandardCharsets.UTF_8).length;
-        if (bytes > chunks.maxBytes) throw chunks.tooLong(bytes);
+        if (bytes > chunks.maxBytes) throw chunks.tooLong();
       }
       return text;
     } finally {
@@ -284,14 +289,14 @@ public final class ChunkedUtf8Writer extends Writer {
     private void nextChunk() {
       fullChunks.add(chunk);
       fullChunkBytes += chunk.length;
-      if (fullChunkBytes > maxBytes) throw tooLong(fullChunkBytes);
+      if (fullChunkBytes > maxBytes) throw tooLong();
       chunk = new byte[(int) Math.min(MAX_CHUNK_BYTES, fullChunkBytes)];
       chunkUsed = 0;
     }
 
     byte[] toByteArray() {
       long total = fullChunkBytes + chunkUsed;
-      if (total > maxBytes) throw tooLong(total);
+      if (total > maxBytes) throw tooLong();
       if (fullChunks.isEmpty()) return Arrays.copyOf(chunk, chunkUsed);
       byte[] result = new byte[(int) total];
       int pos = 0;
@@ -303,9 +308,9 @@ public final class ChunkedUtf8Writer extends Writer {
       return result;
     }
 
-    private UnsupportedOperationException tooLong(long bytes) {
-      return new UnsupportedOperationException("Cannot write text of " + bytes +
-          " or more bytes as UTF-8, because it exceeds the size limitation " + maxBytes);
+    private SparkUnsupportedOperationException tooLong() {
+      return new SparkUnsupportedOperationException("JSON_TEXT_SIZE_LIMIT_EXCEEDED.UTF8_BYTES",
+          Map.of("sizeLimit", Integer.toString(maxBytes)));
     }
 
     void reset() {

@@ -694,16 +694,34 @@ case object VariantGet {
       SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
 
   /**
-   * Returns the same text as `UTF8String.fromString(v.toJson(castArgs.zoneId))`. With
-   * `castArgs.incrementalJson`, each value gets a fresh `VariantJsonWriter`, so that nothing is
-   * kept between values, as with `Variant.toJson`. Scalars other than strings and binary still use
-   * `Variant.toJson`, which writes their few chars for less than a writer costs to set up.
+   * Returns the same text as `UTF8String.fromString(v.toJson(zoneId))`. With `incremental`
+   * (`spark.sql.variant.incrementalJsonWriter.enabled`), objects, arrays, strings and binary are
+   * written by this thread's `VariantJsonWriter`, which keeps only bounded scratch between values,
+   * so that an expression keeps no JSON buffer. Other scalars still use `Variant.toJson`, which
+   * writes their few chars for less.
    */
-  def toJsonUTF8String(v: Variant, castArgs: VariantCastArgs): UTF8String = {
-    if (castArgs.incrementalJson && !VariantJsonWriter.isShortScalar(v)) {
-      UTF8String.fromBytes(VariantJsonWriter.toJsonUtf8Once(v, castArgs.zoneId))
+  def toJsonUTF8String(v: Variant, zoneId: ZoneId, incremental: Boolean): UTF8String = {
+    if (incremental && !VariantJsonWriter.isShortScalar(v)) {
+      UTF8String.fromBytes(VariantJsonWriter.forCurrentThread().toJsonUtf8(v, zoneId))
     } else {
-      UTF8String.fromString(v.toJson(castArgs.zoneId))
+      UTF8String.fromString(v.toJson(zoneId))
+    }
+  }
+
+  def toJsonUTF8String(v: Variant, castArgs: VariantCastArgs): UTF8String =
+    toJsonUTF8String(v, castArgs.zoneId, castArgs.incrementalJson)
+
+  // Called by the generated code of casts of arrays, structs and maps that hold a variant.
+  def toJsonUTF8String(v: VariantVal, zoneId: ZoneId, incremental: Boolean): UTF8String =
+    toJsonUTF8String(new Variant(v.getValue, v.getMetadata), zoneId, incremental)
+
+  /** Returns the same `String` as `v.toJson(zoneId)`, written as `toJsonUTF8String` writes it. */
+  def toJsonString(v: VariantVal, zoneId: ZoneId, incremental: Boolean): String = {
+    val variant = new Variant(v.getValue, v.getMetadata)
+    if (incremental && !VariantJsonWriter.isShortScalar(variant)) {
+      VariantJsonWriter.forCurrentThread().toJsonString(variant, zoneId)
+    } else {
+      variant.toJson(zoneId)
     }
   }
 

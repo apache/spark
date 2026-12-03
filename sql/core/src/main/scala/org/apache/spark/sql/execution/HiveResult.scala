@@ -23,6 +23,7 @@ import java.time._
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.ToStringBase
+import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.types.ops.TypeApiOps
 import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils, FractionTimeFormatter, STUtils, TimeFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.HIVE_STYLE
@@ -163,7 +164,8 @@ object HiveResult extends SQLConfHelper {
         HIVE_STYLE,
         startField,
         endField)
-    case (v: VariantVal, VariantType) => v.toJson(formatters.zoneId)
+    case (v: VariantVal, VariantType) => VariantGet.toJsonString(
+      v, formatters.zoneId, conf.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED))
     case (g: Geometry, dt: GeometryType) =>
       val internalGeom = STUtils.serializeGeomFromWKB(g, dt)
       val s = STUtils.stGeomAsEwkt(internalGeom).toString

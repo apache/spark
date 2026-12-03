@@ -1878,6 +1878,7 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
         s"""parse_json('[1,{"b":null},"$long"]') AS b""").createOrReplaceTempView("t")
       Seq("SELECT JSON_ARRAY(a, b, 1) FROM t",
         "SELECT JSON_ARRAY(a) FROM t",
+        s"SELECT JSON_ARRAY(named_struct('s', '$long', 'v', a)) FROM t",
         "SELECT JSON_ARRAY(parse_json('{\"x\":\"\u00e9\",\"y\":[1,2]}'), 2)").foreach { q =>
         // scalastyle:on nonascii
         val expected = withSQLConf(flag -> "false") { sql(q).collect() }
