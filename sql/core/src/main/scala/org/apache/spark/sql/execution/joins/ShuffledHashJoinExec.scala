@@ -112,11 +112,13 @@ case class ShuffledHashJoinExec private (
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     streamedPlan.execute().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
+      // a small hack to obtain the correct partition index
+      Iterator((streamIter, buildIter))
+    }.mapPartitionsWithIndex { (partitionIndex, zippedIter) =>
+      val (streamIter, buildIter) = zippedIter.next()
       // The closure captures this plan node anyway, so the builder is created in the task, as
       // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
       val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
-      // `zipPartitions` does not pass the partition index, so read it from the task.
-      val partitionIndex = TaskContext.getPartitionId()
       joinType match {
         case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
           partitionIndex, isFullOuterJoin = true)
@@ -139,7 +141,6 @@ case class ShuffledHashJoinExec private (
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
     val joinKeys = streamSideKeyGenerator()
     val joinRow = new JoinedRow
-    val boundCondition = newBoundCondition(partitionIndex)
     val (joinRowWithStream, joinRowWithBuild) = {
       buildSide match {
         case BuildLeft => (joinRow.withRight _, joinRow.withLeft _)
