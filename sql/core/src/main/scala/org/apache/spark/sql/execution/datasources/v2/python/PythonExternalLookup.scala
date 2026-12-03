@@ -29,7 +29,7 @@ import org.apache.arrow.vector.ipc.{ArrowStreamReader, ArrowStreamWriter}
 
 import org.apache.spark.{JobArtifactSet, SparkEnv, SparkException, TaskContext}
 import org.apache.spark.api.python.{PythonException, PythonFunction, PythonWorkerUtils, SpecialLengths}
-import org.apache.spark.internal.Logging
+import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.Python.PYTHON_TASK_KILL_TIMEOUT
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.classic.SparkSession
@@ -381,8 +381,8 @@ private class PythonExternalLookupReader(factory: PythonExternalLookupReaderFact
     killScheduler.schedule(new Runnable {
       override def run(): Unit = if (!context.isCompleted()) {
         Option(worker).filterNot(_.isReleasedOrClosed).foreach { current =>
-          logWarning("Destroying the Python lookup worker of a task that was killed and has " +
-            s"not completed within $killTimeoutMs ms")
+          logWarning(log"Destroying the Python lookup worker of a task that was killed and has " +
+            log"not completed within ${MDC(LogKeys.TIMEOUT, killTimeoutMs)} ms")
           current.destroy()
         }
       }
