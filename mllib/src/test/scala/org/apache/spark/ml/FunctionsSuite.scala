@@ -27,7 +27,8 @@ import org.apache.spark.sql.catalyst.expressions.{ScalaUDF, With}
 import org.apache.spark.sql.catalyst.expressions.ml.{VectorPosExplode, VectorScaleShift, VectorToArray}
 import org.apache.spark.sql.functions.{col, from_json, lit, posexplode, rand, struct, transform, typedLit, udf, unwrap_udt, when, wrap_udt}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, StructField, StructType, UserDefinedType}
+import org.apache.spark.sql.ml.ArrayToVector
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DoubleType, FloatType, IntegerType, StringType, StructField, StructType, UserDefinedType}
 
 class FunctionsSuite extends MLTest {
 
@@ -305,6 +306,97 @@ class FunctionsSuite extends MLTest {
     val df3 = Seq(Tuple1(Array(1, 2))).toDF("c1")
     val resultVec3 = df3.select(array_to_vector(col("c1"))).collect()(0)(0).asInstanceOf[Vector]
     assert(resultVec3 === Vectors.dense(Array(1.0, 2.0)))
+  }
+
+  test("array_to_vector uses Catalyst expressions and retains the vector schema") {
+    val schema = StructType(Seq(StructField("arr", ArrayType(DoubleType), nullable = true)))
+    val special = Seq(-0.0, Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity)
+    val rows = spark.sparkContext.parallelize(Seq(Row(Seq.empty[Double]), Row(special)))
+    val df = spark.createDataFrame(rows, schema)
+    val nested = df.select(struct($"arr").as("nested"))
+    for (codegen <- Seq(true, false)) {
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        for ((input, name) <- Seq(df -> "arr", nested -> "nested.arr")) {
+          val result = input.select(array_to_vector(col(name)))
+          assert(result.columns.toSeq === Seq(s"array_to_vector($name)"))
+          assert(result.schema.head.dataType === new VectorUDT)
+          assert(!result.schema.head.nullable)
+          assert(result.queryExecution.analyzed.exists(_.expressions.exists(
+            _.exists(_.isInstanceOf[ArrayToVector]))))
+          assert(!result.queryExecution.optimizedPlan.exists(_.expressions.exists(
+            _.exists(e => e.isInstanceOf[ScalaUDF] || e.isInstanceOf[ArrayToVector]))))
+          val vectors = result.collect().map(_.getAs[Vector](0))
+          assert(vectors.map(_.size).sorted.toSeq === Seq(0, 4))
+          val values = vectors.find(_.size == 4).get.toArray
+          assert(java.lang.Double.doubleToRawLongBits(values(0)) ===
+            java.lang.Double.doubleToRawLongBits(-0.0))
+          assert(values(1).isNaN)
+          assert(values(2) === Double.PositiveInfinity)
+          assert(values(3) === Double.NegativeInfinity)
+        }
+      }
+    }
+  }
+
+  test("array_to_vector rejects null arrays, null elements, and nonnumeric inputs") {
+    for (codegen <- Seq(true, false)) {
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val schema = StructType(Seq(StructField("arr", ArrayType(DoubleType), nullable = true)))
+        for (value <- Seq(null, Seq(1.0, null))) {
+          val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(value))), schema)
+          val error = intercept[Exception] {
+            df.select(array_to_vector($"arr")).collect()
+          }
+          assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
+            .exists(_.isInstanceOf[org.apache.spark.SparkRuntimeException]))
+        }
+      }
+    }
+    for (dataType <- Seq(IntegerType, ArrayType(StringType), ArrayType(BooleanType))) {
+      val schema = StructType(Seq(StructField("arr", dataType)))
+      val df = spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
+      val error = intercept[AnalysisException] {
+        df.select(array_to_vector($"arr"))
+      }
+      assert(error.getCondition === "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+      assert(error.getMessage.contains("array_to_vector"))
+    }
+  }
+
+  test("array_to_vector evaluates lambda inputs once per element") {
+    val calls = spark.sparkContext.longAccumulator("array_to_vector lambda calls")
+    val alternating = udf { i: Int =>
+      calls.add(1)
+      Seq(i.toDouble, if (calls.value % 2 == 1) 1.0 else 2.0)
+    }.asNondeterministic()
+    val df = spark.range(1).select(typedLit(Seq(1, 2, 3, 4)).as("xs"))
+    for (codegen <- Seq(true, false); inline <- Seq(true, false);
+        useLambdaVariable <- Seq(true, false)) {
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+          SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
+        calls.reset()
+        val result = df.select(transform($"xs", x =>
+          array_to_vector(alternating(if (useLambdaVariable) x else lit(1)))))
+        val expected = (1 to 4).map { i =>
+          Vectors.dense(if (useLambdaVariable) i.toDouble else 1.0,
+            if (i % 2 == 1) 1.0 else 2.0)
+        }
+        assert(result.collect().toSeq === Seq(Row(expected)))
+        assert(calls.value === 4L)
+      }
+    }
+  }
+
+  test("array_to_vector evaluates generator inputs once per row") {
+    val calls = spark.sparkContext.longAccumulator("array_to_vector generator calls")
+    val array = udf { i: Long =>
+      calls.add(1)
+      Seq(i.toDouble, 2.0)
+    }
+    val result = spark.range(10).select(
+      posexplode(vector_to_array(array_to_vector(array($"id")))))
+    assert(result.collect().length === 20)
+    assert(calls.value === 10L)
   }
 
   test("test vector_posexplode with vector UDT") {
