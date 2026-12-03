@@ -93,14 +93,22 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
   }
 
   // Reads the affected-row count of a recognized DML command, which returns a single row.
-  // Returns 0 for results that don't carry an update count (e.g., DDL).
+  // Returns 0 for results that don't carry an update count (e.g., DDL). Also returns 0 when the
+  // command doesn't know its count and returns -1: JDBC has no value for an unknown update count,
+  // and -1 from getUpdateCount means that there are no more results.
   private def extractUpdateCount(sparkResult: SparkResult[_]): Int = {
     val schema = sparkResult.schema
     if (!schema.fieldNames.contains("num_affected_rows")) return 0
     val rows = sparkResult.toArray
     if (rows.isEmpty) return 0
     val count = rows(0).asInstanceOf[Row].getLong(schema.fieldIndex("num_affected_rows"))
-    if (count > Int.MaxValue) Int.MaxValue else count.toInt
+    if (count < 0) {
+      0
+    } else if (count > Int.MaxValue) {
+      Int.MaxValue
+    } else {
+      count.toInt
+    }
   }
 
   override def execute(sql: String): Boolean = {
