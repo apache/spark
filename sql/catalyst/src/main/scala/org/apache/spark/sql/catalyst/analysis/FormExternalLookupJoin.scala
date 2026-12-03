@@ -92,8 +92,12 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
   }
 
   def apply(join: Join): Eligibility = {
-    // Every other outcome needs the hint or a lookup-only relation on an input of the join.
-    if (!join.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION)) return NotLookupJoin
+    // Every other outcome needs the hint or a lookup-only relation on an input of the join, and
+    // external lookup joins enabled.
+    if (!join.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION) ||
+        !ExternalLookupRelations.lookupJoinsEnabled) {
+      return NotLookupJoin
+    }
     if (lookupHints(join.left).nonEmpty) {
       return Ineligible(QueryCompilationErrors.invalidExternalLookupHintError("NOT_ON_LOOKUP_SIDE"))
     }
@@ -184,11 +188,13 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
   /**
    * Whether the analysis check of `plan` has anything to check: a join that can be one over a
    * lookup-only table, or the hint with an operator that it can annotate as a join. The pattern
-   * bits tell this without a walk, as for [[mayHaveLookupJoin]].
+   * bits tell this without a walk, as for [[mayHaveLookupJoin]]. With external lookup joins
+   * disabled, there is nothing to check.
    */
   def mayHaveHintOrLookupJoin(plan: LogicalPlan): Boolean =
     mayHaveLookupJoin(plan) || plan.containsPattern(EXTERNAL_LOOKUP_HINT) &&
-      plan.containsAnyPattern(HintableJoin.patterns: _*)
+      plan.containsAnyPattern(HintableJoin.patterns: _*) &&
+      ExternalLookupRelations.lookupJoinsEnabled
 
   /**
    * The join type that a lookup join runs `join` with. A cross join is an inner join, as for an
@@ -204,11 +210,13 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
    * table, whose relation carries LOOKUP_ONLY_RELATION, or under the hint. Classifying the joins of
    * a plan inlines its CTE references, so a plan without either is left alone. The pattern bits of
    * a plan include those of its CTE definitions and subquery plans, so they tell this without a
-   * walk, and an ordinary query does not pay for lookup joins.
+   * walk, and an ordinary query does not pay for lookup joins. With external lookup joins
+   * disabled, no join is one, even in a plan analyzed while they were enabled.
    */
   def mayHaveLookupJoin(plan: LogicalPlan): Boolean =
     plan.containsPattern(JOIN) &&
-      plan.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION)
+      plan.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION) &&
+      ExternalLookupRelations.lookupJoinsEnabled
 
   /**
    * Classifies `join`, a join of a plan whose CTE definitions are `cteDefs`, and returns the
@@ -529,11 +537,20 @@ object FormExternalLookupJoin extends Rule[LogicalPlan] {
   }
 
   // A join with the hint on its lookup side has been converted or has failed, so a hint that is
-  // left is not on the lookup side of any join.
+  // left is not on the lookup side of any join. With external lookup joins disabled, no join was
+  // converted, and a hint is left only in a plan analyzed while they were enabled.
   private def stripHints(plan: LogicalPlan): LogicalPlan =
-    plan.transformUpWithPruning(_.containsPattern(EXTERNAL_LOOKUP_HINT)) {
-      case hint: ExternalLookupHint =>
-        logWarning("An EXTERNAL_LOOKUP hint is not on the lookup side of a join and is ignored.")
-        hint.child
+    if (!plan.containsPattern(EXTERNAL_LOOKUP_HINT)) plan else {
+      val enabled = ExternalLookupRelations.lookupJoinsEnabled
+      plan.transformUpWithPruning(_.containsPattern(EXTERNAL_LOOKUP_HINT)) {
+        case hint: ExternalLookupHint =>
+          if (enabled) {
+            logWarning(
+              "An EXTERNAL_LOOKUP hint is not on the lookup side of a join and is ignored.")
+          } else {
+            ResolveExternalLookupHint.logDisabledHint()
+          }
+          hint.child
+      }
     }
 }

@@ -980,6 +980,11 @@ join in one of two cases:
 - **The table supports both lookups and batch reads.** Spark keeps an ordinary join, unless you add
   the `EXTERNAL_LOOKUP` hint to the lookup side.
 
+External lookup joins are enabled by default. To turn them off, set
+`spark.sql.join.externalLookup.enabled` to `false`. Spark then ignores the `EXTERNAL_LOOKUP` hint
+with a warning and plans an ordinary join, and a query that reads a table that supports only
+lookups fails.
+
 <div class="codetabs">
 
 <div data-lang="python"  markdown="1">
