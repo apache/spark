@@ -17,10 +17,11 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.IsNotNull
-import org.apache.spark.sql.execution.{FilterExec, FormattedMode, WholeStageCodegenExec}
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, FormattedMode, WholeStageCodegenExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -872,11 +873,12 @@ class StringFunctionsSuite extends SharedSparkSession {
         df.selectExpr("sentences()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("sentences"),
         "expectedNum" -> "[1, 2, 3]",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         fragment = "sentences()",
@@ -1089,11 +1091,12 @@ class StringFunctionsSuite extends SharedSparkSession {
           sql(s"select $funcName('a', 'b', 'c')")
         },
         condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+        sqlState = "42605",
         parameters = Map(
           "functionName" -> s"`$funcName`",
           "expectedNum" -> "2",
           "actualNum" -> "3",
-          "docroot" -> SPARK_DOC_ROOT),
+          "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot),
         context = ExpectedContext("", "", 7, 21 + funcName.length, s"$funcName('a', 'b', 'c')"))
       checkError(
         exception = intercept[AnalysisException] {
@@ -1109,6 +1112,21 @@ class StringFunctionsSuite extends SharedSparkSession {
           7,
           51 + funcName.length,
           s"$funcName(x'537061726b2053514c', CAST(NULL AS STRING))"))
+    }
+  }
+
+  test("to_char: cached results are not reused for a different formatZeroAsBlank value") {
+    val query = "SELECT to_char(id, '999') AS s FROM range(1)"
+    withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "false") {
+      val cached = spark.sql(query).cache()
+      try {
+        checkAnswer(cached, Row("  0"))
+        withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "true") {
+          checkAnswer(spark.sql(query), Row("   "))
+        }
+      } finally {
+        cached.unpersist(blocking = true)
+      }
     }
   }
 
@@ -1256,6 +1274,46 @@ class StringFunctionsSuite extends SharedSparkSession {
 
     checkAnswer(df.selectExpr("right(a, b)"), Seq(Row("SQL")))
     checkAnswer(df.select(right(col("a"), col("b"))), Seq(Row("SQL")))
+  }
+
+  test("SPARK-62547: right reads a nondeterministic argument once") {
+    // `right` read each argument twice, and two reads of a seeded generator draw two values: the
+    // string could pass the null check and then be null, and the length could pass the sign check
+    // with one value and be negated with another. A single partition makes the reference query
+    // draw the same values, and `id` is selected because `checkAnswer` compares rows as a bag.
+    val df = spark.range(0, 20, 1, 1)
+    val str = "IF(rand(0) < 0.5, NULL, 'abcdef')"
+    val len = "CAST(rand(1) * 3 AS INT) - 1"
+    val expected = df.selectExpr("id", str, len).collect().map { r =>
+      Row(r.getLong(0), if (r.isNullAt(1)) null else "ef", if (r.getInt(2) <= 0) "" else "f")
+    }.toSeq
+    Seq("NO_CODEGEN", "CODEGEN_ONLY").foreach { codegenMode =>
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode) {
+        checkAnswer(df.selectExpr("id", s"right($str, 2)", s"right('abcdef', $len)"), expected)
+      }
+    }
+    // Nullable as before, though neither argument is.
+    assert(df.selectExpr("right(uuid(), 1)").schema.head.nullable)
+  }
+
+  test("SPARK-62547: right on a nondeterministic argument keeps the other filters pushed down") {
+    // A nondeterministic argument is read where `right` is evaluated. Evaluating it in a
+    // projection under the filter instead would make that projection nondeterministic, and `p = 1`
+    // would no longer reach the scan as a partition filter.
+    withTable("t") {
+      sql("CREATE TABLE t (v INT, p INT) USING parquet PARTITIONED BY (p)")
+      val df = sql(
+        "SELECT v FROM t WHERE p = 1 AND right('abcdef', CAST(rand(0) * 3 AS INT) - 1) = 'f'")
+      val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
+      assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
+    }
+  }
+
+  test("SPARK-62547: right on a nondeterministic string with a negative length literal") {
+    // The generated code negates the length, which must still compile for a negative literal.
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      checkAnswer(spark.range(0, 2, 1, 1).selectExpr("right(uuid(), -1)"), Seq(Row(""), Row("")))
+    }
   }
 
   test("replace") {
@@ -1562,6 +1620,63 @@ class StringFunctionsSuite extends SharedSparkSession {
         sql("SELECT split(s, '-')[size(split(s, '-')) - 1] FROM t"),
         Seq(Row("b"), Row(null))
       )
+    }
+  }
+
+  test("SPARK-59043: SimplifyCaseConversionExpressions preserves Unicode semantics") {
+    val excludedConf = "org.apache.spark.sql.catalyst.optimizer.SimplifyCaseConversionExpressions"
+    Seq(true, false).foreach { optimizerEnabled =>
+      val confModifier = if (optimizerEnabled) {
+        Map.empty[String, String]
+      } else {
+        Map(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedConf)
+      }
+
+      withSQLConf(confModifier.toSeq: _*) {
+        // scalastyle:off
+        // non ascii characters are not allowed in the code, so we disable the scalastyle here.
+        // 1. Turkish dotless i (U+0131 LATIN SMALL LETTER DOTLESS I)
+        checkAnswer(
+          sql("SELECT lower(upper('ı')) AS result"),
+          Row("i") :: Nil
+        )
+        checkAnswer(
+          sql("SELECT lower(upper(s)) FROM (VALUES ('ı')) AS t(s)"),
+          Row("i") :: Nil
+        )
+        checkAnswer(
+          sql(
+            """SELECT lower(upper(s2)) AS result
+              |FROM (VALUES ('ı')) AS t(s)
+              |LATERAL VIEW explode(array(s)) e AS s2""".stripMargin),
+          Row("i") :: Nil
+        )
+
+        // 2. Micro sign (U+00B5 MICRO SIGN)
+        checkAnswer(
+          sql("SELECT lower(upper('µ')) AS result"),
+          Row("μ") :: Nil
+        )
+
+        // 3. German Sharp S (U+00DF LATIN SMALL LETTER SHARP S)
+        checkAnswer(
+          sql("SELECT lower(upper('ß')) AS result"),
+          Row("ss") :: Nil
+        )
+
+        // 4. Kelvin Sign (U+212A KELVIN SIGN)
+        checkAnswer(
+          sql("SELECT upper(lower('K')) AS result"),
+          Row("K") :: Nil
+        )
+        // scalastyle:on
+
+        // 5. Verify same-case idempotent operations still simplify
+        checkAnswer(
+          sql("SELECT upper(upper('abc')), lower(lower('XYZ'))"),
+          Row("ABC", "xyz") :: Nil
+        )
+      }
     }
   }
 }

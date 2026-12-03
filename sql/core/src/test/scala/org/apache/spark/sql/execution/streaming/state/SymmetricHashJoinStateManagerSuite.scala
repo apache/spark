@@ -167,7 +167,8 @@ abstract class SymmetricHashJoinStateManagerBaseSuite extends StreamTest with Be
       joinKeyExprs: Seq[Expression],
       stateFormatVersion: Int,
       skipNullsForStreamStreamJoins: Boolean = false,
-      metric: Option[SQLMetric] = None)
+      metric: Option[SQLMetric] = None,
+      joinKeyOrdinalForWatermark: Option[Int] = None)
     (f: SymmetricHashJoinStateManager => Unit): Unit = {
     // HDFS store providers do not support virtual column families
     val storeProvider = if (stateFormatVersion >= 3) {
@@ -187,7 +188,8 @@ abstract class SymmetricHashJoinStateManagerBaseSuite extends StreamTest with Be
         val manager = SymmetricHashJoinStateManager(
           LeftSide, inputValueAttribs, joinKeyExprs, Some(stateInfo), storeConf, new Configuration,
           partitionId = 0, None, None, stateFormatVersion, metric,
-          joinStoreGenerator = new JoinStateManagerStoreGenerator())
+          joinStoreGenerator = new JoinStateManagerStoreGenerator(),
+          joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark)
         try {
           f(manager)
         } finally {
@@ -391,6 +393,59 @@ class SymmetricHashJoinStateManagerSuite extends SymmetricHashJoinStateManagerBa
 
 class SymmetricHashJoinStateManagerEventTimeInKeySuite
   extends SymmetricHashJoinStateManagerBaseSuite {
+
+  test("SPARK-62479: V4 keeps a join key with a null window end") {
+    val window = StructType(Seq(
+      StructField("end", TimestampType), StructField("start", TimestampType)))
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 15).build()
+    val attributes = toAttributes(StructType(Seq(
+      StructField("w", window, metadata = metadata), StructField("value", IntegerType))))
+    val windowRow = new GenericInternalRow(Array[Any](null, 100001000000L))
+    val key = UnsafeProjection.create(Array[DataType](window))
+      .apply(new GenericInternalRow(Array[Any](windowRow)))
+    val value = UnsafeProjection.create(attributes.map(_.dataType).toArray)
+      .apply(new GenericInternalRow(Array[Any](windowRow, 1)))
+
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      withJoinStateManager(attributes, Seq[Expression](attributes.head), 4,
+          joinKeyOrdinalForWatermark = Some(0)) { manager =>
+        manager.append(key, value, matched = false)
+        val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
+        assert(indexed.evictByTimestamp(0L) === 0L)
+        assert(manager.get(key).size === 1)
+      }
+    }
+  }
+
+  test("SPARK-62479: V4 wide join key preserves the legacy read with the kill switch off") {
+    val window = StructType(Seq(
+      StructField("start", TimestampType), StructField("end", TimestampType)) ++
+      (2 until 65).map(i => StructField(s"padding$i", TimestampType)))
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 15).build()
+    val attributes = toAttributes(StructType(Seq(
+      StructField("w", window, metadata = metadata), StructField("value", IntegerType))))
+    val windowRow = new GenericInternalRow(
+      Array[Any](100001000000L, 100011000000L) ++ Array.fill[Any](63)(0L))
+    val key = UnsafeProjection.create(Array[DataType](window))
+      .apply(new GenericInternalRow(Array[Any](windowRow)))
+    val value = UnsafeProjection.create(attributes.map(_.dataType).toArray)
+      .apply(new GenericInternalRow(Array[Any](windowRow, 1)))
+
+    Seq(true, false).foreach { readWindowEnd =>
+      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> readWindowEnd.toString) {
+        withJoinStateManager(attributes, Seq[Expression](attributes.head), 4,
+            joinKeyOrdinalForWatermark = Some(0)) { manager =>
+          manager.append(key, value, matched = false)
+          val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
+          val expected = if (readWindowEnd) 0L else 1L
+          assert(indexed.evictByTimestamp(100005000000L) === expected)
+          if (readWindowEnd) {
+            assert(indexed.evictByTimestamp(100011000000L) === 1L)
+          }
+        }
+      }
+    }
+  }
 
   private val versionsInTest = SymmetricHashJoinStateManager.supportedVersions
 
@@ -740,6 +795,55 @@ class SymmetricHashJoinStateManagerEventTimeInKeySuite
 
 class SymmetricHashJoinStateManagerEventTimeInValueSuite
   extends SymmetricHashJoinStateManagerBaseSuite {
+
+  test("SPARK-62479: V4 keeps a value with a null window end") {
+    val window = StructType(Seq(
+      StructField("end", TimestampType), StructField("start", TimestampType)))
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 15).build()
+    val attributes = toAttributes(StructType(Seq(
+      StructField("key", IntegerType), StructField("w", window, metadata = metadata))))
+    val key = UnsafeProjection.create(Array[DataType](IntegerType))
+      .apply(new GenericInternalRow(Array[Any](1)))
+    val value = UnsafeProjection.create(attributes.map(_.dataType).toArray)
+      .apply(new GenericInternalRow(Array[Any](1,
+        new GenericInternalRow(Array[Any](null, 100001000000L)))))
+
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      withJoinStateManager(attributes, Seq[Expression](attributes.head), 4) { manager =>
+        manager.append(key, value, matched = false)
+        val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
+        assert(indexed.evictByTimestamp(0L) === 0L)
+        assert(manager.get(key).size === 1)
+      }
+    }
+  }
+
+  test("SPARK-62479: V4 value index follows the window end kill switch") {
+    val window = StructType(Seq(
+      StructField("end", TimestampType), StructField("start", TimestampType)))
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 15).build()
+    val attributes = toAttributes(StructType(Seq(
+      StructField("key", IntegerType), StructField("w", window, metadata = metadata))))
+    val key = UnsafeProjection.create(Array[DataType](IntegerType))
+      .apply(new GenericInternalRow(Array[Any](1)))
+    val value = UnsafeProjection.create(attributes.map(_.dataType).toArray)
+      .apply(new GenericInternalRow(Array[Any](1,
+        new GenericInternalRow(Array[Any](100011000000L, 100001000000L)))))
+
+    Seq(true, false).foreach { readWindowEnd =>
+      withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> readWindowEnd.toString) {
+        withJoinStateManager(attributes, Seq[Expression](attributes.head), 4) { manager =>
+          manager.append(key, value, matched = false)
+          val indexed = manager.asInstanceOf[SupportsEvictByTimestamp]
+          val expected = if (readWindowEnd) 0L else 1L
+          assert(indexed.evictByTimestamp(100005000000L) === expected)
+          if (readWindowEnd) {
+            assert(indexed.evictByTimestamp(100011000000L) === 1L)
+          }
+        }
+      }
+    }
+  }
 
   private val versionsInTest = SymmetricHashJoinStateManager.supportedVersions
 

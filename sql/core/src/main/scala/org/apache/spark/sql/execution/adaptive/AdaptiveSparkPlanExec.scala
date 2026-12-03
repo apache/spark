@@ -18,11 +18,12 @@
 package org.apache.spark.sql.execution.adaptive
 
 import java.util
-import java.util.concurrent.{ConcurrentHashMap, LinkedBlockingQueue}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, LinkedBlockingQueue}
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.collection.concurrent.TrieMap
 import scala.collection.mutable
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
@@ -45,9 +46,11 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec._
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanLike
+import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters}
 import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLAdaptiveSQLMetricUpdates, SQLPlanMetric}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.StaticSQLConf
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.{SparkFatalException, ThreadUtils}
 
@@ -77,6 +80,17 @@ case class AdaptiveSparkPlanExec(
 
   @transient private val lock = new Object()
 
+  // Access is serialized by the execution context's stage lifecycle lock.
+  @transient private val uncancelledObsoleteStageIds = mutable.HashSet.empty[Int]
+
+  // Remember every local alias so cancellation and failure handling cover every stage ID.
+  @transient private val stageIdsByResult =
+    mutable.HashMap.empty[AtomicReference[Option[Any]], mutable.LinkedHashSet[Int]]
+
+  // A failed native cancellation can leave its exchange marked cancelled while its job still runs.
+  @transient private val failedStageCancellationResults =
+    mutable.HashSet.empty[AtomicReference[Option[Any]]]
+
   @transient private val logOnLevel: ( => MessageWithContext) => Unit =
     logBasedOnLevel(conf.adaptiveExecutionLogLevel)
 
@@ -98,31 +112,68 @@ case class AdaptiveSparkPlanExec(
     AQEUtils.getRequiredDistribution(inputPlan)
   }
 
+  // Read once for this execution so that the union barriers in the lists below, which run per
+  // re-planning round and per stage created, cannot answer from different values. Taken from the
+  // same session conf this query's `QueryExecution.preparations` reads.
+  @transient private val unionConf = UnionConfSnapshot(context.session.sessionState.conf)
+
+  // One value for the rule, EnsureRequirements and the cost evaluator: a rule gated off adds no
+  // marks, and treating those unions as pushed would skew the plan comparison.
+  @transient private val pushDownShuffleThroughUnionEnabled = {
+    unionConf.outputPartitioning &&
+      conf.pushDownShuffleThroughUnionEnabled &&
+      (!context.queryContainsSubqueries || conf.getConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED))
+  }
+
   @transient private val costEvaluator =
     conf.getConf(SQLConf.ADAPTIVE_CUSTOM_COST_EVALUATOR_CLASS) match {
       case Some(className) =>
         CostEvaluator.instantiate(className, context.session.sparkContext.getConf)
       case _ => SimpleCostEvaluator(
         conf.getConf(SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN),
-        conf.costEvaluatorCountLocalSortEnabled)
+        conf.costEvaluatorCountLocalSortEnabled,
+        pushDownShuffleThroughUnionEnabled)
     }
+
+  // The same record the listed passes write, for the two places that need it between two rules
+  // rather than as a pass of their own. See `SnapshotUnionPreparationConf`.
+  @transient private val recordUnionConf = new SnapshotUnionPreparationConf(unionConf)
 
   // A list of physical plan rules to be applied before creation of query stages. The physical
   // plan should reach a final status of query stages (i.e., no more addition or removal of
   // Exchange nodes) after running these rules.
-  @transient private val queryStagePreparationRules: Seq[Rule[SparkPlan]] = {
+  // Visible in the package so that a test can assert where the two union barriers below sit.
+  @transient private[adaptive] val queryStagePreparationRules: Seq[Rule[SparkPlan]] = {
     // For cases like `df.repartition(a, b).select(c)`, there is no distribution requirement for
     // the final plan, but we do need to respect the user-specified repartition. Here we ask
     // `EnsureRequirements` to not optimize out the user-specified repartition-by-col to work
     // around this case.
     val ensureRequirements =
-      EnsureRequirements(requiredDistribution.isDefined, requiredDistribution)
+      EnsureRequirements(requiredDistribution.isDefined, requiredDistribution,
+        pushDownShuffleThroughUnionEnabled = pushDownShuffleThroughUnionEnabled)
     // CoalesceBucketsInJoin can help eliminate shuffles and must be run before
     // EnsureRequirements
     Seq(
       CoalesceBucketsInJoin,
+      // Must run before `ensureRequirements`, which can put a node between the partial and the
+      // final aggregate of a per-partition bloom filter. This rule sizes both.
+      SizePerPartitionStorageFilters(ensureRequirements, unionConf),
       RemoveRedundantProjects,
+      // Must run before `ensureRequirements`, which asks a `UnionExec` what it reports: it
+      // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
+      // decision under the same value the exchanges were planned against.
+      new SnapshotUnionPreparationConf(unionConf),
       ensureRequirements,
+      // Must run after `EnsureRequirements`, whose exchanges it moves, and before
+      // `StampUnionDecisions`, which would freeze a rebuilt union's partitioning before the
+      // rewrite can take it. It shares the instance above, which carries the root distribution
+      // the rewrite must keep.
+      PushDownShuffleExchangeThroughUnion(ensureRequirements),
+      // Must run after `EnsureRequirements` and the shuffle push-down: it fixes each `UnionExec`'s
+      // partitioning decision, so every rule below and the execution itself read the answer the
+      // exchanges above it were planned against.
+      new StampUnionDecisions(unionConf),
       // This rule must be run after `EnsureRequirements`.
       InsertSortForLimitAndOffset,
       AdjustShuffleExchangePosition,
@@ -146,8 +197,20 @@ case class AdaptiveSparkPlanExec(
       // `RemoveRedundantSorts` runs after `OptimizeSkewedJoin` so that it can also clean up the
       // local sort left dangling right below the extra shuffle that skew join optimization may
       // insert between two joins.
-      RemoveRedundantSorts
-    ) ++ context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules
+      RemoveRedundantSorts,
+      // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
+      // operators rely on a scan's ordering, and before `AQEEnablePipelinedShuffle`, which then
+      // sees that a packed shuffle's input width is unknown and keeps the plan regular.
+      PackV2ScanPartitions,
+      // Flips the final unmaterialized tail's exchanges to pipelined (SPARK-57399 pipelined
+      // channel, opt-in). Runs last so skew handling and sort cleanup have settled
+      // before placement is decided.
+      AQEEnablePipelinedShuffle
+    ) ++ SnapshotUnionPreparationConf.before(
+      unionConf, context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules) :+
+      // A barrier for a `UnionExec` an injected prep rule just created. Decisions already stamped
+      // above are kept.
+      new StampUnionDecisions(unionConf)
   }
 
   // A list of physical optimizer rules to be applied to a new stage before its execution. These
@@ -171,7 +234,12 @@ case class AdaptiveSparkPlanExec(
   // plan to these rules has exchange as its root node.
   private def postStageCreationRules(outputsColumnar: Boolean) = Seq(
     ApplyColumnarRulesAndInsertTransitions(
-      context.session.sessionState.columnarRules, outputsColumnar),
+      SnapshotUnionPreparationConf.after(unionConf, context.session.sessionState.columnarRules),
+      outputsColumnar),
+    // A barrier for a `UnionExec` an injected stage-optimizer or columnar rule just created, which
+    // has no decision yet and would otherwise take one wherever it is first asked. A decision
+    // already stamped on a node is kept, so this pass cannot move one.
+    new StampUnionDecisions(unionConf),
     collapseCodegenStagesRule
   )
 
@@ -184,6 +252,14 @@ case class AdaptiveSparkPlanExec(
     }
     val optimized = rules.foldLeft(plan) { case (latestPlan, rule) =>
       val applied = rule.apply(latestPlan)
+      if (applied ne latestPlan) {
+        // A `UnionExec` this rule just created carries no record of the confs this execution
+        // answers from, and the next rule reads the plan before the barrier in
+        // `postStageCreationRules` stamps it. So does the `ValidateRequirements` check below, for a
+        // rule that is itself an `AQEShuffleReadRule`. A rule that returned its input added
+        // nothing.
+        recordUnionConf(applied)
+      }
       val result = rule match {
         case _: AQEShuffleReadRule if !applied.fastEquals(latestPlan) =>
           val distribution = if (isFinalStage) {
@@ -213,7 +289,11 @@ case class AdaptiveSparkPlanExec(
   private def applyQueryPostPlannerStrategyRules(plan: SparkPlan): SparkPlan = {
     applyPhysicalRules(
       plan,
-      context.session.sessionState.adaptiveRulesHolder.queryPostPlannerStrategyRules,
+      // These rules run before `ensureRequirements`, so one of them can still add or drop an
+      // exchange over a `UnionExec` another just created. A snapshot pass ahead of each is what
+      // keeps that read off the live conf.
+      SnapshotUnionPreparationConf.before(
+        unionConf, context.session.sessionState.adaptiveRulesHolder.queryPostPlannerStrategyRules),
       "AQE Query Post Planner Strategy Rules"
     )
   }
@@ -283,9 +363,84 @@ case class AdaptiveSparkPlanExec(
   def finalPhysicalPlan: SparkPlan = withFinalPlanUpdate(identity)
 
   /**
-   * Run `fun` on finalized physical plan
+   * Drive this AQE to completion of all non-result stages without creating a
+   * [[ResultQueryStageExec]] on top. Used by [[CTEReuseQueryStageExec]] for shared CTE
+   * materialization: all references to a CTE wrap this same inner AQE, whose materialization runs
+   * exactly once via the lazy `materializeFuture`.
    */
-  def withFinalPlanUpdate[T](fun: SparkPlan => T): T = lock.synchronized {
+  private[adaptive] def materialize(): Future[Any] = materializeFuture
+
+  /**
+   * Runs [[withFinalPlanUpdate]] (skipping the result stage) on the CTE materialization pool.
+   *
+   * A pool thread inherits the SparkContext local properties only of the thread that created it,
+   * which are stale once the thread is reused, and no pool thread inherits plain thread-locals such
+   * as the job artifact state, so [[SQLExecution.withThreadLocalCaptured]] captures the initiating
+   * query's thread-locals on the thread that first forces this lazy val (carrying the execution id,
+   * job group, scheduler properties, and artifact state) and forwards them to the pool thread,
+   * mirroring subquery execution (see [[org.apache.spark.sql.execution.SubqueryExec]]), so the
+   * inner CTE jobs stay attributed to the query and reachable by its cancellation instead of
+   * running with an absent or stale context. The returned `CompletableFuture` is adapted to a Scala
+   * `Future`.
+   *
+   * This plan is not cancelled when its query no longer needs it, so it can still be submitting
+   * jobs under the query's execution id after the query has ended and released the scheduler's
+   * per-query job entries for that id. So the plan registers with
+   * [[SQLExecution.sharedCTEPlanStarted]] before it submits any job, and when it finishes,
+   * successfully or not, [[SQLExecution.sharedCTEPlanFinished]] releases those entries once more
+   * if that execution has ended.
+   */
+  @transient private lazy val materializeFuture: Future[Any] = {
+    // The execution the inner jobs run under: the captured thread-locals carry this id.
+    val executionId = Option(context.session.sparkContext.getLocalProperty(
+      SQLExecution.EXECUTION_ID_KEY)).map(_.toLong)
+    executionId.foreach(SQLExecution.sharedCTEPlanStarted)
+    val javaFuture = try {
+      SQLExecution.withThreadLocalCaptured(
+          context.session, AdaptiveSparkPlanExec.cteExecutionContext) {
+        withFinalPlanUpdate((_: SparkPlan) => (), skipResultStage = true)
+      }
+    } catch {
+      case NonFatal(e) =>
+        executionId.foreach(releaseJobsOfEndedExecution)
+        throw e
+    }
+    val scalaPromise: Promise[Any] = Promise()
+    javaFuture.whenComplete { (result: Any, exception: Throwable) =>
+      executionId.foreach(releaseJobsOfEndedExecution)
+      if (exception != null) {
+        scalaPromise.failure(exception match {
+          case completionException: java.util.concurrent.CompletionException =>
+            completionException.getCause
+          case ex => ex
+        })
+      } else {
+        scalaPromise.success(result)
+      }
+    }
+    scalaPromise.future
+  }
+
+  /**
+   * Unregisters this finished inner plan from `executionId`, releasing the scheduler's per-query
+   * job entries of that id once more when the execution has ended, because this plan may have
+   * registered jobs under it after the execution's own cleanup (see
+   * [[SQLExecution.sharedCTEPlanFinished]]).
+   */
+  private def releaseJobsOfEndedExecution(executionId: Long): Unit = {
+    SQLExecution.sharedCTEPlanFinished(context.session.sparkContext, executionId)
+  }
+
+  /**
+   * Run `fun` on finalized physical plan.
+   *
+   * @param skipResultStage When true, drive the plan only until every non-result stage is
+   *                        materialized, create no [[ResultQueryStageExec]], never call `fun`,
+   *                        and return `()`. Used by `materialize()` for a shared CTE inner plan.
+   */
+  private[adaptive] def withFinalPlanUpdate[T](
+      fun: SparkPlan => T,
+      skipResultStage: Boolean = false): T = lock.synchronized {
     _isFinalPlan = false
     // In case of this adaptive plan being executed out of `withActive` scoped functions, e.g.,
     // `plan.queryExecution.rdd`, we need to set active session here as new plan nodes can be
@@ -298,9 +453,10 @@ case class AdaptiveSparkPlanExec(
         // Use inputPlan logicalLink here in case some top level physical nodes may be removed
         // during `initialPlan`
         var currentLogicalPlan = inputPlan.logicalLink.get
-        var result = createQueryStages(fun, currentPhysicalPlan, firstRun = true)
+        var result = createQueryStages(fun, currentPhysicalPlan, firstRun = true, skipResultStage)
         val events = new LinkedBlockingQueue[StageMaterializationEvent]()
         val errors = new mutable.ArrayBuffer[Throwable]()
+        val obsoleteCancelledStageIds = new mutable.HashSet[Int]
         var stagesToReplace = Seq.empty[QueryStageExec]
         while (!result.allChildStagesMaterialized) {
           currentPhysicalPlan = result.newPlan
@@ -356,7 +512,9 @@ case class AdaptiveSparkPlanExec(
               stage.resultOption.set(Some(res))
             case StageFailure(stage, ex) =>
               stage.error.set(Some(ex))
-              errors.append(ex)
+              if (!shouldIgnoreObsoleteStageFailure(stage, ex, obsoleteCancelledStageIds)) {
+                errors.append(ex)
+              }
           }
 
           // In case of errors, we cancel all running stages and throw exception.
@@ -397,6 +555,9 @@ case class AdaptiveSparkPlanExec(
                   currentPhysicalPlan.treeString, newPhysicalPlan.treeString).mkString("\n")
                 logOnLevel(log"Plan changed:\n${MDC(QUERY_PLAN, plans)}")
                 cleanUpTempTags(newPhysicalPlan)
+                obsoleteCancelledStageIds ++=
+                  cancelObsoleteStages(
+                    newPhysicalPlan, obsoleteStageCandidates(currentPhysicalPlan, stagesToReplace))
                 currentPhysicalPlan = newPhysicalPlan
                 currentLogicalPlan = newLogicalPlan
                 stagesToReplace = Seq.empty[QueryStageExec]
@@ -407,17 +568,300 @@ case class AdaptiveSparkPlanExec(
             }
           }
           // Now that some stages have finished, we can try creating new stages.
-          result = createQueryStages(fun, currentPhysicalPlan, firstRun = false)
+          result = createQueryStages(fun, currentPhysicalPlan, firstRun = false, skipResultStage)
         }
       }
     }
     _isFinalPlan = true
-    finalPlanUpdate
-    // Dereference the result so it can be GCed. After this resultStage.isMaterialized will return
-    // false, which is expected. If we want to collect result again, we should invoke
-    // `withFinalPlanUpdate` and pass another result handler and we will create a new result stage.
-    currentPhysicalPlan.asInstanceOf[ResultQueryStageExec].resultOption.getAndUpdate(_ => None)
-      .get.asInstanceOf[T]
+    if (skipResultStage) {
+      // Materialize-only path (e.g. from `materialize()`): no ResultQueryStageExec was created.
+      ().asInstanceOf[T]
+    } else {
+      finalPlanUpdate
+      // Dereference the result so it can be GCed. After this resultStage.isMaterialized will return
+      // false, which is expected. If we want to collect result again, we should invoke
+      // `withFinalPlanUpdate` and pass another result handler and we will create a new
+      // result stage.
+      currentPhysicalPlan.asInstanceOf[ResultQueryStageExec].resultOption.getAndUpdate(_ => None)
+        .get.asInstanceOf[T]
+    }
+  }
+
+  /** Include stages retained by earlier adopted plans as well as newly created query stages. */
+  private def obsoleteStageCandidates(
+      oldPhysicalPlan: SparkPlan,
+      stagesToReplace: Seq[QueryStageExec]): Seq[QueryStageExec] = {
+    val visitedStageIds = mutable.HashSet.empty[Int]
+    (oldPhysicalPlan.collect { case stage: QueryStageExec => stage } ++ stagesToReplace)
+      .filter(stage => visitedStageIds.add(stage.id))
+  }
+
+  /**
+   * Cancel unfinished exchange stages that are no longer referenced by the adopted plan.
+   *
+   * An unfinished stage cannot be hidden inside another stage's plan because parent stages are
+   * created only after all child stages have materialized. Results reused by another adaptive
+   * plan, such as a subquery, are separately protected by the context's shared-result tracking.
+   * A failed or unsafe cancellation leaves the stage cached until its eventual materialization
+   * event proves whether the stage is still required.
+   *
+   * An unfinished [[CTEReuseQueryStageExec]] that the adopted plan dropped is not cancelled,
+   * because its shared inner plan has no cancellation yet (see the TODO on that class). It is
+   * recorded as an uncancelled obsolete stage instead, so its later failure is ignored while the
+   * current plan does not reference it.
+   */
+  private def cancelObsoleteStages(
+      newPhysicalPlan: SparkPlan,
+      candidateStages: Seq[QueryStageExec]): Seq[Int] = {
+    val retainedStageIds = mutable.HashSet.empty[Int]
+    val retainedStageResults = mutable.HashSet.empty[AtomicReference[Option[Any]]]
+    newPhysicalPlan.foreach {
+      case stage: QueryStageExec =>
+        retainedStageIds += stage.id
+        retainedStageResults += stage.resultOption
+      case _ =>
+    }
+    context.withStageLifecycleLock {
+      candidateStages.foreach {
+        case stage: CTEReuseQueryStageExec
+            if !retainedStageIds.contains(stage.id) && !stage.isMaterialized =>
+          uncancelledObsoleteStageIds += stage.id
+        case _ =>
+      }
+    }
+    val obsoleteStages = mutable.LinkedHashMap.empty[
+      AtomicReference[Option[Any]], mutable.ArrayBuffer[ExchangeQueryStageExec]]
+    candidateStages.foreach {
+      case stage: ExchangeQueryStageExec
+          if !retainedStageIds.contains(stage.id) &&
+            !retainedStageResults.contains(stage.resultOption) =>
+        obsoleteStages.getOrElseUpdate(stage.resultOption, mutable.ArrayBuffer.empty) += stage
+      case _ =>
+    }
+    obsoleteStages.values.toSeq.flatMap { stages =>
+      val stage = stages.head
+      val reservation = context.withStageLifecycleLock {
+        if (!stage.isMaterialized && !context.isSharedStageResult(stage.resultOption)) {
+          val recordedStageIds = stageIdsByResult.get(stage.resultOption).toSeq.flatten
+          val obsoleteStageIds = (recordedStageIds ++ stages.map(_.id)).distinct
+          if (failedStageCancellationResults.contains(stage.resultOption)) {
+            uncancelledObsoleteStageIds ++= obsoleteStageIds
+            None
+          } else {
+            context.reserveStageCancellation(stage.resultOption).map { cancellation =>
+              (cancellation, obsoleteStageIds)
+            }
+          }
+        } else {
+          None
+        }
+      }
+      reservation.toSeq.flatMap { case (cancellation, obsoleteStageIds) =>
+        try {
+          withShuffleCancellationLock(stage) {
+            val shouldCancel = context.withStageLifecycleLock {
+              if (stage.isMaterialized || context.isSharedStageResult(stage.resultOption)) {
+                false
+              } else if (canCancelStage(stage)) {
+                true
+              } else {
+                if (canTrackObsoleteStageFailure(stage)) {
+                  uncancelledObsoleteStageIds ++= obsoleteStageIds
+                }
+                false
+              }
+            }
+            if (shouldCancel) {
+              try {
+                recordSubmittedShuffleIds(stage)
+                stage.cancel(
+                  "The query stage is no longer referenced by the current adaptive plan.")
+                context.withStageLifecycleLock {
+                  removeStageFromCache(stage)
+                }
+                obsoleteStageIds
+              } catch {
+                case NonFatal(t) =>
+                  context.withStageLifecycleLock {
+                    failedStageCancellationResults += stage.resultOption
+                    uncancelledObsoleteStageIds ++= obsoleteStageIds
+                  }
+                  logError(log"Exception in cancelling obsolete query stage: " +
+                    log"${MDC(QUERY_PLAN, stage.treeString)}", t)
+                  Seq.empty
+              }
+            } else {
+              Seq.empty
+            }
+          }
+        } finally {
+          context.withStageLifecycleLock {
+            context.finishStageCancellation(stage.resultOption, cancellation)
+          }
+        }
+      }
+    }
+  }
+
+  /** Whether this is the shared inner plan of a sealed CTE, registered in its context. */
+  private def isSharedCTEPlan: Boolean = context.cteAQERegistry.valuesIterator.exists(_ eq this)
+
+  /**
+   * The failure cleanup of a shared inner CTE plan. The plan lives in its query's adaptive
+   * execution context and shares its stage cache, so another adaptive plan of the context, such
+   * as the query's own plan after a replan dropped every reference to the CTE, can read some of
+   * its exchange stages and still need them. As obsolete-stage cancellation does, this skips a
+   * stage that is materialized or whose result another adaptive plan of the context reuses, and
+   * cancels every other stage under a cancellation reservation, removing it from the stage cache
+   * so that no plan reuses the cancelled stage. A plan that tries to reuse it meanwhile waits for
+   * the reservation and then plans a stage of its own.
+   */
+  private def cancelUnsharedStagesOfFailedCTEPlan(earlyFailedStage: Option[Int]): Unit = {
+    val stagesByResult = mutable.LinkedHashMap.empty[
+      AtomicReference[Option[Any]], ExchangeQueryStageExec]
+    currentPhysicalPlan.foreach {
+      // As in the general cleanup, the stage that failed before calling doMaterialize is not
+      // cancelled, so that its failure is not triggered again.
+      case s: ExchangeQueryStageExec if !earlyFailedStage.contains(s.id) =>
+        stagesByResult.getOrElseUpdate(s.resultOption, s)
+      case _ =>
+    }
+    def isUnshared(stage: ExchangeQueryStageExec): Boolean =
+      !stage.isMaterialized && !context.isSharedStageResult(stage.resultOption)
+    stagesByResult.values.foreach { stage =>
+      val reservation = context.withStageLifecycleLock {
+        if (isUnshared(stage)) context.reserveStageCancellation(stage.resultOption) else None
+      }
+      reservation.foreach { cancellation =>
+        try {
+          withShuffleCancellationLock(stage) {
+            if (context.withStageLifecycleLock(isUnshared(stage))) {
+              try {
+                stage.cancel("The shared CTE plan that created this query stage has failed.")
+                context.withStageLifecycleLock {
+                  removeStageFromCache(stage)
+                }
+              } catch {
+                case NonFatal(t) =>
+                  logError(log"Exception in cancelling query stage: " +
+                    log"${MDC(QUERY_PLAN, stage.treeString)}", t)
+              }
+            }
+          }
+        } finally {
+          context.withStageLifecycleLock {
+            context.finishStageCancellation(stage.resultOption, cancellation)
+          }
+        }
+      }
+    }
+  }
+
+  /** Serialize shuffle eligibility and cancellation with the exchange's job submission. */
+  private def withShuffleCancellationLock[T](
+      stage: ExchangeQueryStageExec)(body: => T): T = stage match {
+    case shuffleStage: ShuffleQueryStageExec => shuffleStage.shuffle.synchronized(body)
+    case _ => body
+  }
+
+  /**
+   * Broadcast cancellation cannot prevent its supplier from submitting another job afterward.
+   * Delegating shuffles may conceal an already submitted job behind an empty futureAction, and
+   * submitted shuffle cancellation is asynchronous, so removing its files can race map writers.
+   */
+  private def canCancelStage(stage: ExchangeQueryStageExec): Boolean = stage match {
+    case _: BroadcastQueryStageExec => false
+    case shuffleStage: ShuffleQueryStageExec =>
+      val shuffle = shuffleStage.shuffle
+      val submitted = shuffle.futureAction.get().isDefined
+      (shuffle.isInstanceOf[ShuffleExchangeExec] || submitted) &&
+        (!submitted || context.qe.shuffleCleanupMode != RemoveShuffleFiles)
+    case _ => true
+  }
+
+  /** Opaque delegated shuffles can conceal submitted jobs and their required cleanup IDs. */
+  private def canTrackObsoleteStageFailure(stage: ExchangeQueryStageExec): Boolean = stage match {
+    case shuffleStage: ShuffleQueryStageExec =>
+      shuffleStage.shuffle.isInstanceOf[ShuffleExchangeExec] ||
+        shuffleStage.shuffle.futureAction.get().isDefined
+    case _ => true
+  }
+
+  /** Never hide fatal stage failures, even when their stage was cancelled as obsolete. */
+  private def shouldIgnoreObsoleteStageFailure(
+      stage: QueryStageExec,
+      error: Throwable,
+      obsoleteCancelledStageIds: scala.collection.Set[Int]): Boolean = {
+    !error.isInstanceOf[SparkFatalException] && NonFatal(error) &&
+      (obsoleteCancelledStageIds.contains(stage.id) || ignoreFailedObsoleteStageFailure(stage))
+  }
+
+  /**
+   * Suppress an uncancelled obsolete stage's later failure only while its result remains private
+   * and absent from the current physical plan. This covers failed cancellation and stages whose
+   * cancellation would be unsafe. Reused stages must still fail their consumers; otherwise, the
+   * failed cache entry can now be safely discarded.
+   *
+   * A dropped [[CTEReuseQueryStageExec]] is keyed by its own stage id: every reference to the CTE
+   * that the current plan still reads is a stage of its own and reports the same failure through
+   * its own event, so a CTE the query still needs still fails it.
+   */
+  private def ignoreFailedObsoleteStageFailure(stage: QueryStageExec): Boolean = stage match {
+    case _: CTEReuseQueryStageExec =>
+      context.withStageLifecycleLock {
+        uncancelledObsoleteStageIds.remove(stage.id) && !currentPhysicalPlan.exists {
+          case retainedStage: QueryStageExec => retainedStage.id == stage.id
+          case _ => false
+        }
+      }
+    case exchangeStage: ExchangeQueryStageExec =>
+      context.withStageLifecycleLock {
+        if (!uncancelledObsoleteStageIds.remove(stage.id)) {
+          false
+        } else {
+          val stillReferenced = currentPhysicalPlan.exists {
+            case retainedStage: QueryStageExec =>
+              retainedStage.id == stage.id || retainedStage.resultOption.eq(stage.resultOption)
+            case _ => false
+          }
+          if (!stillReferenced && !context.isSharedStageResult(stage.resultOption)) {
+            recordSubmittedShuffleIds(exchangeStage)
+            removeStageFromCache(exchangeStage)
+            true
+          } else {
+            false
+          }
+        }
+      }
+    case _ => false
+  }
+
+  /** Record only submitted shuffles, avoiding initialization of an unsubmitted lazy dependency. */
+  private def recordSubmittedShuffleIds(stage: ExchangeQueryStageExec): Unit = {
+    def record(shuffle: ShuffleExchangeLike): Unit = {
+      if (shuffle.futureAction.get().isDefined) {
+        context.shuffleIds.put(shuffle.shuffleId, true)
+      }
+    }
+    stage match {
+      // A reuse instance wraps its exchange in ReusedExchangeExec, which is a leaf node.
+      case shuffleStage: ShuffleQueryStageExec => record(shuffleStage.shuffle)
+      case _ =>
+        stage.plan.foreach {
+          case shuffle: ShuffleExchangeLike => record(shuffle)
+          case _ =>
+        }
+    }
+  }
+
+  /** Remove the exact canonical exchange-cache entry only when it still owns this result. */
+  private def removeStageFromCache(stage: ExchangeQueryStageExec): Unit = {
+    val cacheKey = stage.plan.canonicalized
+    context.stageCache.get(cacheKey).foreach { cachedStage =>
+      if (cachedStage.resultOption.eq(stage.resultOption)) {
+        context.stageCache.remove(cacheKey)
+      }
+    }
   }
 
   // Use a lazy val to avoid this being called more than once.
@@ -568,7 +1012,8 @@ case class AdaptiveSparkPlanExec(
   private def createQueryStages(
       resultHandler: SparkPlan => Any,
       plan: SparkPlan,
-      firstRun: Boolean): CreateStageResult = {
+      firstRun: Boolean,
+      skipResultStage: Boolean = false): CreateStageResult = {
     plan match {
       // 1. ResultQueryStageExec is already created, no need to create non-result stages
       case resultStage @ ResultQueryStageExec(_, optimizedPlan, _) =>
@@ -596,8 +1041,8 @@ case class AdaptiveSparkPlanExec(
         var allNewStages = result.newStages
         var newPlan = result.newPlan
         var allChildStagesMaterialized = result.allChildStagesMaterialized
-        // 3. Create result stage
-        if (allNewStages.isEmpty && allChildStagesMaterialized) {
+        // 3. Create result stage (unless the caller only wants non-result stages materialized).
+        if (!skipResultStage && allNewStages.isEmpty && allChildStagesMaterialized) {
           val resultStage = newResultQueryStage(resultHandler, newPlan)
           newPlan = resultStage
           allChildStagesMaterialized = false
@@ -621,18 +1066,61 @@ case class AdaptiveSparkPlanExec(
    * 3) A list of the new query stages that have been created.
    */
   private def createNonResultQueryStages(plan: SparkPlan): CreateStageResult = plan match {
+    case re: CTEReuseExchange =>
+      // `PlanCTEReuse` (a preprocessing rule) builds and registers the shared inner AQE for every
+      // cteId before stage creation, so the registry must already hold it -- a miss is a planning
+      // bug. The registry lives on the shared `AdaptiveExecutionContext`, so nested / re-plan paths
+      // that drop `PlanCTEReuse` still find the entry registered by the outer initial run.
+      val innerAQE = context.cteAQERegistry.getOrElse(re.cteId,
+        throw SparkException.internalError(
+          s"No inner AQE registered for CTE cteId=${re.cteId}; PlanCTEReuse must run first."))
+      // Pass this reference's `output` so the stage remaps the shared inner AQE's (primary
+      // reference's) attribute ids into this reference's id space, as aliased references need,
+      // and the reference's canonical form so the stage keeps its identity.
+      val stage = CTEReuseQueryStageExec(currentStageId, innerAQE, re.output, re.canonicalized)
+      currentStageId += 1
+      setLogicalLinkForNewQueryStage(stage, re)
+      val isMaterialized = stage.isMaterialized
+      CreateStageResult(
+        newPlan = stage,
+        allChildStagesMaterialized = isMaterialized,
+        newStages = if (isMaterialized) Seq.empty else Seq(stage))
+
+    // A pipelined shuffle exchange must NOT be promoted to a query stage: a pipelined
+    // producer cannot materialize on its own (its consumer must be gang-scheduled with it;
+    // the DAGScheduler rejects a map-stage job over a pipelined dependency outright).
+    // Instead it stays inline and executes inside the final result job, whose shape the
+    // scheduler accepts as a fully-materialized regular prefix (the stages created below
+    // here) plus a pipelined suffix group. Recurse through it so child stages still
+    // materialize normally.
+    case s: ShuffleExchangeExec if s.pipelined =>
+      val result = createNonResultQueryStages(s.child)
+      CreateStageResult(
+        newPlan = s.withNewChildren(Seq(result.newPlan)),
+        allChildStagesMaterialized = result.allChildStagesMaterialized,
+        newStages = result.newStages)
+
     case e: Exchange =>
       // First have a quick check in the `stageCache` without having to traverse down the node.
-      context.stageCache.get(e.canonicalized) match {
-        case Some(existingStage) if conf.exchangeReuseEnabled =>
-          val stage = reuseQueryStage(existingStage, e)
+      val reusedStage = if (conf.exchangeReuseEnabled) {
+        withStageCacheEntry(e.canonicalized) {
+          _.map { existingStage =>
+            reuseQueryStage(existingStage, e)
+          }
+        }
+      } else {
+        None
+      }
+
+      reusedStage match {
+        case Some(stage) =>
           val isMaterialized = stage.isMaterialized
           CreateStageResult(
             newPlan = stage,
             allChildStagesMaterialized = isMaterialized,
             newStages = if (isMaterialized) Seq.empty else Seq(stage))
 
-        case _ =>
+        case None =>
           val result = createNonResultQueryStages(e.child)
           val newPlan = e.withNewChildren(Seq(result.newPlan)).asInstanceOf[Exchange]
           // Create a query stage only when all the child query stages are ready.
@@ -642,10 +1130,14 @@ case class AdaptiveSparkPlanExec(
               // Check the `stageCache` again for reuse. If a match is found, ditch the new stage
               // and reuse the existing stage found in the `stageCache`, otherwise update the
               // `stageCache` with the new stage.
-              val queryStage = context.stageCache.getOrElseUpdate(
-                newStage.plan.canonicalized, newStage)
-              if (queryStage.ne(newStage)) {
-                newStage = reuseQueryStage(queryStage, e)
+              val cacheKey = newStage.plan.canonicalized
+              withStageCacheEntry(cacheKey) {
+                case Some(queryStage) =>
+                  newStage = reuseQueryStage(queryStage, e)
+                case None =>
+                  context.registerStageOwner(newStage.resultOption, this)
+                  recordStageId(newStage)
+                  context.stageCache.put(cacheKey, newStage)
               }
             }
             val isMaterialized = newStage.isMaterialized
@@ -683,6 +1175,26 @@ case class AdaptiveSparkPlanExec(
           allChildStagesMaterialized = results.forall(_.allChildStagesMaterialized),
           newStages = results.flatMap(_.newStages))
       }
+  }
+
+  /** Wait for cancellation of this result without blocking unrelated exchange-cache access. */
+  @scala.annotation.tailrec
+  private def withStageCacheEntry[T](
+      cacheKey: SparkPlan)(
+      useStage: Option[ExchangeQueryStageExec] => T): T = {
+    val result: Either[CompletableFuture[Unit], T] = context.withStageLifecycleLock {
+      val cachedStage = context.stageCache.get(cacheKey)
+      cachedStage.flatMap(stage => context.pendingStageCancellation(stage.resultOption)) match {
+        case Some(cancellation) => Left(cancellation)
+        case None => Right(useStage(cachedStage))
+      }
+    }
+    result match {
+      case Left(cancellation) =>
+        cancellation.join()
+        withStageCacheEntry(cacheKey)(useStage)
+      case Right(value) => value
+    }
   }
 
   private def newResultQueryStage(
@@ -740,10 +1252,17 @@ case class AdaptiveSparkPlanExec(
   private def reuseQueryStage(
       existing: ExchangeQueryStageExec,
       exchange: Exchange): ExchangeQueryStageExec = {
+    context.markSharedStageResult(existing.resultOption, this)
     val queryStage = existing.newReuseInstance(currentStageId, exchange.output)
     currentStageId += 1
     setLogicalLinkForNewQueryStage(queryStage, exchange)
+    recordStageId(queryStage)
     queryStage
+  }
+
+  /** Track local reuse aliases whose materialization may report the same eventual failure. */
+  private def recordStageId(stage: ExchangeQueryStageExec): Unit = {
+    stageIdsByResult.getOrElseUpdate(stage.resultOption, mutable.LinkedHashSet.empty) += stage.id
   }
 
   /**
@@ -889,10 +1408,9 @@ case class AdaptiveSparkPlanExec(
       context.session.sparkContext.listenerBus.post(SparkListenerSQLAdaptiveSQLMetricUpdates(
         executionId, newMetrics))
     } else {
-      val planDescriptionMode = ExplainMode.fromString(conf.uiExplainMode)
       context.session.sparkContext.listenerBus.post(SparkListenerSQLAdaptiveExecutionUpdate(
         executionId,
-        context.qe.explainString(planDescriptionMode),
+        SQLExecution.planDescription(context.qe, conf.uiExplainMode),
         SparkPlanInfo.fromSparkPlan(context.qe.executedPlan)))
     }
   }
@@ -908,23 +1426,29 @@ case class AdaptiveSparkPlanExec(
 
   /**
    * Cancel all running stages with best effort and throw an Exception containing all stage
-   * materialization errors and stage cancellation errors.
+   * materialization errors and stage cancellation errors. A shared inner CTE plan cancels only
+   * the stages that no other adaptive plan of its context reads (see
+   * [[cancelUnsharedStagesOfFailedCTEPlan]]).
    */
   private def cleanUpAndThrowException(
        errors: Seq[Throwable],
        earlyFailedStage: Option[Int]): Unit = {
-    currentPhysicalPlan.foreach {
-      // earlyFailedStage is the stage which failed before calling doMaterialize,
-      // so we should avoid calling cancel on it to re-trigger the failure again.
-      case s: ExchangeQueryStageExec if !earlyFailedStage.contains(s.id) =>
-        try {
-          s.cancel("The corresponding SQL query has failed.")
-        } catch {
-          case NonFatal(t) =>
-            logError(log"Exception in cancelling query stage: " +
-              log"${MDC(QUERY_PLAN, s.treeString)}", t)
-        }
-      case _ =>
+    if (isSharedCTEPlan) {
+      cancelUnsharedStagesOfFailedCTEPlan(earlyFailedStage)
+    } else {
+      currentPhysicalPlan.foreach {
+        // earlyFailedStage is the stage which failed before calling doMaterialize,
+        // so we should avoid calling cancel on it to re-trigger the failure again.
+        case s: ExchangeQueryStageExec if !earlyFailedStage.contains(s.id) =>
+          try {
+            s.cancel("The corresponding SQL query has failed.")
+          } catch {
+            case NonFatal(t) =>
+              logError(log"Exception in cancelling query stage: " +
+                log"${MDC(QUERY_PLAN, s.treeString)}", t)
+          }
+        case _ =>
+      }
     }
     // Respect SparkFatalException which can be thrown by BroadcastExchangeExec
     val originalErrors = errors.map {
@@ -945,6 +1469,18 @@ case class AdaptiveSparkPlanExec(
 object AdaptiveSparkPlanExec {
   private[adaptive] val executionContext = ExecutionContext.fromExecutorService(
     ThreadUtils.newDaemonCachedThreadPool("QueryStageCreator", 16))
+
+  // A separate pool for CTE-reuse inner AQEs. Each inner AQE's `materialize()` blocks a pool
+  // thread waiting on its child stages, so CTE inner AQEs get their own pool (sized by
+  // CTE_MATERIALIZATION_MAX_THREAD_THRESHOLD) to keep those waits off the 16-thread
+  // `QueryStageCreator` pool. This pool is bounded too: a nested CTE's inner AQE also needs a
+  // thread from it while its parent's thread waits, so with a small threshold or many concurrent
+  // parents nested CTE materialization can still exhaust it and hang.
+  // TODO: give nested CTE materialization a progress guarantee, for example by running a nested
+  // inner AQE on its waiting parent's thread, instead of relying on the pool size.
+  private[adaptive] val cteExecutionContext = ExecutionContext.fromExecutorService(
+    ThreadUtils.newDaemonCachedThreadPool("CTEReuseInnerAQE",
+      SQLConf.get.getConf(StaticSQLConf.CTE_MATERIALIZATION_MAX_THREAD_THRESHOLD)))
 
   /**
    * The temporary [[LogicalPlan]] link for query stages.
@@ -973,6 +1509,13 @@ object AdaptiveSparkPlanExec {
  * The execution context shared between the main query and all sub-queries.
  */
 case class AdaptiveExecutionContext(session: SparkSession, qe: QueryExecution) {
+  /**
+   * Whether the query contains an adaptive subquery. Derived from the pre-preparation physical
+   * plan, which still carries the subquery expressions, so it does not depend on `apply` running
+   * before the first adaptive plan is built.
+   */
+  lazy val queryContainsSubqueries: Boolean =
+    qe.sparkPlan.containsAnyPattern(PlanAdaptiveSubqueries.patterns: _*)
 
   /**
    * The subquery-reuse map shared across the entire query.
@@ -985,6 +1528,92 @@ case class AdaptiveExecutionContext(session: SparkSession, qe: QueryExecution) {
    */
   val stageCache: TrieMap[SparkPlan, ExchangeQueryStageExec] =
     new TrieMap[SparkPlan, ExchangeQueryStageExec]()
+
+  /**
+   * Registry of the shared inner [[AdaptiveSparkPlanExec]] for each reused CTE, keyed by `cteId`.
+   * Populated by `PlanCTEReuse` (AQE on): all references to one CTE wrap the same inner AQE so the
+   * CTE body is materialized once and shared. Shared across the main query and its sub-queries.
+   */
+  val cteAQERegistry: TrieMap[Long, AdaptiveSparkPlanExec] =
+    new TrieMap[Long, AdaptiveSparkPlanExec]()
+
+  private val stageLifecycleLock = new Object
+
+  /**
+   * Serialize exchange-cache lookup, reuse, and cancellation reservations across subqueries.
+   * Blocking cancellation and waits for a particular result happen outside this query-wide lock.
+   */
+  private[adaptive] def withStageLifecycleLock[T](body: => T): T = {
+    stageLifecycleLock.synchronized(body)
+  }
+
+  /** Stage-scoped reservations keep a cancelling result cached without blocking other stages. */
+  private val stageCancellationReservations =
+    new ConcurrentHashMap[AtomicReference[Option[Any]], CompletableFuture[Unit]]()
+
+  /** Claim a result before waiting for its shuffle monitor or cancelling its exchange. */
+  private[adaptive] def reserveStageCancellation(
+      resultOption: AtomicReference[Option[Any]]): Option[CompletableFuture[Unit]] = {
+    val cancellation = new CompletableFuture[Unit]()
+    if (stageCancellationReservations.putIfAbsent(resultOption, cancellation) == null) {
+      Some(cancellation)
+    } else {
+      None
+    }
+  }
+
+  /** Return the cancellation that a potential consumer of this particular result must await. */
+  private[adaptive] def pendingStageCancellation(
+      resultOption: AtomicReference[Option[Any]]): Option[CompletableFuture[Unit]] = {
+    Option(stageCancellationReservations.get(resultOption))
+  }
+
+  /** Publish the final cache state before allowing consumers of this result to retry lookup. */
+  private[adaptive] def finishStageCancellation(
+      resultOption: AtomicReference[Option[Any]],
+      cancellation: CompletableFuture[Unit]): Unit = {
+    stageCancellationReservations.remove(resultOption, cancellation)
+    cancellation.complete(())
+  }
+
+  /**
+   * The adaptive plan that first cached each result. Identity, rather than case-class equality,
+   * distinguishes independently planned subqueries with equivalent physical input plans.
+   */
+  private val stageResultOwners =
+    new ConcurrentHashMap[AtomicReference[Option[Any]], AdaptiveSparkPlanExec]()
+
+  /** Record the original owner atomically with exchange-cache insertion. */
+  private[adaptive] def registerStageOwner(
+      resultOption: AtomicReference[Option[Any]], owner: AdaptiveSparkPlanExec): Unit = {
+    stageResultOwners.putIfAbsent(resultOption, owner)
+  }
+
+  /**
+   * Results reused by another adaptive plan in this execution context. Cross-plan protection
+   * remains for the context's lifetime; aliases within one plan are not considered shared.
+   */
+  private val sharedStageResults =
+    new ConcurrentHashMap[AtomicReference[Option[Any]], Boolean]()
+
+  /** Conservatively protect a result whose owner is unknown or whose protection is test-forced. */
+  private[adaptive] def markSharedStageResult(resultOption: AtomicReference[Option[Any]]): Unit = {
+    sharedStageResults.put(resultOption, true)
+  }
+
+  /** Conservatively protect a result with unknown ownership or reuse by another adaptive plan. */
+  private[adaptive] def markSharedStageResult(
+      resultOption: AtomicReference[Option[Any]], owner: AdaptiveSparkPlanExec): Unit = {
+    val originalOwner = stageResultOwners.get(resultOption)
+    if (originalOwner == null || (originalOwner ne owner)) {
+      markSharedStageResult(resultOption)
+    }
+  }
+
+  /** Return whether this result is conservatively protected from obsolete-stage cancellation. */
+  private[adaptive] def isSharedStageResult(resultOption: AtomicReference[Option[Any]]): Boolean = {
+    sharedStageResults.containsKey(resultOption)
+  }
 
   val shuffleIds: ConcurrentHashMap[Int, Boolean] = new ConcurrentHashMap[Int, Boolean]()
 }

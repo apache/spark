@@ -143,6 +143,15 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     assert(featureStep.getAdditionalPodSystemProperties() === expectedSparkConf)
   }
 
+  test("SPARK-58926: SPARK_USER reflects --proxy-user when set") {
+    val sparkConf = new SparkConf().set(CONTAINER_IMAGE, "spark-driver:latest")
+    val conf = KubernetesTestConf.createDriverConf(
+      sparkConf = sparkConf, proxyUser = Some("alice"))
+    val pod = new BasicDriverFeatureStep(conf).configurePod(SparkPod.initialPod())
+    val sparkUser = pod.container.getEnv.asScala.find(_.getName == ENV_SPARK_USER).map(_.getValue)
+    assert(sparkUser === Some("alice"))
+  }
+
   test("Set allowPrivilegeEscalation to false on the driver container by default") {
     val sparkConf = new SparkConf().set(CONTAINER_IMAGE, "spark-driver:latest")
     val conf = KubernetesTestConf.createDriverConf(sparkConf = sparkConf)
@@ -228,8 +237,7 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
   Seq(
     ("java", JavaMainAppResource(None), None, driverDefault, oldConfigDefault),
     ("python default", PythonMainAppResource(null), None, nonJvm, nonJvm),
-    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d, nonJvm),
-    ("r default", RMainAppResource(null), None, nonJvm, nonJvm)
+    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d, nonJvm)
   ).foreach { case (name, resource, factor, expectedFactor, expectedPropFactor) =>
     test(s"memory overhead factor new config: $name") {
       // Choose a driver memory where the default memory overhead is > MEMORY_OVERHEAD_MIN_MIB
@@ -259,8 +267,7 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
   Seq(
     ("java", JavaMainAppResource(None), None, driverDefault),
     ("python default", PythonMainAppResource(null), None, nonJvm),
-    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d),
-    ("r default", RMainAppResource(null), None, nonJvm)
+    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d)
   ).foreach { case (name, resource, factor, expectedFactor) =>
     test(s"memory overhead factor old config: $name") {
       // Choose a driver memory where the default memory overhead is > MEMORY_OVERHEAD_MIN_MIB

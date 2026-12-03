@@ -26,6 +26,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.hadoop.conf.Configuration
 import org.apache.parquet.hadoop.api.{InitContext, ReadSupport}
 import org.apache.parquet.hadoop.api.ReadSupport.ReadContext
+import org.apache.parquet.hadoop.util.ConfigurationUtil
 import org.apache.parquet.io.api.RecordMaterializer
 import org.apache.parquet.schema._
 import org.apache.parquet.schema.LogicalTypeAnnotation.{ListLogicalTypeAnnotation, MapKeyValueTypeAnnotation, MapLogicalTypeAnnotation, UnknownLogicalTypeAnnotation}
@@ -80,7 +81,7 @@ class ParquetReadSupport(
    * readers.  Responsible for figuring out Parquet requested schema used for column pruning.
    */
   override def init(context: InitContext): ReadContext = {
-    val conf = context.getConfiguration
+    val conf = ConfigurationUtil.createHadoopConfiguration(context.getParquetConfiguration)
     catalystRequestedSchema = {
       val schemaString = conf.get(ParquetReadSupport.SPARK_ROW_REQUESTED_SCHEMA)
       assert(schemaString != null, "Parquet requested schema not set.")
@@ -233,20 +234,27 @@ object ParquetReadSupport extends Logging {
     }
   }
 
+  /**
+   * Whether the Parquet type of a [[DataType]] is a group that is clipped to the requested fields:
+   * a nested type, or a framework type stored as a group of the fields of its struct schema, such
+   * as FILE. A list or a map clips its element, key and value types only when they are such a type.
+   */
+  private def isClippedAsGroup(dataType: DataType): Boolean =
+    ParquetSchemaConverter.isComplexType(dataType) ||
+      ParquetTypeOps(dataType).exists(_.parquetStructSchema.isDefined)
+
   private def clipParquetTypeDefault(
       parquetType: Type,
       catalystType: DataType,
       caseSensitive: Boolean,
       useFieldId: Boolean,
       returnNullStructIfAllFieldsMissing: Boolean): Type = catalystType match {
-    case t: ArrayType if ParquetSchemaConverter.isComplexType(t.elementType) =>
+    case t: ArrayType if isClippedAsGroup(t.elementType) =>
       // Only clips array types with nested type as element type.
       clipParquetListType(parquetType.asGroupType(), t.elementType, caseSensitive, useFieldId,
         returnNullStructIfAllFieldsMissing)
 
-    case t: MapType
-      if ParquetSchemaConverter.isComplexType(t.keyType) ||
-         ParquetSchemaConverter.isComplexType(t.valueType) =>
+    case t: MapType if isClippedAsGroup(t.keyType) || isClippedAsGroup(t.valueType) =>
       // Only clips map types with nested key type or value type
       clipParquetMapType(
         parquetType.asGroupType(), t.keyType, t.valueType, caseSensitive, useFieldId,
@@ -268,7 +276,7 @@ object ParquetReadSupport extends Logging {
   /**
    * Clips a Parquet [[GroupType]] which corresponds to a Catalyst [[ArrayType]].  The element type
    * of the [[ArrayType]] should also be a nested type, namely an [[ArrayType]], a [[MapType]], or a
-   * [[StructType]].
+   * [[StructType]], or a framework type stored as a group (see `isClippedAsGroup`).
    */
   private def clipParquetListType(
       parquetList: GroupType,
@@ -277,7 +285,7 @@ object ParquetReadSupport extends Logging {
       useFieldId: Boolean,
       returnNullStructIfAllFieldsMissing: Boolean): Type = {
     // Precondition of this method, should only be called for lists with nested element types.
-    assert(ParquetSchemaConverter.isComplexType(elementType))
+    assert(isClippedAsGroup(elementType))
 
     // Unannotated repeated group should be interpreted as required list of required element, so
     // list element type is just the group itself.  Clip it.
@@ -350,7 +358,7 @@ object ParquetReadSupport extends Logging {
   /**
    * Clips a Parquet [[GroupType]] which corresponds to a Catalyst [[MapType]].  Either key type or
    * value type of the [[MapType]] must be a nested type, namely an [[ArrayType]], a [[MapType]], or
-   * a [[StructType]].
+   * a [[StructType]], or a framework type stored as a group (see `isClippedAsGroup`).
    */
   private def clipParquetMapType(
       parquetMap: GroupType,
@@ -360,8 +368,7 @@ object ParquetReadSupport extends Logging {
       useFieldId: Boolean,
       returnNullStructIfAllFieldsMissing: Boolean): GroupType = {
     // Precondition of this method, only handles maps with nested key types or value types.
-    assert(ParquetSchemaConverter.isComplexType(keyType) ||
-      ParquetSchemaConverter.isComplexType(valueType))
+    assert(isClippedAsGroup(keyType) || isClippedAsGroup(valueType))
 
     val repeatedGroup = parquetMap.getType(0).asGroupType()
     val parquetKeyType = repeatedGroup.getType(0)
@@ -507,6 +514,7 @@ object ParquetReadSupport extends Logging {
         matchCaseInsensitiveField(f)
       }
     }
+    checkNoFieldRequestedMoreThanOnce(structType, clippedType)
     // Ignore MessageType, because it is the root of the schema, not a struct.
     if (returnNullStructIfAllFieldsMissing || !isStructWithMissingAllFields ||
         parquetRecord.isInstanceOf[MessageType]) {
@@ -514,6 +522,31 @@ object ParquetReadSupport extends Logging {
     } else {
       // Read one arbitrary field to understand when the struct value is null or not null.
       clippedType :+ findCheapestGroupField(parquetRecord)
+    }
+  }
+
+  /**
+   * Fails if two or more requested fields were clipped to the same Parquet field. That happens
+   * when one is looked up by field id and another by name, or when both are looked up by the same
+   * id. The requested Parquet schema would then list the field twice, but a column can be read
+   * only once: the vectorized reader finds no pages left for the second copy and leaves its vector
+   * unwritten, and the parquet-mr reader maps both copies back to the same requested field.
+   *
+   * The fields of a Parquet group have distinct names, so clipped fields with the same name are
+   * the same field.
+   */
+  private def checkNoFieldRequestedMoreThanOnce(
+      structType: StructType,
+      clippedFields: Seq[Type]): Unit = {
+    val clippedNames = new util.HashSet[String]()
+    clippedFields.foreach { clipped =>
+      if (!clippedNames.add(clipped.getName)) {
+        val requestedFields = structType.iterator.zip(clippedFields.iterator)
+          .collect { case (requested, c) if c.getName == clipped.getName => requested.name }
+          .toSeq
+        throw QueryExecutionErrors.parquetFieldRequestedMoreThanOnceError(
+          requestedFields, clipped.getName)
+      }
     }
   }
 

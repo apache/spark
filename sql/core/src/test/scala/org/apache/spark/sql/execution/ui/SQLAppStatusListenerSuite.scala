@@ -50,7 +50,7 @@ import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterF
 import org.apache.spark.sql.execution.{LeafExecNode, QueryExecution, SparkPlanInfo, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.DisableAdaptiveExecution
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetricInfo, SQLMetrics}
 import org.apache.spark.sql.functions.count
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.UI_RETAINED_EXECUTIONS
@@ -58,7 +58,7 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.status.{AppStatusStore, ElementTrackingStore}
-import org.apache.spark.util.{AccumulatorMetadata, JsonProtocol, LongAccumulator, MetricUtils, SerializableConfiguration, Utils}
+import org.apache.spark.util.{AccumulatorContext, AccumulatorMetadata, JsonProtocol, LongAccumulator, MetricUtils, SerializableConfiguration, Utils}
 import org.apache.spark.util.kvstore.InMemoryStore
 
 
@@ -154,6 +154,21 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
     assert(actualRunning.sorted === running)
     assert(actualCompleted.sorted === completed)
     assert(actualFailed.sorted === failed)
+  }
+
+  // Starts and ends an execution without jobs, using its id as both its start and end time.
+  private def startAndEndExecution(listener: SQLAppStatusListener, executionId: Long): Unit = {
+    val df = createTestDataFrame
+    listener.onOtherEvent(SparkListenerSQLExecutionStart(
+      executionId,
+      Some(executionId),
+      "test",
+      "test",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      executionId,
+      Map.empty))
+    listener.onOtherEvent(SparkListenerSQLExecutionEnd(executionId, executionId))
   }
 
   protected def createStatusStore(): SQLAppStatusStore
@@ -369,7 +384,8 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
           "== Optimized Logical Plan ==", "== Physical Plan ==")),
         ("codegen", Seq("WholeStageCodegen subtrees")),
         ("cost", Seq("== Optimized Logical Plan ==", "Statistics(sizeInBytes")),
-        ("formatted", Seq("== Physical Plan ==", "Output", "Arguments"))).foreach {
+        ("formatted", Seq("== Physical Plan ==", "Output", "Arguments")),
+        ("none", Seq(SQLExecution.NO_PLAN_DESCRIPTION))).foreach {
       case (mode, expected) =>
         checkPlanDescription(mode, expected)
     }
@@ -511,6 +527,205 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
     assert(statusStore.execution(executionId).get.completionTime.nonEmpty)
   }
 
+  test("adaptive metric update after onExecutionEnd keeps the stored execution") {
+    val statusStore = createStatusStore()
+    val listener = statusStore.listener.get
+
+    val executionId = 0
+    val df = createTestDataFrame
+    val submissionTime = System.currentTimeMillis()
+    listener.onOtherEvent(SparkListenerSQLExecutionStart(
+      executionId,
+      Some(executionId),
+      "test",
+      "test",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      submissionTime,
+      Map.empty))
+    listener.onJobStart(SparkListenerJobStart(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      stageInfos = Seq(createStageInfo(0, 0)),
+      createProperties(executionId)))
+    listener.onJobEnd(SparkListenerJobEnd(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      JobSucceeded))
+    listener.onOtherEvent(SparkListenerSQLExecutionEnd(
+      executionId, System.currentTimeMillis(), errorMessage = Some("Oops")))
+    assert(listener.noLiveData())
+    val ended = statusStore.execution(executionId).get
+
+    // An adaptive plan that outlives its execution, such as a shared inner CTE plan that its
+    // query abandoned, can post this after the execution ended.
+    val lateMetric =
+      SQLPlanMetric("late metric", AccumulatorContext.newId(), MetricUtils.SUM_METRIC)
+    listener.onOtherEvent(SparkListenerSQLAdaptiveSQLMetricUpdates(executionId, Seq(lateMetric)))
+
+    assert(listener.noLiveData())
+    val stored = statusStore.execution(executionId).get
+    assert(stored.description == "test")
+    assert(stored.physicalPlanDescription == ended.physicalPlanDescription)
+    assert(stored.submissionTime == submissionTime)
+    assert(stored.completionTime.nonEmpty && stored.completionTime == ended.completionTime)
+    assert(stored.errorMessage == Some("Oops"))
+    assertJobs(Some(stored), completed = Seq(0))
+    assert(stored.metricValues == ended.metricValues)
+    assert(stored.metrics.contains(lateMetric))
+  }
+
+  test("adaptive metric update after the ended execution's record is removed is dropped") {
+    val statusStore = createStatusStore()
+    val listener = statusStore.listener.get
+
+    val executionId = 0
+    val df = createTestDataFrame
+    listener.onOtherEvent(SparkListenerSQLExecutionStart(
+      executionId,
+      Some(executionId),
+      "test",
+      "test",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      System.currentTimeMillis(),
+      Map.empty))
+    listener.onOtherEvent(SparkListenerSQLExecutionEnd(
+      executionId, System.currentTimeMillis()))
+    assert(listener.noLiveData())
+    assert(statusStore.execution(executionId).nonEmpty)
+    // As the retained-executions cleanup does once the execution is evicted.
+    kvstore.delete(classOf[SQLExecutionUIData], executionId.toLong)
+    assert(statusStore.execution(executionId).isEmpty)
+
+    // A shared inner CTE plan that its query abandoned can post this after that.
+    val lateMetric =
+      SQLPlanMetric("late metric", AccumulatorContext.newId(), MetricUtils.SUM_METRIC)
+    listener.onOtherEvent(SparkListenerSQLAdaptiveSQLMetricUpdates(executionId, Seq(lateMetric)))
+
+    assert(listener.noLiveData())
+    assert(statusStore.execution(executionId).isEmpty)
+  }
+
+  test("late job of an ended execution whose record was evicted is not tracked") {
+    val conf = sparkContext.conf.clone().set(UI_RETAINED_EXECUTIONS.key, "2")
+    kvstore = new ElementTrackingStore(new InMemoryStore, conf)
+    val listener = new SQLAppStatusListener(conf, kvstore, live = true)
+    val statusStore = new SQLAppStatusStore(kvstore, Some(listener))
+
+    // Executions 1 to 3 end in order, so the retained-executions cleanup evicts execution 1.
+    (1L to 3L).foreach(startAndEndExecution(listener, _))
+    assert(listener.noLiveData())
+    assert(statusStore.execution(1).isEmpty)
+    assert(statusStore.executionsCount() === 2)
+
+    // A shared inner CTE plan that its query abandoned can run a job after that.
+    listener.onJobStart(SparkListenerJobStart(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      stageInfos = Seq(createStageInfo(0, 0)),
+      createProperties(1)))
+    listener.onStageSubmitted(SparkListenerStageSubmitted(createStageInfo(0, 0)))
+    listener.onJobEnd(SparkListenerJobEnd(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      JobSucceeded))
+
+    assert(listener.noLiveData())
+    assert(statusStore.execution(1).isEmpty)
+    assert(statusStore.executionsCount() === 2)
+
+    // A job that starts before its execution's start event is still tracked.
+    val df = createTestDataFrame
+    listener.onJobStart(SparkListenerJobStart(
+      jobId = 1,
+      time = System.currentTimeMillis(),
+      stageInfos = Seq(createStageInfo(1, 0)),
+      createProperties(4)))
+    assertJobs(statusStore.execution(4), running = Seq(1))
+    listener.onOtherEvent(SparkListenerSQLExecutionStart(
+      4,
+      Some(4),
+      "early job",
+      "early job",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      4,
+      Map.empty))
+    listener.onJobEnd(SparkListenerJobEnd(
+      jobId = 1,
+      time = System.currentTimeMillis(),
+      JobSucceeded))
+    listener.onOtherEvent(SparkListenerSQLExecutionEnd(4, 4))
+
+    assert(listener.noLiveData())
+    val stored = statusStore.execution(4).get
+    assert(stored.description == "early job")
+    assert(stored.completionTime.nonEmpty)
+    assertJobs(Some(stored), completed = Seq(1))
+  }
+
+  test("evicted execution ids are capped at the retained executions limit") {
+    val conf = sparkContext.conf.clone().set(UI_RETAINED_EXECUTIONS.key, "2")
+    kvstore = new ElementTrackingStore(new InMemoryStore, conf)
+    val listener = new SQLAppStatusListener(conf, kvstore, live = true)
+    val statusStore = new SQLAppStatusStore(kvstore, Some(listener))
+
+    // Executions 1 to 6 end in order, so the retained-executions cleanup evicts executions 1 to 4.
+    (1L to 6L).foreach(startAndEndExecution(listener, _))
+    assert(statusStore.executionsCount() === 2)
+    assert((1L to 4L).forall(statusStore.execution(_).isEmpty))
+    assert(listener.numEvictedExecutionIds() === 2)
+  }
+
+  test("adaptive metric update of a running execution adds its metrics") {
+    val statusStore = createStatusStore()
+    val listener = statusStore.listener.get
+
+    val executionId = 0
+    val df = createTestDataFrame
+    listener.onOtherEvent(SparkListenerSQLExecutionStart(
+      executionId,
+      Some(executionId),
+      "test",
+      "test",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      System.currentTimeMillis(),
+      Map.empty))
+    val metric =
+      SQLPlanMetric("adaptive metric", AccumulatorContext.newId(), MetricUtils.SUM_METRIC)
+    listener.onOtherEvent(SparkListenerSQLAdaptiveSQLMetricUpdates(executionId, Seq(metric)))
+    assert(!listener.noLiveData())
+
+    listener.onJobStart(SparkListenerJobStart(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      stageInfos = Seq(createStageInfo(0, 0)),
+      createProperties(executionId)))
+    listener.onStageSubmitted(SparkListenerStageSubmitted(createStageInfo(0, 0)))
+    listener.onTaskStart(SparkListenerTaskStart(0, 0, createTaskInfo(0, 0)))
+    listener.onTaskEnd(SparkListenerTaskEnd(
+      stageId = 0,
+      stageAttemptId = 0,
+      taskType = "",
+      reason = null,
+      createTaskInfo(0, 0, accums = Map(metric.accumulatorId -> 7L)),
+      new ExecutorMetrics,
+      null))
+    listener.onStageCompleted(SparkListenerStageCompleted(createStageInfo(0, 0)))
+    listener.onJobEnd(SparkListenerJobEnd(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      JobSucceeded))
+    listener.onOtherEvent(SparkListenerSQLExecutionEnd(
+      executionId, System.currentTimeMillis()))
+
+    assert(listener.noLiveData())
+    assert(statusStore.execution(executionId).get.description == "test")
+    assert(statusStore.executionMetrics(executionId).get(metric.accumulatorId) == Some("7"))
+  }
+
   test("handle one execution with multiple jobs") {
     val statusStore = createStatusStore()
     val listener = statusStore.listener.get
@@ -569,7 +784,6 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
 
   test("driver side SQL metrics") {
     val statusStore = spark.sharedState.statusStore
-    val oldCount = statusStore.executionsList().size
 
     val expectedAccumValue = 12345L
     val expectedAccumValue2 = 54321L
@@ -579,22 +793,12 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
       override lazy val executedPlan = physicalPlan
     }
 
-    SQLExecution.withNewExecutionId(dummyQueryExecution) {
-      physicalPlan.execute().collect()
+    val execId = runAndWaitForExecution {
+      SQLExecution.withNewExecutionId(dummyQueryExecution) {
+        physicalPlan.execute().collect()
+      }
     }
 
-    // Wait until the new execution is started and being tracked.
-    while (statusStore.executionsCount() < oldCount) {
-      Thread.sleep(100)
-    }
-
-    // Wait for listener to finish computing the metrics for the execution.
-    while (statusStore.executionsList().isEmpty ||
-        statusStore.executionsList().last.metricValues == null) {
-      Thread.sleep(100)
-    }
-
-    val execId = statusStore.executionsList().last.executionId
     val metrics = statusStore.executionMetrics(execId)
     val driverMetric = physicalPlan.metrics("dummy")
     val driverMetric2 = physicalPlan.metrics("dummy2")
@@ -607,6 +811,62 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
     assert(metrics(driverMetric.id) === expectedValue)
     assert(metrics.contains(driverMetric2.id))
     assert(metrics(driverMetric2.id) === expectedValue2)
+  }
+
+  test("SPARK-60759: driver updates for an accumulator that tasks also report") {
+    val statusStore = createStatusStore()
+    val listener = statusStore.listener.get
+
+    val accumId = 1000L
+    val planInfo = new SparkPlanInfo("TestNode", "TestNode", Nil, Map.empty,
+      Seq(new SQLMetricInfo("size", accumId, MetricUtils.SIZE_METRIC)))
+    // Task 1 reports the largest task value. The stage has 8 tasks, and the ones that have not
+    // reported yet contribute 0.
+    val taskValues = Seq(100L, 200L)
+    val allTaskValues = taskValues.padTo(8, 0L)
+
+    def render(executionId: Int, driverValues: Seq[Long]): String = {
+      val stageId = executionId
+      listener.onOtherEvent(SparkListenerSQLExecutionStart(
+        executionId,
+        Some(executionId),
+        "test",
+        "test",
+        "",
+        planInfo,
+        System.currentTimeMillis(),
+        Map.empty))
+      listener.onJobStart(SparkListenerJobStart(
+        jobId = executionId,
+        time = System.currentTimeMillis(),
+        stageInfos = Seq(createStageInfo(stageId, 0)),
+        createProperties(executionId)))
+      listener.onStageSubmitted(SparkListenerStageSubmitted(createStageInfo(stageId, 0)))
+      taskValues.indices.foreach { taskId =>
+        listener.onTaskStart(SparkListenerTaskStart(stageId, 0, createTaskInfo(taskId, 0)))
+      }
+      listener.onExecutorMetricsUpdate(SparkListenerExecutorMetricsUpdate("",
+        taskValues.zipWithIndex.map { case (value, taskId) =>
+          (taskId.toLong, stageId, 0, createAccumulatorInfos(Map(accumId -> value)))
+        }))
+      listener.onOtherEvent(SparkListenerDriverAccumUpdates(
+        executionId, driverValues.map(accumId -> _)))
+      statusStore.executionMetrics(executionId)(accumId)
+    }
+
+    // The largest driver value comes after a smaller one and exceeds the task max.
+    val driverMax = Seq(50L, 400L, 50L)
+    val driverMaxRendered = render(0, driverMax)
+    assert(driverMaxRendered === MetricUtils.stringValue(
+      MetricUtils.SIZE_METRIC, (allTaskValues ++ driverMax).toArray, Array.empty[Long]))
+    assert(driverMaxRendered.contains("(driver)"))
+
+    // All driver values, including a repeated one, stay below the task max.
+    val belowTaskMax = Seq(150L, 50L, 150L)
+    val belowTaskMaxRendered = render(1, belowTaskMax)
+    assert(belowTaskMaxRendered === MetricUtils.stringValue(
+      MetricUtils.SIZE_METRIC, (allTaskValues ++ belowTaskMax).toArray, Array(200L, 1L, 0L, 1L)))
+    assert(belowTaskMaxRendered.contains("(stage 1.0: task 1)"))
   }
 
   test("roundtripping SparkListenerDriverAccumUpdates through JsonProtocol (SPARK-18462)") {
@@ -844,7 +1104,6 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
 
   test("SPARK-34338: Report metrics from Datasource v2 scan") {
     val statusStore = spark.sharedState.statusStore
-    val oldCount = statusStore.executionsList().size
 
     val schema = new StructType().add("i", "int").add("j", "int")
     val physicalPlan = BatchScanExec(toAttributes(schema), new CustomMetricScanBuilder(), Seq.empty,
@@ -854,22 +1113,12 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
       override lazy val executedPlan = physicalPlan
     }
 
-    SQLExecution.withNewExecutionId(dummyQueryExecution) {
-      physicalPlan.execute().collect()
+    val execId = runAndWaitForExecution {
+      SQLExecution.withNewExecutionId(dummyQueryExecution) {
+        physicalPlan.execute().collect()
+      }
     }
 
-    // Wait until the new execution is started and being tracked.
-    while (statusStore.executionsCount() < oldCount) {
-      Thread.sleep(100)
-    }
-
-    // Wait for listener to finish computing the metrics for the execution.
-    while (statusStore.executionsList().isEmpty ||
-      statusStore.executionsList().last.metricValues == null) {
-      Thread.sleep(100)
-    }
-
-    val execId = statusStore.executionsList().last.executionId
     val metrics = statusStore.executionMetrics(execId)
     val expectedMetric = physicalPlan.metrics("custom_metric")
     val expectedValue = "custom_metric: 12345, 12345"
@@ -883,7 +1132,6 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
 
   test("SPARK-39635: Report driver metrics from Datasource v2 scan") {
     val statusStore = spark.sharedState.statusStore
-    val oldCount = statusStore.executionsList().size
 
     val schema = new StructType().add("i", "int").add("j", "int")
     val physicalPlan = BatchScanExec(toAttributes(schema), new CustomDriverMetricScanBuilder(),
@@ -893,22 +1141,12 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
       override lazy val executedPlan = physicalPlan
     }
 
-    SQLExecution.withNewExecutionId(dummyQueryExecution) {
-      physicalPlan.execute().collect()
+    val execId = runAndWaitForExecution {
+      SQLExecution.withNewExecutionId(dummyQueryExecution) {
+        physicalPlan.execute().collect()
+      }
     }
 
-    // Wait until the new execution is started and being tracked.
-    while (statusStore.executionsCount() < oldCount) {
-      Thread.sleep(100)
-    }
-
-    // Wait for listener to finish computing the metrics for the execution.
-    while (statusStore.executionsList().isEmpty ||
-      statusStore.executionsList().last.metricValues == null) {
-      Thread.sleep(100)
-    }
-
-    val execId = statusStore.executionsList().last.executionId
     val metrics = statusStore.executionMetrics(execId)
     val expectedMetric = physicalPlan.metrics("custom_driver_metric_partition_count")
     val expectedValue = "2"
@@ -919,25 +1157,14 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
   test("SPARK-36030: Report metrics from Datasource v2 write") {
     withTempDir { dir =>
       val statusStore = spark.sharedState.statusStore
-      val oldCount = statusStore.executionsList().size
 
       val cls = classOf[CustomMetricsDataSource].getName
-      spark.range(10).select($"id" as Symbol("i"), -$"id" as Symbol("j"))
-        .write.format(cls)
-        .option("path", dir.getCanonicalPath).mode("append").save()
-
-      // Wait until the new execution is started and being tracked.
-      eventually(timeout(10.seconds), interval(10.milliseconds)) {
-        assert(statusStore.executionsCount() >= oldCount)
+      val execId = runAndWaitForExecution {
+        spark.range(10).select($"id" as Symbol("i"), -$"id" as Symbol("j"))
+          .write.format(cls)
+          .option("path", dir.getCanonicalPath).mode("append").save()
       }
 
-      // Wait for listener to finish computing the metrics for the execution.
-      eventually(timeout(10.seconds), interval(10.milliseconds)) {
-        assert(statusStore.executionsList().nonEmpty &&
-          statusStore.executionsList().last.metricValues != null)
-      }
-
-      val execId = statusStore.executionsList().last.executionId
       val metrics = statusStore.executionMetrics(execId)
       val customMetric = metrics.find(_._2 == "custom_metric: 12345, 12345")
       val innerMetric = metrics.find(_._2 == "inner_metric: 54321, 54321")
@@ -1024,6 +1251,40 @@ abstract class SQLAppStatusListenerSuite extends SharedSparkSession with JsonTes
 
     assertJobs(statusStore.execution(executionId), running = Seq(0))
   }
+
+  test("SPARK-60756: onJobStart should not force a kvstore write during history replay") {
+    val inMemoryStore = new InMemoryStore
+    val store = new ElementTrackingStore(inMemoryStore, sparkContext.conf)
+    val replayListener = new SQLAppStatusListener(sparkContext.conf, store, live = false)
+    val executionId = 1L
+    val df = createTestDataFrame
+    replayListener.onOtherEvent(SparkListenerSQLExecutionStart(
+      executionId,
+      Some(executionId),
+      "test",
+      "test",
+      df.queryExecution.toString,
+      SparkPlanInfo.fromSparkPlan(df.queryExecution.executedPlan),
+      System.currentTimeMillis(),
+      Map.empty))
+
+    replayListener.onJobStart(SparkListenerJobStart(
+      jobId = 0,
+      time = System.currentTimeMillis(),
+      stageInfos = Nil,
+      createProperties(executionId)))
+
+    intercept[NoSuchElementException] {
+      store.read(classOf[SQLExecutionUIData], executionId)
+    }
+
+    // Run the onFlush hook as the History Server does after replay, keeping the store readable.
+    store.close(false)
+    val flushed = store.read(classOf[SQLExecutionUIData], executionId)
+    assertJobs(Some(flushed), running = Seq(0))
+    assert(flushed.completionTime.isEmpty)
+    inMemoryStore.close()
+  }
 }
 
 class SQLAppStatusListenerWithInMemoryStoreSuite extends SQLAppStatusListenerSuite {
@@ -1087,7 +1348,6 @@ private case class MyPlan(sc: SparkContext, expectedValue: Long, expectedValue2:
     sc.emptyRDD
   }
 }
-
 
 class SQLAppStatusListenerMemoryLeakSuite extends SparkFunSuite {
 

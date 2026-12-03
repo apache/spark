@@ -23,7 +23,7 @@ import scala.util.control.NonFatal
 import org.apache.hadoop.fs.GlobPattern
 
 import org.apache.spark.sql.catalyst.FileSourceOptions.{ARCHIVE_PATH_FILTER, IGNORE_CORRUPT_FILES, IGNORE_MISSING_FILES, IGNORED_PATH_SEGMENT_REGEX}
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateFormatter}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CompressionCodecs, DateFormatter}
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 
 /**
@@ -49,8 +49,22 @@ class FileSourceOptions(
   val ignoreCorruptFiles: Boolean = parameters.get(IGNORE_CORRUPT_FILES).map(_.toBoolean)
     .getOrElse(SQLConf.get.ignoreCorruptFiles)
 
+  /**
+   * Whether [[ignoreCorruptFiles]] also skips the rest of a file whose read raises a
+   * `SparkUpgradeException`. Resolved at construction, on the driver, so the value travels with
+   * the scan to its tasks like [[ignoreCorruptFiles]], even for a job that does not propagate the
+   * session's SQL confs, such as an action on `Dataset.rdd`.
+   */
+  val ignoreCorruptFilesSkipsUpgradeErrors: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS)
+
   val ignoreMissingFiles: Boolean = parameters.get(IGNORE_MISSING_FILES).map(_.toBoolean)
     .getOrElse(SQLConf.get.ignoreMissingFiles)
+
+  /**
+   * Whether a read under these options fails rather than skipping missing or corrupt input files.
+   */
+  def hasStrictFileReads: Boolean = !ignoreCorruptFiles && !ignoreMissingFiles
 
   /**
    * Whether the data source may read tar archives (.tar/.tar.gz/.tgz) by streaming their entries.
@@ -94,6 +108,31 @@ class FileSourceOptions(
    */
   @transient lazy val archivePathFilterPattern: Option[GlobPattern] =
     archivePathFilter.map(FileSourceOptions.compileArchivePathFilter)
+
+  // The raw option value, captured eagerly because `parameters` is transient and so unavailable
+  // once these options are deserialized on an executor.
+  private val decompressionCodecName: Option[String] =
+    parameters.get(DataSourceOptions.DECOMPRESSION)
+
+  /**
+   * Read-only codec used to decompress the input files instead of inferring it from their file
+   * name extension, as a codec class name (`null` for `none`/`uncompressed`, read as-is), or
+   * `None` when the option is absent. Accepts the `compression` short names plus
+   * `zstd`/`zstandard`/`zst`, which readers support even though writers do not.
+   *
+   * Honored by the text-based file sources (CSV, JSON, XML and text, which document it, plus other
+   * `TextBasedFileFormat` sources such as libsvm). Lazy so that the other file formats, which
+   * ignore the option, never parse or validate it.
+   */
+  lazy val decompressionCodec: Option[String] =
+    decompressionCodecName.map(CompressionCodecs.getReadCodecClassName)
+
+  /**
+   * Whether [[decompressionCodec]] keeps the files splittable (`None` when the option is absent),
+   * resolved once rather than by loading the codec class for every file.
+   */
+  lazy val decompressionCodecSplittable: Option[Boolean] =
+    decompressionCodec.map(CompressionCodecs.isSplittableReadCodec)
 }
 
 object FileSourceOptions {

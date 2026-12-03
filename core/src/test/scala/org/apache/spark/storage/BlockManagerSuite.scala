@@ -17,8 +17,9 @@
 
 package org.apache.spark.storage
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, InputStream, IOException, ObjectInputStream, ObjectOutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, InputStream, InterruptedIOException, IOException, ObjectInputStream, ObjectOutputStream}
 import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ThreadLocalRandom
@@ -129,6 +130,9 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     val bmConf = testConf.map(_.setAll(conf.getAll)).getOrElse(conf)
     bmConf.set(TEST_MEMORY, maxMem)
     bmConf.set(MEMORY_OFFHEAP_SIZE, maxMem)
+    if(maxMem > 0) {
+      bmConf.set(MEMORY_OFFHEAP_ENABLED, true)
+    }
     val serializer = new KryoSerializer(bmConf)
     val encryptionKey = if (bmConf.get(IO_ENCRYPTION_ENABLED)) {
       Some(CryptoStreamUtils.createKey(bmConf))
@@ -521,8 +525,8 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(store.getSingleAndReleaseLock("a3").isDefined, "a3 was not in store")
 
     // Checking whether master knows about the blocks or not
-    assert(master.getLocations("a1").size > 0, "master was not told about a1")
-    assert(master.getLocations("a2").size > 0, "master was not told about a2")
+    assert(master.getLocations("a1").nonEmpty, "master was not told about a1")
+    assert(master.getLocations("a2").nonEmpty, "master was not told about a2")
     assert(master.getLocations("a3").size === 0, "master was told about a3")
 
     // Drop a1 and a2 from memory; this should be reported back to the master
@@ -570,8 +574,8 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(store.getSingleAndReleaseLock("a3-to-remove").isDefined, "a3 was not in store")
 
     // Checking whether master knows about the blocks or not
-    assert(master.getLocations("a1-to-remove").size > 0, "master was not told about a1")
-    assert(master.getLocations("a2-to-remove").size > 0, "master was not told about a2")
+    assert(master.getLocations("a1-to-remove").nonEmpty, "master was not told about a1")
+    assert(master.getLocations("a2-to-remove").nonEmpty, "master was not told about a2")
     assert(master.getLocations("a3-to-remove").size === 0, "master was told about a3")
 
     // Remove a1 and a2 and a3. Should be no-op for a3.
@@ -728,7 +732,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
       removedFromMemory: Boolean,
       removedFromDisk: Boolean): Unit = {
     def assertSizeReported(captor: ArgumentCaptor[Long], expectRemoved: Boolean): Unit = {
-      assert(captor.getAllValues().size() >= 1)
+      assert(!captor.getAllValues().isEmpty)
       if (expectRemoved) {
         assert(captor.getValue() > 0)
       } else {
@@ -759,10 +763,10 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     store.putSingle("a1", a1, StorageLevel.MEMORY_ONLY)
 
     assert(store.getSingleAndReleaseLock("a1").isDefined, "a1 was not in store")
-    assert(master.getLocations("a1").size > 0, "master was not told about a1")
+    assert(master.getLocations("a1").nonEmpty, "master was not told about a1")
 
     master.removeExecutor(store.blockManagerId.executorId)
-    assert(master.getLocations("a1").size == 0, "a1 was not removed from master")
+    assert(master.getLocations("a1").isEmpty, "a1 was not removed from master")
 
     val reregister = !master.driverHeartbeatEndPoint.askSync[Boolean](
       BlockManagerHeartbeat(store.blockManagerId))
@@ -791,16 +795,16 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     )
 
     store.putSingle("a1", a1, StorageLevel.MEMORY_ONLY)
-    assert(master.getLocations("a1").size > 0, "master was not told about a1")
+    assert(master.getLocations("a1").nonEmpty, "master was not told about a1")
 
     master.removeExecutor(store.blockManagerId.executorId)
-    assert(master.getLocations("a1").size == 0, "a1 was not removed from master")
+    assert(master.getLocations("a1").isEmpty, "a1 was not removed from master")
 
     store.putSingle("a2", a2, StorageLevel.MEMORY_ONLY)
     store.waitForAsyncReregister()
 
-    assert(master.getLocations("a1").size > 0, "a1 was not reregistered with master")
-    assert(master.getLocations("a2").size > 0, "master was not told about a2")
+    assert(master.getLocations("a1").nonEmpty, "a1 was not reregistered with master")
+    assert(master.getLocations("a2").nonEmpty, "master was not told about a2")
   }
 
   test("reregistration doesn't dead lock") {
@@ -1781,9 +1785,13 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     // Because the BlockManager's metadata claims that the block exists (i.e. that it's present
     // in at least one store), the read attempts to read it and fails when the on-disk file is
     // missing.
-    intercept[SparkException] {
-      readMethod(store)
-    }
+    checkError(
+      exception = intercept[SparkException] {
+        readMethod(store)
+      },
+      condition = "LOCAL_BLOCK_DATA_NOT_FOUND",
+      sqlState = Some("58030"),
+      parameters = Map("blockId" -> "test_blockId"))
     // Subsequent read attempts will succeed; the block isn't present but we return an expected
     // "block not found" response rather than a fatal error:
     assert(readMethod(store).isEmpty)
@@ -2065,7 +2073,16 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     val exception = intercept[SparkException] {
       bm.putBlockDataAsStream(shuffleBlockId, StorageLevel.DISK_ONLY, ClassTag(message.getClass))
     }
-    assert(exception.getMessage.contains("unsupported shuffle resolver"))
+    checkError(
+      exception = exception,
+      condition = "SHUFFLE_BLOCK_MIGRATION_NOT_SUPPORTED",
+      sqlState = Some("0A000"),
+      parameters = Map(
+        "blockId" -> shuffleBlockId.toString,
+        "resolverClass" -> badShuffleResolver.getClass.getName))
+    // The `ClassCastException` is kept as the cause. The `try` only covers building the callback,
+    // so this pins the cast failure itself rather than anything the resolver does while writing.
+    assert(exception.getCause.isInstanceOf[ClassCastException])
   }
 
   test("SPARK-54796: putBlockDataAsStream throws ShuffleManagerNotInitializedException " +
@@ -2350,6 +2367,119 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
       removedFromMemory = false, removedFromDisk = true)
   }
 
+  /** A disk-backed store whose disk reads of a MEMORY_AND_DISK block fail with `readFailure`. */
+  private def putBlockWithFailingDiskRead(
+      blockId: BlockId,
+      readFailure: () => Throwable): BlockManager = {
+    conf.set(TEST_MEMORY, 1200L)
+    val serializerManager = new SerializerManager(
+      createKryoSerializerWithDiskCorruptedInputStream(readFailure), conf)
+    val transfer = new NettyBlockTransferService(
+      conf, securityMgr, serializerManager, "localhost", "localhost", 0, 1)
+    val memoryManager = UnifiedMemoryManager(conf, numCores = 1)
+    val store = new BlockManager(SparkContext.DRIVER_IDENTIFIER, rpcEnv, master,
+      serializerManager, conf, memoryManager, mapOutputTracker,
+      shuffleManager, transfer, securityMgr, None)
+    allStores += store
+    store.initialize("app-id")
+    // An object array, so the block uses the test serializer (primitive arrays get the
+    // SerializerManager's own Kryo). Too large for the 1200-byte memory store: disk only.
+    case class Record(id: Long, name: String)
+    store.putSingle(blockId, new Array[Record](300), StorageLevel.MEMORY_AND_DISK)
+    assert(store.diskStore.contains(blockId) && !store.memoryStore.contains(blockId))
+    store
+  }
+
+  test("SPARK-62400: a disk read interrupted by ClosedByInterruptException keeps the block") {
+    val blockId = RDDBlockId(0, 0)
+    val store = putBlockWithFailingDiskRead(blockId, () => new ClosedByInterruptException())
+    val e = intercept[KryoException] {
+      store.get(blockId)
+    }
+    assert(e.getCause.isInstanceOf[ClosedByInterruptException])
+    assert(store.diskStore.contains(blockId), "an interrupted read must not delete the block")
+    assert(store.getStatus(blockId).exists(_.isCached))
+  }
+
+  test("SPARK-62400: an IO error while the task is interrupted keeps the block") {
+    val blockId = RDDBlockId(0, 1)
+    val store = putBlockWithFailingDiskRead(blockId, () => new IOException("Stream closed"))
+    val context = TaskContext.empty()
+    store.registerTask(context.taskAttemptId)
+    context.markInterrupted("killed by test")
+    TaskContext.setTaskContext(context)
+    try {
+      intercept[KryoException] {
+        store.get(blockId)
+      }
+    } finally {
+      TaskContext.unset()
+    }
+    assert(store.diskStore.contains(blockId), "a read failing during a task kill must keep it")
+    assert(store.getStatus(blockId).exists(_.isCached))
+  }
+
+  test("SPARK-62400: an IO error while the reading thread is interrupted keeps the block") {
+    val blockId = RDDBlockId(0, 4)
+    val store = putBlockWithFailingDiskRead(blockId, () => new IOException("Stream closed"))
+    Thread.currentThread().interrupt()
+    try {
+      intercept[KryoException] {
+        store.get(blockId)
+      }
+    } finally {
+      Thread.interrupted() // clear the flag so it does not leak into later tests
+    }
+    assert(store.diskStore.contains(blockId), "a read failing on an interrupted thread keeps it")
+    assert(store.getStatus(blockId).exists(_.isCached))
+  }
+
+  test("SPARK-62400: isInterruptRelated classifies interrupt causes") {
+    val store = makeBlockManager(2000)
+    def nest(e: Throwable, depth: Int): Throwable =
+      (1 to depth).foldLeft(e)((cause, i) => new IOException(s"wrapper $i", cause))
+    assert(store.isInterruptRelated(new InterruptedIOException(), None))
+    assert(store.isInterruptRelated(new KryoException(new InterruptedIOException()), None))
+    Thread.currentThread().interrupt()
+    try {
+      assert(store.isInterruptRelated(new IOException("Stream closed"), None))
+    } finally {
+      Thread.interrupted() // clear the flag so it does not leak into later checks or tests
+    }
+    assert(store.isInterruptRelated(new IOException(new InterruptedException()), None))
+    assert(store.isInterruptRelated(nest(new ClosedByInterruptException(), 3), None))
+    assert(!store.isInterruptRelated(new IOException("Input/output error"), None))
+    assert(!store.isInterruptRelated(new IOException("bad", new IOException("worse")), None))
+    // A cyclic cause chain without an interrupt terminates.
+    val cycA = new IOException("a")
+    val cycB = new IOException("b", cycA)
+    cycA.initCause(cycB)
+    assert(!store.isInterruptRelated(cycA, None))
+    val context = TaskContext.empty()
+    assert(!store.isInterruptRelated(new IOException("Stream closed"), Some(context)))
+    context.markInterrupted("killed by test")
+    assert(store.isInterruptRelated(new IOException("Stream closed"), Some(context)))
+  }
+
+  test("SPARK-62400: an IO error in a live task that is not interrupted still removes the block") {
+    val blockId = RDDBlockId(0, 3)
+    val store = putBlockWithFailingDiskRead(blockId, () => new IOException("Input/output error"))
+    val context = TaskContext.empty()
+    store.registerTask(context.taskAttemptId)
+    TaskContext.setTaskContext(context)
+    try {
+      val e = intercept[KryoException] {
+        store.get(blockId)
+      }
+      assert(e.getMessage === "java.io.IOException: Input/output error")
+    } finally {
+      TaskContext.unset()
+    }
+    assert(!store.diskStore.contains(blockId))
+    assertUpdateBlockInfoReportedForRemovingBlock(store, blockId,
+      removedFromMemory = false, removedFromDisk = true)
+  }
+
   test("check KryoException when saving blocks into memory and 'Input/output error' is occurred") {
     val kryoSerializerWithDiskCorruptedInputStream
       = createKryoSerializerWithDiskCorruptedInputStream()
@@ -2401,10 +2531,18 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
       conf.set(SHUFFLE_SERVICE_PORT.key, shufflePort.toString)
       conf.set(SHUFFLE_REGISTRATION_TIMEOUT.key, "40")
       conf.set(SHUFFLE_REGISTRATION_MAX_ATTEMPTS.key, "1")
-      val e = intercept[SparkException] {
-        makeBlockManager(8000, "timeoutExec")
-      }.getMessage
-      assert(e.contains("TimeoutException"))
+      // `matchPVals` because the parameter is the text of the `RuntimeException` that
+      // `TransportClient.sendRpcSync` wraps Guava's `TimeoutException` in (`cause.toString`).
+      // Only the class-name prefix of that text is stable; the rest is a Guava internal that
+      // varies run to run (e.g. the future's identity hash and a scheduling-delay clause).
+      checkError(
+        exception = intercept[SparkException] {
+          makeBlockManager(8000, "timeoutExec")
+        },
+        condition = "UNABLE_TO_REGISTER_WITH_EXTERNAL_SHUFFLE_SERVICE",
+        sqlState = Some("58030"),
+        parameters = Map("message" -> "(?s)java\\.util\\.concurrent\\.TimeoutException: .*"),
+        matchPVals = true)
       verify(master, times(0))
         .registerBlockManager(mc.any(), mc.any(), mc.any(), mc.any(), mc.any(), mc.any())
       server.close()
@@ -3088,9 +3226,11 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(store.blockInfoManager.sessionBlockIds(sessionId).isEmpty)
   }
 
-  private def createKryoSerializerWithDiskCorruptedInputStream(): KryoSerializer = {
+  private def createKryoSerializerWithDiskCorruptedInputStream(
+      readFailure: () => Throwable = () => new IOException("Input/output error")
+      ): KryoSerializer = {
     class TestDiskCorruptedInputStream extends InputStream {
-      override def read(): Int = throw new IOException("Input/output error")
+      override def read(): Int = throw readFailure()
     }
 
     class TestKryoDeserializationStream(serInstance: KryoSerializerInstance,

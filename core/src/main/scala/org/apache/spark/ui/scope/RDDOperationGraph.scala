@@ -237,7 +237,8 @@ private[spark] object RDDOperationGraph extends Logging {
     val dotFile = new StringBuilder
     dotFile.append("digraph G {\n")
     val indent = "  "
-    val graphId = s"graph_${graph.rootCluster.id.replaceAll(STAGE_CLUSTER_PREFIX, "")}"
+    val graphId =
+      s"graph_${sanitizeClusterId(graph.rootCluster.id.replaceAll(STAGE_CLUSTER_PREFIX, ""))}"
     dotFile.append(indent).append(s"""id="$graphId";\n""")
     makeDotSubgraph(dotFile, graph.rootCluster, indent = indent)
     graph.edges.foreach { edge => dotFile.append(s"""  ${edge.fromId}->${edge.toId};\n""") }
@@ -265,9 +266,13 @@ private[spark] object RDDOperationGraph extends Logging {
       case DeterministicLevel.UNORDERED => " [Unordered]"
       case _ => ""
     }
+    // This label is declared with labelType="html" below and rendered as HTML in the
+    // browser, so the name and callsite must be HTML-escaped; escapeJava does NOT escape
+    // HTML metacharacters. Only the <br> separator is intentional markup.
+    val escapedName = Utility.escape(node.name)
     val escapedCallsite = Utility.escape(node.callsite)
     val label = StringEscapeUtils.escapeJava(
-      s"${node.name} [${node.id}]$isCached$isBarrier$outputDeterministicLevel" +
+      s"$escapedName [${node.id}]$isCached$isBarrier$outputDeterministicLevel" +
         s"<br>$escapedCallsite")
     s"""${node.id} [id="node_${node.id}" labelType="html" label="$label"]"""
   }
@@ -282,8 +287,8 @@ private[spark] object RDDOperationGraph extends Logging {
       cluster: RDDOperationCluster,
       indent: String,
       prefix: String = "graph_"): Unit = {
-    val clusterId = s"$prefix${cluster.id}"
-    subgraph.append(indent).append(s"subgraph $clusterId {\n")
+    val clusterId = s"$prefix${sanitizeClusterId(cluster.id)}"
+    subgraph.append(indent).append(s"""subgraph "$clusterId" {\n""")
       .append(indent).append(s"""  id="$clusterId";\n""")
       .append(indent).append(s"""  isCluster="true";\n""")
       .append(indent).append(s"""  label="${StringEscapeUtils.escapeJava(cluster.name)}";\n""")
@@ -295,4 +300,13 @@ private[spark] object RDDOperationGraph extends Logging {
     }
     subgraph.append(indent).append("}\n")
   }
+
+  /**
+   * Replace every character outside `[A-Za-z0-9_-]` in a cluster id with `_`. Ids can come from
+   * the `spark.rdd.scope` local property and may hold any characters, but `spark-dag-viz.js`
+   * uses them in `"#" + id` selectors, which need a valid CSS id. Ordinary ids (`stage_0`,
+   * `3_1700000000000`) are unchanged.
+   */
+  private[ui] def sanitizeClusterId(id: String): String =
+    String.valueOf(id).replaceAll("[^A-Za-z0-9_-]", "_")
 }

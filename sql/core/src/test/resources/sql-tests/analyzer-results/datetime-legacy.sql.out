@@ -736,7 +736,7 @@ Project [to_date(26/October/2015, Some(dd/MMMMM/yyyy), Some(America/Los_Angeles)
 -- !query
 select from_json('{"d":"26/October/2015"}', 'd Date', map('dateFormat', 'dd/MMMMM/yyyy'))
 -- !query analysis
-Project [from_json(StructField(d,DateType,true), (dateFormat,dd/MMMMM/yyyy), {"d":"26/October/2015"}, Some(America/Los_Angeles), false) AS from_json({"d":"26/October/2015"})#x]
+Project [from_json(StructField(d,DateType,true), (dateFormat,dd/MMMMM/yyyy), {"d":"26/October/2015"}, Some(America/Los_Angeles), false, false) AS from_json({"d":"26/October/2015"})#x]
 +- OneRowRelation
 
 
@@ -956,6 +956,55 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
+select datediff(date_from_unix_date(2147483647), date_from_unix_date(0))
+-- !query analysis
+Project [datediff(date_from_unix_date(2147483647), date_from_unix_date(0)) AS datediff(date_from_unix_date(2147483647), date_from_unix_date(0))#x]
++- OneRowRelation
+
+
+-- !query
+select datediff(date_from_unix_date(2147483647), date_from_unix_date(-1))
+-- !query analysis
+Project [datediff(date_from_unix_date(2147483647), date_from_unix_date(-1)) AS datediff(date_from_unix_date(2147483647), date_from_unix_date(-1))#x]
++- OneRowRelation
+
+
+-- !query
+select date_diff(date_from_unix_date(-2), date_from_unix_date(2147483647))
+-- !query analysis
+Project [date_diff(date_from_unix_date(-2), date_from_unix_date(2147483647)) AS date_diff(date_from_unix_date(-2), date_from_unix_date(2147483647))#x]
++- OneRowRelation
+
+
+-- !query
+select datediff(date_from_unix_date(-2147483648), date_from_unix_date(1))
+-- !query analysis
+Project [datediff(date_from_unix_date(-2147483648), date_from_unix_date(1)) AS datediff(date_from_unix_date(-2147483648), date_from_unix_date(1))#x]
++- OneRowRelation
+
+
+-- !query
+select date_from_unix_date(2147483647) - date_from_unix_date(-1)
+-- !query analysis
+Project [(date_from_unix_date(2147483647) - date_from_unix_date(-1)) AS (date_from_unix_date(2147483647) - date_from_unix_date(-1))#x]
++- OneRowRelation
+
+
+-- !query
+select date_from_unix_date(-2147483648) - date_from_unix_date(0)
+-- !query analysis
+Project [(date_from_unix_date(-2147483648) - date_from_unix_date(0)) AS (date_from_unix_date(-2147483648) - date_from_unix_date(0))#x]
++- OneRowRelation
+
+
+-- !query
+select try_subtract(date_from_unix_date(2147483647), date_from_unix_date(-1))
+-- !query analysis
+Project [try_subtract(date_from_unix_date(2147483647), date_from_unix_date(-1)) AS try_subtract(date_from_unix_date(2147483647), date_from_unix_date(-1))#x]
++- OneRowRelation
+
+
+-- !query
 select timestamp '2019-01-01\t'
 -- !query analysis
 [Analyzer test output redacted due to nondeterminism]
@@ -1110,6 +1159,20 @@ Project [make_timestamp(1, 1, 1, 1, 1, cast(99.999999 as decimal(16,6)), None, S
 SELECT make_timestamp(1, 1, 1, 1, 1, 999.999999)
 -- !query analysis
 Project [make_timestamp(1, 1, 1, 1, 1, cast(999.999999 as decimal(16,6)), None, Some(America/Los_Angeles), true, TimestampType) AS make_timestamp(1, 1, 1, 1, 1, 999.999999)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT make_timestamp(1, 1, 1, 1, 1, 4324.967296)
+-- !query analysis
+Project [make_timestamp(1, 1, 1, 1, 1, cast(4324.967296 as decimal(16,6)), None, Some(America/Los_Angeles), true, TimestampType) AS make_timestamp(1, 1, 1, 1, 1, 4324.967296)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_make_timestamp(1, 1, 1, 1, 1, 4324.967296)
+-- !query analysis
+Project [try_make_timestamp(1, 1, 1, 1, 1, 4324.967296) AS try_make_timestamp(1, 1, 1, 1, 1, 4324.967296)#x]
 +- OneRowRelation
 
 
@@ -1970,7 +2033,7 @@ Project [unix_timestamp(22 05 2020 Friday, dd MM yyyy EEEEE, Some(America/Los_An
 -- !query
 select from_json('{"t":"26/October/2015"}', 't Timestamp', map('timestampFormat', 'dd/MMMMM/yyyy'))
 -- !query analysis
-Project [from_json(StructField(t,TimestampType,true), (timestampFormat,dd/MMMMM/yyyy), {"t":"26/October/2015"}, Some(America/Los_Angeles), false) AS from_json({"t":"26/October/2015"})#x]
+Project [from_json(StructField(t,TimestampType,true), (timestampFormat,dd/MMMMM/yyyy), {"t":"26/October/2015"}, Some(America/Los_Angeles), false, false) AS from_json({"t":"26/October/2015"})#x]
 +- OneRowRelation
 
 
@@ -2115,6 +2178,12 @@ org.apache.spark.sql.catalyst.parser.ParseException
     "fragment" : "timestampdiff('YEAR', date'2022-02-15', date'2023-02-15')"
   } ]
 }
+
+
+-- !query
+select timestampdiff(NANOSECOND, timestamp'2022-02-14 01:02:03', timestamp'2022-02-14 01:02:04')
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
 
 
 -- !query

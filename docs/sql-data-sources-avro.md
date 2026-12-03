@@ -72,15 +72,6 @@ usersDF.select("name", "favorite_color").write().format("avro").save("namesAndFa
 {% endhighlight %}
 </div>
 
-<div data-lang="r" markdown="1">
-{% highlight r %}
-
-df <- read.df("examples/src/main/resources/users.avro", "avro")
-write.df(select(df, "name", "favorite_color"), "namesAndFavColors.avro", "avro")
-
-{% endhighlight %}
-</div>
-
 </div>
 
 ## to_avro() and from_avro()
@@ -192,39 +183,6 @@ StreamingQuery query = output
 {% endhighlight %}
 </div>
 
-<div data-lang="r" markdown="1">
-{% highlight r %}
-
-# `from_avro` requires Avro schema in JSON string format.
-jsonFormatSchema <- paste0(readLines("examples/src/main/resources/user.avsc"), collapse=" ")
-
-df <- read.stream(
-  "kafka",
-  kafka.bootstrap.servers = "host1:port1,host2:port2",
-  subscribe = "topic1"
-)
-
-# 1. Decode the Avro data into a struct;
-# 2. Filter by column `favorite_color`;
-# 3. Encode the column `name` in Avro format.
-
-output <- select(
-  filter(
-    select(df, alias(from_avro("value", jsonFormatSchema), "user")),
-    column("user.favorite_color") == "red"
-  ),
-  alias(to_avro("user.name"), "value")
-)
-
-write.stream(
-  output,
-  "kafka",
-  kafka.bootstrap.servers = "host1:port1,host2:port2",
-  topic = "topic2"
-)
-{% endhighlight %}
-</div>
-
 <div data-lang="sql" markdown="1">
 {% highlight sql %}
 CREATE TABLE t AS
@@ -299,7 +257,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>compression</code></td>
     <td>snappy</td>
-    <td>The <code>compression</code> option allows to specify a compression codec used in write.<br>
+    <td>The <code>compression</code> option allows you to specify a compression codec used in write.<br>
   Currently supported codecs are <code>uncompressed</code>, <code>snappy</code>, <code>deflate</code>, <code>bzip2</code>, <code>xz</code> and <code>zstandard</code>.<br> If the option is not set, the configuration <code>spark.sql.avro.compression.codec</code> config is taken into account.</td>
     <td>write</td>
     <td>2.4.0</td>
@@ -307,7 +265,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>mode</code></td>
     <td>FAILFAST</td>
-    <td>The <code>mode</code> option allows to specify parse mode for function <code>from_avro</code>.<br>
+    <td>The <code>mode</code> option allows you to specify parse mode for function <code>from_avro</code>.<br>
       Currently supported modes are:
       <ul>
         <li><code>FAILFAST</code>: Throws an exception on processing corrupted record.</li>
@@ -321,7 +279,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>datetimeRebaseMode</code></td>
     <td>(value of <code>spark.sql.avro.datetimeRebaseModeInRead</code> configuration)</td>
-    <td>The <code>datetimeRebaseMode</code> option allows to specify the rebasing mode for the values of the <code>date</code>, <code>timestamp-micros</code>, <code>timestamp-millis</code> logical types from the Julian to Proleptic Gregorian calendar.<br>
+    <td>The <code>datetimeRebaseMode</code> option allows you to specify the rebasing mode for the values of the <code>date</code>, <code>timestamp-micros</code>, <code>timestamp-millis</code> logical types from the Julian to Proleptic Gregorian calendar.<br>
       Currently supported modes are:
       <ul>
         <li><code>EXCEPTION</code>: fails in reads of ancient dates/timestamps that are ambiguous between the two calendars.</li>
@@ -349,7 +307,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>stableIdentifierPrefixForUnionType</code></td>
     <td>member_</td>
-    <td>When `enableStableIdentifiersForUnionType` is enabled, the option allows to configure the prefix for fields of Avro Union type.</td>
+    <td>When `enableStableIdentifiersForUnionType` is enabled, the option allows you to configure the prefix for fields of Avro Union type.</td>
     <td>read</td>
     <td>4.0.0</td>
   </tr>
