@@ -5087,15 +5087,22 @@ object SQLConf {
         s"Complements the entry-count threshold ${OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key}: " +
         "the operator falls back to the same sort-based aggregation when the entry-count " +
         "threshold is reached or, once the map holds at least two groups, when its accounted " +
-        "size reaches this threshold. The accounted size is a lower bound, counted as rows are " +
+        "size reaches this threshold. The threshold applies to the map's total accounted size, " +
+        "however it splits between groups, so a task whose map one group dominates still falls " +
+        "back on the first row of a second group, although sorting then frees little memory. " +
+        "The accounted size is a lower bound, counted as rows are " +
         "aggregated: the grouping keys plus the values kept by collect_list and collect_set " +
         "buffers (in any aggregation mode) and the buffers' slots. Other aggregates' buffers " +
         "count 0, so an operator without collect_list or collect_set keeps only the entry-count " +
         "threshold. Values of every type count, apart from these, which count 0: booleans, " +
         "bytes and other boxed integral values (short, int, long and the types stored as them) " +
         "in the range the JVM caches and shares (-128 to 127, which -XX:AutoBoxCacheMax can " +
-        "raise for ints), nulls, values nested more than 16 levels deep, and the unused " +
-        "capacity of the buffers. In Partial or Complete mode, the binary, " +
+        "raise for ints), nulls, structs, arrays and maps built by expressions that are nested " +
+        "16 or more levels deep, with everything they hold (a map takes two levels, and " +
+        "collect_set's wrapper of a collated value one), and the unused capacity of the " +
+        "buffers; a struct, array or map in the unsafe row format, such as one read from an " +
+        "input column or merged from a partial buffer, counts in full at any depth. In Partial " +
+        "or Complete mode, the binary, " +
         "numeric, decimal, date, timestamp, time, interval, variant and nanosecond timestamp " +
         "values that collect_list or collect_set keeps also count 0 unless every part of the " +
         "input expression that can produce them reads them from the input, which makes them new " +
@@ -5105,7 +5112,8 @@ object SQLConf {
         "arithmetic or any other function), which can return one object for many rows or array " +
         "slots, they count 0. A value the accounting fails to size counts 0, as does every " +
         "later value of its aggregate in the task; the query is unaffected. Strings, " +
-        "geometry and geography values, the binary, double and float values that collect_set " +
+        "geometry and geography values (other than those such deeply nested structs, arrays " +
+        "and maps hold), the binary, double and float values that collect_set " +
         "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +
         "or PartialMerge mode, the values merged from partial buffers always count. The " +
         "accounted size uses no clock and no sampling: it follows the rows in the order the " +

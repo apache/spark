@@ -36,6 +36,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.{toSQLId, toSQLType}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.types.{ByteArray, UTF8String}
 import org.apache.spark.util.BoundedPriorityQueue
 
@@ -327,11 +328,18 @@ case class CollectSet(
 
   // Projects a value to its collation- and float-normalized dedup key bytes. injectCollationKey
   // handles collated strings nested at any depth; NormalizeFloatingNumbers folds them in too.
+  // Each key gets an array of its own: the projection reuses its buffer, which getBytes returns
+  // as it is when the key fills it, and a later key would then overwrite a stored wrapper's key.
   @transient private lazy val collationKeyBytes: Any => Array[Byte] = {
     val ref = BoundReference(0, child.dataType, nullable = true)
     val proj = UnsafeProjection.create(
       Seq(CollationKey.injectCollationKey(NormalizeFloatingNumbers.normalize(ref))))
-    (value: Any) => proj(InternalRow(value)).getBytes
+    (value: Any) => {
+      val row = proj(InternalRow(value))
+      val key = new Array[Byte](row.getSizeInBytes)
+      row.writeToMemory(key, Platform.BYTE_ARRAY_OFFSET)
+      key
+    }
   }
 
   @transient private lazy val complexNormalizer: Any => Any = {

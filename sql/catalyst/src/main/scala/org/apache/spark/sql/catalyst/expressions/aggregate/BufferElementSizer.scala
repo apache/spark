@@ -46,8 +46,10 @@ import org.apache.spark.util.{SizeEstimator, Utils}
  *  - A copied GenericInternalRow, GenericArrayData or ArrayBasedMapData (a struct, array or map
  *    built by an expression) counts its object, its value array and the values it owns.
  *  - Count 0: boxed values the JVM caches (small integers, up to the Integer cache's top for ints,
- *    and booleans), values of classes not listed
- *    in `shellBytes`, and values nested more than `MaxDepth` levels deep. With
+ *    and booleans), values of classes not listed in `shellBytes`, and generic rows, arrays and
+ *    maps nested `MaxDepth` or more levels deep, with everything they hold: an ArrayBasedMapData
+ *    takes two levels (itself, then its key and value arrays) and a CollationKeyedElement one. A
+ *    value in the unsafe format counts its whole backing array at any depth. With
  *    `sharedUpdateValues`, values added by `update` also count 0 for the objects the aggregate
  *    doesn't copy (boxed numbers, decimals, binary, variants, intervals, nanosecond timestamps),
  *    at any depth: other rows may reference the same objects (see [[BufferValueSharing]]).

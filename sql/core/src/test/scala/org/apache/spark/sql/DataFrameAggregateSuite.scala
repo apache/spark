@@ -6043,6 +6043,49 @@ class DataFrameAggregateSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62487: the size fallback needs input left after the row that reaches it") {
+    // As above, but group 1 has only the last row: the map holds two groups past 64 KB only once
+    // no input is left, when falling back would sort the whole map and free nothing.
+    withSizeFallbackConf {
+      withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "64k") {
+        val df = spark.range(0, 2001, 1, 1)
+          .select(when($"id" < 2000, lit(0L)).otherwise(lit(1L)).as("key"),
+            concat(lit("v" * 50), $"id".cast("string")).as("value"))
+          .groupBy($"key")
+          .agg(size(collect_list($"value")).as("n"))
+        checkAnswer(df, Seq(Row(0L, 2000), Row(1L, 1)))
+        val aggs = objectHashAggs(df)
+        assert(sizeFallbacks(aggs) == 0)
+        assert(aggs.map(_.metrics("numTasksFallBacked").value).sum == 0)
+        assert(peakAccountedSize(aggs) > 2000L * 55)
+      }
+    }
+  }
+
+  test("SPARK-62487: collect_set of collated strings gives the same rows with the size " +
+      "threshold set") {
+    // 3 partitions of 100 values, each in lower and upper case: the Final aggregate merges three
+    // partial buffers of 28-30 byte strings, whose collation keys fill the key projection's
+    // buffer, and the values that differ only in case collapse under UTF8_LCASE.
+    withSizeFallbackConf {
+      def aggDf: DataFrame = spark.range(0, 600, 1, 3)
+        .select(concat(lit("p"), ($"id" / 2).cast("long").cast("string"), lit("-"),
+          repeat(lit("x"), 25)).as("base"), ($"id" % 2 === 0).as("lower"))
+        .select(lit(0L).as("key"),
+          collate(when($"lower", $"base").otherwise(upper($"base")), "UTF8_LCASE").as("value"))
+        .groupBy($"key")
+        .agg(size(collect_set($"value")).as("n"))
+      for (threshold <- Seq("-1", "1g")) {
+        withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> threshold) {
+          val df = aggDf
+          checkAnswer(df, Row(0L, 300))
+          assert(objectHashAggs(df).flatMap(_.aggregateExpressions.map(_.mode)).toSet ==
+            Set(Partial, Final))
+        }
+      }
+    }
+  }
+
   test("SPARK-62487: the size threshold needs grouping keys and an accounted aggregate") {
     withSizeFallbackConf {
       withSQLConf(SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD.key -> "1") {

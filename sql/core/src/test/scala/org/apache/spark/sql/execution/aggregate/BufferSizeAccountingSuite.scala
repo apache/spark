@@ -365,6 +365,28 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62487: collated values whose keys fill the key projection's buffer") {
+    // The collation key of a 25-32 byte string fills the key projection's initial buffer exactly,
+    // so each key must still get an array of its own: the accounted merge (`add`) hashes a
+    // partial's wrappers again, and the sizer counts each wrapper's key.
+    def s30(p: Int, i: Int): Any = UTF8String.fromString(f"p$p%03d-i$i%03d-" + "x" * 20)
+    val partials = (0 until 3).map(p => (0 until 100).map(i => s30(p, i)))
+    for (accounting <- Seq(false, true)) {
+      val set = collectSet(StringType("UTF8_LCASE"))
+      if (accounting) set.startBufferAccounting(new AccountedSize)
+      val numValues = mergePartials(set, set.createAggregationBuffer(), partials).size
+      set.stopBufferAccounting()
+      assert(numValues == 300, s"accounting $accounting")
+    }
+    check("collated 30-byte strings, copied", collectSet(StringType("UTF8_LCASE")), stringFloor) {
+      update(_, _, (0 until 3000).map(i => UTF8String.fromString(f"$i%06d-" + "y" * 23)))
+    }
+    check("collated 30-byte strings, 3 partials x 100", collectSet(StringType("UTF8_LCASE")),
+        stringFloor) {
+      mergePartials(_, _, partials)
+    }
+  }
+
   test("SPARK-62487: accounting of array and map values, copied and merged") {
     val arrayType = ArrayType(StringType)
     val mapType = MapType(StringType, LongType)

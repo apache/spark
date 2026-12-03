@@ -36,11 +36,19 @@ private[sql] final class AccountedSize {
  * ObjectHashAggregateExec adds them to the size of its hash map, to fall back to sort-based
  * aggregation on that size (`SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD`).
  *
- * Accounting is off by default, and then costs a null check or two per update or merge. Only the
- * ObjectAggregationIterator starts it, on its own instances (each iterator gets fresh copies of
- * the aggregate functions), for its hash phase, and stops it when the hash phase ends or falls
- * back, so the sort-based phase, other operators and other aggregates never pay for it. The count
- * only grows: it is valid while no buffer is released, which holds during the hash phase.
+ * Accounting is off by default. Its cost then is a null check or two per update or merge, and a
+ * null check per input row and per new group in ObjectAggregationIterator's hash phase; and
+ * ObjectHashAggregateExec registers its two size-fallback metrics, which then read 0, as its
+ * spill size and sort fallback metrics do for most tasks. The hooks stay in place rather than
+ * being installed only when the threshold is set, which would take other collect_list and
+ * collect_set expressions chosen at planning, to save these checks; and the metrics stay
+ * registered so that every ObjectHashAggregateExec shows the same ones.
+ *
+ * Only the ObjectAggregationIterator starts accounting, on its own instances (each iterator gets
+ * fresh copies of the aggregate functions), for its hash phase, and stops it when the hash phase
+ * ends or falls back, so the sort-based phase, other operators and other aggregates never pay for
+ * it. The count only grows: it is valid while no buffer is released, which holds during the hash
+ * phase.
  *
  * Accounting never fails a query: a value it fails to size counts 0, as does every later value of
  * the instance (see [[BufferElementSizer]]).

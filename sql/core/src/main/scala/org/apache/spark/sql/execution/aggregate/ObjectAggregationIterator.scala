@@ -166,10 +166,10 @@ class ObjectAggregationIterator(
    * no sampling: it follows the rows in the order the task reads them, the running JVM's object
    * layout and, for a Final or PartialMerge collect_set, the order its partial buffers arrive in.
    */
-  private def startSizeAccounting(): Unit = {
+  private def startSizeAccounting(): Unit = if (fallbackSizeThreshold > 0) {
     val accounted: Array[BufferSizeAccountedAggregate] =
       aggregateFunctions.collect { case a: BufferSizeAccountedAggregate => a }
-    if (accounted.nonEmpty && fallbackSizeThreshold > 0 && BufferElementSizer.loadJvmLayout()) {
+    if (accounted.nonEmpty && BufferElementSizer.loadJvmLayout()) {
       accountedSize = new AccountedSize
       accountedAggregates = accounted
       accounted.foreach(_.startBufferAccounting(accountedSize))
@@ -180,6 +180,10 @@ class ObjectAggregationIterator(
     accountedSize.bytes += BufferElementSizer.copiedUnsafeRowBytes(groupingKey)
   }
 
+  // TODO(SPARK-62616): count accounted bytes per group and skip the size fallback while the groups
+  // other than the largest stay well below the threshold, so that a task one group dominates stays
+  // in hash mode: the threshold applies to the map's total, so such a task falls back on the first
+  // row of a second group, although sorting then frees little memory.
   private def sizeThresholdReached(numEntries: Int): Boolean =
     accountedSize.bytes >= fallbackSizeThreshold && numEntries > 1 && inputRows.hasNext
 
