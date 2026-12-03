@@ -41,17 +41,26 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import time
 import traceback
 from typing import Iterator, List, Optional, Union
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 # Shared with dev/pr_merge_status.py so the two committer tools agree on where a PR landed.
 # Importable because Python puts this script's own directory first on sys.path.
+from spark_merge_footer import (
+    backport_pr,
+    backport_pr_trailer,
+    has_merge_footer,
+    merge_footer_pr,
+    merge_footer_trailer,
+)
 from spark_merge_footer import branches_with_merge_footer as _branches_with_merge_footer
-from spark_merge_footer import has_merge_footer
 
 try:
     import jira.client
@@ -66,6 +75,18 @@ SPARK_HOME = os.environ.get("SPARK_HOME", os.getcwd())
 PR_REMOTE_NAME = os.environ.get("PR_REMOTE_NAME", "apache-github")
 # Remote name which points to Apache git
 PUSH_REMOTE_NAME = os.environ.get("PUSH_REMOTE_NAME", "apache")
+# Remote name which points to your GitHub fork, used by the backport-PR path so a cherry-pick
+# can land on a fork branch and open a PR against the maintenance branch instead of pushing
+# straight to the Apache remote (lets CI run before the backport merges).
+FORK_REMOTE_NAME = os.environ.get("FORK_REMOTE_NAME", "origin")
+# GitHub owner of that fork (the `user` in git@github.com:user/spark.git). Derived from the
+# fork remote URL when unset; set it when that URL uses an SSH host alias.
+FORK_OWNER = os.environ.get("FORK_OWNER", "")
+# Set by --prompt-for-branches-during-backport (see build_arg_parser). Off by default: a finished
+# pick then only asks whether to push it to PUSH_REMOTE_NAME, and the fork is never touched.
+# On, the landing prompt also offers [p], which pushes the pick to the fork and opens a
+# backport PR, and earlier runs' open backport PRs on the fork count as pending.
+PROMPT_FOR_BRANCHES_DURING_BACKPORT = False
 # ASF JIRA username
 JIRA_USERNAME = os.environ.get("JIRA_USERNAME", "")
 # ASF JIRA password
@@ -94,14 +115,22 @@ GITHUB_OAUTH_KEY = os.environ.get("GITHUB_OAUTH_KEY")
 # validation, and the local squash-merge and cherry-picks on the throwaway PR_TOOL_* branches so
 # conflicts and the computed merge hash stay realistic -- but every outbound effect is routed
 # through a DryRun* client (see Git/GitHub/Jira below) that logs a "DRY-RUN: would ..." line
-# instead of executing it: the git push to PUSH_REMOTE_NAME, the GitHub PR close/comment, and all
-# JIRA writes (component and fixVersion updates, assignment, and resolve/reopen transitions).
+# instead of executing it: the git pushes (to PUSH_REMOTE_NAME and to the fork for a backport
+# PR), the GitHub PR close/comment/backport-PR creation, and all JIRA writes (component and
+# fixVersion updates, assignment, and resolve/reopen transitions).
 DRY_RUN_ENV = bool(os.environ.get("DRY_RUN"))
 
 
 GITHUB_BASE = "https://github.com/apache/spark/pull"
 GITHUB_COMMIT_BASE = "https://github.com/apache/spark/commit"
 GITHUB_API_BASE = "https://api.github.com/repos/apache/spark"
+# Items per page that get_json_pages asks GitHub list endpoints for: the most GitHub allows.
+# Without it, GitHub returns 30.
+GITHUB_PAGE_SIZE = 100
+# How many more times, and how many seconds apart, mergeable_warning reads an open PR while
+# GitHub is still computing whether it is mergeable.
+MERGEABLE_RETRIES = 5
+MERGEABLE_RETRY_SECONDS = 2
 JIRA_BASE = "https://issues.apache.org/jira/browse"
 JIRA_API_BASE = "https://issues.apache.org/jira"
 # Prefix added to temporary branches
@@ -111,12 +140,46 @@ BRANCH_PREFIX = "PR_TOOL"
 SKIP_VERSION_CHECK = os.environ.get("SKIP_VERSION_CHECK", "")
 # Path of this script relative to the repo root, used to fetch the canonical copy from master.
 MERGE_SCRIPT_REPO_PATH = "dev/merge_spark_pr.py"
+# Optional pre-push check offered by maybe_compile_check: a clean SBT compile of the main and
+# test sources in the backport's working tree. A smoke test, not CI: only the default modules
+# plus Hive, since the full CI profile list pulls in flaky ones. `clean` deletes every module's
+# build output, so the offer says so -- declining is a reasonable answer.
+# -Phive is not optional: with no -P at all SparkBuild falls back to the `sbt` profile, which
+# puts guava and pmml-model on every compile classpath and turns CI failures into local passes.
+COMPILE_CHECK_CMD = ["build/sbt", "-Phive", ";clean;compile;Test/compile"]
+# Set by --compile-prompt (see build_arg_parser). Off by default: maybe_compile_check then
+# returns without asking, so a backport goes straight to the push prompt.
+COMPILE_PROMPT = False
+# Precise patterns for the 4.2+ ConfigBindingPolicy API. A backport to a pre-4.2 branch
+# that adds either will not compile there (the API arrived in SPARK-55928): the
+# .withBindingPolicy(...) call and the ConfigBindingPolicy import have to be dropped. Nothing
+# else -- in particular .version(...) names the release the config shipped in, so it is only
+# wrong on the backport if the config itself is new. maybe_binding_policy_warning scans the diff
+# about to be pushed (Scala/Java only) for these as a pre-push check. The call is anchored on "."
+# so a comment that merely says "withBindingPolicy" is not flagged; ConfigBindingPolicy in a
+# comment still can be, which is fine -- the prompt is advisory and the remedy (drop the import)
+# is the same either way.
+BINDING_POLICY_PATTERNS = (
+    ("withBindingPolicy", re.compile(r"\.withBindingPolicy\s*\(")),
+    ("ConfigBindingPolicy", re.compile(r"\bConfigBindingPolicy\b")),
+)
+# git pathspecs -- not suffixes -- the binding-policy diff is restricted to; the Scala API these
+# patterns match only appears in Scala/Java. The proto enum behind it (BindingPolicy in
+# common/config/src/main/protobuf/.../config_schema.proto) is spelled differently and is not
+# covered; the optional compile check is what catches a backport that touches it. The :(top)
+# magic anchors the match at the repo root: a bare pathspec is relative to the cwd, and the
+# script's own usage line has it running from dev/, where no Scala/Java file exists -- the
+# check would scan nothing while looking like it ran.
+BINDING_POLICY_PATHSPECS = (":(top)*.scala", ":(top)*.java")
 
 # Run the push-triggered post-merge workflows at each branch's configured commit interval.
-# Other commits get GitHub's documented workflow-skip trailer after a visible warning.
+# Other commits get GitHub's documented workflow-skip trailer after a visible warning, unless
+# the PR has the do-not-skip-ci label.
 # See https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs
 POST_MERGE_CI_INTERVALS = {"master": 10, "branch-4.x": 10}
 POST_MERGE_CI_SKIP_TRAILER = "skip-checks: true"
+# A PR carrying this GitHub label is exempt from the interval and never gets the skip trailer.
+POST_MERGE_CI_FORCE_LABEL = "do-not-skip-ci"
 # Covers the trailer plus the cherry-pick attribution and committer sign-off added by -sx.
 POST_MERGE_CI_TRAILER_SEARCH_LENGTH = 256
 
@@ -538,12 +601,20 @@ def red(text):
     return "\033[91m%s\033[0m" % text
 
 
+def yellow(text):
+    return "\033[33m%s\033[0m" % text
+
+
 def bold(text):
     return "\033[1m%s\033[0m" % text
 
 
 def print_error(msg):
     print(red(msg))
+
+
+def print_warning(msg):
+    print(yellow(msg))
 
 
 def bold_input(prompt) -> str:
@@ -605,12 +676,13 @@ def get_input(prompt, options, bold=True, ignore_case=True):
                     return option
 
 
-def get_json(url):
+def open_github_url(url):
+    """Open the GitHub API `url`, with GITHUB_OAUTH_KEY if set, and exit on an HTTP error."""
     try:
         request = Request(url)
         if GITHUB_OAUTH_KEY:
             request.add_header("Authorization", "token %s" % GITHUB_OAUTH_KEY)
-        return json.load(urlopen(request))
+        return urlopen(request)
     except HTTPError as e:
         if "X-RateLimit-Remaining" in e.headers and e.headers["X-RateLimit-Remaining"] == "0":
             print_error(
@@ -629,6 +701,142 @@ def get_json(url):
         sys.exit(-1)
 
 
+def get_json(url):
+    return json.load(open_github_url(url))
+
+
+def get_json_pages(url):
+    """Return every item of the GitHub list endpoint at `url`, reading all of its pages.
+
+    `get_json` reads only the first page, and GitHub fills it with 30 items unless asked for
+    more. On a PR with a long history, that misses the `closed` event that records the merge
+    commit, so a merged PR looks unmerged (#60129, with 38 events). It also drops the commits
+    after the 30th, so their authors get no Co-authored-by, and the release branches after
+    the 30th, so they cannot be picked into. Each page asks for GITHUB_PAGE_SIZE items, and
+    reading follows the `rel="next"` URL of each page's `Link` header until a page has none,
+    as `gh api --paginate` does, so a page with fewer items does not end the read early.
+
+    >>> import io
+    >>> from unittest.mock import patch
+    >>> base = "https://api.github.com/repos/apache/spark"
+    >>> def read(path, *pages):
+    ...     # Serve `pages` in order, with Link headers like the ones GitHub sends.
+    ...     requested = []
+    ...     def links(*rels):
+    ...         return ", ".join('<%s/p?page=%d>; rel="%s"' % (base, n, rel) for rel, n in rels)
+    ...     def open_page(page_url):
+    ...         requested.append(page_url[len(base) :])
+    ...         n = len(requested)
+    ...         page = io.BytesIO(json.dumps(pages[n - 1]).encode())
+    ...         page.headers = {}
+    ...         if n < len(pages):
+    ...             page.headers["Link"] = links(("next", n + 1), ("last", len(pages)))
+    ...         elif n > 1:
+    ...             page.headers["Link"] = links(("prev", n - 1), ("first", 1))
+    ...         return page
+    ...     with patch.dict(get_json_pages.__globals__, open_github_url=open_page):
+    ...         return get_json_pages(base + path), requested
+
+    Every page is read in order, including the page after one with fewer items, and the last
+    page's links back to earlier pages are not followed:
+
+    >>> read("/issues/1/events", ["a", "b"], ["c"], ["d", "e"])
+    (['a', 'b', 'c', 'd', 'e'], ['/issues/1/events?per_page=100', '/p?page=2', '/p?page=3'])
+
+    A list that fits on one page comes without a Link header and costs one request, and a URL
+    that already has a query string gets the page size appended to it:
+
+    >>> read("/branches?protected=false", ["master", "branch-4.x"])
+    (['master', 'branch-4.x'], ['/branches?protected=false&per_page=100'])
+    """
+    separator = "&" if "?" in url else "?"
+    url = "%s%sper_page=%d" % (url, separator, GITHUB_PAGE_SIZE)
+    items = []
+    while url is not None:
+        response = open_github_url(url)
+        items.extend(json.load(response))
+        next_link = re.search(r'<([^>]*)>;\s*rel="next"', response.headers.get("Link") or "")
+        url = next_link.group(1) if next_link else None
+    return items
+
+
+def mergeable_warning(pr_num, pr):
+    """Return the warning to confirm before merging `pr` (the PR as read from GitHub), or None.
+
+    GitHub computes whether an open PR is mergeable in a background job, and reports
+    `mergeable` as null until the job is done, e.g. right after a push to the PR or to its base
+    branch. Taking that null for a conflict, this script warned that #59961 was not mergeable
+    right after a push to master, though GitHub reported it as mergeable a little later. So an
+    open PR that reads as null is read again, up to MERGEABLE_RETRIES times,
+    MERGEABLE_RETRY_SECONDS apart. GitHub does not compute it for a closed PR, which always
+    reads as null, so a closed PR is not read again, and a PR that a re-read finds closed is
+    taken as not mergeable.
+
+    >>> from unittest.mock import patch
+    >>> def warning(state, *mergeables, reread_state="open"):
+    ...     # Read the PR with the first of `mergeables`, and serve the rest to the re-reads,
+    ...     # which find the PR in `reread_state`.
+    ...     rereads = iter(mergeables[1:])
+    ...     def get_json(url):
+    ...         assert url == GITHUB_API_BASE + "/pulls/1", url
+    ...         return {"state": reread_state, "mergeable": next(rereads)}
+    ...     pr = {"state": state, "mergeable": mergeables[0]}
+    ...     with (
+    ...         patch.dict(mergeable_warning.__globals__, get_json=get_json),
+    ...         patch("time.sleep") as sleep,
+    ...     ):
+    ...         return mergeable_warning("1", pr), sleep.call_count
+
+    A PR that GitHub has checked is not read again:
+
+    >>> warning("open", True)
+    (None, 0)
+    >>> warning("open", False)
+    ('Pull request 1 is not mergeable in its current form.', 0)
+
+    An open PR that reads as null is read again until GitHub has checked it, up to five times:
+
+    >>> warning("open", None, None, True)
+    Waiting for GitHub to check whether pull request 1 is mergeable...
+    (None, 2)
+    >>> warning("open", None, False)
+    Waiting for GitHub to check whether pull request 1 is mergeable...
+    ('Pull request 1 is not mergeable in its current form.', 1)
+    >>> warning("open", *[None] * 6)
+    Waiting for GitHub to check whether pull request 1 is mergeable...
+    ('GitHub is still checking whether pull request 1 is mergeable.', 5)
+
+    A closed PR is not read again:
+
+    >>> warning("closed", None)
+    ('Pull request 1 is not mergeable in its current form.', 0)
+
+    A PR closed while it is read again, e.g. merged by another committer, is not mergeable:
+
+    >>> warning("open", None, None, reread_state="closed")
+    Waiting for GitHub to check whether pull request 1 is mergeable...
+    ('Pull request 1 is not mergeable in its current form.', 1)
+    >>> warning("open", None, True, reread_state="closed")
+    Waiting for GitHub to check whether pull request 1 is mergeable...
+    ('Pull request 1 is not mergeable in its current form.', 1)
+    """
+    mergeable = pr["mergeable"]
+    if mergeable is None and pr["state"] == "open":
+        print("Waiting for GitHub to check whether pull request %s is mergeable..." % pr_num)
+        for _ in range(MERGEABLE_RETRIES):
+            time.sleep(MERGEABLE_RETRY_SECONDS)
+            pr = get_json("%s/pulls/%s" % (GITHUB_API_BASE, pr_num))
+            # A PR closed during the wait, e.g. merged by another committer, is not mergeable.
+            mergeable = pr["mergeable"] if pr["state"] == "open" else False
+            if mergeable is not None:
+                break
+        if mergeable is None:
+            return "GitHub is still checking whether pull request %s is mergeable." % pr_num
+    if not mergeable:
+        return "Pull request %s is not mergeable in its current form." % pr_num
+    return None
+
+
 def merge_commit_candidates(pr_events):
     """Split `pr_events` into (closed_commits, referenced_commits), each oldest-first.
 
@@ -642,10 +850,31 @@ def merge_commit_candidates(pr_events):
     >>> merge_commit_candidates([{"event": "referenced", "commit_id": "c", "created_at": "t2"},
     ...                          {"event": "referenced", "commit_id": "b", "created_at": "t1"}])
     ([], ['b', 'c'])
+
+    Fork references retain the original footer but are not Apache merges:
+
+    >>> merge_commit_candidates([
+    ...     {"event": "referenced", "commit_id": "fork", "created_at": "t3",
+    ...      "commit_url": "https://api.github.com/repos/me/spark/commits/fork"},
+    ...     {"event": "referenced", "commit_id": "apache", "created_at": "t2",
+    ...      "commit_url": GITHUB_API_BASE + "/commits/apache"},
+    ...     {"event": "closed", "commit_id": "closed", "created_at": "t1"},
+    ... ])
+    (['closed'], ['apache'])
     """
 
     def commits_of(event_name):
-        matched = [e for e in pr_events if e["event"] == event_name and e["commit_id"] is not None]
+        matched = [
+            e
+            for e in pr_events
+            if e["event"] == event_name
+            and e["commit_id"] is not None
+            and (
+                event_name != "referenced"
+                or not e.get("commit_url")
+                or e["commit_url"].startswith(GITHUB_API_BASE + "/commits/")
+            )
+        ]
         return [e["commit_id"] for e in sorted(matched, key=lambda x: x["created_at"])]
 
     return commits_of("closed"), commits_of("referenced")
@@ -696,7 +925,8 @@ def committed_title(pr_num: Union[int, str], message: Optional[str]) -> Optional
 
     That is the title that was committed, and a backport run reads it for the JIRA update
     instead of the current PR title, which may have been edited since the merge. It is
-    used only when the merge footer of ``message`` closes ``pr_num``; otherwise this
+    used only when ``message`` merges ``pr_num`` (see :func:`has_merge_footer`): its footer
+    closes it, or its final ``Backport-PR`` trailer names it as a merged backport PR; otherwise this
     returns None, and the PR title is used as before, e.g. for a commit of another PR that
     :func:`find_merge_commit` takes from the PR's ``closed`` event. A commit made with the
     GitHub squash button, whose subject ends with ``(#N)``, does not get here: GitHub links
@@ -724,21 +954,17 @@ def committed_title(pr_num: Union[int, str], message: Optional[str]) -> Optional
 class GitHub:
     """GitHub REST writes used by the merge script -- the single seam for PR mutations.
 
-    Reads go through the module-level get_json(); only the two mutations (closing the PR and
-    posting a comment) live here, so DryRunGitHub can override them without touching any read
-    path. main() constructs GitHub() normally and DryRunGitHub() for a dry run.
+    Reads go through get_json() and get_json_pages(), except open_pr: a best-effort lookup for
+    create_pr that returns None on any error rather than exiting. The mutations (closing the
+    PR, posting a comment, and create_pr's open-or-update of a backport PR) live here,
+    so DryRunGitHub can override them without touching any read path. main() constructs
+    GitHub() normally and DryRunGitHub() for a dry run.
     """
 
     def close_pr(self, pr_num):
-        url = "%s/pulls/%s" % (GITHUB_API_BASE, pr_num)
-        data = json.dumps({"state": "closed"}).encode("utf-8")
-        request = Request(url, data=data, method="PATCH")
-        request.add_header("Content-Type", "application/json")
-        request.add_header("Accept", "application/vnd.github+json")
-        if GITHUB_OAUTH_KEY:
-            request.add_header("Authorization", "token %s" % GITHUB_OAUTH_KEY)
         try:
-            return json.load(urlopen(request))
+            url = "%s/pulls/%s" % (GITHUB_API_BASE, pr_num)
+            return self._api(url, "PATCH", {"state": "closed"})
         except HTTPError as e:
             print_error("Failed to close PR #%s: HTTP %s %s" % (pr_num, e.code, e.reason))
             return None
@@ -748,21 +974,138 @@ class GitHub:
         if not GITHUB_OAUTH_KEY:
             print_error("GITHUB_OAUTH_KEY is not set; skipping the comment.")
             return None
-        url = "%s/issues/%s/comments" % (GITHUB_API_BASE, pr_num)
-        data = json.dumps({"body": body}).encode("utf-8")
-        request = Request(url, data=data, method="POST")
-        request.add_header("Content-Type", "application/json")
-        request.add_header("Accept", "application/vnd.github+json")
-        request.add_header("Authorization", "token %s" % GITHUB_OAUTH_KEY)
         try:
-            return json.load(urlopen(request))
+            return self._api(
+                "%s/issues/%s/comments" % (GITHUB_API_BASE, pr_num), "POST", {"body": body}
+            )
         except HTTPError as e:
             print_error("Failed to comment on PR #%s: HTTP %s %s" % (pr_num, e.code, e.reason))
             return None
 
+    def pr_author(self, pr_num):
+        """The login of the user who opened PR `pr_num`, or None -- also for a bot or a failure.
+
+        >>> from contextlib import redirect_stdout
+        >>> from io import StringIO
+        >>> from unittest.mock import patch
+        >>> gh = GitHub()
+        >>> def author(user=None, error=None):
+        ...     with (
+        ...         patch.object(gh, "_api", return_value={"user": user}, side_effect=error),
+        ...         redirect_stdout(StringIO()),
+        ...     ):
+        ...         return gh.pr_author(7)
+        >>> author({"login": "alice", "type": "User"})
+        'alice'
+        >>> author({"login": "bot", "type": "Bot"}), author(), author(error=OSError("down"))
+        (None, None, None)
+        """
+        try:
+            user = self._api("%s/pulls/%s" % (GITHUB_API_BASE, pr_num)).get("user") or {}
+        except Exception as e:
+            print_error("Could not look up the author of PR #%s: %s" % (pr_num, e))
+            return None
+        return user.get("login") if user.get("type") == "User" else None
+
+    def request_review(self, pr_num, login):
+        """Request a review of PR `pr_num` from `login`; None on failure or no token.
+
+        GitHub refuses (HTTP 422) a login that is not a collaborator on the repository.
+        """
+        if not GITHUB_OAUTH_KEY:
+            print_error("GITHUB_OAUTH_KEY is not set; skipping the review request.")
+            return None
+        try:
+            url = "%s/pulls/%s/requested_reviewers" % (GITHUB_API_BASE, pr_num)
+            return self._api(url, "POST", {"reviewers": [login]})
+        except Exception as e:  # network, HTTP or JSON: the caller falls back to a comment
+            print_error("Could not request a review of PR #%s from %s: %s" % (pr_num, login, e))
+            return None
+
+    def _api(self, url, method="GET", payload=None):
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        request = Request(url, data=data, method=method)
+        request.add_header("Content-Type", "application/json")
+        request.add_header("Accept", "application/vnd.github+json")
+        if GITHUB_OAUTH_KEY:
+            request.add_header("Authorization", "token %s" % GITHUB_OAUTH_KEY)
+        return json.load(urlopen(request))
+
+    def open_pr(self, base, head):
+        """The open PR from `head` against `base`, or None -- also when the lookup fails.
+
+        >>> from contextlib import redirect_stdout
+        >>> from io import StringIO
+        >>> from unittest.mock import patch
+        >>> gh = GitHub()
+        >>> with patch.object(gh, "_api", return_value=[{"n": 1}, {"n": 2}]) as api:
+        ...     gh.open_pr("branch-4.2", "me:b")
+        {'n': 1}
+        >>> api.call_args.args[0].split("?")[1]
+        'state=open&base=branch-4.2&head=me%3Ab'
+        >>> with patch.object(gh, "_api", side_effect=OSError("down")), redirect_stdout(StringIO()):
+        ...     found = gh.open_pr("branch-4.2", "me:b")
+        >>> found is None
+        True
+        """
+        query = urlencode({"state": "open", "base": base, "head": head})
+        try:
+            found = self._api("%s/pulls?%s" % (GITHUB_API_BASE, query))
+        except Exception as e:
+            print_error("Could not look up open PRs from %s: %s" % (head, e))
+            return None
+        return found[0] if found else None
+
+    def create_pr(self, base, head, title, body):
+        """Open a PR from `head`, or refresh the open one; None on failure or no token.
+
+        Not a draft: main() refuses to merge a draft, and the PR is meant to be merged as is.
+
+        >>> from contextlib import redirect_stdout
+        >>> from io import StringIO
+        >>> from unittest.mock import patch
+        >>> def create(found, fails=False, token="t"):
+        ...     calls = []
+        ...     def api(url, method="GET", payload=None):
+        ...         calls.append((url.split("/")[-1], method, payload))
+        ...         if fails and method != "GET":
+        ...             raise OSError("HTTP 422")
+        ...         return found if method == "GET" else {"html_url": "pr"}
+        ...     gh = GitHub()
+        ...     with (
+        ...         patch.object(gh, "_api", side_effect=api),
+        ...         patch.dict(GitHub.create_pr.__globals__, GITHUB_OAUTH_KEY=token),
+        ...         redirect_stdout(StringIO()),
+        ...     ):
+        ...         return gh.create_pr("branch-4.2", "me:b", "T", "B"), calls
+        >>> url, method, payload = create([])[1][1]
+        >>> url, method, payload.get("draft"), payload["head"], payload["base"]
+        ('pulls', 'POST', None, 'me:b', 'branch-4.2')
+        >>> create([{"url": "u/pulls/5", "html_url": "h"}])[1][1]
+        ('5', 'PATCH', {'title': 'T', 'body': 'B'})
+        >>> create([], fails=True)[0], create([], token="")
+        (None, (None, []))
+        """
+        # Opening a PR is a write and needs auth; without a token, skip rather than 401.
+        if not GITHUB_OAUTH_KEY:
+            print_error("GITHUB_OAUTH_KEY is not set; skipping the backport PR.")
+            return None
+        existing = self.open_pr(base, head)
+        try:
+            if existing:
+                # A retry force-pushed the branch. Refresh the PR too: merge_pr turns its body
+                # into the commit message.
+                print("Updating the open backport PR %s." % existing["html_url"])
+                return self._api(existing["url"], "PATCH", {"title": title, "body": body})
+            payload = {"title": title, "head": head, "base": base, "body": body}
+            return self._api("%s/pulls" % GITHUB_API_BASE, "POST", payload)
+        except Exception as e:  # network, HTTP or JSON: the caller records a fork-only outcome
+            print_error("Backport PR create failed (%s): %s" % (base, e))
+            return None
+
 
 class DryRunGitHub(GitHub):
-    """Logs the intended PR close/comment instead of calling the GitHub API."""
+    """Logs the intended PR close/comment/create/review request instead of calling the API."""
 
     def close_pr(self, pr_num):
         print("DRY-RUN: would close PR #%s via the GitHub API." % pr_num)
@@ -772,26 +1115,74 @@ class DryRunGitHub(GitHub):
         print("DRY-RUN: would post the following comment on PR #%s:\n%s" % (pr_num, body))
         return None
 
+    def request_review(self, pr_num, login):
+        # A fake success, so a dry run logs the request rather than the fallback comment.
+        print("DRY-RUN: would request a review of PR #%s from %s." % (pr_num, login))
+        return {}
+
+    def create_pr(self, base, head, title, body):
+        # Return a fake PR so the 'p' path takes its success branch in a dry run (and the
+        # merge comment logs a backport-PR line rather than the "PR not opened" fallback).
+        fake_url = "https://github.com/apache/spark/pull/DRY-RUN"
+        print(
+            "DRY-RUN: would open a backport PR against %s from %s:\n  title: %s\n  body: %s"
+            % (base, head, title, body)
+        )
+        return {"html_url": fake_url, "number": 0}
+
 
 # Set in main(): GitHub() normally, DryRunGitHub() for a dry run. Module-level default so the
 # top-level except handler and any early failure path have a usable client.
 github = GitHub()
 
 
-def post_merge_comment(pr_num, merged_commits):
-    """Post a comment on the PR recording every branch the change landed on and a
-    link to the resulting commit, so the merge is traceable from the PR page.
+def post_merge_comment(pr_num, merged_commits, via=None):
+    """Post a comment on the PR recording every branch the change landed on (with a
+    commit link) or has a pending backport for, so the merge is traceable from the PR page.
 
-    ``merged_commits`` is an ordered list of (branch, commit_hash) pairs, the merge
-    sink first followed by each cherry-pick target.
+    ``merged_commits`` is an ordered list of (branch, marker) pairs, the merge sink
+    first followed by each cherry-pick target, markers as in _do_cherry_pick: a pushed
+    commit hash, a backport PR URL, or a `fork:<owner>:<branch>` marker. ``via`` is the
+    backport PR these landed through, when posting on the original PR it backports.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> def posted(merged, via=None):
+    ...     calls = []
+    ...     with (
+    ...         patch.object(github, "comment", side_effect=lambda *a: calls.append(a)),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         post_merge_comment(42, merged, via=via)
+    ...     return [(num, body.splitlines()[:-2]) for num, body in calls]
+    >>> pr = "https://github.com/apache/spark/pull/99"
+    >>> for line in posted([("master", "abc"), ("branch-4.2", pr),
+    ...                     ("branch-4.1", "fork:me:backport-pr42-branch-4.1")])[0][1]:
+    ...     print(line)
+    **Merge Summary:**
+    - merged into master https://github.com/apache/spark/commit/abc
+    - backport PR against branch-4.2 https://github.com/apache/spark/pull/99
+    - backport pushed to branch-4.1 me:backport-pr42-branch-4.1 (PR not opened)
+    >>> posted([("branch-4.2", "def")], via=99)[0][1][0]
+    '**Merge Summary (via backport PR #99):**'
+    >>> posted([])
+    []
     """
     if not merged_commits:
         return
-    lines = [
-        "- merged into %s %s/%s" % (ref, GITHUB_COMMIT_BASE, commit_hash)
-        for ref, commit_hash in merged_commits
-    ]
-    summary = "**Merge Summary:**\n" + "\n".join(lines)
+    lines = []
+    for ref, marker in merged_commits:
+        if marker.startswith("https://"):
+            lines.append("- backport PR against %s %s" % (ref, marker))
+        elif marker.startswith("fork:"):
+            # Cherry-pick pushed to the fork but the backport PR was not opened; the marker
+            # is `fork:<owner>:<branch>`.
+            lines.append("- backport pushed to %s %s (PR not opened)" % (ref, marker[5:]))
+        else:
+            lines.append("- merged into %s %s/%s" % (ref, GITHUB_COMMIT_BASE, marker))
+    header = "Merge Summary" if via is None else "Merge Summary (via backport PR #%s)" % via
+    summary = "**%s:**\n" % header + "\n".join(lines)
     attribution = "*Posted by `merge_spark_pr.py`*"
     body = "%s\n\n%s" % (summary, attribution)
     print(
@@ -815,9 +1206,10 @@ class Git:
     and local commands (fetch, checkout, merge, commit, cherry-pick, rev-parse, config, branch
     bookkeeping); those are safe even in a dry run because the merge and cherry-picks happen on
     the throwaway PR_TOOL_* branches that clean_up removes. ``push`` is the only command that
-    mutates the shared repo at PUSH_REMOTE_NAME, so it is the one method DryRunGit overrides;
-    everything else it inherits and runs for real, keeping conflict detection and the computed
-    merge hash realistic. main() constructs Git() normally and DryRunGit() for a dry run.
+    writes to a remote (PUSH_REMOTE_NAME, or the fork for a backport PR), so it is the one method
+    DryRunGit overrides; everything else it inherits and runs for real, keeping conflict
+    detection and the computed merge hash realistic. main() constructs Git() normally and
+    DryRunGit() for a dry run.
     """
 
     def run(self, cmd):
@@ -827,15 +1219,26 @@ class Git:
         else:
             return subprocess.check_output(cmd.split(" ")).decode("utf-8")
 
-    def push(self, remote, local_ref, remote_ref):
-        return self.run("git push %s %s:%s" % (remote, local_ref, remote_ref))
+    def push(self, remote, local_ref, remote_ref, force=False):
+        """Only a forced push sends a "+" refspec.
+
+        >>> from unittest.mock import patch
+        >>> with patch.object(Git, "run") as run:
+        ...     _ = Git().push("apache", "PICK", "branch-4.2")
+        ...     _ = Git().push("origin", "PICK", "backport-pr1-branch-4.2", force=True)
+        >>> [c.args[0] for c in run.call_args_list]
+        ['git push apache PICK:branch-4.2', 'git push origin +PICK:backport-pr1-branch-4.2']
+        """
+        plus = "+" if force else ""
+        return self.run("git push %s %s%s:%s" % (remote, plus, local_ref, remote_ref))
 
 
 class DryRunGit(Git):
     """Logs the intended push instead of updating the remote; all other git runs for real."""
 
-    def push(self, remote, local_ref, remote_ref):
-        print("DRY-RUN: would push %s to %s:%s" % (local_ref, remote, remote_ref))
+    def push(self, remote, local_ref, remote_ref, force=False):
+        forced = " (forced)" if force else ""
+        print("DRY-RUN: would push %s to %s:%s%s" % (local_ref, remote, remote_ref, forced))
         return ""
 
 
@@ -844,8 +1247,14 @@ class DryRunGit(Git):
 git = Git()
 
 
+# Set by [a]bort at the checkout-retry prompt: from then on clean_up() leaves git alone, so
+# the pick and the committer's edits survive whatever main()'s finally blocks do on the way out.
+preserve_local_state = False
+
+
 class SkipCherryPick(Exception):
-    """Signals that the committer declined to resolve a conflicting cherry-pick.
+    """Signals that the committer skipped this branch: declined a conflict or a pre-push check,
+    or answered [s] at the landing prompt.
 
     A backport conflict is routine, and by the time one is hit the merge into the target
     branch (and any earlier cherry-picks) has already been pushed. Declining it must skip
@@ -854,20 +1263,143 @@ class SkipCherryPick(Exception):
     """
 
 
-def continue_maybe(prompt, cherry=False):
+def continue_maybe(prompt: str, cherry: bool = False) -> None:
+    """Prompt to continue; on "no" either skip this cherry-pick (`cherry`) or exit the script.
+
+    `cherry` is the decline semantics, not a statement that a cherry-pick is mid-flight: the
+    pre-push checks run after the pick is committed, and declining there must still skip only
+    that branch. So the abort is skipped only when git says no pick is in progress.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import call, patch
+
+    Declining with `cherry` while a pick is mid-flight aborts the pick before skipping --
+    the first git call is the probe, the second the abort:
+
+    >>> with (
+    ...     patch("builtins.input", return_value=""),
+    ...     patch.object(git, "run", side_effect=["", ""]) as run,
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     try:
+    ...         continue_maybe("Resolved?", cherry=True)
+    ...         skipped = False
+    ...     except SkipCherryPick:
+    ...         skipped = True
+    >>> skipped
+    True
+    >>> run.call_args_list[0]
+    call(['git', 'rev-parse', '--verify', '--quiet', 'CHERRY_PICK_HEAD'])
+    >>> run.call_args_list[1]
+    call('git cherry-pick --abort')
+    >>> run.call_count
+    2
+
+    After the pick is committed there is nothing to abort. A checkout git refuses over
+    uncommitted edits waits for the committer to stash them, then the branch is skipped:
+
+    >>> refused = subprocess.CalledProcessError(1, "git checkout")
+    >>> with (
+    ...     patch("builtins.input", side_effect=["", ""]) as inp,
+    ...     patch.object(git, "run", side_effect=[refused, refused, "", ""]) as run,
+    ...     patch.dict(continue_maybe.__globals__, original_head="master"),
+    ...     patch.object(sys.modules[__name__], "clean_up") as clean,
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     try:
+    ...         continue_maybe("Push anyway?", cherry=True)
+    ...         skipped = False
+    ...     except SkipCherryPick:
+    ...         skipped = True
+    >>> skipped
+    True
+    >>> [c.args[0] for c in run.call_args_list[1:3]]
+    [['git', 'checkout', '--quiet', 'master'], ['git', 'checkout', '--quiet', 'master']]
+    >>> inp.call_count, clean.call_count
+    (2, 1)
+
+    A checkout git keeps refusing, e.g. over a stale index.lock, can be given up on:
+
+    >>> with (
+    ...     patch("builtins.input", side_effect=["", "a"]),
+    ...     patch.object(git, "run", side_effect=[refused, refused]),
+    ...     patch.dict(continue_maybe.__globals__, original_head="master"),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     try:
+    ...         continue_maybe("Push anyway?", cherry=True)
+    ...         exited = False
+    ...     except SystemExit:
+    ...         exited = True
+    >>> exited
+    True
+    """
     if get_input(f"{prompt} (y/N): ", ["y", "n", ""]) != "y":
         if cherry:
-            try:
-                git.run("git cherry-pick --abort")
-            except Exception:
-                print_error("Unable to abort and get back to the state before cherry-pick")
+            if _cherry_pick_in_progress():
+                try:
+                    git.run("git cherry-pick --abort")
+                except Exception:
+                    print_error("Unable to abort and get back to the state before cherry-pick")
+            else:
+                _restore_original_head()
             print("Skipping this cherry-pick; the merge continues.")
             clean_up()
             raise SkipCherryPick()
         fail("Okay, exiting")
 
 
+def _cherry_pick_in_progress() -> bool:
+    """True if the repo is mid-cherry-pick. With --quiet, exit 1 is git's "no such ref" answer,
+    i.e. no pick in progress. Any other trouble answers "yes", so the caller still attempts
+    the abort, as if a pick were in progress.
+
+    >>> from unittest.mock import patch
+    >>> answers = []
+    >>> for failure in (None, subprocess.CalledProcessError(1, "g"),
+    ...                 subprocess.CalledProcessError(128, "g"), OSError("no git")):
+    ...     with patch.object(git, "run", side_effect=failure):
+    ...         answers.append(_cherry_pick_in_progress())
+    >>> answers
+    [True, False, True, True]
+    """
+    try:
+        git.run(["git", "rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])
+        return True
+    except subprocess.CalledProcessError as e:
+        return e.returncode != 1
+    except Exception:
+        return True
+
+
+def _restore_original_head():
+    """Check out original_head, waiting for the committer while git refuses over local edits.
+
+    The committed pick is discarded by clean_up() afterwards; the edits are theirs to keep, and
+    any git carries over to original_head are listed."""
+    if "original_head" not in globals():
+        return
+    while True:
+        try:
+            git.run(["git", "checkout", "--quiet", original_head])
+            carried = git.run(["git", "status", "--porcelain", "--untracked-files=no"]).strip()
+            if carried:
+                print("Uncommitted changes carried over to %s:\n%s" % (original_head, carried))
+            return
+        except subprocess.CalledProcessError:
+            # git already printed why it refused.
+            prompt = "Stash or discard those changes elsewhere, then Enter to retry, or [a]bort: "
+            if get_input(prompt, ["", "a"]) == "a":
+                global preserve_local_state
+                preserve_local_state = True
+                print_error("Okay, exiting; local edits and temporary branches are preserved.")
+                sys.exit(-1)
+
+
 def clean_up():
+    if preserve_local_state:
+        return
     if "original_head" in globals():
         print("Restoring head pointer to %s" % original_head)
         git.run("git checkout %s" % original_head)
@@ -879,10 +1411,446 @@ def clean_up():
             git.run("git branch -D %s" % branch)
 
 
-def should_skip_post_merge_ci(target_ref):
+def maybe_compile_check(ref_name: str) -> None:
+    """Offer to run a clean SBT compile of main and test sources before pushing `ref_name`.
+
+    `ref_name` is the checked-out cherry-pick, so a clean compile here catches a mis-resolved
+    conflict, or a PR that bit-rotted against the target branch, before it lands. It is a smoke
+    test (see COMPILE_CHECK_CMD), not CI: modules behind other profiles are not compiled.
+    Declining skips the check. A red build asks rather than aborts, because a non-zero sbt is
+    as easily a JDK the branch rejects or a failed download as it is the backport; declining
+    there skips this branch (see continue_maybe). Output streams so a long compile does not
+    look like a hang.
+
+    What is compiled is the working tree, not the commit: a file re-edited after the merge
+    commit, or an untracked source file left over from a manual conflict resolution, compiles
+    here and is absent from the push. (A resolved-but-never-`git add`ed conflict is NOT the
+    case -- the commit itself fails while files are unmerged, so the check is never reached.)
+    So warn when the tree is dirty rather than report a green that is about something else,
+    and name the remedy (`git add` + `git commit --amend`) since the fix is the commit, not
+    the build.
+
+    Only offered with --compile-prompt (COMPILE_PROMPT); without it this returns at once,
+    asking nothing and running neither git nor the build:
+
+    >>> import sys
+    >>> from unittest.mock import patch
+    >>> m = sys.modules[__name__]
+    >>> with (
+    ...     patch("builtins.input", side_effect=AssertionError("should not prompt")),
+    ...     patch.object(git, "run", side_effect=AssertionError("should not run git")),
+    ...     patch("subprocess.call") as run,
+    ... ):
+    ...     maybe_compile_check("PR_TOOL_PICK_PR_1_BRANCH-4.1")
+    >>> run.call_count
+    0
+
+    The examples below all run with it enabled.
+
+    Declining runs no build and no git -- the git.run mock raises if a regression moves a
+    git call above the prompt, which otherwise would run real git in the committer's repo on
+    every startup (doctest.testmod() runs on invocation):
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import call, patch
+    >>> with (
+    ...     patch.object(m, "COMPILE_PROMPT", True),
+    ...     patch("builtins.input", return_value=""),
+    ...     patch.object(git, "run", side_effect=AssertionError("should not run git")),
+    ...     patch("subprocess.call") as run,
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     maybe_compile_check("PR_TOOL_PICK_PR_1_BRANCH-4.1")
+    >>> run.call_count
+    0
+
+    Accepting runs the SBT compile once, from the repo root, with an explicit -P so SparkBuild
+    does not fall back to `-Psbt`; a green build returns quietly. The two git calls are pinned
+    too -- transposing them or dropping --porcelain would otherwise stay green:
+
+    >>> with (
+    ...     patch.object(m, "COMPILE_PROMPT", True),
+    ...     patch("builtins.input", side_effect=["y"]),
+    ...     patch.object(git, "run", side_effect=["/repo\\n", ""]) as grun,
+    ...     patch("subprocess.call", return_value=0) as run,
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     maybe_compile_check("PR_TOOL_PICK_PR_1_BRANCH-4.1")
+    >>> grun.call_args_list[0]
+    call(['git', 'rev-parse', '--show-toplevel'])
+    >>> grun.call_args_list[1]
+    call(['git', 'status', '--porcelain', '--untracked-files=normal'])
+    >>> run.call_count
+    1
+    >>> run.call_args[0][0][0], run.call_args[0][0][-1]
+    ('build/sbt', ';clean;compile;Test/compile')
+    >>> [a for a in run.call_args[0][0] if a.startswith("-P")]
+    ['-Phive']
+    >>> run.call_args[1]["cwd"]
+    '/repo'
+
+    A dirty tree still builds, but warns first -- and the warning names the remedy
+    (`git add` + `git commit --amend`) alongside the porcelain output:
+
+    >>> with (
+    ...     patch.object(m, "COMPILE_PROMPT", True),
+    ...     patch("builtins.input", side_effect=["y"]),
+    ...     patch.object(git, "run", side_effect=["/repo\\n", " M foo.scala\\n"]),
+    ...     patch("subprocess.call", return_value=0),
+    ...     redirect_stdout(StringIO()) as out,
+    ... ):
+    ...     maybe_compile_check("PR_TOOL_PICK_PR_1_BRANCH-4.1")
+    >>> "git commit --amend" in out.getvalue()
+    True
+    >>> "M foo.scala" in out.getvalue()  # porcelain output is strip()ed before printing
+    True
+    >>> "Compile check passed." in out.getvalue()
+    True
+
+    The experts-only override continues past a red build:
+
+    >>> with (
+    ...     patch.object(m, "COMPILE_PROMPT", True),
+    ...     patch("builtins.input", side_effect=["y", "y"]),
+    ...     patch.object(git, "run", side_effect=["/repo\\n", ""]),
+    ...     patch("subprocess.call", return_value=1),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     maybe_compile_check("PR_TOOL_PICK_PR_1_BRANCH-4.1")
+
+    Ctrl-C during the build, and a build/sbt that cannot be run at all, are "did not pass" and
+    get the same override prompt -- never a traceback, which would reach the top-level handler
+    and let clean_up() delete the unpushed pick:
+
+    >>> for boom in (KeyboardInterrupt(), OSError("no build/sbt")):
+    ...     with (
+    ...         patch.object(m, "COMPILE_PROMPT", True),
+    ...         patch("builtins.input", side_effect=["y", "y"]) as inp,
+    ...         patch.object(git, "run", side_effect=["/repo\\n", ""]),
+    ...         patch("subprocess.call", side_effect=boom),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         maybe_compile_check("PR_TOOL_PICK_PR_1_BRANCH-4.1")
+    ...     print(inp.call_count)
+    2
+    2
+
+    Declining the override skips just this branch instead of exiting:
+
+    >>> with (
+    ...     patch.object(m, "COMPILE_PROMPT", True),
+    ...     patch("builtins.input", side_effect=["y", ""]),
+    ...     patch.object(
+    ...         git, "run", side_effect=["/repo\\n", "", subprocess.CalledProcessError(1, "g")]
+    ...     ),
+    ...     patch("subprocess.call", return_value=1),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     try:
+    ...         maybe_compile_check("PR_TOOL_PICK_PR_1_BRANCH-4.1")
+    ...         skipped = False
+    ...     except SkipCherryPick:
+    ...         skipped = True
+    >>> skipped
+    True
+    """
+    if not COMPILE_PROMPT:
+        return
+    # The command is too long to read inside a prompt, so print it on its own line first.
+    # shlex.join quotes the ";clean;..." argument, so the printed line can be copy-pasted
+    # into a shell without the semicolons splitting it into four commands.
+    print("Optional pre-push check: %s" % shlex.join(COMPILE_CHECK_CMD))
+    print("Note: 'clean' deletes every module's build output, including under --dry-run.")
+    prompt = "Run an optional clean compile on %s before pushing? (y/N): " % ref_name
+    if get_input(prompt, ["y", "n", ""]) != "y":
+        return
+    # build/sbt is repo-relative and SPARK_HOME defaults to the cwd, which is dev/ when the
+    # script is run as ./merge_spark_pr.py per its own usage line. Ask git for the root instead.
+    root = git.run(["git", "rev-parse", "--show-toplevel"]).strip()
+    dirty = git.run(["git", "status", "--porcelain", "--untracked-files=normal"]).strip()
+    if dirty:
+        print_error(
+            "Working tree is not clean, so what compiles below is not exactly the commit that "
+            "would be pushed -- the uncommitted or untracked changes below compile here but "
+            "are not in the push. If any of them belong in the pick, 'git add' them and "
+            "'git commit --amend' before pushing; if they are unrelated scratch, ignore this "
+            "and carry on:\n%s" % dirty
+        )
+    try:
+        status = subprocess.call(COMPILE_CHECK_CMD, cwd=root)
+    except KeyboardInterrupt:
+        # Interrupting the build must not unwind into the top-level handler: clean_up() there
+        # force-deletes the PR_TOOL_* branch holding the unpushed commit and any hand-resolved
+        # conflicts. Treat it as "the check did not finish" and let the committer decide.
+        print_error("Compile check interrupted.")
+    except OSError as e:
+        print_error("Could not run %s in %s: %s" % (COMPILE_CHECK_CMD[0], root, e))
+    else:
+        if status == 0:
+            print("Compile check passed.")
+            return
+        print_error(
+            "Compile check exited %d. That is the backport, or your toolchain -- a JDK this "
+            "branch rejects and a failed dependency download look the same here." % status
+        )
+    continue_maybe(
+        "Compile check did not pass on %s. Push anyway? (experts only!)" % ref_name, True
+    )
+
+
+def _is_pre_binding_policy_branch(ref: str) -> bool:
+    """True if `ref` is a Spark branch that predates the ConfigBindingPolicy API (4.2+).
+
+    master and branch-M.x (M >= 4) carry the API; branch-4.0/branch-4.1 and any branch-3.x
+    do not. Ranking is semver_branch_rank's job -- branch-M.x sorts above every branch-M.N,
+    and a ref it cannot classify as a maintenance branch gets its (-1, -1) sentinel. Those
+    refs are treated as carrying the API: fail-open, so master, a tag, or a custom ref never
+    raises a false warning -- none of them is a pre-4.2 branch anyway.
+
+    >>> _is_pre_binding_policy_branch("master")
+    False
+    >>> _is_pre_binding_policy_branch("branch-4.x")
+    False
+    >>> _is_pre_binding_policy_branch("branch-4.2")
+    False
+    >>> [_is_pre_binding_policy_branch(b) for b in ("branch-4.1", "branch-4.0", "branch-3.x")]
+    [True, True, True]
+    >>> _is_pre_binding_policy_branch("branch-3.5")
+    True
+    >>> _is_pre_binding_policy_branch("HEAD")
+    False
+    >>> _is_pre_binding_policy_branch("my-custom-ref")
+    False
+    """
+    rank = semver_branch_rank(ref)
+    return rank != (-1, -1) and rank < (4, 2)
+
+
+def _added_binding_policy_tokens(diff: str) -> list[str]:
+    """Return the sorted subset of BINDING_POLICY_PATTERNS matched on added (``+``) lines.
+
+    Only scans lines the diff added (a leading ``+`` that is not the ``+++ `` file header --
+    the trailing space keeps an added line whose own text starts with ``++`` counted, apart
+    from the ``++ <space>`` case no real Scala/Java line starts with), so a cherry-pick that
+    *removes* a stray .withBindingPolicy is not flagged. Matching uses the
+    precise patterns from BINDING_POLICY_PATTERNS, so a comment that merely mentions
+    ``withBindingPolicy`` (no leading dot, no call) is not flagged; ``ConfigBindingPolicy`` in
+    a comment still can match, which is fine -- the prompt is advisory.
+
+    >>> _added_binding_policy_tokens(
+    ...     "+++ b/foo\\n"
+    ...     "+.withBindingPolicy(X)\\n"
+    ...     "-.withBindingPolicy(Y)\\n"
+    ...     "+import ...ConfigBindingPolicy\\n"
+    ...     "+// see withBindingPolicy usage\\n"
+    ...     " context\\n"
+    ... )
+    ['ConfigBindingPolicy', 'withBindingPolicy']
+    >>> _added_binding_policy_tokens("-.withBindingPolicy(X)\\n")
+    []
+    >>> _added_binding_policy_tokens("+// mentions ConfigBindingPolicy in a comment\\n")
+    ['ConfigBindingPolicy']
+    >>> _added_binding_policy_tokens("")
+    []
+    """
+    found = set()
+    for line in diff.splitlines():
+        if line.startswith("+") and not line.startswith("+++ "):
+            for token, pattern in BINDING_POLICY_PATTERNS:
+                if pattern.search(line):
+                    found.add(token)
+    return sorted(found)
+
+
+def maybe_binding_policy_warning(ref: str, base_head: str) -> None:
+    """Warn before pushing to a pre-4.2 `ref` a cherry-pick that adds ConfigBindingPolicy.
+
+    A cherry-pick onto branch-4.1/4.0/3.x that introduces ``.withBindingPolicy(...)`` or
+    ``ConfigBindingPolicy`` will not compile there (the API arrived in SPARK-55928, 4.2+).
+    This is a git-diff + grep pre-push check: it diffs `base_head` (the branch tip before the
+    pick) against HEAD restricted to Scala/Java sources, scans only the added lines for the
+    precise patterns in BINDING_POLICY_PATTERNS, and on a hit prints the remedy and asks the
+    committer to confirm the push; declining skips this branch (see continue_maybe). No-op on
+    branches that carry the API. Only backports are checked: a PR opened straight against a
+    maintenance branch already ran that branch's CI.
+
+    The diff is forced plain: without --no-color a committer with ``color.ui = always`` gets
+    added lines behind an ANSI escape, no line starts with "+", and the check reports nothing
+    while looking like it ran. ``-c diff.relative=false`` does the same for a committer's
+    ``diff.relative = true``, which would cut the diff down to dev/. Like
+    branches_with_merge_footer, a git failure only warns: this runs after the merge has
+    already been pushed.
+
+    `never` below is how these tests assert "does not prompt": a bare input mock would return a
+    MagicMock that get_input's loop never accepts, so a regressed guard would hang the script at
+    startup -- doctest.testmod() runs on every invocation -- instead of failing.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> never = AssertionError("should not prompt")
+
+    No-op on a branch that carries the API (no diff fetched, no prompt):
+
+    >>> with (
+    ...     patch.object(git, "run") as run,
+    ...     patch("builtins.input", side_effect=never),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     maybe_binding_policy_warning("branch-4.2", "deadbeef")
+    >>> run.call_count
+    0
+
+    No-op when the change added none of the tokens. The git command is pinned here because
+    nothing else in these tests would notice it being wrong -- transposing the two endpoints
+    inverts the whole check, and dropping the pathspec or --no-color silently defeats it:
+
+    >>> with (
+    ...     patch.object(git, "run", return_value="+ unrelated change\\n") as run,
+    ...     patch("builtins.input", side_effect=never),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     maybe_binding_policy_warning("branch-4.1", "deadbeef")
+    >>> run.call_args[0][0][:8]
+    ['git', '-c', 'diff.relative=false', 'diff', '--no-color', '--no-ext-diff', 'deadbeef', 'HEAD']
+    >>> run.call_args[0][0][8:]
+    ['--', ':(top)*.scala', ':(top)*.java']
+
+    Warns and prompts when the change adds a token on a pre-4.2 branch; accepting continues
+    (no abort), so input is called once by the continue_maybe prompt:
+
+    >>> with (
+    ...     patch.object(git, "run", return_value="+.withBindingPolicy(X)\\n"),
+    ...     patch("builtins.input", return_value="y") as inp,
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     maybe_binding_policy_warning("branch-4.1", "deadbeef")
+    >>> inp.call_count
+    1
+
+    Declining skips just that branch, so an already-pushed branch-M.x pick
+    and the JIRA resolution survive (the second git.run is the CHERRY_PICK_HEAD probe):
+
+    >>> with (
+    ...     patch.object(
+    ...         git,
+    ...         "run",
+    ...         side_effect=[
+    ...             "+.withBindingPolicy(X)\\n",
+    ...             subprocess.CalledProcessError(1, "git"),
+    ...         ],
+    ...     ),
+    ...     patch("builtins.input", return_value=""),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     try:
+    ...         maybe_binding_policy_warning("branch-4.1", "deadbeef")
+    ...         skipped = False
+    ...     except SkipCherryPick:
+    ...         skipped = True
+    >>> skipped
+    True
+
+    A git failure warns and scans nothing rather than aborting a half-pushed merge:
+
+    >>> with (
+    ...     patch.object(git, "run", side_effect=OSError("git is sad")),
+    ...     patch("builtins.input", side_effect=never),
+    ...     redirect_stdout(StringIO()) as out,
+    ... ):
+    ...     maybe_binding_policy_warning("branch-4.1", "deadbeef")
+    >>> "git is sad" in out.getvalue()
+    True
+    """
+    if not _is_pre_binding_policy_branch(ref):
+        return
+    try:
+        diff = git.run(
+            ["git", "-c", "diff.relative=false", "diff", "--no-color", "--no-ext-diff", base_head]
+            + ["HEAD", "--"]
+            + list(BINDING_POLICY_PATHSPECS)
+        )
+    except Exception as e:
+        print_error(
+            "Could not diff %s..HEAD; skipping the ConfigBindingPolicy check: %s" % (base_head, e)
+        )
+        return
+    tokens = _added_binding_policy_tokens(diff)
+    if not tokens:
+        return
+    print_error(
+        "Warning: what would be pushed to %s adds %s, which does not exist before branch-4.2 "
+        "(SPARK-55928). Drop the .withBindingPolicy(...) call and the ConfigBindingPolicy "
+        "import. Leave .version(...) alone -- it names the release the config shipped in -- "
+        "unless the config itself is new on this branch, in which case retarget it to this "
+        "branch's next release." % (ref, " / ".join(tokens))
+    )
+    continue_maybe("Push to %s anyway? (experts only!)" % ref, True)
+
+
+# An @ that starts a GitHub mention, not one inside an e-mail address; see _pick_message.
+_MENTION_RE = re.compile(r"(?<![\w.+-])@")
+# A line of a commit's trailer block: a "Token: value" trailer or `git cherry-pick -x`'s line.
+_TRAILER_LINE_RE = re.compile(r"[A-Za-z][\w-]*: \S|\(cherry picked from commit \w+\)$")
+# The line `git cherry-pick -x` appends, naming the commit picked.
+_CHERRY_PICKED_RE = re.compile(r"^\(cherry picked from commit (\w+)\)$", re.MULTILINE)
+
+
+def _backport_of(first_commit, head_ref, target_ref):
+    """(original PR, original message, primary author) if this is a backport PR, else None.
+
+    `first_commit` is the full message of the PR branch's first commit: for a PR opened by
+    _land_via_fork, the pick, whose body is the original's message and merge footer. The PR
+    body plays no part, so it is free for reviewers' prose. A backport needs the script's own
+    head branch for this target, named for the PR that footer closes, so a branch that merely
+    carries some footer, or a PR against master, is not taken for one. The message returned
+    is the commit body read with _pick_message; the author comes from the last footer on, so
+    a footer quoted earlier in the message cannot set it.
+
+    >>> footer = "Closes #7 from a/b.\\n\\nAuthored-by: A <a@e.org>\\nSigned-off-by: C <c@e.org>"
+    >>> pick = "Fix\\n\\nFix it.\\n\\n" + footer + "\\n(cherry picked from commit abc)"
+    >>> crlf = pick.replace("\\n", "\\r\\n")
+    >>> _backport_of(crlf, "backport-pr7-branch-4.2", "branch-4.2")[::2]
+    (7, 'A <a@e.org>')
+    >>> _backport_of(pick, "backport-pr7-branch-4.2", "branch-4.2")[1].splitlines()[0]
+    'Fix it.'
+    >>> _backport_of(pick.replace("Fix it.", "Hi @bob."), "backport-pr7-branch-4.2",
+    ...              "branch-4.2")[1].splitlines()[0]
+    'Hi bob.'
+    >>> quoted = "Fix\\n\\nReverts:\\n\\nCloses #3 from c/d.\\n\\nAuthored-by: Q <q@e.org>\\n\\n"
+    >>> _backport_of(quoted + pick.split("\\n\\n", 1)[1], "backport-pr7-branch-4.2",
+    ...              "branch-4.2")[2]
+    'A <a@e.org>'
+    >>> [_backport_of(m, h, "branch-4.2") for m, h in (
+    ...     (pick, "backport-pr8-branch-4.2"),  # the footer is #7's
+    ...     (pick, "backport-pr7-branch-4.1"),  # another target's branch
+    ...     (pick, "my-feature"),  # not the script's branch
+    ...     (pick.replace("Authored-by: A <a@e.org>", "Authored-by:"), "backport-pr7-branch-4.2"),
+    ...     ("Fix", "backport-pr7-branch-4.2"),
+    ...     (None, "backport-pr7-branch-4.2"),
+    ... )]
+    [None, None, None, None, None, None]
+    """
+    body = (first_commit or "").replace("\r\n", "\n").partition("\n\n")[2]
+    message = _pick_message(body)
+    original = merge_footer_pr(message)
+    if original is None or head_ref != _backport_pr_branch(original, target_ref):
+        return None
+    footer = message[message.rfind(merge_footer_trailer(original)) :]
+    authors = re.findall(r"^(?:Lead-authored-by|Authored-by): (.+)$", footer, re.MULTILINE)
+    if not authors:
+        return None
+    return original, message, authors[-1]
+
+
+def should_skip_post_merge_ci(target_ref, pr_num):
     """Return whether the next commit on ``target_ref`` should skip post-merge CI.
 
     The branch history count matches the check formerly performed in ``build_main.yml``.
+    A commit that would skip is exempt when PR ``pr_num`` carries ``POST_MERGE_CI_FORCE_LABEL``.
+    The labels are read only then, on every call, so a label added during the run reaches the
+    later picks.
     """
     interval = POST_MERGE_CI_INTERVALS.get(target_ref)
     if interval is None:
@@ -896,10 +1864,26 @@ def should_skip_post_merge_ci(target_ref):
         )
         return False
 
-    print_error(
+    labels = get_json_pages("%s/issues/%s/labels" % (GITHUB_API_BASE, pr_num))
+    # GitHub matches label names case-insensitively.
+    if any(label["name"].lower() == POST_MERGE_CI_FORCE_LABEL for label in labels):
+        print(
+            "Post-merge CI is exempt from sampling on %s: the PR has the %r label."
+            % (target_ref, POST_MERGE_CI_FORCE_LABEL)
+        )
+        return False
+
+    print_warning(
         "WARNING: Post-merge CI will be skipped on %s because commit count %s is not "
-        "divisible by %s. GitHub's %r trailer will be added."
-        % (target_ref, commit_count, interval, POST_MERGE_CI_SKIP_TRAILER)
+        "divisible by %s. GitHub's %r trailer will be added. To force post-merge CI to "
+        "run, add the %r label to the PR and rerun this script."
+        % (
+            target_ref,
+            commit_count,
+            interval,
+            POST_MERGE_CI_SKIP_TRAILER,
+            POST_MERGE_CI_FORCE_LABEL,
+        )
     )
     return True
 
@@ -922,6 +1906,29 @@ def remove_inherited_post_merge_ci_skip(message):
     >>> distant = "Subject\\n\\nskip-checks: true\\n" + "x" * 256 + "\\n"
     >>> remove_inherited_post_merge_ci_skip(distant) == distant
     True
+
+    The pick's provenance rejoins the footer's trailer block, as in a pick of an unsampled
+    merge, so git reads the authors, sign-offs and provenance as one block of trailers:
+
+    >>> footer = "Closes #7 from a/b.\\n\\nAuthored-by: A <a@e.org>\\nSigned-off-by: C <c@e.org>"
+    >>> pick = "\\n\\n\\nskip-checks: true\\n(cherry picked from commit abc)"
+    >>> pick += "\\nSigned-off-by: X <x@e.org>"
+    >>> print(remove_inherited_post_merge_ci_skip("Fix\\n\\n" + footer + pick + "\\n"), end="")
+    Fix
+    <BLANKLINE>
+    Closes #7 from a/b.
+    <BLANKLINE>
+    Authored-by: A <a@e.org>
+    Signed-off-by: C <c@e.org>
+    (cherry picked from commit abc)
+    Signed-off-by: X <x@e.org>
+
+    which keeps a pick of a sampled backport-PR merge counting for that backport PR:
+
+    >>> from spark_merge_footer import backport_pr
+    >>> merged = footer + "\\nBackport-PR: #9\\nSigned-off-by: M <m@e.org>"
+    >>> backport_pr(remove_inherited_post_merge_ci_skip("Fix\\n\\n" + merged + pick + "\\n"))
+    9
     """
     tail = message[-POST_MERGE_CI_TRAILER_SEARCH_LENGTH:]
     marker = "\n%s\n" % POST_MERGE_CI_SKIP_TRAILER
@@ -932,6 +1939,9 @@ def remove_inherited_post_merge_ci_skip(message):
     marker_index += len(message) - len(tail)
     before = message[:marker_index].rstrip()
     after = message[marker_index + len(marker) :].strip()
+    last = before.rsplit("\n\n", 1)[-1]
+    if after and all(_TRAILER_LINE_RE.match(line) for line in (last + "\n" + after).split("\n")):
+        return "%s\n%s\n" % (before, after)
     return "\n\n".join(part for part in (before, after) if part) + "\n"
 
 
@@ -944,6 +1954,7 @@ def amend_commit_message(message):
             "git",
             "commit",
             "--amend",
+            "--only",
             "--allow-empty",
             "--cleanup=verbatim",
             "-m",
@@ -954,12 +1965,105 @@ def amend_commit_message(message):
 
 # merge the requested PR and return the merge hash
 def merge_pr(pr_num, target_ref, title, body, pr_repo_desc, pr_author, co_authors):
+    """Merge the requested PR and return the merge hash.
+
+    A backport PR keeps the original's message and author, read from the branch's first
+    commit (the pick), in one trailer block:
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import Mock, patch
+    >>> footer = "Closes #7 from a/b.\\n\\nAuthored-by: A <a@e.org>\\nCo-authored-by: B <b@e.org>"
+    >>> pick = "Fix.\\n\\n" + footer + "\\n(cherry picked from commit abc)"
+    >>> config = {"git config --get user.name": "M", "git config --get user.email": "m@e.org"}
+    >>> two_fixups = ("F <f@e.org>", "B <b@e.org>")
+    >>> def merge(on_branch=pick, conflicts=False, fixups=two_fixups):
+    ...     def git_run(cmd):
+    ...         if cmd[:2] == ["git", "log"]:  # the first commit on the PR branch
+    ...             return "[SPARK-1][SQL] Fix\\n\\n" + on_branch + "\\0\\n"
+    ...         if conflicts and cmd[:2] == ["git", "merge"]:
+    ...             raise subprocess.CalledProcessError(1, "git merge")
+    ...         return config.get(str(cmd), "abc") + "\\n"
+    ...     ask = Mock()
+    ...     with (
+    ...         patch.object(git, "run", side_effect=git_run) as run,
+    ...         patch.object(git, "push") as push,
+    ...         patch.multiple(sys.modules[__name__], continue_maybe=ask, clean_up=Mock()),
+    ...         patch("builtins.input", side_effect=AssertionError("no author prompt")),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         merge_pr(9, "branch-4.2", "[SPARK-1][4.2][SQL] Fix", "Backport of #7.",
+    ...                  "me/backport-pr7-branch-4.2", "O <o@e.org>", list(fixups))
+    ...     push.assert_called_once_with(
+    ...         PUSH_REMOTE_NAME, "PR_TOOL_MERGE_PR_9_BRANCH-4.2", "branch-4.2")
+    ...     commit = [c.args[0] for c in run.call_args_list if c.args[0][:2] == ["git", "commit"]]
+    ...     return commit[0][3], "\\n\\n".join(commit[0][5::2])
+    >>> author, message = merge()
+    >>> author
+    '--author="A <a@e.org>"'
+    >>> print(message.split("\\n\\n")[-1])
+    Authored-by: A <a@e.org>
+    Co-authored-by: B <b@e.org>
+    (cherry picked from commit abc)
+    Backport-PR: #9
+    Co-authored-by: F <f@e.org>
+    Signed-off-by: M <m@e.org>
+    >>> merge_footer_pr(message), has_merge_footer(message, 9), "Closes #9" in message
+    (7, True, False)
+
+    The pick's own sign-off by the merger goes: the PR it opened landed nothing, and this
+    merge signs below. One by someone else stays, as does each earlier landing's:
+
+    >>> chained = pick + "\\nBackport-PR: #8\\nSigned-off-by: M <m@e.org>"
+    >>> chained += "\\n(cherry picked from commit def)"
+    >>> print(merge(chained + "\\nSigned-off-by: M <m@e.org>", fixups=())[1].split("\\n\\n")[-1])
+    Authored-by: A <a@e.org>
+    Co-authored-by: B <b@e.org>
+    (cherry picked from commit abc)
+    Backport-PR: #8
+    Signed-off-by: M <m@e.org>
+    (cherry picked from commit def)
+    Backport-PR: #9
+    Signed-off-by: M <m@e.org>
+    >>> merge(pick + "\\nSigned-off-by: P <p@e.org>", fixups=())[1].split("\\n")[-3:]
+    ['Signed-off-by: P <p@e.org>', 'Backport-PR: #9', 'Signed-off-by: M <m@e.org>']
+
+    A conflicts note goes before the original message, so the trailers still end it:
+
+    >>> from spark_merge_footer import backport_pr
+    >>> _, message = merge(conflicts=True)
+    >>> message.index("had conflicts") < message.index("Fix."), backport_pr(message)
+    (True, 9)
+
+    The author comes from the last footer: a Lead-authored-by one, after a quoted footer:
+
+    >>> quoted = "Reverts:\\n\\nCloses #3 from c/d.\\n\\nAuthored-by: Q <q@e.org>\\n\\n"
+    >>> lead = quoted + pick.replace("Authored-by: A", "Lead-authored-by: L")
+    >>> merge(lead)[0]
+    '--author="L <a@e.org>"'
+
+    A fixup author mentioned in prose or a sign-off still gets authorship credit:
+
+    >>> signed = "Discuss F <f@e.org>.\\n\\n" + pick + "\\nSigned-off-by: F <f@e.org>"
+    >>> merge(signed)[1].count("Co-authored-by: F <f@e.org>")
+    1
+    >>> credited = pick + "\\nCo-authored-by: F <f@e.org>"
+    >>> merge(credited)[1].count("Co-authored-by: F <f@e.org>")
+    1
+    >>> split = pick.replace("\\n(cherry", "\\n\\n(cherry") + "\\nSigned-off-by: P <p@e.org>"
+    >>> merge(split, fixups=["A <a@e.org>"])[1].count("Co-authored-by: A <a@e.org>")
+    0
+    >>> quoted_fixup = "Co-authored-by: F <f@e.org>\\n\\n" + pick
+    >>> merge(quoted_fixup)[1].rsplit("\\n\\n", 1)[-1].count(
+    ...     "Co-authored-by: F <f@e.org>")
+    1
+    """
     pr_branch_name = "%s_MERGE_PR_%s" % (BRANCH_PREFIX, pr_num)
     target_branch_name = "%s_MERGE_PR_%s_%s" % (BRANCH_PREFIX, pr_num, target_ref.upper())
     git.run("git fetch %s pull/%s/head:%s" % (PR_REMOTE_NAME, pr_num, pr_branch_name))
     git.run("git fetch %s %s:%s" % (PUSH_REMOTE_NAME, target_ref, target_branch_name))
     git.run("git checkout %s" % target_branch_name)
-    skip_post_merge_ci = should_skip_post_merge_ci(target_ref)
+    skip_post_merge_ci = should_skip_post_merge_ci(target_ref, pr_num)
 
     had_conflicts = False
     try:
@@ -971,41 +2075,86 @@ def merge_pr(pr_num, target_ref, title, body, pr_repo_desc, pr_author, co_author
         continue_maybe(msg)
         had_conflicts = True
 
-    # Use PR author as the primary author for proper GitHub attribution
-    primary_author = bold_input(
-        'Enter primary author in the format of "name <email>" [%s]: ' % pr_author
+    # The branch's first commit: for a backport PR, the pick _land_via_fork pushed.
+    commits = git.run(
+        ["git", "log", "--reverse", "--no-merges", "--format=%B%x00", "HEAD..%s" % pr_branch_name]
     )
-    if primary_author == "":
-        primary_author = pr_author
-
-    merge_message_flags = []
-
-    merge_message_flags += ["-m", title]
-    if body is not None:
-        # We remove @ symbols from the body to avoid triggering e-mails
-        # to people every time someone creates a public fork of Spark.
-        merge_message_flags += ["-m", body.replace("@", "")]
+    backport = _backport_of(
+        commits.split("\0")[0].strip(), pr_repo_desc.split("/", 1)[-1], target_ref
+    )
+    if backport:
+        # The footer already names the author; a different --author would contradict it.
+        print(
+            "Backport of #%s: keeping its commit message and author, %s."
+            % (backport[0], backport[2])
+        )
+        primary_author = backport[2]
+    else:
+        # Use PR author as the primary author for proper GitHub attribution
+        primary_author = bold_input(
+            'Enter primary author in the format of "name <email>" [%s]: ' % pr_author
+        )
+        if primary_author == "":
+            primary_author = pr_author
 
     committer_name = git.run("git config --get user.name").strip()
     committer_email = git.run("git config --get user.email").strip()
+    signoff = "Signed-off-by: %s <%s>" % (committer_name, committer_email)
+    conflicts = "This patch had conflicts when merged, resolved by\nCommitter: %s <%s>" % (
+        committer_name,
+        committer_email,
+    )
 
-    if had_conflicts:
-        message = "This patch had conflicts when merged, resolved by\nCommitter: %s <%s>" % (
-            committer_name,
-            committer_email,
+    merge_message_flags = ["-m", title]
+    if backport:
+        # The original message already ends with #N's footer and authors (its @s were stripped
+        # at the original merge). No "Closes #<this PR>": that would become the last footer and
+        # hide the branch from #N's merge status. main() closes this PR through the API.
+        # git reads trailers from the last paragraph only, so the conflicts note goes first
+        # and ours join the original's.
+        if had_conflicts:
+            merge_message_flags += ["-m", conflicts]
+        # Deduplicate original authors by email; sign-offs do not credit fixup authors.
+        # From the last footer on: a sampled original's trailer removal can leave the pick's
+        # own lines as a paragraph of their own after it.
+        footer = backport[1][backport[1].rfind(merge_footer_trailer(backport[0])) :]
+        credited = re.findall(
+            r"^(?:Lead-authored-by|Authored-by|Co-authored-by): (.+)$", footer, re.MULTILINE
         )
-        merge_message_flags += ["-m", message]
+        credited_emails = {"<" + a.split("<")[-1] for a in credited}
+        trailers = [backport_pr_trailer(pr_num)]
+        trailers += [
+            "Co-authored-by: %s" % a
+            for a in co_authors
+            if "<" + a.split("<")[-1] not in credited_emails
+        ]
+        message = backport[1]
+        # One sign-off per landing: the pick's own, when it is the merger's, goes, since the
+        # PR it opened landed nothing and this merge signs below.
+        picked = message[: -len(signoff) - 1]
+        if message.endswith("\n" + signoff) and _CHERRY_PICKED_RE.search(
+            picked.rsplit("\n", 1)[-1]
+        ):
+            message = picked
+        merge_message_flags += ["-m", "\n".join([message] + trailers + [signoff])]
+    else:
+        if body is not None:
+            # We remove @ symbols from the body to avoid triggering e-mails
+            # to people every time someone creates a public fork of Spark.
+            merge_message_flags += ["-m", body.replace("@", "")]
+        if had_conflicts:
+            merge_message_flags += ["-m", conflicts]
 
-    # The string "Closes #%s" string is required for GitHub to correctly close the PR
-    merge_message_flags += ["-m", "Closes #%s from %s." % (pr_num, pr_repo_desc)]
+        # The string "Closes #%s" string is required for GitHub to correctly close the PR
+        merge_message_flags += ["-m", "Closes #%s from %s." % (pr_num, pr_repo_desc)]
 
-    authors = "Authored-by:" if len(co_authors) == 0 else "Lead-authored-by:"
-    authors += " %s" % primary_author
-    if len(co_authors) > 0:
-        authors += "\n" + "\n".join(["Co-authored-by: %s" % a for a in co_authors])
-    authors += "\n" + "Signed-off-by: %s <%s>" % (committer_name, committer_email)
+        authors = "Authored-by:" if len(co_authors) == 0 else "Lead-authored-by:"
+        authors += " %s" % primary_author
+        if len(co_authors) > 0:
+            authors += "\n" + "\n".join(["Co-authored-by: %s" % a for a in co_authors])
+        authors += "\n" + signoff
 
-    merge_message_flags += ["-m", authors]
+        merge_message_flags += ["-m", authors]
 
     if skip_post_merge_ci:
         # A leading newline plus git's paragraph separator leaves the two empty lines which
@@ -1034,19 +2183,725 @@ def merge_pr(pr_num, target_ref, title, body, pr_repo_desc, pr_author, co_author
     return merge_hash
 
 
-def _do_cherry_pick(pr_num, merge_hash, pick_ref):
-    """Cherry-pick `merge_hash` onto `pick_ref` and push.
+def _set_skip_trailer(skip):
+    """Amend HEAD so it carries the skip trailer exactly when `skip`; leave it be otherwise,
+    so a retried push sends the same commit. Reads HEAD afresh, keeping any amend made since.
+    """
+    current = git.run(["git", "log", "-1", "--format=%B"])
+    wanted = remove_inherited_post_merge_ci_skip(current)
+    if skip:
+        wanted = append_post_merge_ci_skip(wanted)
+    # %B ends in one more newline than the helpers return.
+    if wanted.rstrip("\n") != current.rstrip("\n"):
+        amend_commit_message(wanted)
 
-    Returns the (pushed ref, pushed commit hash) pair. Raises `SkipCherryPick` if the
-    cherry-pick conflicts and the committer declines to resolve it, after attempting to
-    abort the cherry-pick and restore the working tree.
+
+def _pick_message(commit_body):
+    """A backport's message as _backport_of reads it from the pick's commit body, whether
+    main() has it from the GitHub API or merge_pr from git: LF line ends, no skip-checks, no
+    mentions, no edge whitespace. Mentions are stripped as merge_pr does for any body, keeping
+    the @ inside e-mail addresses.
+
+    >>> _pick_message("Fix @bob\\r\\nA <a@e.org>\\n\\n\\nskip-checks: true\\n")
+    'Fix bob\\nA <a@e.org>'
+    """
+    body = remove_inherited_post_merge_ci_skip(commit_body.replace("\r\n", "\n").strip() + "\n")
+    return _MENTION_RE.sub("", body).strip()
+
+
+def _backport_pr_branch(pr_num, pick_ref):
+    """Fork branch name for a backport PR: stable, PR-traceable, branch-suffixed.
+
+    >>> _backport_pr_branch(123, "branch-4.2")
+    'backport-pr123-branch-4.2'
+    >>> _backport_pr_branch(9, "branch-3.5")
+    'backport-pr9-branch-3.5'
+    """
+    return "backport-pr%s-%s" % (pr_num, pick_ref)
+
+
+def _backport_pr_title(pick_ref, title):
+    """PR title for a backport PR: the merged title with its version tag set to the target.
+
+    The tag goes where Title.parse expects one, so the script can still merge the result.
+    Revert/Reapply and other unparseable titles stay verbatim.
+
+    >>> _backport_pr_title("branch-4.2", "[SPARK-1234][SQL] Fix a thing")
+    '[SPARK-1234][4.2][SQL] Fix a thing'
+    >>> _backport_pr_title("branch-4.x", "[SPARK-1234][4.X][SQL] Fix a thing")
+    '[SPARK-1234][4.X][SQL] Fix a thing'
+    >>> _backport_pr_title("branch-4.2", "[SPARK-1234][4.X][SQL] Fix a thing")
+    '[SPARK-1234][4.2][SQL] Fix a thing'
+    >>> _backport_pr_title("branch-4.2", "[MINOR] Fix typo")
+    '[MINOR][4.2] Fix typo'
+    >>> _backport_pr_title("branch-4.2-preview", "[MINOR] Fix typo")
+    '[MINOR] Fix typo'
+    >>> _backport_pr_title("branch-4.2", 'Revert "[SPARK-1234][SQL] Fix"')
+    'Revert "[SPARK-1234][SQL] Fix"'
+    >>> all(
+    ...     Title.parse(_backport_pr_title("branch-4.2", t))
+    ...     for t in ("[SPARK-1234][SQL] Fix", "[MINOR] Fix typo")
+    ... )
+    True
+    """
+    try:
+        parsed = Title.parse(title)
+    except ValueError:
+        return title
+    version = pick_ref[len("branch-") :].upper()
+    if not _VERSION_TAG_RE.match(version):
+        return title
+    others = [c for c in parsed.components if not _VERSION_TAG_RE.match(c)]
+    return str(Title(parsed.leading, [version] + others, parsed.text))
+
+
+def _remote_repo(url):
+    """`owner/repo` named by a git remote URL, or None.
+
+    >>> _remote_repo("git@github.com:me/spark.git")
+    'me/spark'
+    >>> _remote_repo("https://github.com/apache/spark.git")
+    'apache/spark'
+    >>> _remote_repo("ssh://git@ssh.github.com:443/me/spark.git")
+    'me/spark'
+    >>> _remote_repo("git@github-work:me/spark")
+    'me/spark'
+    >>> _remote_repo("https://gitbox.apache.org/repos/asf/spark.git")
+    'asf/spark'
+    >>> _remote_repo("") is None
+    True
+    """
+    m = re.search(r"[:/]([^/:]+)/([^/:]+?)(?:\.git)?/?$", url)
+    return "%s/%s" % m.groups() if m else None
+
+
+def _remote_url(name):
+    try:
+        return git.run(["git", "remote", "get-url", name]).strip()
+    except Exception:
+        return ""
+
+
+def _remote_push_urls(name):
+    # Where `git push <name>` really goes: pushurl and pushInsteadOf apply.
+    try:
+        return git.run(["git", "remote", "get-url", "--push", "--all", name]).split()
+    except Exception:
+        return []
+
+
+def _fork_owner(pushing=True):
+    """GitHub owner of the fork remote, for a backport PR's `head`. ValueError if unusable.
+
+    The fork is checked by the repository its URL names, not the remote name: an `origin` that
+    was never repointed off apache/spark would otherwise get the backport branch and the PR.
+    A read-only caller passes pushing=False to skip the push-URL check.
+
+    The env knobs are pinned so a committer's own settings cannot fail these at startup:
+
+    >>> from unittest.mock import patch
+    >>> def remotes(fork, owner=""):
+    ...     urls = {"apache": "https://gitbox.apache.org/repos/asf/spark.git",
+    ...             "apache-github": "https://github.com/apache/spark.git", "origin": fork}
+    ...     return patch.multiple(sys.modules[__name__], _remote_url=urls.get, FORK_OWNER=owner,
+    ...                           FORK_REMOTE_NAME="origin", PUSH_REMOTE_NAME="apache",
+    ...                           PR_REMOTE_NAME="apache-github")
+    >>> def owner_of(fork, owner="", push=None):
+    ...     pushes = patch.object(sys.modules[__name__], "_remote_push_urls",
+    ...                           lambda name: [fork] if push is None else push)
+    ...     with remotes(fork, owner), pushes:
+    ...         try:
+    ...             return _fork_owner()
+    ...         except ValueError as e:
+    ...             return "refused" if "is the Apache repo" in str(e) else str(e)
+    >>> owner_of("ssh://git@ssh.github.com:443/me/spark.git")
+    'me'
+    >>> [owner_of(f, owner="me") for f in (
+    ...     "git@github.com:apache/spark.git",
+    ...     "https://gitbox.apache.org/repos/asf/spark.git",
+    ...     "git@gh:Apache/Spark",
+    ... )]
+    ['refused', 'refused', 'refused']
+
+    The branch goes to the push URLs, so they must name the fork too:
+
+    >>> apache = "git@github.com:apache/spark.git"
+    >>> "pushes to " + apache in owner_of("git@github.com:me/spark.git", push=[apache])
+    True
+    >>> owner_of("git@github.com:me/spark.git", push=["https://github.com/Me/spark.git"])
+    'me'
+
+    A github.com URL names its owner; FORK_OWNER only fills in for a host alias:
+
+    >>> owner_of("git@github.com:me/spark.git", owner="someone-else")
+    'me'
+    >>> owner_of("git@gh-alias:me/spark.git", owner="Me")
+    'Me'
+    >>> owner_of("git@gh-alias:me/spark.git").startswith("Cannot tell the GitHub owner")
+    True
+    """
+    url = _remote_url(FORK_REMOTE_NAME)
+    repo = _remote_repo(url)
+    if repo is None:
+        raise ValueError(
+            "No usable %s remote (%r). Set FORK_REMOTE_NAME to your fork's remote."
+            % (FORK_REMOTE_NAME, url)
+        )
+    apache = {"apache/spark"} | {
+        (_remote_repo(_remote_url(r)) or "").lower() for r in (PUSH_REMOTE_NAME, PR_REMOTE_NAME)
+    }
+    if repo.lower() in apache:
+        raise ValueError(
+            "%s remote (%s) is the Apache repo, not a fork. Set FORK_REMOTE_NAME to your "
+            "fork's remote." % (FORK_REMOTE_NAME, url)
+        )
+    for push_url in _remote_push_urls(FORK_REMOTE_NAME) if pushing else []:
+        if (_remote_repo(push_url) or "").lower() != repo.lower():
+            raise ValueError(
+                "%s remote fetches from %s but pushes to %s. Point both at your fork."
+                % (FORK_REMOTE_NAME, url, push_url)
+            )
+    if "github.com" in url:
+        return repo.split("/")[0]
+    if FORK_OWNER:
+        return FORK_OWNER
+    raise ValueError(
+        "Cannot tell the GitHub owner of %s remote (%s); set FORK_OWNER to your GitHub login."
+        % (FORK_REMOTE_NAME, url)
+    )
+
+
+def _landing_choice(pick_branch_name, pick_ref):
+    """Ask how a finished pick lands: [d]irect push, [p] fork + PR, or [s]kip (default).
+
+    Only asked with --prompt-for-branches-during-backport; without it _do_cherry_pick keeps the
+    plain continue_maybe push prompt.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> def choose(answer):
+    ...     with patch("builtins.input", return_value=answer), redirect_stdout(StringIO()):
+    ...         return _landing_choice("PR_TOOL_PICK_PR_1_BRANCH-4.2", "branch-4.2")
+    >>> choose(""), choose("p"), choose("d")
+    ('s', 'p', 'd')
+    """
+    return get_input(
+        "Pick complete (local ref %s). How should it land?\n"
+        "  [d] Push directly to %s/%s\n"
+        "  [p] Push to your fork (%s) and open a backport PR against %s (for CI)\n"
+        "  [s] Skip this branch (default)\n"
+        "Choose [d/p/s]: "
+        % (pick_branch_name, PUSH_REMOTE_NAME, pick_ref, FORK_REMOTE_NAME, pick_ref),
+        {"d": ["d", "direct"], "p": ["p", "pr"], "s": ["s", "skip", ""]},
+    )
+
+
+def _land_via_fork(pr_num, pick_ref, pick_branch_name, title):
+    """Push the pick to the fork and open a backport PR against `pick_ref`.
+
+    Returns the PR URL, or a `fork:<owner>:<branch>` marker if the push worked but the PR did
+    not open. Either failure offers _manual_backport_pr, whose pasted URL wins. Returns None,
+    having pushed nothing, when the fork is unusable or the push fails and no URL was pasted,
+    so the caller can retry, push directly, or skip. The fork branch is script-owned and
+    force-pushed (only after _fork_owner vetted the destination), so a retry updates it. When a
+    backport PR is already open from it, commits may have been added there (fixups), so the
+    committer is asked first; declining keeps that PR untouched and returns its URL.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import Mock, patch
+    >>> def land(owner, created, push_error=None, pasted="", pr=7, body="body\\n", found=None):
+    ...     with (
+    ...         patch("builtins.input", return_value=pasted),
+    ...         patch.multiple(
+    ...             sys.modules[__name__], _fork_owner=Mock(side_effect=[owner]),
+    ...             FORK_REMOTE_NAME="origin",
+    ...         ),
+    ...         patch.object(git, "push", side_effect=push_error) as push,
+    ...         patch.object(git, "run", return_value=body),
+    ...         patch.object(github, "open_pr", return_value=found),
+    ...         patch.object(github, "create_pr", return_value=created) as create,
+    ...         patch.multiple(sys.modules[__name__], _request_original_review=review),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         marker = _land_via_fork(pr, "branch-4.2", "PICK", "[SPARK-1][SQL] Fix")
+    ...     return marker, push.call_args_list, create.call_args_list
+    >>> review = Mock()
+    >>> new_pr = {"html_url": "https://github.com/apache/spark/pull/9", "number": 9}
+    >>> marker, pushes, creates = land("me", new_pr)
+    >>> marker
+    'https://github.com/apache/spark/pull/9'
+    >>> pushes
+    [call('origin', 'PICK', 'backport-pr7-branch-4.2', force=True)]
+    >>> creates[0].args[:3]
+    ('branch-4.2', 'me:backport-pr7-branch-4.2', '[SPARK-1][4.2][SQL] Fix')
+    >>> creates[0].args[3].splitlines()[0]
+    'Backport of #7 to `branch-4.2`.'
+
+    The author of the original PR is asked to review the new one:
+
+    >>> review.call_args.args[:2], review.call_args.args[2] is new_pr, review.call_args.args[3]
+    ((7, 'branch-4.2'), True, 'me')
+    >>> land("me", None)[0]
+    'fork:me:backport-pr7-branch-4.2'
+    >>> land("me", None, push_error=OSError("rejected"))
+    (None, [call('origin', 'PICK', 'backport-pr7-branch-4.2', force=True)], [])
+    >>> land(ValueError("origin is the Apache repo"), None)
+    (None, [], [])
+    >>> land("me", None, pasted="https://github.com/apache/spark/pull/10")[0]
+    'https://github.com/apache/spark/pull/10'
+
+    An open backport PR from that branch is only force-pushed over once the committer agrees:
+
+    >>> found = {"html_url": "https://github.com/apache/spark/pull/8"}
+    >>> land("me", None, pasted="n", found=found)
+    ('https://github.com/apache/spark/pull/8', [], [])
+    >>> marker, pushes, creates = land("me", found, pasted="y", found=found)
+    >>> marker, len(pushes), len(creates)
+    ('https://github.com/apache/spark/pull/8', 1, 1)
+
+    Refreshing that PR asks for no review: it was asked for when the PR was opened.
+
+    >>> review.reset_mock()
+    >>> _ = land("me", found, pasted="y", found=found)
+    >>> review.called
+    False
+
+    From a run on #9, itself a merged backport of #7, the new PR still names #7:
+
+    >>> footer = "Closes #7 from a/b.\\n\\nAuthored-by: A <a@e.org>\\nBackport-PR: #9\\n"
+    >>> _, pushes, creates = land("me", None, pr=9, body=footer)
+    >>> pushes[0].args[2], creates[0].args[3].splitlines()[0]
+    ('backport-pr7-branch-4.2', 'Backport of #7 to `branch-4.2`, the merge of backport PR #9.')
+
+    The dry-run seam fakes both effects, so a dry run takes the success branch:
+
+    >>> with redirect_stdout(StringIO()) as out:
+    ...     DryRunGit().push("origin", "PICK", "backport-pr7-branch-4.2", force=True)
+    ...     created = DryRunGitHub().create_pr("branch-4.2", "me:b", "t", "b")
+    >>> created["html_url"]
+    'https://github.com/apache/spark/pull/DRY-RUN'
+    >>> "would push PICK to origin:backport-pr7-branch-4.2 (forced)" in out.getvalue()
+    True
+    """
+    # merge_pr keeps the original message, footer and author from the pick itself, the
+    # branch's first commit, so the PR body is prose for reviewers.
+    message = git.run(["git", "log", "-1", "--format=%b", pick_branch_name])
+    # A run on a merged backport PR picks a commit whose footer names the original PR, and
+    # _backport_of only accepts the branch named for that one.
+    pr_num = merge_footer_pr(message) or pr_num
+    pr_body = _backport_pr_body(pr_num, pick_ref, message)
+    backport_branch = _backport_pr_branch(pr_num, pick_ref)
+    pr_title = _backport_pr_title(pick_ref, title)
+    push = "git push <your fork> %s:%s" % (pick_branch_name, backport_branch)
+    try:
+        owner = _fork_owner()
+    except Exception as e:
+        print_error("Could not push the pick to your fork: %s" % e)
+        return _manual_backport_pr(pick_ref, pr_title, pr_body, push=push)
+    head = "%s:%s" % (owner, backport_branch)
+    existing = github.open_pr(pick_ref, head)
+    if existing:
+        prompt = (
+            "Backport PR %s is already open from %s. Force-push this pick over it? Commits "
+            "added to it since it was opened, such as fixups, are lost."
+            % (existing["html_url"], head)
+        )
+        if get_input(f"{prompt} (y/N): ", ["y", "n", ""]) != "y":
+            print("Keeping %s as it is." % existing["html_url"])
+            return existing["html_url"]
+    try:
+        git.push(FORK_REMOTE_NAME, pick_branch_name, backport_branch, force=True)
+    except Exception as e:
+        print_error("Could not push the pick to your fork: %s" % e)
+        return _manual_backport_pr(pick_ref, pr_title, pr_body, push=push)
+    created = github.create_pr(pick_ref, head, pr_title, pr_body)
+    if created and created.get("html_url"):
+        print("Backport PR for #%s against %s: %s" % (pr_num, pick_ref, created["html_url"]))
+        if not existing:
+            # A refreshed PR already had its review asked for when it was opened.
+            _request_original_review(pr_num, pick_ref, created, owner)
+        return created["html_url"]
+    print_error("Backport PR was not opened (see above); the pick is on %s." % head)
+    return _manual_backport_pr(pick_ref, pr_title, pr_body, head=head) or "fork:%s" % head
+
+
+def _backport_pr_body(original, pick_ref, message):
+    """The description of a backport PR of `original`, given the pick's commit `message`.
+
+    It is for the PR's reviewers: merge_pr reads what to commit from the pick, the branch's
+    first commit, so the description carries no markers and can be edited freely.
+
+    >>> footer = "Closes #7 from a/b.\\n\\nAuthored-by: A <a@e.org>\\nSigned-off-by: M <m@e.org>"
+    >>> pick = "Fix\\n\\n" + footer + "\\n(cherry picked from commit 0123abc)"
+    >>> body = _backport_pr_body(7, "branch-4.2", pick)
+    >>> print(body.split("\\n\\n")[0])
+    Backport of #7 to `branch-4.2`, cherry-picked from 0123abc.
+    >>> "keeps #7's message, footer and author" in body
+    True
+
+    Below that, the pick's message is reproduced so reviewers can read what the change does
+    without opening #7. Mentions are stripped, so it pings no one; e-mail addresses stay:
+
+    >>> print(_backport_pr_body(7, "branch-4.2", "Fix, thanks @bob\\n\\n" + footer)
+    ...       .split("\\n\\n---\\n\\n")[1])
+    Fix, thanks bob
+    <BLANKLINE>
+    Closes #7 from a/b.
+    <BLANKLINE>
+    Authored-by: A <a@e.org>
+    Signed-off-by: M <m@e.org>
+
+    A pick of a merged backport PR names it, so reviewers see the whole chain:
+
+    >>> chained = pick + "\\nBackport-PR: #8\\nSigned-off-by: M <m@e.org>"
+    >>> chained += "\\n(cherry picked from commit 4567def)\\nSigned-off-by: M <m@e.org>"
+    >>> _backport_pr_body(7, "branch-4.1", chained).splitlines()[0]
+    'Backport of #7 to `branch-4.1`, cherry-picked from 4567def, the merge of backport PR #8.'
+    """
+    lead = ["Backport of #%s to `%s`" % (original, pick_ref)]
+    picked = _CHERRY_PICKED_RE.findall(message)
+    if picked:
+        lead.append("cherry-picked from %s" % picked[-1])
+    via = backport_pr(message)
+    if via:
+        lead.append("the merge of backport PR #%s" % via)
+    return (
+        "%s.\n\nOpened by `dev/merge_spark_pr.py`. Merging this PR with the script commits its "
+        "first commit's message, which keeps #%s's message, footer and author, and adds "
+        "`Backport-PR` with this PR's number and the merger's sign-off. Fixups go in as further "
+        "commits; their authors get `Co-authored-by`. The picked commit's message follows."
+        "\n\n---\n\n%s" % (", ".join(lead), original, _pick_message(message))
+    )
+
+
+def _request_original_review(original, pick_ref, created, opener):
+    """Ask the author of `original` to review its new backport PR `created` (the API's JSON).
+
+    Skipped when that author is `opener`, as GitHub refuses a review request from a PR's own
+    author. GitHub only takes review requests for the repository's collaborators, so when the
+    request fails, a comment mentioning the author asks instead.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> def ask(author, requested=True, opener="me"):
+    ...     with (
+    ...         redirect_stdout(StringIO()),
+    ...         patch.object(github, "pr_author", return_value=author),
+    ...         patch.object(github, "request_review",
+    ...                      return_value={} if requested else None) as request,
+    ...         patch.object(github, "comment") as comment,
+    ...     ):
+    ...         _request_original_review(7, "branch-4.2", {"number": 9}, opener)
+    ...     return request.call_args_list, comment.call_args_list
+    >>> ask("alice")
+    ([call(9, 'alice')], [])
+    >>> ask("alice", requested=False)[1][0].args
+    (9, '@alice, could you review this backport of your #7 to `branch-4.2`?')
+    >>> ask("Me"), ask(None)
+    (([], []), ([], []))
+    """
+    author = github.pr_author(original)
+    if not author or author.lower() == opener.lower() or "number" not in created:
+        return
+    if github.request_review(created["number"], author) is not None:
+        print("Requested a review from %s, the author of #%s." % (author, original))
+        return
+    github.comment(
+        created["number"],
+        "@%s, could you review this backport of your #%s to `%s`?" % (author, original, pick_ref),
+    )
+
+
+def _manual_backport_pr(pick_ref, title, body, push=None, head=None):
+    """Walk the committer through opening the backport PR by hand; the URL pasted, or None.
+
+    `push` is the command still needed to get the pick onto the fork; `head` is the fork
+    branch when it is already there.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> with (
+    ...     patch("builtins.input", return_value="https://github.com/apache/spark/pull/9"),
+    ...     redirect_stdout(StringIO()) as out,
+    ... ):
+    ...     url = _manual_backport_pr("branch-4.2", "T", "Backport of #7.", head="me:b")
+    >>> url
+    'https://github.com/apache/spark/pull/9'
+    >>> "compare/branch-4.2...me:b?expand=1" in out.getvalue()
+    True
+    >>> with patch("builtins.input", return_value=""), redirect_stdout(StringIO()) as out:
+    ...     url = _manual_backport_pr("branch-4.2", "T", "B", push="git push <your fork> P:b")
+    >>> url is None, "git push <your fork> P:b" in out.getvalue()
+    (True, True)
+    """
+    print("To open the backport PR by hand, against %s:" % pick_ref)
+    if push:
+        print("  %s  (before you skip: the local ref goes away with it)" % push)
+        print("  then open a PR from that branch")
+    if head:
+        print("  https://github.com/apache/spark/compare/%s...%s?expand=1" % (pick_ref, head))
+    print(
+        "Title:\n%s\nBody (merging with this script keeps the original's message and author "
+        "from the branch's first commit, the pick, so keep it first and keep the branch name):"
+        "\n%s" % (title, body)
+    )
+    url = get_input(
+        "Paste the backport PR URL once it is open (Enter to skip): ",
+        r"^(https://github\.com/apache/spark/pull/\d+)?$",
+        ignore_case=False,
+    )
+    return url or None
+
+
+def _landed(marker):
+    """Whether a pick's marker means it landed on the Apache branch.
+
+    A direct push returns a bare commit hash (landed); the backport-PR paths return a PR URL
+    (`https://`) or a `fork:` marker (PR not opened), both pending.
+
+    >>> [_landed(m) for m in ("deadbeef", "https://x/pull/9", "fork:o:backport-pr1-branch-4.2")]
+    [True, False, False]
+    """
+    return not marker.startswith(("https://", "fork:"))
+
+
+class _PickLedger:
+    """Where the change is during a run, for main()'s two pick loops.
+
+    `landed` (the merge sink, footer branches, direct pushes) drives Upstream-First and JIRA
+    fix versions, so neither treats an open backport PR as having the change. `pending` maps
+    branches with only a backport PR, from this run or an earlier one, to their markers.
+    `seen()` is both, kept out of the prompt default. `commits` is this run's picks.
+
+    >>> picks = _PickLedger(["master"], pending={"branch-4.1": "https://x/pull/8"})
+    >>> picks.record([("branch-4.x", "abc"), ("branch-4.3", "https://x/pull/9")])
+    >>> picks.record([("branch-4.2", "fork:me:backport-pr7-branch-4.2")])
+    >>> picks.landed, sorted(picks.pending)
+    (['master', 'branch-4.x'], ['branch-4.1', 'branch-4.2', 'branch-4.3'])
+    >>> sorted(picks.seen())
+    ['branch-4.1', 'branch-4.2', 'branch-4.3', 'branch-4.x', 'master']
+    >>> [ref for ref, _ in picks.commits]
+    ['branch-4.x', 'branch-4.3', 'branch-4.2']
+    >>> picks.record([("branch-4.1", "def")])
+    >>> picks.landed[-1], "branch-4.1" in picks.pending
+    ('branch-4.1', False)
+    """
+
+    def __init__(self, landed, pending=None):
+        self.landed = list(landed)
+        self.pending = dict(pending or {})
+        self.commits = []
+
+    def seen(self):
+        return tuple(self.landed) + tuple(self.pending)
+
+    def record(self, picked):
+        for ref, marker in picked:
+            if _landed(marker):
+                self.landed.append(ref)
+                self.pending.pop(ref, None)
+            else:
+                self.pending[ref] = marker
+        self.commits += picked
+
+
+def _finish_landed(record, pair):
+    """Record a landed pick, then leave its branch. Both can fail or stop the run ([a]bort),
+    so the pick is recorded first."""
+    if record:
+        record(pair)
+    _restore_original_head()
+    clean_up()
+
+
+def _do_cherry_pick(pr_num, merge_hash, pick_ref, title="", pending_sibling=None, record=None):
+    """Cherry-pick `merge_hash` onto `pick_ref` and land it.
+
+    Returns (pick_ref, marker), where the marker says how it landed (see _landed):
+    a commit hash for a direct push (landed), a PR URL for a backport PR, or
+    `fork:<owner>:<branch>` when the fork push worked but the PR did not open (both pending).
+    `record` gets that pair as soon as it lands, before the checkout and cleanup that follow.
+    `pending_sibling` is the (branch-M.x, marker) whose backport is only pending; a direct push
+    then needs an explicit maintenance-only confirmation. Raises `SkipCherryPick` when the
+    committer declines to resolve a conflict (after aborting the pick), declines the
+    binding-policy or compile-check prompt, or answers [s]kip at the landing prompt. Past the
+    conflict nothing is aborted: the committed pick and its temporary branch are discarded,
+    and uncommitted edits must be stashed first (see continue_maybe). A failed fork landing
+    or direct push returns to the landing prompt with the pick kept.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import Mock, call, patch
+    >>> policy, compile_check = Mock(), Mock()
+    >>> def land(answers, via_fork=(), push_error=None):
+    ...     tip = ["pre\\n"]
+    ...     def run(cmd):
+    ...         if "cherry-pick" in cmd:
+    ...             tip[0] = "head\\n"
+    ...         return tip[0]
+    ...     with (
+    ...         patch("builtins.input", side_effect=answers),
+    ...         patch.object(git, "run", side_effect=run),
+    ...         patch.object(
+    ...             sys.modules[__name__], "should_skip_post_merge_ci", return_value=False
+    ...         ),
+    ...         patch.object(git, "push", side_effect=push_error) as push,
+    ...         patch.multiple(sys.modules[__name__], maybe_binding_policy_warning=policy,
+    ...                        maybe_compile_check=compile_check, clean_up=Mock(),
+    ...                        _land_via_fork=Mock(side_effect=via_fork),
+    ...                        PROMPT_FOR_BRANCHES_DURING_BACKPORT=True),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         try:
+    ...             return _do_cherry_pick(1, "feed", "branch-4.2"), push.call_args_list
+    ...         except SkipCherryPick:
+    ...             return "skipped", push.call_args_list
+    >>> land(["p"], via_fork=["https://x/pull/9"])
+    (('branch-4.2', 'https://x/pull/9'), [])
+    >>> land(["p", "s"], via_fork=[None])
+    ('skipped', [])
+    >>> result, pushes = land(["d"])
+    >>> result, pushes == [call(PUSH_REMOTE_NAME, "PR_TOOL_PICK_PR_1_BRANCH-4.2", "branch-4.2")]
+    (('branch-4.2', 'head'), True)
+    >>> land(["d", "s"], push_error=OSError("rejected"))[0]
+    'skipped'
+
+    Each pre-push check ran once per pick, the binding-policy one against the pre-pick head:
+
+    >>> policy.call_args_list == [call("branch-4.2", "pre")] * 4
+    True
+    >>> compile_check.call_args_list == [call(pushes[0].args[1])] * 4
+    True
+
+    Every exit restores the original checkout, waiting out local edits, before cleaning up. A
+    landing is recorded before both, so a refused checkout or an [a]bort there loses nothing;
+    a skip, and a landing that fails, record nothing:
+
+    >>> def leaves(answers, via_fork=("https://x/pull/9",), **effects):
+    ...     steps = Mock()
+    ...     steps.fork.side_effect = via_fork
+    ...     for name, effect in effects.items():
+    ...         getattr(steps, name).side_effect = effect
+    ...     with (
+    ...         patch("builtins.input", side_effect=answers),
+    ...         patch.object(git, "run", return_value="abc\\n"),
+    ...         patch.object(git, "push", steps.push),
+    ...         patch.multiple(sys.modules[__name__], maybe_binding_policy_warning=Mock(),
+    ...                        maybe_compile_check=Mock(), clean_up=steps.clean_up,
+    ...                        _restore_original_head=steps.restore, _land_via_fork=steps.fork,
+    ...                        should_skip_post_merge_ci=Mock(return_value=False),
+    ...                        PROMPT_FOR_BRANCHES_DURING_BACKPORT=True),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         try:
+    ...             _do_cherry_pick(1, "feed", "branch-4.2", record=steps.record)
+    ...         except (SkipCherryPick, SystemExit):
+    ...             pass
+    ...     return [name for name, _, _ in steps.mock_calls], [
+    ...         c.args[0] for c in steps.record.call_args_list]
+    >>> leaves(["s"])
+    (['restore', 'clean_up'], [])
+    >>> leaves(["p"])
+    (['fork', 'record', 'restore', 'clean_up'], [('branch-4.2', 'https://x/pull/9')])
+    >>> leaves(["d"])
+    (['push', 'record', 'restore', 'clean_up'], [('branch-4.2', 'abc')])
+    >>> leaves(["p", "s"], via_fork=[None])
+    (['fork', 'restore', 'clean_up'], [])
+    >>> leaves(["d", "s"], push=OSError("rejected"))
+    (['push', 'restore', 'clean_up'], [])
+    >>> leaves(["d"], restore=SystemExit(-1))
+    (['push', 'record', 'restore'], [('branch-4.2', 'abc')])
+    >>> leaves(["p"], restore=SystemExit(-1))
+    (['fork', 'record', 'restore'], [('branch-4.2', 'https://x/pull/9')])
+
+    A sampled pick carries the skip trailer only when pushed to apache, so [p] always sends
+    the fork a head without it. Both keep an amend the committer made during the checks.
+
+    >>> amends = []
+    >>> def sampled(answers, push_error=None):
+    ...     amends.clear()
+    ...     head = {"message": "Fix\\n\\nCloses #1 from a/b.\\n"}
+    ...     def committer_amends(*args):  # e.g. after the dirty-tree warning
+    ...         head["message"] = "Fixed\\n\\nCloses #1 from a/b.\\n"
+    ...     def run(cmd):
+    ...         if cmd[:3] == ["git", "commit", "--amend"]:
+    ...             assert "--only" in cmd, cmd  # staged edits stay out of the push
+    ...             amends.append(cmd)
+    ...             head["message"] = cmd[-1]
+    ...         return head["message"] + "\\n" if "--format=%B" in cmd else "head\\n"
+    ...     pushed = []
+    ...     def push(remote, *args, force=False):
+    ...         where = "apache" if remote == PUSH_REMOTE_NAME and not force else remote
+    ...         message = head["message"]
+    ...         pushed.append((where, message.count(POST_MERGE_CI_SKIP_TRAILER), message[:5]))
+    ...         if push_error and len(pushed) == 1:
+    ...             raise push_error
+    ...     def fork(*args):
+    ...         push("fork")
+    ...         return "https://x/pull/9"
+    ...     with (
+    ...         patch("builtins.input", side_effect=answers),
+    ...         patch.object(git, "run", side_effect=run),
+    ...         patch.object(git, "push", side_effect=push),
+    ...         patch.multiple(sys.modules[__name__], maybe_binding_policy_warning=Mock(),
+    ...                        maybe_compile_check=committer_amends, clean_up=Mock(),
+    ...                        should_skip_post_merge_ci=Mock(return_value=True),
+    ...                        _land_via_fork=fork, PROMPT_FOR_BRANCHES_DURING_BACKPORT=True),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         _do_cherry_pick(1, "feed", "branch-4.x")
+    ...     return pushed
+    >>> sampled(["p"]), len(amends)
+    ([('fork', 0, 'Fixed')], 0)
+    >>> sampled(["d"]), len(amends)
+    ([('apache', 1, 'Fixed')], 1)
+
+    A retried [d] pushes the same commit, in case the failed push did land:
+
+    >>> sampled(["d", "d"], push_error=OSError("rejected")), len(amends)
+    ([('apache', 1, 'Fixed'), ('apache', 1, 'Fixed')], 1)
+    >>> sampled(["d", "p"], push_error=OSError("rejected"))
+    [('apache', 1, 'Fixed'), ('fork', 0, 'Fixed')]
+
+    Without --prompt-for-branches-during-backport the push prompt is the plain y/N one: N
+    skips the branch, and a failed push ends the run instead of asking again:
+
+    >>> def plain(answer, push_error=None):
+    ...     with (
+    ...         patch("builtins.input", return_value=answer),
+    ...         patch.object(git, "run", return_value="abc\\n"),
+    ...         patch.object(git, "push", side_effect=push_error) as push,
+    ...         patch.multiple(sys.modules[__name__], maybe_binding_policy_warning=Mock(),
+    ...                        maybe_compile_check=Mock(), clean_up=Mock(),
+    ...                        _restore_original_head=Mock(), _land_via_fork=Mock(),
+    ...                        should_skip_post_merge_ci=Mock(return_value=False)),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         try:
+    ...             return _do_cherry_pick(1, "feed", "branch-4.2"), push.call_count
+    ...         except (SkipCherryPick, SystemExit) as e:
+    ...             return type(e).__name__, push.call_count
+    >>> plain("y"), plain("n"), plain("y", push_error=OSError("rejected"))
+    ((('branch-4.2', 'abc'), 1), ('SkipCherryPick', 0), ('SystemExit', 1))
     """
     pick_branch_name = "%s_PICK_PR_%s_%s" % (BRANCH_PREFIX, pr_num, pick_ref.upper())
 
     git.run("git fetch %s %s:%s" % (PUSH_REMOTE_NAME, pick_ref, pick_branch_name))
     git.run("git checkout %s" % pick_branch_name)
     pick_head = git.run("git rev-parse HEAD").strip()
-    skip_post_merge_ci = should_skip_post_merge_ci(pick_ref)
+    skip_post_merge_ci = should_skip_post_merge_ci(pick_ref, pr_num)
+    if skip_post_merge_ci:
+        # The merge is already pushed, so stopping here still reaches the JIRA update in main().
+        # Resolving the ticket then and again on the rerun leaves e.g. both 5.0.0 and 4.4.0,
+        # where a single run records only 4.4.0.
+        print_warning(
+            "If you stop this pick to rerun, answer N to 'Would you like to update an "
+            "associated JIRA?' first. The rerun updates the JIRA."
+        )
 
     try:
         git.run(
@@ -1080,24 +2935,70 @@ def _do_cherry_pick(pr_num, merge_hash, pick_ref):
         else:
             print("Cherry-pick already completed manually; continuing with the backport.")
 
-    raw_message = git.run(["git", "log", "-1", "--format=%B"])
-    updated_message = remove_inherited_post_merge_ci_skip(raw_message)
-    if skip_post_merge_ci:
-        updated_message = append_post_merge_ci_skip(updated_message)
-    if updated_message != raw_message:
-        amend_commit_message(updated_message)
+    _set_skip_trailer(False)
 
-    continue_maybe(
-        "Pick complete (local ref %s). Push to %s?" % (pick_branch_name, PUSH_REMOTE_NAME)
-    )
+    maybe_binding_policy_warning(pick_ref, pick_head)
+    maybe_compile_check(pick_branch_name)
 
-    try:
-        git.push(PUSH_REMOTE_NAME, pick_branch_name, pick_ref)
-    except Exception as e:
-        fail("Exception while pushing: %s" % e)
+    if not PROMPT_FOR_BRANCHES_DURING_BACKPORT:
+        # The fork is never used: N skips this branch and a failed push ends the run, as
+        # before the backport-PR path existed.
+        continue_maybe(
+            "Pick complete (local ref %s). Push to %s?" % (pick_branch_name, PUSH_REMOTE_NAME),
+            True,
+        )
+        _set_skip_trailer(skip_post_merge_ci)
+        pick_hash = git.run("git rev-parse %s" % pick_branch_name).strip()
+        try:
+            git.push(PUSH_REMOTE_NAME, pick_branch_name, pick_ref)
+        except Exception as e:
+            fail("Exception while pushing: %s" % e)
+        _finish_landed(record, (pick_ref, pick_hash))
+        print("Pull request #%s picked into %s!" % (pr_num, pick_ref))
+        print("Pick hash: %s" % pick_hash)
+        return pick_ref, pick_hash
 
-    pick_hash = git.run("git rev-parse %s" % pick_branch_name).strip()
-    clean_up()
+    while True:
+        choice = _landing_choice(pick_branch_name, pick_ref)
+        if choice == "s":
+            # Restore the original checkout and drop the temp PICK_PR_* branches, as the
+            # continue_maybe decline path does; otherwise a later pick of the same ref fails
+            # when `git fetch` tries to update the checked-out branch.
+            print("Skipping this branch; the merge continues.")
+            _restore_original_head()
+            clean_up()
+            raise SkipCherryPick()
+        if choice == "p":
+            _set_skip_trailer(False)
+            marker = _land_via_fork(pr_num, pick_ref, pick_branch_name, title)
+            if marker:
+                _finish_landed(record, (pick_ref, marker))
+                return pick_ref, marker
+            # Nothing was pushed and the pick is intact: retry, push directly, or skip.
+            continue
+        if pending_sibling:
+            sibling, marker = pending_sibling
+            prompt = (
+                "Upstream-First: %s has only a pending backport (%s). Push %s directly as a "
+                "%s-only maintenance fix?" % (sibling, marker, pick_ref, pick_ref)
+            )
+            if get_input(f"{prompt} (y/N): ", ["y", "n", ""]) != "y":
+                continue
+        # Only a direct push gets the skip trailer: on a fork head it would skip the PR's CI.
+        _set_skip_trailer(skip_post_merge_ci)
+        pick_hash = git.run("git rev-parse %s" % pick_branch_name).strip()
+        try:
+            git.push(PUSH_REMOTE_NAME, pick_branch_name, pick_ref)
+            break
+        except Exception as e:
+            # Likely a race with another push during the compile. The pick is stale then, so
+            # only [p] (which keeps it, on the fork) or [s] (which discards it) can get out.
+            print_error(
+                "Exception while pushing: %s\nIf %s moved, pushing fails again; use [p] or [s]."
+                % (e, pick_ref)
+            )
+
+    _finish_landed(record, (pick_ref, pick_hash))
 
     print("Pull request #%s picked into %s!" % (pr_num, pick_ref))
     print("Pick hash: %s" % pick_hash)
@@ -1124,13 +3025,113 @@ def branches_with_merge_footer(pr_num, branch_names):
     return [b for b in branch_names if b in landed]
 
 
+def pending_fork_backports(pr_num, branch_names):
+    """{branch: PR URL} for release branches with an open backport PR from an earlier run.
+
+    That PR leaves no merge footer, only its backport-pr<N>-<branch> branch on the fork, so look
+    there first and then confirm the PR is still open: a closed one's branch often lingers.
+    Best-effort like branches_with_merge_footer: an unusable fork or a failure reports nothing.
+    Without --prompt-for-branches-during-backport the fork is not looked at, so nothing is found.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> heads = "abc\\trefs/heads/backport-pr7-branch-4.x\\n"
+    >>> heads += "abc\\trefs/heads/backport-pr7-branch-4.1\\n"
+    >>> def open_pr(base, head):
+    ...     return {"html_url": "https://x/pull/9"} if base == "branch-4.x" else None
+    >>> m = sys.modules[__name__]
+    >>> with (
+    ...     patch.multiple(m, FORK_REMOTE_NAME="origin", _fork_owner=lambda pushing=True: "me",
+    ...                    PROMPT_FOR_BRANCHES_DURING_BACKPORT=True),
+    ...     patch.object(git, "run", return_value=heads) as run,
+    ...     patch.object(github, "open_pr", side_effect=open_pr) as gh,
+    ... ):
+    ...     pending_fork_backports(7, ["branch-4.x", "branch-4.2", "branch-4.1"])
+    {'branch-4.x': 'https://x/pull/9'}
+    >>> run.call_args[0][0]
+    ['git', 'ls-remote', '--heads', 'origin', 'refs/heads/backport-pr7-*']
+    >>> [c.args for c in gh.call_args_list]
+    [('branch-4.x', 'me:backport-pr7-branch-4.x'), ('branch-4.1', 'me:backport-pr7-branch-4.1')]
+
+    An unusable fork is never queried, nor is any fork without the flag:
+
+    >>> with patch.object(m, "_fork_owner") as owner, patch.object(git, "run") as run:
+    ...     found = pending_fork_backports(7, ["branch-4.x"])
+    >>> found, owner.call_count, run.call_count
+    ({}, 0, 0)
+    >>> with (
+    ...     patch.object(m, "PROMPT_FOR_BRANCHES_DURING_BACKPORT", True),
+    ...     patch.object(m, "_fork_owner", side_effect=ValueError("origin is the Apache repo")),
+    ...     patch.object(git, "run") as run,
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     found = pending_fork_backports(7, ["branch-4.x"])
+    >>> found, run.call_count
+    ({}, 0)
+    """
+    if not PROMPT_FOR_BRANCHES_DURING_BACKPORT:
+        return {}
+    pattern = "refs/heads/%s*" % _backport_pr_branch(pr_num, "")
+    try:
+        owner = _fork_owner(pushing=False)
+        out = git.run(["git", "ls-remote", "--heads", FORK_REMOTE_NAME, pattern])
+    except Exception as e:
+        print_error("Not looking for earlier backport PRs of #%s: %s" % (pr_num, e))
+        return {}
+    on_fork = {line.split("refs/heads/", 1)[-1] for line in out.splitlines()}
+    pending = {}
+    for b in branch_names:
+        branch = _backport_pr_branch(pr_num, b)
+        if branch in on_fork:
+            pr = github.open_pr(b, "%s:%s" % (owner, branch))
+            if pr:
+                pending[b] = pr["html_url"]
+    return pending
+
+
+def _seed_picks(original, target_ref, branch_names):
+    """The ledger for picks of PR `original` after it, or a backport PR of it, reached
+    `target_ref`: the branches with its footer are landed, those with an open backport PR on
+    the fork are pending.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> with (
+    ...     patch.multiple(
+    ...         sys.modules[__name__],
+    ...         branches_with_merge_footer=lambda pr, names: ["branch-4.x"] if pr == 7 else [],
+    ...         pending_fork_backports=lambda pr, names: {"branch-4.x": "u", "branch-4.1": "v"}
+    ...         if pr == 7 else {},
+    ...     ),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     picks = _seed_picks(7, "branch-4.2", ["branch-4.x", "branch-4.2", "branch-4.1"])
+    >>> picks.landed, picks.pending
+    (['branch-4.2', 'branch-4.x'], {'branch-4.1': 'v'})
+    """
+    landed = [target_ref] + [
+        b for b in branches_with_merge_footer(original, branch_names) if b != target_ref
+    ]
+    if len(landed) > 1:
+        print("Already backported to: %s" % ", ".join(landed[1:]))
+    # An earlier run's backport PR leaves no footer, only its branch on the fork. Treat it as
+    # pending so Upstream-First does not re-pick it, and keep it out of the prompt default.
+    pending = {
+        b: m for b, m in pending_fork_backports(original, branch_names).items() if b not in landed
+    }
+    if pending:
+        print("Backport PR branches already on your fork: %s" % ", ".join(pending))
+    return _PickLedger(landed, pending)
+
+
 def default_pick_branch(branch_names, already_picked):
-    """Highest-ranked release branch that has not already received the change, or None.
+    """Highest-ranked release branch not in `already_picked`, or None.
 
     `branch_names` is ordered newest-first (see `semver_branch_rank`) and `already_picked`
-    holds the branches the change is known to be on, so the prompt never defaults to a
-    branch where the cherry-pick would come up empty. Returns None when every known branch
-    already has it, so callers can say so instead of offering an empty pick.
+    holds the branches kept out of the default: those the change is on, and those with an
+    open backport PR for it. Returns None when that is every known branch.
 
     >>> default_pick_branch(["branch-4.x", "branch-4.3", "branch-4.2"], ("branch-4.x",))
     'branch-4.3'
@@ -1172,20 +3173,175 @@ def _upstream_first_sibling(target_ref, pick_ref, branch_names, already_picked):
     return None
 
 
-def cherry_pick(pr_num, merge_hash, default_branch, branch_names, target_ref, already_picked=()):
+def cherry_pick(
+    pr_num,
+    merge_hash,
+    default_branch,
+    branch_names,
+    target_ref,
+    already_picked=(),
+    title="",
+    pending=None,
+    record=None,
+):
     """Prompt for a target branch and cherry-pick `merge_hash` onto it.
 
     Enforces the Upstream-First policy (see header comment) via
     `_upstream_first_sibling`: when the PR was merged into master and the committer
     types a branch-M.N target while branch-M.x is also a known release branch AND
-    has not already received this commit, prompt to confirm whether to pick into
+    has not landed this commit (`already_picked`), prompt to confirm whether to pick into
     BOTH (the policy-compliant default) or branch-M.N only (treated as a
-    maintenance-only bugfix). Returns the list of (ref, commit_hash) pairs actually
-    picked into, so the main loop can advance its remaining-branches list correctly
-    and record each backport commit for the merge comment. The list is empty (or, for the
-    Upstream-First two-branch path, holds only what landed) when the committer declines to
-    resolve a conflict, so the caller simply offers the next branch and still resolves JIRA.
+    maintenance-only bugfix). If branch-M.x only has a pending backport (`pending` maps
+    ref -> marker), it is not picked again; branch-M.N alone may still go to a backport PR,
+    but a direct push needs the maintenance-only confirmation. The same holds inside the
+    both-branches path when branch-M.x goes to a backport PR.
+
+    `record` gets each (ref, marker) pair, markers as in `_do_cherry_pick`, as soon as it lands,
+    and main() learns of picks only through it, so one survives a later pick that ends the run.
+    A branch is skipped, recording nothing, on any SkipCherryPick trigger; the caller then
+    offers the next branch and still resolves JIRA. The returned list repeats the recorded
+    pairs; nothing reads it. `title` is the normalized PR title, for the backport-PR path only.
+
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> url = "https://github.com/apache/spark/pull/9"
+    >>> def pick(answers, results, pending=None):
+    ...     with (
+    ...         patch("builtins.input", side_effect=answers),
+    ...         patch.object(sys.modules[__name__], "_do_cherry_pick", side_effect=results) as do,
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         cherry_pick(1, "abc", "branch-4.2", ["branch-4.x", "branch-4.2"], "master",
+    ...                     already_picked=("master",), pending=pending)
+    ...     return [(c.args[2], c.kwargs.get("pending_sibling")) for c in do.call_args_list]
+
+    A branch-4.x with only a pending backport PR is not re-picked, and gates branch-4.2:
+
+    >>> pick([""], [("branch-4.2", "def")], pending={"branch-4.x": url})
+    [('branch-4.2', ('branch-4.x', 'https://github.com/apache/spark/pull/9'))]
+
+    Same inside [b]oth once branch-4.x goes to a backport PR; a landed one does not gate:
+
+    >>> pick(["", ""], [("branch-4.x", url), ("branch-4.2", "def")])
+    [('branch-4.x', None), ('branch-4.2', ('branch-4.x', 'https://github.com/apache/spark/pull/9'))]
+    >>> pick(["", ""], [("branch-4.x", "abc"), ("branch-4.2", "def")])
+    [('branch-4.x', None), ('branch-4.2', None)]
+
+    With a pending sibling, [d] asks for the maintenance-only confirmation; declining it
+    returns to the landing prompt, so nothing reaches the Apache remote:
+
+    >>> with (
+    ...     patch("builtins.input", side_effect=["d", "", "s"]) as inp,
+    ...     patch.object(git, "run", return_value="abc\\n"),
+    ...     patch.object(git, "push") as push,
+    ...     patch.object(sys.modules[__name__], "maybe_binding_policy_warning"),
+    ...     patch.object(sys.modules[__name__], "maybe_compile_check"),
+    ...     patch.object(sys.modules[__name__], "PROMPT_FOR_BRANCHES_DURING_BACKPORT", True),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     try:
+    ...         _do_cherry_pick(1, "abc", "branch-4.2", pending_sibling=("branch-4.x", url))
+    ...     except SkipCherryPick:
+    ...         pass
+    >>> push.call_count, ["maintenance fix" in c.args[0] for c in inp.call_args_list]
+    (0, [False, True, False])
+
+    Accepting it pushes; [p] needs no confirmation; [s] skips without ending the run; and
+    [b]oth keeps a pending branch-4.x when branch-4.2 is skipped:
+
+    >>> from unittest.mock import Mock
+    >>> def land(answers, fork=url):
+    ...     with (
+    ...         patch("builtins.input", side_effect=answers) as inp,
+    ...         patch.object(git, "run", return_value="abc\\n"),
+    ...         patch.object(git, "push") as push,
+    ...         patch.multiple(sys.modules[__name__], maybe_binding_policy_warning=Mock(),
+    ...                        maybe_compile_check=Mock(), clean_up=Mock(),
+    ...                        should_skip_post_merge_ci=Mock(return_value=False),
+    ...                        _land_via_fork=Mock(return_value=fork),
+    ...                        PROMPT_FOR_BRANCHES_DURING_BACKPORT=True),
+    ...         redirect_stdout(StringIO()),
+    ...     ):
+    ...         try:
+    ...             result = _do_cherry_pick(1, "abc", "branch-4.2",
+    ...                                      pending_sibling=("branch-4.x", url))
+    ...         except SkipCherryPick:
+    ...             result = "skipped"
+    ...     asked = ["maintenance fix" in c.args[0] for c in inp.call_args_list]
+    ...     return result, push.call_count, asked
+    >>> land(["d", "y"])
+    (('branch-4.2', 'abc'), 1, [False, True])
+    >>> land(["p"])
+    (('branch-4.2', 'https://github.com/apache/spark/pull/9'), 0, [False])
+    >>> pick([""], [SkipCherryPick()], pending={"branch-4.x": url})
+    [('branch-4.2', ('branch-4.x', 'https://github.com/apache/spark/pull/9'))]
+    >>> with (
+    ...     patch("builtins.input", side_effect=["", ""]),
+    ...     patch.object(sys.modules[__name__], "_do_cherry_pick",
+    ...                  side_effect=[("branch-4.x", url), SkipCherryPick()]),
+    ...     redirect_stdout(StringIO()),
+    ... ):
+    ...     both = cherry_pick(1, "abc", "branch-4.2", ["branch-4.x", "branch-4.2"], "master",
+    ...                        already_picked=("master",))
+    >>> both
+    [('branch-4.x', 'https://github.com/apache/spark/pull/9')]
+
+    Each pick site records what lands, in order, and a skipped pick records nothing; the
+    branch-M.x pick survives a branch-M.N pick that is skipped or ends the run:
+
+    >>> def picks(branch, choice="", ends=(), skips=(), pending=None):
+    ...     recorded = []
+    ...     def do(pr_num, merge_hash, ref, record, **kwargs):
+    ...         if ref in ends:
+    ...             sys.exit(-1)  # e.g. [a]bort at the checkout-retry prompt
+    ...         if ref in skips:
+    ...             raise SkipCherryPick()
+    ...         record((ref, "abc"))
+    ...         return ref, "abc"
+    ...     with (
+    ...         patch.multiple(sys.modules[__name__], _do_cherry_pick=do,
+    ...                        get_input=lambda *a: choice),
+    ...         patch("builtins.input", return_value=branch), redirect_stdout(StringIO()),
+    ...     ):
+    ...         try:
+    ...             cherry_pick(1, "abc", branch, ["branch-4.x", "branch-4.2"], "master",
+    ...                         already_picked=("master",), pending=pending,
+    ...                         record=recorded.append)
+    ...         except SystemExit:
+    ...             pass
+    ...     return recorded
+    >>> picks("branch-4.x"), picks("branch-4.2", "o")
+    ([('branch-4.x', 'abc')], [('branch-4.2', 'abc')])
+    >>> picks("branch-4.2", "b")
+    [('branch-4.x', 'abc'), ('branch-4.2', 'abc')]
+    >>> picks("branch-4.2", pending={"branch-4.x": url})
+    [('branch-4.2', 'abc')]
+    >>> picks("branch-4.x", skips=("branch-4.x",)), picks("branch-4.2", "o", skips=("branch-4.2",))
+    ([], [])
+    >>> picks("branch-4.2", pending={"branch-4.x": url}, skips=("branch-4.2",))
+    []
+    >>> picks("branch-4.2", "b", skips=("branch-4.2",))
+    [('branch-4.x', 'abc')]
+    >>> picks("branch-4.2", "b", ends=("branch-4.2",))
+    [('branch-4.x', 'abc')]
+
+    A direct push to a branch that has an open backport PR points out that PR:
+
+    >>> def left_open(marker):
+    ...     with (
+    ...         patch("builtins.input", return_value="branch-4.x"),
+    ...         patch.object(sys.modules[__name__], "_do_cherry_pick",
+    ...                      return_value=("branch-4.x", marker)),
+    ...         redirect_stdout(StringIO()) as out,
+    ...     ):
+    ...         cherry_pick(1, "abc", "branch-4.x", ["branch-4.x"], "master",
+    ...                     pending={"branch-4.x": url})
+    ...     return "backport PR %s against it is still open" % url in out.getvalue()
+    >>> left_open("def"), left_open("https://github.com/apache/spark/pull/10")
+    (True, False)
     """
+    pending = pending or {}
     while True:
         pick_ref = bold_input(f"Enter a branch name [{default_branch}]: ")
         if pick_ref == "":
@@ -1198,7 +3354,25 @@ def cherry_pick(pr_num, merge_hash, default_branch, branch_names, target_ref, al
             f"Valid branches: {valid_branches}. Please try again."
         )
 
+    def pick(ref, pending_sibling=None):
+        left_open = pending.get(ref, "")
+        picked = _do_cherry_pick(
+            pr_num, merge_hash, ref, title=title, pending_sibling=pending_sibling, record=record
+        )
+        if _landed(picked[1]) and left_open.startswith("https://"):
+            # The script does not close it: it may hold fixups the direct push left out.
+            print_warning(
+                "%s now has the change, but backport PR %s against it is still open. "
+                "Close it once you have checked it holds nothing more." % (ref, left_open)
+            )
+        return picked
+
     sibling_x = _upstream_first_sibling(target_ref, pick_ref, branch_names, already_picked)
+    if sibling_x in pending:
+        try:
+            return [pick(pick_ref, pending_sibling=(sibling_x, pending[sibling_x]))]
+        except SkipCherryPick:
+            return []
     if sibling_x is not None:
         print()
         print("=" * 80)
@@ -1216,19 +3390,19 @@ def cherry_pick(pr_num, merge_hash, default_branch, branch_names, target_ref, al
             {"b": ["b", "both", ""], "o": ["o", "only"], "a": ["a", "abort"]},
         )
         if choice == "b":
-            # Preserve any pick that was already pushed: if the branch-M.N pick is skipped after
-            # branch-M.x landed, still return branch-M.x so it's recorded and JIRA/comment
-            # reflect it.
+            # A branch-M.x pick that landed stays recorded when the branch-M.N pick is skipped
+            # or ends the run.
             picked = []
             try:
-                picked.append(_do_cherry_pick(pr_num, merge_hash, sibling_x))
-                picked.append(_do_cherry_pick(pr_num, merge_hash, pick_ref))
+                picked.append(pick(sibling_x))
+                pending_x = None if _landed(picked[0][1]) else picked[0]
+                picked.append(pick(pick_ref, pending_sibling=pending_x))
             except SkipCherryPick:
                 pass
             return picked
         elif choice == "o":
             try:
-                return [_do_cherry_pick(pr_num, merge_hash, pick_ref)]
+                return [pick(pick_ref)]
             except SkipCherryPick:
                 return []
         elif choice == "a":
@@ -1237,7 +3411,7 @@ def cherry_pick(pr_num, merge_hash, default_branch, branch_names, target_ref, al
             fail("Unrecognized choice %r; aborting." % choice)
 
     try:
-        return [_do_cherry_pick(pr_num, merge_hash, pick_ref)]
+        return [pick(pick_ref)]
     except SkipCherryPick:
         return []
 
@@ -2428,6 +4602,7 @@ COMPONENTS = (
     Component("DOCKER", primary=True, jira_name="Spark Docker"),
     Component("EC2", jira_name="EC2"),
     Component("EXAMPLES", ("EXAMPLE",), primary=True, jira_name="Examples"),
+    Component("GRAPH", ("GRAPHFRAME", "GRAPHFRAMES"), primary=True, jira_name="Graph"),
     Component("GRAPHX", primary=True, jira_name="GraphX"),
     Component("INFRA", ("PROJECT_INFRA",), primary=True, jira_name="Project Infra"),
     Component("IO", jira_name="Input/Output"),
@@ -3143,7 +5318,8 @@ def check_script_up_to_date():
 
 
 def build_arg_parser():
-    """CLI parser: an optional PR number plus the --dry-run/-n flag.
+    """CLI parser: an optional PR number plus the --dry-run/-n,
+    --prompt-for-branches-during-backport and --compile-prompt flags.
 
     --dry-run defaults to on when the DRY_RUN env var is set to any non-empty value (see the
     DRY_RUN_ENV note near the top of this file), so either the flag or the env var enables a
@@ -3160,25 +5336,43 @@ def build_arg_parser():
         "-n",
         action="store_true",
         default=DRY_RUN_ENV,
-        help="Run every read-only step for real but suppress all outbound effects (git push, "
-        "GitHub PR close/comment, JIRA writes), logging each as a 'DRY-RUN: would ...' line. "
-        "Also enabled by setting the DRY_RUN environment variable.",
+        help="Run every read-only step for real but suppress all outbound effects (git pushes "
+        "to Apache and your fork, GitHub PR close/comment/backport-PR creation, JIRA writes), "
+        "logging each as a 'DRY-RUN: would ...' line. Also enabled by setting the DRY_RUN "
+        "environment variable.",
+    )
+    parser.add_argument(
+        "--prompt-for-branches-during-backport",
+        action="store_true",
+        help="When landing each backport pick, also offer [p]: push it to your fork "
+        "(FORK_REMOTE_NAME) and open a backport PR against the branch so CI runs before "
+        "it lands. Open backport PRs from earlier runs then count as pending. Off by default: "
+        "each pick is only pushed directly or skipped, and the fork is never used.",
+    )
+    parser.add_argument(
+        "--compile-prompt",
+        action="store_true",
+        help="Before pushing each backport pick, offer an optional clean SBT compile of it "
+        "(see COMPILE_CHECK_CMD). Off by default: no compile is offered.",
     )
     return parser
 
 
 def main():
-    global git, github, jira_ops, original_head
+    global git, github, jira_ops, original_head, PROMPT_FOR_BRANCHES_DURING_BACKPORT
+    global COMPILE_PROMPT
     args = build_arg_parser().parse_args()
+    PROMPT_FOR_BRANCHES_DURING_BACKPORT = args.prompt_for_branches_during_backport
+    COMPILE_PROMPT = args.compile_prompt
     if args.dry_run:
         # Swap the outbound clients for their logging-only variants; everything else is unchanged.
         git = DryRunGit()
         github = DryRunGitHub()
         print(
             bold(
-                "=== DRY-RUN: read-only steps run for real, but the git push to %s, the GitHub "
-                "PR close/comment, and all JIRA writes are suppressed and only logged. ==="
-                % PUSH_REMOTE_NAME
+                "=== DRY-RUN: read-only steps run for real, but git pushes to %s and %s, GitHub "
+                "PR close/comment/backport-PR creation, and all JIRA writes are suppressed and "
+                "only logged. ===" % (PUSH_REMOTE_NAME, FORK_REMOTE_NAME)
             )
         )
 
@@ -3189,7 +5383,7 @@ def main():
     os.chdir(SPARK_HOME)
     original_head = get_current_ref()
 
-    branches = get_json("%s/branches" % GITHUB_API_BASE)
+    branches = get_json_pages("%s/branches" % GITHUB_API_BASE)
     branch_names = list(filter(lambda x: x.startswith("branch-"), [x["name"] for x in branches]))
     branch_names = sorted(branch_names, key=semver_branch_rank, reverse=True)
 
@@ -3199,7 +5393,6 @@ def main():
         pr_num = args.pr_num
         print("Start to merge pull request #%s" % (pr_num))
     pr = get_json("%s/pulls/%s" % (GITHUB_API_BASE, pr_num))
-    pr_events = get_json("%s/issues/%s/events" % (GITHUB_API_BASE, pr_num))
 
     url = pr["url"]
     title = pr["title"]
@@ -3216,6 +5409,7 @@ def main():
     # merge as it could have been reverted earlier.
     merge_hash, message = (None, None)
     if pr["state"] == "closed":
+        pr_events = get_json_pages("%s/issues/%s/events" % (GITHUB_API_BASE, pr_num))
         merge_hash, message = find_merge_commit(pr_num, pr_events)
     if merge_hash is not None:
         print("Pull request %s has already been merged, assuming you want to backport" % pr_num)
@@ -3252,11 +5446,56 @@ def main():
     base_ref = pr["head"]["ref"]
     pr_repo_desc = "%s/%s" % (user_login, base_ref)
 
+    if merge_hash is not None:
+        # The change is already on target_ref and on any branch a previous run backported it
+        # to, so exclude all of them: defaulting to one would cherry-pick an empty commit.
+        # For a merged backport PR, "it" is the original PR, whose footer the commit carries
+        # and whose number _land_via_fork names its branches after.
+        original = merge_footer_pr(message) or pr_num
+        picks = _seed_picks(original, target_ref, branch_names)
+        # Loop so one invocation can reach several maintenance branches, as the merge path does.
+        try:
+            while True:
+                default = default_pick_branch(branch_names, picks.seen())
+                if default is None:
+                    print(
+                        "Every release branch has #%s or a backport PR of it; nothing to pick."
+                        % pr_num
+                    )
+                    break
+                cherry_pick(
+                    pr_num,
+                    merge_hash,
+                    default,
+                    branch_names,
+                    target_ref,
+                    already_picked=tuple(picks.landed),
+                    title=title,
+                    pending=picks.pending,
+                    record=lambda pair: picks.record([pair]),
+                )
+                prompt = "Would you like to pick %s into another branch?" % merge_hash
+                if get_input(f"\n{prompt} (y/N): ", ["y", "n", ""]) != "y":
+                    break
+        finally:
+            # Report whatever was pushed even if a later pick is aborted, since the earlier
+            # pushes have already happened.
+            if picks.commits:
+                post_merge_comment(pr_num, picks.commits)
+                if str(original) != str(pr_num):
+                    # The original's own summary is where its backports are looked up.
+                    post_merge_comment(original, picks.commits, via=pr_num)
+            # Reconcile JIRA with every branch that contains the merge or revert.
+            if subject is not None:
+                title = jira_title_for_backport(subject, pr["title"])
+            update_jira_for_pr(pr_num, title, picks.landed)
+        sys.exit(0)
+
     # Fetch PR author's GitHub profile and PR commits for commit attribution
     pr_author_info = get_json("https://api.github.com/users/%s" % user_login)
     pr_author_name = pr_author_info.get("name") or user_login
     pr_author_email = pr_author_info.get("email")
-    pr_commits = get_json("%s/pulls/%s/commits" % (GITHUB_API_BASE, pr_num))
+    pr_commits = get_json_pages("%s/pulls/%s/commits" % (GITHUB_API_BASE, pr_num))
     if not pr_author_email:
         # If the GitHub profile has no public email, find the author's email from the
         # PR's git commits. Only use it if GitHub links the commit to the PR author's
@@ -3270,67 +5509,24 @@ def main():
         pr_author_email = "%s+%s@users.noreply.github.com" % (pr_author_info["id"], user_login)
     pr_author = "%s <%s>" % (pr_author_name, pr_author_email)
 
-    # Collect co-authors: commit authors whose GitHub login differs from the PR author.
-    # This deduplicates the PR author (who may use multiple emails across commits) by login.
+    # A backport opener may author fixups; credit them alongside the original authors.
+    # GitHub lists a PR's commits oldest first, so the pick comes first.
+    first_commit = pr_commits[0]["commit"].get("message") if pr_commits else None
+    backport = _backport_of(first_commit, base_ref, target_ref)
     co_authors = []
     seen = set()
     for c in pr_commits:
         gh_author = c.get("author")
-        if gh_author and gh_author.get("login") == user_login:
+        if not backport and gh_author and gh_author.get("login") == user_login:
             continue
         raw = "%s <%s>" % (c["commit"]["author"]["name"], c["commit"]["author"]["email"])
         if raw not in seen:
             seen.add(raw)
             co_authors.append(raw)
 
-    if merge_hash is not None:
-        # The change is already on target_ref and on any branch a previous run backported it
-        # to, so exclude all of them: defaulting to one would cherry-pick an empty commit.
-        picked_refs = [target_ref] + [
-            b for b in branches_with_merge_footer(pr_num, branch_names) if b != target_ref
-        ]
-        if len(picked_refs) > 1:
-            print("Already backported to: %s" % ", ".join(picked_refs[1:]))
-        # Loop so one invocation can reach several maintenance branches, as the merge path does.
-        picked_commits = []
-        try:
-            while True:
-                default = default_pick_branch(branch_names, tuple(picked_refs))
-                if default is None:
-                    print(
-                        "Every known release branch already contains #%s; nothing to pick." % pr_num
-                    )
-                    break
-                picked = cherry_pick(
-                    pr_num,
-                    merge_hash,
-                    default,
-                    branch_names,
-                    target_ref,
-                    already_picked=tuple(picked_refs),
-                )
-                picked_refs = picked_refs + [ref for ref, _ in picked]
-                picked_commits = picked_commits + picked
-                prompt = "Would you like to pick %s into another branch?" % merge_hash
-                if get_input(f"\n{prompt} (y/N): ", ["y", "n", ""]) != "y":
-                    break
-        finally:
-            # Report whatever was pushed even if a later pick is aborted, since the earlier
-            # pushes have already landed.
-            if picked_commits:
-                post_merge_comment(pr_num, picked_commits)
-            # Reconcile JIRA with every branch that contains the merge or revert.
-            if subject is not None:
-                title = jira_title_for_backport(subject, pr["title"])
-            update_jira_for_pr(pr_num, title, picked_refs)
-        sys.exit(0)
-
-    if not bool(pr["mergeable"]):
-        msg = (
-            "Pull request %s is not mergeable in its current form.\n" % pr_num
-            + "Continue? (experts only!)"
-        )
-        continue_maybe(msg)
+    warning = mergeable_warning(pr_num, pr)
+    if warning is not None:
+        continue_maybe(warning + "\nContinue? (experts only!)")
 
     check_linked_jira_issues(pr_num, title)
 
@@ -3338,56 +5534,111 @@ def main():
     print("title\t%s\nsource\t%s\ntarget\t%s\nurl\t%s" % (title, pr_repo_desc, target_ref, url))
     continue_maybe("Proceed with merging pull request #%s?" % pr_num)
 
-    merged_refs = [target_ref]
-
     merge_hash = merge_pr(pr_num, target_ref, title, body, pr_repo_desc, pr_author, co_authors)
 
-    # Ordered (branch, commit_hash) pairs for the merge comment: the merge sink first,
-    # then each cherry-pick target as it is picked.
-    merged_commits = [(target_ref, merge_hash)]
-
-    # merged_refs drives both the next prompt default and the already_picked set passed to
-    # cherry_pick, so each grows with every cherry-pick -- including branches consumed by the
-    # Upstream-First two-branch path inside cherry_pick (e.g. picking branch-M.x + branch-M.N
-    # in a single prompt). It starts with target_ref, the merge sink, never to be re-picked.
+    # target_ref, the merge sink, is never to be re-picked.
+    picks = _PickLedger([target_ref])
     pick_prompt = "Would you like to pick %s into another branch?" % merge_hash
     # Always record the merge summary for what actually landed, even if a later
     # cherry-pick is aborted or cancelled: the merge into the target branch has
     # already been pushed, so cancelling a backport must not drop that line.
     try:
+        # Seeded inside the try: the fork lookups can stall, and the merge is already pushed.
+        # A merged backport PR inherits the original's branches: the default skips them, and
+        # [p] on a typed pending one updates its PR.
+        if backport:
+            picks = _seed_picks(backport[0], target_ref, branch_names)
         while get_input(f"\n{pick_prompt} (y/N): ", ["y", "n", ""]) == "y":
-            default = default_pick_branch(branch_names, tuple(merged_refs))
+            default = default_pick_branch(branch_names, picks.seen())
             if default is None:
-                print("Every known release branch already contains #%s; nothing to pick." % pr_num)
+                print(
+                    "Every release branch has #%s or a backport PR of it; nothing to pick." % pr_num
+                )
                 break
-            picked = cherry_pick(
+            cherry_pick(
                 pr_num,
                 merge_hash,
                 default,
                 branch_names,
                 target_ref,
-                already_picked=tuple(merged_refs),
+                already_picked=tuple(picks.landed),
+                title=title,
+                pending=picks.pending,
+                record=lambda pair: picks.record([pair]),
             )
-            merged_refs = merged_refs + [ref for ref, _ in picked]
-            merged_commits = merged_commits + picked
     finally:
-        if merged_commits:
-            # The "Closes #N" keyword in the commit message only auto-closes the PR when the
-            # commit lands on the default branch. For merges into other branches (e.g.
-            # branch-X.Y backport PRs), GitHub leaves the PR open, so close it through the API.
-            pr_state = get_json("%s/pulls/%s" % (GITHUB_API_BASE, pr_num)).get("state")
-            if pr_state != "closed":
-                close_message = "PR #%s is still open after push; closing it explicitly." % pr_num
-                print("\n%s\n" % bold(close_message))
-                github.close_pr(pr_num)
-            # Record every branch that successfully received the change on the PR.
-            post_merge_comment(pr_num, merged_commits)
+        # The "Closes #N" keyword in the commit message only auto-closes the PR when the
+        # commit lands on the default branch. For merges into other branches (e.g.
+        # branch-X.Y backport PRs), GitHub leaves the PR open, so close it through the API.
+        pr_state = get_json("%s/pulls/%s" % (GITHUB_API_BASE, pr_num)).get("state")
+        if pr_state != "closed":
+            close_message = "PR #%s is still open after push; closing it explicitly." % pr_num
+            print("\n%s\n" % bold(close_message))
+            github.close_pr(pr_num)
+        # Record every branch that received the change, or has a backport PR, on the PR:
+        # the merge sink first, then each cherry-pick as it was picked.
+        post_merge_comment(pr_num, [(target_ref, merge_hash)] + picks.commits)
+        if backport:
+            # The original's summary lists this PR as pending on target_ref; say it landed.
+            post_merge_comment(backport[0], [(target_ref, merge_hash)] + picks.commits, via=pr_num)
         # This is deliberately in the finally block: once the target branch has been pushed,
         # cancelling a later cherry-pick must not bypass the JIRA update decision.
-        update_jira_for_pr(pr_num, title, merged_refs)
+        update_jira_for_pr(pr_num, title, picks.landed)
 
 
 __test__ = {
+    "abort_entrypoint": """
+    After [a]bort at the checkout-retry prompt no git runs again, by any route out: the CLI
+    handler, or a fail() in main()'s finally blocks such as declining the JIRA prompt. An
+    ordinary exit still cleans up.
+
+    >>> import ast, doctest
+    >>> from pathlib import Path
+    >>> from contextlib import redirect_stdout
+    >>> from io import StringIO
+    >>> from unittest.mock import patch
+    >>> entrypoint = ast.parse(Path(__file__).read_bytes()).body[-1]
+    >>> code = compile(ast.Module(body=[entrypoint], type_ignores=[]), __file__, "exec")
+    >>> refused = subprocess.CalledProcessError(1, "git checkout")
+    >>> def abort_then_fail():
+    ...     try:
+    ...         _restore_original_head()
+    ...     finally:
+    ...         fail("Okay, exiting")
+    >>> def ordinary_exit():
+    ...     raise SystemExit(-1)
+    >>> for entry in (_restore_original_head, abort_then_fail, ordinary_exit):
+    ...     with (
+    ...         patch.object(doctest, "testmod", return_value=(0, 0)),
+    ...         patch.dict(clean_up.__globals__, original_head="master",
+    ...                    preserve_local_state=False),
+    ...         patch.object(git, "run", side_effect=refused) as run,
+    ...         patch("builtins.input", side_effect=["a"]), redirect_stdout(StringIO()),
+    ...     ):
+    ...         try:
+    ...             exec(code, dict(globals(), __name__="__main__", main=entry))
+    ...         except BaseException as e:
+    ...             ended = getattr(e, "code", type(e).__name__)
+    ...     cmds = [c.args[0] if isinstance(c.args[0], str) else " ".join(c.args[0])
+    ...             for c in run.call_args_list]
+    ...     print(entry.__name__, [cmd.split()[1] for cmd in cmds], ended)
+    _restore_original_head ['checkout'] -1
+    abort_then_fail ['checkout'] -1
+    ordinary_exit ['checkout'] CalledProcessError
+
+    The flag clean_up() reads is off again, and one left on stops the run before main():
+
+    >>> clean_up.__globals__["preserve_local_state"]
+    False
+    >>> ran = []
+    >>> with patch.object(doctest, "testmod", return_value=(0, 0)):
+    ...     try:
+    ...         exec(code, dict(globals(), __name__="__main__", main=lambda: ran.append(1),
+    ...                         preserve_local_state=True))
+    ...     except SystemExit as e:
+    ...         print(e.code, ran)
+    -1 []
+    """,
     "revert_jira_issue": """
     A revert removes the versions for its branches while preserving released, archived,
     and unrelated versions. JIRA receives individual removals so concurrent additions survive.
@@ -3933,6 +6184,190 @@ __test__ = {
     pass
     pass
     """,
+    "main_ledgers": """
+    What main() passes on as landed and pending. Only landed branches are already_picked and
+    reach JIRA; pending ones go to the pick and stay out of the default. A pick the stand-in
+    hands to `record` reaches the merge summary either way. A merged backport PR, whether
+    merged in this run or an earlier one, starts from the original PR's branches.
+
+    >>> import sys
+    >>> from unittest.mock import Mock, patch
+    >>> footer = "\\n\\nFix\\n\\nCloses #7 from x/h.\\n\\nAuthored-by: X <x@x>"
+    >>> posted = []  # (PR, via) of each merge comment in the last run
+    >>> def run(base="master", head="h", first="Fix", message=None, interrupt=False):
+    ...     pr = {"url": "u", "title": "[SPARK-1][SQL] Fix", "draft": False, "body": "b",
+    ...           "base": {"ref": base}, "user": {"login": "x"}, "head": {"ref": head},
+    ...           "state": "open" if message is None else "closed", "mergeable": True}
+    ...     def get_json(url):
+    ...         if url.endswith("/branches"):
+    ...             names = ("master", "branch-4.x", "branch-4.2", "branch-4.1")
+    ...             return [{"name": b} for b in names]
+    ...         if url.endswith("/pulls/1"):
+    ...             return pr
+    ...         if url.endswith("/pulls/1/commits"):  # the first is the pick on a backport
+    ...             return [{"author": {"login": login}, "commit": {"message": text, "author": {
+    ...                 "name": name, "email": email}}} for login, name, email, text in
+    ...                 (("x", "X", "x@x", first), ("f", "F", "f@f", "Fixup"))]
+    ...         if url.endswith("/users/x"):
+    ...             return {"name": "X", "email": "x@x", "id": 1}
+    ...         return []
+    ...     answers = iter(["y", "n"])  # one more pick on the merge path, then stop
+    ...     def ask(prompt, *args, **kwargs):
+    ...         return next(answers) if "into another branch" in prompt else "n"
+    ...     picked = []  # the ledger is live, so snapshot what each pick is handed
+    ...     def pick(*args, already_picked, pending, record, **kwargs):
+    ...         picked.append((already_picked, sorted(pending)))
+    ...         record(("branch-4.x", "https://x/pull/10"))
+    ...     def fork_backports(pr, names):
+    ...         if interrupt:
+    ...             raise KeyboardInterrupt  # e.g. a stalled ls-remote on the fork
+    ...         return {"branch-4.1": "v"} if pr == 7 else {}
+    ...     default = Mock(return_value="branch-4.x")
+    ...     update, merge, gh, comment = Mock(), Mock(return_value="abc"), Mock(), Mock()
+    ...     found = (None, None) if message is None else ("abc", message)
+    ...     with (
+    ...         patch.object(sys, "argv", ["merge_spark_pr.py", "1"]), patch("os.chdir"),
+    ...         patch.dict(main.__globals__, DRY_RUN_ENV=False, check_script_up_to_date=Mock(),
+    ...                    initialize_jira=Mock(), asf_jira=Mock(), jira_disabled=False,
+    ...                    clean_up=Mock(), get_current_ref=Mock(return_value="master"),
+    ...                    get_json=get_json, get_json_pages=get_json,
+    ...                    find_merge_commit=Mock(return_value=found),
+    ...                    git=Mock(), github=gh, check_linked_jira_issues=Mock(),
+    ...                    continue_maybe=Mock(), get_input=ask,
+    ...                    merge_pr=merge, post_merge_comment=comment,
+    ...                    prompt_for_components=Mock(return_value=["SQL"]),
+    ...                    branches_with_merge_footer=lambda pr, names: ["branch-4.2"]
+    ...                    if pr == 7 else [],
+    ...                    pending_fork_backports=fork_backports,
+    ...                    jira_title_for_backport=lambda subject, title: subject,
+    ...                    default_pick_branch=default, cherry_pick=pick,
+    ...                    update_jira_for_pr=update, print=Mock()),
+    ...     ):
+    ...         try:
+    ...             main()
+    ...         except (SystemExit, KeyboardInterrupt):
+    ...             pass
+    ...     posted[:] = [(c.args[0], c.kwargs.get("via")) for c in comment.call_args_list]
+    ...     if interrupt:
+    ...         return gh.close_pr.called, comment.call_args.args[1], update.call_args.args[2]
+    ...     if message is None:
+    ...         authors = ["X <x@x>", "F <f@f>"] if head.startswith("backport-pr") else ["F <f@f>"]
+    ...         assert merge.call_args.args[-1] == authors
+    ...     assert comment.call_args.args[1][-1] == ("branch-4.x", "https://x/pull/10")
+    ...     return sorted(default.call_args_list[0].args[1]), picked[0], update.call_args.args[2]
+
+    A merge seeds only the merged branch; the pick recorded as pending is not landed:
+
+    >>> run()
+    (['master'], (('master',), []), ['master'])
+    >>> posted
+    [('1', None)]
+
+    Merging a backport PR of #7 starts from #7's landed and pending branches:
+
+    >>> run("branch-4.2", "backport-pr7-branch-4.2", "[SPARK-1][SQL] Fix" + footer)
+    (['branch-4.1', 'branch-4.2'], (('branch-4.2',), ['branch-4.1']), ['branch-4.2'])
+
+    and its summary also goes on #7, whose own summary listed it as pending:
+
+    >>> posted
+    [('1', None), (7, '1')]
+
+    So does a later run on that merged backport PR, by the original's number:
+
+    >>> run("branch-4.2", message="[SPARK-1][SQL] Fix" + footer + "\\nBackport-PR: #1")
+    (['branch-4.1', 'branch-4.2'], (('branch-4.2',), ['branch-4.1']), ['branch-4.2'])
+    >>> posted
+    [('1', None), (7, '1')]
+
+    An interrupt while seeding a backport-PR merge still closes the PR, comments, and
+    reaches JIRA:
+
+    >>> run("branch-4.2", "backport-pr7-branch-4.2", "[SPARK-1][SQL] Fix" + footer,
+    ...     interrupt=True)
+    (True, [('branch-4.2', 'abc')], ['branch-4.2'])
+    >>> posted
+    [('1', None), (7, '1')]
+    """,
+    "main_records": """
+    main() reports the picks cherry_pick hands to `record`, on a merge and on a backport of a
+    merged PR: the merge comment gets them in order and the JIRA update their branches, also
+    for picks recorded before a later pick ends the run. Each run takes the pairs the
+    cherry_pick stand-in records, one list per call (None ends the run), and returns the
+    pairs the merge comment receives, the branches the JIRA update receives, and the exit code.
+
+    >>> import sys
+    >>> from unittest.mock import Mock, patch
+    >>> footer = "\\n\\nBody\\n\\nCloses #1 from x/h.\\n\\nAuthored-by: X <x@x>"
+    >>> def run(calls, message=None):
+    ...     pr = {"url": "u", "title": "[SPARK-1][SQL] Fix", "draft": False, "body": "b",
+    ...           "base": {"ref": "master"}, "user": {"login": "x"}, "head": {"ref": "h"},
+    ...           "state": "open" if message is None else "closed", "mergeable": True}
+    ...     def get_json(url):
+    ...         if url.endswith("/branches"):
+    ...             return [{"name": b} for b in ("master", "branch-4.x", "branch-4.2")]
+    ...         if url.endswith("/pulls/1"):
+    ...             return pr
+    ...         if url.endswith("/users/x"):
+    ...             return {"name": "X", "email": "x@x", "id": 1}
+    ...         return []
+    ...     remaining = list(calls)
+    ...     def ask(prompt, *args, **kwargs):
+    ...         return "y" if remaining and "into another branch" in prompt else "n"
+    ...     def pick(*args, record, **kwargs):
+    ...         for pair in remaining.pop(0):
+    ...             if pair is None:
+    ...                 sys.exit(-1)  # a later pick ends the run
+    ...             record(pair)
+    ...     found = (None, None) if message is None else ("abc", message)
+    ...     comment, update = Mock(), Mock()
+    ...     with (
+    ...         patch.object(sys, "argv", ["merge_spark_pr.py", "1"]), patch("os.chdir"),
+    ...         patch.dict(main.__globals__, DRY_RUN_ENV=False, check_script_up_to_date=Mock(),
+    ...                    initialize_jira=Mock(), asf_jira=Mock(), jira_disabled=False,
+    ...                    clean_up=Mock(), get_current_ref=Mock(return_value="master"),
+    ...                    get_json=get_json, get_json_pages=get_json,
+    ...                    find_merge_commit=Mock(return_value=found),
+    ...                    git=Mock(), github=Mock(), check_linked_jira_issues=Mock(),
+    ...                    continue_maybe=Mock(), get_input=ask, merge_pr=Mock(return_value="abc"),
+    ...                    post_merge_comment=comment,
+    ...                    prompt_for_components=Mock(return_value=["CORE"]),
+    ...                    branches_with_merge_footer=Mock(return_value=[]),
+    ...                    pending_fork_backports=Mock(return_value={}),
+    ...                    default_pick_branch=Mock(return_value="branch-4.x"),
+    ...                    cherry_pick=pick, update_jira_for_pr=update, print=Mock()),
+    ...     ):
+    ...         code = None
+    ...         try:
+    ...             main()
+    ...         except SystemExit as e:
+    ...             code = e.code
+    ...     return (comment.call_args.args[1] if comment.called else None,
+    ...             update.call_args.args[2], code)
+
+    On a merge, the merged branch comes first and every recorded pick follows:
+
+    >>> run([[("branch-4.x", "d")], [("branch-4.2", "e")]])  # doctest: +NORMALIZE_WHITESPACE
+    ([('master', 'abc'), ('branch-4.x', 'd'), ('branch-4.2', 'e')],
+     ['master', 'branch-4.x', 'branch-4.2'], None)
+
+    A pick recorded before a later pick ends the run is still reported, and so is a merge
+    with no picks:
+
+    >>> run([[("branch-4.x", "d")], [None]])
+    ([('master', 'abc'), ('branch-4.x', 'd')], ['master', 'branch-4.x'], -1)
+    >>> run([])
+    ([('master', 'abc')], ['master'], None)
+
+    On a backport of a merged PR the comment holds only the picks, and the JIRA update also
+    the branch the PR merged into:
+
+    >>> message = "[SPARK-1][SQL] Fix" + footer
+    >>> run([[("branch-4.x", "d")], [("branch-4.2", "e")]], message)
+    ([('branch-4.x', 'd'), ('branch-4.2', 'e')], ['master', 'branch-4.x', 'branch-4.2'], 0)
+    >>> run([[("branch-4.x", "d")], [None]], message)
+    ([('branch-4.x', 'd')], ['master', 'branch-4.x'], -1)
+    """,
     "main_titles": """
     main() hands the title that title_for_run() returns to the commit, the JIRA checks, and
     the JIRA update: on a merge the prepared title, with a component entered at the prompt;
@@ -3951,7 +6386,9 @@ __test__ = {
     ...     pr = {"url": "u", "title": pr_title, "draft": False, "body": "b",
     ...           "base": {"ref": "master"}, "user": {"login": "x"}, "head": {"ref": "h"},
     ...           "state": "open" if message is None else "closed", "mergeable": True}
+    ...     requested = []
     ...     def get_json(url):
+    ...         requested.append(url)
     ...         if url.endswith("/branches"):
     ...             return [{"name": "master"}, {"name": "branch-4.x"}]
     ...         if url.endswith("/pulls/1"):
@@ -3971,17 +6408,20 @@ __test__ = {
     ...     merge, check = Mock(return_value="abc"), Mock()
     ...     pick = Mock(side_effect=lambda *a, **k: print("picked") or [("branch-4.x", "d")])
     ...     found = (None, None) if message is None else ("abc", message)
+    ...     pick_default = Mock(return_value="branch-4.x")
     ...     with (
     ...         patch.object(sys, "argv", ["merge_spark_pr.py", "1"]), patch("os.chdir"),
     ...         patch.dict(main.__globals__, DRY_RUN_ENV=False, check_script_up_to_date=Mock(),
     ...                    initialize_jira=Mock(), asf_jira=Mock(), jira_disabled=False,
     ...                    clean_up=Mock(), get_current_ref=Mock(return_value="master"),
-    ...                    get_json=get_json, find_merge_commit=Mock(return_value=found),
+    ...                    get_json=get_json, get_json_pages=get_json,
+    ...                    find_merge_commit=Mock(return_value=found),
     ...                    git=Mock(), github=Mock(), check_linked_jira_issues=check,
     ...                    continue_maybe=Mock(), get_input=ask, merge_pr=merge,
     ...                    post_merge_comment=Mock(), prompt_for_components=prompt,
     ...                    branches_with_merge_footer=Mock(return_value=[]),
-    ...                    default_pick_branch=Mock(return_value="branch-4.x"),
+    ...                    pending_fork_backports=Mock(return_value={}),
+    ...                    default_pick_branch=pick_default,
     ...                    cherry_pick=pick, update_jira_for_pr=update, print=Mock(),
     ...                    print_error=lambda msg: print(msg.splitlines()[0])),
     ...     ):
@@ -3992,6 +6432,10 @@ __test__ = {
     ...             code = e.code
     ...     committed = merge.call_args.args[2] if merge.called else None
     ...     assert committed == (check.call_args.args[1] if check.called else None)
+    ...     assert all(c.args[0] == ["branch-4.x"] for c in pick_default.call_args_list)
+    ...     # A merge reads no events, and a backport reads neither commits nor the author.
+    ...     unused = ("/issues/1/events",) if message is None else ("/pulls/1/commits", "/users/x")
+    ...     assert not [url for url in requested if url.endswith(unused)], requested
     ...     return update.call_args.args[1], committed, prompt.called, code
 
     A merge commits, checks, and updates JIRA from the prepared title:
@@ -4292,7 +6736,8 @@ if __name__ == "__main__":
     import doctest
 
     failure_count, test_count = doctest.testmod()
-    if failure_count:
+    # A doctest that left the abort flag on would make every clean_up() of this run a no-op.
+    if failure_count or preserve_local_state:
         sys.exit(-1)
     try:
         main()
