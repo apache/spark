@@ -398,10 +398,11 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
   test("compact long multiply fast path matches the BigDecimal path") {
     // `Decimal(bigDecimal)` is always expanded (decimalVal != null), so `*` on the expanded
     // copies takes the BigDecimal reference path, while `*` on the compact operands takes the
-    // long fast path; both must agree on value, scale AND precision. Small operands exercise the
-    // fast path; large operands / high scales push the product out of the compact range ->
-    // BigDecimal path.
+    // long fast path; both must agree on value, scale AND precision. These inputs take the
+    // BigDecimal path: an operand that is not long-backed, an exact product of more than 18
+    // digits, and a result scale below 0 or above 18.
     def expanded(d: Decimal): Decimal = Decimal(d.toJavaBigDecimal)
+    def isLongBacked(d: Decimal): Boolean = d.toDebugString.startsWith("Decimal(compact")
     def checkMul(a: Decimal, b: Decimal, refA: Decimal, refB: Decimal): Unit = {
       val ref = refA * refB
       val fast = a * b
@@ -416,11 +417,38 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
     val unscaleds = Seq(0L, 1L, -1L, 7L, -7L, 12345L, -98765L, 999999999L, -999999999L,
       1000000000L, 123456789012345L, 999999999999999999L, -999999999999999999L)
     val scales = Seq(0, 1, 2, 5, 9, 18)
+    val maxLong = BigInt(10).pow(Decimal.MAX_LONG_DIGITS)
     for (ua <- unscaleds; sa <- scales; ub <- unscaleds; sb <- scales) {
       val a = Decimal(ua, DecimalType.MAX_PRECISION, sa)
       val b = Decimal(ub, DecimalType.MAX_PRECISION, sb)
       checkMul(a, b, expanded(a), expanded(b))
+      // The product is long-backed exactly when it fits in 18 digits at a scale of at most 18.
+      val fits = (BigInt(ua) * BigInt(ub)).abs < maxLong && sa + sb <= Decimal.MAX_LONG_DIGITS
+      assert(isLongBacked(a * b) === fits, s"$a * $b")
     }
+    assert(isLongBacked(Decimal(5L, 38, 9) * Decimal(7L, 38, 9)))
+    assert(!isLongBacked(Decimal(5L, 38, 9) * Decimal(7L, 38, 10)))
+
+    // One operand is not long-backed.
+    checkMul(Decimal(3L), Decimal(BigDecimal(2)), expanded(Decimal(3L)), Decimal(BigDecimal(2)))
+    checkMul(Decimal(BigDecimal(2)), Decimal(3L), Decimal(BigDecimal(2)), expanded(Decimal(3L)))
+    assert((Decimal(3L) * Decimal(BigDecimal(2))).toJavaBigDecimal.intValueExact() === 6)
+
+    // The product overflows a long, and its low 64 bits are 0.
+    assert((Decimal(4294967296L) * Decimal(4294967296L)).toJavaBigDecimal ===
+      new java.math.BigDecimal("18446744073709551616"))
+
+    // The product is exactly -10^18, one past the long-backed range.
+    for (sa <- 0 to 9; sb <- 0 to 9) {
+      val a = Decimal(-1000000000L, DecimalType.MAX_PRECISION, sa)
+      val b = Decimal(1000000000L, DecimalType.MAX_PRECISION, sb)
+      checkMul(a, b, expanded(a), expanded(b))
+      assert((a * b).toJavaBigDecimal.unscaledValue() === (-maxLong).bigInteger)
+    }
+
+    // The sum of the scales does not fit in an Int.
+    val huge = Decimal(5L, 1, 1200000000)
+    intercept[ArithmeticException](huge * huge)
 
     // The precision is that of the product, so it does not grow with every multiplication.
     assert((Decimal(2L) * Decimal(3L)).precision === 1)
@@ -454,6 +482,46 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
     }
     assert((product._1 * product._2).toJavaBigDecimal === new java.math.BigDecimal("15000"))
     assert((product._1 * product._2).scale === 0)
+  }
+
+  test("SPARK-59802: integral conversions of a long-backed decimal with a scale above 18") {
+    def isLongBacked(d: Decimal): Boolean = d.toDebugString.startsWith("Decimal(compact")
+    def checkZero(d: Decimal): Unit = {
+      assert(d.toLong === 0L, d.toDebugString)
+      assert(d.toInt === 0, d.toDebugString)
+      assert(d.toShort === 0, d.toDebugString)
+      assert(d.toByte === 0, d.toDebugString)
+      assert(d.roundToLong() === 0L, d.toDebugString)
+      assert(d.roundToInt() === 0, d.toDebugString)
+      assert(d.toJavaBigInteger === java.math.BigInteger.ZERO, d.toDebugString)
+      assert(d.toScalaBigInt === BigInt(0), d.toDebugString)
+    }
+
+    // Products whose scales sum above 18.
+    checkZero(Decimal(1000L, 10, 10) * Decimal(1000L, 10, 10))
+    checkZero(Decimal(0L, 10, 10) * Decimal(0L, 10, 10))
+    checkZero(Decimal(5L, 9, 9) * Decimal(7L, 10, 10))
+
+    // Long-backed products whose scale is raised above 18 afterwards.
+    Seq(Decimal(1L, 7, 2) * Decimal(1L, 7, 2), Decimal(0L, 7, 2) * Decimal(100L, 7, 2)).foreach {
+      p =>
+        assert(isLongBacked(p))
+        assert(p.changePrecision(38, 20))
+        assert(isLongBacked(p))
+        checkZero(p)
+    }
+
+    // The same without a multiplication.
+    val d = Decimal(5L, 10, 2)
+    assert(d.changePrecision(38, 19))
+    assert(isLongBacked(d))
+    checkZero(d)
+
+    // A product at the largest scale is not long-backed, so adding to it does not overflow the
+    // precision.
+    val p = Decimal(0L, 1, Int.MaxValue - 1) * Decimal(0L, 1, 1)
+    val sum = p + p
+    assert(sum.isZero && sum.scale === Int.MaxValue)
   }
 
   test("quot") {
