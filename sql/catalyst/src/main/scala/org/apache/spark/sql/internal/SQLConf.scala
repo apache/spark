@@ -3280,7 +3280,7 @@ object SQLConf {
         "does not change. A per-partition runtime bloom filter is not kept there, since the " +
         "join above the scan implies it. " +
         s"${PARQUET_STORAGE_FILTER_PUSHDOWN_ENABLED.key} is the V1 Parquet file source's own conf.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
