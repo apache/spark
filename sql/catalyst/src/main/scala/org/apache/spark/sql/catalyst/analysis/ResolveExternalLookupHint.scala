@@ -72,7 +72,7 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
     }
 
   /** Logs that an `EXTERNAL_LOOKUP` hint is ignored because external lookup joins are disabled. */
-  private[analysis] def logDisabledHint(): Unit =
+  private def logDisabledHint(): Unit =
     logWarning(log"The EXTERNAL_LOOKUP hint is ignored because " +
       log"${MDC(CONFIG, SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key)} is false.")
 

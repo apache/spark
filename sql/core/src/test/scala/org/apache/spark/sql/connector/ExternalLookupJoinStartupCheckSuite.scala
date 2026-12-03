@@ -30,7 +30,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SQLContext}
 import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.catalyst.expressions.{CurrentBatchTimestamp, CurrentDate,
   CurrentTimestamp, LocalTimestamp, OuterReference, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{ExternalLookupHint, LogicalPlan}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.catalog.TableCapability.{BATCH_READ, EXTERNAL_LOOKUP}
 import org.apache.spark.sql.connector.expressions.Transform
@@ -232,16 +232,19 @@ class ExternalLookupJoinStartupCheckSuite extends QueryTest with SharedSparkSess
   }
 
   test("with external lookup joins disabled, the start plans no lookup join") {
-    withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
-      withTempView("startup_bigint_stream", "startup_dual") {
-        val input = MemoryStream[Long]
-        input.toDF().toDF("id").createOrReplaceTempView("startup_bigint_stream")
-        spark.read.format(classOf[DualCapabilityExternalLookupDataSource].getName).load()
-          .createOrReplaceTempView("startup_dual")
-        // With external lookup joins enabled, this query stops when it starts, as above. Without
-        // them, the hint is ignored, and the query runs an ordinary stream-static join.
-        val query = start(spark.sql("SELECT /*+ EXTERNAL_LOOKUP(d) */ d.department " +
-          "FROM startup_bigint_stream s JOIN startup_dual d ON s.id = d.id"))
+    withTempView("startup_bigint_stream", "startup_dual") {
+      val input = MemoryStream[Long]
+      input.toDF().toDF("id").createOrReplaceTempView("startup_bigint_stream")
+      spark.read.format(classOf[DualCapabilityExternalLookupDataSource].getName).load()
+        .createOrReplaceTempView("startup_dual")
+      // Analyzed while external lookup joins are enabled, so its plan keeps the hint marker. With
+      // them enabled, this query stops when it starts, as above. Without them, the hint is
+      // ignored, and the query runs an ordinary stream-static join.
+      val joined = spark.sql("SELECT /*+ EXTERNAL_LOOKUP(d) */ d.department " +
+        "FROM startup_bigint_stream s JOIN startup_dual d ON s.id = d.id")
+      assert(joined.queryExecution.analyzed.exists(_.isInstanceOf[ExternalLookupHint]))
+      withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+        val query = start(joined)
         try {
           awaitInitialization(query)
           input.addData(1L)

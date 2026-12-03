@@ -403,17 +403,18 @@ class FormExternalLookupJoinSuite extends AnalysisTest {
     }
   }
 
-  // The warnings that the EXTERNAL_LOOKUP hint is ignored because external lookup joins are
-  // disabled, logged while `f` runs.
-  private def disabledHintWarnings(f: => Unit): Seq[String] = {
+  // The levels and messages of the events that `rule` logged while `f` ran, at `level` or above,
+  // that the EXTERNAL_LOOKUP hint is ignored because external lookup joins are disabled.
+  private def disabledHintEvents(rule: AnyRef, level: Level)(f: => Unit): Seq[(Level, String)] = {
     val appender = new LogAppender("the EXTERNAL_LOOKUP hint ignored while disabled")
+    appender.setThreshold(level)
     withLogAppender(appender,
-        loggerNames = Seq(ResolveExternalLookupHint.getClass.getName.stripSuffix("$")),
-        level = Some(Level.WARN)) {
+        loggerNames = Seq(rule.getClass.getName.stripSuffix("$")),
+        level = Some(level)) {
       f
     }
-    appender.loggingEvents.map(_.getMessage.getFormattedMessage)
-      .filter(_.contains(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key))
+    appender.loggingEvents.map(e => (e.getLevel, e.getMessage.getFormattedMessage))
+      .filter(_._2.contains(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key))
       .toSeq
   }
 
@@ -430,14 +431,14 @@ class FormExternalLookupJoinSuite extends AnalysisTest {
       stream.join(other, Inner, Some(stream.output(1) === other.output(0)))
         .select(other.output(1)).hint("external_lookup")).foreach { plan =>
       withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
-        val warnings = disabledHintWarnings {
+        val warnings = disabledHintEvents(ResolveExternalLookupHint, Level.WARN) {
           val analyzed = analyze(plan)
           assert(!analyzed.exists(_.isInstanceOf[ExternalLookupHint]), analyzed)
           CheckExternalLookupJoin(analyzed)
           assert(FormExternalLookupJoin(analyzed) == analyzed)
         }
-        assert(warnings == Seq("The EXTERNAL_LOOKUP hint is ignored because " +
-          s"${SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key} is false."))
+        assert(warnings == Seq(Level.WARN -> ("The EXTERNAL_LOOKUP hint is ignored because " +
+          s"${SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key} is false.")))
       }
     }
   }
@@ -473,12 +474,15 @@ class FormExternalLookupJoinSuite extends AnalysisTest {
               ExternalLookupJoinEligibility.NotLookupJoin)
           case _ =>
         }
-        val warnings = disabledHintWarnings {
+        // The optimizer removes a hint left in such a plan in every micro-batch of a stream, so
+        // it logs that at debug level only.
+        val events = disabledHintEvents(FormExternalLookupJoin, Level.DEBUG) {
           val formed = FormExternalLookupJoin(plan)
           assert(!formed.exists(_.isInstanceOf[ExternalLookupJoin]), formed)
           assert(!formed.exists(_.isInstanceOf[ExternalLookupHint]), formed)
         }
-        assert(warnings.size == plan.collect { case hint: ExternalLookupHint => hint }.size)
+        assert(events.map(_._1) ==
+          plan.collect { case hint: ExternalLookupHint => Level.DEBUG })
       }
     }
   }

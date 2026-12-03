@@ -51,6 +51,11 @@ object TableCapabilityCheck extends (LogicalPlan => Unit) {
           !(r.table.supports(EXTERNAL_LOOKUP) && ExternalLookupRelations.lookupJoinsEnabled) =>
         throw QueryCompilationErrors.unsupportedBatchReadError(r.table)
 
+      // The placeholder of a lookup-only table in a DataFrame read while external lookup joins
+      // were enabled. With them disabled, no lookup join reads it either.
+      case r: ExternalLookupRelation if !ExternalLookupRelations.lookupJoinsEnabled =>
+        throw QueryCompilationErrors.unsupportedBatchReadError(r.table)
+
       case r: StreamingRelationV2 if !r.table.supportsAny(MICRO_BATCH_READ, CONTINUOUS_READ) =>
         throw QueryCompilationErrors.unsupportedStreamingScanError(r.table)
 
