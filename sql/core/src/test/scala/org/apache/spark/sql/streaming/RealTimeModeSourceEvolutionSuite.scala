@@ -343,19 +343,21 @@ class RealTimeModeSourceEvolutionSuite extends StreamRealTimeModeSuiteBase {
   // ===========================================
 
   test("RTM without source evolution keeps positional source paths") {
-    withTempDir { checkpointDir =>
-      val input = LowLatencyMemoryStream.singlePartition[Int]
+    withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> "false") {
+      withTempDir { checkpointDir =>
+        val input = LowLatencyMemoryStream.singlePartition[Int]
 
-      // Baseline for the tests above: with enforcement off, an RTM query is unchanged and still
-      // uses positional source ids.
-      testRealTimeStream(input.toDF())(
-        AddData(input, 1, 2),
-        StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
-        CheckAnswerRowsContainsWithTimeout(rtmTimeoutMs, 1, 2),
-        Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("0")) },
-        WaitUntilCurrentBatchProcessed,
-        StopStream
-      )
+        // Baseline for the tests above: with enforcement off, an RTM query is unchanged and still
+        // uses positional source ids.
+        testRealTimeStream(input.toDF())(
+          AddData(input, 1, 2),
+          StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+          CheckAnswerRowsContainsWithTimeout(rtmTimeoutMs, 1, 2),
+          Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("0")) },
+          WaitUntilCurrentBatchProcessed,
+          StopStream
+        )
+      }
     }
   }
 }

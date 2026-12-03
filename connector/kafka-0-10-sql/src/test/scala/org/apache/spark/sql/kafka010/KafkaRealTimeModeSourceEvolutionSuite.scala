@@ -447,19 +447,21 @@ class KafkaRealTimeModeSourceEvolutionSuite extends KafkaSourceTest with Matcher
   // ===========================================
 
   test("RTM without source evolution keeps positional Kafka source paths") {
-    withTempDir { checkpointDir =>
-      val topic = newTopic()
-      testUtils.createTopic(topic, partitions = 1)
-      testUtils.sendMessages(topic, Array("1", "2"), Some(0))
+    withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> "false") {
+      withTempDir { checkpointDir =>
+        val topic = newTopic()
+        testUtils.createTopic(topic, partitions = 1)
+        testUtils.sendMessages(topic, Array("1", "2"), Some(0))
 
-      // With enforcement off, an RTM query is unchanged and still uses positional source ids.
-      testStream(namedKafka(topic, sourceName = None), Update, sink = new ContinuousMemorySink())(
-        StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
-        CheckAnswerRowsContainsWithTimeout(rtmTimeoutMs, 1, 2),
-        Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("0")) },
-        WaitUntilCurrentBatchProcessed,
-        StopStream
-      )
+        // With enforcement off, an RTM query is unchanged and still uses positional source ids.
+        testStream(namedKafka(topic, sourceName = None), Update, sink = new ContinuousMemorySink())(
+          StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+          CheckAnswerRowsContainsWithTimeout(rtmTimeoutMs, 1, 2),
+          Execute { q => assert(sourceMetadataPathSuffixes(q) === Set("0")) },
+          WaitUntilCurrentBatchProcessed,
+          StopStream
+        )
+      }
     }
   }
 }
