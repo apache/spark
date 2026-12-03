@@ -1,7 +1,6 @@
 ---
 layout: global
 title: "Migration Guide: Spark Core"
-displayTitle: "Migration Guide: Spark Core"
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

@@ -1078,6 +1078,7 @@ object SQLConf {
       .doc("The default number of expected items for the runtime bloomfilter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The expected number of items must be positive.")
       .createWithDefault(1000000L)
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS =
@@ -1085,6 +1086,7 @@ object SQLConf {
       .doc("The max allowed number of expected items for the runtime bloom filter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The max number of expected items must be positive.")
       .createWithDefault(4000000L)
 
 
@@ -1094,6 +1096,7 @@ object SQLConf {
         "spark.sql.optimizer.runtime.bloomFilter.fpp is not set.")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The number of bits must be positive.")
       .createWithDefault(8388608L)
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_BITS =
@@ -1101,6 +1104,7 @@ object SQLConf {
       .doc("The max number of bits to use for the runtime bloom filter")
       .version("3.3.0")
       .longConf
+      .checkValue(_ > 0, "The max number of bits must be positive.")
       .createWithDefault(67108864L)
 
   val LEGACY_BLOOM_FILTER_AGGREGATE_VERSION =
@@ -3867,6 +3871,18 @@ object SQLConf {
     .version("2.1.1")
     .booleanConf
     .createWithDefault(false)
+
+  val LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS =
+    buildConf("spark.sql.legacy.files.ignoreCorruptFilesSkipsUpgradeErrors")
+      .internal()
+      .doc("When true, restores the old behavior where the configuration " +
+        "'spark.sql.files.ignoreCorruptFiles' or the data source option 'ignoreCorruptFiles' " +
+        "also skips the rest of a file whose read raises a SparkUpgradeException. When false, " +
+        "the upgrade error is raised, since it is not file corruption.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val IGNORE_MISSING_FILES = buildConf("spark.sql.files.ignoreMissingFiles")
     .doc("Whether to ignore missing files. If true, the Spark jobs will continue to run when " +
@@ -8242,6 +8258,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL =
+    buildConf("spark.sql.legacy.jdbc.sessionZoneTimestampLiteral.enabled")
+      .internal()
+      .doc("When true, a TIMESTAMP literal pushed down to a JDBC source with " +
+        s"${DATETIME_JAVA8API_ENABLED.key}=true is written as wall-clock time in the session " +
+        "time zone (the legacy behavior), and the Oracle dialect leaves it unformatted. When " +
+        "false, it is written in the JVM default time zone, the same as with " +
+        s"${DATETIME_JAVA8API_ENABLED.key}=false. The SQL Server dialect writes such a " +
+        "literal in the session time zone either way. When false and the session and JVM time " +
+        "zones differ, a cast between a TIMESTAMP value and a STRING, DATE or TIMESTAMP_NTZ " +
+        "value, in either direction, is not pushed down; when true, it is pushed down as before.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PYTHON_FILTER_PUSHDOWN_ENABLED = buildConf("spark.sql.python.filterPushdown.enabled")
     .internal()
     .doc("When true, enable filter pushdown to Python datasource, at the cost of running " +
@@ -10916,6 +10948,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def legacyJdbcTimeMappingEnabled: Boolean =
     getConf(LEGACY_JDBC_TIME_MAPPING_ENABLED)
+
+  def legacyJdbcSessionZoneTimestampLiteral: Boolean =
+    getConf(LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL)
 
   def legacyJdbcRoundIntegralCastPushdown: Boolean =
     getConf(LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN)

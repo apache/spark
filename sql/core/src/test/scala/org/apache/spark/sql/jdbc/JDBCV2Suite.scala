@@ -1685,6 +1685,90 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
+  test("SPARK-61543: casts between TIMESTAMP and wall-clock values are pushed only when the " +
+      "session and JVM zones have the same rules") {
+    withTable("h2.test.ts_cast") {
+      sql("CREATE TABLE h2.test.ts_cast (id INT, s VARCHAR(32), d DATE, ts TIMESTAMP)")
+      // Inserted in the America/Los_Angeles session; row 1's `ts` is already June 26 in UTC.
+      sql("INSERT INTO h2.test.ts_cast VALUES " +
+        "(1, '2026-06-25 18:00:00', DATE '2026-06-25', TIMESTAMP '2026-06-25 18:00:00'), " +
+        "(2, '2026-06-26 01:00:00', DATE '2026-06-26', TIMESTAMP '2026-06-26 01:00:00')")
+      val filters = Seq(
+        "s >= TIMESTAMP '2026-06-26 00:00:00'",
+        "d IN (TIMESTAMP '2026-06-26 00:00:00', TIMESTAMP '2026-06-27 00:00:00')",
+        "CAST(s AS TIMESTAMP_NTZ) IN " +
+          "(TIMESTAMP '2026-06-26 01:00:00', TIMESTAMP '2026-06-27 00:00:00')",
+        "CAST(ts AS DATE) = d")
+      def read(filter: String, pushDown: Boolean): DataFrame =
+        spark.read.option("pushDownPredicate", pushDown.toString).table("h2.test.ts_cast")
+          .where(filter).select("id")
+      def check(filter: String, pushed: Boolean): Unit = {
+        val df = read(filter, pushDown = true)
+        checkFiltersRemoved(df, removed = pushed)
+        val expected = read(filter, pushDown = false)
+        assert(!expected.isEmpty)
+        checkAnswer(df, expected)
+      }
+
+      // The test JVM zone is America/Los_Angeles; US/Pacific has the same rules.
+      for (sessionTz <- Seq("UTC", "America/Los_Angeles", "US/Pacific");
+           java8Api <- Seq(true, false); filter <- filters) {
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz,
+            SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          withClue(s"session=$sessionTz java8API=$java8Api filter=$filter") {
+            check(filter, pushed = sessionTz != "UTC")
+          }
+        }
+      }
+
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+        check("CAST(s AS TIMESTAMP_LTZ(9)) >= CAST('2026-06-26 00:00:00' AS TIMESTAMP_LTZ(9))",
+          pushed = false)
+      }
+
+      // The legacy flag writes session-zone literals, so it keeps the casts compared with them.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true",
+          SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+        filters.take(3).foreach { filter =>
+          withClue(s"legacy filter=$filter") { check(filter, pushed = true) }
+        }
+      }
+
+      // Tasks compile the pushed cast and its literal under the flag the scan was planned with.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true") {
+        val df = withSQLConf(SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+          val df = read(filters.head, pushDown = true)
+          checkFiltersRemoved(df)
+          df
+        }
+        checkAnswer(df, Seq(Row(2)))
+      }
+
+      // Tasks running in another session time zone must not drop the cast the scan pushed.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          val df = sql(s"SELECT id FROM h2.test.ts_cast WHERE ${filters.head}")
+          checkFiltersRemoved(df)
+          df
+        }
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          checkAnswer(df, Seq(Row(2)))
+        }
+      }
+    }
+  }
+
   test("scan with filter push-down with date time functions") {
     val df1 = sql("SELECT name FROM h2.test.datetime WHERE " +
       "dayofyear(date1) > 100 AND dayofmonth(date1) > 10 ")
