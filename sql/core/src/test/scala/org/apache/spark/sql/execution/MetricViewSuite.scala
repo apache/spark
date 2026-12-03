@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.{AnalysisException, QueryTest}
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -363,6 +363,30 @@ abstract class MetricViewSuite extends QueryTest {
         sql("SELECT upper(region), product, sum(count) " +
           "FROM test_table GROUP BY upper(region), product ORDER BY upper(region), product")
       )
+    }
+  }
+
+  test("SPARK-62284: aggregate a metric view after LATERAL VIEW") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      val lateralView = "LATERAL VIEW explode(array(product, concat(product, '_copy'))) " +
+        "generated AS product_group GROUP BY product_group"
+      checkAnswer(
+        sql(s"SELECT product_group, measure(count_sum) FROM $testMetricViewName $lateralView"),
+        sql(s"SELECT product_group, sum(count) FROM $testTableName $lateralView"))
+
+      checkAnswer(
+        sql(s"""
+           |SELECT product, measure(count_sum), measure(price_avg)
+           |FROM $testMetricViewName
+           |LATERAL VIEW explode(array(1, 2)) e AS x
+           |GROUP BY product
+           |""".stripMargin),
+        Seq(
+          Row("product_1", 240L, 15.0),
+          Row("product_2", 200L, 20.0),
+          Row("product_3", 160L, 25.0),
+          Row("product_4", 120L, 30.0)))
     }
   }
 
