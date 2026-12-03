@@ -127,9 +127,10 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
    *
    * A source filter evaluates the action condition even for matched rows, so deferred failures
    * in the condition must stay above the anti join. Conjuncts that pass the folding check can
-   * still filter the source. Subquery, window and lifted UDF values keep the Project and retain
-   * its eager folding behavior. Python and external UDFs are lifted below MergeRows, where they
-   * would run for rows the condition rejects. Later optimizer rules may introduce failing
+   * still filter the source. A rejected throwable condition stays intact above the join to
+   * preserve its evaluation order. Subquery, window and lifted UDF values keep the Project and
+   * retain its eager folding behavior. Python and external UDFs are lifted below MergeRows, where
+   * they would run for rows the condition rejects. Later optimizer rules may introduce failing
    * constants that this check cannot see.
    */
   private def buildSingleInsertOnlyMergeQuery(
@@ -159,6 +160,8 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     val (pushedCondition, remainingCondition) = if (foldedCondition.isDefined) {
       (insertAction.condition.flatMap(_ => foldedCondition), None)
+    } else if (condition.throwable) {
+      (None, insertAction.condition)
     } else {
       val (pushable, remaining) = splitConjunctivePredicates(condition).map { conjunct =>
         (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))

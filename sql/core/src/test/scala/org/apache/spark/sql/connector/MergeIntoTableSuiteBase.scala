@@ -2239,6 +2239,44 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  gridTest("single-insert MERGE preserves throwable condition order")(for {
+    enabled <- Seq(false, true)
+    check <- Seq(
+      "IF(s.salary < 0, raise_error('negative salary'), TRUE)",
+      "assert_true(s.salary >= 0, 'negative salary') IS NULL")
+  } yield (enabled, check)) { case (enabled, check) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEGACY_RAISE_ERROR_WITHOUT_ERROR_CLASS.key -> "false",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
+          "concat('other:', lower(current_user())) AS dep").createOrReplaceTempView("source")
+        val merge =
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s ON t.pk = s.pk
+             |WHEN NOT MATCHED AND s.dep = lower(current_user()) AND $check THEN
+             | INSERT *
+             |""".stripMargin
+
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(merge)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.nonEmpty == enabled)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
+
+        spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
+          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        val error = intercept[SparkRuntimeException] {
+          sql(merge)
+        }
+        assert(error.getCondition == "USER_RAISED_EXCEPTION")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
+      }
+    }
+  }
+
   gridTest("single-insert MERGE accepts nondeterministic values")(Seq(false, true)) {
       failingCondition =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
@@ -2386,11 +2424,13 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     (clause, column, action) <- Seq(
       ("MATCHED", "s.salary", "DELETE WHEN NOT MATCHED THEN INSERT *"),
       ("NOT MATCHED", "s.salary", "INSERT *"),
+      ("NOT MATCHED", "s.salary", "INSERT * WHEN NOT MATCHED AND s.pk < 0 THEN INSERT *"),
       ("NOT MATCHED BY SOURCE", "t.salary", "DELETE"))
     failingConstant <- Seq(false, true)
   } yield (clause, column, action, failingConstant)) {
       case (clause, column, action, failingConstant) =>
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
@@ -2408,23 +2448,28 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
-  test("single-insert MERGE initializes nondeterministic values without whole-stage codegen") {
+  test("single-insert MERGE initializes nondeterministic values per partition") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true",
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10485760") {
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk")
+        spark.range(2, 10, 1, numPartitions = 2).selectExpr("CAST(id AS INT) AS pk")
           .createOrReplaceTempView("source")
         findMergeExec(
           s"""MERGE INTO $tableNameAsString t
              |USING source s ON t.pk = s.pk
              |WHEN NOT MATCHED AND (s.pk > 0 OR 1 DIV 0 = 1) THEN
-             | INSERT (pk, salary, dep) VALUES (s.pk, CAST(rand() * 0 AS BIGINT), 'hr')
+             | INSERT (pk, salary, dep)
+             | VALUES (s.pk, monotonically_increasing_id(), CAST(spark_partition_id() AS STRING))
              |""".stripMargin)
-        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
-          Seq(Row(1, 100L, "hr"), Row(2, 0L, "hr")))
+        val inserted = sql(s"SELECT pk, salary, dep FROM $tableNameAsString WHERE pk > 1").collect()
+        assert(inserted.map(_.getInt(0)).sorted.toSeq == (2 until 10))
+        assert(inserted.map(_.getLong(1)).distinct.length == inserted.length)
+        assert(inserted.map(_.getString(2)).distinct.length >= 2)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString WHERE pk = 1"), Row(1, 100L, "hr"))
       }
     }
   }

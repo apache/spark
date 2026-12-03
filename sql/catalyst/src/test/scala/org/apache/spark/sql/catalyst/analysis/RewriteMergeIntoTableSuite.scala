@@ -165,6 +165,41 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     }
   }
 
+  gridTest("keep rejected throwable conditions intact above the anti join")(for {
+    conditionKind <- Seq("raise error", "assert true", "division after throwable rejection")
+    withBounds <- Seq(false, true)
+  } yield (conditionKind, withBounds)) { case (conditionKind, withBounds) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val current = Cast(key, StringType) === Lower(CurrentUser())
+      val error = RaiseError(Literal("negative"))
+      val rejected = conditionKind match {
+        case "raise error" =>
+          current && If(key < 0L, Cast(error, BooleanType), TrueLiteral)
+        case "assert true" =>
+          current && IsNull(AssertTrue(key > 0L))
+        case "division after throwable rejection" =>
+          val bad = IntegralDivide(Literal(1L), Literal(0L))
+          If(key > 0L, bad === 1L, IsNull(error)) &&
+            Divide(Cast(key, DoubleType), Cast(key - 1L, DoubleType)) > 1.0
+      }
+      val condition = if (withBounds) key > 5L && rejected && key < 10L else rejected
+      assert(condition.throwable)
+      val result = rewriteWithFallback(Seq(insert(condition)))
+      val rows = result.query.asInstanceOf[MergeRows]
+      comparePlans(rows.child.asInstanceOf[Join].left, source)
+      assert(rows.notMatchedInstructions.head.condition == condition)
+    }
+  }
+
+  test("preserve source filtering when a throwable condition passes the whole folding check") {
+    val condition = key > 0L && If(key < 0L,
+      Cast(RaiseError(Literal("negative")), BooleanType), TrueLiteral)
+    assert(condition.throwable)
+    val result = rewriteWithFallback(Seq(insert(condition)))
+    val project = result.query.asInstanceOf[Project]
+    comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
+  }
+
   gridTest("keep folds of current catalog, database, path and user functions in MergeRows")(for {
     current <- Seq(CurrentDatabase(), CurrentCatalog(), CurrentUser(), CurrentPath())
     inCondition <- Seq(false, true)
