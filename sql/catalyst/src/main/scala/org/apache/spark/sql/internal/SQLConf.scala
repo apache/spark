@@ -2383,7 +2383,7 @@ object SQLConf {
         "The scan's metrics count the row groups each of these happens to, by cause. While it " +
         "holds a buffer, the task is one of those sharing on-heap execution memory, as with any " +
         "operator that reserves it.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "must be positive")
@@ -2409,7 +2409,7 @@ object SQLConf {
         "while it is read, up to " +
         s"${PARQUET_STORAGE_FILTER_PUSHDOWN_MAX_SPLICED_ROW_GROUP_BYTES.key}, and counted " +
         "against the task's execution memory, except key values held in off-heap column vectors.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
