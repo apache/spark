@@ -534,10 +534,12 @@ class RelationResolution(
         // them, so expose such view columns as "annotated" strings, as
         // `SessionCatalog.getTableMetadata` does for a v1 view.
         val viewTable = V1Table.toCatalogTable(catalog, ident, v)
-        // A metric view does not use a schema mode, and `viewSchemaMode` rejects the one it stores.
-        val evolves = !CatalogTable.isMetricView(viewTable) &&
-          (viewTable.viewSchemaMode == SchemaEvolution ||
-            viewTable.viewSchemaMode == SchemaTypeEvolution)
+        // `viewSchemaMode` throws for the UNSUPPORTED mode that some v2 views store, such as
+        // metric views, so check the stored mode directly.
+        val evolves = conf.viewSchemaBindingEnabled &&
+          viewTable.properties.get(CatalogTable.VIEW_SCHEMA_MODE).exists { mode =>
+            mode == SchemaEvolution.toString || mode == SchemaTypeEvolution.toString
+          }
         val schema = if (evolves) {
           // These views return the columns of their body, and the schema sync compares their
           // schema with the body's output, so type it under the configs the body resolves under.
