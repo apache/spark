@@ -4734,21 +4734,17 @@ object SQLConf {
 
   // Retired, and kept only so that applications that set it keep starting. Do not use this
   // config to gate new correctness checks or fixes, and do not reintroduce a way to skip the
-  // check in UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit. A new check
-  // must fail queries that would return wrong results; if it changes behavior for existing
-  // queries, use a dedicated legacy conf recorded in the offset log, true only for checkpoints
-  // written before the change.
+  // check in UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit.
   val STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED =
     buildConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled")
       .internal()
       .doc("Retired since Spark 4.5.0 (SPARK-62617). This config no longer has any effect. " +
         "Spark always fails a streaming query that the correctness check for chained stateful " +
         "operators rejects, because such a query can drop rows as late and return wrong " +
-        "results. Setting this config only logs a warning. Do not use this config to gate new " +
-        "correctness checks or fixes, and do not reintroduce a way to skip this check. A new " +
-        "check must fail queries that would return wrong results; if it changes behavior for " +
-        "existing queries, use a dedicated legacy conf recorded in the offset log, true only " +
-        "for checkpoints written before the change.")
+        "results, unless all streaming unsupported-operation checks are turned off with " +
+        s"${UNSUPPORTED_OPERATION_CHECK_ENABLED.key}. Setting this config only logs a warning. " +
+        "Do not use this config to gate new correctness checks or fixes, and do not " +
+        "reintroduce a way to skip this check.")
       .version("3.1.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -10291,7 +10287,8 @@ object SQLConf {
         "It is retired (SPARK-62617) and is ignored: setting it to false no longer skips the " +
           "correctness check for chained stateful operators. Spark always fails a streaming " +
           "query that the check rejects, because such a query can drop rows as late and " +
-          "return wrong results.")
+          "return wrong results, unless all streaming unsupported-operation checks are turned " +
+          s"off with ${UNSUPPORTED_OPERATION_CHECK_ENABLED.key}.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)

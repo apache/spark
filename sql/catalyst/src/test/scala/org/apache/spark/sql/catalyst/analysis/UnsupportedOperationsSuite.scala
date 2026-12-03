@@ -579,13 +579,19 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         isMapGroupsWithState = false, GroupStateTimeout.EventTimeTimeout(), child)
     val eventTimeTimeoutPandas = FlatMapGroupsInPandasWithState(att, Seq(att), Seq(att),
       new StructType(), Append, GroupStateTimeout.EventTimeTimeout(), streamRelation)
+    val appendModeFix = "run the query in Append output mode. In that mode, each streaming " +
+      "aggregation and distinct must group by a column that has a watermark, " +
+      "mapGroupsWithState must be replaced with flatMapGroupsWithState in Append mode, and a " +
+      "real-time trigger cannot be used"
     val cases = Seq(
       (Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)), Update,
-        "after a streaming aggregation in Update output mode",
-        "run the query in Append output mode"),
+        "after a streaming aggregation in Update output mode", appendModeFix),
       (Aggregate(Nil, aggExprs("c"), Distinct(streamRelation)), Complete,
-        "after a streaming distinct in Complete output mode",
-        "run the query in Append output mode"),
+        "after a streaming distinct in Complete output mode", appendModeFix),
+      (TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null, Update,
+        isMapGroupsWithState = true, null,
+        Aggregate(Seq(attributeWithWatermark), aggExprs("c"), streamRelation)), Update,
+        "after a streaming aggregation in Update output mode", appendModeFix),
       (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(streamRelation)), Append,
         "after flatMapGroupsWithState or mapGroupsWithState with an event time timeout",
         "use transformWithState with an event time column instead"),
