@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.analysis.CastSupport
 import org.apache.spark.sql.catalyst.catalog.{ExternalCatalogUtils, HiveTableRelation}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.hive._
@@ -78,6 +79,14 @@ case class HiveTableScanExec(
     // Retrieve the original attributes based on expression ID so that capitalization matches.
     requestedAttributes.map(originalAttributes)
   }
+
+  // The normalization of the CHAR/VARCHAR values that the scan returns, the values of partition
+  // columns included. It covers the columns of the output, which are the columns that the query
+  // reads, so the scan does not pay for a column that the query does not use, or fail on its
+  // check. The partition pruning predicates refer to the normalized values as well, see
+  // HiveTableScans.
+  private[hive] val normalization: Option[CharVarcharReadNormalization] =
+    relation.charVarcharReadMode.flatMap(CharVarcharReadNormalization.fromOutput(_, output))
 
   // Bind all partition key attribute references in the partition pruning predicate for later
   // evaluation.
@@ -215,8 +224,12 @@ case class HiveTableScanExec(
     val numOutputRows = longMetric("numOutputRows")
     // Avoid to serialize MetastoreRelation because schema is lazy. (see SPARK-15649)
     val outputSchema = schema
+    val outputAttrs = output
+    val normalizationOfValues = normalization
     rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-      val proj = UnsafeProjection.create(outputSchema)
+      // The projection of the output that also normalizes the values, if the scan does.
+      val proj = normalizationOfValues.map(_.rowProjection(outputAttrs))
+        .getOrElse(UnsafeProjection.create(outputSchema))
       proj.initialize(index)
       iter.map { r =>
         numOutputRows += 1

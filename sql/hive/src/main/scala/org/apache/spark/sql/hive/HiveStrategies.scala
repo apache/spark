@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning._
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, InsertIntoDir, InsertIntoStatement, LogicalPlan, ScriptTransformation, Statistics, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution._
@@ -187,7 +188,7 @@ object HiveAnalysis extends Rule[LogicalPlan] {
 
       InsertIntoHiveDirCommand(isLocal, storage, child, overwrite, child.output.map(_.name))
 
-    case DeleteFromTable(SubqueryAlias(_, HiveTableRelation(table, _, _, _, _)), _) =>
+    case DeleteFromTable(SubqueryAlias(_, HiveTableRelation(table, _, _, _, _, _)), _) =>
       throw QueryCompilationErrors.unsupportedTableOperationError(
         table.identifier,
         "DELETE")
@@ -350,8 +351,15 @@ private[hive] trait HiveStrategies {
         // Filter out all predicates that only deal with partition keys, these are given to the
         // hive table scan operator to be used for partition pruning.
         val partitionKeyIds = AttributeSet(relation.partitionCols)
+        // The scan returns the normalized value of a CHAR or VARCHAR partition column, so a
+        // partition filter, which the scan evaluates on the partition values it reads from the
+        // metastore, prunes through the normalized value, as in PruneHiveTablePartitions. The
+        // pruning applies the filter completely, so it is not kept above the scan.
+        val normalizeRefs = CharVarcharReadNormalization.refNormalizer(
+          CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+          relation.output)
         val normalizedFilters = DataSourceStrategy.normalizeExprs(
-          filters.filter(_.deterministic), relation.output)
+          filters.filter(_.deterministic).map(normalizeRefs), relation.output)
 
         val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(relation.partitionCols,
           normalizedFilters)

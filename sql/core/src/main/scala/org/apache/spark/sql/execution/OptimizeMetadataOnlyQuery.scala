@@ -178,7 +178,12 @@ case class OptimizeMetadataOnlyQuery(catalog: SessionCatalog) extends Rule[Logic
         case relation: HiveTableRelation if relation.tableMeta.partitionColumnNames.nonEmpty =>
           val partAttrs = AttributeSet(
             getPartitionAttrs(relation.tableMeta.partitionColumnNames, relation))
-          Some((partAttrs, relation))
+          // As for a file source, a scan that normalizes CHAR/VARCHAR partition values must not
+          // answer from the raw partition metadata.
+          val normalizedAttrs = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
+            CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+            relation.output))
+          Some((partAttrs -- normalizedAttrs, relation))
 
         case _ => None
       }

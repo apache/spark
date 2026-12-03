@@ -8906,8 +8906,9 @@ object SQLConf {
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
       .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
-        "a projection above the scan. A scan is a V1 file source scan, or the scan of a legacy " +
-        "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). Other relations " +
+        "a projection above the scan. A scan is a V1 file source scan, the scan of a legacy " +
+        "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan), or a Hive table " +
+        "scan, which also normalizes the values of its partition columns. Other relations " +
         "keep the projection. The read-side CHAR padding or checks apply as they do with the " +
         "projection. For a file source scan, the filters on the columns that the scan does not " +
         "normalize run before the padding or checks, as with the projection, so a row that they " +
