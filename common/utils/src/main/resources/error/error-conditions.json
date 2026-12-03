@@ -5303,6 +5303,12 @@
     },
     "sqlState" : "KD002"
   },
+  "INVALID_MEASURE_FUNCTION_USAGE" : {
+    "message" : [
+      "The MEASURE function can only be applied to a measure column of a metric view in an aggregation over the metric view, but found <sqlExpr>."
+    ],
+    "sqlState" : "42K0E"
+  },
   "INVALID_METRIC_VIEW_YAML" : {
     "message" : [
       "Failed to parse metric view YAML: <message>"
