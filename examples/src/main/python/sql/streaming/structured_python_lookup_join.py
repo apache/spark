@@ -63,21 +63,24 @@ import json
 import os
 import sqlite3
 import tempfile
+from typing import Any, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from pyspark import SparkFiles
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.datasource import (
     DataSource,
     DataSourceLookupReader,
     DataSourceReader,
     EqualNullSafe,
     EqualTo,
+    Filter,
     GreaterThan,
     GreaterThanOrEqual,
     InputPartition,
     LessThan,
     LessThanOrEqual,
 )
+from pyspark.sql.types import StructType
 
 COLUMNS = ["user_id", "segment", "valid_from", "valid_until", "country", "offer"]
 # IS is SQLite's null-safe "=", the <=> of Spark.
@@ -92,7 +95,7 @@ SQL_OPS = {
 SQLITE_MAX_MARKERS = 999  # SQLite's limit on "?" markers in one statement before version 3.32
 
 
-def connect(file_name):
+def connect(file_name: str) -> sqlite3.Connection:
     # The executor's local copy of the file, read-only. immutable=1: the copy never changes.
     path = SparkFiles.get(file_name)
     return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
@@ -107,19 +110,19 @@ class OffersDataSource(DataSource):
     """
 
     @classmethod
-    def name(cls):
+    def name(cls) -> str:
         return "offers"
 
-    def schema(self):
+    def schema(self) -> str:
         return (
             "user_id BIGINT, segment STRING, valid_from BIGINT, valid_until BIGINT, "
             "country STRING, offer STRING"
         )
 
-    def reader(self, schema):
+    def reader(self, schema: StructType) -> "OffersReader":
         return OffersReader(self.options["file"])  # only the file name, never a path
 
-    def lookupReader(self, schema):
+    def lookupReader(self, schema: StructType) -> "OffersLookupReader":
         return OffersLookupReader(
             self.options["file"],
             select_range=self.options.get("select_range", "true") == "true",
@@ -130,10 +133,10 @@ class OffersDataSource(DataSource):
 class OffersReader(DataSourceReader):
     """The batch reader of hint mode: the whole table."""
 
-    def __init__(self, file_name):
+    def __init__(self, file_name: str) -> None:
         self.file_name = file_name
 
-    def read(self, partition: InputPartition):
+    def read(self, partition: InputPartition) -> Iterator[Tuple]:
         conn = connect(self.file_name)
         try:
             yield from conn.execute(f"SELECT {', '.join(COLUMNS)} FROM offers")
@@ -145,39 +148,40 @@ class OffersLookupReader(DataSourceLookupReader):
     # The planning methods run on the driver and may set state on self. Spark then pickles
     # self, and calls lookup() and close() on one copy per input partition, on the executors.
 
-    def __init__(self, file_name, select_range, arrow):
+    def __init__(self, file_name: str, select_range: bool, arrow: bool) -> None:
         self.file_name = file_name
         self.select_range = select_range
         self.arrow = arrow
-        self.country = None  # set by pushFilters
-        self.on = []  # (column, SQL operator) per selected predicate, in order
-        self.conn = None  # opened lazily on the executor; never pickled
+        self.country: Optional[str] = None  # set by pushFilters
+        # (column, SQL operator) per selected predicate, in order
+        self.on: List[Tuple[str, str]] = []
+        # Opened lazily on the executor; never pickled.
+        self.conn: Optional[sqlite3.Connection] = None
 
-    def pushFilters(self, filters):
+    def pushFilters(self, filters: List[Filter]) -> Iterable[Filter]:
         # Serve country = '<literal>' in SQL, and return the other filters. Spark checks every
         # filter again on the returned rows anyway, so serving one only lets us omit rows.
         for f in filters:
-            is_country = isinstance(f, EqualTo) and f.attribute == ("country",)
-            if is_country and isinstance(f.value, str):
+            if isinstance(f, EqualTo) and f.attribute == ("country",) and isinstance(f.value, str):
                 self.country = f.value
             else:
                 yield f
 
-    def selectLookupPredicates(self, candidates):
+    def selectLookupPredicates(self, candidates: List[Filter]) -> Sequence[int]:
         # Each candidate compares a column with a LookupParameter, a value that Spark binds for
         # each lookup. Return the positions of the chosen candidates, in the order of the
         # fields of every parameter row: (user_id, segment, valid_from bound).
-        def find(cls, column):
+        # The column of each candidate. Every candidate is a comparison, so it has `attribute`,
+        # which the type `Filter` does not declare.
+        columns = [getattr(c, "attribute") for c in candidates]
+
+        def find(cls: type, column: str) -> Optional[int]:
             return next(
-                (
-                    i
-                    for i, c in enumerate(candidates)
-                    if type(c) is cls and c.attribute == (column,)
-                ),
+                (i for i, c in enumerate(candidates) if type(c) is cls and columns[i] == (column,)),
                 None,
             )
 
-        chosen = [
+        found = [
             find(EqualTo, "user_id"),  # offers.user_id = events.user_id
             find(EqualNullSafe, "segment"),  # offers.segment <=> events.segment (nullable)
         ]
@@ -186,24 +190,24 @@ class OffersLookupReader(DataSourceLookupReader):
             # each request hold ONE parameter row, and turns Spark's lookup cache off for the
             # join. With select_range=false, Spark checks the range itself, and a request holds
             # many parameter rows.
-            chosen.append(find(LessThanOrEqual, "valid_from"))
+            found.append(find(LessThanOrEqual, "valid_from"))
         # Left unselected on purpose: valid_until > ? (from events.day < offers.valid_until),
         # and country = ? (Spark also offers an equality with a constant; pushFilters serves
         # it). Spark evaluates every unselected candidate on the returned rows.
-        chosen = [i for i in chosen if i is not None]
-        if not chosen or candidates[chosen[0]].attribute != ("user_id",):
+        chosen = [i for i in found if i is not None]
+        if not chosen or columns[chosen[0]] != ("user_id",):
             return []  # no access path fits: the query fails
-        self.on = [(candidates[i].attribute[0], SQL_OPS[type(candidates[i])]) for i in chosen]
+        self.on = [(columns[i][0], SQL_OPS[type(candidates[i])]) for i in chosen]
         return chosen
 
-    def maxParameterRowsPerRequest(self):
+    def maxParameterRowsPerRequest(self) -> int:
         # Override the default (1000, Spark's cap) to fit SQLite's "?" limit: each parameter
         # row takes one marker per selected predicate plus one for its ordinal, and the pushed
         # country filter takes one more.
         fixed = 1 if self.country is not None else 0
         return (SQLITE_MAX_MARKERS - fixed) // (len(self.on) + 1)
 
-    def _query(self, parameters):
+    def _query(self, parameters: List[Tuple]) -> sqlite3.Cursor:
         # ONE statement per request, not one per key: the parameter rows become a VALUES table
         # with their ordinals, joined to the table. A key with several matches returns several
         # rows. A stored row that matches several parameter rows comes back once per ordinal,
@@ -225,7 +229,7 @@ class OffersLookupReader(DataSourceLookupReader):
         )
         return self.conn.execute(sql, args)
 
-    def lookup(self, parameters):
+    def lookup(self, parameters: List[Tuple]) -> Iterator[Any]:
         # parameters: a list of tuples, one per distinct parameter row and one value per
         # selected predicate; ordinal i is parameters[i]. segment can be None, and IS matches a
         # NULL. An ordinal that never appears in the results is a miss.
@@ -247,13 +251,13 @@ class OffersLookupReader(DataSourceLookupReader):
             arrays = [pa.array(values, t) for values, t in zip(columns, types)]
             yield pa.RecordBatch.from_arrays(arrays, names=names)
 
-    def close(self):
+    def close(self) -> None:
         # Called once per copy, after its last request, when the task ends normally.
         if self.conn is not None:
             self.conn.close()
 
 
-def build_demo_files(root):
+def build_demo_files(root: str) -> Tuple[str, str]:
     """Writes the SQLite file of offers and a directory of events in `root`."""
     db = os.path.join(root, "offers.db")
     conn = sqlite3.connect(db)
@@ -288,7 +292,9 @@ def build_demo_files(root):
     return db, events
 
 
-def enrich_events(spark, events_dir, select_range=True, arrow=False):
+def enrich_events(
+    spark: SparkSession, events_dir: str, select_range: bool = True, arrow: bool = False
+) -> DataFrame:
     """
     Runs the lookup join of the events in `events_dir` with the offers, and returns the result
     as a DataFrame. The SQLite file must already be shipped to the executors.
