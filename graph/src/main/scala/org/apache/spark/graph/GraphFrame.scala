@@ -19,6 +19,7 @@ package org.apache.spark.graph
 
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
+import org.apache.spark.graph.lib.{AggregateMessages, AggregateNeighbors}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
@@ -86,6 +87,7 @@ import org.apache.spark.storage.StorageLevel
  * @groupname subgraph Subgraph selection
  * @groupname transformations Graph transformations
  * @groupname utils Graph utilities
+ * @groupname stdlib Graph algorithms
  *
  * @since 4.5.0
  */
@@ -499,6 +501,31 @@ class GraphFrame private (
   }
 
   /**
+   * This is a primitive for implementing graph algorithms. This method aggregates values from the
+   * neighboring edges and vertices of each vertex. See `AggregateMessages` for detailed
+   * documentation.
+   *
+   * @return
+   *   a new `AggregateMessages` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def aggregateMessages: AggregateMessages = new AggregateMessages(this)
+
+  /**
+   * Multi-hop aggregation over the walks that start from the selected vertices. See
+   * `AggregateNeighbors` for detailed documentation.
+   *
+   * @return
+   *   a new `AggregateNeighbors` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def aggregateNeighbors: AggregateNeighbors = new AggregateNeighbors(this)
+
+  /**
    * A string representation of the graph schema, with "id" first among the vertex columns and
    * "src" and "dst" first among the edge columns. It does not run any Spark job.
    *
@@ -705,7 +732,7 @@ object GraphFrame extends Serializable {
     new GraphFrame(vertices, edges)
   }
 
-  private def columnResolver(df: DataFrame): Resolver = {
+  private[graph] def columnResolver(df: DataFrame): Resolver = {
     if (df.sparkSession.conf.get(SQLConf.CASE_SENSITIVE.key).toBoolean) {
       caseSensitiveResolution
     } else {

@@ -80,8 +80,13 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   /** Pads the given CHAR value to the length of `charType` as read-side padding does. */
   private[sql] def createReadSidePadding(str: Expression, charType: CharType): Expression = {
+    lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
     processStringForCharVarchar(
-      str, charType, charFuncName = Some(READ_SIDE_PADDING), varcharFuncName = None)
+      str,
+      charType,
+      charFuncName = Some(READ_SIDE_PADDING),
+      varcharFuncName = None,
+      firstClassTypes = firstClassTypes)
   }
 
   /**
@@ -308,11 +313,13 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   def stringLengthCheck(expr: Expression, dt: DataType): Expression = {
+    lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
     processStringForCharVarchar(
       expr,
       dt,
       charFuncName = Some("charTypeWriteSideCheck"),
-      varcharFuncName = Some("varcharTypeWriteSideCheck"))
+      varcharFuncName = Some("varcharTypeWriteSideCheck"),
+      firstClassTypes = firstClassTypes)
   }
 
   /**
@@ -321,18 +328,24 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * fields of a nullable struct only where the struct is not null. With `keepFieldNullability`,
    * it reads them through [[KnownNotNull]] there, so that fields that are not nullable stay so and
    * the rebuilt value has the type of `expr`.
+   *
+   * `firstClassTypes` decides whether the expressions it builds, the padding and the checks
+   * alike, return CHAR/VARCHAR or STRING, and the element type of the lambda variable for arrays
+   * and maps. It is by-name, so that it is only evaluated where an expression is built. Callers
+   * pass a lazy val, so that it is evaluated at most once.
    */
   private def processStringForCharVarchar(
       expr: Expression,
       dt: DataType,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
+      firstClassTypes: => Boolean,
       keepFieldNullability: Boolean = false): Expression = {
     dt match {
       case c: CharType if charFuncName.isDefined =>
         StaticInvoke(
           classOf[CharVarcharCodegenUtils],
-          if (SQLConf.get.charVarcharFirstClassTypes) {
+          if (firstClassTypes) {
             c
           } else {
             c.toStringType
@@ -344,7 +357,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case v: VarcharType if varcharFuncName.isDefined =>
         StaticInvoke(
           classOf[CharVarcharCodegenUtils],
-          if (SQLConf.get.charVarcharFirstClassTypes) {
+          if (firstClassTypes) {
             v
           } else {
             v.toStringType
@@ -357,7 +370,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         val fieldsOf = if (keepFieldNullability && expr.nullable) KnownNotNull(expr) else expr
         val struct = CreateNamedStruct(fields.zipWithIndex.flatMap { case (f, i) =>
           Seq(Literal(f.name), processStringForCharVarchar(
-            GetStructField(fieldsOf, i, Some(f.name)), f.dataType, charFuncName, varcharFuncName,
+            GetStructField(fieldsOf, i, Some(f.name)),
+            f.dataType,
+            charFuncName,
+            varcharFuncName,
+            firstClassTypes,
             keepFieldNullability))
         }.toImmutableArraySeq)
         if (struct.valExprs.forall(_.isInstanceOf[GetStructField])) {
@@ -369,15 +386,18 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case ArrayType(et, containsNull) =>
         processStringForCharVarcharInArray(
-          expr, et, containsNull, charFuncName, varcharFuncName, keepFieldNullability)
+          expr, et, containsNull, charFuncName, varcharFuncName, firstClassTypes,
+          keepFieldNullability)
 
       case MapType(kt, vt, valueContainsNull) =>
         val keys = MapKeys(expr)
         val newKeys = processStringForCharVarcharInArray(
-          keys, kt, containsNull = false, charFuncName, varcharFuncName, keepFieldNullability)
+          keys, kt, containsNull = false, charFuncName, varcharFuncName, firstClassTypes,
+          keepFieldNullability)
         val values = MapValues(expr)
         val newValues = processStringForCharVarcharInArray(
-          values, vt, valueContainsNull, charFuncName, varcharFuncName, keepFieldNullability)
+          values, vt, valueContainsNull, charFuncName, varcharFuncName, firstClassTypes,
+          keepFieldNullability)
         if (newKeys.fastEquals(keys) && newValues.fastEquals(values)) {
           // If map key/value does not need char/varchar processing, return the original expression.
           expr
@@ -408,15 +428,18 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       containsNull: Boolean,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
+      firstClassTypes: => Boolean,
       keepFieldNullability: Boolean): Expression = {
     // A raw type doesn't record the nullability of its elements and fields, which the array does.
     val param = arr.dataType match {
       case ArrayType(elementType, elementContainsNull) if keepFieldNullability =>
         NamedLambdaVariable("x", elementType, elementContainsNull)
-      case _ => NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
+      case _ =>
+        val elementType = if (firstClassTypes) et else replaceCharVarcharWithStringAlways(et)
+        NamedLambdaVariable("x", elementType, containsNull)
     }
-    val funcBody =
-      processStringForCharVarchar(param, et, charFuncName, varcharFuncName, keepFieldNullability)
+    val funcBody = processStringForCharVarchar(
+      param, et, charFuncName, varcharFuncName, firstClassTypes, keepFieldNullability)
     if (funcBody.fastEquals(param)) {
       // If array element does not need char/varchar processing, return the original expression.
       arr
@@ -432,18 +455,45 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
     getRawType(attr.metadata).map { dt =>
-      if (SQLConf.get.charVarcharStandardSemantics) {
-        // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
-        processStringForCharVarchar(
-          attr,
-          dt,
-          charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
-          varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK))
+      val mode = if (SQLConf.get.charVarcharStandardSemantics) {
+        CharVarcharReadMode.Check
       } else {
-        processStringForCharVarchar(
-          attr, dt, charFuncName = Some(READ_SIDE_PADDING), varcharFuncName = None)
+        CharVarcharReadMode.Padding
       }
+      lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
+      addPaddingForScan(attr, dt, mode, firstClassTypes)
     }.getOrElse(attr)
+  }
+
+  /**
+   * Returns the read-side normalization of `expr`, a value of the raw type `rawType`, in the
+   * given mode: the read-side CHAR padding, or the read-side CHAR/VARCHAR checks. Unlike the
+   * overload for an attribute, building the expression does not read the session configs, so a
+   * scan can build it when it executes. `firstClassTypes` decides whether the normalization, in
+   * either mode, returns CHAR/VARCHAR or STRING, and has to agree with the type of `expr`. It is
+   * by-name and only evaluated where an expression is built. Evaluating a map still reads the map
+   * key dedup policy, because padding can make keys equal.
+   */
+  private[sql] def addPaddingForScan(
+      expr: Expression,
+      rawType: DataType,
+      mode: CharVarcharReadMode,
+      firstClassTypes: => Boolean): Expression = mode match {
+    case CharVarcharReadMode.Check =>
+      // Pad CHAR and enforce length limits for CHAR/VARCHAR (trim trailing blanks first).
+      processStringForCharVarchar(
+        expr,
+        rawType,
+        charFuncName = Some(CHAR_TYPE_READ_SIDE_CHECK),
+        varcharFuncName = Some(VARCHAR_TYPE_READ_SIDE_CHECK),
+        firstClassTypes = firstClassTypes)
+    case CharVarcharReadMode.Padding =>
+      processStringForCharVarchar(
+        expr,
+        rawType,
+        charFuncName = Some(READ_SIDE_PADDING),
+        varcharFuncName = None,
+        firstClassTypes = firstClassTypes)
   }
 
   /**
@@ -583,9 +633,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       alwaysPad: Boolean = false): Option[(Expression, DataType)] = {
     getRawType(attr.metadata).flatMap { attrRawType =>
       widerCharType(attrRawType, rawType).filter(alwaysPad || _ != attrRawType).map { wider =>
+        lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
         val padded = processStringForCharVarchar(attr, wider,
           charFuncName = Some(READ_SIDE_PADDING), varcharFuncName = None,
-          keepFieldNullability = true)
+          firstClassTypes = firstClassTypes, keepFieldNullability = true)
         (padded, wider)
       }
     }
@@ -650,9 +701,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       toType: DataType,
       padShorter: Boolean = false): Option[Expression] = {
     narrowerCharType(fromType, toType, padShorter).map { narrower =>
+      lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
       processStringForCharVarchar(expr, narrower,
         charFuncName = Some(CHAR_TYPE_NARROWING), varcharFuncName = None,
-        keepFieldNullability = true)
+        firstClassTypes = firstClassTypes, keepFieldNullability = true)
     }.filterNot(_.fastEquals(expr))
   }
 

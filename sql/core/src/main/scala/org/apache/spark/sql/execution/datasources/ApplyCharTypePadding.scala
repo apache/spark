@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan, OverwriteByExpression, Project, ReplaceData, UnionLoop, View, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
@@ -65,7 +65,11 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       warnReadSidePaddingOverride()
     }
 
-    if (conf.readSideCharPadding || conf.charVarcharStandardSemantics) {
+    // fromConf re-reads configs that the checks above already read, so that this rule decides
+    // through the same mode resolver as ResolveRowLevelCommandAssignments and the scan-side
+    // normalization. That costs up to two in-memory config lookups per analysis; do not inline
+    // the old condition to save them.
+    if (CharVarcharReadMode.fromConf(conf).isDefined) {
       // A DELETE that is not rewritten as a row-level operation does not read its table, so the
       // table is not padded, and the condition gets the padding instead, see padDeleteConditions.
       val newPlan = plan.transformUpWithNewOutput({
@@ -245,8 +249,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
 
   // Maps the stored and the padded attribute of each padded target column to the padded value.
   // A condition can refer to either one. The read-side padding rewrites the attributes a node
-  // references, and `ReplaceData.references` is `query.outputSet`, so a group-based DELETE refers
-  // to the padded alias. A delta-based DELETE does not output the column and keeps the stored one.
+  // references. A `ReplaceData` references every column its projections read, and the row
+  // projection of a group-based DELETE reads every data column, so a group-based DELETE refers to
+  // the padded alias. A delta-based DELETE does not output the column and keeps the stored one.
   // The aliases of the padding keep the raw type, unlike the new values that an UPDATE also
   // projects directly on top of the read relation.
   private def targetColumnPaddings(query: LogicalPlan): AttributeMap[Expression] = {
