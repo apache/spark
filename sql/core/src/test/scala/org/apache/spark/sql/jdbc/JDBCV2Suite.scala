@@ -1731,14 +1731,20 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           pushed = false)
       }
 
-      // The legacy flag writes session-zone literals, so it keeps the casts compared with them.
+      // The legacy flag writes session-zone literals, so it keeps the casts compared with them,
+      // but only when the Data Source V2 legacy conf also translates casts in another zone.
       withSQLConf(
           SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
           SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true",
           SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
         filters.take(3).foreach { filter =>
-          withClue(s"legacy filter=$filter") { check(filter, pushed = true) }
+          withClue(s"legacy filter=$filter") { check(filter, pushed = false) }
+        }
+        withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          filters.take(3).foreach { filter =>
+            withClue(s"legacy filter=$filter") { check(filter, pushed = true) }
+          }
         }
       }
 
@@ -1747,7 +1753,9 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
           SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true") {
-        val df = withSQLConf(SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+        val df = withSQLConf(
+            SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true",
+            SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
           val df = read(filters.head, pushDown = true)
           checkFiltersRemoved(df)
           df
@@ -1881,7 +1889,10 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
 
   test("SPARK-61560: datetime fields of a timestamp are evaluated in the session time zone " +
       "(gate off reproduces the bug)") {
-    withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+    // The JDBC dialect also refuses the TIMESTAMP to DATE cast unless its literals are legacy.
+    withSQLConf(
+        SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true",
+        SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
       checkDatetimeFieldsInSessionTimeZone(fixed = false)
     }
   }
