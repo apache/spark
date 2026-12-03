@@ -1028,8 +1028,9 @@ class ColumnExpressionSuite extends SharedSparkSession {
     val query = "SELECT a, CASE WHEN a < 0 THEN NULL ELSE nullif(nullif(a + b, b), c) END AS r " +
       "FROM VALUES (0, 5, 3), (2, 5, 7), (4, 5, 6), (-1, 1, 1) AS t(a, b, c)"
     // The shape assertion keeps a rewrite change from leaving this with no `With` at all and still
-    // passing on the answers. It survives `ConvertToLocalRelation` only because
-    // `CommonExpressionDef` is `Unevaluable`; otherwise the whole `VALUES` projection would fold.
+    // passing on the answers. The test session excludes `ConvertToLocalRelation` (see
+    // `SparkSessionBinder`), which would otherwise fold this projection now that a definition's
+    // `Unevaluable` marker does not count.
     // The conf block pins the default `NullIf` builds under, so a suite-level override cannot turn
     // this into a test of the inlining path.
     withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
@@ -1166,8 +1167,37 @@ class ColumnExpressionSuite extends SharedSparkSession {
                 "(k, v1, v2) -> v2)",
               "aggregate(CAST(NULL AS ARRAY<INT>), nullif(a / b, 1), (acc, x) -> acc)"),
             Seq(Row(null, null, null), Row(null, null, null)))
+          // An expensive definition keeps its `With` in those arguments, and it is evaluated when
+          // the argument is reached. One nested in the lambda of a generated function runs there.
+          checkAnswer(
+            Seq((Seq(1, 2), 4)).toDF("arr", "a").selectExpr(
+              "zip_with(arr, array(nullif(array_join(array(cast(a as string)), '-'), 'x')), " +
+                "(x, y) -> y)",
+              "map_zip_with(map(1, 0), map(1, nullif(array_join(array(cast(a as string)), " +
+                "'-'), 'x')), (k, v1, v2) -> v2)",
+              "aggregate(arr, nullif(array_join(array(cast(a as string)), '-'), 'x'), " +
+                "(acc, x) -> concat(acc, cast(x as string)))",
+              "transform(arr, x -> nullif(nullif(x + 1, 2) + 1, 3))"),
+            Row(Seq("4", null), Map(1 -> "4"), "412", Seq(null, 4)))
         }
       }
+    }
+  }
+
+  test("SPARK-62323: a With kept in a lambda of a recursive CTE anchor") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      // The anchor's Project holds a `With` in its lambda, and `UnionLoopExec` converts it to a
+      // `LocalRelation` only if a definition's `Unevaluable` marker does not count. Otherwise the
+      // previous level's Project is spliced into the recursion, and at three levels the two
+      // lambdas share one variable id, which codegen rejects.
+      checkAnswer(
+        spark.sql(
+          """WITH RECURSIVE r(n, arr) AS (
+            |  SELECT 1, transform(array(1, 2, 3), x -> nullif(x + 1, 0))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
+            |SELECT * FROM r ORDER BY n""".stripMargin),
+        Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
     }
   }
 

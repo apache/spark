@@ -335,10 +335,11 @@ object CommonExpressionId {
  * fresh one. The enclosing [[With]] binds each reference to the cell of the definition standing in
  * the tree with it, so a cell that a transform left behind is never read.
  *
- * Staying `Unevaluable` is what keeps optimizer-time folding away from a `With` that survives in a
- * conditional branch: `ConvertToLocalRelation` refuses a projection holding one, so a branch over a
- * `LocalRelation` is not executed while the plan is still being optimized. Making a definition
- * evaluable would start folding those branches.
+ * A definition is `Unevaluable` because it is evaluated only through the references the enclosing
+ * [[With]] binds, not on its own. `ConvertToLocalRelation.hasUnevaluableExpr` therefore looks
+ * through it to its child, so a `With` whose definitions are all evaluable can be folded over a
+ * `LocalRelation` while the plan is still being optimized, like the same expression without a
+ * `With`.
  */
 case class CommonExpressionDef(child: Expression, id: CommonExpressionId = new CommonExpressionId())
   extends UnaryExpression with Unevaluable {

@@ -322,8 +322,13 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
 
   /** `e` with `inlineDefsThatGainNothing` applied to every `With`, bottom-up for nested ones. */
   private def inlineWithsThatGainNothing(e: Expression): Expression =
+    inlineWithsThatGainNothing(e, inlineCheapToDuplicate = false)
+
+  private def inlineWithsThatGainNothing(
+      e: Expression,
+      inlineCheapToDuplicate: Boolean): Expression =
     e.transformUpWithPruning(_.containsPattern(WITH_EXPRESSION)) {
-      case w: With => inlineDefsThatGainNothing(w)
+      case w: With => inlineDefsThatGainNothing(w, inlineCheapToDuplicate)
     }
 
   /**
@@ -363,10 +368,31 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
    * `CASE WHEN c THEN nullif(1, 1) END` folding as it did before this rule learned to leave one
    * behind.
    */
-  private def inlineDefsThatGainNothing(w: With): Expression = {
+  private def inlineDefsThatGainNothing(w: With, inlineCheapToDuplicate: Boolean): Expression = {
     val multiplyReferenced = multiplyReferencedIds(w.child, w.defs)
-    inlineDefs(w)(d => canSubstitute(d.child, d.id, multiplyReferenced))
+    inlineDefs(w) { d =>
+      canSubstitute(d.child, d.id, multiplyReferenced) ||
+        (inlineCheapToDuplicate && isCheapToDuplicate(d.child))
+    }
   }
+
+  /**
+   * Whether a definition that contains no lambda variable is cheap enough to substitute at each of
+   * its references rather than keep a `With` in a lambda function. A kept definition is
+   * `Unevaluable`, which stops `EliminateOuterJoin`, `canEvaluateWithinJoin` and
+   * `ConvertToLocalRelation` from rewriting plans that hold one, so a deterministic definition
+   * that is not `expensive` is better duplicated: it is evaluated only where a reference is
+   * reached, at most once more per evaluation than a memoized one.
+   *
+   * Like `isSafeToDuplicate`, this refuses a `NonSQLExpression` or a user-defined function: a
+   * declared-deterministic one may still have side effects, and duplicating it would run them
+   * twice.
+   */
+  private def isCheapToDuplicate(e: Expression): Boolean =
+    e.deterministic && !e.expensive && !e.exists {
+      case _: NamedLambdaVariable | _: NonSQLExpression | _: UserDefinedExpression => true
+      case _ => false
+    }
 
   /** `w` with the definitions `toInline` selects substituted at their references. */
   private def inlineDefs(w: With)(toInline: CommonExpressionDef => Boolean): Expression = {
@@ -494,7 +520,7 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
             c
           }
         }
-        inlineWithsThatGainNothing(newExpr)
+        inlineWithsThatGainNothing(newExpr, inlineCheapToDuplicate = true)
 
       // `MergeRowsExec` evaluates an instruction only for the rows of its kind (matched, not
       // matched or not matched by source) that no earlier instruction of that kind took, and its

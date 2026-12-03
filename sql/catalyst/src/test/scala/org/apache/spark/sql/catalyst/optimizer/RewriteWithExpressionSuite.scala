@@ -825,6 +825,15 @@ class RewriteWithExpressionSuite extends PlanTest {
       Optimizer.execute(select(transform(arr, With(x + 1) { case Seq(ref) => ref * Literal(2) }))),
       select(transform(arr, (x + 1) * Literal(2))))
 
+    // A definition that contains no lambda variable and is not expensive is inlined too: a kept
+    // `With` is `Unevaluable`, which stops the rules that would otherwise rewrite the plan.
+    comparePlans(
+      Optimizer.execute(select(transform(arr, With(a + 1) { case Seq(ref) => ref * ref }))),
+      select(transform(arr, (a + 1) * (a + 1))))
+    val joined = ArrayJoin(CreateArray(Seq(a.cast(StringType))), Literal("-"), None)
+    val expensivePlan = select(transform(arr, With(joined) { case Seq(ref) => ref === ref }))
+    comparePlans(Optimizer.execute(expensivePlan), expensivePlan)
+
     // The array argument is always evaluated, so a definition there is hoisted into a `Project`.
     val common = (a + b).as("_common_expr_0")
     comparePlans(
@@ -836,8 +845,9 @@ class RewriteWithExpressionSuite extends PlanTest {
         .select(transform(CreateArray(Seq(common.toAttribute, common.toAttribute)), x).as("col")))
 
     // `zip_with` and `map_zip_with` evaluate their second argument only if the first one is not
-    // null, so a `With` there stays where it is, while one in the first argument is hoisted.
-    val skipped = With(a + b) { case Seq(ref) => ref * ref }
+    // null, so an expensive `With` there stays where it is, while one in the first argument is
+    // hoisted.
+    val skipped = With(joined) { case Seq(ref) => Concat(Seq(ref, ref)) }
     val zipWith = LambdaFunction(y, Seq(x, y))
     comparePlans(
       Optimizer.execute(select(ZipWith(
@@ -864,11 +874,17 @@ class RewriteWithExpressionSuite extends PlanTest {
           CreateMap(Seq(Literal(1), skipped)),
           mapZipWith).as("col")))
     // `aggregate` evaluates its start value only if the array is not null.
-    val acc = NamedLambdaVariable("acc", IntegerType, nullable = true)
-    val finishAcc = NamedLambdaVariable("acc", IntegerType, nullable = true)
+    val acc = NamedLambdaVariable("acc", StringType, nullable = true)
+    val finishAcc = NamedLambdaVariable("acc", StringType, nullable = true)
     val aggregate = select(ArrayAggregate(arr, skipped,
-      LambdaFunction(acc + x, Seq(acc, x)), LambdaFunction(finishAcc, Seq(finishAcc))))
+      LambdaFunction(Concat(Seq(acc, Cast(x, StringType))), Seq(acc, x)),
+      LambdaFunction(finishAcc, Seq(finishAcc))))
     comparePlans(Optimizer.execute(aggregate), aggregate)
+    // A definition that is not expensive is inlined even in a skipped argument.
+    val cheapSkipped = With(a + 1) { case Seq(ref) => ref * ref }
+    comparePlans(
+      Optimizer.execute(select(ZipWith(arr, CreateArray(Seq(cheapSkipped)), zipWith))),
+      select(ZipWith(arr, CreateArray(Seq((a + 1) * (a + 1))), zipWith)))
   }
 
   test("WITH expression in grouping exprs") {
