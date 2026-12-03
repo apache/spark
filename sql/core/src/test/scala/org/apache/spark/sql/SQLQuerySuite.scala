@@ -3402,6 +3402,37 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-62644: subexpression elimination respects the NULL short-circuit of an operand") {
+    // `m[k]` evaluates `k` only when `m` is not NULL. `CAST(s AS INT)` is shared by two such
+    // lookups, so it is a common subexpression that only the lookups need. On the row where both
+    // maps are NULL it should never be computed; hoisting it raised [CAST_INVALID_INPUT] there.
+    // ANSI mode is pinned on because that is what turns the extra evaluation into a failure:
+    // with it off the cast returns NULL and the answers hold either way.
+    withTable("t") {
+      sql("CREATE TABLE t(m map<int, int>, m2 map<int, int>, s string) USING parquet")
+      sql("INSERT INTO t VALUES (NULL, NULL, 'bad'), (map(1, 10, 2, 20), map(2, 5), '2')")
+      Seq(
+        Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true"),
+        Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString),
+        Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.NO_CODEGEN.toString)
+      ).foreach { codegenConfs =>
+        withSQLConf(Seq(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") ++ codegenConfs: _*) {
+          checkAnswer(sql("SELECT m[CAST(s AS INT)], m2[CAST(s AS INT)] FROM t"),
+            Seq(Row(null, null), Row(20, 5)))
+          checkAnswer(sql("SELECT max(m[CAST(s AS INT)]), max(m2[CAST(s AS INT)]) FROM t"),
+            Row(20, 5))
+          checkAnswer(
+            sql("SELECT s, max(m[CAST(s AS INT)]), max(m2[CAST(s AS INT)]) FROM t GROUP BY s"),
+            Seq(Row("bad", null, null), Row("2", 20, 5)))
+        }
+      }
+    }
+  }
+
   test("SPARK-29213: FilterExec should not throw NPE") {
     // Under ANSI mode, casting string '' as numeric will cause runtime error
     if (!conf.ansiEnabled) {
