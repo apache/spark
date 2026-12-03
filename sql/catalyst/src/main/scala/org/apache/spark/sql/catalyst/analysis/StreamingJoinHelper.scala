@@ -181,10 +181,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // If there is not watermark attribute, then cannot define state watermark
     if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return None
 
-    def getStateWatermarkSafely(l: Expression, r: Expression): Option[Long] = {
+    def getStateWatermarkSafely(
+        l: Expression, r: Expression, allowRepeatedColumns: Boolean): Option[Long] = {
       try {
-        getStateWatermarkFromLessThenPredicate(
-          l, r, attributesToFindStateWatermarkFor, attributesWithEventWatermark, eventWatermark)
+        getStateWatermarkFromLessThenPredicate(l, r, attributesToFindStateWatermarkFor,
+          attributesWithEventWatermark, eventWatermark, allowRepeatedColumns)
       } catch {
         case NonFatal(e) =>
           logWarning(log"Error trying to extract state constraint from condition " +
@@ -193,20 +194,22 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       }
     }
 
-    val allStateWatermarks = splitConjunctivePredicates(joinCondition.get).flatMap { predicate =>
+    val conjuncts = splitConjunctivePredicates(joinCondition.get)
+    def solveConjuncts(allowRepeatedColumns: Boolean): Seq[Long] = conjuncts.flatMap { predicate =>
+      def solve(l: Expression, r: Expression): Option[Long] =
+        getStateWatermarkSafely(l, r, allowRepeatedColumns)
 
       // The generated the state watermark cleanup expression is inclusive of the state watermark.
       // If state watermark is W, all state where timestamp <= W will be cleaned up.
       // Now when the canonicalized join condition solves to leftTime >= W, we don't want to clean
       // up leftTime <= W. Rather we should clean up leftTime <= W - 1. Hence the -1 below.
       val stateWatermark = predicate match {
-        case LessThan(l, r) => getStateWatermarkSafely(l, r)
-        case LessThanOrEqual(l, r) => getStateWatermarkSafely(l, r).map(_ - 1)
-        case GreaterThan(l, r) => getStateWatermarkSafely(r, l)
-        case GreaterThanOrEqual(l, r) => getStateWatermarkSafely(r, l).map(_ - 1)
+        case LessThan(l, r) => solve(l, r)
+        case LessThanOrEqual(l, r) => solve(l, r).map(_ - 1)
+        case GreaterThan(l, r) => solve(r, l)
+        case GreaterThanOrEqual(l, r) => solve(r, l).map(_ - 1)
         case Between(input, lower, upper, _) =>
-          getStateWatermarkSafely(lower, input).map(_ - 1)
-            .orElse(getStateWatermarkSafely(input, upper).map(_ - 1))
+          solve(lower, input).map(_ - 1).orElse(solve(input, upper).map(_ - 1))
         case _ => None
       }
       if (stateWatermark.nonEmpty) {
@@ -215,6 +218,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       }
       stateWatermark
     }
+    // A comparison that repeats a column can give a far lower cutoff than the other comparisons
+    // of the condition: its margins lower it, and with more terms of leftTime than of rightTime
+    // it moves slower than the watermark. So that it does not lower the minimum below for a
+    // condition that another comparison already bounds, it only counts when no comparison with
+    // each column once gives a cutoff.
+    val allStateWatermarks = Some(solveConjuncts(allowRepeatedColumns = false))
+      .filter(_.nonEmpty)
+      .getOrElse(solveConjuncts(allowRepeatedColumns = true))
     allStateWatermarks.reduceOption((x, y) => Math.min(x, y))
   }
 
@@ -228,16 +239,19 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * Solving for rightTime: rightTime-with-watermark + c1 + (-c2) < leftTime
    * With watermark value:  watermark-value + c1 + (-c2) < leftTime
    *
-   * A column can appear more than once. Each of its terms must have the sign that a single term
-   * would have, and the solver divides by the number of terms of leftTime:
-   * `rightTime-with-watermark < leftTime + leftTime` gives `watermark-value / 2 < leftTime`.
+   * With `allowRepeatedColumns`, a column can appear more than once when the conditions of
+   * [[canSolveRepeatedColumn]] hold. The solver then rounds the watermark down to a whole second,
+   * divides by the number of terms of leftTime, and lowers the result by one second:
+   * `rightTime-with-watermark < leftTime + leftTime` gives
+   * `(watermark-value rounded down to a whole second) / 2 - 1 second < leftTime`.
    */
   private def getStateWatermarkFromLessThenPredicate(
       leftExpr: Expression,
       rightExpr: Expression,
       attributesToFindStateWatermarkFor: AttributeSet,
       attributesWithEventWatermark: AttributeSet,
-      eventWatermark: Option[Long]): Option[Long] = {
+      eventWatermark: Option[Long],
+      allowRepeatedColumns: Boolean): Option[Long] = {
 
     val attributesInCondition = AttributeSet(
       leftExpr.collect { case a: AttributeReference => a } ++
@@ -266,7 +280,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val terms = collectTerms(allOnLeftExpr)
     logDebug("Terms extracted from join condition:\n\t" + terms.mkString("\n\t"))
 
-    // Find the term that has leftTime (i.e. the one present in attributesToFindConstraintFor
+    // Find the terms that have leftTime (i.e. the ones present in attributesToFindConstraintFor)
     val constraintTerms = terms.filter(containsAttributeToFindStateConstraintFor)
 
     if (constraintTerms.isEmpty) {
@@ -275,30 +289,29 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       return None
     }
     if (!constraintTerms.forall(_.exists(_.isInstanceOf[UnaryMinus]))) {
-      // Incorrect condition. We want the constraint term in canonical form to be `-leftTime`
+      // Incorrect condition. We want every constraint term in canonical form to be `-leftTime`
       // so that resolve for it as `-leftTime + watermark + c < 0` ==> `watermark + c < leftTime`.
       // Now, if the original conditions is `rightTime-with-watermark > leftTime` and watermark
       // condition is `rightTime-with-watermark > watermarkValue`, then no constraint about
       // `leftTime` can be inferred. In this case, after canonicalization and collection of terms,
-      // the constraintTerm would be `leftTime` and not `-leftTime`. Hence, we return None.
+      // a constraint term would be `leftTime` and not `-leftTime`. Hence, we return None.
       return None
     }
 
-    // A repeated rightTime needs every term positive, so that their sum is smallest at the
-    // watermark. With a negative term, the sum can fall without limit as rightTime rises.
     val watermarkTerms = terms.filter(_.references.exists(attributesWithEventWatermark.contains))
-    if (watermarkTerms.size > 1 && watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus]))) {
+    val hasRepeatedColumn = constraintTerms.size > 1 || watermarkTerms.size > 1
+    if (hasRepeatedColumn && !(allowRepeatedColumns && canSolveRepeatedColumn(
+        leftExpr, rightExpr, constraintTerms, watermarkTerms, attributesToFindStateWatermarkFor))) {
       return None
     }
 
     // Times cannot be added, so a column can appear more than once only through casts to numbers,
     // as in CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT). The solver reads each cast as its
-    // input, but a cast to an integral type or a DECIMAL moves a time by less than one second, and
-    // the error adds up over the terms. So in that case the solver rounds the watermark down to a
-    // whole second, which no such cast of a later rightTime falls below, and lowers the cutoff by
-    // one second, which covers the error of every term of leftTime once divided by their number.
+    // input, but a cast to BIGINT or a DECIMAL moves a time by less than one second, and the error
+    // adds up over the terms. So in that case the solver rounds the watermark down to a whole
+    // second, which no such cast of a later rightTime falls below, and lowers the cutoff by one
+    // second, which covers the error of every term of leftTime once divided by their number.
     // A condition with each column once keeps the earlier rules.
-    val hasRepeatedColumn = constraintTerms.size > 1 || watermarkTerms.size > 1
     val watermarkMs = if (hasRepeatedColumn) {
       Math.floorDiv(eventWatermark.get, 1000L) * 1000L
     } else {
@@ -323,12 +336,56 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val constraintValue = exprWithWatermarkSubstituted.eval().asInstanceOf[java.lang.Double]
     if (hasRepeatedColumn) {
       // n terms of leftTime give n * leftTime > value, that is leftTime > value / n. Rounding
-      // down keeps the cutoff at or below the bound.
+      // down keeps the cutoff at or below the bound. With m terms of rightTime, the cutoff moves
+      // at m / n of the watermark's rate. With m < n, at current event times it removes no state,
+      // although state formats 1 to 3 still scan the input's whole state in every micro-batch;
+      // such a comparison keeps its cutoff, because without one an outer or left semi join that
+      // it alone bounds fails analysis.
       val boundMs = Double2double(constraintValue) / constraintTerms.size / 1000.0
       Some(math.floor(boundMs).toLong - 1000L)
     } else {
       Some((Double2double(constraintValue) / 1000.0).toLong)
     }
+  }
+
+  /**
+   * Whether a comparison in which a column appears more than once meets every condition under
+   * which the margins of [[getStateWatermarkFromLessThenPredicate]] keep its cutoff at or below
+   * every bound that a later row can meet. Otherwise it gets no cutoff:
+   * - rightTime appears, and each of its terms is positive, so that the bound rises with
+   *   rightTime and is smallest at the watermark. One negative term, even next to a repeated
+   *   leftTime, makes the bound fall as rightTime rises.
+   * - Each cast of a column is to BIGINT, DOUBLE, a DECIMAL with a scale of 0 or more, or
+   *   TIMESTAMP, which moves a time by less than one second and keeps its order. A cast to FLOAT
+   *   can move a current time by a minute, and a cast to INT, SMALLINT or TINYINT can overflow.
+   * - No term adds months, or whole days in a time zone whose offset changes, since the terms
+   *   count a day as 24 hours; see [[hasCalendarInterval]].
+   * - When the input of leftTime has an event time, leftTime is that column, because the cutoff
+   *   is applied to it.
+   */
+  private def canSolveRepeatedColumn(
+      leftExpr: Expression,
+      rightExpr: Expression,
+      constraintTerms: Seq[Expression],
+      watermarkTerms: Seq[Expression],
+      attributesToFindStateWatermarkFor: AttributeSet): Boolean = {
+    def isCoveredByMargins(dataType: DataType): Boolean = dataType match {
+      case LongType | DoubleType | TimestampType => true
+      case d: DecimalType => d.scale >= 0
+      case _ => false
+    }
+    val sides = Seq(leftExpr, rightExpr)
+    val eventTimes =
+      AttributeSet(attributesToFindStateWatermarkFor.toSeq.filter(_.metadata.contains(delayKey)))
+    watermarkTerms.nonEmpty &&
+      !watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) &&
+      !sides.exists(_.exists {
+        case Cast(child, dataType, _, _) =>
+          child.references.nonEmpty && !isCoveredByMargins(dataType)
+        case _ => false
+      }) &&
+      !sides.exists(hasCalendarInterval) &&
+      (eventTimes.isEmpty || eventTimes == AttributeSet(constraintTerms.flatMap(_.references)))
   }
 
   /**
