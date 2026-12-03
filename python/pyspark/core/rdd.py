@@ -1622,7 +1622,8 @@ class RDD(Generic[T_co]):
                 f(x)
             return iter([])
 
-        self.mapPartitions(processPartition).count()  # Force evaluation
+        with SCCallSiteSync(self.context):
+            self.mapPartitions(processPartition).count()  # Force evaluation
 
     def foreachPartition(self: "RDD[T]", f: Callable[[Iterable[T]], None]) -> None:
         """
@@ -1664,7 +1665,8 @@ class RDD(Generic[T_co]):
             except TypeError:
                 return iter([])
 
-        self.mapPartitions(func).count()  # Force evaluation
+        with SCCallSiteSync(self.context):
+            self.mapPartitions(func).count()  # Force evaluation
 
     def collect(self: "RDD[T]") -> List[T]:
         """
@@ -1788,7 +1790,9 @@ class RDD(Generic[T_co]):
                 return
             yield reduce(f, iterator, initial)
 
-        vals = self.mapPartitions(func).collect()
+        with SCCallSiteSync(self.context):
+            vals = self.mapPartitions(func).collect()
+
         if vals:
             return reduce(f, vals)
         raise ValueError("Can not reduce() empty RDD")
@@ -1849,7 +1853,9 @@ class RDD(Generic[T_co]):
             else:
                 return f(x[0], y[0]), False
 
-        reduced = self.map(lambda x: (x, False)).treeAggregate(zeroValue, op, op, depth)
+        with SCCallSiteSync(self.context):
+            reduced = self.map(lambda x: (x, False)).treeAggregate(zeroValue, op, op, depth)
+
         if reduced[1]:
             raise ValueError("Cannot reduce empty RDD.")
         return reduced[0]
@@ -1908,7 +1914,8 @@ class RDD(Generic[T_co]):
         # collecting result of mapPartitions here ensures that the copy of
         # zeroValue provided to each partition is unique from the one provided
         # to the final reduce call
-        vals = self.mapPartitions(func).collect()
+        with SCCallSiteSync(self.context):
+            vals = self.mapPartitions(func).collect()
         return reduce(op, vals, zeroValue)
 
     def aggregate(
@@ -1969,7 +1976,8 @@ class RDD(Generic[T_co]):
         # collecting result of mapPartitions here ensures that the copy of
         # zeroValue provided to each partition is unique from the one provided
         # to the final reduce call
-        vals = self.mapPartitions(func).collect()
+        with SCCallSiteSync(self.context):
+            vals = self.mapPartitions(func).collect()
         return reduce(combOp, vals, zeroValue)
 
     def treeAggregate(
@@ -2088,9 +2096,10 @@ class RDD(Generic[T_co]):
         >>> rdd.max(key=str)
         5.0
         """
-        if key is None:
-            return self.reduce(max)  # type: ignore[arg-type]
-        return self.reduce(lambda a, b: max(a, b, key=key))
+        with SCCallSiteSync(self.context):
+            if key is None:
+                return self.reduce(max)  # type: ignore[arg-type]
+            return self.reduce(lambda a, b: max(a, b, key=key))
 
     @overload
     def min(self: "RDD[S]") -> "S": ...
@@ -2126,9 +2135,10 @@ class RDD(Generic[T_co]):
         >>> rdd.min(key=str)
         10.0
         """
-        if key is None:
-            return self.reduce(min)  # type: ignore[arg-type]
-        return self.reduce(lambda a, b: min(a, b, key=key))
+        with SCCallSiteSync(self.context):
+            if key is None:
+                return self.reduce(min)  # type: ignore[arg-type]
+            return self.reduce(lambda a, b: min(a, b, key=key))
 
     def sum(self: "RDD[NumberOrArray]") -> "NumberOrArray":
         """
@@ -2151,9 +2161,10 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([1.0, 2.0, 3.0]).sum()
         6.0
         """
-        return self.mapPartitions(lambda x: [sum(x)]).fold(  # type: ignore[return-value]
-            0, operator.add
-        )
+        with SCCallSiteSync(self.context):
+            return self.mapPartitions(lambda x: [sum(x)]).fold(  # type: ignore[return-value]
+                0, operator.add
+            )
 
     def count(self) -> int:
         """
@@ -2176,7 +2187,8 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([2, 3, 4]).count()
         3
         """
-        return self.mapPartitions(lambda i: [sum(1 for _ in i)]).sum()
+        with SCCallSiteSync(self.context):
+            return self.mapPartitions(lambda i: [sum(1 for _ in i)]).sum()
 
     def stats(self: "RDD[NumberOrArray]") -> StatCounter:
         """
@@ -2203,9 +2215,10 @@ class RDD(Generic[T_co]):
         def redFunc(left_counter: StatCounter, right_counter: StatCounter) -> StatCounter:
             return left_counter.mergeStats(right_counter)
 
-        return self.mapPartitions(lambda i: [StatCounter(i)]).reduce(  # type: ignore[arg-type]
-            redFunc
-        )
+        with SCCallSiteSync(self.context):
+            return self.mapPartitions(lambda i: [StatCounter(i)]).reduce(  # type: ignore[arg-type]
+                redFunc
+            )
 
     def histogram(
         self: "RDD[S]", buckets: Union[int, List["S"], Tuple["S", ...]]
@@ -2359,7 +2372,8 @@ class RDD(Generic[T_co]):
         def mergeCounters(a: List[int], b: List[int]) -> List[int]:
             return [i + j for i, j in zip(a, b)]
 
-        return buckets, self.mapPartitions(histogram).reduce(mergeCounters)
+        with SCCallSiteSync(self.context):
+            return buckets, self.mapPartitions(histogram).reduce(mergeCounters)
 
     def mean(self: "RDD[NumberOrArray]") -> float:
         """
@@ -2383,7 +2397,8 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([1, 2, 3]).mean()
         2.0
         """
-        return self.stats().mean()
+        with SCCallSiteSync(self.context):
+            return self.stats().mean()
 
     def variance(self: "RDD[NumberOrArray]") -> float:
         """
@@ -2408,7 +2423,8 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([1, 2, 3]).variance()
         0.666...
         """
-        return self.stats().variance()
+        with SCCallSiteSync(self.context):
+            return self.stats().variance()
 
     def stdev(self: "RDD[NumberOrArray]") -> float:
         """
@@ -2433,7 +2449,8 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([1, 2, 3]).stdev()
         0.816...
         """
-        return self.stats().stdev()
+        with SCCallSiteSync(self.context):
+            return self.stats().stdev()
 
     def sampleStdev(self: "RDD[NumberOrArray]") -> float:
         """
@@ -2460,7 +2477,8 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([1, 2, 3]).sampleStdev()
         1.0
         """
-        return self.stats().sampleStdev()
+        with SCCallSiteSync(self.context):
+            return self.stats().sampleStdev()
 
     def sampleVariance(self: "RDD[NumberOrArray]") -> float:
         """
@@ -2486,7 +2504,8 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([1, 2, 3]).sampleVariance()
         1.0
         """
-        return self.stats().sampleVariance()
+        with SCCallSiteSync(self.context):
+            return self.stats().sampleVariance()
 
     def countByValue(self: "RDD[K]") -> Dict[K, int]:
         """
@@ -2522,7 +2541,8 @@ class RDD(Generic[T_co]):
                 m1[k] += v
             return m1
 
-        return self.mapPartitions(countPartition).reduce(mergeMaps)
+        with SCCallSiteSync(self.context):
+            return self.mapPartitions(countPartition).reduce(mergeMaps)
 
     @overload
     def top(self: "RDD[S]", num: int) -> List["S"]: ...
@@ -2577,7 +2597,8 @@ class RDD(Generic[T_co]):
         def merge(a: List[T], b: List[T]) -> List[T]:
             return heapq.nlargest(num, a + b, key=key)
 
-        return self.mapPartitions(topIterator).reduce(merge)
+        with SCCallSiteSync(self.context):
+            return self.mapPartitions(topIterator).reduce(merge)
 
     @overload
     def takeOrdered(self: "RDD[S]", num: int) -> List["S"]: ...
@@ -2634,7 +2655,8 @@ class RDD(Generic[T_co]):
             def merge(a: List[T], b: List[T]) -> List[T]:
                 return heapq.nsmallest(num, a + b, key)
 
-            return self.mapPartitions(lambda it: [heapq.nsmallest(num, it, key)]).reduce(merge)
+            with SCCallSiteSync(self.context):
+                return self.mapPartitions(lambda it: [heapq.nsmallest(num, it, key)]).reduce(merge)
 
     def take(self: "RDD[T]", num: int) -> List[T]:
         """
@@ -2711,7 +2733,9 @@ class RDD(Generic[T_co]):
                     taken += 1
 
             p = range(partsScanned, min(partsScanned + numPartsToTry, totalParts))
-            res = self.context.runJob(self, takeUpToNumLeft, p)
+
+            with SCCallSiteSync(self.context):
+                res = self.context.runJob(self, takeUpToNumLeft, p)
 
             items += res
             partsScanned += numPartsToTry
@@ -2744,7 +2768,8 @@ class RDD(Generic[T_co]):
             ...
         ValueError: RDD is empty
         """
-        rs = self.take(1)
+        with SCCallSiteSync(self.context):
+            rs = self.take(1)
         if rs:
             return rs[0]
         raise ValueError("RDD is empty")
@@ -2776,7 +2801,8 @@ class RDD(Generic[T_co]):
         >>> sc.parallelize([1]).isEmpty()
         False
         """
-        return self.getNumPartitions() == 0 or len(self.take(1)) == 0
+        with SCCallSiteSync(self.context):
+            return self.getNumPartitions() == 0 or len(self.take(1)) == 0
 
     def saveAsNewAPIHadoopDataset(
         self: "RDD[Tuple[K, V]]",
@@ -2849,9 +2875,10 @@ class RDD(Generic[T_co]):
         pickledRDD = self._pickled()
         assert self.ctx._jvm is not None
 
-        self.ctx._jvm.PythonRDD.saveAsHadoopDataset(
-            pickledRDD._jrdd, True, jconf, keyConverter, valueConverter, True
-        )
+        with SCCallSiteSync(self.context):
+            self.ctx._jvm.PythonRDD.saveAsHadoopDataset(
+                pickledRDD._jrdd, True, jconf, keyConverter, valueConverter, True
+            )
 
     def saveAsNewAPIHadoopFile(
         self: "RDD[Tuple[K, V]]",
@@ -2925,17 +2952,18 @@ class RDD(Generic[T_co]):
         pickledRDD = self._pickled()
         assert self.ctx._jvm is not None
 
-        self.ctx._jvm.PythonRDD.saveAsNewAPIHadoopFile(
-            pickledRDD._jrdd,
-            True,
-            path,
-            outputFormatClass,
-            keyClass,
-            valueClass,
-            keyConverter,
-            valueConverter,
-            jconf,
-        )
+        with SCCallSiteSync(self.context):
+            self.ctx._jvm.PythonRDD.saveAsNewAPIHadoopFile(
+                pickledRDD._jrdd,
+                True,
+                path,
+                outputFormatClass,
+                keyClass,
+                valueClass,
+                keyConverter,
+                valueConverter,
+                jconf,
+            )
 
     def saveAsHadoopDataset(
         self: "RDD[Tuple[K, V]]",
@@ -3007,9 +3035,10 @@ class RDD(Generic[T_co]):
         pickledRDD = self._pickled()
         assert self.ctx._jvm is not None
 
-        self.ctx._jvm.PythonRDD.saveAsHadoopDataset(
-            pickledRDD._jrdd, True, jconf, keyConverter, valueConverter, False
-        )
+        with SCCallSiteSync(self.context):
+            self.ctx._jvm.PythonRDD.saveAsHadoopDataset(
+                pickledRDD._jrdd, True, jconf, keyConverter, valueConverter, False
+            )
 
     def saveAsHadoopFile(
         self: "RDD[Tuple[K, V]]",
@@ -3091,18 +3120,19 @@ class RDD(Generic[T_co]):
         pickledRDD = self._pickled()
         assert self.ctx._jvm is not None
 
-        self.ctx._jvm.PythonRDD.saveAsHadoopFile(
-            pickledRDD._jrdd,
-            True,
-            path,
-            outputFormatClass,
-            keyClass,
-            valueClass,
-            keyConverter,
-            valueConverter,
-            jconf,
-            compressionCodecClass,
-        )
+        with SCCallSiteSync(self.context):
+            self.ctx._jvm.PythonRDD.saveAsHadoopFile(
+                pickledRDD._jrdd,
+                True,
+                path,
+                outputFormatClass,
+                keyClass,
+                valueClass,
+                keyConverter,
+                valueConverter,
+                jconf,
+                compressionCodecClass,
+            )
 
     def saveAsSequenceFile(
         self: "RDD[Tuple[K, V]]", path: str, compressionCodecClass: Optional[str] = None
@@ -3156,9 +3186,10 @@ class RDD(Generic[T_co]):
         pickledRDD = self._pickled()
         assert self.ctx._jvm is not None
 
-        self.ctx._jvm.PythonRDD.saveAsSequenceFile(
-            pickledRDD._jrdd, True, path, compressionCodecClass
-        )
+        with SCCallSiteSync(self.context):
+            self.ctx._jvm.PythonRDD.saveAsSequenceFile(
+                pickledRDD._jrdd, True, path, compressionCodecClass
+            )
 
     def saveAsPickleFile(self, path: str, batchSize: int = 10) -> None:
         """
@@ -3198,7 +3229,9 @@ class RDD(Generic[T_co]):
             ser = AutoBatchedSerializer(CPickleSerializer())
         else:
             ser = BatchedSerializer(CPickleSerializer(), batchSize)
-        self._reserialize(ser)._jrdd.saveAsObjectFile(path)
+
+        with SCCallSiteSync(self.context):
+            self._reserialize(ser)._jrdd.saveAsObjectFile(path)
 
     def saveAsTextFile(self, path: str, compressionCodecClass: Optional[str] = None) -> None:
         """
@@ -3277,13 +3310,14 @@ class RDD(Generic[T_co]):
 
         assert self.ctx._jvm is not None
 
-        if compressionCodecClass:
-            compressionCodec = getattr(self.ctx._jvm, "java.lang.Class").forName(
-                compressionCodecClass
-            )
-            keyed._jrdd.map(self.ctx._jvm.BytesToString()).saveAsTextFile(path, compressionCodec)
-        else:
-            keyed._jrdd.map(self.ctx._jvm.BytesToString()).saveAsTextFile(path)
+        with SCCallSiteSync(self.context):
+            if compressionCodecClass:
+                compressionCodec = getattr(self.ctx._jvm, "java.lang.Class").forName(
+                    compressionCodecClass
+                )
+                keyed._jrdd.map(self.ctx._jvm.BytesToString()).saveAsTextFile(path, compressionCodec)
+            else:
+                keyed._jrdd.map(self.ctx._jvm.BytesToString()).saveAsTextFile(path)
 
     # Pair functions
 
@@ -3315,7 +3349,8 @@ class RDD(Generic[T_co]):
         >>> m[3]
         4
         """
-        return dict(self.collect())
+        with SCCallSiteSync(self.context):
+            return dict(self.collect())
 
     def keys(self: "RDD[Tuple[K, V]]") -> "RDD[K]":
         """
@@ -3338,7 +3373,8 @@ class RDD(Generic[T_co]):
         >>> rdd.collect()
         [1, 3]
         """
-        return self.map(lambda x: x[0])
+        with SCCallSiteSync(self.context):
+            return self.map(lambda x: x[0])
 
     def values(self: "RDD[Tuple[K, V]]") -> "RDD[V]":
         """
@@ -3361,7 +3397,8 @@ class RDD(Generic[T_co]):
         >>> rdd.collect()
         [2, 4]
         """
-        return self.map(lambda x: x[1])
+        with SCCallSiteSync(self.context):
+            return self.map(lambda x: x[1])
 
     def reduceByKey(
         self: "RDD[Tuple[K, V]]",
@@ -3457,7 +3494,8 @@ class RDD(Generic[T_co]):
                 m1[k] = func(m1[k], v) if k in m1 else v
             return m1
 
-        return self.mapPartitions(reducePartition).reduce(mergeMaps)
+        with SCCallSiteSync(self.context):
+            return self.mapPartitions(reducePartition).reduce(mergeMaps)
 
     def countByKey(self: "RDD[Tuple[K, V]]") -> Dict[K, int]:
         """
@@ -3482,7 +3520,8 @@ class RDD(Generic[T_co]):
         >>> sorted(rdd.countByKey().items())
         [('a', 2), ('b', 1)]
         """
-        return self.map(lambda x: x[0]).countByValue()
+        with SCCallSiteSync(self.context):
+            return self.map(lambda x: x[0]).countByValue()
 
     def join(
         self: "RDD[Tuple[K, V]]",
@@ -4758,12 +4797,13 @@ class RDD(Generic[T_co]):
         >>> list(rdd2.lookup(('a', 'b'))[0])
         ['c']
         """
-        values = self.filter(lambda kv: kv[0] == key).values()
+        with SCCallSiteSync(self.context):
+            values = self.filter(lambda kv: kv[0] == key).values()
 
-        if self.partitioner is not None:
-            return self.ctx.runJob(values, lambda x: x, [self.partitioner(key)])
+            if self.partitioner is not None:
+                return self.ctx.runJob(values, lambda x: x, [self.partitioner(key)])
 
-        return values.collect()
+            return values.collect()
 
     def _to_java_object_rdd(self) -> "JavaObject":
         """Return a JavaRDD of Object by unpickling
@@ -4805,8 +4845,9 @@ class RDD(Generic[T_co]):
         >>> rdd.countApprox(1000, 1.0)
         1000
         """
-        drdd = self.mapPartitions(lambda it: [float(sum(1 for i in it))])
-        return int(drdd.sumApprox(timeout, confidence))
+        with SCCallSiteSync(self.context):
+            drdd = self.mapPartitions(lambda it: [float(sum(1 for i in it))])
+            return int(drdd.sumApprox(timeout, confidence))
 
     def sumApprox(
         self: "RDD[Union[float, int]]", timeout: int, confidence: float = 0.95
@@ -4840,12 +4881,13 @@ class RDD(Generic[T_co]):
         >>> abs(rdd.sumApprox(1000) - r) / r < 0.05
         True
         """
-        jrdd = self.mapPartitions(lambda it: [float(sum(it))])._to_java_object_rdd()
-        assert self.ctx._jvm is not None
-        jdrdd = self.ctx._jvm.JavaDoubleRDD.fromRDD(jrdd.rdd())
-        partial = jdrdd.sumApprox(timeout, confidence)
-        r = partial.initialValue()
-        return BoundedFloat(r.mean(), r.confidence(), r.low(), r.high())
+        with SCCallSiteSync(self.context):
+            jrdd = self.mapPartitions(lambda it: [float(sum(it))])._to_java_object_rdd()
+            assert self.ctx._jvm is not None
+            jdrdd = self.ctx._jvm.JavaDoubleRDD.fromRDD(jrdd.rdd())
+            partial = jdrdd.sumApprox(timeout, confidence)
+            r = partial.initialValue()
+            return BoundedFloat(r.mean(), r.confidence(), r.low(), r.high())
 
     def meanApprox(
         self: "RDD[Union[float, int]]", timeout: int, confidence: float = 0.95
@@ -4879,12 +4921,13 @@ class RDD(Generic[T_co]):
         >>> abs(rdd.meanApprox(1000) - r) / r < 0.05
         True
         """
-        jrdd = self.map(float)._to_java_object_rdd()
-        assert self.ctx._jvm is not None
-        jdrdd = self.ctx._jvm.JavaDoubleRDD.fromRDD(jrdd.rdd())
-        partial = jdrdd.meanApprox(timeout, confidence)
-        r = partial.initialValue()
-        return BoundedFloat(r.mean(), r.confidence(), r.low(), r.high())
+        with SCCallSiteSync(self.context):
+            jrdd = self.map(float)._to_java_object_rdd()
+            assert self.ctx._jvm is not None
+            jdrdd = self.ctx._jvm.JavaDoubleRDD.fromRDD(jrdd.rdd())
+            partial = jdrdd.meanApprox(timeout, confidence)
+            r = partial.initialValue()
+            return BoundedFloat(r.mean(), r.confidence(), r.low(), r.high())
 
     def countApproxDistinct(self: "RDD[T]", relativeSD: float = 0.05) -> int:
         """
@@ -4926,9 +4969,11 @@ class RDD(Generic[T_co]):
         """
         if relativeSD < 0.000017:
             raise ValueError("relativeSD should be greater than 0.000017")
-        # the hash space in Java is 2^32
-        hashRDD = self.map(lambda x: portable_hash(x) & 0xFFFFFFFF)
-        return hashRDD._to_java_object_rdd().countApproxDistinct(relativeSD)
+
+        with SCCallSiteSync(self.context):
+            # the hash space in Java is 2^32
+            hashRDD = self.map(lambda x: portable_hash(x) & 0xFFFFFFFF)
+            return hashRDD._to_java_object_rdd().countApproxDistinct(relativeSD)
 
     def toLocalIterator(self: "RDD[T]", prefetchPartitions: bool = False) -> Iterator[T]:
         """
