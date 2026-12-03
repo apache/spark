@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql.execution.command.v2
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, TableCatalog, View}
 import org.apache.spark.sql.execution.command
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{CharType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
@@ -65,6 +67,31 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
       sql(s"CREATE VIEW IF NOT EXISTS $view AS SELECT 1 AS col")
       val stored = viewCatalog.getStoredInfo(Array(namespace), name)
       assert(!stored.isInstanceOf[View])
+    }
+  }
+
+  test("SPARK-62436: V2 view keeps CHAR/VARCHAR types with the legacy config") {
+    val view = s"$catalog.$namespace.v2_legacy_char"
+    val evolutionView = s"$catalog.$namespace.v2_legacy_char_evolution"
+    val src = "spark_catalog.default.src_legacy_char"
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
+        sql(s"CREATE VIEW $view AS SELECT c, v FROM $src")
+        sql(s"CREATE VIEW $evolutionView WITH SCHEMA EVOLUTION AS SELECT c, v FROM $src")
+        withSQLConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "true") {
+          val schema = spark.table(view).queryExecution.analyzed.schema
+          assert(schema.map(_.dataType) === Seq(CharType(5), VarcharType(3)))
+          checkAnswer(sql(s"SELECT count(*) FROM $view"), Row(1))
+          checkAnswer(spark.table(evolutionView), Row("ab   ", "xy"))
+        }
+        checkAnswer(spark.table(view), Row("ab   ", "xy"))
+      }
     }
   }
 }

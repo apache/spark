@@ -545,6 +545,8 @@ class RelationResolution(
               viewTable.viewSQLConfigs, isTempView = false, viewTable.createVersion)) {
             CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
           }
+        } else if (conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
+          viewTable.schema
         } else {
           CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
         }
