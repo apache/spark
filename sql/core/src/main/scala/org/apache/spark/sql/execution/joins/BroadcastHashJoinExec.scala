@@ -161,9 +161,9 @@ case class BroadcastHashJoinExec private(
         }
       }
     } else {
-      streamedPlan.execute().mapPartitions { streamedIter =>
+      streamedPlan.execute().mapPartitionsWithIndexInternal { (partitionIndex, streamedIter) =>
         val hashed = BroadcastHashJoinExec.buildReadOnlyRelation(broadcastRelation)
-        join(streamedIter, hashed, numOutputRows)
+        join(streamedIter, hashed, numOutputRows, partitionIndex)
       }
     }
   }
