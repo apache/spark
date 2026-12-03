@@ -52,7 +52,7 @@ server, not when the DataFrame is defined. See
 
 ### Python packages
 
-All PySpark packages require Python 3.11 or later. PyPI has three PySpark packages, and `pyspark`
+All PySpark packages require Python 3.11 or later. PyPI has these PySpark packages, and `pyspark`
 has a `connect` extra:
 
 | Package | Contents | Java required |
@@ -61,6 +61,7 @@ has a `connect` extra:
 | `pyspark[connect]` | Full PySpark with the Spark Connect dependencies; `remote()` accepts `sc://` and `local[*]` | yes |
 | `pyspark-connect` | Full PySpark with the Spark Connect dependencies, and `spark.api.mode` defaulting to `connect` | yes |
 | `pyspark-client` | The Spark Connect client only, with no JARs and no Py4J; `remote()` accepts `sc://` only | no |
+| `pyspark-client-rust` | The same API as `pyspark-client`, with a client engine written in Rust; `remote()` accepts `sc://` only | no |
 
 `pyspark-client` is the package for applications that connect to a remote server:
 
@@ -68,7 +69,8 @@ has a `connect` extra:
 pip install pyspark-client=={{site.SPARK_VERSION_SHORT}}
 ```
 
-Its dependencies are PyArrow, pandas, NumPy, gRPC, PyYAML and zstandard. It installs no
+For its dependencies, see
+[Dependencies](api/python/getting_started/install.html#dependencies). It installs no
 `pyspark/jars` directory. If a full Spark installation is present on the same machine, unset
 `SPARK_HOME` and `PYTHONPATH` so that they do not shadow the client.
 
@@ -76,9 +78,13 @@ Its dependencies are PyArrow, pandas, NumPy, gRPC, PyYAML and zstandard. It inst
 
 Add `spark-connect-client-jvm`, not `spark-sql`:
 
-```scala
-libraryDependencies += "org.apache.spark" %% "spark-connect-client-jvm" % "{{site.SPARK_VERSION_SHORT}}"
-```
+{% highlight xml %}
+<dependency>
+  <groupId>org.apache.spark</groupId>
+  <artifactId>spark-connect-client-jvm_{{site.SCALA_BINARY_VERSION}}</artifactId>
+  <version>{{site.SPARK_VERSION}}</version>
+</dependency>
+{% endhighlight %}
 
 When `spark-sql` is also on the classpath, `SparkSession.builder()` builds a Spark Classic session
 and ignores `remote()`, unless `spark.api.mode` is set to `connect`.
@@ -98,6 +104,8 @@ Buffers compiler.
 [dependencies]
 apache-spark-connect = "4.3"
 ```
+
+The same repository publishes `pyspark-client-rust` on PyPI; see [Python packages](#python-packages).
 
 ### Other clients
 
@@ -219,7 +227,7 @@ the package:
 |---------|------------------------------------------------------|
 | `pyspark`, `pyspark[connect]` | a Spark Classic session |
 | `pyspark-connect` | a session on a local Spark Connect server |
-| `pyspark-client` | raises `CONNECT_URL_NOT_SET` |
+| `pyspark-client`, `pyspark-client-rust` | raises `CONNECT_URL_NOT_SET` |
 
 ### Scala
 
@@ -278,7 +286,7 @@ df.Show(ctx, 100, false)
 ### Connection strings
 
 A connection string has the form `sc://host:port/;param1=value;param2=value`. The path must be
-empty, and parameter values cannot contain `/`. See
+empty. The Python client rejects `/` in a parameter value; write it as `%2F`. See
 [Connection strings](spark-connect-setup.html#connection-strings) for the parameters.
 
 ## Sessions
@@ -288,7 +296,7 @@ Each session has its own temporary views, runtime configuration and artifacts.
 | Call | Result |
 |------|--------|
 | `builder.getOrCreate()` | In PySpark, the active session if one exists (the thread's active session, otherwise the process default), even if the builder names a different server; otherwise a new session. The Scala client caches sessions by builder configuration. |
-| `builder.create()` | Always a new session. Requires an `sc://` connection string; `local[*]` raises `UNSUPPORTED_LOCAL_CONNECTION_STRING`. |
+| `builder.create()` | Always a new session. In PySpark, requires an `sc://` connection string; `local[*]` raises `UNSUPPORTED_LOCAL_CONNECTION_STRING`. |
 | `spark.newSession()` | A new session over the same connection (since Spark 4.3). |
 | `spark.stop()` | Releases the session on the server. Other sessions and the server keep running, except with `local[*]`, where the server stops too. |
 
@@ -311,35 +319,9 @@ export SPARK_REMOTE="sc://spark-connect.example.com:15002"
 
 python my_app.py
 java --add-opens=java.base/java.nio=ALL-UNNAMED -jar my-app.jar
-./target/release/my-app
 ```
 
 An unhandled Spark error ends the program with a non-zero exit code.
-
-`spark-submit` options map to Spark Connect as follows:
-
-| `spark-submit` option | Spark Connect |
-|-----------------------|---------------|
-| `--py-files`, `--jars`, `--files`, `--archives` | `spark.addArtifact()` in the application; see [Artifacts](#artifacts) |
-| `--master`, `--deploy-mode`, `--packages`, `--driver-memory` | options of `start-connect-server.sh` |
-| `--conf` for runtime SQL configuration | `builder.config()` or `spark.conf.set()` |
-| `--conf` for static or core configuration | `--conf` of `start-connect-server.sh` |
-
-### spark-submit
-
-`spark-submit` can run a client application with `--remote`. It does not accept `--master` or
-`--deploy-mode` together with `--remote`.
-
-```bash
-spark-submit --remote sc://spark-connect.example.com:15002 --class Main my-app.jar
-spark-submit --remote sc://spark-connect.example.com:15002 --conf spark.api.mode=connect my_app.py
-```
-
-For a Python file, `--conf spark.api.mode=connect` is required; without it the program starts as a
-Spark Classic application and fails with `MASTER_URL_NOT_SET`
-([SPARK-60365](https://issues.apache.org/jira/browse/SPARK-60365)). Setting `SPARK_REMOTE` instead
-of `--remote` works without `spark.api.mode`. For a JAR, do not set `spark.api.mode=connect`: for
-JVM applications it starts a local server instead of connecting to the `--remote` server.
 
 ### spark.api.mode
 
@@ -362,12 +344,15 @@ See [Switching between Spark Connect and Spark Classic](spark-connect-setup.html
 spark-pipelines run --spec spark-pipeline.yml --remote sc://localhost:15002
 ```
 
-`spark-pipelines` is included in the `pyspark` package and requires the `pipelines` extra
+Spark Declarative Pipelines run on Spark Connect only. Without `--remote`, `spark-pipelines` starts
+a local Spark Connect server. `spark-pipelines` is included in the `pyspark` package and requires the `pipelines` extra
 (`pip install pyspark[pipelines]`). It does not read `SPARK_REMOTE`. With `pyspark-client`, run
 `python -m pyspark.pipelines.cli run --spec spark-pipeline.yml`, which connects to the server in
 `SPARK_REMOTE` and has no `--remote` option.
 
 ## Configuration
+
+### Client configuration
 
 A client can set runtime configuration for its own session, including runtime SQL configuration and
 catalog definitions (`spark.sql.catalog.<name>`):
@@ -382,6 +367,8 @@ spark = (
 spark.conf.set("spark.sql.session.timeZone", "UTC")
 ```
 
+### Server configuration
+
 Static SQL configuration (such as `spark.sql.extensions` and `spark.sql.catalogImplementation`),
 and core configuration (such as `spark.jars` and `spark.jars.packages`) are fixed when the server
 starts. Set them on `start-connect-server.sh`:
@@ -395,7 +382,8 @@ starts. Set them on `start-connect-server.sh`:
 
 Log levels are set in the server's `conf/log4j2.properties`.
 
-Setting a static or core key from the client has no effect on the server:
+When the client connects to a running server with an `sc://` connection string, setting a static
+or core key from the client has no effect on the server:
 
 | Client call | Result |
 |-------------|--------|
@@ -407,6 +395,10 @@ Setting a static or core key from the client has no effect on the server:
 
 Servers up to the 4.3 line word the PySpark warning as
 `Failed to set <key> to <value> due to [<condition>] ...`.
+
+When PySpark starts the server itself, with `remote("local[*]")`, it starts the server with the
+builder's options. Static and core keys set on the builder then take effect, although the builder
+still gives the `UserWarning`.
 
 A catalog's class is loaded by the server the first time the catalog is used, and the catalog's JAR
 must be on the server. A missing JAR fails at that point with `CANNOT_LOAD_CATALOG`. Applications
@@ -476,7 +468,7 @@ so the server's Python needs PyArrow; without it, a Python UDF fails on the exec
 `ModuleNotFoundError: No module named 'pyarrow'`. Install PyArrow on the server, or declare the UDF
 with `useArrow=False`.
 
-Scala UDFs run in the server's JVM. Their classes must be uploaded as described in
+Scala UDFs run on the executors. Their classes must be uploaded as described in
 [Artifacts](#artifacts).
 
 ## Reading and writing data
@@ -502,64 +494,6 @@ spark.read.json(lines).show()
 Output of `print()` in `foreach`, `foreachPartition` or a streaming `ForeachWriter` goes to the
 executor logs.
 
-## Migrating from Spark Classic
-
-DataFrame and SQL code runs unchanged. Code that uses the driver directly must be replaced:
-
-| Spark Classic | Spark Connect |
-|---------------|---------------|
-| `spark.sparkContext.setLogLevel("WARN")` | `conf/log4j2.properties` on the server |
-| `sc.addPyFile("lib/geo.py")`, `--py-files` | `spark.addArtifact("lib/geo.py", pyfile=True)` |
-| `sc.addFile(path)`, `--files` | `spark.addArtifact(path, file=True)` |
-| `sc.parallelize(data)` | `spark.createDataFrame(data, schema)`, `spark.range(n)` |
-| `df.rdd.map(f)`, `df.rdd.mapPartitions(f)` | a UDF, `df.mapInArrow(f, schema)` or `df.mapInPandas(f, schema)` |
-| `df.rdd.zipWithIndex()` | `df.zipWithIndex()` (since Spark 4.2) |
-| `df.rdd.isEmpty()` | `df.isEmpty()` |
-| `spark.read.json(rdd_of_strings)` | `spark.read.json(df)` on a string column (since Spark 4.2) |
-| `sc.accumulator(0)` | `df.observe(Observation(...), ...)` |
-| `sc.broadcast(lookup)` | a broadcast join, `df.join(F.broadcast(lookup_df), ...)` |
-| `spark-submit job.py` | `python job.py` with `SPARK_REMOTE` set |
-
-Most of these replacements also work in Spark Classic. For example, an accumulator that counts rows
-becomes an `Observation`, which collects the metric while the query runs:
-
-```python
-# Spark Classic only
-bad_rows = spark.sparkContext.accumulator(0)
-orders.foreach(lambda row: bad_rows.add(1) if row.total is None else None)
-print(bad_rows.value)
-```
-
-```python
-# Spark Classic and Spark Connect
-from pyspark.sql import Observation
-
-obs = Observation("quality")
-checked = orders.observe(obs, F.count(F.when(F.col("total").isNull(), 1)).alias("bad_rows"))
-checked.write.mode("overwrite").saveAsTable("orders_checked")
-print(obs.get["bad_rows"])
-```
-
-In PySpark, `spark.sparkContext`, `spark._jvm` and `df._jdf` raise `JVM_ATTRIBUTE_NOT_SUPPORTED`.
-`df.rdd` raises `JVM_ATTRIBUTE_NOT_SUPPORTED` with `pyspark-client` and `NOT_IMPLEMENTED` with the
-other packages. In Scala, these raise `UNSUPPORTED_CONNECT_FEATURE`.
-
-With the `pyspark[connect]` package, an application that creates its session with
-`SparkSession.builder.getOrCreate()` runs on Spark Connect when `SPARK_REMOTE` is set and on Spark
-Classic otherwise. Do not set the master in the builder: builder options override the
-`spark-submit` command line. Without `SPARK_REMOTE` or `spark-submit`, the master defaults to
-`local[*]`.
-
-```python
-def build_session(app_name):
-    return SparkSession.builder.appName(app_name).getOrCreate()
-```
-
-Spark Connect analyzes a DataFrame when it is executed, not when it is defined. This changes when
-errors are reported and how temporary views and UDF closures are resolved. See
-[Eager vs Lazy: Spark Connect vs Spark Classic](spark-connect-gotchas.html), including the
-[session gotchas](spark-connect-gotchas.html#6-session-reuse-across-connection-strings).
-
 ## Client and server versions
 
 An older client can connect to a newer server; the server keeps its RPC definitions backward
@@ -573,10 +507,10 @@ versions.
 |---------|-------|
 | Unexpected errors from a server that worked before | A different server is listening on the address, possibly a different Spark version. Check `spark.version`. |
 | `getOrCreate()` returns a session on the wrong server | PySpark returns the existing session; see [Sessions](#sessions). |
-| `INVALID_CONNECT_URL` | The connection string has a non-empty path or a parameter value containing `/`. |
-| `JVM_ATTRIBUTE_NOT_SUPPORTED`, `NOT_IMPLEMENTED` | The code uses `sparkContext`, `rdd` or another driver object; see [Migrating from Spark Classic](#migrating-from-spark-classic). |
+| `INVALID_CONNECT_URL` | The connection string has a non-empty path, or, in the Python client, a parameter value containing `/`. |
+| `JVM_ATTRIBUTE_NOT_SUPPORTED`, `NOT_IMPLEMENTED` | The code uses `sparkContext`, `rdd` or another driver object, which Spark Connect does not have. |
 | `CANNOT_MODIFY_CONFIG`, `CANNOT_MODIFY_STATIC_CONFIG` | The setting must be passed to the server at startup; see [Configuration](#configuration). |
-| `UNSUPPORTED_LOCAL_CONNECTION_STRING` | `create()` was called with `local[*]`. |
+| `UNSUPPORTED_LOCAL_CONNECTION_STRING` | In PySpark, `create()` was called with `local[*]`. |
 | `PYTHON_VERSION_MISMATCH`, `ModuleNotFoundError` in a UDF | The server's Python environment; see [Python UDFs](#python-udfs). |
 | A table is missing after `enableHiveSupport()` | Hive support must be enabled on the server; see [Configuration](#configuration). |
 | An analysis error is raised at an action, not where the DataFrame is defined | Analysis is deferred. Call `df.schema` or `df.explain()` to analyze earlier. |

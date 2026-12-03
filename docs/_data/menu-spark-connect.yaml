@@ -40,8 +40,6 @@
       url: spark-connect-programming-guide.html#python-udfs
     - text: Reading and writing data
       url: spark-connect-programming-guide.html#reading-and-writing-data
-    - text: Migrating from Spark Classic
-      url: spark-connect-programming-guide.html#migrating-from-spark-classic
     - text: Client and server versions
       url: spark-connect-programming-guide.html#client-and-server-versions
     - text: Troubleshooting
