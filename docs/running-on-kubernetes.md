@@ -747,8 +747,9 @@ Notes on the driver log URL:
   executors, and a URL template without `{{KUBERNETES_POD_NAME}}` also gives a link to such drivers. Include
   `{{KUBERNETES_POD_NAME}}` to link only drivers that run in a pod.
 - Driver-pod-only mode (`spark.kubernetes.driver.master` set to a local master) does not support this configuration.
-- In the History Server, `spark.history.custom.executor.log.url` also applies to the driver row. It replaces the
-  driver log URL if the recorded driver attributes fill all patterns of its URL template.
+- In the History Server, `spark.history.custom.driver.log.url`, and then `spark.history.custom.executor.log.url`, also
+  apply to the driver row (see [Monitoring](monitoring.html)). They replace the recorded driver log URL if the recorded
+  driver attributes fill all patterns of their URL template.
 - Neither the URL template nor `SPARK_DRIVER_ATTRIBUTE_*` values may contain secrets: when this configuration is
   set, the log URLs and the driver attributes are written to the event log and can be read through the REST API.
 {% endraw %}
