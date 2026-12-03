@@ -24,8 +24,8 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.InjectRuntimeFilter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.connector.{CatalystFilterLimitDataSourceV2, CatalystFilterScanBuilder, RotatingLimitDataSourceV2}
-import org.apache.spark.sql.connector.catalog.{InMemoryTableCatalog, InMemoryTableWithTableSampleCatalog}
+import org.apache.spark.sql.connector.{CatalystFilterLimitDataSourceV2, CatalystFilterScanBuilder, RotatingLimitDataSourceV2, StorageFilterTestSource}
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.{FileSourceScanExec, InSubqueryExec, ProjectedBroadcastValueSubqueryExec, ReusedSubqueryExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
@@ -1627,23 +1627,20 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
   }
 
   test("SPARK-60702: do not add bloom filter whose creation side reads a scan with a pushed " +
-    "sample") {
-    // The source picks the rows of a pushed sample, so a second read can pick other rows. So `p.f5`
+    "top-n") {
+    // The source picks the rows of a pushed top-N, so a second read can pick other rows. So `p.f5`
     // gets no bloom filter, with or without DPP. `x.k` gets one, from `bf5part`, which the inferred
     // `f5 > 1` filters.
-    withSQLConf(
-        "spark.sql.catalog.testsample" -> classOf[InMemoryTableWithTableSampleCatalog].getName) {
-      withTable("testsample.ns.tn") {
-        sql("create table testsample.ns.tn (k bigint, v bigint) using _")
-        sql("insert into testsample.ns.tn select id, id from range(200)")
-        val query = "select * from bf5part p join (select * from testsample.ns.tn " +
-          "tablesample (50 percent) where k > 1) x on p.f5 = x.k"
-        withDppTestConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-          withSQLConf(SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false") {
-            assert(bloomFilterKeyNames(query) == Seq("k"))
-          }
+    withTempView("tn") {
+      spark.read.format(classOf[StorageFilterTestSource].getName).option("push", "topN").load()
+        .createOrReplaceTempView("tn")
+      val query = "select * from bf5part p join (select * from (select * from tn order by v " +
+        "limit 100) where k > 1) x on p.f5 = x.k"
+      withDppTestConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        withSQLConf(SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "false") {
           assert(bloomFilterKeyNames(query) == Seq("k"))
         }
+        assert(bloomFilterKeyNames(query) == Seq("k"))
       }
     }
   }
