@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{ArrayType, IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, FileType, IntegerType, StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -63,6 +63,69 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     testSingleFieldPushDown((input: LogicalPlan) => input.limit(5))
     testSingleFieldPushDown((input: LogicalPlan) => input.repartition(1))
     testSingleFieldPushDown((input: LogicalPlan) => Sample(0.0, 0.6, false, 11L, input))
+  }
+
+  test("Pushing a single FileType field projection") {
+    // A FILE counts its fields in totalFieldNum, so accessing one of them is pushed down like a
+    // nested field of a struct.
+    val fileRelation = LocalRelation(
+      AttributeReference("id", IntegerType)(),
+      AttributeReference("file_data", FileType.external)())
+
+    def testFileTypeFieldPushDown(op: LogicalPlan => LogicalPlan): Unit = {
+      val uri = GetStructField(fileRelation.output(1), FileType.URI_INDEX, Some("uri"))
+      val query = op(fileRelation).select(uri).analyze
+      val optimized = Optimize.execute(query)
+      val expected = op(fileRelation.select(uri)).analyze
+      comparePlans(optimized, expected)
+    }
+
+    testFileTypeFieldPushDown((input: LogicalPlan) => input.limit(5))
+    testFileTypeFieldPushDown((input: LogicalPlan) => input.repartition(1))
+  }
+
+  test("A FileType field of a generator output is not pushed into the generator") {
+    val files = AttributeReference("files", ArrayType(FileType.external))()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), files)
+    val query = relation
+      .generate(Explode(files), outputNames = Seq("f"))
+      .select($"f".getField("uri"))
+      .analyze
+    val optimized = Optimize.execute(query)
+    assert(optimized.resolved)
+    assert(!optimized.expressions.exists(_.exists(_.isInstanceOf[GetArrayStructFields])))
+    val expected = relation
+      .select(files)
+      .generate(Explode(files), unrequiredChildIndex = Seq(0), outputNames = Seq("f"))
+      .select($"f".getField("uri"))
+      .analyze
+    comparePlans(optimized, expected)
+
+    // The same holds for a FILE in a struct that the generator produces.
+    val docs = AttributeReference("docs", ArrayType(
+      StructType(Seq(StructField("f", FileType.external), StructField("n", IntegerType)))))()
+    val docsQuery = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("f").getField("uri"))
+      .analyze
+    val docsOptimized = Optimize.execute(docsQuery)
+    assert(docsOptimized.resolved)
+    assert(!docsOptimized.expressions.exists(_.exists(_.isInstanceOf[GetArrayStructFields])))
+
+    // A read of another field of that struct is still pushed into the generator.
+    val docsRelation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+    val nQuery = docsRelation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("n"))
+      .analyze
+    val nOptimized = Optimize.execute(nQuery)
+    val aliases = collectGeneratedAliases(nOptimized)
+    val nExpected = docsRelation
+      .select($"docs".getField("n").as(aliases(0)))
+      .generate(Explode($"${aliases(0)}"), unrequiredChildIndex = Seq(0), outputNames = Seq("d"))
+      .select($"d".as("d.n"))
+      .analyze
+    comparePlans(nOptimized, nExpected)
   }
 
   test("Pushing multiple nested field projection") {
@@ -331,6 +394,50 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .analyze
 
     comparePlans(optimized, expected)
+  }
+
+  test("Redundant nested fields are detected through cosmetic variations of their parents") {
+    val a = $"a".struct(StructType.fromDDL("b struct<c: int, d: int>, e int"))
+    // `a.b`, referenced many times below.
+    val ab = GetStructField(a, 0, Some("b"))
+    // `a.b` without the field name.
+    val unnamedAb = GetStructField(a, 0, None)
+    // `a.b.c` over the unnamed `a.b`.
+    val abc = GetStructField(unnamedAb, 0, Some("c"))
+    // `a.b.d` over a qualified `a`.
+    val abd = GetStructField(
+      GetStructField(a.withQualifier(Seq("t")), 0, Some("b")), 1, Some("d"))
+
+    val attrToExtractValues = NestedColumnAliasing.getAttributeToExtractValues(
+      Seq.fill(100)(ab) ++ Seq(unnamedAb, abc, abd), Seq.empty)
+
+    assert(attrToExtractValues.keys.map(_.exprId).toSeq == Seq(a.exprId))
+    assert(attrToExtractValues.values.toSeq == Seq(Seq(ab, unnamedAb)))
+  }
+
+  test("Nested fields are not redundant with non-deterministic parents") {
+    // `getAttributeToExtractValues` only returns a column if its kept reads' leaf counts sum to
+    // fewer than its own leaf count. The kept reads below sum to 5, so `e` through `h` pad `a` to
+    // 6 leaves.
+    val a = $"a".array(StructType.fromDDL("b struct<c: int, d: int>, e int, f int, g int, h int"))
+    // `a[ordinal].b` and `a[ordinal].b.c`.
+    def parentAndChild(ordinal: Expression): Seq[ExtractValue] = {
+      val parent = GetStructField(GetArrayItem(a, ordinal), 0, Some("b"))
+      Seq(parent, GetStructField(parent, 0, Some("c")))
+    }
+
+    val deterministicReadPair = parentAndChild(Literal(0))
+    val nondeterministicReadPair = parentAndChild(Cast(Rand(Literal(0L)), IntegerType))
+    // `a[rand].b` is non-deterministic, so `a[rand].b.c` is not redundant with it, while the
+    // redundant deterministic `a[0].b.c` is still dropped.
+    assert(
+      NestedColumnAliasing.getAttributeToExtractValues(
+        deterministicReadPair ++ nondeterministicReadPair,
+        Seq.empty
+      )
+      .values
+      .toSeq == Seq(deterministicReadPair.take(1) ++ nondeterministicReadPair)
+    )
   }
 
   test("Nested field pruning for Project and Generate") {

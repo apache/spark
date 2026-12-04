@@ -25,7 +25,7 @@ from pyspark.pandas.typedef.typehints import as_spark_type
 from pyspark.pandas.utils import _floor_divide_func
 from pyspark.sql import Column
 from pyspark.sql import functions as F
-from pyspark.sql.pandas.functions import pandas_udf
+from pyspark.sql.pandas.functions import arrow_udf, pandas_udf
 from pyspark.sql.types import (
     BooleanType,
     ByteType,
@@ -39,6 +39,11 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
+# Spark SQL expressions determine the result types of the Spark-backed mappings below. Those types
+# can differ from pandas for the same NumPy ufunc. For example, some Spark math expressions, such as
+# sqrt, convert a FloatType input to DoubleType, so a float32 pandas-on-Spark Series can return
+# float64. This explains only output-type differences. Casting an operand before evaluation can
+# still change values and must be reviewed separately.
 unary_np_spark_mappings = {
     "abs": F.abs,
     "absolute": F.abs,
@@ -217,6 +222,22 @@ _tie_returns_first_operand = LooseVersion(np.__version__) >= LooseVersion("2.3.0
 
 # Every branch returns one of the operands, so without a cast the result keeps their
 # common type: an integral pair stays exact past 2^53 and the dtype matches NumPy's.
+def _maximum_func(c1: Column, c2: Column) -> Column:
+    return (
+        F.when(c1.isNull() | F.isnan(c1.cast("double")), c1)
+        .when(c2.isNull() | F.isnan(c2.cast("double")), c2)
+        .otherwise(F.greatest(c1, c2))
+    )
+
+
+def _minimum_func(c1: Column, c2: Column) -> Column:
+    return (
+        F.when(c1.isNull() | F.isnan(c1.cast("double")), c1)
+        .when(c2.isNull() | F.isnan(c2.cast("double")), c2)
+        .otherwise(F.least(c1, c2))
+    )
+
+
 def _fmax_func(c1: Column, c2: Column) -> Column:
     tie = c1 if _tie_returns_first_operand else c2
     return (
@@ -232,6 +253,61 @@ def _fmin_func(c1: Column, c2: Column) -> Column:
     return F.when(c1 == c2, tie).otherwise(F.least(c1, c2))
 
 
+def _integer_ufunc_func(ufunc: Any) -> Callable[[np.dtype], Callable[..., Column]]:
+    """
+    Return the mapping of a NumPy ufunc that takes integers only, such as np.gcd.
+
+    The mapping takes the integer dtype NumPy gives the operands, see _integer_ufunc_dtype, and
+    returns an Arrow UDF that runs the ufunc on the operands cast to that dtype. So the result has
+    that dtype, as in pandas, and stays exact above 2**53.
+    """
+
+    def build(dtype: np.dtype) -> Callable[..., Column]:
+        import pandas as pd
+        import pyarrow as pa
+
+        arrow_type = pa.from_numpy_dtype(dtype)
+        # The nullable counterpart of the dtype, such as Int64, keeps nulls.
+        nullable_dtype = pd.api.types.pandas_dtype(dtype.name.capitalize())
+
+        def func(a1: pa.Array, a2: pa.Array) -> pa.Array:
+            # A pandas UDF would get an integer batch with nulls as float64, which rounds values
+            # above 2**53, so take the Arrow arrays and convert them to the nullable dtype.
+            s1, s2 = (
+                a.cast(arrow_type).to_pandas(types_mapper={arrow_type: nullable_dtype}.get)
+                for a in (a1, a2)
+            )
+            return pa.array(ufunc(s1, s2), type=arrow_type)
+
+        return arrow_udf(func, as_spark_type(dtype))  # type: ignore[call-overload]
+
+    return build
+
+
+def _integer_ufunc_dtype(ufunc: Any, inputs: Tuple[Any, ...]) -> np.dtype:
+    """
+    Return the integer dtype NumPy gives the result of `ufunc` for these operands.
+
+    Running the ufunc on one-element samples of the operand dtypes lets NumPy resolve the dtype,
+    and raises the same error as pandas for operands the ufunc does not support, such as floats.
+    """
+    samples = [
+        np.zeros(1, dtype=getattr(inp.dtype, "numpy_dtype", inp.dtype))
+        if isinstance(inp, IndexOpsMixin)
+        else inp
+        for inp in inputs
+    ]
+    dtype = ufunc(*samples).dtype
+    if dtype.kind != "i":
+        raise TypeError("ufunc '%s' is not supported for the input types" % ufunc.__name__)
+    return dtype
+
+
+# The binary mappings built by _integer_ufunc_func.
+_integer_ufuncs = ("gcd", "lcm")
+
+
+# Spark SQL expressions also determine the result types of these binary mappings.
 binary_np_spark_mappings = {
     "arctan2": F.atan2,
     "bitwise_and": lambda c1, c2: c1.bitwiseAND(c2),
@@ -245,7 +321,7 @@ binary_np_spark_mappings = {
     "fmax": _fmax_func,
     "fmin": _fmin_func,
     "fmod": _fmod_func,
-    "gcd": pandas_udf(lambda s1, s2: np.gcd(s1, s2), DoubleType()),  # type: ignore[call-overload]
+    "gcd": _integer_ufunc_func(np.gcd),
     "heaviside": lambda c1, c2: F.when(
         c1.isNull() | F.isnan(c1.cast("double")),
         c1.cast("double"),
@@ -254,7 +330,7 @@ binary_np_spark_mappings = {
     .when(c1 == 0, c2.cast("double"))
     .otherwise(F.lit(1.0)),
     "hypot": F.hypot,
-    "lcm": pandas_udf(lambda s1, s2: np.lcm(s1, s2), DoubleType()),  # type: ignore[call-overload]
+    "lcm": _integer_ufunc_func(np.lcm),
     "ldexp": lambda c1, c2: F.when(
         c1.cast("double").isin(0.0, float("-inf"), float("inf")),
         c1.cast("double"),
@@ -273,8 +349,8 @@ binary_np_spark_mappings = {
         (c1.cast(BooleanType()) | c2.cast(BooleanType()))
         & (~(c1.cast(BooleanType())) | ~(c2.cast(BooleanType())))
     ),
-    "maximum": F.greatest,
-    "minimum": F.least,
+    "maximum": _maximum_func,
+    "minimum": _minimum_func,
     "nextafter": pandas_udf(  # type: ignore[call-overload]
         lambda s1, s2: np.nextafter(s1, s2), DoubleType()
     ),
@@ -287,6 +363,7 @@ binary_np_spark_mappings = {
 
 
 def _modf_fractional_func(c: Column) -> Column:
+    # Keep Spark's DoubleType result for FloatType input, as in other mapped math functions.
     c_double = c.cast("double")
     # signum * (abs % 1) keeps the fractional magnitude with the sign of the input,
     # including the signed zero of a whole number (for example -2.0 -> -0.0), the same
@@ -335,6 +412,7 @@ def _frexp_is_special_value(c: Column) -> Column:
 
 
 def _frexp_mantissa_func(c: Column) -> Column:
+    # Keep Spark's DoubleType mantissa for FloatType input, as in other mapped math functions.
     c_double = c.cast("double")
     return F.when(_frexp_is_special_value(c), c_double).otherwise(
         _frexp_scale(c_double, _frexp_finite_exponent(c_double))
@@ -361,6 +439,8 @@ def _frexp_exponent_func(c: Column) -> Column:
 # Every multi-output ufunc numpy ships (modf, frexp) has exactly two outputs, so each entry
 # maps to a pair of Column->Column functions applied independently and returned as a 2-tuple
 # that numpy's __array_ufunc__ unpacks (for example `fractional, integral = np.modf(series)`).
+# Spark also determines each output type. With FloatType input, both modf outputs and the frexp
+# mantissa are DoubleType.
 multi_output_np_spark_mappings = {
     # np.frexp(x) -> (mantissa, exponent) with x == mantissa * 2**exponent, the mantissa
     # keeping x's sign at a magnitude in [0.5, 1).
@@ -370,7 +450,7 @@ multi_output_np_spark_mappings = {
 }
 
 
-# NumPy accepts a boolean wherever it accepts an integer.
+# The ufuncs using this group accept both boolean and integer operands in pandas.
 _INTEGRAL_INPUT_TYPES = (BooleanType, IntegralType)
 # Some ufuncs reject a decimal column, so the float types are spelled out rather than using
 # NumericType, which includes DecimalType.
@@ -385,10 +465,12 @@ _SIGN_INPUT_TYPES = (NumericType,)
 _BITWISE_INPUT_TYPES = _INTEGRAL_INPUT_TYPES + (NullType,)
 
 
-# The operand types NumPy accepts, one tuple of Spark types per operand. Without this Spark
-# casts the operand instead: np.fmod on a string column answered 1.0. A ufunc is absent when its
-# accepted types cannot be listed per operand (np.fmax takes any pair it can compare), when it is
-# still a pandas_udf, where NumPy runs per value, or when the entry is unreachable.
+# Spark input types accepted by each NumPy ufunc in pandas-on-Spark, based on pandas behavior.
+# Each inner tuple describes one operand. Checking these types before building a Spark expression
+# prevents unsupported inputs from being silently cast; for example, np.fmod on string values "7"
+# and "2" would otherwise return 1.0. A ufunc is omitted when it runs inside a pandas UDF, its
+# mapping is unreachable, or its accepted types cannot be described independently for each operand,
+# as with np.fmax.
 _np_spark_accepted_types: Dict[str, Tuple[Tuple[type, ...], ...]] = {
     "absolute": (_NUMERIC_OR_DECIMAL_INPUT_TYPES,),
     "arccos": (_NUMERIC_INPUT_TYPES,),
@@ -433,6 +515,8 @@ _np_spark_accepted_types: Dict[str, Tuple[Tuple[type, ...], ...]] = {
     "logaddexp2": (_NUMERIC_INPUT_TYPES, _NUMERIC_INPUT_TYPES),
     "logical_xor": (_NUMERIC_OR_TIMESTAMP_INPUT_TYPES, _NUMERIC_OR_TIMESTAMP_INPUT_TYPES),
     "modf": (_NUMERIC_INPUT_TYPES,),
+    # pandas Series accepts boolean input for np.negative and np.positive, although raw NumPy
+    # arrays do not.
     "negative": (_NUMERIC_OR_DECIMAL_INPUT_TYPES,),
     "positive": (_NUMERIC_OR_DECIMAL_INPUT_TYPES,),
     "rad2deg": (_NUMERIC_INPUT_TYPES,),
@@ -561,9 +645,12 @@ def maybe_dispatch_ufunc_to_spark_func(
             # Spark keeps that meaning in the logical_not entry instead.
             op_name = "logical_not"
         elif op_name in _np_spark_accepted_types:
-            # Spark's functions reject a boolean, so cast it to int8, the narrowest integer NumPy
-            # promotes one to. Only the gated ufuncs are cast, since the rest either return an
-            # operand unchanged, as np.fmax does, or handle a boolean already.
+            # Spark SQL math expressions do not accept BooleanType columns, so represent those
+            # columns as ByteType before evaluation. The shared helper turns a Python bool scalar
+            # into an int32 literal instead; preserving that behavior avoids changing overflow
+            # semantics in its other arithmetic callers. Apply the conversion only to ufuncs in
+            # the accepted-type table because other mappings either keep an operand's type, as
+            # np.fmax does, or handle booleans themselves.
             inputs = tuple(
                 transform_boolean_operand_to_numeric(inp, spark_type=ByteType()) for inp in inputs
             )
@@ -587,6 +674,8 @@ def maybe_dispatch_ufunc_to_spark_func(
         np_spark_map_func = unary_np_spark_mappings.get(op_name) or binary_np_spark_mappings.get(
             op_name
         )
+        if op_name in _integer_ufuncs:
+            np_spark_map_func = np_spark_map_func(_integer_ufunc_dtype(ufunc, inputs))
 
         @no_type_check
         def convert_arguments(*args):

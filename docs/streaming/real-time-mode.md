@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Structured Streaming Programming Guide
 title: Structured Streaming Programming Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -352,6 +351,12 @@ The following operations, sources, and sinks are supported:
   + Stream-static joins, where a streaming DataFrame is joined with a static DataFrame. The static
     side must be broadcast (use the `broadcast(...)` hint), because a stream-static join must not
     introduce a shuffle.
+  + [External lookup joins](./apis-on-dataframes-and-datasets.html#external-lookup-joins)
+    (supported since Spark 4.4.0), where Spark looks up the stream's keys in the data source of the
+    static side instead of reading it in full. By default, each lookup request holds one stream
+    row, so a row does not wait for other rows. See
+    [External Lookup Joins in Real-time Mode](./apis-on-dataframes-and-datasets.html#external-lookup-joins-in-real-time-mode)
+    for the request size and the lookup cache.
 
 - *Stateful operations*: support began in Spark 4.3.0. These regroup records by key through a
   pipelined shuffle (see [How Stateful Queries Work](#how-stateful-queries-work)) and keep their
@@ -701,10 +706,29 @@ spark
 
 </div>
 
-Records that pass deduplication are emitted as they are processed, while watermark advancement and
-state eviction take effect at Real-time Mode batch boundaries. The trigger duration therefore
-determines how often cleanup has an opportunity to remove state after the watermark advances past a
-key's expiry.
+Records that pass deduplication are emitted as they are processed. Watermarks advance at Real-time
+Mode batch boundaries. Real-time Mode defaults
+`spark.sql.streaming.statefulOperator.incrementalCleanupFactor` to `2` unless it is explicitly set.
+A positive value spreads eviction across input-record processing, removing up to that many eligible
+state entries per input record, with any remaining eligible state removed at batch end. Set it to
+`0` to use batch-end-only cleanup.
+
+For `dropDuplicatesWithinWatermark`, a positive factor uses the late-events watermark for all cleanup,
+including the batch-end drain and no-data batches. With the default watermark propagator, this
+watermark can trail the batch-end eviction watermark by one batch. Entries whose expiration
+timestamps fall between these watermarks remain longer than with factor `0`, which can increase
+state-store and checkpoint size. If the stream becomes idle and no further batch is scheduled,
+these entries can remain until execution resumes. The trigger duration still determines when more
+state becomes eligible for removal.
+
+Incremental cleanup preserves duplicate suppression within the guaranteed watermark-delay interval.
+For records with the same key outside that interval, whether the old entry still suppresses a record
+can depend on cleanup progress and state-store iteration order. Set the cleanup factor to `0` to
+retain the batch-end-only behavior. This setting also controls incremental cleanup for streamline
+aggregation and regular `dropDuplicates` in the query. It is not pinned in the checkpoint's offset
+log, so a restart can change the cleanup policy without migrating state. In micro-batch mode,
+`dropDuplicatesWithinWatermark` always retains batch-end-only cleanup, even when a positive shared
+factor is configured for another operator; those other operators keep their existing behavior.
 
 ### Streaming aggregation
 

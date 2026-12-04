@@ -17,23 +17,31 @@
 
 package org.apache.spark.sql.types
 
+import java.time.Instant
+
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.json4s.{JArray, JBool, JObject, JString, JValue}
+import org.json4s.jackson.JsonMethods.parse
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution}
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnDefinition, DefaultValueExpression}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{ResolveDefaultColumns, ResolveDefaultColumnsUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, ResolveDefaultColumns, ResolveDefaultColumnsUtils}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, ColumnDefaultValue}
+import org.apache.spark.sql.connector.expressions.LiteralValue
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DayTimeIntervalType => DT}
 import org.apache.spark.sql.types.{YearMonthIntervalType => YM}
 import org.apache.spark.sql.types.DayTimeIntervalType._
 import org.apache.spark.sql.types.StructType.fromDDL
 import org.apache.spark.sql.types.YearMonthIntervalType._
+import org.apache.spark.unsafe.types.TimestampNanosVal
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.unsafe.types.UTF8String.LongWrapper
 
@@ -44,6 +52,52 @@ class StructTypeSuite extends SparkFunSuite with SQLHelper {
   private val UNICODE_COLLATION = "UNICODE"
   private val UTF8_LCASE_COLLATION = "UTF8_LCASE"
   private val mapper = new ObjectMapper()
+
+  /**
+   * Reduced independent reader copied from the relevant JSON branches at the PR's base commit,
+   * 389de941f002a5c92e22dc3ed0f65af602a174db. It deliberately does not call the current DataType
+   * parser, so unknown metadata continues to exercise the preceding-reader contract.
+   */
+  private def readWithPreCharVarcharCollationReader(json: String): StructType = {
+    def readType(json: JValue): DataType = json match {
+      case JString(name) if name.startsWith("char(") =>
+        CharType(name.stripPrefix("char(").stripSuffix(")").toInt)
+      case JString(name) if name.startsWith("varchar(") =>
+        VarcharType(name.stripPrefix("varchar(").stripSuffix(")").toInt)
+      case JObject(fields) if fields.toMap.get("type").contains(JString("struct")) =>
+        val values = fields.toMap
+        val JArray(nestedFields) = values("fields")
+        StructType(nestedFields.map(readField))
+      case JObject(fields) if fields.toMap.get("type").contains(JString("array")) =>
+        val values = fields.toMap
+        ArrayType(readType(values("elementType")), values("containsNull").asInstanceOf[JBool].value)
+      case JObject(fields) if fields.toMap.get("type").contains(JString("map")) =>
+        val values = fields.toMap
+        MapType(
+          readType(values("keyType")),
+          readType(values("valueType")),
+          values("valueContainsNull").asInstanceOf[JBool].value)
+      case other =>
+        fail(s"Unsupported type in pinned preceding-reader fixture: $other")
+    }
+
+    def readField(json: JValue): StructField = {
+      val values = json.asInstanceOf[JObject].obj.toMap
+      val JString(name) = values("name")
+      val JBool(nullable) = values("nullable")
+      val dataType = values("type")
+      val JObject(metadataFields) = values("metadata")
+      StructField(
+        name,
+        readType(dataType),
+        nullable,
+        Metadata.fromJObject(JObject(metadataFields)))
+    }
+
+    val rootValues = parse(json).asInstanceOf[JObject].obj.toMap
+    val JArray(fields) = rootValues("fields")
+    StructType(fields.map(readField))
+  }
 
   test("lookup a single missing field should output existing fields") {
     checkError(
@@ -673,6 +727,291 @@ class StructTypeSuite extends SparkFunSuite with SQLHelper {
     assert(fromDDL(struct.toDDL) === struct)
   }
 
+  test("SPARK-59276: CHAR/VARCHAR collations round trip through JSON") {
+    val dataTypes = Seq(
+      CharType(4, "UTF8_BINARY"),
+      CharType(4, "UTF8_LCASE"),
+      VarcharType(6, "UNICODE_CI"),
+      StructType(
+        StructField("c", CharType(4, "UTF8_LCASE")) ::
+          StructField("v", ArrayType(VarcharType(6, "UNICODE_CI"))) :: Nil),
+      StructType(
+        StructField(
+          "mixed",
+          MapType(CharType(4, "UTF8_BINARY"), VarcharType(6, "UNICODE_CI"))) :: Nil),
+      StructType(StructField("", ArrayType(CharType(4, "UTF8_LCASE"))) :: Nil),
+      StructType(
+        StructField(
+          "",
+          MapType(CharType(4, "UTF8_BINARY"), VarcharType(6, "UNICODE_CI"))) :: Nil))
+
+    dataTypes.foreach { dataType =>
+      assert(DataType.fromJson(dataType.json) === dataType)
+    }
+
+    val compatibilitySchema = StructType(
+      StructField("plain", CharType(3)) ::
+        StructField("binary", CharType(4, "UTF8_BINARY")) ::
+        StructField("nested", ArrayType(VarcharType(6, "UNICODE_CI"))) :: Nil)
+    val expectedJson =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "plain",
+         |      "type": "char(3)",
+         |      "nullable": true,
+         |      "metadata": {}
+         |    },
+         |    {
+         |      "name": "binary",
+         |      "type": "char(4)",
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY}": {
+         |          "binary": "spark.UTF8_BINARY"
+         |        }
+         |      }
+         |    },
+         |    {
+         |      "name": "nested",
+         |      "type": {
+         |        "type": "array",
+         |        "elementType": "varchar(6)",
+         |        "containsNull": true
+         |      },
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY}": {
+         |          "nested.element": "icu.UNICODE_CI"
+         |        }
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+    assert(mapper.readTree(compatibilitySchema.json) == mapper.readTree(expectedJson))
+  }
+
+  test("SPARK-59276: preceding readers retain unknown CHAR/VARCHAR collation metadata") {
+    val schema = StructType(
+      StructField("c", CharType(4, "UTF8_LCASE")) ::
+        StructField("nested", ArrayType(VarcharType(6, "UNICODE_CI"))) ::
+        StructField(
+          "mapped",
+          MapType(CharType(3, "UTF8_BINARY"), VarcharType(5, "UTF8_LCASE"))) ::
+        StructField(
+          "nestedStruct",
+          StructType(StructField("c", CharType(2, "UNICODE_CI")) :: Nil)) :: Nil)
+
+    val precedingSchema = readWithPreCharVarcharCollationReader(schema.json)
+    assert(precedingSchema("c").dataType === CharType(4))
+    assert(precedingSchema("nested").dataType === ArrayType(VarcharType(6)))
+    assert(precedingSchema("mapped").dataType === MapType(CharType(3), VarcharType(5)))
+    val nestedStruct = precedingSchema("nestedStruct").dataType.asInstanceOf[StructType]
+    assert(nestedStruct("c").dataType === CharType(2))
+
+    val metadataKey = DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY
+    assert(precedingSchema("c").metadata.getMetadata(metadataKey).getString("c") ===
+      "spark.UTF8_LCASE")
+    assert(
+      precedingSchema("nested").metadata.getMetadata(metadataKey).getString("nested.element") ===
+        "icu.UNICODE_CI")
+    val mapMetadata = precedingSchema("mapped").metadata.getMetadata(metadataKey)
+    assert(mapMetadata.getString("mapped.key") === "spark.UTF8_BINARY")
+    assert(mapMetadata.getString("mapped.value") === "spark.UTF8_LCASE")
+    assert(nestedStruct("c").metadata.getMetadata(metadataKey).getString("c") ===
+      "icu.UNICODE_CI")
+  }
+
+  test("SPARK-59276: STRING and CHAR collations use separate JSON keys") {
+    val schema = StructType(
+      StructField(
+        "mixed",
+        MapType(StringType("UTF8_LCASE"), CharType(4, "UNICODE_CI"))) :: Nil)
+    val json = schema.json
+    assert(json.contains(DataType.COLLATIONS_METADATA_KEY))
+    assert(json.contains(DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY))
+    assert(DataType.fromJson(json) === schema)
+  }
+
+  test("SPARK-59276: reject CHAR/VARCHAR collations stored in __COLLATIONS") {
+    val json =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "c",
+         |      "type": "char(4)",
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.COLLATIONS_METADATA_KEY}": {
+         |          "c": "spark.UTF8_LCASE"
+         |        }
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        DataType.fromJson(json)
+      },
+      condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+      parameters = Map("jsonType" -> "char(4)"))
+  }
+
+  test("SPARK-59276: reject inline CHAR collation plus metadata") {
+    val json =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "c",
+         |      "type": "char(4) collate UTF8_LCASE",
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY}": {
+         |          "c": "spark.UTF8_LCASE"
+         |        }
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        DataType.fromJson(json)
+      },
+      condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+      parameters = Map("jsonType" -> "char(4) collate UTF8_LCASE"))
+  }
+
+  test("SPARK-59276: reject CHAR/VARCHAR collation metadata on other atomic types") {
+    val json =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "d",
+         |      "type": "decimal(10,2)",
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY}": {
+         |          "d": "spark.UTF8_LCASE"
+         |        }
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        DataType.fromJson(json)
+      },
+      condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+      parameters = Map("jsonType" -> "decimal(10,2)"))
+  }
+
+  test("SPARK-59276: reject CHAR/VARCHAR collation metadata on UDT fields") {
+    val udtTypes = Seq(
+      """{"type":"udt","class":"invalid.Class","pyClass":null,"sqlType":"string"}""",
+      """{"type":"udt","pyClass":"test.Udt","serializedClass":"","sqlType":"string"}""")
+    udtTypes.foreach { udtType =>
+      val json =
+        s"""
+           |{
+           |  "type": "struct",
+           |  "fields": [
+           |    {
+           |      "name": "u",
+           |      "type": $udtType,
+           |      "nullable": true,
+           |      "metadata": {
+           |        "${DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY}": {
+           |          "u": "spark.UTF8_LCASE"
+           |        }
+           |      }
+           |    }
+           |  ]
+           |}
+           |""".stripMargin
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          DataType.fromJson(json)
+        },
+        condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+        parameters = Map("jsonType" -> "udt"))
+    }
+  }
+
+  test("SPARK-59276: reject caller metadata using the CHAR/VARCHAR collation key") {
+    val metadata = new MetadataBuilder()
+      .putString(DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY, "caller")
+      .build()
+    val field = StructField("c", CharType(4, "UTF8_LCASE"), metadata = metadata)
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        field.jsonValue
+      },
+      condition = "INVALID_CHAR_VARCHAR_COLLATION_METADATA.RESERVED_METADATA_KEY",
+      parameters = Map("metadataKey" -> DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY))
+  }
+
+  test("SPARK-59276: reject malformed CHAR/VARCHAR collation restoration maps") {
+    def schemaJson(metadataValue: String): String =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "c",
+         |      "type": "char(4)",
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.CHAR_VARCHAR_COLLATIONS_METADATA_KEY}": $metadataValue
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+
+    Seq(
+      (
+        "\"caller\"",
+        "INVALID_CHAR_VARCHAR_COLLATION_METADATA.INVALID_VALUE",
+        Map("value" -> "\"caller\"")),
+      (
+        """{"c": 1}""",
+        "INVALID_CHAR_VARCHAR_COLLATION_METADATA.INVALID_VALUE",
+        Map("value" -> "1")),
+      (
+        """{"c": "spark."}""",
+        "INVALID_CHAR_VARCHAR_COLLATION_METADATA.INVALID_VALUE",
+        Map("value" -> "\"spark.\"")),
+      (
+        """{"c": ".UTF8_LCASE"}""",
+        "INVALID_CHAR_VARCHAR_COLLATION_METADATA.INVALID_VALUE",
+        Map("value" -> "\".UTF8_LCASE\"")),
+      (
+        """{"c": "spark.UTF8_LCASE", "typo": "spark.UTF8_LCASE"}""",
+        "INVALID_CHAR_VARCHAR_COLLATION_METADATA.UNRECOGNIZED_PATH",
+        Map("fieldPath" -> "typo"))
+    ).foreach {
+      case (metadataValue, condition, parameters) =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            DataType.fromJson(schemaJson(metadataValue))
+          },
+          condition = condition,
+          parameters = parameters)
+    }
+  }
+
   test("simple struct with collations to json") {
     val simpleStruct = StructType(
       StructField("c1", StringType(UNICODE_COLLATION)) :: Nil)
@@ -923,5 +1262,49 @@ class StructTypeSuite extends SparkFunSuite with SQLHelper {
     val res3Wrapper = new LongWrapper
     assert(res(3).asInstanceOf[UTF8String].toLong(res3Wrapper))
     assert(res3Wrapper.value > 0)
+  }
+
+  test("existence defaults keep the instants of TIMESTAMP values in every session") {
+    // 01:30 PST on the fall-back day of America/Los_Angeles, whose wall clock there also denotes
+    // 01:30 PDT, one hour earlier.
+    val micros = DateTimeUtils.instantToMicros(Instant.parse("2024-11-03T09:30:00Z"))
+    val values = Seq(
+      Literal(micros, TimestampType),
+      Literal(TimestampNanosVal.fromParts(micros, 789.toShort), TimestampLTZNanosType(9)),
+      Literal(new GenericArrayData(Array[Any](micros, null)), ArrayType(TimestampType)),
+      Literal(InternalRow(micros, 1),
+        new StructType().add("t", TimestampType).add("i", IntegerType)),
+      Literal(ArrayBasedMapData(Array(micros), Array(micros)),
+        MapType(TimestampType, TimestampType)))
+    def inUtc(value: Literal): String =
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC")(value.sql)
+    // A DDL statement stores the existence defaults through the V1 and V2 column conversions.
+    val fields = withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+      values.zipWithIndex.flatMap { case (value, i) =>
+        val v1 = ColumnDefinition(s"v1_$i", value.dataType, true, None,
+          Some(DefaultValueExpression(value, value.sql))).toV1Column
+        val default = new ColumnDefaultValue(value.sql, LiteralValue(value.value, value.dataType))
+        val v2 = CatalogV2Util.v2ColumnsToStructType(
+          Seq(Column.create(s"v2_$i", value.dataType, true, null, default, null))).head
+        Seq(value -> v1, value -> v2)
+      }
+    }
+    for {
+      timeZone <- Seq("UTC", "America/Los_Angeles", "Asia/Kathmandu")
+      timestampType <- Seq("TIMESTAMP_LTZ", "TIMESTAMP_NTZ")
+    } {
+      withSQLConf(
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> timeZone,
+          SQLConf.TIMESTAMP_TYPE.key -> timestampType) {
+        fields.foreach { case (value, field) =>
+          val existsSQL =
+            field.metadata.getString(ResolveDefaultColumns.EXISTS_DEFAULT_COLUMN_METADATA_KEY)
+          val actual =
+            Literal(ResolveDefaultColumns.getExistenceDefaultValue(field), value.dataType)
+          assert(actual == value, s"${field.name} = $existsSQL read in $timeZone with " +
+            s"$timestampType is ${inUtc(actual)} in UTC instead of ${inUtc(value)}")
+        }
+      }
+    }
   }
 }

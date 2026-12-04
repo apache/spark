@@ -19,12 +19,14 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.time.{Duration, LocalTime}
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkDateTimeException, SparkFunSuite, SparkIllegalArgumentException}
+import org.apache.spark.{SparkDateTimeException, SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLId, toSQLValue}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils.localTimeToNanos
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DayTimeIntervalType, Decimal, DecimalType, IntegerType, LongType, StringType, TimeType}
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, SECOND}
 
@@ -73,6 +75,20 @@ class TimeExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(new ToTime(Literal("00:00:00"), Literal("HH:mm:ss")).dataType === TimeType())
   }
 
+  test("SPARK-61575: to_time with a foldable format that fails to evaluate") {
+    // `ConstantFolding` leaves such a format in a conditional branch. Only a row that
+    // evaluates the format should fail.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val str = BoundReference(0, StringType, nullable = true)
+      val expr = If(
+        IsNull(str),
+        Literal.create(null, TimeType()),
+        ToTime(str, Some(Cast(Divide(Literal(1.0), Literal(0.0)), StringType))))
+      checkEvaluation(expr, null, create_row(null))
+      checkExceptionInExpression[ArithmeticException](expr, create_row("10:00"), "DIVIDE_BY_ZERO")
+    }
+  }
+
   test("HourExpressionBuilder") {
     // Empty expressions list
     checkError(
@@ -80,11 +96,12 @@ class TimeExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         HourExpressionBuilder.build("hour", Seq.empty)
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`hour`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     // test TIME-typed child should build HoursOfTime
@@ -150,11 +167,12 @@ class TimeExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         MinuteExpressionBuilder.build("minute", Seq.empty)
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`minute`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     // test TIME-typed child should build MinutesOfTime for default precision value
@@ -254,11 +272,12 @@ class TimeExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         SecondExpressionBuilder.build("second", Seq.empty)
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`second`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     // test TIME-typed child should build SecondsOfTime

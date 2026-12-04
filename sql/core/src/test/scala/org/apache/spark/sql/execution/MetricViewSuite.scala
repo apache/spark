@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.{AnalysisException, QueryTest}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -78,6 +79,72 @@ abstract class MetricViewSuite extends QueryTest {
     createMetricView(viewName, metricViewDefinition)
     withView(viewName) {
       body
+    }
+  }
+
+  test("SPARK-60192: invalid metric view YAML version lists supported versions") {
+    val exception = intercept[AnalysisException] {
+      sql(
+        """
+          |CREATE VIEW invalid_version_metric_view
+          |WITH METRICS
+          |LANGUAGE YAML
+          |AS $$ version: 1.1 $$
+          |""".stripMargin)
+    }
+
+    checkError(
+      exception = exception,
+      condition = "INVALID_METRIC_VIEW_YAML",
+      parameters = Map(
+        "message" -> "Invalid YAML version: 1.1. Supported YAML versions: 0.1"))
+  }
+
+  test("metric view SQL source rejects a temporary variable read via an IDENTIFIER clause") {
+    // A variable read via an IDENTIFIER clause in the metric-view SQL source is absent from the
+    // analyzed plan, so it is captured during analysis and must be rejected for a persisted metric
+    // view, unless `spark.sql.legacy.allowSessionVariableInPersistedView` is enabled.
+    val metricView = MetricView(
+      "0.1",
+      SQLSource("SELECT region, count FROM IDENTIFIER(mv_ident_source)"),
+      None,
+      Seq(
+        Column("region", DimensionExpression("region"), 0),
+        Column("count_sum", MeasureExpression("sum(count)"), 1)))
+    sql(s"DECLARE OR REPLACE VARIABLE mv_ident_source STRING DEFAULT '$testTableName'")
+    try {
+      val ex = intercept[AnalysisException] {
+        createMetricView("mv_ident_metric_view", metricView)
+      }
+      assert(ex.getCondition == "INVALID_TEMP_OBJ_REFERENCE")
+
+      // With the legacy flag enabled, creation is allowed (the flag does not persist the variable).
+      withSQLConf(SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW.key -> "true") {
+        withView("mv_ident_metric_view") {
+          createMetricView("mv_ident_metric_view", metricView)
+        }
+      }
+    } finally {
+      sql("DROP TEMPORARY VARIABLE mv_ident_source")
+    }
+  }
+
+  test("metric view creation preserves configured analyzer routing under forced single-pass") {
+    // `MetricViewPlaceholder` is explicitly unsupported by the single-pass resolver. Metric-view
+    // creation analyzes the source through `executeAndCheckReferredTempVariablesUnderIdentifier`,
+    // which must route through HybridAnalyzer when single-pass is forced on so that incompatibility
+    // surfaces, rather than silently analyzing through fixed-point.
+    val metricView = MetricView(
+      "0.1",
+      SQLSource("SELECT region, count FROM test_table"),
+      None,
+      Seq(
+        Column("region", DimensionExpression("region"), 0),
+        Column("count_sum", MeasureExpression("sum(count)"), 1)))
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+      intercept[Exception] {
+        createMetricView("mv_single_pass_view", metricView)
+      }
     }
   }
 
@@ -397,6 +464,32 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62597: reject DISTINCT and FILTER of measure() instead of ignoring them") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(DISTINCT count_sum) FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "DISTINCT"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(DISTINCT count_sum)", start = 7, stop = 33)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(count_sum) FILTER (WHERE region = 'region_1') " +
+            "FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "FILTER CLAUSE"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(count_sum) FILTER (WHERE region = 'region_1')",
+          start = 7,
+          stop = 59)))
+    }
+  }
+
   test("test union of same aggregated metric view dataframe") {
     val metricView = MetricView(
       "0.1", AssetSource(testTableName), None, testMetricViewColumns)
@@ -431,6 +524,28 @@ abstract class MetricViewSuite extends QueryTest {
 
       // Verify that distinct values are the same as the original
       checkAnswer(unionDf.distinct(), df)
+    }
+  }
+
+  test("SPARK-62595: measure() fails analysis unless it reads a measure of a metric view") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count) FROM $testTableName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure(count)\""),
+        queryContext = Array(ExpectedContext(fragment = "measure(count)", start = 7, stop = 20)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count_sum + 1) FROM $testMetricViewName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure((count_sum + 1))\""),
+        queryContext = Array(
+          ExpectedContext(fragment = "measure(count_sum + 1)", start = 7, stop = 28)))
     }
   }
 }
