@@ -393,7 +393,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
     } else {
       Map.empty[String, SQLMetric]
     }
-  } ++ staticMetrics
+  } ++ staticMetrics ++
+    Option.when(storageFilters.nonEmpty)(StorageFilterPlanning.expectedFppMetric(sparkContext))
 
   /**
    * Send the driver-side metrics. Before calling this function, selectedPartitions has
@@ -854,6 +855,10 @@ case class FileSourceScanExec(
       createBucketedReadRDD(relation.bucketSpec.get, readFile, dynamicallySelectedPartitions)
     } else {
       createReadRDD(readFile, dynamicallySelectedPartitions)
+    }
+    StorageFilterPlanning.maxExpectedFpp(preparedStorageFilters).foreach { fpp =>
+      StorageFilterPlanning.setExpectedFpp(
+        driverMetrics(StorageFilterPlanning.EXPECTED_FPP_METRIC), fpp)
     }
     sendDriverMetrics()
     readRDD
