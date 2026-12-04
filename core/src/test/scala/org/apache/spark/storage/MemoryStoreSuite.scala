@@ -146,6 +146,31 @@ class MemoryStoreSuite
     assert(memoryStore.currentUnrollMemoryForThisTask === 0)
   }
 
+  test("SPARK-62542: unroll failures release only the memory reserved by the failing block") {
+    val (memoryStore, _) = makeMemoryStore(12000)
+    val mode = MemoryMode.ON_HEAP
+    val otherReservation = 128L
+    assert(memoryStore.reserveUnrollMemoryForThisTask("other", otherReservation, mode))
+
+    for (serialized <- Seq(false, true)) {
+      val failure = new IllegalStateException("input failed")
+      val input = Iterator(1, 2).map { value =>
+        if (value == 2) throw failure
+        value
+      }
+      val thrown = intercept[IllegalStateException] {
+        if (serialized) {
+          memoryStore.putIteratorAsBytes("failed", input, ClassTag.Int, mode)
+        } else {
+          memoryStore.putIteratorAsValues("failed", input, mode, ClassTag.Int)
+        }
+      }
+      assert(thrown eq failure)
+      assert(memoryStore.currentUnrollMemoryForThisTask == otherReservation)
+      assert(!memoryStore.contains("failed"))
+    }
+  }
+
   test("safely unroll blocks") {
     val smallList = List.fill(40)(new Array[Byte](100))
     val bigList = List.fill(40)(new Array[Byte](1000))
