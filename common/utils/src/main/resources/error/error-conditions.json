@@ -2071,6 +2071,11 @@
           "Cannot drop all fields in struct."
         ]
       },
+      "CAST_VARIANT_TO_NON_NULLABLE_TARGET" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType>, because the target type has a non-nullable struct field, or a non-nullable array element or map value of a type other than \"VARIANT\", and the cast returns NULL there for a missing key or a JSON null. Make that field, element or value nullable in the target type. To restore the previous behavior, set <config> to \"true\"."
+        ]
+      },
       "CAST_WITHOUT_SUGGESTION" : {
         "message" : [
           "cannot cast <srcType> to <targetType>."
@@ -2476,6 +2481,11 @@
       "INVALID_INPUT_ORDINAL" : {
         "message" : [
           "The lookup result cursor returned the input ordinal <ordinal>, but the request had <numParameterRows> parameter rows."
+        ]
+      },
+      "INVALID_RESULT_TYPE" : {
+        "message" : [
+          "`<method>` returned a value of the type <type>, but it must return <expected>."
         ]
       },
       "INVALID_SELECTED_PREDICATE_POSITION" : {
@@ -3457,6 +3467,35 @@
       }
     },
     "sqlState" : "23000"
+  },
+  "GRAPH_INVALID_ACCUMULATOR_NAME" : {
+    "message" : [
+      "The accumulator name <accumulatorName> cannot be used."
+    ],
+    "subClass" : {
+      "DUPLICATE" : {
+        "message" : [
+          "Another accumulator has the same name."
+        ]
+      },
+      "RESERVED" : {
+        "message" : [
+          "The name is reserved for internal columns of <operation>. Reserved names: <reservedNames>."
+        ]
+      },
+      "VERTEX_COLUMN" : {
+        "message" : [
+          "The vertices DataFrame has a column with the same name. Rename the accumulator or the vertex column."
+        ]
+      }
+    },
+    "sqlState" : "42711"
+  },
+  "GRAPH_MISSING_PARAMETER" : {
+    "message" : [
+      "<operation> requires <parameter>. Set it with <methods>."
+    ],
+    "sqlState" : "42601"
   },
   "GRAPH_NO_MESSAGES" : {
     "message" : [
@@ -5286,6 +5325,12 @@
       }
     },
     "sqlState" : "KD002"
+  },
+  "INVALID_MEASURE_FUNCTION_USAGE" : {
+    "message" : [
+      "The MEASURE function can only be applied to a measure column of a metric view in an aggregation over the metric view, but found <sqlExpr>."
+    ],
+    "sqlState" : "42K0E"
   },
   "INVALID_METRIC_VIEW_YAML" : {
     "message" : [
@@ -9016,6 +9061,12 @@
     ],
     "sqlState" : "0AKD0"
   },
+  "TABLE_DATABASE_NOT_SPECIFIED" : {
+    "message" : [
+      "Table <identifier> did not specify database."
+    ],
+    "sqlState" : "42601"
+  },
   "TABLE_LOCATION_URI_NOT_SPECIFIED" : {
     "message" : [
       "Table <identifier> did not specify locationUri."
@@ -11284,11 +11335,6 @@
   "_LEGACY_ERROR_TEMP_1071" : {
     "message" : [
       "Some existing schema fields (<nonExistentColumnNames>) are not present in the new schema. We don't support dropping columns yet."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1080" : {
-    "message" : [
-      "Table <identifier> did not specify database."
     ]
   },
   "_LEGACY_ERROR_TEMP_1089" : {
