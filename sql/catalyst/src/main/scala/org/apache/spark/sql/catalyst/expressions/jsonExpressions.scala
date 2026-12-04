@@ -607,7 +607,7 @@ case class JsonTable(
 
   override def eval(input: InternalRow): IterableOnce[InternalRow] = {
     val json = child.eval(input).asInstanceOf[UTF8String]
-    // Only a `[*]` row source can yield many rows; any other row path is read in one pass.
+    // Only a `[*]` row source can yield many rows; any other row path always takes evaluateRows.
     val resolved = if (streamRows && explodeRoot) {
       rowEvaluator.streamRows(json, columnTrie, columnKinds.length)
     } else {

@@ -659,16 +659,18 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
    * yields `None` before any row is produced, as a fully malformed input does. The cost is that
    * every row's column results are held at once; [[streamRows]] avoids that.
    *
-   * A row path without `[*]` always takes this single pass, whatever
+   * A row path without `[*]` always starts with this single pass, whatever
    * `spark.sql.json.jsonTable.streamRows` is set to. That saves the validation pass that
    * [[streamRows]] makes over every input, but a malformed input is then rejected only after the
    * column values before its problem (trailing content, a truncation, or a syntax error) have been
-   * read, which that validation pass would only skip.
+   * read, which that validation pass would only skip. Only a number that fails to read sends such
+   * a document to [[streamRows]].
    *
    * A value that fails only when it is read, such as a string over Jackson's length limit or a
    * number whose exponent is beyond BigDecimal's range, is reached by [[streamRows]] only once its
-   * row is pulled. Such a document is therefore handed over to [[streamRows]], dropping the rows
-   * buffered here, so that both readers return the same rows and errors.
+   * row is pulled. Under a `[*]` row path, such a document is therefore handed over to
+   * [[streamRows]], dropping the rows buffered here, so that both readers return the same rows and
+   * errors.
    */
   final def evaluateRows(
       json: UTF8String,

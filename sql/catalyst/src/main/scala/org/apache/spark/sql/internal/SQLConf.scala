@@ -8094,12 +8094,13 @@ object SQLConf {
     buildConf("spark.sql.json.jsonTable.streamRows")
       .internal()
       .doc("Chooses how JSON_TABLE reads a row path that ends in [*]; any other row path yields " +
-        "at most one row and is always read in one pass. When true, JSON_TABLE first checks " +
-        "that a JSON document is well-formed and then reads its rows one at a time, so that it " +
-        "holds one row in memory and a LIMIT stops reading early. When false, it reads the " +
-        "document only once, which is faster, but holds all of the document's rows in memory " +
-        "until the end of the document. A document whose rows fail to read is then read again " +
-        "as when true, so both settings return the same rows and errors.")
+        "at most one row and is read the same way whatever this is set to. When true, " +
+        "JSON_TABLE first checks that a JSON document is well-formed and then reads its rows " +
+        "one at a time, so that it holds one row in memory and a LIMIT stops reading early. " +
+        "When false, it reads the document only once, which is faster, but holds all of the " +
+        "document's rows in memory until the end of the document. A document whose rows fail " +
+        "to read is then read again as when true, so both settings return the same rows and " +
+        "errors.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
