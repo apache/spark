@@ -128,7 +128,7 @@ case class GroupPartitionsExec(
    * where this check passes, and `UnknownPartitioning`, where re-deriving reports the same thing.
    *
    * The comparison is by reference for a child that reports the same object, which the columnar and
-   * codegen wrappers do. A rule that rewrites a subquery in the runtime filters of a
+   * codegen wrappers do. A rule that rewrites a subquery in the runtime or storage filters of a
    * `BatchScanExec` after `EnsureRequirements` rebuilds it, so there it compares the partition keys
    * by value. Such rules are `PlanAdaptiveDynamicPruningFilters` and `ReuseAdaptiveSubquery` with
    * AQE, and `ReuseExchangeAndSubquery` without it. The rebuilt node shares the input partitions

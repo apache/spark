@@ -843,12 +843,47 @@ class Dataset[T] private[sql](
       tolerance: Column,
       allowExactMatches: Boolean,
       direction: String): DataFrame = {
-    val joinConditions = usingColumns.map { name =>
-      this(name) === other(name)
+    // A join with a streaming input keeps the key column of both sides, so the state of an
+    // existing query keeps its schema when it restarts from its checkpoint. This check sees only
+    // the inputs of this join. A batch join that a streaming query reads later, such as the
+    // static side of a stream-static join, gets one column per name here. When the query
+    // restarts from a checkpoint of an earlier version, it gives that join both key columns
+    // back where a deduplication of the query keeps them in its state, but only up to the first
+    // step with its own column list, such as select, withColumn, drop or a regular join on
+    // column names. A stream-stream join above it can still store one key column, and no join
+    // gets them back when any such join in the query is under a union, INTERSECT, EXCEPT or CTE.
+    if (isStreaming || other.isStreaming || sparkSession.sessionState.conf.getConf(
+        SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS)) {
+      val joinConditions = usingColumns.map { name =>
+        this(name) === other(name)
+      }
+      val joinCondition = joinConditions.reduceOption(_ && _).orNull
+      joinAsOf(other, leftAsOf, rightAsOf, joinCondition, joinType,
+        tolerance, allowExactMatches, direction)
+    } else {
+      // An empty list means a join with no equality condition.
+      joinAsOfInternal(other, leftAsOf, rightAsOf, null,
+        if (usingColumns.isEmpty) None else Some(usingColumns), joinType,
+        tolerance, allowExactMatches, direction)
     }
-    val joinCondition = joinConditions.reduceOption(_ && _).orNull
-    joinAsOf(other, leftAsOf, rightAsOf, joinCondition, joinType,
-      tolerance, allowExactMatches, direction)
+  }
+
+  // Moves each column of a key from its Dataset's plan onto the same column of its join input.
+  // In a self join, the right input gets new attributes, also for metadata columns.
+  private def moveToJoinInput(
+      key: Expression,
+      plan: LogicalPlan,
+      joinInput: LogicalPlan): Expression = {
+    val metadataOutput = plan.metadataOutput
+    key.transformUp {
+      case a: AttributeReference if plan.outputSet.contains(a) =>
+        val index = plan.output.indexWhere(_.exprId == a.exprId)
+        joinInput.output(index)
+      case a: AttributeReference if metadataOutput.exists(_.exprId == a.exprId) =>
+        // Only when the names match, so a different column list never gives a wrong column.
+        val index = metadataOutput.indexWhere(_.exprId == a.exprId)
+        joinInput.metadataOutput.lift(index).filter(_.name == a.name).getOrElse(a)
+    }
   }
 
   // TODO(SPARK-22947): Fix the DataFrame API.
@@ -861,21 +896,21 @@ class Dataset[T] private[sql](
       tolerance: Column,
       allowExactMatches: Boolean,
       direction: String): DataFrame = {
+    joinAsOfInternal(other, leftAsOf, rightAsOf, joinExprs, None, joinType,
+      tolerance, allowExactMatches, direction)
+  }
 
-    // Moves each column of a key from its Dataset's plan onto the same column of its join input.
-    // In a self join, the right input gets new attributes, also for metadata columns.
-    def moveToJoinInput(key: Expression, plan: LogicalPlan, joinInput: LogicalPlan): Expression = {
-      val metadataOutput = plan.metadataOutput
-      key.transformUp {
-        case a: AttributeReference if plan.outputSet.contains(a) =>
-          val index = plan.output.indexWhere(_.exprId == a.exprId)
-          joinInput.output(index)
-        case a: AttributeReference if metadataOutput.exists(_.exprId == a.exprId) =>
-          // Only when the names match, so a different column list never gives a wrong column.
-          val index = metadataOutput.indexWhere(_.exprId == a.exprId)
-          joinInput.metadataOutput.lift(index).filter(_.name == a.name).getOrElse(a)
-      }
-    }
+  // A join on using columns has no condition. The analyzer builds its condition and output.
+  private def joinAsOfInternal(
+      other: Dataset[_],
+      leftAsOf: Column,
+      rightAsOf: Column,
+      joinExprs: Column,
+      usingColumns: Option[Seq[String]],
+      joinType: String,
+      tolerance: Column,
+      allowExactMatches: Boolean,
+      direction: String): DataFrame = {
 
     def createAsOfJoinPlan(joinPlan: Join): AsOfJoin = {
       val leftAsOfExpr = moveToJoinInput(leftAsOf.expr, logicalPlan, joinPlan.left)
@@ -888,7 +923,7 @@ class Dataset[T] private[sql](
         Option(tolerance).map(_.expr),
         allowExactMatches,
         AsOfJoinDirection(direction)
-      )
+      ).copy(usingColumns = usingColumns, fromDataFrameUsingColumns = usingColumns.isDefined)
       OptionalReferences.withResolvedNullReferenceOf(asOfJoin, joinPlan)
     }
 
@@ -1860,7 +1895,9 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def inputFiles: Array[String] = {
-    val files: Seq[String] = queryExecution.optimizedPlan.collect {
+    // A sealed forced CTE keeps its body in `CTEReuseRelation.sharedSubplan`, which is not a
+    // child, so descend into it explicitly.
+    def collectFiles(plan: LogicalPlan): Seq[String] = plan.collect {
       case LogicalRelationWithTable(fsBasedRelation: FileRelation, _) =>
         fsBasedRelation.inputFiles
       case fr: FileRelation =>
@@ -1869,8 +1906,10 @@ class Dataset[T] private[sql](
         r.tableMeta.storage.locationUri.map(_.toString).toArray
       case ExtractV2ScanInfo(ExtractV2Table(table: FileTable), _, _) =>
         table.fileIndex.inputFiles
+      case r: CTEReuseRelation =>
+        collectFiles(r.sharedSubplan).toArray
     }.flatten
-    files.toSet.toArray
+    collectFiles(queryExecution.optimizedPlan).toSet.toArray
   }
 
   /** @inheritdoc */

@@ -55,52 +55,57 @@ private[spark] object GraphConf {
   }
 
   val WORK_DIR = buildConf("spark.graph.workDir")
-    .doc("The working directory for temporary files and intermediate results of iterative " +
-      "graph algorithms, for example the files of the DISK mode of " +
-      "spark.graph.staticDataMode. When not set, the checkpoint directory of the " +
-      "SparkContext is used.")
+    .doc(
+      "The working directory for temporary files and intermediate results of iterative " +
+        "graph algorithms, for example the files of the DISK mode of " +
+        "spark.graph.staticDataMode. When not set, the checkpoint directory of the " +
+        "SparkContext is used.")
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .stringConf
     .createOptional
 
   val CHECKPOINT_MODE = buildConf("spark.graph.checkpointMode")
-    .doc("The mode of lineage cuts in iterative graph algorithms. LOCAL uses local " +
-      "checkpoints: it is often faster, but the checkpointed data is lost together with the " +
-      "executors that store it, and the job fails. RELIABLE uses reliable checkpoints: it is " +
-      "slower and requires the checkpoint directory of the SparkContext to be set, but it " +
-      "survives the loss of executors.")
+    .doc(
+      "The mode of lineage cuts in iterative graph algorithms. LOCAL uses local " +
+        "checkpoints: it is often faster, but the checkpointed data is lost together with the " +
+        "executors that store it, and the job fails. RELIABLE uses reliable checkpoints: it is " +
+        "slower and requires the checkpoint directory of the SparkContext to be set, but it " +
+        "survives the loss of executors.")
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .enumConf(CheckpointMode)
     .createWithDefault(CheckpointMode.LOCAL)
 
   val STATIC_DATA_MODE = buildConf("spark.graph.staticDataMode")
-    .doc("Where iterative graph algorithms keep the data that they read in every iteration, " +
-      "such as the edges. MEMORY persists the data with spark.graph.storageLevel and is " +
-      "generally faster, but only while the data fits into memory. DISK saves the data into " +
-      "Parquet files in spark.graph.workDir. It is generally slower, but recommended for " +
-      "large graphs because it reduces memory pressure and spills.")
+    .doc(
+      "Where iterative graph algorithms keep the data that they read in every iteration, " +
+        "such as the edges. MEMORY persists the data with spark.graph.storageLevel and is " +
+        "generally faster, but only while the data fits into memory. DISK saves the data into " +
+        "Parquet files in spark.graph.workDir. It is generally slower, but recommended for " +
+        "large graphs because it reduces memory pressure and spills.")
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .enumConf(StaticDataMode)
     .createWithDefault(StaticDataMode.DISK)
 
   val CHECKPOINT_INTERVAL = buildConf("spark.graph.checkpointInterval")
-    .doc("The default checkpoint interval of iterative graph algorithms, in iterations. " +
-      "Checkpointing is not free, but a growing lineage is expensive as well. This " +
-      "configuration tunes the balance between frequent checkpoints with a small computation " +
-      "graph and less frequent checkpoints with faster iterations but a bigger computation " +
-      "graph.")
+    .doc(
+      "The default checkpoint interval of iterative graph algorithms, in iterations. " +
+        "Checkpointing is not free, but a growing lineage is expensive as well. This " +
+        "configuration tunes the balance between frequent checkpoints with a small computation " +
+        "graph and less frequent checkpoints with faster iterations but a bigger computation " +
+        "graph.")
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .intConf
     .createWithDefault(2)
 
   val STORAGE_LEVEL = buildConf("spark.graph.storageLevel")
-    .doc("The storage level of the data that graph algorithms persist, for example in " +
-      "GraphFrame.validate(), in local checkpoints and in the MEMORY mode of " +
-      "spark.graph.staticDataMode. When not set, spark.sql.defaultCacheStorageLevel is used.")
+    .doc(
+      "The storage level of the data that graph algorithms persist, for example in " +
+        "GraphFrame.validate(), in local checkpoints and in the MEMORY mode of " +
+        "spark.graph.staticDataMode. When not set, spark.sql.defaultCacheStorageLevel is used.")
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .enumConf(classOf[StorageLevelMapper])

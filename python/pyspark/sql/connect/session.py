@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 import functools
-import json
 import os
 import sys
 import threading
@@ -76,6 +75,7 @@ from pyspark.sql.connect.profiler import ProfilerCollector
 from pyspark.sql.connect.readwriter import DataFrameReader
 from pyspark.sql.connect.streaming.query import StreamingQueryManager
 from pyspark.sql.connect.streaming.readwriter import DataStreamReader
+from pyspark.sql.connect.utils import remote_init_conf_from_env
 from pyspark.sql.dataframe import DataFrame as ParentDataFrame
 from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
@@ -241,9 +241,7 @@ class SparkSession:
             )
 
         def _apply_options(self, session: "SparkSession") -> None:
-            init_opts = {}
-            for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-                init_opts = json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"])
+            init_opts = remote_init_conf_from_env()
 
             # The options are applied after session creation,
             # so options ["spark.remote", "spark.master"] always take no effect.
@@ -573,7 +571,9 @@ class SparkSession:
         elif isinstance(data, Sized) and len(data) == 0:
             if _schema is not None:
                 return DataFrame(LocalRelation(table=None, schema=_schema.json()), self)
-            else:
+            # An empty NumPy array or PyArrow Table still carries its column types,
+            # so there is nothing to infer. They are converted below like non-empty ones.
+            elif not isinstance(data, (np.ndarray, pa.Table)):
                 raise PySparkValueError(
                     errorClass="CANNOT_INFER_EMPTY_SCHEMA",
                     messageParameters={},
@@ -1304,9 +1304,7 @@ class SparkSession:
 
         session = PySparkSession._instantiatedSession
         if session is None or session._sc._jsc is None:
-            init_opts = {}
-            for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
-                init_opts = json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"])
+            init_opts = remote_init_conf_from_env()
             init_opts.update(opts)
             opts = init_opts
 
