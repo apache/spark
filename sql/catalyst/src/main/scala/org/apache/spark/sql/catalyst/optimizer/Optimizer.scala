@@ -3941,14 +3941,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
   }
 
   def hasUnevaluableExpr(expr: Expression): Boolean = {
-    // A `With` binds each definition to a cell and evaluates it there, so a definition's own
-    // `Unevaluable` marker does not make the `With` unevaluable; only its child can.
-    def check(e: Expression): Boolean = e match {
-      case CommonExpressionDef(child, _) => check(child)
-      case e => (e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference]) ||
-        e.children.exists(check)
-    }
-    check(expr)
+    expr.exists(e => e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference])
   }
 }
 

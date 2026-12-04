@@ -21,12 +21,12 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, CommonExpressionDef, CommonExpressionRef, Expression, GenericInternalRow, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression, With}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, Expression, GenericInternalRow, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, StructType}
 
 
 class ConvertToLocalRelationSuite extends PlanTest {
@@ -100,19 +100,6 @@ class ConvertToLocalRelationSuite extends PlanTest {
     assert(element.value.get() == null)
   }
 
-  test("SPARK-62323: a With is evaluable although its definition is not") {
-    // A definition is `Unevaluable` on its own, but `With` binds it to a cell and evaluates it
-    // there, so a projection holding one can still be folded into a `LocalRelation`.
-    val definition = CommonExpressionDef(Literal(1))
-    val ref = new CommonExpressionRef(definition)
-    assert(!ConvertToLocalRelation.hasUnevaluableExpr(With(Add(ref, ref), Seq(definition))))
-
-    // A definition that cannot be evaluated still makes the `With` unevaluable.
-    val unresolved = CommonExpressionDef(UnresolvedAttribute("a"))
-    val unresolvedRef = CommonExpressionRef(unresolved.id, StringType, nullable = true)
-    assert(ConvertToLocalRelation.hasUnevaluableExpr(
-      With(Add(unresolvedRef, unresolvedRef), Seq(unresolved))))
-  }
 }
 
 

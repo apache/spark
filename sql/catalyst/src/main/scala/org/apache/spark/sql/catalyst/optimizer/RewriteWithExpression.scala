@@ -359,7 +359,9 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
   /**
    * `w` with every definition that gains nothing from being memoized inlined into its references:
    * one cheap enough to evaluate twice, and one referenced at most once anyway. This is the test
-   * the main rewrite already applies before it hoists a definition into a project.
+   * the main rewrite already applies before it hoists a definition into a project. With
+   * `inlineCheapToDuplicate`, as for a higher-order function, a definition that is cheap to
+   * duplicate (see `isCheapToDuplicate`) is inlined as well.
    *
    * Inlining matters beyond the per-entry bookkeeping it saves. A `With` is not foldable, so it
    * hides whatever it wraps from `ConstantFolding`, `PushFoldableIntoBranches`,
@@ -382,11 +384,12 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
    * `Unevaluable`, which stops `EliminateOuterJoin`, `canEvaluateWithinJoin` and
    * `ConvertToLocalRelation` from rewriting plans that hold one, so a deterministic definition
    * that is not `expensive` is better duplicated: it is evaluated only where a reference is
-   * reached, at most once more per evaluation than a memoized one.
+   * reached, at most once more per reference per evaluation, and the copies compound where `With`s
+   * nest.
    *
    * Like `isSafeToDuplicate`, this refuses a `NonSQLExpression` or a user-defined function: a
-   * declared-deterministic one may still have side effects, and duplicating it would run them
-   * twice.
+   * declared-deterministic one may still have side effects, such as `aes_encrypt`, which is a
+   * `StaticInvoke` that draws its IV, and duplicating it would run them twice.
    */
   private def isCheapToDuplicate(e: Expression): Boolean =
     e.deterministic && !e.expensive && !e.exists {
@@ -507,20 +510,22 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // in `alwaysEvaluatedArguments` may not be evaluated at all, so a definition in either cannot
       // go into a project. Only the always-evaluated arguments are rewritten as above. In the rest,
       // a `With` stays where it is, as in a conditional branch, and only the definitions that gain
-      // something from memoizing keep it.
+      // something from memoizing and are not cheap to duplicate keep it.
       // TODO: a deterministic definition in a lambda function that reads none of that function's
       //       variables is evaluated each time the lambda function is, although its value is the
       //       same for the whole evaluation of the higher-order function. It could be memoized
       //       lazily around the higher-order function instead.
       case h: HigherOrderFunction =>
-        val newExpr = h.mapChildren { c =>
+        h.mapChildren { c =>
           if (h.alwaysEvaluatedArguments.exists(_ eq c)) {
-            rewriteWithExprAndInputPlans(c, inputPlans, commonExprsPerChild, isNestedWith)
+            // An always-evaluated argument is rewritten as above, and a definition left in it is
+            // not duplicated here: the main rewrite hoists it where it can.
+            inlineWithsThatGainNothing(
+              rewriteWithExprAndInputPlans(c, inputPlans, commonExprsPerChild, isNestedWith))
           } else {
-            c
+            inlineWithsThatGainNothing(c, inlineCheapToDuplicate = true)
           }
         }
-        inlineWithsThatGainNothing(newExpr, inlineCheapToDuplicate = true)
 
       // `MergeRowsExec` evaluates an instruction only for the rows of its kind (matched, not
       // matched or not matched by source) that no earlier instruction of that kind took, and its

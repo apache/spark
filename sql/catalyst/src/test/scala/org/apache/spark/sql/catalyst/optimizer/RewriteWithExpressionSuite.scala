@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, LocalRelation, LogicalPlan, MergeRows, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -833,6 +834,18 @@ class RewriteWithExpressionSuite extends PlanTest {
     val joined = ArrayJoin(CreateArray(Seq(a.cast(StringType))), Literal("-"), None)
     val expensivePlan = select(transform(arr, With(joined) { case Seq(ref) => ref === ref }))
     comparePlans(Optimizer.execute(expensivePlan), expensivePlan)
+    // So does one that holds a non-SQL expression, such as the `StaticInvoke` that `base64` becomes:
+    // a declared-deterministic one may still have side effects.
+    val invoked = StaticInvoke(classOf[java.lang.Math], IntegerType, "abs", Seq(a), Seq(IntegerType))
+    val invokedPlan = select(transform(arr, With(invoked) { case Seq(ref) => ref * ref }))
+    comparePlans(Optimizer.execute(invokedPlan), invokedPlan)
+
+    // A `With` in a conditional branch of an always-evaluated argument is left for the main
+    // rewrite to hoist where it can, not duplicated here.
+    val branch = With(a + 1) { case Seq(ref) => ref * ref }
+    val inBranch = If(a > 0, CreateArray(Seq(branch)), CreateArray(Seq(a)))
+    val keptBranch = select(transform(inBranch, x))
+    comparePlans(Optimizer.execute(keptBranch), keptBranch)
 
     // The array argument is always evaluated, so a definition there is hoisted into a `Project`.
     val common = (a + b).as("_common_expr_0")

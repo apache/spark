@@ -1153,6 +1153,12 @@ class ColumnExpressionSuite extends SharedSparkSession {
           spark.sql(
             "SELECT size(array_distinct(transform(sequence(1, 100), x -> nullif(rand(3), 2))))"),
           Row(100))
+        // A nondeterministic definition keeps its `With` too, so every element compares against
+        // the same draw.
+        checkAnswer(
+          spark.sql("SELECT size(filter(transform(sequence(1, 200), " +
+            "x -> nullif(rand(5) > 0.5, true)), v -> v)) FROM range(1)"),
+          Row(0))
         withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
           val df = Seq((Seq.empty[Int], 4, 0), (Seq(1, 2), 4, 2)).toDF("arr", "a", "b")
           checkAnswer(
@@ -1198,6 +1204,29 @@ class ColumnExpressionSuite extends SharedSparkSession {
             |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
             |SELECT * FROM r ORDER BY n""".stripMargin),
         Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+      // An anchor whose `With` sits in a conditional branch of its lambda reaches the same splice
+      // path on master, where it fails before this change.
+      checkAnswer(
+        spark.sql(
+          """WITH RECURSIVE r(n, arr) AS (
+            |  SELECT 1, transform(array(1, 2, 3), x -> IF(x > 0, nullif(x + 1, 0), 0))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
+            |SELECT * FROM r ORDER BY n""".stripMargin),
+        Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+    }
+  }
+
+  test("SPARK-62323: a With in a conditional branch is not folded before a filter is pushed") {
+    // The test session excludes `ConvertToLocalRelation`; with it enabled, a projection holding a
+    // `With` must still not fold, or the row the filter above removes would be evaluated first.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true", SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+      SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      checkAnswer(
+        spark.sql(
+          "SELECT v FROM (SELECT a, CASE WHEN a > 0 THEN nullif(10 / (a - 1), 0) END AS v " +
+            "FROM VALUES (1), (2) AS t(a)) WHERE a = 2"),
+        Row(10.0))
     }
   }
 
