@@ -115,7 +115,6 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
-          lint_python=true
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
             kubernetes=`./dev/is-changed.py -m kubernetes`
@@ -143,17 +142,6 @@ jobs:
               for f in $changed_files; do
                 case "$f" in
                   *transpile*) transpile=true; break ;;
-                esac
-              done
-              # Run the Python linter only when the files it checks, its configurations, its
-              # tools, or its steps in this workflow change.
-              lint_python=false
-              for f in $changed_files; do
-                case "$f" in
-                  *.py|*.pyi|*/tests/typing/*) lint_python=true; break ;;
-                  pyproject.toml|python/mypy.ini) lint_python=true; break ;;
-                  dev/lint-python|dev/spark-test-image/lint/*) lint_python=true; break ;;
-                  .github/workflows/build_and_test.yml) lint_python=true; break ;;
                 esac
               done
             fi
@@ -186,6 +174,7 @@ jobs:
           fi
           build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,graph,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines"`
           build_core_utils=`./dev/is-changed.py -m "core,unsafe,kvstore,utils,utils-java,config,network-common,network-shuffle,sketch,variant,launcher"`
+          lint_python=`./dev/is-changed.py -m lint-python`
           precondition="
             {
               \"build\": \"$build\",
@@ -873,9 +862,11 @@ jobs:
         python3.12 -m pip list
     - name: Python linter
       if: fromJson(needs.precondition.outputs.required).lint-python != 'false'
-      shell: 'script -q -e -c "bash {0}"'
-      run: |
-        PYTHON_EXECUTABLE=python3.12 ./dev/lint-python
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+        PYTHON_EXECUTABLE: python3.12
+      run: ./dev/run-tests --modules lint-python
     - name: JS linter
       env:
         SKIP_SCALA_BUILD: true

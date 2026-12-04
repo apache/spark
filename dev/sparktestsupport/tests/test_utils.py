@@ -45,6 +45,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/lint-js": {modules.lint_js},
             "dev/spark-test-image/lint/Dockerfile": {
                 modules.lint_js,
+                modules.lint_python,
                 modules.lint_java,
             },
             "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.lint_js},
