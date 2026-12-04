@@ -8752,7 +8752,7 @@
   },
   "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE" : {
     "message" : [
-      "The checkpoint orders the state format version 4 state of the <side> input by <checkpointOrder>, but this query orders it by <queryOrder>, for example because the join condition, the join keys, the session time zone or the ANSI mode changed. Start the query from a new checkpoint."
+      "The checkpoint orders the state format version 4 state of the <side> input by <checkpointOrder>, but this query orders it by <queryOrder>, for example because the join condition, the join keys or the session time zone changed. Start the query from a new checkpoint."
     ],
     "sqlState" : "55019"
   },

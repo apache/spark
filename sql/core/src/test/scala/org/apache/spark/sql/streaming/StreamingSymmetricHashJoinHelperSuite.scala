@@ -196,9 +196,8 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   test("operator properties record the state order of each input") {
     import JoinStateOrder._
     val orders = Seq(ByKey(0)("window"), ByEventTime(1)("leftTime"), ByColumn(2)("expiry"),
-      ByCast(2, "date", None, Some("UTC"))("leftDate"),
-      ByCast(2, "string", Some("LEGACY"), Some("UTC"))("leftEnd"),
-      ByCast(2, "bigint", None, None)("expirySec"), Unordered)
+      ByCast(2, "date", Some("UTC"))("leftDate"), ByCast(2, "bigint", None)("expirySec"),
+      Unordered)
     for (left <- orders; right <- orders) {
       val properties = StreamingJoinOperatorProperties(true, Some(left), Some(right))
       assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
@@ -213,15 +212,13 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     assert(ByColumn(2)("expiry") === ByColumn(2)("deadline"))
     assert(ByColumn(2)("expiry") !== ByEventTime(2)("expiry"))
     assert(StreamingJoinOperatorProperties(true,
-        Some(ByCast(2, "string", Some("LEGACY"), Some("UTC"))("leftEnd"))).json ==
+        Some(ByCast(2, "date", Some("UTC"))("leftDate"))).json ==
       """{"useVirtualColumnFamilies":true,"leftStateOrder":{"by":"cast","ordinal":2,""" +
-        """"fromType":"string","evalMode":"LEGACY","timeZone":"UTC","name":"leftEnd"}}""")
-    // A cast differs from its column, and in its time zone or eval mode.
-    assert(ByCast(2, "date", None, Some("UTC"))("leftDate") !== ByColumn(2)("leftDate"))
-    assert(ByCast(2, "date", None, Some("UTC"))("leftDate") !==
-      ByCast(2, "date", None, Some("America/Los_Angeles"))("leftDate"))
-    assert(ByCast(2, "string", Some("LEGACY"), None)("leftEnd") !==
-      ByCast(2, "string", Some("TRY"), None)("leftEnd"))
+        """"fromType":"date","timeZone":"UTC","name":"leftDate"}}""")
+    // A cast differs from its column, and in its time zone.
+    assert(ByCast(2, "date", Some("UTC"))("leftDate") !== ByColumn(2)("leftDate"))
+    assert(ByCast(2, "date", Some("UTC"))("leftDate") !==
+      ByCast(2, "date", Some("America/Los_Angeles"))("leftDate"))
     // An order of a later version never equals one of this version.
     val later = StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true,""" +
       """"leftStateOrder":{"by":"expression","ordinal":2}}""")
@@ -238,20 +235,20 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       JoinStateOrder(JoinStateEviction.ByValue(source, conditionBoundsColumn = true, Some(cast)),
         Seq(leftTime, source), Nil)
     }
-    // The zone, for a cast whose value depends on it, and the eval mode, for a cast that can fail
-    // in some mode.
+    // The zone, for a cast whose value depends on it. The eval mode is not recorded: it changes
+    // neither the pick nor the value of a picked cast.
     Seq(
-      (DateType, EvalMode.ANSI) -> ByCast(1, "date", None, Some("UTC"))("s"),
-      (TimestampNTZType, EvalMode.ANSI) -> ByCast(1, "timestamp_ntz", None, Some("UTC"))("s"),
-      (StringType, EvalMode.LEGACY) -> ByCast(1, "string", Some("LEGACY"), Some("UTC"))("s"),
-      (DoubleType, EvalMode.LEGACY) -> ByCast(1, "double", Some("LEGACY"), None)("s"),
-      (LongType, EvalMode.ANSI) -> ByCast(1, "bigint", None, None)("s")).foreach {
+      (DateType, EvalMode.ANSI) -> ByCast(1, "date", Some("UTC"))("s"),
+      (TimestampNTZType, EvalMode.LEGACY) -> ByCast(1, "timestamp_ntz", Some("UTC"))("s"),
+      (StringType, EvalMode.TRY) -> ByCast(1, "string", Some("UTC"))("s"),
+      (DoubleType, EvalMode.TRY) -> ByCast(1, "double", None)("s"),
+      (LongType, EvalMode.ANSI) -> ByCast(1, "bigint", None)("s")).foreach {
       case ((dataType, mode), expected) =>
         assert(order(AttributeReference("s", dataType)(), mode) === expected)
     }
   }
 
-  test("a cast that can fail in ANSI mode is not evaluated by eviction") {
+  test("a cast that can fail outside TRY mode gives no cutoff") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
     val leftEnd = AttributeReference("leftEnd", StringType)()
@@ -261,8 +258,10 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         Seq(leftTime, leftEnd), Seq(rightTime), Nil, Nil,
         Some(rightTime >= leftTime && rightTime <= Cast(leftEnd, TimestampType, Some("UTC"), mode)),
         Some(200000L), Some(100000L), defaultRules).left
-    assert(predicate(EvalMode.ANSI).forall(!_.expr.references.contains(leftEnd)))
-    assert(predicate(EvalMode.LEGACY).exists(_.expr.references === AttributeSet(leftEnd)))
+    Seq(EvalMode.ANSI, EvalMode.LEGACY).foreach { mode =>
+      assert(predicate(mode) === None, mode)
+    }
+    assert(predicate(EvalMode.TRY).exists(_.expr.references === AttributeSet(leftEnd)))
   }
 
   test("empty") {

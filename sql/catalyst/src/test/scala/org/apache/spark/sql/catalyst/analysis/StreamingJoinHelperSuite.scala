@@ -225,28 +225,34 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(column(ntzCast >= rightTime && ntzCast <= rightTime) === Some(ntzCast))
     assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftNtz),
       AttributeSet(Seq(rightTime)), Some(ntzCast > rightTime), Some(10000L),
-      inexactTermsAsExact = false, includeCasts = false) === None)
-    // A cast that can fail in ANSI mode is not picked.
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      includeCasts = false) === None)
+    // A cast plus an interval, as in
+    // `rightTime < CAST(expirySec AS TIMESTAMP) + INTERVAL 1 SECOND`,
+    // is bounded through the cast.
+    val expirySec = AttributeReference("expirySec", LongType)()
+    val secCast = Cast(expirySec, TimestampType, Some("UTC"))
+    assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, expirySec),
+      AttributeSet(Seq(rightTime)),
+      Some(rightTime < TimestampAddInterval(secCast, Literal(Duration.ofSeconds(1)))),
+      Some(10000L), inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true)
+      .map(_._1) === Some(secCast))
+    // A cast that can fail on a malformed value is picked only in TRY mode.
     val leftString = AttributeReference("leftString", StringType)()
     def stringCast(mode: EvalMode.Value): Cast =
       Cast(leftString, TimestampType, Some("UTC"), mode)
-    Seq(EvalMode.ANSI -> None, EvalMode.LEGACY -> Some(stringCast(EvalMode.LEGACY))).foreach {
-      case (mode, picked) =>
-        assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftString),
-          AttributeSet(Seq(rightTime)), Some(stringCast(mode) > rightTime), Some(10000L),
-          inexactTermsAsExact = false,
-          seesThroughUnixTimeFunctions = true).map(_._1) === picked)
-    }
-    // Nor is a cast from VARIANT, unless in TRY mode.
+    val leftDouble = AttributeReference("leftDouble", DoubleType)()
     val leftVariant = AttributeReference("leftVariant", VariantType)()
-    def variantCast(mode: EvalMode.Value): Cast =
-      Cast(leftVariant, TimestampType, Some("UTC"), mode)
-    Seq(EvalMode.ANSI -> None, EvalMode.LEGACY -> None,
-        EvalMode.TRY -> Some(variantCast(EvalMode.TRY))).foreach { case (mode, picked) =>
-      assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftVariant),
-        AttributeSet(Seq(rightTime)), Some(variantCast(mode) > rightTime), Some(10000L),
+    for {
+      source <- Seq(leftString, leftDouble, leftVariant)
+      mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY)
+    } {
+      val cast = Cast(source, TimestampType, Some("UTC"), mode)
+      assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, source),
+        AttributeSet(Seq(rightTime)), Some(cast > rightTime), Some(10000L),
         inexactTermsAsExact = false,
-          seesThroughUnixTimeFunctions = true).map(_._1) === picked)
+          seesThroughUnixTimeFunctions = true).map(_._1) ===
+        Option.when(mode == EvalMode.TRY)(cast), s"$source $mode")
     }
     // A cast is bounded only by a comparison of the cast itself, not by another expression of
     // its column, such as a cast of interval arithmetic or a cast to DOUBLE.
@@ -336,8 +342,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       expiry > TimestampAddInterval(rightTime, Literal(Duration.ofMinutes(-10)), Some("UTC"))
     assert(eviction(repeated && expiryBound, defaultRules) ===
       ByValue(expiry, conditionBoundsColumn = true))
-    assert(eviction(repeated && Cast(leftDate, TimestampType, Some("UTC")) >= rightTime,
-      defaultRules) === NotEvicted)
+    assert(eviction(repeated && dateCast >= rightTime, defaultRules) ===
+      ByValue(leftDate, conditionBoundsColumn = true, cast = Some(dateCast)))
     assert(eviction(byExpiry, defaultRules, input = Seq(expiry, leftDate)) === NotEvicted)
     assert(eviction(byExpiry, defaultRules, keyOrdinal = Some(1)) === ByKey(1))
 

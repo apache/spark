@@ -294,10 +294,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             // beginning (SPARK-62038), and that watermark is the previous micro-batch's eviction
             // watermark in this run. That micro-batch evicted the event time up to its cutoff at
             // it, so the scan starts there, capped at the late-input watermark.
-            // TODO: An input evicted by a column other than its event time scans its index from
-            //  the beginning in every micro-batch. A start just below the lower of the previous
-            //  cutoff and the smallest value of that column appended since the previous eviction
-            //  needs bookkeeping of that value in each micro-batch.
+            // TODO: An input evicted by a column other than its event time, or by a cast, scans
+            //  its index from the beginning in every micro-batch, through the entries that earlier
+            //  micro-batches deleted. A start just below the lower of the previous cutoff and the
+            //  smallest value of that column or cast appended since the previous eviction needs
+            //  bookkeeping of that value in each micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
               cast.isEmpty && eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
@@ -458,26 +459,21 @@ object StreamingSymmetricHashJoinHelper extends Logging {
 
     /**
      * By the value of a cast to TIMESTAMP of the input column at `ordinal`, whose type is
-     * `fromType`. `evalMode` is set when a cast from that type can fail in some mode, as from
-     * STRING, since the mode decides whether eviction picks the cast. `timeZone` is set when the
-     * value of the cast depends on the session time zone, as from DATE, TIMESTAMP_NTZ or STRING.
-     * A restart after a change of either, which the checkpoint does not record otherwise, orders
-     * the state differently.
+     * `fromType`. `timeZone` is set when the value of the cast depends on the session time zone,
+     * as from DATE or TIMESTAMP_NTZ, so that a restart in another zone, which the checkpoint does
+     * not record otherwise, orders the state differently.
      */
     case class ByCast(
         ordinal: Int,
         fromType: String,
-        evalMode: Option[String],
         timeZone: Option[String])(val name: String) extends JoinStateOrder {
       override def valueOrdinal: Option[Int] = Some(ordinal)
       override def json: JValue = JObject(
         List[JField]("by" -> JString("cast"), "ordinal" -> JInt(ordinal),
           "fromType" -> JString(fromType)) ++
-          evalMode.map(m => ("evalMode", JString(m)): JField) ++
           timeZone.map(z => ("timeZone", JString(z)): JField) ++
           List[JField]("name" -> JString(name)))
       override def sql: String = s"the cast of ${toSQLId(Seq(name))} from $fromType to TIMESTAMP" +
-        evalMode.map(m => s" in $m mode").getOrElse("") +
         timeZone.map(z => s" in the time zone $z").getOrElse("")
     }
 
@@ -511,9 +507,6 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           ByCast(
             inputAttributes.indexWhere(_.semanticEquals(column)),
             column.dataType.catalogString,
-            Option.when(StreamingJoinHelper.castToTimestampCanFail(column.dataType)) {
-              cast.evalMode.toString
-            },
             cast.timeZoneId.filter(_ => Cast.needsTimeZone(column.dataType, TimestampType)))(
             column.name)
         case JoinStateEviction.ByValue(column, _, _) if column.metadata.contains(delayKey) =>
@@ -536,7 +529,6 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         case JString("cast") => ByCast(
           (json \ "ordinal").extract[Int],
           (json \ "fromType").extract[String],
-          (json \ "evalMode").toOption.map(_.extract[String]),
           (json \ "timeZone").toOption.map(_.extract[String]))(name)
         case JString("none") => Unordered
         case _ => Unrecognized(json)

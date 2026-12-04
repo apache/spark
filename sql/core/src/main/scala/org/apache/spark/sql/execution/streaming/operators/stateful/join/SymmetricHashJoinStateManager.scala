@@ -310,6 +310,10 @@ class SymmetricHashJoinStateManagerV4(
   }
 
   // A column cast to TIMESTAMP, such as a DATE column, orders the state by the value of the cast.
+  // TODO: All rows of a join key with one such value share one entry, which a new match of one
+  //  of them rewrites whole. Keying the entries by the join key, the value and the event time,
+  //  with the index still ordered by the value, would keep entries as small as with the event
+  //  time; that is a new layout, which the recorded state order has to name.
   private val castTimestampProjection =
     stateValueWatermarkCast.map(c => UnsafeProjection.create(Seq(c), inputValueAttributes))
   private val extractEventTimeFn: UnsafeRow => Long = { row =>

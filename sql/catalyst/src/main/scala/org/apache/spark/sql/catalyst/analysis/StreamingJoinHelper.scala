@@ -135,8 +135,11 @@ object JoinStateEviction {
       column: Attribute,
       conditionBoundsColumn: Boolean,
       cast: Option[Cast] = None) extends JoinStateEviction {
-    /** What eviction compares with the cutoff. */
-    def evicted: Expression = cast.getOrElse(column)
+    /** What the condition bounds, whose cutoff is solved. */
+    def bound: Expression = cast.getOrElse(column)
+
+    /** What eviction compares with the cutoff, see [[StreamingJoinHelper.evictionValue]]. */
+    def evicted: Expression = cast.map(StreamingJoinHelper.evictionValue).getOrElse(column)
   }
 
   /** The state is never evicted. */
@@ -389,18 +392,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       a.dataType == TimestampType && !eventTime.exists(_.semanticEquals(a)) &&
         references.contains(a)
     }
-    // A cast that can fail, from STRING, FLOAT or DOUBLE in ANSI mode, or from VARIANT unless in
-    // TRY mode, is not picked: eviction would evaluate it on every row, but the condition only
-    // against rows that can match.
-    def canFail(a: Attribute, mode: EvalMode.Value) = a.dataType match {
-      case _: VariantType => mode != EvalMode.TRY
-      case t => castToTimestampCanFail(t) && mode == EvalMode.ANSI
-    }
+    // A cast that can fail on a malformed value is picked only in TRY mode, which the query text
+    // sets, so the pick does not depend on the session conf; see castToTimestampCanFail.
     // A cast that the condition holds twice, as in CAST(d AS TIMESTAMP) BETWEEN a AND b, is
     // solved once.
     val casts = if (!includeCasts) Nil else joinCondition.toSeq.flatMap(_.collect {
       case c @ Cast(a: Attribute, TimestampType, _, mode)
-          if inputAttributes.exists(_.semanticEquals(a)) && !canFail(a, mode) => c
+          if inputAttributes.exists(_.semanticEquals(a)) &&
+            (mode == EvalMode.TRY || !castToTimestampCanFail(a.dataType)) => c
     }).distinctBy(_.canonicalized)
     (candidates ++ casts).iterator.flatMap { e =>
       stateValueWatermarkOf(e, attributesWithEventWatermark, joinCondition, eventWatermark,
@@ -409,13 +408,47 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
-   * Whether a cast to TIMESTAMP from `dataType` can fail in some eval mode, so that the mode
-   * decides whether eviction can evaluate the cast: from STRING, FLOAT or DOUBLE in ANSI mode, and
-   * from VARIANT in every mode but TRY.
+   * Whether a cast to TIMESTAMP from `dataType` can fail for a malformed value: from STRING,
+   * FLOAT, DOUBLE or VARIANT, which raises an error or gives NULL depending on the eval mode, and
+   * so on the session conf. Eviction would evaluate the cast on every row, and such a value has no
+   * direction to read it as, so the pick takes such a cast only in TRY mode, as `try_cast` writes
+   * it: there a malformed value gives NULL in the condition as in eviction, so the row can never
+   * match. An input that only such a cast in another mode bounds gets no cutoff through it. A cast
+   * from DATE or TIMESTAMP_NTZ fails only for a value beyond the TIMESTAMP range, which
+   * [[evictionValue]] handles.
    */
   def castToTimestampCanFail(dataType: DataType): Boolean = dataType match {
     case _: StringType | FloatType | DoubleType | _: VariantType => true
     case _ => false
+  }
+
+  /**
+   * What eviction evaluates for a picked cast. A cast to TIMESTAMP from DATE, TIMESTAMP_NTZ or a
+   * nanosecond TIMESTAMP_NTZ fails in every eval mode for a value beyond the TIMESTAMP range, and
+   * eviction evaluates it on rows that the condition may never evaluate it on. So eviction
+   * evaluates it in TRY mode, and reads such a value as the end of the range on its side: a row
+   * above the range is never evicted, since a row of the other input can always still meet it,
+   * and a row below the range is evicted at once, since none can. The condition keeps its own
+   * cast, so a row of the other input that meets a row above the range raises its error, as on
+   * the rows of an input that is evicted by its event time. A NULL source stays NULL. A cast in
+   * TRY mode gives NULL for such a value in the condition too, so the row can never match, and
+   * eviction reads the cast as it is.
+   */
+  def evictionValue(cast: Cast): Expression = {
+    val source = cast.child
+    val nonNegative = if (cast.evalMode == EvalMode.TRY) None else source.dataType match {
+      case DateType => Some(GreaterThanOrEqual(source, Literal(0, DateType)))
+      case TimestampNTZType => Some(GreaterThanOrEqual(source, Literal(0L, TimestampNTZType)))
+      case _: TimestampNTZNanosType =>
+        Some(GreaterThanOrEqual(Cast(source, TimestampNTZType), Literal(0L, TimestampNTZType)))
+      case _ => None
+    }
+    nonNegative.map { aboveEpoch =>
+      If(IsNull(source), Literal(null, TimestampType),
+        Coalesce(Seq(cast.copy(evalMode = EvalMode.TRY),
+          If(aboveEpoch, Literal(Long.MaxValue, TimestampType),
+            Literal(Long.MinValue, TimestampType)))))
+    }.getOrElse(cast)
   }
 
   /**
@@ -515,7 +548,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       eventWatermark: Option[Long],
       rules: JoinEvictionRules): Option[Long] = {
     if (eviction.conditionBoundsColumn) {
-      stateValueWatermarkOf(eviction.evicted, AttributeSet(otherInputAttributes), joinCondition,
+      stateValueWatermarkOf(eviction.bound, AttributeSet(otherInputAttributes), joinCondition,
         eventWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions)
     } else {
       getStateValueWatermark(AttributeSet(inputAttributes), AttributeSet(otherInputAttributes),
