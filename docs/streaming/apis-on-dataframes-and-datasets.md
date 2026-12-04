@@ -1055,7 +1055,7 @@ These are listed at the [end of this Join section](#support-matrix-for-joins-in-
 ##### External Lookup Joins
 
 An ordinary stream-static join reads the whole static side in every micro-batch. Since Spark
-4.4.0, a stream-static join can *look up* rows instead: in each micro-batch, Spark sends the join
+4.5.0, a stream-static join can *look up* rows instead: in each micro-batch, Spark sends the join
 keys of the stream rows to the data source of the static side, and joins only the rows that come
 back. This is an *external lookup join*. Use it when the static side is a key-value store, a
 database or a service that is too large to read in full in every micro-batch, or that changes
@@ -1069,6 +1069,11 @@ join in one of two cases:
   lookups, and no hint is needed. Reading the table outside such a join fails.
 - **The table supports both lookups and batch reads.** Spark keeps an ordinary join, unless you add
   the `EXTERNAL_LOOKUP` hint to the lookup side.
+
+External lookup joins are enabled by default. To turn them off, set
+`spark.sql.join.externalLookup.enabled` to `false`. Spark then ignores the `EXTERNAL_LOOKUP` hint
+with a warning and plans an ordinary join, and a query that reads a table that supports only
+lookups fails.
 
 <div class="codetabs">
 
