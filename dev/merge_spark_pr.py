@@ -2921,8 +2921,9 @@ def _do_cherry_pick(pr_num, merge_hash, pick_ref, title="", pending_sibling=None
         continue_maybe(msg, True)
         if git.run("git rev-parse HEAD").strip() == pick_head:
             # `--edit` is required: `--no-edit` forces `--cleanup=strip`, and `scissors` only
-            # applies with an editor, so lines starting with `#` would be lost. GIT_EDITOR=true
-            # accepts the message as-is; stdout is captured, so a terminal editor can't draw.
+            # applies with an editor, so lines starting with `#` would be lost. GIT_EDITOR=:
+            # (git's no-op editor) keeps the message as-is; stdout is captured, so a terminal
+            # editor can't draw.
             git.run(
                 [
                     "git",
@@ -2932,7 +2933,7 @@ def _do_cherry_pick(pr_num, merge_hash, pick_ref, title="", pending_sibling=None
                     "--continue",
                     "--edit",
                 ],
-                env=dict(os.environ, GIT_EDITOR="true"),
+                env=dict(os.environ, GIT_EDITOR=":"),
             )
         else:
             print("Cherry-pick already completed manually; continuing with the backport.")
