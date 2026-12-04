@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, 
 import org.apache.spark.sql.catalyst.analysis.V2Reference
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, TemporaryViewRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, SubqueryExpression, VariableReference}
-import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, AnalysisOnlyCommand, CreateTempView, CreateView, CTEInChildren, CTERelationDef, LogicalPlan, Project, View, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, AnalysisOnlyCommand, CreateTempView, CreateView, CTEInChildren, CTERelationDef, DefinesView, LogicalPlan, Project, View, WithCTE}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogPlugin, Identifier, ViewCatalog}
@@ -38,6 +38,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{IdentifierHelp
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.metricview.logical.{MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.{MetadataBuilder, StructType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -89,7 +90,8 @@ case class CreateViewCommand(
   extends RunnableCommand
   with AnalysisOnlyCommand
   with CTEInChildren
-  with CreateTempView {
+  with CreateTempView
+  with DefinesView {
 
   import ViewHelper._
 
@@ -255,7 +257,7 @@ case class AlterViewAsCommand(
     isAnalyzed: Boolean = false,
     referredTempFunctions: Seq[String] = Seq.empty,
     referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
-  extends RunnableCommand with AnalysisOnlyCommand with CTEInChildren {
+  extends RunnableCommand with AnalysisOnlyCommand with CTEInChildren with DefinesView {
 
   import ViewHelper._
 
@@ -385,11 +387,25 @@ case class AlterViewSchemaBindingCommand(name: TableIdentifier, viewSchemaMode: 
     logDebug(s"Try to uncache ${viewIdent.quotedString} before replacing.")
     CommandUtils.uncacheTableOrView(session, viewIdent)
 
+    // EVOLUTION views no longer store query column names, but names written by older versions
+    // can remain, and may be stale if a schema sync from before SPARK-62261 kept them. Rebuild
+    // such names from the schema when their count differs; names with a matching count may
+    // belong to a column list, so keep them (see the TODO in ViewSyncSchemaToMetaStore).
+    val schemaFieldNames = viewMeta.schema.fieldNames
+    val storedColumnNames = viewMeta.viewQueryColumnNames
+    val queryColumnNames =
+      if (viewMeta.viewSchemaMode == SchemaEvolution && storedColumnNames.nonEmpty &&
+          storedColumnNames.length != schemaFieldNames.length) {
+        schemaFieldNames
+      } else {
+        storedColumnNames.toArray
+      }
+
     val newProperties = generateViewProperties(
       viewMeta.properties,
       session,
-      viewMeta.viewQueryColumnNames.toArray,
-      viewMeta.schema.fieldNames,
+      queryColumnNames,
+      schemaFieldNames,
       viewSchemaMode,
       captureNewPath = false)
 
@@ -616,20 +632,27 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       plan: LogicalPlan,
       path: Seq[Seq[String]],
       viewIdent: Seq[String]): Unit = {
-    plan match {
-      case v: View =>
-        val ident = v.desc.fullIdent
+    // A metric view read by the plan is a `ResolvedMetricView`, or a `MetricViewPlaceholder`
+    // when it is the source of another metric view, not a `View`.
+    val viewRef = plan match {
+      case v: View => Some(v.desc.fullIdent)
+      case mv: ResolvedMetricView => Some(mv.identifier)
+      case mv: MetricViewPlaceholder => Some(mv.metadata.fullIdent)
+      case _ => None
+    }
+    viewRef match {
+      case Some(ident) =>
         val newPath = path :+ ident
         // If the table identifier equals to the `viewIdent`, current view node is the same with
         // the altered view. We detect a view reference cycle, should throw an AnalysisException.
         if (ident == viewIdent) {
           throw QueryCompilationErrors.recursiveViewDetectedError(viewIdent, newPath)
         } else {
-          v.children.foreach { child =>
+          plan.children.foreach { child =>
             checkCyclicViewReference(child, newPath, viewIdent)
           }
         }
-      case _ =>
+      case None =>
         plan.children.foreach(child => checkCyclicViewReference(child, path, viewIdent))
     }
 

@@ -1,7 +1,6 @@
 ---
 layout: global
 title: current_path function
-displayTitle: current_path function
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
