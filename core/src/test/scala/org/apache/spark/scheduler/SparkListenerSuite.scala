@@ -20,11 +20,14 @@ package org.apache.spark.scheduler
 import java.io.{Externalizable, ObjectInput, ObjectOutput}
 import java.util.{Collections, IdentityHashMap}
 import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
+import org.apache.logging.log4j.core.LogEvent
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
 import org.mockito.Mockito
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
@@ -704,6 +707,78 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     assert(!testAppender.loggingEvents
       .exists(_.getMessage.getFormattedMessage.contains(
         "Not measuring processing time for listener")))
+  }
+
+  test("SPARK-XXXXX: postToAll keeps posting to other listeners if logging a listener " +
+    "failure fails") {
+    val bus = new SparkListenerBus {}
+    val badListener = new BadListener
+    val counter = new BasicJobCounter
+    bus.addListener(badListener)
+    bus.addListener(counter)
+
+    val appender = new FailingAppender("threw an exception")
+    withLogAppender(appender) {
+      // The failure to log must not be thrown from `postToAll`.
+      bus.postToAll(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    }
+    assert(appender.failures.get() === 1)
+    assert(counter.count === 1)
+    assert(bus.listeners.asScala.toSeq === Seq(badListener, counter))
+  }
+
+  Seq(true, false).foreach { throwInterruptedException =>
+    val suffix = if (throwInterruptedException) "throw interrupt" else "set Thread interrupted"
+    test("SPARK-XXXXX: postToAll removes an interrupting listener even if logging the " +
+      s"interrupt fails: $suffix") {
+      val bus = new SparkListenerBus {}
+      val interruptingListener = new InterruptingListener(throwInterruptedException)
+      val counter = new BasicJobCounter
+      bus.addListener(interruptingListener)
+      bus.addListener(counter)
+
+      val appender = new FailingAppender("Interrupted while posting to")
+      withLogAppender(appender) {
+        bus.postToAll(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+      }
+      assert(!Thread.currentThread().isInterrupted)
+      assert(appender.failures.get() === 1)
+      assert(counter.count === 1)
+      assert(bus.listeners.asScala.toSeq === Seq(counter))
+    }
+  }
+
+  test("SPARK-XXXXX: a failure to log a listener failure does not stop the SparkContext") {
+    val sc = Mockito.mock(classOf[SparkContext])
+    val bus = new LiveListenerBus(new SparkConf(false))
+    val counter = new BasicJobCounter
+    bus.addToSharedQueue(new BadListener)
+    bus.addToSharedQueue(counter)
+    bus.start(sc, mockMetricsSystem)
+    try {
+      val appender = new FailingAppender("threw an exception")
+      withLogAppender(appender) {
+        (1 to 5).foreach { _ => bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded)) }
+        bus.waitUntilEmpty()
+      }
+      assert(appender.failures.get() === 5)
+      assert(counter.count === 5)
+      Mockito.verify(sc, Mockito.never()).stopInNewThread()
+    } finally {
+      bus.stop()
+    }
+  }
+
+  /** An appender that does not ignore exceptions and fails to log messages containing `trigger`. */
+  private class FailingAppender(trigger: String)
+    extends AbstractAppender("failingAppender", null, null, false, Property.EMPTY_ARRAY) {
+    val failures = new AtomicInteger()
+    override def append(event: LogEvent): Unit = {
+      if (event.getMessage.getFormattedMessage.contains(trigger)) {
+        failures.incrementAndGet()
+        throw new IllegalStateException("log failure")
+      }
+    }
   }
 
   /**
