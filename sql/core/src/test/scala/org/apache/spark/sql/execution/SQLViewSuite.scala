@@ -1719,7 +1719,7 @@ abstract class SQLViewSuite extends QueryTest {
     CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
     READ_SIDE_CHAR_PADDING.key -> "true")
 
-  test("TYPE EVOLUTION view takes the CHAR/VARCHAR type of its query") {
+  test("SPARK-62670: TYPE EVOLUTION view takes the CHAR/VARCHAR type of its query") {
     withSQLConf(defaultCharVarcharConfs: _*) {
       Seq(
         "CHAR(5)" -> "CHAR(10)",
@@ -1727,7 +1727,7 @@ abstract class SQLViewSuite extends QueryTest {
         "VARCHAR(3)" -> "VARCHAR(10)",
         "CHAR(5)" -> "STRING",
         "STRING" -> "CHAR(5)").foreach { case (oldType, newType) =>
-        withTable("t") {
+        withTable("t", "t2") {
           withView("v") {
             sql(s"CREATE TABLE t (c $oldType) USING parquet")
             sql("CREATE VIEW v WITH SCHEMA TYPE EVOLUTION AS SELECT c FROM t")
@@ -1738,13 +1738,17 @@ abstract class SQLViewSuite extends QueryTest {
             assert(CharVarcharUtils.getRawType(spark.table("v").schema("c").metadata) == tableType,
               s"$oldType -> $newType")
             checkAnswer(sql("SELECT c FROM v WHERE c = 'ab'"), spark.table("t"))
+            sql("CREATE TABLE t2 USING parquet AS SELECT c FROM v")
+            assert(CharVarcharUtils.getRawType(spark.table("t2").schema("c").metadata) == tableType,
+              s"CTAS: $oldType -> $newType")
           }
         }
       }
     }
   }
 
-  test("TYPE EVOLUTION view keeps its column comments with the CHAR/VARCHAR type of its query") {
+  test("SPARK-62670: TYPE EVOLUTION view keeps its column comments with the CHAR/VARCHAR " +
+      "type of its query") {
     withSQLConf(defaultCharVarcharConfs: _*) {
       withTable("t") {
         withView("v1", "v2") {
@@ -1766,8 +1770,8 @@ abstract class SQLViewSuite extends QueryTest {
     }
   }
 
-  test("TYPE EVOLUTION view over a CHAR column that becomes STRING, with first-class " +
-      "CHAR/VARCHAR types") {
+  test("SPARK-62670: TYPE EVOLUTION view over a CHAR column that becomes STRING, with " +
+      "first-class CHAR/VARCHAR types") {
     Seq(PRESERVE_CHAR_VARCHAR_TYPE_INFO, CHAR_VARCHAR_STANDARD_SEMANTICS).foreach { firstClass =>
       withSQLConf(defaultCharVarcharConfs.toMap.updated(firstClass.key, "true").toSeq: _*) {
         withTable("t") {
