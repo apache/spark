@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Between, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Attribute, AttributeReference, AttributeSet, Between, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
@@ -56,7 +56,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = leftTime.cast(LongType)
     val right = rightTime.cast(LongType)
-    // A watermark in December 2026, in milliseconds.
+    // A watermark in late November 2026, in milliseconds.
     val watermark = 1796000000000L
 
     val cases = Seq(
@@ -98,11 +98,24 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     // Each half of BETWEEN uses each column once.
     assert(find(Between(left, right, right + 10)) === None)
     assert(find(Between(left + left, right, right + 10)).map(_._2) === Some(leftTime))
-    // No comparison of the two inputs, or no watermark on the other input.
+    // Each column once, only one input, or no watermark on the other input.
     assert(find(left > right + 5) === None)
     assert(find(left + left > 100) === None)
     assert(find(repeatedLeft, AttributeSet(Seq(rightKey, rightTime.withMetadata(
       new MetadataBuilder().build())))) === None)
+    // Written with each column once, these still give no cutoff: they bound leftTime only from
+    // above, have terms of one column with both signs or a negative watermark term, compare
+    // with a column other than the watermark, or have a term that the solver cannot read.
+    assert(find(left + left < right + 10) === None)
+    assert(find(Between(right, left + left - 10, left + 10)) === None)
+    assert(find(left + left - left > right) === None)
+    assert(find(left + left + right > 100) === None)
+    assert(find(left + left > rightKey + 10) === None)
+    assert(find(Abs(left - right) < left + left) === None)
+    // The first comparison that writing each column once makes give a cutoff.
+    val boundedFromBelow = left + left > right + 10
+    assert(find(left + left < right + 100 && boundedFromBelow) ===
+      Some((boundedFromBelow, leftTime)))
   }
 
   test("find casts of event times to types other than TIMESTAMP") {

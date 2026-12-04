@@ -2035,7 +2035,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map(
         "joinType" -> joinType.toString,
         "comparison" -> toSQLExpr(comparison),
-        "column" -> toSQLId(column.name)))
+        "column" -> toSQLId(Seq(column.name))))
   }
 
   def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {

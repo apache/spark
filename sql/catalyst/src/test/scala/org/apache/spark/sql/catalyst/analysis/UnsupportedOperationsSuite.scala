@@ -580,17 +580,87 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
             "column" -> column))
       }
     }
+
+    // SPARK-62622: writing each column once would not give a cutoff either, so the generic error
+    assertNotSupportedInStreamingPlan(
+      s"$joinType join with stream-stream relations and a range condition that repeats a " +
+        "column and bounds it only from above",
+      leftRelation.join(rightRelation, joinType = joinType,
+        condition = Some(attribute + attribute < timeWithWatermark + 10)),
+      OutputMode.Append(),
+      Seq("is not supported without a watermark in the join keys"),
+      condition = "_LEGACY_ERROR_TEMP_3102")
+
+    // SPARK-62622: another comparison bounds the state, so a repeated one is no reason to reject
+    assertSupportedInStreamingPlan(
+      s"$joinType join with stream-stream relations and a range condition that also repeats " +
+        "a column",
+      leftRelation.join(rightRelation, joinType = joinType,
+        condition = Some(attribute > timeWithWatermark + 10 &&
+          attribute + attribute > timeWithWatermark + 10)),
+      OutputMode.Append())
   }
 
-  // SPARK-62622: an inner join whose range condition repeats a column keeps all its state
+  // SPARK-62622: cases of the repeated-column error that the loop above does not cover
   {
     val timeWithWatermark =
       AttributeReference("b", IntegerType)().withMetadata(watermarkMetadata)
-    assertSupportedInStreamingPlan(
-      "Inner join with stream-stream relations and a range condition that repeats a column",
-      streamRelation.join(new TestStreamingRelation(timeWithWatermark), joinType = Inner,
-        condition = Some(attribute + attribute > timeWithWatermark + 10)),
-      OutputMode.Append())
+    val relationWithWatermark = new TestStreamingRelation(timeWithWatermark)
+    def check(join: LogicalPlan): AnalysisException = intercept[AnalysisException] {
+      UnsupportedOperationChecker.checkForStreaming(wrapInStreaming(join), OutputMode.Append())
+    }
+
+    test("streaming plan - FullOuter join watermarked only on its left input, with a range " +
+        "condition that repeats a column: not supported") {
+      checkError(
+        exception = check(relationWithWatermark.join(streamRelation, joinType = FullOuter,
+          condition = Some(attribute + attribute > timeWithWatermark + 10))),
+        condition = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+        sqlState = "0A000",
+        parameters = Map(
+          "joinType" -> "FullOuter",
+          "comparison" -> "\"((a + a) > (b + 10))\"",
+          "column" -> "`a`"))
+    }
+
+    test("streaming plan - LeftOuter join with a range condition that repeats a column and " +
+        "compares it with a column without a watermark: not supported") {
+      val other = AttributeReference("c", IntegerType)()
+      val e = check(streamRelation.join(TestStreamingRelation(Seq(timeWithWatermark, other)),
+        joinType = LeftOuter, condition = Some(attribute + attribute > other + 10)))
+      assert(e.getCondition == "_LEGACY_ERROR_TEMP_3102")
+    }
+
+    test("streaming plan - LeftOuter join with two range conditions that repeat a column: " +
+        "not supported, naming the one that would give a cutoff") {
+      checkError(
+        exception = check(streamRelation.join(relationWithWatermark, joinType = LeftOuter,
+          condition = Some(attribute + attribute < timeWithWatermark + 100 &&
+            attribute + attribute > timeWithWatermark + 10))),
+        condition = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+        sqlState = "0A000",
+        parameters = Map(
+          "joinType" -> "LeftOuter",
+          "comparison" -> "\"((a + a) > (b + 10))\"",
+          "column" -> "`a`"))
+    }
+
+    Seq("event.time" -> "`event.time`", "t`1" -> "`t``1`").foreach { case (name, quoted) =>
+      test(s"streaming plan - LeftOuter join with a range condition that repeats the column " +
+          s"$name: not supported, quoting the column as one part") {
+        val time = AttributeReference(name, IntegerType)()
+        checkError(
+          exception = check(new TestStreamingRelation(time).join(relationWithWatermark,
+            joinType = LeftOuter, condition = Some(time + time > timeWithWatermark + 10))),
+          condition = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+          sqlState = Some("0A000"),
+          parameters = Map(
+            "joinType" -> "LeftOuter",
+            "comparison" -> ".*",
+            "column" -> java.util.regex.Pattern.quote(quoted)),
+          matchPVals = true)
+      }
+    }
   }
 
   // multi-aggregations only supported in Append mode
