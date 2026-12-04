@@ -1055,6 +1055,24 @@
     ],
     "sqlState" : "22003"
   },
+  "CAST_TO_FILE_TYPE" : {
+    "message" : [
+      "Cannot cast <sourceType> to FILE."
+    ],
+    "subClass" : {
+      "DUPLICATE_FIELD" : {
+        "message" : [
+          "Source contains a duplicate FILE field <fieldName>."
+        ]
+      },
+      "NULL_URI" : {
+        "message" : [
+          "The source value is missing the required `uri` field or it is NULL."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
   "CATALOG_NOT_FOUND" : {
     "message" : [
       "The catalog <catalogName> not found. Consider to set the SQL config <config> to a catalog plugin."
@@ -1284,6 +1302,42 @@
       "Attributes are the following: <attributes>."
     ],
     "sqlState" : "22003"
+  },
+  "COLUMN_UPDATE_DUPLICATE_REQUIRED_DATA_ATTRIBUTE" : {
+    "message" : [
+      "Connector <connector> mixes in `SupportsColumnUpdates` but declared duplicate column(s) <duplicateAttributes> in `requiredDataAttributes()`. Each column must be declared at most once."
+    ],
+    "sqlState" : "42000"
+  },
+  "COLUMN_UPDATE_METADATA_REQUIRED_DATA_ATTRIBUTE" : {
+    "message" : [
+      "Connector <connector> mixes in `SupportsColumnUpdates` but declared metadata column(s) <metadataAttributes> in `requiredDataAttributes()`. Declare metadata columns in `requiredMetadataAttributes()` instead."
+    ],
+    "sqlState" : "42000"
+  },
+  "COLUMN_UPDATE_NESTED_REQUIRED_DATA_ATTRIBUTE" : {
+    "message" : [
+      "Connector <connector> mixes in `SupportsColumnUpdates` but declared nested field(s) <nestedAttributes> in `requiredDataAttributes()`. Declare the root struct column instead of a nested field."
+    ],
+    "sqlState" : "42000"
+  },
+  "COLUMN_UPDATE_REQUIRED_DATA_ATTRIBUTES_MISSING_UPDATED_COLUMNS" : {
+    "message" : [
+      "Connector <connector> mixes in `SupportsColumnUpdates` but its `requiredDataAttributes()` does not cover every column being updated. Missing columns: <missingColumns>. Connectors must include every column reported by `RowLevelOperationInfo.updatedColumns()` in `requiredDataAttributes()`."
+    ],
+    "sqlState" : "42000"
+  },
+  "COLUMN_UPDATE_UNDECLARED_WRITE_REQUIREMENT_COLUMNS" : {
+    "message" : [
+      "Connector <connector> mixes in `SupportsColumnUpdates`, but its write requires a distribution or ordering by column(s) <columns> that cannot be resolved against the columns passed to the write. Declare each data column in `requiredDataAttributes()` and each metadata column in `requiredMetadataAttributes()`."
+    ],
+    "sqlState" : "42000"
+  },
+  "COLUMN_UPDATE_UNKNOWN_REQUIRED_DATA_ATTRIBUTE" : {
+    "message" : [
+      "Connector <connector> mixes in `SupportsColumnUpdates` but declared column(s) <unknownAttributes> in `requiredDataAttributes()` that do not match exactly one column of the table."
+    ],
+    "sqlState" : "42703"
   },
   "COMPARATOR_RETURNS_NULL" : {
     "message" : [
@@ -1999,7 +2053,7 @@
       },
       "BLOOM_FILTER_BINARY_OP_WRONG_TYPE" : {
         "message" : [
-          "The Bloom filter binary input to <functionName> should be a constant value, an uncorrelated scalar subquery expression or an expression without subqueries, but it's <actual>."
+          "The Bloom filter binary input to <functionName> should be either a constant value or an uncorrelated scalar subquery expression, but it's <actual>."
         ]
       },
       "BLOOM_FILTER_WRONG_TYPE" : {
@@ -2357,6 +2411,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "DATA_SOURCE_COLUMN_UPDATE_SCHEMA_NOT_IMPLEMENTED" : {
+    "message" : [
+      "<class> does not implement columnUpdateSchema."
+    ],
+    "sqlState" : "0A000"
+  },
   "DATA_SOURCE_CONTINUOUS_SCAN_NOT_SUPPORTED" : {
     "message" : [
       "<description>: Continuous scan is not supported."
@@ -2416,6 +2476,11 @@
       "INVALID_INPUT_ORDINAL" : {
         "message" : [
           "The lookup result cursor returned the input ordinal <ordinal>, but the request had <numParameterRows> parameter rows."
+        ]
+      },
+      "INVALID_RESULT_TYPE" : {
+        "message" : [
+          "`<method>` returned a value of the type <type>, but it must return <expected>."
         ]
       },
       "INVALID_SELECTED_PREDICATE_POSITION" : {
@@ -2545,6 +2610,12 @@
       "Expected schema: <expectedSchema>"
     ],
     "sqlState" : "42K03"
+  },
+  "DATA_SOURCE_WRITE_COLUMN_UPDATE_NOT_IMPLEMENTED" : {
+    "message" : [
+      "<class> does not override `writeColumnUpdate(record)`. A data writer that receives rows in the `LogicalWriteInfo.columnUpdateSchema()` layout must override `writeColumnUpdate(record)`, or `writeColumnUpdate(metadata, record)` if the operation returns metadata columns from `requiredMetadataAttributes()`."
+    ],
+    "sqlState" : "0A000"
   },
   "DATETIME_FIELD_OUT_OF_BOUNDS" : {
     "message" : [
@@ -3119,6 +3190,11 @@
         "message" : [
           "<message>"
         ]
+      },
+      "WRITE" : {
+        "message" : [
+          "Write rows to the table <tableName>."
+        ]
       }
     },
     "sqlState" : "HV000"
@@ -3386,6 +3462,41 @@
       }
     },
     "sqlState" : "23000"
+  },
+  "GRAPH_INVALID_ACCUMULATOR_NAME" : {
+    "message" : [
+      "The accumulator name <accumulatorName> cannot be used."
+    ],
+    "subClass" : {
+      "DUPLICATE" : {
+        "message" : [
+          "Another accumulator has the same name."
+        ]
+      },
+      "RESERVED" : {
+        "message" : [
+          "The name is reserved for internal columns of <operation>. Reserved names: <reservedNames>."
+        ]
+      },
+      "VERTEX_COLUMN" : {
+        "message" : [
+          "The vertices DataFrame has a column with the same name. Rename the accumulator or the vertex column."
+        ]
+      }
+    },
+    "sqlState" : "42711"
+  },
+  "GRAPH_MISSING_PARAMETER" : {
+    "message" : [
+      "<operation> requires <parameter>. Set it with <methods>."
+    ],
+    "sqlState" : "42601"
+  },
+  "GRAPH_NO_MESSAGES" : {
+    "message" : [
+      "<operation> needs at least one message. Set messages with <methods>."
+    ],
+    "sqlState" : "42K0E"
   },
   "GRAPH_NULL_DATAFRAME" : {
     "message" : [
@@ -5210,6 +5321,12 @@
     },
     "sqlState" : "KD002"
   },
+  "INVALID_MEASURE_FUNCTION_USAGE" : {
+    "message" : [
+      "The MEASURE function can only be applied to a measure column of a metric view in an aggregation over the metric view, but found <sqlExpr>."
+    ],
+    "sqlState" : "42K0E"
+  },
   "INVALID_METRIC_VIEW_YAML" : {
     "message" : [
       "Failed to parse metric view YAML: <message>"
@@ -6316,6 +6433,24 @@
     ],
     "sqlState" : "2200N"
   },
+  "JDBC_EXTERNAL_ENGINE_PERMISSION_ERROR" : {
+    "message" : [
+      "JDBC external engine permission error. The error was caused by the query <jdbcQuery>. External engine SQLSTATE: <externalEngineSqlState>. <externalEngineError>."
+    ],
+    "subClass" : {
+      "DURING_OUTPUT_SCHEMA_RESOLUTION" : {
+        "message" : [
+          "The error occurred during output schema resolution."
+        ]
+      },
+      "DURING_QUERY_EXECUTION" : {
+        "message" : [
+          "The error occurred during query execution."
+        ]
+      }
+    },
+    "sqlState" : "42501"
+  },
   "JDBC_EXTERNAL_ENGINE_SYNTAX_ERROR" : {
     "message" : [
       "JDBC external engine syntax error. The error was caused by the query <jdbcQuery>. External engine SQLSTATE: <externalEngineSqlState>. <externalEngineError>."
@@ -6339,6 +6474,12 @@
       "The JDBC object <objectName> cannot be read as a table or view."
     ],
     "sqlState" : "42000"
+  },
+  "JDBC_WRITE_TABLE_OPTION_MISSING" : {
+    "message" : [
+      "Option <option> is required when writing to a JDBC data source."
+    ],
+    "sqlState" : "42616"
   },
   "JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE" : {
     "message" : [
@@ -7239,6 +7380,29 @@
     ],
     "sqlState" : "HY008"
   },
+  "OPTIONAL_REFERENCE_NOT_SUPPORTED" : {
+    "message" : [
+      "The `?` optional-reference operator is not supported in <context>."
+    ],
+    "subClass" : {
+      "IN_DDL" : {
+        "message" : [
+          "Column and parameter defaults, generation expressions, CHECK constraints, table options, and metric view definitions must not contain optional references."
+        ]
+      },
+      "IN_DML" : {
+        "message" : [
+          "Statements that modify existing rows, and conditions that select the rows to replace, must not contain optional references."
+        ]
+      },
+      "IN_PARTITION_SPEC" : {
+        "message" : [
+          "Partition specifications must not contain optional references."
+        ]
+      }
+    },
+    "sqlState" : "0A000"
+  },
   "OPTION_VALUE_EXCEEDS_ONE_CHARACTER" : {
     "message" : [
       "The value of <paramName> cannot be more than one character, but got <actualValue>."
@@ -7379,6 +7543,12 @@
     ],
     "sqlState" : "42000"
   },
+  "PARTITION_LOCATION_URI_NOT_SPECIFIED" : {
+    "message" : [
+      "Partition [<specString>] did not specify locationUri."
+    ],
+    "sqlState" : "42601"
+  },
   "PARTITION_RENAME_NOT_SUPPORTED" : {
     "message" : [
       "Partition renaming is not supported."
@@ -7442,6 +7612,14 @@
   "PIPELINE_GRAPH_NOT_TOPOLOGICALLY_SORTED" : {
     "message" : [
       "There is a cycle between <flowName> and <inputName>."
+    ],
+    "sqlState" : "0A000"
+  },
+  "PIPELINE_NESTED_COMPLEX_TYPE_COMMENT_CHANGE_UNSUPPORTED" : {
+    "message" : [
+      "Changing the comment of a struct field nested under consecutive arrays or maps is not supported.",
+      "The comments on <columnPath> in the pipeline's declared or inferred schema differ from the comments on the table.",
+      "Declare the table's full schema with the comments the table currently has to keep them, or drop the table and full refresh it so that it is re-created with the new comments."
     ],
     "sqlState" : "0A000"
   },
@@ -8808,6 +8986,13 @@
     },
     "sqlState" : "XXKST"
   },
+  "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED" : {
+    "message" : [
+      "Cannot restart the stream-stream join because the state store <storeName> would read the stored timestamp column <storedColumn> as <newColumn>.",
+      "Revert the changes to the join or start the query with a new checkpoint."
+    ],
+    "sqlState" : "XXKST"
+  },
   "STRUCT_ARRAY_LENGTH_MISMATCH" : {
     "message" : [
       "Input row doesn't have expected number of values required by the schema. <expected> fields are required while <actual> values are provided."
@@ -8870,6 +9055,12 @@
       "Retrieving tables or views from more than one database is not supported. Requested: <qualifiedTableNames>."
     ],
     "sqlState" : "0AKD0"
+  },
+  "TABLE_DATABASE_NOT_SPECIFIED" : {
+    "message" : [
+      "Table <identifier> did not specify database."
+    ],
+    "sqlState" : "42601"
   },
   "TABLE_LOCATION_URI_NOT_SPECIFIED" : {
     "message" : [
@@ -9562,6 +9753,11 @@
       "SESSION_EXPERIMENTAL_METHODS" : {
         "message" : [
           "Access to SparkSession Experimental (methods). This is server side developer API"
+        ]
+      },
+      "SESSION_GET_OR_CREATE_DATAFRAME" : {
+        "message" : [
+          "Invoking SparkSession 'getOrCreateDataFrame'."
         ]
       },
       "SESSION_LISTENER_MANAGER" : {
@@ -10710,6 +10906,12 @@
     ],
     "sqlState" : "42K0E"
   },
+  "UNUSED_SQL_PARAMETER_VALUES" : {
+    "message" : [
+      "The statement has <numMarkers> positional parameter marker(s) but <numValues> value(s) were supplied. In a statement with optional references, a `?` that follows an identifier or a non-reserved keyword where the syntax allows a reference is an optional reference, not a parameter marker."
+    ],
+    "sqlState" : "07001"
+  },
   "USER_DEFINED_FUNCTIONS" : {
     "message" : [
       "User defined function is invalid:"
@@ -11128,16 +11330,6 @@
   "_LEGACY_ERROR_TEMP_1071" : {
     "message" : [
       "Some existing schema fields (<nonExistentColumnNames>) are not present in the new schema. We don't support dropping columns yet."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1080" : {
-    "message" : [
-      "Table <identifier> did not specify database."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1082" : {
-    "message" : [
-      "Partition [<specString>] did not specify locationUri."
     ]
   },
   "_LEGACY_ERROR_TEMP_1089" : {
