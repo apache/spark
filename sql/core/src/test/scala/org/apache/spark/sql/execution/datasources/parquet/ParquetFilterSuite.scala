@@ -928,6 +928,74 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62658: don't push down a decimal value that does not fit the physical type") {
+    val scale = 2
+    // Stored as INT32, INT64 and a FIXED_LEN_BYTE_ARRAY of 9 bytes.
+    val schema = StructType(Seq(
+      StructField("cdecimal1", DecimalType(Decimal.MAX_INT_DIGITS, scale)),
+      StructField("cdecimal2", DecimalType(Decimal.MAX_LONG_DIGITS, scale)),
+      StructField("cdecimal3", DecimalType(20, scale))
+    ))
+    val parquetFilters =
+      createParquetFilters(new SparkToParquetSchemaConverter(conf).convert(schema))
+    def decimal(unscaled: BigInt): JBigDecimal = new JBigDecimal(unscaled.bigInteger, scale)
+    def filters(name: String, value: JBigDecimal): Seq[sources.Filter] = Seq(
+      sources.EqualTo(name, value),
+      sources.Not(sources.EqualTo(name, value)),
+      sources.EqualNullSafe(name, value),
+      sources.LessThan(name, value),
+      sources.LessThanOrEqual(name, value),
+      sources.GreaterThan(name, value),
+      sources.GreaterThanOrEqual(name, value),
+      sources.In(name, Array[Any](decimal(0), value)))
+
+    Seq(
+      "cdecimal1" -> 32,
+      "cdecimal2" -> 64,
+      "cdecimal3" -> 72
+    ).foreach { case (name, bits) =>
+      val max = (BigInt(1) << (bits - 1)) - 1
+      val min = -(BigInt(1) << (bits - 1))
+      // The largest and smallest unscaled values of the physical type are pushed down.
+      Seq(max, min).foreach { unscaled =>
+        filters(name, decimal(unscaled)).foreach { filter =>
+          assert(parquetFilters.createFilter(filter).isDefined, s"$filter should be pushed down")
+        }
+      }
+      // A value just out of range, or one that wraps around to 0, is not pushed down.
+      Seq(max + 1, min - 1, BigInt(-50) << bits).foreach { unscaled =>
+        filters(name, decimal(unscaled)).foreach { filter =>
+          assertResult(None, s"$filter should not be pushed down") {
+            parquetFilters.createFilter(filter)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62658: filters on a decimal read as a wider decimal keep the matching rows") {
+    Seq(
+      (Decimal.MAX_INT_DIGITS, Decimal.MAX_LONG_DIGITS, "2147483648"),
+      (Decimal.MAX_LONG_DIGITS, DecimalType.MAX_PRECISION, "184467440737095516.16")
+    ).foreach { case (precision, widerPrecision, bound) =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // Two rows, 0.00 and 10.00. The bounds below wrap around to 0 in the physical type.
+        spark.range(2).selectExpr(s"CAST(id * 10 AS DECIMAL($precision, 2)) AS w")
+          .write.parquet(path)
+        withAllParquetReaders {
+          val df = spark.read.schema(s"w DECIMAL($widerPrecision, 2)").parquet(path)
+          Seq(s"NOT (w = -$bound)", s"w > -$bound", s"w < $bound", s"w IN (-$bound, 0, 10)")
+            .foreach { condition =>
+              withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+                assert(df.where(condition).count() === 2, condition)
+              }
+            }
+        }
+      }
+    }
+  }
+
   test("don't push down sub-microsecond timestamp bounds on a micros column read as nanos") {
     // A micros timestamp column may be read under a nanosecond timestamp type (the read side of
     // widening TIMESTAMP(6) to nanosecond precision). Pushing a sub-microsecond bound through the
