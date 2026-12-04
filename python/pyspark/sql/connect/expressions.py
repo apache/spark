@@ -345,6 +345,14 @@ class LiteralExpression(Expression):
         elif isinstance(value, (str, np.str_)):
             return StringType()
         elif isinstance(value, decimal.Decimal):
+            # Use the value's own precision and scale, as a JVM BigDecimal literal does.
+            # DecimalType() would default to precision 10 and widen the literal's type.
+            _, digits, exponent = value.as_tuple()
+            if isinstance(exponent, int):
+                scale = max(-exponent, 0)
+                precision = max(len(digits) + max(exponent, 0), scale)
+                if precision <= 38:
+                    return DecimalType(precision, scale)
             return DecimalType()
         elif isinstance(value, datetime.datetime):
             return TimestampNTZType() if is_timestamp_ntz_preferred() else TimestampType()
@@ -366,7 +374,13 @@ class LiteralExpression(Expression):
                     errorClass="CANNOT_INFER_ARRAY_ELEMENT_TYPE",
                     messageParameters={},
                 )
-            return ArrayType(LiteralExpression._infer_type(value[0]), True)
+            element_type = LiteralExpression._infer_type(value[0])
+            # The whole list becomes one array literal typed by its first element, so a
+            # decimal's own precision and scale could be too narrow for later elements.
+            # Keep the default DecimalType() for decimal elements.
+            if isinstance(element_type, DecimalType):
+                element_type = DecimalType()
+            return ArrayType(element_type, True)
 
         raise PySparkTypeError(
             errorClass="UNSUPPORTED_DATA_TYPE",
