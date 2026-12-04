@@ -8887,6 +8887,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH =
+    buildConf("spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch")
+      .internal()
+      .doc("When true, the KLL sketch quantile getters fail on an empty sketch and their " +
+        "result nullability follows their arguments, as in Spark 4.4 and earlier. When false, " +
+        "they return NULL for a valid empty sketch with valid ranks and are always nullable.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_CREATE_HIVE_TABLE_BY_DEFAULT =
     buildConf("spark.sql.legacy.createHiveTableByDefault")
       .internal()
@@ -11741,6 +11752,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def legacyNegativeIndexInArrayInsert: Boolean = {
     getConf(SQLConf.LEGACY_NEGATIVE_INDEX_IN_ARRAY_INSERT)
   }
+
+  def legacyKllSketchGetQuantileFailOnEmptySketch: Boolean =
+    getConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH)
 
   def legacyRaiseErrorWithoutErrorClass: Boolean =
     getConf(SQLConf.LEGACY_RAISE_ERROR_WITHOUT_ERROR_CLASS)
