@@ -1,0 +1,128 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.catalyst.analysis
+
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, EqualTo, Expression,
+  In, InSubquery, LessThan, ListQuery, Literal, ScalarSubquery}
+import org.apache.spark.sql.catalyst.plans.PlanTest
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Filter,
+  LocalRelation, LogicalPlan, OneRowRelation, Project, SubqueryAlias, WithCTE}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{
+  createStringRPad,
+  CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+}
+import org.apache.spark.sql.types.{MetadataBuilder, StringType}
+
+class ApplyCharTypePaddingHelperSuite extends PlanTest {
+
+  private val c = AttributeReference("c", StringType,
+    metadata = new MetadataBuilder()
+      .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(5)").build())()
+  private val s = AttributeReference("s", StringType)()
+  private val relation = LocalRelation(c, s)
+
+  private def pad(plan: LogicalPlan, padCharCol: Boolean = false): LogicalPlan =
+    ApplyCharTypePaddingHelper.paddingForStringComparison(plan, padCharCol)
+
+  private def where(condition: Expression): LogicalPlan = Filter(condition, relation)
+
+  private def rpad(e: Expression, len: Int): Expression = createStringRPad(e, Literal(len))
+
+  private def constantQuery(value: String): LogicalPlan =
+    Project(Seq(Alias(Literal(value), "v")()), OneRowRelation())
+
+  private def assertUnchanged(plan: LogicalPlan): Unit = assert(pad(plan) === plan)
+
+  test("scalar subquery that returns a constant string is padded like the literal") {
+    val sub = ScalarSubquery(constantQuery("US"))
+    assert(pad(where(EqualTo(c, sub))) === where(EqualTo(c, rpad(sub, 5))))
+    assert(pad(where(EqualTo(sub, c))) === where(EqualTo(rpad(sub, 5), c)))
+    assert(pad(where(LessThan(c, sub))) === where(LessThan(c, rpad(sub, 5))))
+    assert(pad(where(EqualTo(c, Literal("US")))) === where(EqualTo(c, rpad(Literal("US"), 5))))
+    // The char type column is padded too when the predicate pads it.
+    assert(pad(where(EqualTo(c, sub)), padCharCol = true) ===
+      where(EqualTo(rpad(c, 5), rpad(sub, 5))))
+    // A longer constant pads the column instead.
+    val longSub = ScalarSubquery(constantQuery("US    "))
+    assert(pad(where(EqualTo(c, longSub))) === where(EqualTo(rpad(c, 6), longSub)))
+  }
+
+  test("constant read through one-row projections, subquery aliases and CTEs") {
+    // SELECT 'US' FROM (SELECT 1) s
+    val wrapped = ScalarSubquery(Project(Seq(Alias(Literal("US"), "v")()),
+      SubqueryAlias("s", Project(Seq(Alias(Literal(1), "one")()), OneRowRelation()))))
+    assert(pad(where(EqualTo(c, wrapped))) === where(EqualTo(c, rpad(wrapped, 5))))
+
+    // SELECT v FROM (SELECT 'US' AS v, 1 AS x) s
+    val v = Alias(Literal("US"), "v")()
+    val inner = SubqueryAlias("s",
+      Project(Seq(v, Alias(Literal(1), "x")()), OneRowRelation()))
+    val throughColumn = ScalarSubquery(Project(Seq(v.toAttribute), inner))
+    assert(pad(where(EqualTo(c, throughColumn))) === where(EqualTo(c, rpad(throughColumn, 5))))
+
+    // WITH k AS (SELECT 'US' AS v) ... (SELECT v FROM k)
+    val cteDef = CTERelationDef(constantQuery("US"))
+    val refOutput = AttributeReference("v", StringType)()
+    val ref = CTERelationRef(cteDef.id, _resolved = true, Seq(refOutput), isStreaming = false)
+    val fromCte = ScalarSubquery(Project(Seq(refOutput), ref))
+    assert(pad(WithCTE(where(EqualTo(c, fromCte)), Seq(cteDef))) ===
+      WithCTE(where(EqualTo(c, rpad(fromCte, 5))), Seq(cteDef)))
+  }
+
+  test("IN list that mixes literals with constant subqueries pads all elements") {
+    val sub = ScalarSubquery(constantQuery("US"))
+    assert(pad(where(In(c, Seq(Literal("DE"), sub)))) ===
+      where(In(c, Seq(rpad(Literal("DE"), 5), rpad(sub, 5)))))
+  }
+
+  test("IN subquery that returns a constant string pads its output") {
+    val query = constantQuery("US")
+    val in = InSubquery(Seq(c), ListQuery(query, numCols = 1))
+    pad(where(in)) match {
+      case Filter(InSubquery(Seq(value), ListQuery(Project(Seq(Alias(padded, "v")), child),
+          _, _, _, _, _)), `relation`) =>
+        assert(value === c)
+        assert(child === query)
+        assert(padded === rpad(query.output.head, 5))
+      case other => fail(s"Unexpected plan:\n$other")
+    }
+
+    // A longer constant pads the value, and leaves the subquery as it is.
+    val longIn = InSubquery(Seq(c), ListQuery(constantQuery("US    "), numCols = 1))
+    assert(pad(where(longIn)) === where(longIn.copy(values = Seq(rpad(c, 6)))))
+  }
+
+  test("subqueries that do not return a constant string are not padded") {
+    // A subquery that returns a column is compared like the column.
+    val column = Project(Seq(s), relation)
+    assertUnchanged(where(EqualTo(c, ScalarSubquery(column))))
+    assertUnchanged(where(In(c, Seq(Literal("DE"), ScalarSubquery(column)))))
+    assertUnchanged(where(InSubquery(Seq(c), ListQuery(column, numCols = 1))))
+    assertUnchanged(where(EqualTo(c, s)))
+    // A constant over a relation that may return any number of rows.
+    assertUnchanged(where(EqualTo(c,
+      ScalarSubquery(Project(Seq(Alias(Literal("US"), "v")()), relation)))))
+    // A correlated subquery.
+    assertUnchanged(where(EqualTo(c, ScalarSubquery(constantQuery("US"), outerAttrs = Seq(s)))))
+    // A NULL constant never matches.
+    assertUnchanged(where(EqualTo(c,
+      ScalarSubquery(Project(Seq(Alias(Literal(null, StringType), "v")()), OneRowRelation())))))
+    // A string column that is not a char type column.
+    assertUnchanged(where(EqualTo(s, ScalarSubquery(constantQuery("US")))))
+  }
+}
