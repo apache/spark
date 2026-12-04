@@ -3572,9 +3572,9 @@ class KeyGroupedPartitioningSuite
     val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
 
     // A one-side shuffle builds its partition expression over the other side's join key. That is
-    // `b + c` here, or `bucket(4, b + c)` over a bucketed side. No single cluster key stands for
-    // either, so a spec over one pairs with nothing and is no layout to shuffle onto. AQE
-    // validates the first plan. The second join of the second query asks what to shuffle onto.
+    // `b + c` here, or `bucket(4, b + c)` over a bucketed side. The identity form (`b + c`) pairs
+    // as it stands; the transform form does not, so it is no layout to shuffle onto. The second
+    // join of the second query asks what to shuffle onto.
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
@@ -3582,11 +3582,161 @@ class KeyGroupedPartitioningSuite
         sql("""SELECT i.id, p.b, p.c FROM testcat.ns.ident i
               |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c""".stripMargin),
         expected)
-      checkAnswer(
-        sql("""SELECT b4.id, q.b, q.c FROM testcat.ns.bucket4 b4
-              |JOIN testcat.ns.plain2 p ON b4.id = p.b + p.c
-              |JOIN testcat.ns.plain2 q ON p.b = q.b AND p.c = q.c""".stripMargin),
-        expected)
+      val second = sql("""SELECT b4.id, q.b, q.c FROM testcat.ns.bucket4 b4
+                         |JOIN testcat.ns.plain2 p ON b4.id = p.b + p.c
+                         |JOIN testcat.ns.plain2 q ON p.b = q.b AND p.c = q.c""".stripMargin)
+      checkAnswer(second, expected)
+      // `bucket(4, b + c)` is not paired as it stands, so the second join cannot reuse the first
+      // join's layout: the first join shuffles one side onto the bucket template, and the second
+      // join shuffles both sides onto `b` and `c`.
+      assert(collectAllShuffles(second.queryExecution.executedPlan).size === 3,
+        s"the transform template is not paired:\n${second.queryExecution.executedPlan}")
+    }
+  }
+
+  test("SPARK-62561: a partitioned side covering one of two join keys still pairs") {
+    // The keyed side is partitioned by `k2` only, while the join also names `k1`, so the V2
+    // co-partition key requirement is turned off to plan the one-side shuffle. The shuffled
+    // side's expression at that position is its own join key (`b + c`, the identity form).
+    createTable("identK",
+      Array(Column.create("k1", LongType), Column.create("k2", LongType)),
+      Array(identity("k2")))
+    sql("INSERT INTO testcat.ns.identK VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    createTable("plainK", Array(Column.create("k1", LongType), Column.create("b", LongType),
+      Column.create("c", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plainK VALUES (1, 0, 1), (2, 0, 2), (2, 1, 1), (3, 1, 2)")
+    val expected = Seq(Row(1L, 1L, 0L, 1L), Row(2L, 2L, 0L, 2L),
+      Row(2L, 2L, 1L, 1L), Row(3L, 3L, 1L, 2L))
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      val df = sql("""SELECT i.k1, i.k2, p.b, p.c FROM testcat.ns.identK i
+                     |JOIN testcat.ns.plainK p ON i.k1 = p.k1 AND i.k2 = p.b + p.c""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62561: a multi-key layout pairs an identity and a transform position") {
+    // The shuffled side is laid out on the keyed side's partitioning: `identity(id)` becomes the
+    // shuffled side's own join key (`b + c`, the identity form), and `bucket(4, d)` is rebuilt over
+    // its `d`. Both positions have to pair, one through the identity clause and one through the
+    // same transform function.
+    createTable("identMulti", Array(Column.create("id", LongType), Column.create("d", LongType)),
+      Array(identity("id"), bucket(4, "d")))
+    sql("INSERT INTO testcat.ns.identMulti VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    createTable("plain3", Array(Column.create("b", LongType), Column.create("c", LongType),
+      Column.create("d", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plain3 VALUES (0, 1, 1), (0, 2, 2), (1, 1, 2), (1, 2, 3)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L), Row(2L, 0L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L), Row(3L, 1L, 2L, 3L))
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      val df = sql("""SELECT i.id, p.b, p.c, p.d FROM testcat.ns.identMulti i
+                     |JOIN testcat.ns.plain3 p ON i.id = p.b + p.c AND i.d = p.d""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62561: a one-side shuffle's identity layout is not shuffled again on a re-plan") {
+    // A one-side shuffle builds its partition expression over the shuffled side's own join key,
+    // which can be over several columns, so `keyPositions` maps that layout to nothing. A re-plan
+    // has to pair it as it stands: `forceOptimizeSkewedJoin` re-runs `EnsureRequirements` on a
+    // plan whose pair fails validation, which is what nests a second shuffle over the first. A
+    // bucketed template (`bucket(4, b + c)`) is untouched: it neither pairs nor can be reused.
+    createIdentityIdTable()
+    createPlain2Table()
+    val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
+    // The keyed side may be either input.
+    val queries = Seq(
+      "keyed side first" ->
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c""",
+      "keyed side second" ->
+        """SELECT i.id, p.b, p.c FROM testcat.ns.plain2 p
+          |JOIN testcat.ns.ident i ON i.id = p.b + p.c""")
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      queries.foreach { case (clue, query) =>
+        withClue(s"$clue: ") {
+          val df = sql(query.stripMargin)
+          checkAnswer(df, expected)
+          assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+            s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+          assert(satisfiesRequirements(df.queryExecution.executedPlan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62561: a later join pairs a join output's own-key member") {
+    // The first join shuffles `plain2` onto the identity layout of `ident`, placed by `b + c`,
+    // which is that side's own join key for the second join. The second join has to pair with the
+    // output as it stands instead of shuffling each side onto a hash layout. A RIGHT JOIN keeps
+    // the shuffled side, so the output may hold keys outside the declared ones, and a broadcast
+    // join reports the keyed side's layout over the build side's join key.
+    createIdentityIdTable()
+    createPlain2Table()
+    val rows = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
+    val queries = Seq(
+      ("inner",
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.ident j ON p.b + p.c = j.id""".stripMargin,
+        rows, 1),
+      ("right join keeps the shuffled side",
+        """SELECT i.id, p.b, p.c FROM testcat.ns.ident i
+          |RIGHT JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.ident j ON p.b + p.c = j.id""".stripMargin,
+        rows, 1),
+      ("broadcast join streams the keyed side",
+        """SELECT l.b, l.c FROM
+          |  (SELECT /*+ BROADCAST(p) */ p.b, p.c FROM testcat.ns.ident i
+          |   JOIN testcat.ns.plain2 p ON i.id = p.b + p.c) l
+          |JOIN testcat.ns.ident j ON l.b + l.c = j.id""".stripMargin,
+        Seq(Row(0L, 1L), Row(0L, 2L), Row(1L, 1L), Row(1L, 2L)), 0))
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      queries.foreach { case (clue, query, expected, shuffles) =>
+        withClue(s"$clue: ") {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          assert(collectAllShuffles(df.queryExecution.executedPlan).size === shuffles,
+            s"the second join must pair the output as it stands:\n" +
+              s"${df.queryExecution.executedPlan}")
+          assert(satisfiesRequirements(df.queryExecution.executedPlan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62561: a one-side shuffle's struct-field layout is not shuffled again") {
+    // `s.a` has one reference, `s`, which is not a cluster key, so only the identity form places
+    // the layout. A re-plan has to pair it as it stands instead of shuffling it again.
+    createIdentityIdTable()
+    createStructTable()
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_FORCE_OPTIMIZE_SKEWED_JOIN.key -> "true") {
+      val df = sql(
+        "SELECT i.id, ps.s FROM testcat.ns.ident i JOIN testcat.ns.ps ps ON i.id = ps.s.a")
+      checkAnswer(df, (0 until 8).map(i => Row(i.toLong, Row(i.toLong, (7 - i).toLong))))
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the one-side shuffle must not be repeated:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
     }
   }
 
