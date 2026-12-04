@@ -51,7 +51,7 @@ import org.apache.spark.sql.connector.catalog.TruncatableTable
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.distributions.Distribution
 import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
-import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, FormattedMode, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, ExtendedMode, FormattedMode, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar._
 import org.apache.spark.sql.execution.command.CommandUtils
@@ -1901,45 +1901,56 @@ class CachedTableSuite extends SharedSparkSession
     // string of the last one would repeat the first cached plan exponentially often. The
     // repartition makes every cached plan adaptive, so that each one prints both its final and
     // its initial plan, which both read the previous cache.
-    val numCaches = 5
-    var df = spark.range(10).toDF("id").repartition(2).cache()
-    df.count()
-    (2 to numCaches).foreach { _ =>
-      df = df.union(df.select($"id" + 1)).repartition(2).cache()
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.CAN_CHANGE_CACHED_PLAN_OUTPUT_PARTITIONING.key -> "true") {
+      val numCaches = 5
+      var df = spark.range(10).toDF("id").repartition(2).cache()
       df.count()
-    }
+      (2 to numCaches).foreach { _ =>
+        df = df.union(df.select($"id" + 1)).repartition(2).cache()
+        df.count()
+      }
 
-    val lines = df.queryExecution.executedPlan.treeString.split("\n").toSeq
-    assert(lines.exists(_.contains("== Initial Plan ==")))
-    val numCachedPlanReads = lines.count(_.contains("InMemoryRelation"))
-    val repeatedLine = """.*?[+:]- (.*) \(already shown above at line (\d+)\)""".r
-    val repeatedReads = lines.zipWithIndex.collect {
-      case (repeatedLine(firstLine, lineNumber), i) => (i, firstLine, lineNumber.toInt)
-    }
-    assert(repeatedReads.nonEmpty)
-    // A cached plan that is not shown in full is replaced by one line under its relation.
-    repeatedReads.foreach { case (i, _, _) =>
-      assert(lines(i - 1).contains("InMemoryRelation"), lines(i))
-    }
-    assert(numCachedPlanReads - repeatedReads.size === numCaches)
-    // That line refers to the line where the cached plan is shown in full.
-    repeatedReads.foreach { case (i, firstLine, lineNumber) =>
-      assert(lineNumber < i && lines(lineNumber).endsWith(s"- $firstLine"), lines(i))
-      assert(lines(lineNumber - 1).contains("InMemoryRelation"), lines(i))
-    }
-    // Every adaptive cached plan starts with the same line, which the line number tells apart.
-    val adaptiveReads = repeatedReads.filter(_._2.startsWith("AdaptiveSparkPlan"))
-    assert(adaptiveReads.map(_._3).distinct.size === numCaches - 1)
+      // Returns each line repeating a cached plan, with the line it repeats and the index of
+      // the line where that cached plan is shown in full, after checking that it is one.
+      val repeatedLine = """.*?[+:]- (.*) \(already shown (\d+) lines? above\)""".r
+      def checkRepeatedReads(lines: Seq[String]): Seq[(Int, String, Int)] = {
+        val repeatedReads = lines.zipWithIndex.collect {
+          case (repeatedLine(firstLine, linesAbove), i) => (i, firstLine, i - linesAbove.toInt)
+        }
+        repeatedReads.foreach { case (i, firstLine, shownAt) =>
+          // A cached plan that is not shown in full is replaced by one line under its relation.
+          assert(lines(i - 1).contains("InMemoryRelation"), lines(i))
+          assert(shownAt > 0 && lines(shownAt).endsWith(s"- $firstLine"), lines(i))
+          assert(lines(shownAt - 1).contains("InMemoryRelation"), lines(i))
+        }
+        repeatedReads
+      }
 
-    val formatted = df.queryExecution.explainString(FormattedMode).split("\n").toSeq
-    val formattedRepeatedLine = """.* \((\d+)\) \(already shown above\)""".r
-    val formattedRepeatedReads = formatted.collect {
-      case formattedRepeatedLine(operatorId) => operatorId
-    }
-    assert(formattedRepeatedReads.size === repeatedReads.size)
-    // The operator id in that line refers to an operator in the details section.
-    formattedRepeatedReads.foreach { operatorId =>
-      assert(formatted.exists(_.startsWith(s"($operatorId) ")), operatorId)
+      val lines = df.queryExecution.executedPlan.treeString.split("\n").toSeq
+      assert(lines.exists(_.contains("== Initial Plan ==")))
+      val repeatedReads = checkRepeatedReads(lines)
+      assert(repeatedReads.nonEmpty)
+      assert(lines.count(_.contains("InMemoryRelation")) - repeatedReads.size === numCaches)
+      // Every adaptive cached plan starts with the same line, which the count tells apart.
+      val adaptiveReads = repeatedReads.filter(_._2.startsWith("AdaptiveSparkPlan"))
+      assert(adaptiveReads.map(_._3).distinct.size === numCaches - 1)
+
+      // The count stays correct after the headers and the other plans of an explain.
+      val extended = df.queryExecution.explainString(ExtendedMode).split("\n").toSeq
+      assert(checkRepeatedReads(extended).size >= repeatedReads.size)
+
+      val formatted = df.queryExecution.explainString(FormattedMode).split("\n").toSeq
+      val formattedRepeatedLine = """.* \((\d+)\) \(already shown above\)""".r
+      val formattedRepeatedReads = formatted.collect {
+        case formattedRepeatedLine(operatorId) => operatorId
+      }
+      assert(formattedRepeatedReads.size === repeatedReads.size)
+      // The operator id in that line refers to an operator in the details section.
+      formattedRepeatedReads.foreach { operatorId =>
+        assert(formatted.exists(_.startsWith(s"($operatorId) ")), operatorId)
+      }
     }
   }
 
