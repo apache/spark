@@ -709,7 +709,7 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
         "Not measuring processing time for listener")))
   }
 
-  test("SPARK-XXXXX: postToAll keeps posting to other listeners if logging a listener " +
+  test("SPARK-62664: postToAll keeps posting to other listeners if logging a listener " +
     "failure fails") {
     val bus = new SparkListenerBus {}
     val badListener = new BadListener
@@ -729,7 +729,7 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
 
   Seq(true, false).foreach { throwInterruptedException =>
     val suffix = if (throwInterruptedException) "throw interrupt" else "set Thread interrupted"
-    test("SPARK-XXXXX: postToAll removes an interrupting listener even if logging the " +
+    test("SPARK-62664: postToAll removes an interrupting listener even if logging the " +
       s"interrupt fails: $suffix") {
       val bus = new SparkListenerBus {}
       val interruptingListener = new InterruptingListener(throwInterruptedException)
@@ -748,7 +748,7 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     }
   }
 
-  test("SPARK-XXXXX: a failure to log a listener failure does not stop the SparkContext") {
+  test("SPARK-62664: a failure to log a listener failure does not stop the SparkContext") {
     val sc = Mockito.mock(classOf[SparkContext])
     val bus = new LiveListenerBus(new SparkConf(false))
     val counter = new BasicJobCounter
