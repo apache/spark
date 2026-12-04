@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.trees.TreePattern.{ANALYSIS_AWARE_EXPRESSION, TreePattern}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, IdentityColumn, V2ExpressionBuilder}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.validateDefaultValueExpr
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{existenceDefaultSQL, validateDefaultValueExpr}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumnsUtils.{CURRENT_DEFAULT_COLUMN_METADATA_KEY, EXISTS_DEFAULT_COLUMN_METADATA_KEY}
 import org.apache.spark.sql.connector.catalog.{Column => V2Column, ColumnDefaultValue, DefaultValue, IdentityColumnSpec}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
@@ -99,7 +99,7 @@ case class ColumnDefinition(
       metadataBuilder.putExpression(
         CURRENT_DEFAULT_COLUMN_METADATA_KEY, default.originalSQL, Some(default.child))
       val existsSQL = default.child match {
-        case l: Literal => l.sql
+        case l: Literal => existenceDefaultSQL(l)
         case _ => default.originalSQL
       }
       metadataBuilder.putString(EXISTS_DEFAULT_COLUMN_METADATA_KEY, existsSQL)
@@ -278,10 +278,13 @@ case class DefaultValueExpression(
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 
-  // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs.
+  // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs. The
+  // V2 expression describes the default rather than a source evaluation, so it keeps its
+  // time-zone-dependent casts and datetime fields (`checkTimeZone = false`).
   def toV2(statement: String, colName: String): ColumnDefaultValue = child match {
     case Literal(value, dataType) =>
-      val currentDefault = analyzedChild.flatMap(new V2ExpressionBuilder(_).build())
+      val currentDefault =
+        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
       val existsDefault = LiteralValue(value, dataType)
       new ColumnDefaultValue(originalSQL, currentDefault.orNull, existsDefault)
     case _ =>
@@ -291,7 +294,8 @@ case class DefaultValueExpression(
   // Convert the default expression to DefaultValue, which is required by DS v2 APIs.
   def toV2CurrentDefault(statement: String, colName: String): DefaultValue = child match {
     case Literal(_, _) =>
-      val currentDefault = analyzedChild.flatMap(new V2ExpressionBuilder(_).build())
+      val currentDefault =
+        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
       new DefaultValue(originalSQL, currentDefault.orNull)
     case _ =>
       throw QueryCompilationErrors.defaultValueNotConstantError(statement, colName, originalSQL)
