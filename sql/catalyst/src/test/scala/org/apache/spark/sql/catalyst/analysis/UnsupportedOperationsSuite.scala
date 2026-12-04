@@ -549,14 +549,6 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         condition = Some(attribute > timeWithWatermark + 10)),
       OutputMode.Append())
 
-    // SPARK-62622: also with a column that appears more than once
-    assertSupportedInStreamingPlan(
-      s"$joinType join with stream-stream relations and state value watermark " +
-        "from a repeated column",
-      leftRelation.join(rightRelation, joinType = joinType,
-        condition = Some(attribute + attribute > timeWithWatermark + timeWithWatermark + 10)),
-      OutputMode.Append())
-
     // stream-stream not allowed with insufficient range condition
     assertNotSupportedInStreamingPlan(
       s"$joinType join with stream-stream relations and state value watermark",
@@ -565,6 +557,40 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       OutputMode.Append(),
       Seq("is not supported without a watermark in the join keys, or a watermark on " +
         "the nullable side and an appropriate range condition"))
+
+    // SPARK-62622: a range condition that repeats a column gives no state cutoff
+    Seq(
+      (attribute + attribute > timeWithWatermark + 10, "\"((a + a) > (b + 10))\"", "`a`"),
+      (attribute > timeWithWatermark + timeWithWatermark, "\"(a > (b + b))\"", "`b`")
+    ).foreach { case (comparison, comparisonSql, column) =>
+      test(s"streaming plan - $joinType join with stream-stream relations and the range " +
+          s"condition $comparisonSql: not supported") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            UnsupportedOperationChecker.checkForStreaming(
+              wrapInStreaming(leftRelation.join(rightRelation, joinType = joinType,
+                condition = Some(comparison))),
+              OutputMode.Append())
+          },
+          condition = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+          sqlState = "0A000",
+          parameters = Map(
+            "joinType" -> joinType.toString,
+            "comparison" -> comparisonSql,
+            "column" -> column))
+      }
+    }
+  }
+
+  // SPARK-62622: an inner join whose range condition repeats a column keeps all its state
+  {
+    val timeWithWatermark =
+      AttributeReference("b", IntegerType)().withMetadata(watermarkMetadata)
+    assertSupportedInStreamingPlan(
+      "Inner join with stream-stream relations and a range condition that repeats a column",
+      streamRelation.join(new TestStreamingRelation(timeWithWatermark), joinType = Inner,
+        condition = Some(attribute + attribute > timeWithWatermark + 10)),
+      OutputMode.Append())
   }
 
   // multi-aggregations only supported in Append mode

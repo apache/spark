@@ -1758,56 +1758,30 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
     val WithoutRestart, WithRestart = Value
   }
 
-  test("SPARK-62622: left outer join bounded by a repeated left column") {
+  test("SPARK-62622: outer and semi joins bounded only by a repeated column fail analysis") {
     val leftInput = MemoryStream[(Int, Int)]
     val rightInput = MemoryStream[(Int, Int)]
     val left = leftInput.toDF().toDF("leftKey", "time")
       .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
-      .withWatermark("leftTime", "0 seconds")
+      .withWatermark("leftTime", "10 seconds")
     val right = rightInput.toDF().toDF("rightKey", "time")
       .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-      .withWatermark("rightTime", "0 seconds")
-    val joined = left.join(right, expr("leftKey = rightKey AND " +
-      "CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT)"),
-      "left_outer")
-      .select($"leftKey", $"leftTime".cast("int"), $"rightTime".cast("int"))
-
-    testStream(joined)(
-      MultiAddData(leftInput, (1, 10))(rightInput, (2, 10)),
-      CheckNewAnswer(),
-      // The watermark is now 10 s, so the left cutoff is 10 / 2 - 1 = 4 s. Counting leftTime
-      // once would put it at 10 s and evict the left row at 10 s, which still matches below.
-      MultiAddData(leftInput, (4, 12))(rightInput, (1, 15)),
-      CheckNewAnswer(Row(1, 10, 15)),
-      // At a watermark of 60 s the cutoff is 29 s, so the unmatched left row is emitted.
-      MultiAddData(leftInput, (5, 60))(rightInput, (6, 60)),
-      CheckNewAnswer(Row(4, 12, null)))
-  }
-
-  test("SPARK-62622: left outer join bounded by a repeated right column") {
-    val leftInput = MemoryStream[(Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val left = leftInput.toDF().toDF("leftKey", "time")
-      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
-      .withWatermark("leftTime", "0 seconds")
-    val right = rightInput.toDF().toDF("rightKey", "time")
-      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-      .withWatermark("rightTime", "0 seconds")
-    val joined = left.join(right, expr("leftKey = rightKey AND " +
-      "CAST(leftTime AS BIGINT) > " +
-      "CAST(rightTime AS BIGINT) + CAST(rightTime AS BIGINT) - 20"),
-      "left_outer")
-      .select($"leftKey", $"leftTime".cast("int"), $"rightTime".cast("int"))
-
-    testStream(joined)(
-      MultiAddData(leftInput, (1, 12))(rightInput, (2, 12)),
-      CheckNewAnswer(),
-      // The watermark is now 12 s, so the left cutoff is 2 * 12 - 20 - 1 = 3 s.
-      MultiAddData(leftInput, (4, 13))(rightInput, (1, 15)),
-      CheckNewAnswer(Row(1, 12, 15)),
-      // At a watermark of 40 s the cutoff is 59 s: a later right row needs a left row above 60 s.
-      MultiAddData(leftInput, (5, 40))(rightInput, (6, 40)),
-      CheckNewAnswer(Row(4, 13, null), Row(5, 40, null)))
+      .withWatermark("rightTime", "10 seconds")
+    Seq("left_outer" -> "LeftOuter", "left_semi" -> "LeftSemi").foreach { case (how, joinType) =>
+      val joined = left.join(right, expr("leftKey = rightKey AND " +
+        "CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT)"), how)
+      checkError(
+        exception = intercept[AnalysisException] {
+          joined.writeStream.format("noop").start()
+        },
+        condition = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+        sqlState = "0A000",
+        parameters = Map(
+          "joinType" -> joinType,
+          "comparison" -> ("\"((CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT)) > " +
+            "CAST(rightTime AS BIGINT))\""),
+          "column" -> "`leftTime`"))
+    }
   }
 
   for {
@@ -3010,37 +2984,6 @@ abstract class StreamingFullOuterJoinSuite extends StreamingFullOuterJoinBase
 abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   import testImplicits._
-
-  test("SPARK-62622: left semi join bounded by a repeated left column") {
-    val leftInput = MemoryStream[(Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val left = leftInput.toDF().toDF("leftKey", "time")
-      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
-      .withWatermark("leftTime", "0 seconds")
-    val right = rightInput.toDF().toDF("rightKey", "time")
-      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-      .withWatermark("rightTime", "0 seconds")
-    val joined = left.join(right, expr("leftKey = rightKey AND " +
-      "CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT)"),
-      "left_semi")
-      .select($"leftKey", $"leftTime".cast("int"))
-
-    testStream(joined)(
-      MultiAddData(leftInput, (1, 10))(rightInput, (2, 10)),
-      CheckNewAnswer(),
-      // The watermark is now 10 s, so the left cutoff is 10 / 2 - 1 = 4 s. Counting leftTime
-      // once would put it at 10 s and evict the left row at 10 s, which still matches below.
-      MultiAddData(leftInput, (4, 12))(rightInput, (1, 15)),
-      CheckNewAnswer((1, 10)),
-      // The matched left row leaves the state, and the left row at 12 s and both right rows
-      // stay. The cutoff of 12 / 2 - 1 = 5 s evicts nothing.
-      assertNumStateRows(total = 3, updated = 4),
-      // At a watermark of 60 s the cutoff is 29 s, which evicts the left row at 12 s: the
-      // state holds the two new rows and both earlier right rows.
-      MultiAddData(leftInput, (5, 60))(rightInput, (6, 60)),
-      CheckNewAnswer(),
-      assertNumStateRows(total = 4, updated = 2))
-  }
 
   for (leftWatermark <- Seq(false, true); joinOnTime <- Seq(false, true)) {
     test(s"left semi output watermark follows output event time: " +

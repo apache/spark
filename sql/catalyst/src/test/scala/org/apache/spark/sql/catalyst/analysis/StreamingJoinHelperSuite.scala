@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Between, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
@@ -38,6 +38,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val cases = Seq(
       (left > right + 2 + 2, Some(14000L)),
       (left > right - 2 - 2, Some(6000L)),
+      (left + left > right, None),
+      (left > right + right, None),
       (left > right - right, None))
     cases.foreach { case (condition, expected) =>
       withClue(condition.sql) {
@@ -48,42 +50,24 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     }
   }
 
-  test("SPARK-62622: state watermark extraction solves a repeated column by its coefficient") {
+  test("SPARK-62622: no state cutoff from a comparison that repeats a column") {
     val leftTime = AttributeReference("leftTime", TimestampType)()
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = leftTime.cast(LongType)
     val right = rightTime.cast(LongType)
+    // A watermark in December 2026, in milliseconds.
+    val watermark = 1796000000000L
 
-    // A repeated column gives the bound divided by the number of terms of leftTime, with the
-    // watermark rounded down to a whole second, then one second lower, since each cast to BIGINT
-    // can drop up to a second.
     val cases = Seq(
-      // 2 * leftTime > 10 s: leftTime > 5 s. Counting leftTime once, as before SPARK-60336, gave
-      // 10 s, which evicts leftTime = 10 s although rightTime = 15 s still matches it.
-      (left + left > right, 10000L, Some(4000L)),
-      (right < left + left, 10000L, Some(4000L)),
-      (left + left >= right, 10000L, Some(3999L)),
-      (left + left > right - 2, 10000L, Some(3000L)),
-      // 10 s / 3, rounded down to 3333 ms.
-      (left + left + left > right, 10000L, Some(2333L)),
-      (left > right + right, 10000L, Some(19000L)),
-      (left + left > right + right, 10000L, Some(9000L)),
-      // A watermark of 10.5 s counts as 10 s: CAST(rightTime AS BIGINT) can be 10 for every
-      // rightTime from 10.5 s to 11 s, so the sum of two such terms can be 20.
-      (left + left > right, 10500L, Some(4000L)),
-      (left > right + right, 10500L, Some(19000L)),
-      // A column that appears once keeps the earlier rules.
-      (left > right + 2, 10500L, Some(12500L)),
-      // The terms of leftTime cancel, or bound it from above, or have both signs.
-      (left - left > right, 10000L, None),
-      (-left - left > right, 10000L, None),
-      (left + left - left > right, 10000L, None),
-      // The terms of rightTime have both signs, or fall as rightTime rises.
-      (left > right + right - right, 10000L, None),
-      (left > -right - right, 10000L, None))
-    cases.foreach { case (condition, watermark, expected) =>
-      withClue(s"${condition.sql} at watermark $watermark") {
+      // Solved by the coefficient, these would give cutoffs in 1998, 2083 and 2026.
+      (left + left > right, None),
+      (left > right + right, None),
+      (left + left > right + right + 10, None),
+      // The same bound as the last one, with each column once.
+      (left > right + 5, Some(1796000005000L)))
+    cases.foreach { case (condition, expected) =>
+      withClue(condition.sql) {
         assert(StreamingJoinHelper.getStateValueWatermark(
           AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
           Some(condition), Some(watermark)) === expected)
@@ -91,81 +75,34 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     }
   }
 
-  test("SPARK-62622: a repeated column gets no cutoff where the margins do not cover it") {
-    val delay = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
-    val leftTime = AttributeReference("leftTime", TimestampType)()
-    val leftEventTime = AttributeReference("leftEventTime", TimestampType, metadata = delay)()
-    val leftValue = AttributeReference("leftValue", LongType)()
-    val rightTime = AttributeReference("rightTime", TimestampType, metadata = delay)()
-    val left = leftTime.cast(LongType)
-    val right = rightTime.cast(LongType)
-    def plusOneDay(time: Expression, zone: String): Expression =
-      TimestampAddInterval(time, Literal(MICROS_PER_DAY, DayTimeIntervalType()), Some(zone))
-
-    val cases = Seq(
-      // rightTime on the side of leftTime makes the bound fall as rightTime rises. At 1699999990 s
-      // the cutoff would be 1700000004 s, which evicts a left row at 1699999995 s that a right
-      // row at 1700000020 s still matches.
-      (Seq(leftTime), left + left + right > 5100000000L, 1699999990000L, None),
-      (Seq(leftTime), left + left + right > 100, 10000L, None),
-      // Without rightTime the cutoff does not rise with the watermark.
-      (Seq(leftTime), left + left > 100, 10000L, None),
-      // Floats are 128 s apart near 1700000000 s. At 1700000062 s the cutoff would be
-      // 1700000066 s, which evicts a left row at 1700000065 s that a right row at 1700000063 s
-      // still matches: the casts give 1700000128 and 1700000000.
-      (Seq(leftTime), leftTime.cast(FloatType) + leftTime.cast(FloatType) >
-        rightTime.cast(FloatType) + rightTime.cast(FloatType) + 10, 1700000062000L, None),
-      // A cast to INT can overflow.
-      (Seq(leftTime), leftTime.cast(IntegerType) + leftTime.cast(IntegerType) >
-        rightTime.cast(IntegerType), 10000L, None),
-      // A day added in a time zone with daylight saving time can be 25 hours.
-      (Seq(leftTime), plusOneDay(leftTime, "America/Los_Angeles").cast(LongType) +
-        plusOneDay(leftTime, "America/Los_Angeles").cast(LongType) > right + right,
-        200000000L, None),
-      // The cutoff is applied to the event time of the input, not to leftValue.
-      (Seq(leftEventTime, leftValue), leftValue + leftValue > right + right - 20, 20000L, None),
-      // The margins cover these, so they keep a cutoff.
-      (Seq(leftTime), leftTime.cast(DoubleType) + leftTime.cast(DoubleType) >
-        rightTime.cast(DoubleType) + rightTime.cast(DoubleType) + 10, 1700000062000L,
-        Some(1700000066000L)),
-      (Seq(leftTime), leftTime.cast(DecimalType(20, 3)) + leftTime.cast(DecimalType(20, 3)) >
-        rightTime.cast(DecimalType(20, 3)), 10000L, Some(4000L)),
-      // (2 * 200000 s - 2 * 86400 s) / 2 - 1 s.
-      (Seq(leftTime), plusOneDay(leftTime, "UTC").cast(LongType) +
-        plusOneDay(leftTime, "UTC").cast(LongType) > right + right, 200000000L, Some(113599000L)),
-      // (2 * 20 s - 20 s) / 2 - 1 s.
-      (Seq(leftEventTime, leftValue), leftEventTime.cast(LongType) +
-        leftEventTime.cast(LongType) > right + right - 20, 20000L, Some(9000L)))
-    cases.foreach { case (leftAttributes, condition, watermark, expected) =>
-      withClue(s"${condition.sql} at watermark $watermark") {
-        assert(StreamingJoinHelper.getStateValueWatermark(
-          AttributeSet(leftAttributes), AttributeSet(Seq(rightTime)),
-          Some(condition), Some(watermark)) === expected)
-      }
-    }
-  }
-
-  test("SPARK-62622: a repeated column does not lower the cutoff of another comparison") {
+  test("SPARK-62622: find a comparison that repeats a column") {
+    val leftKey = AttributeReference("leftKey", IntegerType)()
     val leftTime = AttributeReference("leftTime", TimestampType)()
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightKey = AttributeReference("rightKey", IntegerType)()
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = leftTime.cast(LongType)
     val right = rightTime.cast(LongType)
-    val tenSeconds = Literal(10000000L, DayTimeIntervalType())
+    def find(
+        condition: Expression,
+        other: AttributeSet = AttributeSet(Seq(rightKey, rightTime)))
+        : Option[(Expression, Attribute)] =
+      StreamingJoinHelper.findComparisonWithRepeatedColumn(
+        AttributeSet(Seq(leftKey, leftTime)), other, Some(condition))
 
-    val cases = Seq(
-      // The comparison with each column once gives 50 s; the repeated one alone gives 29 s.
-      (leftTime > rightTime - tenSeconds && left + left > right, 60000L, Some(50000L)),
-      (left + left > right && leftTime > rightTime - tenSeconds, 60000L, Some(50000L)),
-      // Without another comparison, the smallest cutoff of the repeated ones counts.
-      (left + left > right && left + left + left > right, 10000L, Some(2333L)))
-    cases.foreach { case (condition, watermark, expected) =>
-      withClue(s"${condition.sql} at watermark $watermark") {
-        assert(StreamingJoinHelper.getStateValueWatermark(
-          AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
-          Some(condition), Some(watermark)) === expected)
-      }
-    }
+    val repeatedLeft = left + left > right
+    val repeatedRight = left > right + right
+    assert(find(leftKey === rightKey && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    assert(find(repeatedRight && leftKey === rightKey) === Some((repeatedRight, rightTime)))
+    assert(find(left > right + 5 && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    // Each half of BETWEEN uses each column once.
+    assert(find(Between(left, right, right + 10)) === None)
+    assert(find(Between(left + left, right, right + 10)).map(_._2) === Some(leftTime))
+    // No comparison of the two inputs, or no watermark on the other input.
+    assert(find(left > right + 5) === None)
+    assert(find(left + left > 100) === None)
+    assert(find(repeatedLeft, AttributeSet(Seq(rightKey, rightTime.withMetadata(
+      new MetadataBuilder().build())))) === None)
   }
 
   test("find casts of event times to types other than TIMESTAMP") {
@@ -404,8 +341,6 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
     // Test invalid comparisons
     assert(watermarkFrom("cast(leftTime AS LONG) > leftOther") === None)      // non-time attributes
-    // Two columns of one input, with the same sign
-    assert(watermarkFrom("CAST(leftTime AS LONG) + leftOther > CAST(rightTime AS LONG)") === None)
     assert(watermarkFrom("leftOther > rightOther") === None)                  // non-time attributes
     assert(watermarkFrom("leftOther > rightOther AND leftTime > rightTime") === Some(10000))
     assert(watermarkFrom("cast(rightTime AS DOUBLE) < rightOther") === None)  // non-time attributes
