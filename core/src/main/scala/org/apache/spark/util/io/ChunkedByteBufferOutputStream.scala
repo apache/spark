@@ -35,6 +35,7 @@ private[spark] class ChunkedByteBufferOutputStream(
   extends OutputStream {
 
   private[this] var toChunkedByteBufferWasCalled = false
+  private[this] var disposed = false
 
   private val chunks = new ArrayBuffer[ByteBuffer]
 
@@ -93,6 +94,7 @@ private[spark] class ChunkedByteBufferOutputStream(
   def toChunkedByteBuffer: ChunkedByteBuffer = {
     require(closed, "cannot call toChunkedByteBuffer() unless close() has been called")
     require(!toChunkedByteBufferWasCalled, "toChunkedByteBuffer() can only be called once")
+    require(!disposed, "cannot call toChunkedByteBuffer() after dispose()")
     toChunkedByteBufferWasCalled = true
     if (lastChunkIndex == -1) {
       new ChunkedByteBuffer(Array.empty[ByteBuffer])
@@ -117,8 +119,23 @@ private[spark] class ChunkedByteBufferOutputStream(
         ret(lastChunkIndex).flip()
         StorageUtils.dispose(chunks(lastChunkIndex))
       }
+      // The returned buffer now owns the chunks, so dispose() must not free them.
+      chunks.clear()
       new ChunkedByteBuffer(ret)
     }
+  }
+
+  /**
+   * Closes this stream and frees the chunks written so far without allocating, for when the data
+   * is discarded instead of passed to `toChunkedByteBuffer`. It is a no-op once
+   * `toChunkedByteBuffer` has returned, since the returned buffer owns the chunks, but it frees
+   * them if `toChunkedByteBuffer` failed.
+   */
+  def dispose(): Unit = {
+    close()
+    disposed = true
+    chunks.foreach(StorageUtils.dispose)
+    chunks.clear()
   }
 
 }
