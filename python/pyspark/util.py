@@ -925,16 +925,27 @@ def _do_server_auth(conn: "io.IOBase", auth_secret: str) -> None:
         )
 
 
+_gc_lock = threading.RLock()
+_gc_scope_count = 0
+_gc_enabled_originally = False
+
+
 @contextlib.contextmanager
 def disable_gc() -> Generator[None, None, None]:
-    gc_enabled_originally = gc.isenabled()
-    if gc_enabled_originally:
-        gc.disable()
+    global _gc_scope_count, _gc_enabled_originally
+    # Cyclic GC is process-wide, so overlapping scopes must share its saved state.
+    with _gc_lock:
+        if _gc_scope_count == 0:
+            _gc_enabled_originally = gc.isenabled()
+            gc.disable()
+        _gc_scope_count += 1
     try:
         yield
     finally:
-        if gc_enabled_originally:
-            gc.enable()
+        with _gc_lock:
+            _gc_scope_count -= 1
+            if _gc_scope_count == 0 and _gc_enabled_originally:
+                gc.enable()
 
 
 _is_remote_only = None
