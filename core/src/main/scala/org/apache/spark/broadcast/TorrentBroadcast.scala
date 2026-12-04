@@ -33,7 +33,7 @@ import org.apache.spark.io.CompressionCodec
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.storage._
 import org.apache.spark.util.{KeyLock, Utils}
-import org.apache.spark.util.io.{ChunkedByteBuffer, ChunkedByteBufferOutputStream}
+import org.apache.spark.util.io.{BroadcastBufferSize, ChunkedByteBuffer, ChunkedByteBufferOutputStream}
 
 /**
  * A BitTorrent-like implementation of [[org.apache.spark.broadcast.Broadcast]].
@@ -117,16 +117,9 @@ private[spark] class TorrentBroadcast[T: ClassTag](obj: T, id: Long, serializedO
     }
   }
 
-  private def calcChecksum(block: ByteBuffer): Int = {
+  private def calcChecksum(block: ChunkedByteBuffer): Int = {
     val adler = new Adler32()
-    if (block.hasArray) {
-      adler.update(block.array, block.arrayOffset + block.position(), block.limit()
-        - block.position())
-    } else {
-      val bytes = new Array[Byte](block.remaining())
-      block.duplicate.get(bytes)
-      adler.update(bytes)
-    }
+    block.getChunks().foreach(chunk => adler.update(chunk))
     adler.getValue.toInt
   }
 
@@ -158,8 +151,13 @@ private[spark] class TorrentBroadcast[T: ClassTag](obj: T, id: Long, serializedO
       }
     }
     try {
-      val blocks =
-        TorrentBroadcast.blockifyObject(value, blockSize, SparkEnv.get.serializer, compressionCodec)
+      val serializer = SparkEnv.get.serializer
+      val blocks = if (serializedOnly) {
+        TorrentBroadcast.serializePieces(value, blockSize, serializer, compressionCodec)
+      } else {
+        TorrentBroadcast.blockifyObject(value, blockSize, serializer, compressionCodec)
+          .map(new ChunkedByteBuffer(_))
+      }
       if (checksumEnabled) {
         checksums = new Array[Int](blocks.length)
       }
@@ -168,8 +166,7 @@ private[spark] class TorrentBroadcast[T: ClassTag](obj: T, id: Long, serializedO
           checksums(i) = calcChecksum(block)
         }
         val pieceId = BroadcastBlockId(id, "piece" + i)
-        val bytes = new ChunkedByteBuffer(block.duplicate())
-        if (!blockManager.putBytes(pieceId, bytes, MEMORY_AND_DISK_SER, tellMaster = true)) {
+        if (!blockManager.putBytes(pieceId, block, MEMORY_AND_DISK_SER, tellMaster = true)) {
           throw SparkException.internalError(s"Failed to store $pieceId of $broadcastId " +
             s"in local BlockManager", category = "BROADCAST")
         }
@@ -206,7 +203,7 @@ private[spark] class TorrentBroadcast[T: ClassTag](obj: T, id: Long, serializedO
           bm.getRemoteBytes(pieceId) match {
             case Some(b) =>
               if (checksumEnabled) {
-                val sum = calcChecksum(b.chunks(0))
+                val sum = calcChecksum(b)
                 if (sum != checksums(pid)) {
                   throw SparkException.internalError(
                     s"corrupt remote block $pieceId of $broadcastId: $sum != ${checksums(pid)}",
@@ -356,12 +353,45 @@ private object TorrentBroadcast extends Logging {
    */
   private val torrentBroadcastLock = new KeyLock[BroadcastBlockId]
 
+  private def serializePieces[T: ClassTag](
+      obj: T,
+      blockSize: Int,
+      serializer: Serializer,
+      compressionCodec: Option[CompressionCodec]): Array[ChunkedByteBuffer] = {
+    require(blockSize > 0, "Broadcast piece size must be positive")
+    val sizes = Array.newBuilder[Int]
+    var remaining = blockSize
+    while (remaining > 0) {
+      val size = BroadcastBufferSize.next(remaining)
+      sizes += size
+      remaining -= size
+    }
+    val layout = sizes.result()
+    if (layout.length == 1) {
+      return blockifyObject(obj, blockSize, serializer, compressionCodec)
+        .map(new ChunkedByteBuffer(_))
+    }
+    val stream = new ChunkedByteBufferOutputStream(layout.head, ByteBuffer.allocate) {
+      override protected def nextChunkSize(index: Int): Int = layout(index % layout.length)
+    }
+    serialize(obj, stream, serializer, compressionCodec)
+      .grouped(layout.length).map(new ChunkedByteBuffer(_)).toArray
+  }
+
   def blockifyObject[T: ClassTag](
       obj: T,
       blockSize: Int,
       serializer: Serializer,
       compressionCodec: Option[CompressionCodec]): Array[ByteBuffer] = {
     val cbbos = new ChunkedByteBufferOutputStream(blockSize, ByteBuffer.allocate)
+    serialize(obj, cbbos, serializer, compressionCodec)
+  }
+
+  private def serialize[T: ClassTag](
+      obj: T,
+      cbbos: ChunkedByteBufferOutputStream,
+      serializer: Serializer,
+      compressionCodec: Option[CompressionCodec]): Array[ByteBuffer] = {
     val out = compressionCodec.map(c => c.compressedOutputStream(cbbos)).getOrElse(cbbos)
     val ser = serializer.newInstance()
     val serOut = ser.serializeStream(out)
