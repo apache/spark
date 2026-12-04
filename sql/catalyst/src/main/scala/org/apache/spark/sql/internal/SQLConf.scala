@@ -4712,18 +4712,19 @@ object SQLConf {
         "join fails in the first micro-batch of each run unless the other input's watermark " +
         "bounds the state of each input whose unmatched rows the join outputs with NULLs or, " +
         "in a left semi join, drops (the left input of a left outer or left semi join, the " +
-        "right input of a right outer join, and both inputs of a full outer join): through " +
-        "the equality that eviction uses, the first one whose key is a watermarked column, " +
-        "when its other-input side is that input's event-time column or the end of its " +
-        "window, optionally shifted forward by a constant, or, only in a join without a " +
-        "watermarked equality key, through a range condition, since eviction otherwise uses " +
-        "only the key. " +
+        "right input of a right outer join, and both inputs of a full outer join). With a " +
+        "watermarked equality key, eviction uses only the equality whose left key is the first " +
+        "watermarked left key, or else whose right key is the first watermarked right key. Its " +
+        "other-input side must be that input's event-time column or the end of its window, " +
+        "optionally shifted forward by a constant, or another condition must bound its " +
+        "own-input side from below by such a column. Without a watermarked equality key, a " +
+        "range condition must bound the input by the other input's watermark. " +
         "Otherwise, later rows of the other input can match rows that were already evicted, " +
-        "or, in a full outer join without a watermarked equality key, the join never evicts " +
-        "that input, so its unmatched rows are never output. When true, as in earlier " +
-        "versions, such a query runs, and the check only logs a warning. A streaming query " +
-        "keeps the value recorded in its checkpoint: a new checkpoint records false, and a " +
-        "checkpoint written by an earlier version restores true.")
+        "or the join never evicts that input, so its unmatched rows are never output. When " +
+        "true, as in earlier versions, such a query runs, and the check only logs a warning. " +
+        "A streaming query keeps the value recorded in its checkpoint: a new checkpoint " +
+        "records the session's value, false by default, and a checkpoint written by an " +
+        "earlier version restores true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

@@ -23,6 +23,9 @@ import java.nio.file.Files
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -60,8 +63,8 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       expectRejection(leftStateUnbounded))
   }
 
-  // The first micro-batch of a run always has data, but an input without data in it is an empty
-  // relation in that micro-batch's plan, which the check does not depend on.
+  // An input without data in the first micro-batch of a run is an empty relation in that
+  // micro-batch's plan, which the check does not depend on.
   Seq(("left_outer", "right"), ("full_outer", "left"), ("full_outer", "right")).foreach {
     case (joinType, inputWithData) =>
       test(s"$joinType join on event time without a right watermark is rejected when only the " +
@@ -90,8 +93,8 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
 
   private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key
 
-  // As a query restarted from a checkpoint of an earlier version, which only warns, runs it. If
-  // eviction stops losing this match, this test fails, and the check may be relaxed.
+  // The test runs it as a query restarted from a checkpoint of an earlier version, which only
+  // warns. If eviction stops losing this match, this test fails, and the check may be relaxed.
   test("left outer join on event time without a right watermark loses a match when only " +
       "warned") {
     val (leftInput, rightInput, joined) = joinWithoutRightWatermark()
@@ -491,5 +494,95 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     testStream(joined)(
       AddData(leftInput, (1, 5, 0)),
       expectRejection(leftStateUnbounded, "by the equality"))
+  }
+
+  // Eviction removes left rows by lt, the watermarked key, and a later right row passes late-row
+  // filtering only with rt above the watermark, so lt >= rt keeps it from matching them.
+  test("a range condition that bounds the watermarked key from below by the right event time " +
+      "bounds the left state") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val joined = left.join(right, expr("lk = rk AND lt = ra AND lt >= rt"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"ra".cast("long"))
+    testStream(joined)(
+      AddData(leftInput, (1, 5, 0)),
+      AddData(rightInput, (1, 3, 5)),
+      CheckNewAnswer((1, 5L, 5L)))
+  }
+
+  test("the watermark direction check does not run with the unsupported operation check off") {
+    val (leftInput, _, joined) = joinWithoutRightWatermark()
+    val logAppender = new LogAppender("no watermark direction warning")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      withSQLConf(SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false") {
+        testStream(joined)(
+          AddData(leftInput, (1, 5)),
+          CheckNewAnswer())
+      }
+    }
+    assert(!hasDirectionWarning(logAppender))
+  }
+
+  test("the end of a tumbling window with a start time that the right input adds beside its " +
+      "event time bounds the left state") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val windowed = right.withColumn("rw", window($"rt", "10 seconds", "10 seconds", "5 seconds"))
+    val joined = left.join(windowed, expr("lk = rk AND lt = rw.end"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rw.end".cast("long"))
+    // The window of the right row at 5 seconds is [5, 15).
+    testStream(joined)(
+      AddData(leftInput, (1, 15, 0)),
+      AddData(rightInput, (1, 5, 0)),
+      CheckNewAnswer((1, 15L, 15L)))
+  }
+
+  // The check optimizes the query's streaming plan with its static subtrees as placeholders.
+  test("a stream-stream join whose right input joins a static DataFrame is checked") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val static = Seq((1, "a")).toDF("rk", "name")
+    val joined = left.join(right.join(static, "rk"), expr("lk = rk AND lt = rt"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rt".cast("long"), $"name")
+    testStream(joined)(
+      AddData(leftInput, (1, 5, 0)),
+      AddData(rightInput, (1, 5, 0)),
+      CheckNewAnswer((1, 5L, 5L, "a")))
+  }
+
+  // Fails the optimization of a plan that reads a stream without its offsets: the query's
+  // streaming plan, unlike the plans of its micro-batches.
+  private object FailOnStreamWithoutOffsets extends Rule[LogicalPlan] {
+    override def apply(plan: LogicalPlan): LogicalPlan = {
+      if (plan.exists {
+        case relation: StreamingDataSourceV2ScanRelation => relation.startOffset.isEmpty
+        case _ => false
+      }) {
+        throw new IllegalStateException("injected optimizer error")
+      }
+      plan
+    }
+  }
+
+  test("the check reads the plan of the first micro-batch when the optimization of the " +
+      "streaming plan fails") {
+    spark.experimental.extraOptimizations = Seq(FailOnStreamWithoutOffsets)
+    try {
+      val logAppender = new LogAppender("streaming plan optimization failure")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        val (leftInput, rightInput, left, right) = watermarkedInputs()
+        testStream(left.join(right, expr("lk = rk AND lt = rt"), "left_outer")
+            .select($"lk", $"lt".cast("long"), $"rt".cast("long")))(
+          AddData(leftInput, (1, 5, 0)),
+          AddData(rightInput, (1, 5, 0)),
+          CheckNewAnswer((1, 5L, 5L)))
+      }
+      assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+        "Could not optimize the streaming plan of the query")))
+      // The check still rejects a join that loses matches.
+      val (leftInput, _, joined) = joinWithoutRightWatermark()
+      testStream(joined)(
+        AddData(leftInput, (1, 5)),
+        expectRejection(leftStateUnbounded))
+    } finally {
+      spark.experimental.extraOptimizations = Nil
+    }
   }
 }

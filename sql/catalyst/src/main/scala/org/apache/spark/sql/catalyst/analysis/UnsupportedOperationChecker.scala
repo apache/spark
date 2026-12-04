@@ -744,9 +744,10 @@ object UnsupportedOperationChecker extends Logging {
    * the row. So the other input's watermark must bound this input's state, through the
    * equality key that eviction uses or through a range condition.
    *
-   * Unlike the checks in [[checkForStreaming]], which run when the query starts, this one takes
-   * the optimized plan of the first micro-batch of each run. Its join keys and conditions are the
-   * ones eviction uses, and the session has the confs that the checkpoint records, so a query
+   * Unlike the checks in [[checkForStreaming]], which run when the query starts, this one runs at
+   * the first micro-batch of each run, on the optimized streaming plan, in which every source is
+   * still its relation, so its join keys and conditions are the ones eviction uses whichever
+   * sources have data. The session has the confs that the checkpoint records, so a query
    * restarted from a checkpoint written before this check reads its legacy conf as true and only
    * logs a warning.
    */
@@ -778,9 +779,12 @@ object UnsupportedOperationChecker extends Logging {
   /**
    * Checks one join for [[checkStreamStreamJoinWatermarkDirection]].
    *
-   * With a watermarked equality key, eviction uses only that key, and ignores any range
-   * condition, so only the key can bound the input. Without one, only a range condition on the
-   * other input's watermark can.
+   * With a watermarked equality key, eviction removes a row of the input when its key at the
+   * eviction ordinal is at or below the watermark, and ignores any range condition. So the input
+   * is bounded when the other input's side of that equality rises with the other input's
+   * watermark, or when a condition bounds this input's side of it from below by an expression of
+   * the other input that does. Without such a key, only a range condition on the other input's
+   * watermark can bound the input.
    *
    * TODO: [SPARK-62002] [SPARK-61989] [SPARK-61990] The check still accepts, as earlier versions
    *  did, joins whose eviction can lose matches or never output unmatched rows: an input without
@@ -791,7 +795,8 @@ object UnsupportedOperationChecker extends Logging {
    *  watermarked one, which eviction does not compare.
    * TODO: [SPARK-61989] When eviction picks a key per input, read that per-input ordinal here
    *  under the same conditions, so the check accepts joins such as `la = ra AND lb = rb` with
-   *  watermarks on `la` and `rb`, whose inputs that eviction bounds by `lb` and `ra`.
+   *  watermarks on `la` and `rb`, whose left and right inputs such per-input eviction would
+   *  evict by `lb` and `ra`, which the right and the left watermarks bound.
    */
   private def checkJoinWatermarkDirection(join: Join): Unit = {
     val (leftKeys, rightKeys) = join match {
@@ -803,12 +808,15 @@ object UnsupportedOperationChecker extends Logging {
     def checkInput(
         stateSide: String,
         state: LogicalPlan,
+        stateKeys: Seq[Expression],
         otherSide: String,
         other: LogicalPlan,
         otherKeys: Seq[Expression]): Unit = {
       val bounded = keyOrdinal match {
         case Some(ordinal) =>
-          StreamingJoinHelper.isKeyBoundedByWatermark(otherKeys(ordinal), other)
+          StreamingJoinHelper.isKeyBoundedByWatermark(otherKeys(ordinal), other) ||
+            StreamingJoinHelper.isKeyBoundedFromBelowByWatermark(
+              stateKeys(ordinal), join.condition, other)
         case None => StreamingJoinHelper.getStateValueWatermark(
           state.outputSet, other.outputSet, join.condition, Some(1000000)).isDefined
       }
@@ -834,11 +842,12 @@ object UnsupportedOperationChecker extends Logging {
     }
 
     join.joinType match {
-      case LeftOuter | LeftSemi => checkInput("left", join.left, "right", join.right, rightKeys)
-      case RightOuter => checkInput("right", join.right, "left", join.left, leftKeys)
+      case LeftOuter | LeftSemi =>
+        checkInput("left", join.left, leftKeys, "right", join.right, rightKeys)
+      case RightOuter => checkInput("right", join.right, rightKeys, "left", join.left, leftKeys)
       case FullOuter =>
-        checkInput("left", join.left, "right", join.right, rightKeys)
-        checkInput("right", join.right, "left", join.left, leftKeys)
+        checkInput("left", join.left, leftKeys, "right", join.right, rightKeys)
+        checkInput("right", join.right, rightKeys, "left", join.left, leftKeys)
       case _ =>
     }
   }

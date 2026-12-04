@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EventTimeWatermar
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
 
@@ -189,7 +190,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * The watermark comes from the input's output, not from the key's reference, which keeps the
    * metadata of the plan it was taken from. A column that the join condition names reaches the
    * join, so any watermarked column of the output counts for it: it is the one late-row filtering
-   * compares, or the join fails with MULTIPLE_EVENT_TIME_COLUMNS. A key, or the start of a shift,
+   * compares, or the join fails with MULTIPLE_EVENT_TIME_COLUMNS. With
+   * spark.sql.streaming.statefulOperator.allowMultiple false, late-row filtering compares the
+   * first one without that failure, so only the first one counts. A key, or the start of a shift,
    * can also be a column that the input computes before the join, in a Project or an Aggregate
    * below it. Its base must be the first watermarked column of the output, or a column that it
    * renames. The lookup passes through any other unary node whose child outputs the column, since
@@ -234,7 +237,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         case Some((attribute: Attribute, below)) => definition(attribute, below)
         case _ => None
       }.takeWhile(_.isDefined).flatten.collect { case (b: Attribute, _) => b.exprId }.toSet
-    val watermarked = input.output.filter(_.metadata.contains(delayKey)).map(_.exprId).toSet
+    val watermarkedColumns = input.output.filter(_.metadata.contains(delayKey))
+    val watermarked = (if (SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)) {
+      watermarkedColumns
+    } else {
+      watermarkedColumns.take(1)
+    }).map(_.exprId).toSet
     // The first watermarked column of the output, which late-row filtering compares, and the
     // columns it renames.
     val firstAndRenamed =
@@ -267,7 +275,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         // The field of a watermarked struct that late-row filtering compares, its end.
         case GetStructField(a: AttributeReference, ordinal, _) if isWindowEnd(a, ordinal) =>
           bases.contains(a.exprId) || isSlidingWindowEndBounded(a, ordinal, plan, computed)
-        // A session window's end is `t + gap` in two conversions that cancel out.
+        // A session window's end is `t + gap` in two conversions that cancel out, see
+        // TimeWindowResolution.buildSessionWindowRewrite.
         case KnownNullable(child) => bounded(child)
         case PreciseTimestampConversion(
             PreciseTimestampConversion(child, fromType, LongType), LongType, toType)
@@ -337,6 +346,30 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     }
 
     isBounded(key, input, watermarked, firstAndRenamed)
+  }
+
+  /**
+   * Whether a conjunct of `condition` bounds `key` from below by an expression of the other input
+   * that [[isKeyBoundedByWatermark]] accepts, such as `key >= otherTime`, `key > otherTime +
+   * INTERVAL 1 SECOND`, or the lower end of `key BETWEEN otherTime AND otherTime + INTERVAL 1
+   * HOUR`. A later row of the other input passes late-row filtering only with such an expression
+   * above the watermark, so it matches only state rows whose key is above the watermark too,
+   * which key eviction keeps. Only a timestamp key counts, since eviction compares a struct key by
+   * its end field.
+   */
+  def isKeyBoundedFromBelowByWatermark(
+      key: Expression,
+      condition: Option[Expression],
+      other: LogicalPlan): Boolean = {
+    def isBound(bounded: Expression, bound: Expression): Boolean =
+      bounded.semanticEquals(key) && isKeyBoundedByWatermark(bound, other)
+    key.dataType == TimestampType && condition.toSeq.flatMap(splitConjunctivePredicates).exists {
+      case GreaterThanOrEqual(bounded, bound) => isBound(bounded, bound)
+      case GreaterThan(bounded, bound) => isBound(bounded, bound)
+      case LessThanOrEqual(bound, bounded) => isBound(bounded, bound)
+      case LessThan(bound, bounded) => isBound(bounded, bound)
+      case _ => false
+    }
   }
 
   /**

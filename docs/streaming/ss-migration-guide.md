@@ -96,10 +96,12 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   side for that input is the input's event-time column or the end of its window, optionally
   shifted forward by a constant, for example by moving a backward shift to the other side. For a
   key computed by a function of that column, compute it in a projection of the other input before
-  the join, and define the watermark on the computed column. Only a join without a watermarked
-  equality key can instead bound the state by a range condition between the two inputs'
-  event-time columns: with a watermarked equality key, eviction uses only that key. Queries
-  restarted from checkpoints written by earlier versions keep running and only log a warning.
+  the join, and define the watermark on the computed column. With a watermarked equality key,
+  eviction uses only that key, so a range condition counts only when it bounds this input's side
+  of that equality from below by the other input's event-time column, optionally shifted forward,
+  such as `leftTime >= rightTime`; a join without a watermarked equality key can instead bound the
+  state by any range condition between the two inputs' event-time columns. Queries restarted from
+  checkpoints written by earlier versions keep running and only log a warning.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
