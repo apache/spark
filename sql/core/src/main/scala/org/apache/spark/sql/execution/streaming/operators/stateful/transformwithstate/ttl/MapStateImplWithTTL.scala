@@ -21,7 +21,6 @@ import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.CompositeKeyStateEncoder
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateKeyValueRowSchemaUtils._
-import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor.TWSMetricsUtils
 import org.apache.spark.sql.execution.streaming.state.{PrefixKeyScanStateEncoderSpec, StateStore, StateStoreErrors}
 import org.apache.spark.sql.streaming.{MapState, TTLConfig}
 import org.apache.spark.util.NextIterator
@@ -155,10 +154,13 @@ class MapStateImplWithTTL[K, V](
   override def removeKey(key: K): Unit = {
     StateStoreErrors.requireNonNullStateValue(key, stateName)
     val compositeKey = stateTypesEncoder.encodeCompositeKey(key)
-    store.remove(compositeKey, stateName)
-    // Note that for mapState, the rows are flattened. So we count the number of rows removed
-    // proportional to the number of keys in the map per grouping key.
-    TWSMetricsUtils.incrementMetric(metrics, "numRemovedStateRows")
+    // Remove both the primary row and its entry in the TTL (secondary) index. Removing only the
+    // primary row would leave an orphaned index entry that, once expired, would also delete a
+    // value written again for the same key with a later expiration. Note that for mapState, the
+    // rows are flattened. So the numRemovedStateRows metric (updated by
+    // clearAllStateForElementKey only if the row exists) is proportional to the number of keys
+    // removed from the map per grouping key.
+    clearAllStateForElementKey(compositeKey)
   }
 
   /** Remove this state. */

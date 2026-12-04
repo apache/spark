@@ -348,10 +348,15 @@ abstract class OneToOneTTLState(
     ttlEvictionIterator(evictionTimestampMs).foreach { ttlKey =>
       // Delete from secondary index
       deleteFromTTLIndex(ttlKey)
-      // Delete from primary index
-      store.remove(toTTLRow(ttlKey).elementKey, stateName)
-
-      numValuesExpired += 1
+      // Delete from primary index, but only if the primary row is the one this index entry was
+      // created for. If the row is missing, or was written again with a later expiration, the
+      // index entry is stale and the primary row must be left alone.
+      val ttlRow = toTTLRow(ttlKey)
+      val primaryValue = store.get(ttlRow.elementKey, stateName)
+      if (primaryValue != null && primaryValue.getLong(1) <= ttlRow.expirationMs) {
+        store.remove(ttlRow.elementKey, stateName)
+        numValuesExpired += 1
+      }
     }
 
     TWSMetricsUtils.incrementMetric(metrics, "numRemovedStateRows", numValuesExpired)
