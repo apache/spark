@@ -1,7 +1,6 @@
 ---
 layout: global
-title: Number patterns
-displayTitle: Number Patterns for Formatting and Parsing
+title: Number Patterns for Formatting and Parsing
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

@@ -938,11 +938,13 @@ private[spark] class AppStatusListener(
     exec.hostPort = event.blockManagerId.hostPort
     event.maxOnHeapMem.foreach { _ =>
       exec.totalOnHeap = event.maxOnHeapMem.get
-      if (event.blockManagerId.executorId == SparkContext.DRIVER_IDENTIFIER) {
-        exec.totalOffHeap = 0
-      } else {
-        exec.totalOffHeap = event.maxOffHeapMem.get
-      }
+      // A driver runs tasks only in local mode, where LocalSchedulerBackend posts its
+      // SparkListenerExecutorAdded (which sets totalCores) before this event. Otherwise the
+      // driver has no off-heap memory to use, even if an event log written before SPARK-57867
+      // recorded the configured off-heap size for it.
+      val runsTasks = event.blockManagerId.executorId != SparkContext.DRIVER_IDENTIFIER ||
+        exec.totalCores > 0
+      exec.totalOffHeap = if (runsTasks) event.maxOffHeapMem.get else 0
       // SPARK-30594: whenever(first time or re-register) a BlockManager added, all blocks
       // from this BlockManager will be reported to driver later. So, we should clean up
       // used memory to avoid overlapped count.
