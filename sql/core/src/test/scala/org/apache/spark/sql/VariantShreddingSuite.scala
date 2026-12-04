@@ -382,4 +382,24 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     checkExpr(path, "cast(v as string)",
       "1000000000000000000", "100", "10", "1", "0", "0.1", "0.01", "0.000000000000000001")
   }
+
+  testWithTempPath("SPARK-62443: shredded objects as strings with the incremental JSON writer") {
+    path =>
+      // scalastyle:off nonascii
+      val text = "line\n\"q\" \u00e9 " + new String(Character.toChars(0x1F600)) + " " + "x" * 3000
+      // scalastyle:on nonascii
+      writeRows(path, writeSchema(StructType.fromDDL("a struct<x string>")),
+        Row(metadata(Seq("a", "x")), null, Row(Row(null, Row(Row(null, text))))))
+      val flag = SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key
+      Seq("cast(v as string)", "variant_get(v, '$', 'string')",
+        "variant_get(v, '$.a', 'string')", "to_json(v)").foreach { expr =>
+        val expected = withSQLConf(flag -> "false") {
+          read(path).selectExpr(expr).collect().head.getString(0)
+        }
+        assert(expected.contains("\\n\\\"q\\\""), expected)
+        withSQLConf(flag -> "true") {
+          checkExpr(path, expr, expected)
+        }
+      }
+  }
 }

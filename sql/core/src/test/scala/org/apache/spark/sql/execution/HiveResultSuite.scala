@@ -174,6 +174,28 @@ class HiveResultSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62443: variant formatting in hive result with the incremental JSON writer") {
+    // Objects, arrays, text past the writer's 4096-char short buffer, and a timestamp in the
+    // session time zone, at the top level and nested.
+    // scalastyle:off nonascii
+    val long = "\u00e9" * 5000 + new String(Character.toChars(0x1F600))
+    // scalastyle:on nonascii
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+      val df = spark.sql(
+        s"""SELECT parse_json('{"a":[1,"x",null],"b":{}}') AS o, parse_json('"$long"') AS s,
+           |cast(TIMESTAMP'2020-01-01 00:00:00Z' AS VARIANT) AS t,
+           |parse_json('[1.5,true]') AS a""".stripMargin)
+        .selectExpr("o", "s", "t", "a", "array(o, s)", "named_struct('t', t, 'a', a)")
+      def render(enabled: Boolean): Seq[String] =
+        withSQLConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key -> enabled.toString) {
+          hiveResultString(df.queryExecution.executedPlan)
+        }
+      val expected = render(enabled = false)
+      assert(expected.head.contains("\"2019-12-31 16:00:00-08:00\""), expected.head.take(200))
+      assert(render(enabled = true) === expected)
+    }
+  }
+
   test("toHiveString correctly handles UDTs") {
     val point = new ExamplePoint(50.0, 50.0)
     val tpe = new ExamplePointUDT()

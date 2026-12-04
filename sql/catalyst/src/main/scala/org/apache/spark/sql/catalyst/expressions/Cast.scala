@@ -1103,7 +1103,8 @@ case class Cast(
   private lazy val castArgs = variant.VariantCastArgs(
     evalMode != EvalMode.TRY,
     timeZoneId,
-    zoneId)
+    zoneId,
+    incrementalJson = variant.VariantGet.incrementalJsonEnabled(dataType))
 
   def needsTimeZone: Boolean = Cast.needsTimeZone(child.dataType, dataType)
 

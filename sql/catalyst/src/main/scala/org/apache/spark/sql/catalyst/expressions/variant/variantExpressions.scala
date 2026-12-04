@@ -612,7 +612,8 @@ case class VariantGet(
   private lazy val castArgs = VariantCastArgs(
     failOnError,
     timeZoneId,
-    zoneId)
+    zoneId,
+    incrementalJson = VariantGet.incrementalJsonEnabled(dataType))
 
   override def eval(input: InternalRow): Any = {
     val _ = parsedPath
@@ -674,12 +675,56 @@ case class VariantGet(
 }
 
 // Several parameters used by `VariantGet.cast`. Packed together to simplify parameter passing.
+// `incrementalJson` is whether the cast writes variant objects and arrays as JSON with
+// `VariantJsonWriter`; see `VariantGet.incrementalJsonEnabled`.
 case class VariantCastArgs(
     failOnError: Boolean,
     zoneStr: Option[String],
-    zoneId: ZoneId)
+    zoneId: ZoneId,
+    incrementalJson: Boolean = false)
 
 case object VariantGet {
+  /**
+   * Whether a cast to `targetType` writes variant objects and arrays as JSON with
+   * `VariantJsonWriter` (`spark.sql.variant.incrementalJsonWriter.enabled`). Only a target that
+   * holds a string can turn a variant object or array into JSON.
+   */
+  def incrementalJsonEnabled(targetType: DataType): Boolean =
+    targetType.existsRecursively(_.isInstanceOf[StringType]) &&
+      SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+
+  /**
+   * Returns the same text as `UTF8String.fromString(v.toJson(zoneId))`. With `incremental`
+   * (`spark.sql.variant.incrementalJsonWriter.enabled`), objects, arrays, strings and binary are
+   * written by this thread's `VariantJsonWriter`, which keeps only bounded scratch between values,
+   * so that an expression keeps no JSON buffer. Other scalars still use `Variant.toJson`, which
+   * writes their few chars for less.
+   */
+  def toJsonUTF8String(v: Variant, zoneId: ZoneId, incremental: Boolean): UTF8String = {
+    if (incremental && !VariantJsonWriter.isShortScalar(v)) {
+      UTF8String.fromBytes(VariantJsonWriter.forCurrentThread().toJsonUtf8(v, zoneId))
+    } else {
+      UTF8String.fromString(v.toJson(zoneId))
+    }
+  }
+
+  def toJsonUTF8String(v: Variant, castArgs: VariantCastArgs): UTF8String =
+    toJsonUTF8String(v, castArgs.zoneId, castArgs.incrementalJson)
+
+  // Called by the generated code of casts of arrays, structs and maps that hold a variant.
+  def toJsonUTF8String(v: VariantVal, zoneId: ZoneId, incremental: Boolean): UTF8String =
+    toJsonUTF8String(new Variant(v.getValue, v.getMetadata), zoneId, incremental)
+
+  /** Returns the same `String` as `v.toJson(zoneId)`, written as `toJsonUTF8String` writes it. */
+  def toJsonString(v: VariantVal, zoneId: ZoneId, incremental: Boolean): String = {
+    val variant = new Variant(v.getValue, v.getMetadata)
+    if (incremental && !VariantJsonWriter.isShortScalar(variant)) {
+      VariantJsonWriter.forCurrentThread().toJsonString(variant, zoneId)
+    } else {
+      variant.toJson(zoneId)
+    }
+  }
+
   /**
    * Returns whether a data type can be cast into/from variant. For scalar types, we allow a subset
    * of them. For nested types, we reject map types with a non-string key type.
@@ -799,7 +844,7 @@ case object VariantGet {
         val input = variantType match {
           case Type.OBJECT | Type.ARRAY =>
             return if (dataType.isInstanceOf[StringType]) {
-              UTF8String.fromString(v.toJson(castArgs.zoneId))
+              toJsonUTF8String(v, castArgs)
             } else {
               invalidCast()
             }

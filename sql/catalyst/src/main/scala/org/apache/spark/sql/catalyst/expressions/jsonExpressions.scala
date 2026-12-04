@@ -1595,7 +1595,7 @@ case class JsonArray(
     var evaluator = elementEvaluators(idx)
     if (evaluator == null) {
       evaluator = StructsToJsonEvaluator(
-        Map.empty, ArrayType(values(idx).dataType), Some(resolvedZoneId))
+        Map.empty, ArrayType(values(idx).dataType), Some(resolvedZoneId), stringResults = true)
       elementEvaluators(idx) = evaluator
     }
     // Take the Java String directly (via `evaluateString`) rather than `evaluate`'s `UTF8String`,
