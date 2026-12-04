@@ -117,6 +117,7 @@ ignored_file_patterns = (
     "/dev/merge_spark_pr.py",
     "/dev/next_version_candidates.py",
     "/dev/pr_merge_status.py",
+    "/dev/prmerge/",
     "/dev/protobuf-breaking-changes-check.sh",
     "/dev/py-cleanup",
     "/dev/requirements.txt",  # legacy, replaced in CI by pyproject.toml
@@ -712,7 +713,7 @@ connect = Module(
 
 examples = Module(
     name="examples",
-    dependencies=[graphx, mllib, streaming, hive],
+    dependencies=[graph, graphx, mllib, streaming, hive],
     source_file_regexes=[
         # The Rust examples are tested by the rust-sdk module instead.
         "examples/(?!src/main/rust/)",
@@ -876,6 +877,7 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_zip",
         "pyspark.sql.tests.test_subquery",
         "pyspark.sql.tests.test_types",
+        "pyspark.sql.tests.test_geo_utils",
         "pyspark.sql.tests.test_geographytype",
         "pyspark.sql.tests.test_geometrytype",
         "pyspark.sql.tests.test_python_worker_env",
