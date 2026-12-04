@@ -3839,7 +3839,15 @@ class AstBuilder extends DataTypeAstBuilder
     val left = expression(ctx.left)
     val right = expression(ctx.right)
     val operator = ctx.comparisonOperator().getChild(0).asInstanceOf[TerminalNode]
+    val rowValues = for {
+      leftFields <- rowValueFields(ctx.left, left)
+      rightFields <- rowValueFields(ctx.right, right)
+      if leftFields.length == rightFields.length &&
+        operator.getSymbol.getType != SqlBaseParser.NSEQ && !isAsOfMatchCondition(ctx)
+    } yield (leftFields, rightFields)
     operator.getSymbol.getType match {
+      case op if rowValues.isDefined && !conf.legacyRowValueComparisonAsStruct =>
+        compareRowValues(rowValues.get._1, op, rowValues.get._2)
       case SqlBaseParser.EQ =>
         EqualTo(left, right)
       case SqlBaseParser.NSEQ =>
@@ -3854,6 +3862,66 @@ class AstBuilder extends DataTypeAstBuilder
         GreaterThan(left, right)
       case SqlBaseParser.GTE =>
         GreaterThanOrEqual(left, right)
+    }
+  }
+
+  /**
+   * Returns the fields of `e` if `ctx` is a row value constructor such as `(a, b)`, possibly
+   * in redundant parentheses.
+   */
+  private def rowValueFields(ctx: ParserRuleContext, e: Expression): Option[Seq[Expression]] = {
+    (ctx, e) match {
+      case (v: ValueExpressionDefaultContext, struct: CreateNamedStruct)
+          if v.primaryExpression.isInstanceOf[RowConstructorContext] =>
+        Some(struct.valExprs.map {
+          case a: Alias => a.child
+          case other => other
+        })
+      case (v: ValueExpressionDefaultContext, _) => v.primaryExpression match {
+        case p: ParenthesizedExpressionContext => rowValueFields(p.expression, e)
+        case _ => None
+      }
+      case (p: PredicatedContext, _) if p.predicate == null => rowValueFields(p.valueExpression, e)
+      case (x: ExpressionContext, _) => rowValueFields(x.booleanExpression, e)
+      case _ => None
+    }
+  }
+
+  // An ASOF JOIN MATCH_CONDITION orders row values as structs; it is not a row comparison.
+  private def isAsOfMatchCondition(ctx: ParserRuleContext): Boolean = ctx.getParent match {
+    case criteria: AsofJoinCriteriaContext => criteria.matchExpr eq ctx
+    case p: PredicatedContext if p.predicate == null => isAsOfMatchCondition(p)
+    case p @ (_: ExpressionContext | _: ParenthesizedExpressionContext |
+        _: ValueExpressionDefaultContext) => isAsOfMatchCondition(p)
+    case _ => false
+  }
+
+  /**
+   * Compares row values field by field (ISO/IEC 9075-2 8.2), so that a NULL field makes the
+   * result unknown unless an earlier field decides it: `(a, b) < (x, y)` is
+   * `a < x OR (a = x AND b < y)`.
+   */
+  private def compareRowValues(
+      left: Seq[Expression],
+      operator: Int,
+      right: Seq[Expression]): Expression = {
+    val pairs = left.zip(right)
+    def lexicographic(
+        strict: (Expression, Expression) => Expression,
+        last: (Expression, Expression) => Expression): Expression = {
+      pairs.init.foldRight(last(pairs.last._1, pairs.last._2)) { case ((l, r), rest) =>
+        Or(strict(l, r), And(EqualTo(l, r), rest))
+      }
+    }
+    operator match {
+      case SqlBaseParser.EQ =>
+        pairs.map { case (l, r) => EqualTo(l, r) }.reduce[Expression](And(_, _))
+      case SqlBaseParser.NEQ | SqlBaseParser.NEQJ =>
+        Not(compareRowValues(left, SqlBaseParser.EQ, right))
+      case SqlBaseParser.LT => lexicographic(LessThan(_, _), LessThan(_, _))
+      case SqlBaseParser.LTE => lexicographic(LessThan(_, _), LessThanOrEqual(_, _))
+      case SqlBaseParser.GT => lexicographic(GreaterThan(_, _), GreaterThan(_, _))
+      case SqlBaseParser.GTE => lexicographic(GreaterThan(_, _), GreaterThanOrEqual(_, _))
     }
   }
 
@@ -4008,10 +4076,17 @@ class AstBuilder extends DataTypeAstBuilder
         }
       case SqlBaseParser.RLIKE =>
         invertIfNotDefined(RLike(e, expression(ctx.pattern)))
-      case SqlBaseParser.NULL if withNot != null =>
-        IsNotNull(e)
       case SqlBaseParser.NULL =>
-        IsNull(e)
+        // A row value is NULL if every field is NULL and NOT NULL if no field is NULL
+        // (ISO/IEC 9075-2 8.8), so `(1, NULL)` is neither.
+        val isNullOrNot = (f: Expression) => if (withNot != null) IsNotNull(f) else IsNull(f)
+        val rowValue = ctx.getParent match {
+          case p: PredicatedContext if !conf.legacyRowValueComparisonAsStruct =>
+            rowValueFields(p.valueExpression, e)
+          case _ => None
+        }
+        rowValue.map(_.map(isNullOrNot).reduce[Expression](And(_, _)))
+          .getOrElse(isNullOrNot(e))
       case SqlBaseParser.TRUE => withNot match {
         case null => EqualNullSafe(e, Literal(true))
         case _ => Not(EqualNullSafe(e, Literal(true)))

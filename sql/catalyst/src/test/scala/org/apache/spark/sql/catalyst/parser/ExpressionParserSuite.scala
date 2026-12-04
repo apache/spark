@@ -600,6 +600,62 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("(a as b, b as c)", CreateStruct(Seq($"a" as "b", $"b" as "c")))
   }
 
+  test("row value comparisons compare field by field") {
+    assertEqual("(a, b) = (x, y)", $"a" === $"x" && $"b" === $"y")
+    assertEqual("(a, b) == (x, y)", $"a" === $"x" && $"b" === $"y")
+    assertEqual("(a, b) <> (x, y)", !($"a" === $"x" && $"b" === $"y"))
+    assertEqual("(a, b) != (x, y)", !($"a" === $"x" && $"b" === $"y"))
+    assertEqual("(a, b) < (x, y)", $"a" < $"x" || ($"a" === $"x" && $"b" < $"y"))
+    assertEqual("(a, b) <= (x, y)", $"a" < $"x" || ($"a" === $"x" && $"b" <= $"y"))
+    assertEqual("(a, b) > (x, y)", $"a" > $"x" || ($"a" === $"x" && $"b" > $"y"))
+    assertEqual("(a, b) >= (x, y)", $"a" > $"x" || ($"a" === $"x" && $"b" >= $"y"))
+    assertEqual("(a, b, c) < (x, y, z)",
+      $"a" < $"x" || ($"a" === $"x" && ($"b" < $"y" || ($"b" === $"y" && $"c" < $"z"))))
+    // Aliases and redundant parentheses do not hide a row value constructor.
+    assertEqual("(a AS p, b AS q) = (x, y)", $"a" === $"x" && $"b" === $"y")
+    assertEqual("((a, b)) = (((x, y)))", $"a" === $"x" && $"b" === $"y")
+    // The inner fields of a nested row value are compared as structs.
+    assertEqual("((a, b), c) = ((x, y), z)",
+      CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y")) && $"c" === $"z")
+
+    // Null-safe equality, different degrees and STRUCT-typed values compare structs.
+    assertEqual("(a, b) <=> (x, y)",
+      CreateStruct(Seq($"a", $"b")) <=> CreateStruct(Seq($"x", $"y")))
+    assertEqual("(a, b) = (x, y, z)",
+      CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y", $"z")))
+    assertEqual("s = (x, y)", $"s" === CreateStruct(Seq($"x", $"y")))
+    assertEqual("struct(a, b) < struct(x, y)",
+      CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
+    assertEqual("(a, b) between (x, y) and (p, q)", UnresolvedFunction("between",
+      Seq(CreateStruct(Seq($"a", $"b")), CreateStruct(Seq($"x", $"y")),
+        CreateStruct(Seq($"p", $"q"))), isDistinct = false))
+    assertEqual("(a, b) in ((x, y))",
+      CreateStruct(Seq($"a", $"b")).in(CreateStruct(Seq($"x", $"y"))))
+
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+      assertEqual("(a, b) = (x, y)",
+        CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y")))
+      assertEqual("(a, b) < (x, y)",
+        CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
+    }
+  }
+
+  test("row value IS [NOT] NULL checks every field") {
+    assertEqual("(a, b) is null", $"a".isNull && $"b".isNull)
+    assertEqual("(a, b) is not null", $"a".isNotNull && $"b".isNotNull)
+    assertEqual("(a, b, c) is null", $"a".isNull && $"b".isNull && $"c".isNull)
+    assertEqual("((a, b)) is not null", $"a".isNotNull && $"b".isNotNull)
+    assertEqual("not ((a, b) is null)", !($"a".isNull && $"b".isNull))
+    assertEqual("((a, b), c) is null", CreateStruct(Seq($"a", $"b")).isNull && $"c".isNull)
+    assertEqual("s is null", $"s".isNull)
+    assertEqual("struct(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
+
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+      assertEqual("(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
+      assertEqual("(a, b) is not null", CreateStruct(Seq($"a", $"b")).isNotNull)
+    }
+  }
+
   test("scalar sub-query") {
     assertEqual(
       "(select max(val) from tbl) > current",
