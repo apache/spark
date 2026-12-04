@@ -139,22 +139,38 @@ case class GenerateExec(
     case g => g.supportCodegen
   }
 
+  /**
+   * Whether this node starts its generated stage and reads the child rows through an iterator.
+   * The UNNEST loop returns after any output row and continues on the next call, which loses rows
+   * if an operator below it in the same stage holds its loop position in local variables.
+   */
+  private[execution] def startsCodegenStage: Boolean = generator.isInstanceOf[Unnest]
+
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
-    child.asInstanceOf[CodegenSupport].inputRDDs()
+    if (startsCodegenStage) {
+      child.execute() :: Nil
+    } else {
+      child.asInstanceOf[CodegenSupport].inputRDDs()
+    }
   }
 
-  protected override def doProduce(ctx: CodegenContext): String = {
-    child.asInstanceOf[CodegenSupport].produce(ctx, this)
+  protected override def doProduce(ctx: CodegenContext): String = boundGenerator match {
+    case u: Unnest => codeGenUnnest(ctx, u)
+    case _ => child.asInstanceOf[CodegenSupport].produce(ctx, this)
   }
 
-  override def needCopyResult: Boolean = true
+  // The UNNEST loop returns after each output row that reaches the stage output, so the row needs
+  // no copy.
+  override def needCopyResult: Boolean = !startsCodegenStage
+
+  // The UNNEST loop reads the stage's input, so it stops at a LIMIT fused above it.
+  override protected def canCheckLimitNotReached: Boolean = startsCodegenStage
 
   override def doConsume(ctx: CodegenContext, input: Seq[ExprCode], row: ExprCode): String = {
     val attrToInputCode = AttributeMap(child.output.zip(input))
     val requiredInput = requiredChildOutput.map(attrToInputCode)
     boundGenerator match {
       case e: CollectionGenerator => codeGenCollection(ctx, e, requiredInput)
-      case u: Unnest => codeGenUnnest(ctx, u, requiredInput)
       case g => codeGenIterableOnce(ctx, g, requiredInput)
     }
   }
@@ -247,28 +263,59 @@ case class GenerateExec(
   }
 
   /**
-   * Generate code for [[Unnest]]. The arrays are expanded in parallel: there is one row for each
-   * index up to the length of the longest array, an array that is NULL or shorter than that gives
-   * NULL, and the optional ordinality is the 1-based index as a BIGINT. See [[Unnest.eval]].
+   * Generates the loop for [[Unnest]]. The arrays are expanded in parallel: there is one row for
+   * each index up to the length of the longest array, an array that is NULL or shorter than that
+   * gives NULL, and the optional ordinality is the 1-based index as a BIGINT. See [[Unnest.eval]].
+   *
+   * The current input row, its arrays and the next index are fields, so the loop can return after
+   * any output row and continue on the next call. Like [[Unnest.eval]], it builds the rows lazily:
+   * a LIMIT stops it, and rows that leave the stage are not held back.
    */
-  private def codeGenUnnest(
-      ctx: CodegenContext,
-      u: Unnest,
-      input: Seq[ExprCode]): String = {
-    val arrays = u.children.map(_.genCode(ctx))
-    val index = ctx.freshName("index")
-    val numRows = ctx.freshName("numRows")
-    val numElements = arrays.map(_ => ctx.freshName("numElements"))
+  private def codeGenUnnest(ctx: CodegenContext, u: Unnest): String = {
+    val input = ctx.addMutableState(
+      javaType = "scala.collection.Iterator",
+      variableName = "input",
+      initFunc = v => s"$v = inputs[0];",
+      forceInline = true)
+    val row = ctx.addMutableState("InternalRow", "unnestRow", forceInline = true)
+    val hasMoreRows =
+      ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "hasMoreRows", forceInline = true)
+    val nextIndex = ctx.addMutableState(CodeGenerator.JAVA_INT, "nextIndex", forceInline = true)
+    val numRows = ctx.addMutableState(CodeGenerator.JAVA_INT, "numRows", forceInline = true)
+    val arrays = u.children.map { c =>
+      ctx.addMutableState(CodeGenerator.javaType(c.dataType), "unnestArray", forceInline = true)
+    }
+    val numElements = u.children.map { _ =>
+      ctx.addMutableState(CodeGenerator.JAVA_INT, "numElements", forceInline = true)
+    }
 
+    // The arrays are read from a local variable holding the current input row, which the load
+    // methods take as a parameter, because a split method may not take a field. The required child
+    // columns are read for every output row, after the loop may have returned, so they read the
+    // field.
+    val loadRow = ctx.freshName("loadRow")
+    ctx.INPUT_ROW = loadRow
+    ctx.currentVars = null
+    // As for explode, these are compiled into the stage: queries that differ only in a primitive
+    // literal in them, such as the 5 in sequence(1, id + 5), compile a class each, once per JVM.
+    val evaluatedArrays = u.children.map(_.genCode(ctx))
+    ctx.INPUT_ROW = row
+    val childColumns = requiredChildOutput.map { attr =>
+      BindReferences.bindReference(attr: Expression, child.output).genCode(ctx)
+    }
+
+    val index = ctx.freshName("index")
     // Add a check if the generate outer flag is true.
     val checks = optionalCode(outer, s"($index == -1)")
     val padded = arrays.length > 1
-    val values = arrays.zip(numElements).zip(u.children).map { case ((array, n), child) =>
-      val at = child.dataType.asInstanceOf[ArrayType]
+    // The element reads stay in the per-row method. When they push it past the 8000 bytes HotSpot
+    // JIT-compiles while the interpreted plan stays under, as for a wide UNNEST under a projection
+    // computing each column, the query is slower; spark.sql.codegen.unnest.enabled=false avoids it.
+    val values = arrays.zip(numElements).zip(u.children).map { case ((array, n), c) =>
+      val at = c.dataType.asInstanceOf[ArrayType]
       // With a single array, every index is within it, so only several arrays need the check.
       val pastEnd = optionalCode(padded, s"$index >= $n")
-      codeGenAccessor(ctx, array.value, "col", index, at.elementType, at.containsNull,
-        checks ++ pastEnd)
+      codeGenAccessor(ctx, array, "col", index, at.elementType, at.containsNull, checks ++ pastEnd)
     }
     // Variables, not expressions of `index`, so that a method a parent operator splits its code
     // into can take them as parameters.
@@ -291,22 +338,37 @@ case class GenerateExec(
 
     // A NULL array has no elements. In case of outer=true the loop is executed once with the index
     // set to -1 when no array has elements, and the accessors then give NULL.
-    val initNumElements = arrays.zip(numElements).map { case (array, n) =>
-      s"int $n = ${array.isNull} ? 0 : ${array.value}.numElements();"
+    val loadArrays = evaluatedArrays.zip(arrays).zip(numElements).map { case ((ev, array), n) =>
+      s"""
+         |${ev.code}
+         |$array = ${ev.isNull} ? null : ${ev.value};
+         |$n = ${ev.isNull} ? 0 : $array.numElements();
+       """.stripMargin
     }
-    val initNumRows = s"int $numRows = ${numElements.head};" +:
-      numElements.tail.map(n => s"$numRows = java.lang.Math.max($numRows, $n);")
-    val init = if (outer) s"$numRows == 0 ? -1 : 0" else "0"
+    val initNumRows = s"$numRows = ${numElements.head};\n" +:
+      numElements.tail.map(n => s"$numRows = java.lang.Math.max($numRows, $n);\n")
+    // Split the per-input-row load out of the loop, which a wide UNNEST would otherwise push past
+    // the size HotSpot JIT-compiles.
+    val loadInputRow = ctx.splitExpressions(
+      loadArrays ++ initNumRows, funcName = "unnestLoad", arguments = Seq("InternalRow" -> loadRow))
+    val firstIndex = if (outer) s"$numRows == 0 ? -1 : 0" else "0"
     val numOutput = metricTerm(ctx, "numOutputRows")
-    // Like the other generator loops, this runs to completion for each input row: rows leaving the
-    // stage are all buffered first, and a LIMIT above the stage cannot stop it early.
+    // Set the next index before `consume`, because the stop check after it can return.
     s"""
-       |${arrays.map(_.code).mkString("\n")}
-       |${initNumElements.mkString("\n")}
-       |${initNumRows.mkString("\n")}
-       |for (int $index = $init; $index < $numRows; $index++) {
+       |while ($limitNotReachedCond ($hasMoreRows || $input.hasNext())) {
+       |  if (!$hasMoreRows) {
+       |    $row = (InternalRow) $input.next();
+       |    InternalRow $loadRow = $row;
+       |    $loadInputRow
+       |    $nextIndex = $firstIndex;
+       |    $hasMoreRows = $nextIndex < $numRows;
+       |    if (!$hasMoreRows) continue;
+       |  }
+       |  int $index = $nextIndex++;
+       |  $hasMoreRows = $nextIndex < $numRows;
        |  $numOutput.add(1);
-       |  ${consume(ctx, input ++ values ++ ordinality)}
+       |  ${consume(ctx, childColumns ++ values ++ ordinality)}
+       |  $shouldStopCheckCode
        |}
      """.stripMargin
   }

@@ -779,8 +779,7 @@ object InlineOuterGeneratorBuilder extends InlineGeneratorBuilderBase {
  * Under whole-stage codegen, `GenerateExec` generates the loop over the arrays itself (see
  * `GenerateExec.codeGenUnnest`): the per-array zip with NULL padding and the ordinality do not
  * map onto the [[CollectionGenerator]] code path, which reads a single `ArrayData`/`MapData`.
- * Like the loop for `explode`, it produces all rows of an input row in one pass. [[eval]] is the
- * interpreted path and builds the rows lazily.
+ * Both that loop and [[eval]], the interpreted path, build the rows lazily.
  */
 case class Unnest(children: Seq[Expression], withOrdinality: Boolean)
   extends Generator {

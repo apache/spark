@@ -397,6 +397,12 @@ class WholeStageCodegenSuite extends SharedSparkSession
       case _ => false
     }
     assert(inCodegenStage == codegenEnabled.toBoolean, plan)
+    // A generated UNNEST starts its stage, so its child runs in another one.
+    plan.foreach {
+      case g: GenerateExec if inCodegenStage && g.startsCodegenStage =>
+        assert(g.child.isInstanceOf[InputAdapter], plan)
+      case _ =>
+    }
     checkAnswer(df, expected)
   }
 
@@ -479,6 +485,75 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62412: a wide UNNEST stays small enough for HotSpot to JIT-compile") {
+    withSQLConf(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_UNNEST_CODEGEN.key -> "true",
+        SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "100",
+        SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1024") {
+      withTempView("t") {
+        // 96 arrays of 0 to 3 elements, a fifth of them NULL.
+        val n = 96
+        spark.range(5).selectExpr((0 until n).map { k =>
+          s"IF((id + $k) % 5 = 0, NULL, slice(array(${k * 10}, ${k * 10 + 1}, ${k * 10 + 2}), " +
+            s"1, CAST((id + $k) % 5 - 1 AS INT))) AS a$k"
+        }: _*).createOrReplaceTempView("t")
+        val arrays = (0 until n).map(k => s"a$k").mkString(", ")
+        val columns = (0 until n).map(k => s"x$k").mkString(", ")
+        def inStage(node: SparkPlan): Boolean = node match {
+          case _: GenerateExec => true
+          case _: InputAdapter => false
+          case other => other.children.exists(inStage)
+        }
+        Seq(
+          s"SELECT u.* FROM t, LATERAL UNNEST($arrays) AS u($columns)",
+          s"SELECT u.* FROM t, LATERAL UNNEST($arrays) WITH ORDINALITY AS u($columns, o)"
+        ).foreach { query =>
+          val plan = sql(query).queryExecution.executedPlan
+          val stage = plan.collectFirst {
+            case s: WholeStageCodegenExec if inStage(s.child) => s
+          }
+          assert(stage.isDefined, plan)
+          // Unsplit, the 96 array loads put the stage's processNext past this limit.
+          val maxMethodSize = CodeGenerator.compile(stage.get.doCodeGen()._2)._2.maxMethodCodeSize
+          assert(maxMethodSize <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT, maxMethodSize)
+          val expected = withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          assert(expected.nonEmpty)
+          checkGenerateCodegen(sql(query), "true", expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62412: UNNEST of an argument whose code is split into methods") {
+    withSQLConf(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_UNNEST_CODEGEN.key -> "true") {
+      withTempView("t") {
+        spark.range(4).selectExpr("id" +: (1 to 8).map { k =>
+          s"IF((id + $k) % 3 = 0, NULL, CAST(id * 10 + $k AS INT)) AS c$k"
+        }: _*).createOrReplaceTempView("t")
+        // array(...) over enough nullable columns splits its code, and so does any array(...) with
+        // a split threshold of 1.
+        Seq(
+          "1024" -> (1 to 8).map(k => s"c$k").mkString(", "),
+          "1" -> "c1, c2"
+        ).foreach { case (threshold, elements) =>
+          withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> threshold) {
+            val query = s"SELECT id, x FROM t, LATERAL UNNEST(array($elements)) AS u(x)"
+            val expected = withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
+              sql(query).collect().toSeq
+            }
+            assert(expected.nonEmpty)
+            checkGenerateCodegen(sql(query), "true", expected)
+          }
+        }
+      }
+    }
+  }
+
   testUnnestWithCodegenOnAndOff("SPARK-62412: UNNEST counts its output rows") { _ =>
     // 3 input rows give 1 + 2 + 3 output rows, also when a shorter array is padded.
     Seq("UNNEST(sequence(1, id))", "UNNEST(array(0), sequence(1, id))").foreach { unnest =>
@@ -536,27 +611,64 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-62412: a LIMIT over generated UNNEST evaluates rows that it does not return") {
-    val query =
-      "SELECT 10 DIV (x - 5) FROM range(1), LATERAL UNNEST(sequence(1, 5)) AS u(x) LIMIT 3"
-    val fragment = "10 DIV (x - 5)"
-    withSQLConf(
-        SQLConf.ANSI_ENABLED.key -> "true",
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
-        SQLConf.ENABLE_UNNEST_CODEGEN.key -> "true") {
-      // The generated loop runs the division for x = 5 as well.
-      checkError(
-        exception = intercept[SparkArithmeticException] {
-          sql(query).collect()
-        },
-        condition = "DIVIDE_BY_ZERO",
-        parameters = Map("config" -> toSQLConf(SQLConf.ANSI_ENABLED.key)),
-        context = ExpectedContext(
-          fragment = fragment,
-          start = query.indexOf(fragment),
-          stop = query.indexOf(fragment) + fragment.length - 1))
-      withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
-        checkAnswer(sql(query), Seq(Row(-2L), Row(-3L), Row(-5L)))
+  testUnnestWithCodegenOnAndOff("SPARK-62412: a LIMIT stops UNNEST after the rows it needs") {
+      codegenEnabled =>
+    // 10 DIV (x - 5) fails for x = 5, a row that the LIMIT does not need.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      checkGenerateCodegen(
+        sql("SELECT 10 DIV (x - 5) FROM range(1), LATERAL UNNEST(sequence(1, 5)) AS u(x) LIMIT 3"),
+        codegenEnabled,
+        Seq(Row(-2L), Row(-3L), Row(-5L)))
+    }
+    // A LIMIT above the stage, and one fused into it.
+    val unnest = "FROM range(1), LATERAL UNNEST(sequence(1, id + 1000000)) AS u(x)"
+    assert(generateNumOutputRows(sql(s"SELECT x $unnest LIMIT 3")) == 3)
+    assert(generateNumOutputRows(sql(s"SELECT count(*) FROM (SELECT x $unnest LIMIT 3)")) == 3)
+  }
+
+  testUnnestWithCodegenOnAndOff("SPARK-62412: UNNEST next to operators that give several rows " +
+    "per input row") { codegenEnabled =>
+    withTempView("t", "d") {
+      spark.range(3).selectExpr("id", "sequence(0, id) AS xs").createOrReplaceTempView("t")
+      // Each key of d appears twice, so broadcasting d gives two rows per streamed row.
+      spark.range(6).selectExpr("id % 3 AS k", "id AS v").createOrReplaceTempView("d")
+      val joinBelow = "SELECT s.id, v, x FROM (SELECT /*+ BROADCAST(d) */ t.id, xs, v " +
+        "FROM t JOIN d ON t.id = d.k) s, LATERAL UNNEST(s.xs) AS u(x)"
+      val joinAbove = "SELECT /*+ BROADCAST(d) */ s.id, x, v " +
+        "FROM (SELECT id, x FROM t, LATERAL UNNEST(xs) AS u(x)) s JOIN d ON s.x = d.k"
+      def inStage(node: SparkPlan, cls: Class[_]): Boolean = node match {
+        case n if cls.isInstance(n) => true
+        case _: InputAdapter => false
+        case other => other.children.exists(inStage(_, cls))
+      }
+      // Each join builds d, and the join above UNNEST runs in UNNEST's generated stage.
+      Seq(joinBelow -> false, joinAbove -> true).foreach { case (query, above) =>
+        val plan = sql(query).queryExecution.executedPlan
+        val joins = plan.collect { case j: BroadcastHashJoinExec => j }
+        assert(joins.length == 1, plan)
+        val build = if (joins.head.buildSide == BuildLeft) joins.head.left else joins.head.right
+        assert(build.output.map(_.name).contains("k"), plan)
+        if (above && codegenEnabled.toBoolean) {
+          val stage = plan.collectFirst {
+            case s: WholeStageCodegenExec if inStage(s.child, classOf[GenerateExec]) => s
+          }
+          assert(stage.exists(s => inStage(s.child, classOf[BroadcastHashJoinExec])), plan)
+        }
+      }
+      Seq(
+        // A join and an explode below UNNEST.
+        joinBelow,
+        "SELECT s.id, e, x FROM (SELECT id, xs, e FROM t LATERAL VIEW explode(xs) ev AS e) s, " +
+          "LATERAL UNNEST(s.xs) AS u(x)",
+        // A join and an explode above UNNEST.
+        joinAbove,
+        "SELECT id, x, e FROM t, LATERAL UNNEST(xs) AS u(x) LATERAL VIEW explode(xs) ev AS e"
+      ).foreach { query =>
+        val expected = withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(expected.nonEmpty)
+        checkAnswer(sql(query), expected)
       }
     }
   }
