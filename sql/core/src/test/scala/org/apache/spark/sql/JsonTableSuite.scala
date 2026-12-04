@@ -806,7 +806,7 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62413: scalar values keep their text in a STRING column") {
+  test("SPARK-62413: a STRING column gets a string's content and a number's exact value") {
     // Strings are unescaped, and numbers are formatted as when the value is copied exactly:
     // integers keep their digits (`-0` is 0), fractions and exponents use BigDecimal's form.
     import testImplicits._

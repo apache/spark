@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, JsonTable, JsonTableColumn, JsonTableColumnKind, JsonTableErrorMode}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
@@ -96,6 +96,7 @@ class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
       JsonTableColumn(name, dataType, Some(path), JsonTableColumnKind.Value)
     def exists(name: String, path: String): JsonTableColumn =
       JsonTableColumn(name, BooleanType, Some(path), JsonTableColumnKind.Exists)
+    val ordinality = JsonTableColumn("o", LongType, None, JsonTableColumnKind.Ordinality)
     val items = s"""[{"v":"a","big":"$big"},{"v":"b","n":1e9999999999}]"""
     val cases = Seq(
       (items, "$[*]", Seq(value("v", "$.v")), Seq(Seq("a"), Seq("b"))),
@@ -104,6 +105,13 @@ class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
       // Only an EXISTS column ends at an object that a value column reads below.
       (s"""[{"a":{"v":"x","big":"$big"}}]""", "$[*]",
         Seq(exists("ae", "$.a"), value("v", "$.a.v")), Seq(Seq(true, "x"))),
+      // Only an EXISTS column ends at a scalar that a value column extends.
+      (s"""[{"a":"$big"},{"a":1e9999999999}]""", "$[*]",
+        Seq(exists("ae", "$.a"), value("b", "$.a.b", IntegerType)),
+        Seq(Seq(true, null), Seq(true, null))),
+      // Only an ordinality column: no row is read.
+      (s"""[1e9999999999,"$big"]""", "$[*]", Seq(ordinality), Seq(Seq(1L), Seq(2L))),
+      (s"""{"big":"$big","n":1e9999999999}""", "$", Seq(ordinality), Seq(Seq(1L))),
       (s"""{"big":"$big","id":1}""", "$", Seq(value("id", "$.id", IntegerType)), Seq(Seq(1))))
     for {
       (json, rowPath, columns, expected) <- cases
