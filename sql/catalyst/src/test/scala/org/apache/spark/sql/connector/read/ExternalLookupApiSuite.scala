@@ -86,6 +86,7 @@ class ExternalLookupApiSuite extends SparkFunSuite {
     checkError(
       exception = intercept[SparkUnsupportedOperationException] { scan.toExternalLookup() },
       condition = "DATA_SOURCE_EXTERNAL_LOOKUP_NOT_SUPPORTED",
+      sqlState = "0A000",
       parameters = Map("description" -> "TestScan"))
   }
 }

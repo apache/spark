@@ -66,6 +66,10 @@ class InMemoryChangelogCatalog extends InMemoryCatalog {
     changelogProperties(ident.toString) = properties
   }
 
+  // Whether the returned changelogs report the ID of the underlying table. Tests can unset it
+  // to simulate a connector that does not support the notion of table ID.
+  var reportsChangelogIds: Boolean = true
+
   override def loadChangelog(
       ident: Identifier,
       changelogContext: ChangelogContext,
@@ -85,7 +89,8 @@ class InMemoryChangelogCatalog extends InMemoryCatalog {
     new InMemoryChangelog(
       table.name + "_changelog", table.columns, filtered, props,
       scanOptions => _lastScanOptions = Some(scanOptions),
-      streamingRows = Some(() => currentRows()))
+      streamingRows = Some(() => currentRows()),
+      tableId = if (reportsChangelogIds) table.id else null)
   }
 
   /**
@@ -180,7 +185,8 @@ class InMemoryChangelog(
     changeRows: Seq[InternalRow],
     properties: ChangelogProperties = ChangelogProperties(),
     onScan: CaseInsensitiveStringMap => Unit = _ => (),
-    streamingRows: Option[() => Seq[InternalRow]] = None) extends Changelog {
+    streamingRows: Option[() => Seq[InternalRow]] = None,
+    tableId: String = null) extends Changelog {
 
   private val cdcColumns: Array[Column] = dataColumns ++ Array(
     Column.create("_change_type", StringType),
@@ -189,9 +195,11 @@ class InMemoryChangelog(
 
   private val rows = changeRows.iterator.map(_.copy()).toVector
   // Independent loads can share cached results only when their captured read states match.
-  private val readIdentity = (tableName, dataColumns.toVector, rows, properties)
+  private val readIdentity = (tableId, tableName, dataColumns.toVector, rows, properties)
 
   override def name(): String = tableName
+
+  override def id(): String = tableId
 
   override def columns(): Array[Column] = cdcColumns
 

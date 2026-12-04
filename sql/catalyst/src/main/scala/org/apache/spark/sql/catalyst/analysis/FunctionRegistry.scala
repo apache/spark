@@ -476,8 +476,10 @@ object FunctionRegistry {
     expression[Expm1]("expm1"),
     expressionBuilder("floor", FloorExpressionBuilder),
     expression[Factorial]("factorial"),
+    expression[Gcd]("gcd"),
     expression[Hex]("hex"),
     expression[Hypot]("hypot"),
+    expression[Lcm]("lcm"),
     expression[Logarithm]("log"),
     expression[Log10]("log10"),
     expression[Log1p]("log1p"),
@@ -1232,7 +1234,12 @@ object FunctionRegistry {
 
   private def registerInternalExpressions(): Unit = {
     registerInternalExpression[Product]("product")
-    registerInternalExpression[BloomFilterAggregate]("bloom_filter_agg")
+    // `DataFrameStatFunctions.bloomFilter` gets the bloom filter of the size it asks for. The max
+    // numbers of items and bits of runtime bloom filters do not cap it.
+    val (bloomFilterInfo, bloomFilterBuilder) =
+      FunctionRegistryBase.build[BloomFilterAggregate]("bloom_filter_agg", None)
+    internal.registerFunction(FunctionIdentifier("bloom_filter_agg"), bloomFilterInfo,
+      bloomFilterBuilder.andThen(_.copy(capped = false)))
     registerInternalExpression[CollectTopK]("collect_top_k")
     registerInternalExpression[TimestampAdd]("timestampadd")
     registerInternalExpression[TimestampDiff]("timestampdiff")
@@ -1260,6 +1267,7 @@ object FunctionRegistry {
     registerInternalExpression[VectorScaleShift]("ml_vector_scale_shift")
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
+    registerInternalExpression[VectorToArray]("vector_to_array")
   }
 
   registerInternalExpressions()
