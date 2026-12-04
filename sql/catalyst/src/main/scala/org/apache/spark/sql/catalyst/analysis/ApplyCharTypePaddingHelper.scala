@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   BinaryComparison,
   Expression,
+  ExprId,
   In,
   InSubquery,
   ListQuery,
@@ -97,10 +98,10 @@ object ApplyCharTypePaddingHelper {
   /**
    * Extracts the constant that an expression compared with a char type column is padded like:
    * the expression itself if it is foldable, or the constant string that an uncorrelated scalar
-   * subquery returns, e.g. `(SELECT 'a')`, or `(SELECT v FROM cte)` where `cte` is
-   * `SELECT 'a' AS v`. The optimizer replaces such a subquery with its constant, so it has to be
-   * padded like the constant. A subquery that returns a column is compared without padding,
-   * like the column.
+   * subquery returns, e.g. `(SELECT 'a')`, `(SELECT 'a' FROM (SELECT 1) s)`, or
+   * `(SELECT v FROM cte)` where `cte` is `SELECT 'a' AS v`. The optimizer replaces such a
+   * subquery with its constant, so it has to be padded like the constant. A subquery that returns
+   * a column is compared without padding, like the column.
    */
   private[sql] class ConstantString(plan: LogicalPlan) {
     private lazy val cteDefs: Map[Long, LogicalPlan] =
@@ -115,23 +116,44 @@ object ApplyCharTypePaddingHelper {
     }
 
     /** Returns the string literal that `query` returns as its only column, on its only row. */
-    def returnedConstant(query: LogicalPlan): Option[Literal] = query match {
-      case Project(Seq(Alias(c, _)), _: OneRowRelation)
-          if c.foldable && c.dataType.isInstanceOf[StringType] =>
-        // A constant that fails to evaluate fails when the query runs, if it is reached at all,
-        // and must not fail the analysis.
-        try Some(Literal(c.eval(), c.dataType)) catch { case NonFatal(_) => None }
-      case Project(Seq(a: Attribute), child) if isOnlyOutput(a, child) => returnedConstant(child)
-      case Project(Seq(Alias(a: Attribute, _)), child) if isOnlyOutput(a, child) =>
-        returnedConstant(child)
-      case SubqueryAlias(_, child) => returnedConstant(child)
-      case WithCTE(child, _) => returnedConstant(child)
-      case r: CTERelationRef if !r.recursive => cteDefs.get(r.cteId).flatMap(returnedConstant)
+    def returnedConstant(query: LogicalPlan): Option[Literal] = query.output match {
+      case Seq(output) if isOneRow(query) => constantOutput(query, output.exprId)
       case _ => None
     }
 
-    private def isOnlyOutput(a: Attribute, child: LogicalPlan): Boolean =
-      child.output.length == 1 && child.output.head.exprId == a.exprId
+    // Whether `plan` returns exactly one row: a chain of projections over a one-row relation.
+    private def isOneRow(plan: LogicalPlan): Boolean = plan match {
+      case _: OneRowRelation => true
+      case Project(_, child) => isOneRow(child)
+      case SubqueryAlias(_, child) => isOneRow(child)
+      case WithCTE(child, _) => isOneRow(child)
+      case r: CTERelationRef if !r.recursive => cteDefs.get(r.cteId).exists(isOneRow)
+      case _ => false
+    }
+
+    // The string literal that the output column `id` of `plan` holds, if it is a constant.
+    private def constantOutput(plan: LogicalPlan, id: ExprId): Option[Literal] = plan match {
+      case Project(projectList, child) =>
+        projectList.find(_.exprId == id).flatMap {
+          case Alias(c, _) if c.foldable && c.dataType.isInstanceOf[StringType] =>
+            // A constant that fails to evaluate fails when the query runs, if it is reached at
+            // all, and must not fail the analysis.
+            try Some(Literal(c.eval(), c.dataType)) catch { case NonFatal(_) => None }
+          case a: Attribute => constantOutput(child, a.exprId)
+          case Alias(a: Attribute, _) => constantOutput(child, a.exprId)
+          case _ => None
+        }
+      case SubqueryAlias(_, child) => constantOutput(child, id)
+      case WithCTE(child, _) => constantOutput(child, id)
+      case r: CTERelationRef if !r.recursive =>
+        for {
+          defPlan <- cteDefs.get(r.cteId)
+          index = r.output.indexWhere(_.exprId == id)
+          if index >= 0 && index < defPlan.output.length
+          constant <- constantOutput(defPlan, defPlan.output(index).exprId)
+        } yield constant
+      case _ => None
+    }
   }
 
   private[sql] def singleNodePaddingForStringComparison(

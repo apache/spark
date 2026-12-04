@@ -638,7 +638,11 @@ trait CharVarcharTestSuite extends QueryTest {
         "c IN (SELECT 'US' AS v)" -> "c IN ('US')",
         "c IN (SELECT 'US    ' AS v)" -> "c IN ('US    ')",
         "c NOT IN (SELECT 'US' AS v)" -> "c NOT IN ('US')",
-        "c = (WITH k AS (SELECT 'US' AS v) SELECT v FROM k)" -> "c = 'US'"
+        "c = (WITH k AS (SELECT 'US' AS v) SELECT v FROM k)" -> "c = 'US'",
+        "c = (SELECT 'US' FROM (SELECT 1) s)" -> "c = 'US'",
+        "c = (SELECT v FROM (SELECT 'US' AS v, 1 AS x) s)" -> "c = 'US'",
+        "c IN ('DE', (SELECT 'US' FROM (SELECT 1) s))" -> "c IN ('DE', 'US')",
+        "c IN (SELECT 'US' AS v FROM (SELECT 1) s)" -> "c IN ('US')"
       ).foreach { case (cond, literalCond) =>
         withClue(cond) {
           checkAnswer(
@@ -648,6 +652,14 @@ trait CharVarcharTestSuite extends QueryTest {
       }
       checkAnswer(sql("SELECT id FROM t WHERE c = (SELECT 'US')"), Seq(Row(1), Row(3)))
       checkAnswer(sql("SELECT id FROM t WHERE c <> (SELECT 'US')"), Row(2))
+      // The literal element of the list is padded too.
+      checkAnswer(
+        sql("SELECT id FROM t WHERE c IN ('DE', (SELECT 'US'))"),
+        Seq(Row(1), Row(2), Row(3)))
+      checkAnswer(sql("SELECT id FROM t WHERE c NOT IN ('DE', (SELECT 'US'))"), Nil)
+      checkAnswer(
+        sql("SELECT id FROM t WHERE c = (SELECT 'US' FROM (SELECT 1) s)"),
+        Seq(Row(1), Row(3)))
 
       // A constant read through a CTE.
       Seq(
