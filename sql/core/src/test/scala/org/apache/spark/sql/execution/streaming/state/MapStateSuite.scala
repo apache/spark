@@ -233,6 +233,53 @@ class MapStateSuite extends StateVariableSuiteBase {
     }
   }
 
+  test("TTL cleanup of a stale index entry does not delete a rewritten value") {
+    tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
+      val store = provider.getStore(0)
+      var timestampMs = 1000L
+      val handle = new StatefulProcessorHandleImpl(store, UUID.randomUUID(),
+        stringEncoder, TimeMode.ProcessingTime(),
+        batchTimestampMs = Some(timestampMs),
+        currentTimestampMs = Some(() => timestampMs))
+
+      val ttlConfig = TTLConfig(ttlDuration = Duration.ofMinutes(1))
+      val testState: MapStateImplWithTTL[String, String] =
+        handle.getMapState[String, String]("testState", Encoders.STRING,
+          Encoders.STRING, ttlConfig).asInstanceOf[MapStateImplWithTTL[String, String]]
+      ImplicitGroupingKeyTracker.setImplicitKey("test_key")
+
+      testState.updateValue("k1", "v1")
+      val firstExpirationMs = testState.getTTLValue("k1").get._2
+      assert(firstExpirationMs === timestampMs + 60000)
+
+      // Seed the state left by older Spark: remove only the primary row.
+      val stalePrimaryKeys = store.iterator("testState").map(_.key.copy()).toSeq
+      assert(stalePrimaryKeys.size === 1)
+      store.remove(stalePrimaryKeys.head, "testState")
+      assert(testState.getTTLValue("k1").isEmpty)
+      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq === Seq(firstExpirationMs))
+
+      // Rewrite the key in a later batch with a later expiration.
+      timestampMs = 4000L
+      testState.updateValue("k1", "v2")
+      val secondExpirationMs = testState.getTTLValue("k1").get._2
+      assert(secondExpirationMs === timestampMs + 60000)
+      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq.sorted ===
+        Seq(firstExpirationMs, secondExpirationMs))
+
+      // At the old expiry, drop the orphaned index entry and keep the rewritten row.
+      assert(testState.clearExpiredStateForAllKeys(firstExpirationMs) === 0L)
+      assert(testState.getWithoutEnforcingTTL("k1").contains("v2"))
+      assert(testState.getTTLValue("k1").contains(("v2", secondExpirationMs)))
+      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq === Seq(secondExpirationMs))
+
+      // At the new expiry, remove the rewritten row as well.
+      assert(testState.clearExpiredStateForAllKeys(secondExpirationMs) === 1L)
+      assert(testState.getWithoutEnforcingTTL("k1").isEmpty)
+      assert(testState.getKeyValuesInTTLState().isEmpty)
+    }
+  }
+
   test("test null or negative TTL duration throws error") {
     tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
       val store = provider.getStore(0)

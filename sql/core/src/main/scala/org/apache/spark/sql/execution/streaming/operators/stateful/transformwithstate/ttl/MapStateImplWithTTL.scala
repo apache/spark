@@ -63,6 +63,13 @@ class MapStateImplWithTTL[K, V](
 
   initialize()
 
+  // Older Spark versions left a TTL index entry after removeKey. If that key is written
+  // again with a later expiration, eviction must not delete the rewritten primary row.
+  override private[sql] def shouldRemovePrimaryForExpiredIndex(ttlRow: TTLRow): Boolean = {
+    val primaryValue = store.get(ttlRow.elementKey, stateName)
+    primaryValue != null && primaryValue.getLong(1) <= ttlRow.expirationMs
+  }
+
   private def initialize(): Unit = {
     val schemaForCompositeKeyRow =
       getCompositeKeySchema(keyExprEnc.schema, userKeyEnc.schema)

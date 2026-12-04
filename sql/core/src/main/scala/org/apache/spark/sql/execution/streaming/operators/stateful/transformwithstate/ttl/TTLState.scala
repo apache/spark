@@ -342,18 +342,22 @@ abstract class OneToOneTTLState(
     }
   }
 
+  /**
+   * Whether the primary row for this TTL index entry should be deleted during eviction.
+   * ValueState never leaves a stale index entry, so the default is to always remove.
+   * MapState overrides this to skip a missing row or a row rewritten with a later expiry.
+   */
+  private[sql] def shouldRemovePrimaryForExpiredIndex(ttlRow: TTLRow): Boolean = true
+
   override private[sql] def clearExpiredStateForAllKeys(evictionTimestampMs: Long): Long = {
     var numValuesExpired = 0L
 
     ttlEvictionIterator(evictionTimestampMs).foreach { ttlKey =>
       // Delete from secondary index
       deleteFromTTLIndex(ttlKey)
-      // Delete from primary index, but only if the primary row is the one this index entry was
-      // created for. If the row is missing, or was written again with a later expiration, the
-      // index entry is stale and the primary row must be left alone.
+      // Delete from primary index
       val ttlRow = toTTLRow(ttlKey)
-      val primaryValue = store.get(ttlRow.elementKey, stateName)
-      if (primaryValue != null && primaryValue.getLong(1) <= ttlRow.expirationMs) {
+      if (shouldRemovePrimaryForExpiredIndex(ttlRow)) {
         store.remove(ttlRow.elementKey, stateName)
         numValuesExpired += 1
       }
