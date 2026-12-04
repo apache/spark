@@ -31387,7 +31387,7 @@ def kll_sketch_get_n_double(col: "ColumnOrName") -> Column:
 @_try_remote_functions
 def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL bigint sketch buffers together into one.
+    Merges two KLL bigint sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31422,7 +31422,7 @@ def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Colu
 @_try_remote_functions
 def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL float sketch buffers together into one.
+    Merges two KLL float sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31457,7 +31457,7 @@ def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Colum
 @_try_remote_functions
 def kll_sketch_merge_double(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL double sketch buffers together into one.
+    Merges two KLL double sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 

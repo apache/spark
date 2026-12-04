@@ -4405,6 +4405,16 @@ class DataFrameAggregateSuite extends SharedSparkSession
     assert(rank.asInstanceOf[Double] >= 0.0 && rank.asInstanceOf[Double] <= 1.0)
   }
 
+  test("kll_sketch_merge_bigint result has the k of left") {
+    val df = spark.range(10).selectExpr("kll_sketch_agg_bigint(id, 1000) AS big")
+      .crossJoin(spark.range(100000).selectExpr("kll_sketch_agg_bigint(id, 100) AS small"))
+    def kOf(l: String, r: String): String = df.selectExpr(
+      s"regexp_extract(kll_sketch_to_string_bigint(kll_sketch_merge_bigint($l, $r)), " +
+        "'K +: ([0-9]+)', 1)").head().getString(0)
+    assert(kOf("big", "small") == "1000")
+    assert(kOf("small", "big") == "100")
+  }
+
   Seq("bigint", "float", "double").foreach { valueType =>
     test(s"kll_sketch $valueType getters with NULL requests") {
       val sketchDf = spark.range(-10, 20, 10).agg(
