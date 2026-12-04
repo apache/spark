@@ -34,9 +34,13 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
  * for most tasks and several below a coalesce, and calls it from one thread at a time.
  * The batches of a task can be evaluated by different threads, as below a script
  * transformation, so an implementation must not rely on state that is bound to a thread. The
- * calls that one operator evaluates share that instance. Two calls in one projection are
- * evaluated by one operator, unless the argument of one of them is another call: such a call is
- * evaluated by an operator of its own, with its own instance.
+ * calls that one operator evaluates share that instance. This holds for a function whose
+ * deserialization gives a new instance. One that gives a shared instance, such as a Scala
+ * {@code object} or a class whose {@code readResolve} returns a singleton, is one instance for
+ * the whole executor: it is called by several tasks at the same time, and closed by each of
+ * them, so such a function keeps no state and is not {@link AutoCloseable}. Two calls in one
+ * projection are evaluated by one operator, unless the argument of one of them is another
+ * call: such a call is evaluated by an operator of its own, with its own instance.
  * <p>
  * A function that holds resources that have to be released, such as native memory, can
  * implement {@link AutoCloseable}. Spark then closes each instance once, when the operator has
@@ -46,8 +50,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
  * completion listener of its own. There is one exception: when a task ends before a thread
  * that reads its input on its own, as the one of a script transformation or of
  * {@code RDD.pipe}, that thread may still read the last results. Spark then leaves these
- * results and the instance open until the thread asks for the next batch, and does not close
- * them if it never does.
+ * results and the instance open until the thread asks for the next batch. If it never does,
+ * Spark closes them from another thread, some time after they have become unreachable.
  * <p>
  * An exception that the function throws fails the query with the error condition
  * {@code FAILED_EXECUTE_UDF}, with the exception as its cause. So does a {@code LinkageError},
@@ -83,10 +87,13 @@ public interface ColumnarScalarFunction extends Serializable {
    *         batch, so an instance does not keep one vector for its results. Spark can call
    *         {@code close()} on a result more than once, as the vectors of Spark and of Arrow
    *         allow: the operator that reads a batch frees its vectors, and the operator that
-   *         evaluates the function closes what it got from the function. For the type of the
-   *         vector, the bounds of an interval type, the collation of a string type and the
-   *         precision of a TIME type are not compared, since an Arrow vector does not tell
-   *         them: the column has the declared type.
+   *         evaluates the function closes what it got from the function. For the type of an
+   *         Arrow vector, the bounds of an interval type, the collation of a string type and
+   *         the precision of a TIME type are not compared, since such a vector does not tell
+   *         them: the column has the declared type. Spark does not check the values against
+   *         them either, so the function makes sure that they fit the declared type: an
+   *         interval has no field outside the declared bounds, and a time no digit beyond
+   *         the declared precision.
    */
   ColumnVector eval(ColumnarBatch args);
 }

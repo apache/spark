@@ -19,19 +19,22 @@ package org.apache.spark.sql.execution.columnar.udf
 
 import java.io.{NotSerializableException, ObjectInputStream}
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
 import org.apache.arrow.vector.{BigIntVector, DurationVector, IntervalYearVector, VarCharVector}
 import org.apache.arrow.vector.types.TimeUnit
 import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType}
+import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkRuntimeException, SparkUnsupportedOperationException, TestUtils}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException, TestUtils}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.analysis.StoredExpressionFunctions
 import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, ColumnarUDF, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.plans.NormalizePlan
 import org.apache.spark.sql.catalyst.plans.logical.{EvalColumnarUDFs, Filter, Join, LogicalPlan}
 import org.apache.spark.sql.columnar.{ColumnarScalarFunction, ColumnarUDFImplementation, ColumnarUserDefinedFunction}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, ProjectExec, RowToColumnarExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.MarkSingleTaskExecution
@@ -277,6 +280,38 @@ class PlainVectorFunction(failOnClose: Boolean) extends ColumnarScalarFunction
   }
 
   override def close(): Unit = ClosingFunction.closed.incrementAndGet()
+}
+
+/** Fails, and counts its closes with `ClosingFunction`. */
+class FailingClosingFunction extends ColumnarScalarFunction with AutoCloseable {
+  override def eval(args: ColumnarBatch): ColumnVector = throw new ArithmeticException("boom")
+
+  override def close(): Unit = ClosingFunction.closed.incrementAndGet()
+}
+
+/** An object that several functions hold. */
+class SharedState extends Serializable
+
+object SharedStateFunction {
+  // The identities of the objects that the instances of a query held.
+  val seen = ConcurrentHashMap.newKeySet[Int]()
+}
+
+class SharedStateFunction(state: SharedState) extends AddOneFunction {
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    SharedStateFunction.seen.add(System.identityHashCode(state))
+    super.eval(args)
+  }
+}
+
+/** Returns its argument in a vector of Spark's own, of the given type. */
+class OnHeapLongFunction(vectorType: DataType) extends ColumnarScalarFunction {
+  override def eval(args: ColumnarBatch): ColumnVector = {
+    val n = args.numRows()
+    val out = new OnHeapColumnVector(n, vectorType)
+    (0 until n).foreach(i => out.putLong(i, args.column(0).getLong(i)))
+    out
+  }
 }
 
 /** Holds the class of a primitive type, which a plain `ObjectInputStream` cannot resolve. */
@@ -1059,6 +1094,11 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
     ClosingFunction.closed.set(0)
     df.collect()
     assert(ClosingFunction.closed.get() == 3)
+    // The first of these partitions is empty, and reads no instance.
+    val withEmpty = spark.range(0, 2, 1, 3).select(closing(col("id"))).coalesce(1)
+    ClosingFunction.closed.set(0)
+    assert(withEmpty.collect().toSeq == Seq(Row(1L), Row(2L)))
+    assert(ClosingFunction.closed.get() == 2)
   }
 
   test("a task that ends before a thread that reads its input") {
@@ -1067,14 +1107,87 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
       "closing", Seq(LongType), LongType, new ClosingFunction)
     withSQLConf(SQLConf.COLUMN_BATCH_SIZE.key -> "7") {
       ClosingFunction.evaluatedAfterClose.set(0)
+      ClosingFunction.closed.set(0)
       // The task ends once the command has read a line, while the thread that writes to the
-      // command still reads the node.
+      // command still reads the node, and releases the instance when it asks for a batch.
       val lines = spark.range(0, 100000, 1, 1).select(closing(col("id"))).rdd
         .map(_.getLong(0).toString).pipe("head -n 1").collect()
       assert(lines.toSeq == Seq("1"))
-      Thread.sleep(500)
+      eventually(timeout(30.seconds)) {
+        assert(ClosingFunction.closed.get() == 1)
+      }
       assert(ClosingFunction.evaluatedAfterClose.get() == 0)
+
+      // The node of the argument was left with its results by the same thread, and is asked
+      // by the node above.
+      ClosingFunction.closed.set(0)
+      val nested = spark.range(0, 100000, 1, 1).select(closing(closing(col("id")))).rdd
+        .map(_.getLong(0).toString).pipe("head -n 1").collect()
+      assert(nested.toSeq == Seq("2"))
+      eventually(timeout(30.seconds)) {
+        assert(ClosingFunction.closed.get() == 2)
+      }
+      assert(ClosingFunction.evaluatedAfterClose.get() == 0)
+
+      // A call that fails leaves no results to that thread.
+      val failing = ColumnarUserDefinedFunction.create(
+        "failing_closing", Seq(LongType), LongType, new FailingClosingFunction)
+      ClosingFunction.closed.set(0)
+      intercept[SparkException] {
+        spark.range(0, 100, 1, 1).select(failing(col("id"))).rdd
+          .map(_.getLong(0).toString).pipe("cat").collect()
+      }
+      eventually(timeout(30.seconds)) {
+        assert(ClosingFunction.closed.get() == 1)
+      }
     }
+  }
+
+  test("a script transformation that ends before it has read its input") {
+    assume(TestUtils.testCommandAvailable("cat"))
+    val closing = ColumnarUserDefinedFunction.create(
+      "closing", Seq(LongType), LongType, new ClosingFunction)
+    withFunctions(closing) {
+      // The input is one batch, which the script does not read to its end.
+      withSQLConf(SQLConf.COLUMN_BATCH_SIZE.key -> "100000") {
+        // The thread that writes to the script ends with the task, without asking the node
+        // for another batch, so what it was left with is released once it is unreachable.
+        ClosingFunction.closed.set(0)
+        val below = sql(
+          "SELECT * FROM (SELECT TRANSFORM(closing(id)) USING 'cat' AS (r) " +
+            "FROM range(0, 100000, 1, 1)) LIMIT 1").collect()
+        assert(below.toSeq == Seq(Row("1")))
+        eventually(timeout(60.seconds), interval(100.milliseconds)) {
+          System.gc()
+          assert(ClosingFunction.closed.get() == 1)
+        }
+
+        // A node above the script is left with its results as well, since the task does not
+        // know which of its nodes that thread reads.
+        ClosingFunction.closed.set(0)
+        val above = sql(
+          "SELECT closing(r) FROM (SELECT TRANSFORM(id) USING 'cat' AS (r BIGINT) " +
+            "FROM range(0, 100000, 1, 1))").limit(3).collect()
+        assert(above.length == 3)
+        eventually(timeout(60.seconds), interval(100.milliseconds)) {
+          System.gc()
+          assert(ClosingFunction.closed.get() == 1)
+        }
+      }
+    }
+  }
+
+  test("functions that hold one object read it once") {
+    val state = new SharedState
+    val first = ColumnarUserDefinedFunction.create(
+      "first", Seq(LongType), LongType, new SharedStateFunction(state))
+    val second = ColumnarUserDefinedFunction.create(
+      "second", Seq(LongType), LongType, new SharedStateFunction(state))
+    SharedStateFunction.seen.clear()
+    // One partition, read once: its two instances hold one object.
+    val rows = spark.range(0, 3, 1, 1).select(first(col("id")), second(col("id"))).collect()
+    assert(rows.toSeq == (1L to 3L).map(i => Row(i, i)))
+    assert(SharedStateFunction.seen.size() == 1)
   }
 
   test("a result vector can be closed more than once") {
@@ -1088,7 +1201,8 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
       val rows = spark.range(0, 30, 1, 1).select(plain(col("id"))).collect()
       assert(rows.toSeq == (0L until 30L).map(Row(_)))
       assert(PlainVector.created.get() == 5)
-      assert(PlainVector.closed.get() >= 5)
+      // Once by the operator above, and once by the node.
+      assert(PlainVector.closed.get() == 10)
     }
   }
 
@@ -1147,6 +1261,18 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
     val collatedDf = Seq("a", "B").toDF("s").select(collated(col("s")).as("r"))
     assert(collatedDf.schema("r").dataType == lcase)
     checkAnswer(collatedDf.where(col("r") === "b"), Row("B"))
+    // The type of a vector of Spark's own is exact.
+    val exact = ColumnarUserDefinedFunction.create("days_exact", Seq(LongType),
+      DayTimeIntervalType(DayTimeIntervalType.DAY), new OnHeapLongFunction(DayTimeIntervalType()))
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        spark.range(1).select(exact(col("id"))).collect()
+      },
+      condition = "COLUMNAR_UDF_RESULT_TYPE_MISMATCH",
+      parameters = Map(
+        "name" -> "`days_exact`",
+        "actualType" -> "\"INTERVAL DAY TO SECOND\"",
+        "expectedType" -> "\"INTERVAL DAY\""))
     val nested = ColumnarUserDefinedFunction.create("days_wrong", Seq(LongType),
       LongType, new ArrowDurationFunction)
     // A vector of another type is still rejected.
@@ -1345,11 +1471,12 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
     checkError(
       exception = intercept[AnalysisException](addOne(col("id"), col("id"))),
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`add_one`",
         "expectedNum" -> "1",
         "actualNum" -> "2",
-        "docroot" -> SPARK_DOC_ROOT))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("a qualified FILE result type cannot be registered") {

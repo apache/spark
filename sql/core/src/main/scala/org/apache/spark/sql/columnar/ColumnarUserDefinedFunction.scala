@@ -58,9 +58,10 @@ import org.apache.spark.util.ArrayImplicits._
  * The operator reads the arguments of a call as columns of its child, and evaluates together
  * the calls of one projection or filter. They are evaluated without leaving the columnar
  * format when the child is columnar and the arguments of all of them are columns of it, of the
- * types that the functions declare. If one argument of one of these calls is anything else,
- * including a column that is cast to the declared type, a row-based projection computes it
- * first, and its output is converted back to columns for all of these calls. A row-based
+ * types that the functions declare, or calls of columnar functions over such columns, which an
+ * operator of their own evaluates first. If one argument of one of these calls is anything
+ * else, including a column that is cast to the declared type, a row-based projection computes
+ * it first, and its output is converted back to columns for all of these calls. A row-based
  * operator below the calls, such as a filter over the scan, has the same effect.
  *
  * Limitations:
