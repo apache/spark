@@ -146,8 +146,16 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // Keep inferred filters off the plan until the other source pushdowns have run. Their
       // interactions with Spark-side filters vary, but they must not block an otherwise
       // independent pushdown.
-      val postScanFilters = postScanFiltersWithoutSubquery ++ normalizedFiltersOnNormalized ++
-        normalizedFiltersWithSubquery
+      // The filters on normalized columns keep their place among the others, because the scan
+      // decides from the order which filters may run before the checks.
+      val postScanFilters = if (normalizedFiltersOnNormalized.isEmpty) {
+        postScanFiltersWithoutSubquery ++ normalizedFiltersWithSubquery
+      } else {
+        (postScanFiltersWithoutSubquery ++ normalizedFiltersOnNormalized).sortBy { filter =>
+          val position = normalizedFilters.indexOf(filter)
+          if (position < 0) Int.MaxValue else position
+        } ++ normalizedFiltersWithSubquery
+      }
 
       // Compute the pushed filter expressions: the normalized filters that were fully pushed
       // down (i.e., not in postScanFilters). These are stored on the scan relation for potential

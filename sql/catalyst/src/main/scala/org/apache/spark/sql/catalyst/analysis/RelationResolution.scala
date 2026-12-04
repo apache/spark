@@ -428,7 +428,9 @@ class RelationResolution(
                 writePrivileges == null && !u.isStreaming
               cached <- lookupSharedRelationCache(catalog, ident, t, tableKey.stateOptions)
             } yield {
-              val updatedRelation = cached.copy(options = finalOptions)
+              // A plain read derives its CHAR/VARCHAR read mode from the session when
+              // ApplyCharTypePadding runs, not from the read that cached the relation.
+              val updatedRelation = cached.copy(options = finalOptions, charVarcharReadMode = None)
               updatedRelation.copyTagsFrom(cached)
               val nameParts = ident.toQualifiedNameParts(catalog)
               val aliasedRelation = SubqueryAlias(nameParts, updatedRelation)
@@ -494,7 +496,13 @@ class RelationResolution(
   private def adaptCachedRelation(cached: LogicalPlan, planId: Option[Long]): LogicalPlan = {
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
-        val newRelation = multi.newInstance()
+        // The cache may hold a relation that a reference of a view resolved, with the read mode
+        // that the view recorded. A plain read derives its own from the session, when
+        // ApplyCharTypePadding runs.
+        val newRelation = multi.newInstance() match {
+          case r: DataSourceV2Relation => r.copy(charVarcharReadMode = None)
+          case other => other
+        }
         newRelation.copyTagsFrom(multi)
         newRelation
     }

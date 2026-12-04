@@ -21,15 +21,18 @@ import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, QueryTest, Row, SparkSession, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, EqualTo, Expression, IsNotNull, Literal}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{InMemoryBaseTable, InMemoryTableCatalog, SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownRequiredColumns, V1Scan}
 import org.apache.spark.sql.execution.{FilterExec, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, PushedDownOperators}
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.SimpleTableProvider
+import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{CharType, IntegerType, StringType, StructType, VarcharType}
@@ -248,6 +251,29 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
+  test("under standard semantics, a filter that can fail does not move before the check") {
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true", scanOn) {
+      withTable("testcat.o") {
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          sql("CREATE TABLE testcat.o (id INT, v VARCHAR(3)) USING foo")
+          sql(s"INSERT INTO testcat.o VALUES (${Int.MaxValue}, 'abcdef'), (1, 'ab')")
+        }
+        // The addition overflows for the first row under ANSI, so it must not run before the
+        // check of the VARCHAR value, which the filter on that column written before it does not
+        // let it skip. The inferred IsNotNull filters cannot fail.
+        val df = sql("SELECT id FROM testcat.o WHERE v = 'ab' AND id + 1 > 0")
+        assert(!batchScanOf(df).preNormalizationFilters.exists(_.exists(_.isInstanceOf[Add])))
+        assert(failsLengthCheck(df))
+        // Unconditional filters on the other columns still run first.
+        val first = sql("SELECT v FROM testcat.o WHERE id = 1 AND v = 'ab'")
+        assert(batchScanOf(first).preNormalizationFilters.nonEmpty)
+        checkAnswer(first, Row("ab"))
+      }
+    }
+  }
+
   test("under standard semantics, the scan does not check a column that the query does not read") {
     withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
       withOverlongTable {
@@ -262,6 +288,7 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
   }
 
   Seq(
+    ("a V1 fallback scan", classOf[CharVarcharV1ScanTableProvider].getName),
     ("a scan that only reads columnar batches", classOf[CharVarcharColumnarTableProvider].getName),
     ("a local scan", classOf[CharVarcharLocalScanTableProvider].getName)
   ).foreach { case (name, format) =>
@@ -274,6 +301,93 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
             // The column that the query does not read holds an overlong value.
             checkAnswer(df.select("id").orderBy("id"), Seq(Row(1), Row(2), Row(3)))
             assert(failsLengthCheck(df.select("id", "v")), flag)
+          }
+        }
+      }
+    }
+  }
+
+  test("a V1 fallback scan with filters canonicalizes the same under different exprIds") {
+    val relation = new CharVarcharV1Relation(spark.sqlContext, CharVarcharRawData.schema)
+    def newScan(): RowDataSourceScanExec = {
+      val id = AttributeReference("id", IntegerType)()
+      val c = AttributeReference("c", StringType)()
+      RowDataSourceScanExec(Seq(id, c), CharVarcharRawData.schema, Set.empty, Set.empty,
+        PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
+        sparkContext.emptyRDD, relation, None, None, None, Seq(EqualTo(id, Literal(1))))
+    }
+    val (first, second) = (newScan(), newScan())
+    assert(first.output != second.output)
+    assert(first.canonicalized == second.canonicalized)
+  }
+
+  test("an inferred filter over a normalized column is not kept") {
+    val format = classOf[CharVarcharInferredFilterTableProvider].getName
+    def inferredNames(flag: (String, String)): Set[String] = withSQLConf(flag) {
+      val plan = spark.read.format(format).load().filter("id > 0").queryExecution.optimizedPlan
+      plan.collectFirst { case r: DataSourceV2ScanRelation => r }
+        .getOrElse(fail(s"no scan relation in:\n$plan"))
+        .inferredFilters.flatMap(_.references.map(_.name)).toSet
+    }
+    // The source infers that both columns are not null.
+    assert(inferredNames(scanOff) == Set("id", "c"))
+    assert(inferredNames(scanOn) == Set("id"))
+  }
+
+  test("a key layout over a normalized column is not planned into the scan") {
+    withTable("testcat.p") {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql("CREATE TABLE testcat.p (id INT, c CHAR(5)) USING foo PARTITIONED BY (c)")
+        sql("INSERT INTO testcat.p VALUES (1, 'ab'), (2, 'a'), (3, 'abcde')")
+      }
+      withSQLConf(scanOff) {
+        assert(batchScanOf(sql("SELECT id, c FROM testcat.p")).keyGroupedPartitioning.isDefined)
+      }
+      withSQLConf(scanOn) {
+        val df = sql("SELECT id, c FROM testcat.p")
+        assert(batchScanOf(df).keyGroupedPartitioning.isEmpty)
+        checkAnswer(df.orderBy("id"), Seq(Row(1, "ab   "), Row(2, "a    "), Row(3, "abcde")))
+      }
+    }
+  }
+
+  // The read mode of a relation comes from the session at analysis. A relation that an earlier
+  // read recorded a mode on must not hand it to a later read that analyzes under other settings,
+  // which here turns off the padding. Standard semantics would also tell, but reading a cached
+  // table under it fails on the schema refresh whichever way the scan reads.
+  private val noPadding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"
+
+  test("a fresh read of a cached table follows the current settings, not the cached read mode") {
+    withRawTable {
+      withSQLConf(scanOn) {
+        sql("CACHE TABLE testcat.t")
+      }
+      try {
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag, noPadding) {
+            checkAnswer(sql("SELECT c FROM testcat.t ORDER BY id"),
+              Seq(Row("ab"), Row("a"), Row("abcde")))
+          }
+        }
+      } finally {
+        sql("UNCACHE TABLE IF EXISTS testcat.t")
+      }
+    }
+  }
+
+  test("a read next to a view of the table follows the current settings, not the view's mode") {
+    withRawTable {
+      withTempView("tv") {
+        withSQLConf(scanOn) {
+          spark.table("testcat.t").createOrReplaceTempView("tv")
+        }
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag, noPadding) {
+            // The view keeps the mode it was analyzed with, so its CHAR values stay padded. The
+            // plain read of the same table in the query does not share it.
+            checkAnswer(
+              sql("SELECT tv.c, t.c FROM tv JOIN testcat.t t ON tv.id = t.id ORDER BY tv.id"),
+              Seq(Row("ab   ", "ab"), Row("a    ", "a"), Row("abcde", "abcde")))
           }
         }
       }
@@ -322,7 +436,9 @@ class CharVarcharV1ScanTable extends Table with SupportsRead {
       }
 
       override def build(): Scan = {
-        val required = requiredSchema
+        // The relation reports STRING for a CHAR or VARCHAR column, with the declared type in the
+        // field metadata, so its rows are not checked as they are converted.
+        val required = CharVarcharUtils.replaceCharVarcharWithStringInSchema(requiredSchema)
         new V1Scan {
           override def readSchema(): StructType = required
 
@@ -341,10 +457,18 @@ class CharVarcharV1Relation(context: SQLContext, requiredSchema: StructType)
 
   override def schema: StructType = requiredSchema
 
+  // A JDBC relation returns catalyst rows as they are, which are not checked or converted.
+  override def needConversion: Boolean = false
+
   override def buildScan(): RDD[Row] = {
     val ordinals = requiredSchema.map(field => CharVarcharRawData.schema.fieldIndex(field.name))
-    val rows = CharVarcharRawData.rows.map(row => Row.fromSeq(ordinals.map(row.get)))
-    SparkSession.active.sparkContext.makeRDD(rows)
+    val rows = CharVarcharRawData.rows.map { row =>
+      InternalRow.fromSeq(ordinals.map(row.get).map {
+        case s: String => UTF8String.fromString(s)
+        case other => other
+      })
+    }
+    SparkSession.active.sparkContext.makeRDD(rows).asInstanceOf[RDD[Row]]
   }
 }
 
@@ -439,6 +563,25 @@ class CharVarcharLocalScanTable extends Table with SupportsRead {
           InternalRow(row.getInt(0), UTF8String.fromString(row.getString(1)),
             UTF8String.fromString(row.getString(2)))
         }.toArray
+      }
+    }
+  }
+}
+
+/** A source whose scan builder infers that every column is not null, from any pushed filter. */
+class CharVarcharInferredFilterTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharColumnarTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new ScanBuilder with SupportsPushDownCatalystFilters {
+        override def pushFilters(filters: Seq[Expression]): Seq[Expression] = filters
+
+        override def inferredFilters: Seq[Expression] = Seq(
+          IsNotNull(AttributeReference("id", IntegerType)()),
+          IsNotNull(AttributeReference("c", StringType)()))
+
+        override def pushedFilters: Array[Predicate] = Array.empty
+
+        override def build(): Scan = new CharVarcharColumnarScan
       }
     }
   }

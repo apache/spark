@@ -479,11 +479,17 @@ case class DataSourceV2ScanRelation(
       case Some(v2Stats) =>
         val stats = DataSourceV2Relation.transformV2Stats(v2Stats, conf.defaultSizeInBytes, output)
         // The scan returns the padded values of the CHAR columns it normalizes, see
-        // `LogicalRelation.computeStats`.
+        // `LogicalRelation.computeStats`. The scan's attributes may take their metadata from a
+        // read schema that reports STRING for a CHAR column, so the raw types come from the
+        // relation attributes with the same exprIds, as `CharVarcharReadNormalization` does.
         if (relation.charVarcharReadMode.isEmpty) {
           stats
         } else {
-          EstimationUtils.padCharColumnStats(stats, output)
+          val relationAttrs = AttributeMap(relation.output.map(attr => attr -> attr))
+          val rawOutput = output.map { attr =>
+            relationAttrs.get(attr).fold(attr)(raw => attr.withMetadata(raw.metadata))
+          }
+          EstimationUtils.padCharColumnStats(stats, rawOutput)
         }
       case _ => defaultSizeOnlyStats
     }
