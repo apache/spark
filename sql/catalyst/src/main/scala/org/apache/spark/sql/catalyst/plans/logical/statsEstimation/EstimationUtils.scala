@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.plans.logical.statsEstimation
 import scala.collection.mutable.ArrayBuffer
 import scala.math.BigDecimal.RoundingMode
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, EmptyRow, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeSet, EmptyRow, Expression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types.{DecimalType, _}
@@ -112,6 +112,35 @@ object EstimationUtils {
           ColumnStat(Some(1), Some(value), Some(value), Some(0), Some(size), Some(size), None, 2)
         }
         alias.toAttribute -> columnStat
+    }
+  }
+
+  /**
+   * Adjusts the statistics of the CHAR columns of a relation whose scan pads their values, as
+   * `getAliasStats` does for the padding above a relation. The padding of a scan is not an
+   * expression of the plan, so the relation applies it to its own statistics. When the statistics
+   * have a row count, the size is estimated again from the padded lengths, as `ProjectEstimation`
+   * estimates the size of the padding projection.
+   */
+  def padCharColumnStats(stats: Statistics, output: Seq[Attribute]): Statistics = {
+    // The raw type of a column is parsed from its metadata only when the column has statistics.
+    val padded = if (stats.attributeStats.isEmpty) Nil else output.flatMap { attr =>
+      stats.attributeStats.get(attr).flatMap { stat =>
+        CharVarcharUtils.getRawType(attr.metadata).collect {
+          case CharType(n, _) => attr -> padToCharLength(stat, n)
+        }
+      }
+    }
+    if (padded.isEmpty) {
+      stats
+    } else {
+      val paddedSet = AttributeSet(padded.map(_._1))
+      val attributeStats = AttributeMap(
+        stats.attributeStats.toSeq.filterNot { case (attr, _) => paddedSet.contains(attr) } ++
+          padded)
+      val sizeInBytes = stats.rowCount.fold(stats.sizeInBytes)(
+        getOutputSize(output, _, attributeStats))
+      stats.copy(sizeInBytes = sizeInBytes, attributeStats = attributeStats)
     }
   }
 

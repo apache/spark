@@ -5606,6 +5606,21 @@ object functions {
   def floor(columnName: String): Column = floor(Column(columnName))
 
   /**
+   * Computes the greatest common divisor of the two given values. The result is non-negative, and
+   * is 0 when both values are 0.
+   *
+   * @param l
+   *   the first value. A column that evaluates to an integral.
+   * @param r
+   *   the second value. A column that evaluates to an integral.
+   * @group math_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a long.
+   */
+  def gcd(l: Column, r: Column): Column = Column.fn("gcd", l, r)
+
+  /**
    * Returns the greatest value of the list of values, skipping null values. This function takes
    * at least 2 parameters. It will return null iff all parameters are null.
    *
@@ -5774,6 +5789,21 @@ object functions {
    *   Returns a column that evaluates to a double.
    */
   def hypot(l: Double, rightName: String): Column = hypot(l, Column(rightName))
+
+  /**
+   * Computes the least common multiple of the two given values. The result is non-negative, and
+   * is 0 when either value is 0.
+   *
+   * @param l
+   *   the first value. A column that evaluates to an integral.
+   * @param r
+   *   the second value. A column that evaluates to an integral.
+   * @group math_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a long.
+   */
+  def lcm(l: Column, r: Column): Column = Column.fn("lcm", l, r)
 
   /**
    * Returns the least value of the list of values, skipping null values. This function takes at
@@ -11626,6 +11656,9 @@ object functions {
    * NULL-containing array that needs an implicit element cast fails analysis. For example, SQL
    * `array(0.5D, NULL)` is accepted, but `array(0.5, NULL)` fails.
    *
+   * An empty sketch, such as the one that `kll_sketch_agg_bigint` returns for no non-NULL input
+   * values, also returns NULL, but a rank outside [0, 1] still fails.
+   *
    * @param sketch
    *   The KLL bigint sketch binary representation. A column that evaluates to a binary.
    * @param rank
@@ -11648,6 +11681,9 @@ object functions {
    * NULL-containing array that needs an implicit element cast fails analysis. For example, SQL
    * `array(0.5D, NULL)` is accepted, but `array(0.5, NULL)` fails.
    *
+   * An empty sketch, such as the one that `kll_sketch_agg_float` returns for no non-NULL input
+   * values, also returns NULL, but a rank outside [0, 1] still fails.
+   *
    * @param sketch
    *   The KLL float sketch binary representation. A column that evaluates to a binary.
    * @param rank
@@ -11669,6 +11705,9 @@ object functions {
    * has element type DOUBLE, NULL elements are treated as 0.0, requesting the minimum quantile. A
    * NULL-containing array that needs an implicit element cast fails analysis. For example, SQL
    * `array(0.5D, NULL)` is accepted, but `array(0.5, NULL)` fails.
+   *
+   * An empty sketch, such as the one that `kll_sketch_agg_double` returns for no non-NULL input
+   * values, also returns NULL, but a rank outside [0, 1] still fails.
    *
    * @param sketch
    *   The KLL double sketch binary representation. A column that evaluates to a binary.

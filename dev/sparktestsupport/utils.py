@@ -18,6 +18,7 @@
 import itertools
 import os
 import subprocess
+from argparse import ArgumentTypeError
 from collections.abc import Sequence
 
 from sparktestsupport import modules
@@ -62,6 +63,9 @@ def identify_changed_files_from_git_commits(patch_sha, target_branch=None, targe
     """
     Given a git commit and target ref, use the set of files changed in the diff in order to
     determine which modules' tests should be run.
+
+    Uses ``--no-renames`` so a moved file is listed as a deletion of its old path plus an
+    addition of its new path. Without that flag, git reports only the old path.
     """
     if target_branch is None and target_ref is None:
         raise AttributeError("must specify either target_branch or target_ref")
@@ -73,7 +77,8 @@ def identify_changed_files_from_git_commits(patch_sha, target_branch=None, targe
     else:
         diff_target = target_ref
     raw_output = subprocess.check_output(
-        ["git", "diff", "--name-only", patch_sha, diff_target], universal_newlines=True
+        ["git", "diff", "--name-only", "--no-renames", patch_sha, diff_target],
+        universal_newlines=True,
     )
     # Remove any empty strings
     return [f for f in raw_output.split("\n") if f]
@@ -91,7 +96,7 @@ def determine_modules_to_test(changed_modules, deduplicated=True):
     >>> [x.name for x in determine_modules_to_test([modules.core])]
     ['root']
     >>> [x.name for x in determine_modules_to_test([modules.graphx])]
-    ['graphx', 'examples', 'graph']
+    ['graphx', 'graph', 'examples']
     """
     modules_to_test = set()
     for module in changed_modules:
@@ -109,6 +114,32 @@ def determine_modules_to_test(changed_modules, deduplicated=True):
     return toposort_flatten(
         {m: set(m.dependencies).intersection(modules_to_test) for m in modules_to_test}, sort=True
     )
+
+
+def parse_test_modules(value: str) -> list[modules.Module]:
+    """
+    Resolve a comma-separated ``--modules`` value to modules from ``modules.all_modules``.
+
+    Names are stripped and blank entries are ignored. The result follows
+    input order and contains no duplicates. ``ArgumentTypeError`` is raised
+    when no name remains or any name is unknown. Unknown names are quoted in the
+    order given.
+
+    >>> [m.name for m in parse_test_modules(" graphx, ,core,graphx ")]
+    ['graphx', 'core']
+    """
+    names = list(dict.fromkeys(name.strip() for name in value.split(",") if name.strip()))
+    if not names:
+        raise ArgumentTypeError("no module names were provided")
+    by_name = {module.name: module for module in modules.all_modules}
+    unknown = [name for name in names if name not in by_name]
+    if unknown:
+        unknown_str = ", ".join(repr(name) for name in unknown)
+        supported_str = ", ".join(sorted(by_name))
+        raise ArgumentTypeError(
+            f"unrecognized module(s): {unknown_str}. Supported modules: {supported_str}"
+        )
+    return [by_name[name] for name in names]
 
 
 def determine_shell_script_test_goals(
