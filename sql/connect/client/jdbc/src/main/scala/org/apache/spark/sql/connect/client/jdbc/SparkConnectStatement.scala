@@ -133,8 +133,11 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
         resultSet = new SparkConnectResultSet(sparkResult, this)
         true
       } else {
-        updateCount = extractUpdateCount(sparkResult)
-        sparkResult.close()
+        try {
+          updateCount = extractUpdateCount(sparkResult)
+        } finally {
+          sparkResult.close()
+        }
         false
       }
     }
