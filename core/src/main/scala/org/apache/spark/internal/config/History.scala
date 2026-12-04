@@ -348,6 +348,40 @@ private[spark] object History {
       .booleanConf
       .createWithDefault(true)
 
+  val CUSTOM_DRIVER_LOG_URL = ConfigBuilder("spark.history.custom.driver.log.url")
+    .doc("Specifies custom spark driver log url for supporting external log service instead of " +
+      "using cluster managers' driver log urls in the history server. The pattern can use the " +
+      "attributes recorded together with the driver log urls in the event log. {{APP_ID}}, " +
+      "the application ID, is provided to every driver that recorded no log urls, e.g. on " +
+      "Kubernetes and in client or local mode. So in a history server that reads the event " +
+      "logs of several cluster managers, a pattern that uses only {{APP_ID}} links all of " +
+      "these drivers, and in local mode, where tasks run on the driver, also their task rows. " +
+      "If this is not set or not applied to an incomplete application, or if the pattern " +
+      s"cannot be filled, ${CUSTOM_EXECUTOR_LOG_URL.key} applies to the driver as to the " +
+      "executors, and if that cannot be filled either, the original driver log urls are shown. " +
+      "Whether this applies to incomplete applications is controlled by " +
+      "spark.history.custom.driver.log.url.applyIncompleteApplication. " +
+      "This configuration has no effect on a live application, it only affects the history server.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .stringConf
+    .createOptional
+
+  val APPLY_CUSTOM_DRIVER_LOG_URL_TO_INCOMPLETE_APP =
+    ConfigBuilder("spark.history.custom.driver.log.url.applyIncompleteApplication")
+      .doc("Whether to apply custom driver log url, as specified by " +
+        s"${CUSTOM_DRIVER_LOG_URL.key}, to incomplete application as well. If this is false, " +
+        "the driver of an incomplete application is handled as if " +
+        s"${CUSTOM_DRIVER_LOG_URL.key} were not set, so ${CUSTOM_EXECUTOR_LOG_URL.key} applies " +
+        s"to it as specified by ${APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP.key}. This " +
+        s"has no effect if ${CUSTOM_DRIVER_LOG_URL.key} is not set. If this is not set, the " +
+        s"value of ${APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP.key} is used. " +
+        "Even if this is true, this still only affects the behavior of the history server, " +
+        "not running spark applications.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .fallbackConf(APPLY_CUSTOM_EXECUTOR_LOG_URL_TO_INCOMPLETE_APP)
+
   val HYBRID_STORE_ENABLED = ConfigBuilder("spark.history.store.hybridStore.enabled")
     .doc("Whether to use HybridStore as the store when parsing event logs. " +
       "HybridStore will first write data to an in-memory store and having a background thread " +

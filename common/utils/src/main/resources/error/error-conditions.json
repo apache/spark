@@ -2071,6 +2071,11 @@
           "Cannot drop all fields in struct."
         ]
       },
+      "CAST_VARIANT_TO_NON_NULLABLE_TARGET" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType>, because the target type has a non-nullable struct field, or a non-nullable array element or map value of a type other than \"VARIANT\", and the cast returns NULL there for a missing key or a JSON null. Make that field, element or value nullable in the target type. To restore the previous behavior, set <config> to \"true\"."
+        ]
+      },
       "CAST_WITHOUT_SUGGESTION" : {
         "message" : [
           "cannot cast <srcType> to <targetType>."
@@ -2476,6 +2481,11 @@
       "INVALID_INPUT_ORDINAL" : {
         "message" : [
           "The lookup result cursor returned the input ordinal <ordinal>, but the request had <numParameterRows> parameter rows."
+        ]
+      },
+      "INVALID_RESULT_TYPE" : {
+        "message" : [
+          "`<method>` returned a value of the type <type>, but it must return <expected>."
         ]
       },
       "INVALID_SELECTED_PREDICATE_POSITION" : {
@@ -5315,6 +5325,12 @@
       }
     },
     "sqlState" : "KD002"
+  },
+  "INVALID_MEASURE_FUNCTION_USAGE" : {
+    "message" : [
+      "The MEASURE function can only be applied to a measure column of a metric view in an aggregation over the metric view, but found <sqlExpr>."
+    ],
+    "sqlState" : "42K0E"
   },
   "INVALID_METRIC_VIEW_YAML" : {
     "message" : [
