@@ -710,7 +710,6 @@ the cluster.
 
 When there exists a log collection system, you can expose it at Spark Driver `Executors` tab UI. For example,
 
-{% raw %}
 ```
 {% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}'{% endraw %}
 ```
@@ -722,6 +721,7 @@ spark.executorEnv.SPARK_EXECUTOR_ATTRIBUTE_YOUR_VAR='$(EXISTING_EXECUTOR_ENV_VAR
 {% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'{% endraw %}
 ```
 
+{% raw %}
 The driver log link works the same way with `spark.ui.custom.driver.log.url`. For example,
 
 ```
