@@ -8430,6 +8430,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val JSON_TABLE_STREAM_ROWS =
+    buildConf("spark.sql.json.jsonTable.streamRows")
+      .internal()
+      .doc("Chooses how JSON_TABLE reads a row path that ends in [*]; any other row path yields " +
+        "at most one row and is read the same way whatever this is set to. When true, " +
+        "JSON_TABLE first checks that a JSON document is well-formed and then reads its rows " +
+        "one at a time, so that it holds one row in memory and a LIMIT stops reading early. " +
+        "When false, it reads the document only once, which is faster, but holds all of the " +
+        "document's rows in memory until the end of the document. A document whose rows fail " +
+        "to read is then read again as when true, so both settings return the same rows and " +
+        "errors.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val JSON_USE_UNSAFE_ROW =
     buildConf("spark.sql.json.useUnsafeRow")
       .doc("When set to true, use UnsafeRow to represent struct result in the JSON parser. It " +
@@ -11644,6 +11660,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def avroFilterPushDown: Boolean = getConf(AVRO_FILTER_PUSHDOWN_ENABLED)
 
   def jsonEnablePartialResults: Boolean = getConf(JSON_ENABLE_PARTIAL_RESULTS)
+
+  def jsonTableStreamRows: Boolean = getConf(JSON_TABLE_STREAM_ROWS)
 
   def jsonEnableDateTimeParsingFallback: Option[Boolean] =
     getConf(LEGACY_JSON_ENABLE_DATE_TIME_PARSING_FALLBACK)
