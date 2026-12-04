@@ -5695,7 +5695,7 @@ class AdaptiveQueryExecSuite
   test("SPARK-59122: query stage preparation keeps the union barriers around EnsureRequirements") {
     // `EnsureRequirements` asks a `UnionExec` what it reports, and `StampUnionDecisions` freezes
     // that answer so every rule below it and the execution read what the exchanges were planned
-    // against. `SnapshotUnionPreparationConf` has to run first, or the value the stamp reads
+    // against. `SnapshotPreparationConf` has to run first, or the value the stamp reads
     // is whatever `conf` says by then rather than the one `EnsureRequirements` saw. Shuffle
     // push-down runs under that snapshot before the stamp fixes the rebuilt unions. An injected
     // rule cannot land between these preparation rules, but an edit to the list can. AQE builds
@@ -5712,7 +5712,7 @@ class AdaptiveQueryExecSuite
       }
       assert(aqe.isDefined, s"expected an AdaptiveSparkPlanExec:\n${df.queryExecution}")
       val rules = aqe.get.queryStagePreparationRules
-      val snapshot = rules.indexWhere(_.isInstanceOf[SnapshotUnionPreparationConf])
+      val snapshot = rules.indexWhere(_.isInstanceOf[SnapshotPreparationConf])
       val ensureRequirements = rules.indexWhere(_.isInstanceOf[EnsureRequirements])
       // Both barriers, not the first one: the list ends with a second `StampUnionDecisions` for a
       // union an injected prep rule created, and asking only for the first index would let that one

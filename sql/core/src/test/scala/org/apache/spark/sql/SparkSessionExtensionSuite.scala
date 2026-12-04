@@ -1465,7 +1465,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     // have no record and answered live. A rule planning requirements over it could then elide an
     // exchange over a concrete partitioning while the barrier stamped the preparation's value and
     // execution concatenated, which puts one group in two partitions.
-    // `SnapshotUnionPreparationConf.before` lists a snapshot pass ahead of each injected rule.
+    // `SnapshotPreparationConf.before` lists a snapshot pass ahead of each injected rule.
     val seen = ListBuffer.empty[Partitioning]
     checkInjectedUnionIsStamped(
       create { extensions =>

@@ -844,7 +844,7 @@ object QueryExecution {
       verifyCTEReuse: Boolean = false): Seq[Rule[SparkPlan]] = {
     // Read once here so that both union barriers below, and the codegen gate they stamp for, answer
     // from the same values however long preparation takes.
-    val unionConf = UnionConfSnapshot(sparkSession.sessionState.conf)
+    val preparationConf = PreparationConfSnapshot(sparkSession.sessionState.conf)
     val ensureRequirements = EnsureRequirements()
     // `AdaptiveSparkPlanExec` is a leaf node. If inserted, all the following rules will be no-op
     // as the original plan is hidden behind `AdaptiveSparkPlanExec`.
@@ -864,18 +864,18 @@ object QueryExecution {
       // before `PlanDynamicPruningFilters`, which reuses a broadcast for a DPP filter only when it
       // matches the filter's build plan. That plan has no per-partition bloom filters. So a scan
       // this rule plans without its bloom filters lets the broadcast above it match.
-      SizePerPartitionStorageFilters(ensureRequirements, unionConf),
+      SizePerPartitionStorageFilters(ensureRequirements, preparationConf),
       PlanDynamicPruningFilters(sparkSession),
       PlanSubqueries(sparkSession),
       RemoveRedundantProjects,
       // Must run before `EnsureRequirements`, which asks a `UnionExec` what it reports: it
       // records the conf that answer depends on, so the following `StampUnionDecisions` freezes the
       // decision under the same value the exchanges were planned against.
-      new SnapshotUnionPreparationConf(unionConf),
+      new SnapshotPreparationConf(preparationConf),
       ensureRequirements,
       // Must run after `EnsureRequirements`: it fixes each `UnionExec`'s partitioning decision, and
       // the answer to fix is the one the exchanges around it were planned against.
-      new StampUnionDecisions(unionConf),
+      new StampUnionDecisions(preparationConf),
       // After EnsureRequirements, whose exchanges it must see. Not gated on streaming, since a
       // batch plan can embed an already-planned stateful subtree.
       InsertShuffleBeforeStatefulCartesianProduct,
@@ -907,12 +907,12 @@ object QueryExecution {
       // shuffle's input width is unknown, so `EnablePipelinedShuffle` keeps such a plan regular.
       PackV2ScanPartitions,
       ApplyColumnarRulesAndInsertTransitions(
-        SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
+        SnapshotPreparationConf.after(preparationConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),
       // A barrier for a `UnionExec` an injected columnar rule just created, which has no decision
       // yet and would otherwise take one wherever it is first asked. A decision already stamped on
       // a node is kept.
-      new StampUnionDecisions(unionConf),
+      new StampUnionDecisions(preparationConf),
       CollapseCodegenStages()) ++
       (if (subquery) {
         Nil
