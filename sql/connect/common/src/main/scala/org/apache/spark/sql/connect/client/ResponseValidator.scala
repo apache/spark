@@ -61,17 +61,23 @@ class ResponseValidator extends Logging {
     isSessionActive.getAcquire
   }
 
+  private[client] def invalidateSessionOnError(error: Throwable): Unit = error match {
+    case e: StatusRuntimeException
+        if e.getStatus.getCode == Status.Code.INTERNAL &&
+          (e.getMessage.contains("[INVALID_HANDLE.SESSION_CHANGED]") ||
+            e.getMessage.contains("[INVALID_HANDLE.SESSION_CLOSED]") ||
+            (serverSideSessionId.isDefined &&
+              e.getMessage.contains("[INVALID_HANDLE.SESSION_NOT_FOUND]"))) =>
+      isSessionActive.setRelease(false)
+    case _ =>
+  }
+
   private def withSessionErrorHandling[T](fn: => T): T = {
     try {
       fn
     } catch {
-      case e: StatusRuntimeException
-          if e.getStatus.getCode == Status.Code.INTERNAL &&
-            (e.getMessage.contains("[INVALID_HANDLE.SESSION_CHANGED]") ||
-              e.getMessage.contains("[INVALID_HANDLE.SESSION_CLOSED]") ||
-              (serverSideSessionId.isDefined &&
-                e.getMessage.contains("[INVALID_HANDLE.SESSION_NOT_FOUND]"))) =>
-        isSessionActive.setRelease(false)
+      case e: StatusRuntimeException =>
+        invalidateSessionOnError(e)
         throw e
     }
   }
