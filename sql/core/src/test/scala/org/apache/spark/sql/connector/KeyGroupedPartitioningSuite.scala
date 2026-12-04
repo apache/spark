@@ -5084,8 +5084,14 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
               assert(sampleRows.map(_.getInt(0)) == sampleRows.map(_.getInt(0)).sorted)
             }
             val samplePlan = sampleDf.queryExecution.executedPlan
-            assert(collectAllShuffles(samplePlan).isEmpty)
-            assert(samplePlan.execute().getNumPartitions == 3)
+            if (orderClause.endsWith("DESC")) {
+              // Ordering descending cannot reorder `xs` below `SampleExec`, so it falls back to 1
+              // range shuffle.
+              assert(collectAllShuffles(samplePlan).size == 1)
+            } else {
+              assert(collectAllShuffles(samplePlan).isEmpty)
+              assert(samplePlan.execute().getNumPartitions == 3)
+            }
 
             val obs = Observation()
             val xlDf = spark.table("testcat.ns.xl").as("xl")
@@ -5143,8 +5149,8 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             }
             val seqPlan = seqJoinDf.queryExecution.executedPlan
             if (orderClause.endsWith("DESC")) {
-              // Finding 13: ordering descending cannot reorder `xs` below
-              // `AttachDistributedSequenceExec`, so it falls back to 1 range shuffle.
+              // Ordering descending cannot reorder `xs` below `AttachDistributedSequenceExec`,
+              // so it falls back to 1 range shuffle.
               assert(collectAllShuffles(seqPlan).size == 1)
             } else {
               assert(collectAllShuffles(seqPlan).isEmpty)
@@ -5159,7 +5165,7 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             |SELECT /*+ MERGE(s, xl) */ xl.id, xl.data, s.v
             |FROM (SELECT id, v FROM testcat.ns.xs TABLESAMPLE (50 PERCENT) REPEATABLE (7)) s
             |RIGHT JOIN testcat.ns.xl ON s.id = xl.id
-            |ORDER BY xl.id DESC
+            |ORDER BY xl.id
             |""".stripMargin)
         val rightSampleRows = rightSampleDf.collect().toSeq
         val rightId1Sampled = rightSampleRows
@@ -5205,10 +5211,10 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             |SELECT /*+ MERGE(l, xs) */ l.id, l.data, xs.v
             |FROM (SELECT id, data FROM testcat.ns.xl TABLESAMPLE (90 PERCENT) REPEATABLE (7)) l
             |JOIN testcat.ns.xs ON l.id = xs.id
-            |ORDER BY l.id DESC
+            |ORDER BY l.id
             |""".stripMargin)
         val splitSampleRows = splitSampleDf.collect().toSeq
-        assert(splitSampleRows.map(_.getInt(0)) == splitSampleRows.map(_.getInt(0)).sorted.reverse)
+        assert(splitSampleRows.map(_.getInt(0)) == splitSampleRows.map(_.getInt(0)).sorted)
         val splitSamplePlan = splitSampleDf.queryExecution.executedPlan
         assert(collectAllShuffles(splitSamplePlan).isEmpty)
         assert(splitSamplePlan.execute().getNumPartitions == 15)
@@ -5345,6 +5351,61 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
     }
   }
 
+  test("SPARK-60579: ORDER BY does not reorder scans below a sample") {
+    val cols = Array(Column.create("id", IntegerType), Column.create("v", IntegerType))
+    createTable("rsplit", cols, Array(identity("id")))
+    val values = (for {
+      id <- 1 to 8
+      v <- 1 to 50
+    } yield s"($id, ${id * 100 + v})").mkString(", ")
+    sql(s"INSERT INTO testcat.ns.rsplit VALUES $values")
+
+    createTable("rsplit2", cols, Array(identity("id")))
+    val values2 = (1 to 8).map(id => s"($id, $id)").mkString(", ")
+    sql(s"INSERT INTO testcat.ns.rsplit2 VALUES $values2")
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        val Array(s0, s1) = spark.table("testcat.ns.rsplit").randomSplit(Array(0.5, 0.5), 7L)
+        val s0Set = s0.collect().toSet
+        val s1Set = s1.collect().toSet
+        assert(s0Set.intersect(s1Set).isEmpty)
+        assert(s0Set.size + s1Set.size == 400)
+
+        val descDf = s0.orderBy(col("id").desc)
+        val descRows = descDf.collect().toSeq
+        assert(descRows.map(_.getInt(0)) == descRows.map(_.getInt(0)).sorted.reverse)
+        assert(descRows.toSet == s0Set)
+        assert(descRows.toSet.intersect(s1Set).isEmpty)
+        assert(collectAllShuffles(descDf.queryExecution.executedPlan).size == 1)
+
+        val ascDf = s0.orderBy(col("id").asc)
+        val ascRows = ascDf.collect().toSeq
+        assert(ascRows.map(_.getInt(0)) == ascRows.map(_.getInt(0)).sorted)
+        assert(ascRows.toSet == s0Set)
+        assert(collectAllShuffles(ascDf.queryExecution.executedPlan).isEmpty)
+
+        // PartitioningCollection layout from an inner SPJ below a sample.
+        val Array(j0, j1) = sql(
+          "SELECT /*+ MERGE(a, b) */ a.id AS a, b.id AS b, a.v " +
+            "FROM testcat.ns.rsplit a JOIN testcat.ns.rsplit2 b ON a.id = b.id")
+          .randomSplit(Array(0.5, 0.5), 7L)
+        val j0Set = j0.collect().toSet
+        val j1Set = j1.collect().toSet
+        assert(j0Set.intersect(j1Set).isEmpty)
+        val joinDescDf = j0.orderBy(col("a").desc)
+        val joinDescRows = joinDescDf.collect().toSeq
+        assert(joinDescRows.map(_.getInt(0)) == joinDescRows.map(_.getInt(0)).sorted.reverse)
+        assert(joinDescRows.toSet == j0Set)
+        assert(joinDescRows.toSet.intersect(j1Set).isEmpty)
+        assert(collectAllShuffles(joinDescDf.queryExecution.executedPlan).size == 1)
+      }
+    }
+  }
+
   test("SPARK-58996: partially clustered join keeps its alignment when EnsureRequirements " +
     "re-runs") {
     val cols = Array(Column.create("id", LongType), Column.create("data", StringType))
@@ -5475,8 +5536,7 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         assert(nestedRepRows.take(2).map(r => (r.getLong(0), r.getInt(2))) ==
           Seq((3L, 1), (2L, 1)))
         assert(nestedRepRows.drop(2).map(r => (r.getLong(0), r.getInt(2))) ==
-          Seq.fill(30)((1L, 1)) ++ Seq.fill(30)((1L, 2)) ||
-          nestedRepRows.drop(2).grouped(2).forall(_.map(_.getInt(2)) == Seq(1, 2)))
+          Seq.fill(30)((1L, 1)) ++ Seq.fill(30)((1L, 2)))
         assert(nestedRepRows.count(r => r.getLong(0) == 1L && r.getInt(2) == 1) == 30)
         assert(nestedRepRows.count(r => r.getLong(0) == 1L && r.getInt(2) == 2) == 30)
         // ORDER BY ya_big.id DESC, sub.rn ASC requires a global sort on (id DESC, rn ASC), while
@@ -5513,6 +5573,63 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             |""".stripMargin)
         checkAnswer(aggAboveDf, Seq(Row(1L, 2L), Row(2L, 1L), Row(3L, 1L)))
         assert(collectAllShuffles(aggAboveDf.queryExecution.executedPlan).size == 1)
+
+        // Subset-key join where the re-run reorders the join predicates (`[c, a]` -> `[a, c]`)
+        // after `joinKeyPositions` narrows the scans' reported layout, both with one split and
+        // with two splits on the matching key.
+        val reordCols = Array(
+          Column.create("a", IntegerType),
+          Column.create("b", IntegerType),
+          Column.create("c", IntegerType),
+          Column.create("d", StringType))
+        val reordParts = Array(bucket(2, "a"), identity("b"), bucket(2, "c"))
+        createTable("reord_l1", reordCols, reordParts)
+        sql("INSERT INTO testcat.ns.reord_l1 VALUES " +
+          "(0, 1, 2, 'l1'), (1, 1, 1, 'f1'), (0, 1, 1, 'f2'), (1, 1, 0, 'f3')")
+        createTable("reord_l2", reordCols, reordParts)
+        sql("INSERT INTO testcat.ns.reord_l2 VALUES " +
+          "(0, 1, 2, 'l1'), (0, 2, 2, 'l2'), (1, 1, 1, 'f1'), (1, 2, 1, 'f2'), (1, 3, 1, 'f3')")
+        createTable("reord_r", reordCols, reordParts)
+        sql("INSERT INTO testcat.ns.reord_r VALUES (2, 9, 0, 'r1'), (0, 9, 2, 'r2')")
+
+        val reordDf1 = sql(
+          """
+            |SELECT /*+ MERGE(l, r) */ l.d, r.d, l.b, r.b
+            |FROM testcat.ns.reord_l1 l JOIN testcat.ns.reord_r r ON l.c = r.c AND l.a = r.a
+            |""".stripMargin)
+        checkAnswer(reordDf1, Seq(Row("l1", "r2", 1, 9)))
+        assert(collectAllShuffles(reordDf1.queryExecution.executedPlan).isEmpty)
+
+        val reordDf2 = sql(
+          """
+            |SELECT /*+ MERGE(l, r) */ l.d, r.d, l.b, r.b
+            |FROM testcat.ns.reord_l2 l JOIN testcat.ns.reord_r r ON l.c = r.c AND l.a = r.a
+            |""".stripMargin)
+        checkAnswer(reordDf2, Seq(Row("l1", "r2", 1, 9), Row("l2", "r2", 2, 9)))
+        assert(collectAllShuffles(reordDf2.queryExecution.executedPlan).isEmpty)
+
+        // Unpartitioned window (`AllTuples`) over a single-key replicated side stays unshuffled
+        // instead of gathering all replicas into `SinglePartition` on the re-run.
+        createTable("pbig", cols, Array(identity("id")))
+        val pbigValues = (1 to 9).map(i => s"(1, 'b$i')").mkString(", ")
+        sql(s"INSERT INTO testcat.ns.pbig VALUES $pbigValues")
+        createTable("psmall", cols, Array(identity("id")))
+        sql("INSERT INTO testcat.ns.psmall VALUES (1, 's1'), (1, 's2'), (1, 's3')")
+        val allTuplesRepDf = sql(
+          """
+            |SELECT /*+ MERGE(b, s) */ b.id, b.data, s.rn
+            |FROM testcat.ns.pbig b JOIN (
+            |  SELECT id, row_number() OVER (ORDER BY data) AS rn FROM testcat.ns.psmall
+            |) s ON b.id = s.id
+            |""".stripMargin)
+        val allTuplesRepRows = allTuplesRepDf.collect().toSeq
+        assert(allTuplesRepRows.size == 27)
+        assert(allTuplesRepRows.count(_.getInt(2) == 1) == 9)
+        assert(allTuplesRepRows.count(_.getInt(2) == 2) == 9)
+        assert(allTuplesRepRows.count(_.getInt(2) == 3) == 9)
+        val allTuplesRepPlan = allTuplesRepDf.queryExecution.executedPlan
+        assert(collectAllShuffles(allTuplesRepPlan).isEmpty)
+        assert(allTuplesRepPlan.execute().getNumPartitions == 9)
       }
     }
   }
