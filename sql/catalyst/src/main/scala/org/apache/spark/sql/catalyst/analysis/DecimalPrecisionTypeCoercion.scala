@@ -299,8 +299,14 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val scale = Literal(commonType.scale)
             (EqualTo(RoundFloor(element, scale), RoundCeil(element, scale)), commonType)
           } else {
-            val bound = Decimal(BigDecimal(10).pow(valueType.precision - valueType.scale),
-              keyDecimalType.precision, keyDecimalType.scale)
+            // The keys that fit in the integral digits of `key` are those below 10^digits. A
+            // key type with a negative scale holds only multiples of 10^-scale, and cannot hold
+            // a smaller power of ten, which would round to zero. Below 10^-scale, only 0 fits
+            // anyway, so the cutoff is the larger of the two powers, exact in the key type: the
+            // keys have more integral digits than `key`.
+            val digits = math.max(valueType.precision - valueType.scale, -keyDecimalType.scale)
+            val bound = Decimal(BigDecimal(10).pow(digits), keyDecimalType.precision,
+              keyDecimalType.scale)
             (LessThan(Abs(element), Literal(bound, keyDecimalType)), valueType)
           }
           val matching = ArrayFilter(keys, LambdaFunction(canEqual, Seq(element)))

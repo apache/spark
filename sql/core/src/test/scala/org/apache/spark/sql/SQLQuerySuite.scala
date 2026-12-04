@@ -3390,6 +3390,28 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             Row(i, in(a, Seq(b, None)), in(b, Seq(decimal("1.001"), decimal("0.6505"), None)),
               in(b, Seq(decimal("0.6505"))), notIn, in(b, Seq(a, z)))
           })
+        // BIGINT vs DECIMAL(38, 20), whose common type DECIMAL(38, 18) rounds d.
+        val columns = Seq("a", "b", "z", "q", "d")
+        val table: Seq[(Int, Map[String, Option[BigDecimal]])] = rows.zipWithIndex.map {
+          case (r, i) => i -> columns.zip(r.productIterator.map(v => decimal(v.toString))).toMap
+        } ++ Seq(
+          97 -> columns.map(_ -> None).toMap,
+          98 -> Map("a" -> None, "b" -> decimal("1.0"), "z" -> decimal("1"), "q" -> None,
+            "d" -> decimal("1.0")),
+          99 -> Map("a" -> decimal("1.0"), "b" -> None, "z" -> None, "q" -> decimal("1"),
+            "d" -> None))
+        def not(x: Any): Any = x match {
+          case b: Boolean => !b
+          case _ => null
+        }
+        checkAnswer(
+          sql("SELECT id, q IN (d), q IN (d, NULL), d IN (q, 7), q NOT IN (d, 0), " +
+            "q IN (5.00000000000000000001, 7.00000000000000000000) FROM t"),
+          table.map { case (i, r) =>
+            Row(i, in(r("q"), Seq(r("d"))), in(r("q"), Seq(r("d"), None)),
+              in(r("d"), Seq(r("q"), decimal("7"))), not(in(r("q"), Seq(r("d"), decimal("0")))),
+              in(r("q"), Seq(decimal("5.00000000000000000001"), decimal("7"))))
+          })
 
         // Expressions built from comparisons.
         checkAnswer(
@@ -3412,35 +3434,62 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           sql("SELECT map_contains_key(map(a, 0), CAST(NULL AS DECIMAL(38, 3))) FROM t " +
             "WHERE id = 0"),
           Row(null))
+        // The key type DECIMAL(1, -37) cannot hold the cutoff 10^36 for the integral digits of
+        // DECIMAL(38, 2), so the cutoff for the keys that can match must not round to zero.
+        withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+          checkAnswer(
+            sql("SELECT map_contains_key(map(0E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(0E37BD, 1), CAST(0.01 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(1E37BD, 1), CAST(0 AS DECIMAL(38, 2)))"),
+            Row(true, false, false))
+        }
 
         val as = rows.map(_._1) :+ "1.0"
         val bs = rows.map(_._2) :+ "1.0"
         val joinCount = as.flatMap(a => bs.map(equal(a, _))).count(identity)
         checkAnswer(sql("SELECT count(*) FROM t l JOIN t r ON l.a = r.b"), Row(joinCount))
-        // IN subquery with the rounded operand on either side, and NOT IN.
-        val aInB = rows.indices.filter(i => bs.exists(equal(rows(i)._1, _)))
-        checkAnswer(sql("SELECT id FROM t WHERE a IN (SELECT b FROM t)"),
-          (aInB :+ 99).map(Row(_)))
-        checkAnswer(sql("SELECT id FROM t WHERE a NOT IN (SELECT b FROM t WHERE b IS NOT NULL)"),
-          rows.indices.diff(aInB).map(Row(_)))
-        val bInA = rows.indices.filter(i => as.exists(equal(_, rows(i)._2)))
-        checkAnswer(sql("SELECT id FROM t WHERE b IN (SELECT a FROM t)"),
-          (bInA :+ 98).map(Row(_)))
-        checkAnswer(sql("SELECT id FROM t l WHERE a IN (SELECT b FROM t r WHERE r.id = l.id)"),
-          rows.indices.filter(i => equal(rows(i)._1, rows(i)._2)).map(Row(_)))
-        checkAnswer(sql("SELECT id FROM t l WHERE a NOT IN (SELECT b FROM t r WHERE r.id = l.id)"),
-          rows.indices.filterNot(i => equal(rows(i)._1, rows(i)._2)).map(Row(_)))
-        checkAnswer(sql("SELECT id, a IN (SELECT b FROM t WHERE id < 0), " +
-          "a NOT IN (SELECT b FROM t WHERE id < 0) FROM t"),
-          (rows.indices ++ Seq(97, 98, 99)).map(Row(_, false, true)))
-        // NULL semantics match those of a common type that does not round.
-        val inSubqueryWithNull = "SELECT id, %s IN (SELECT %s FROM t WHERE id IN (0, 97)), " +
-          "%s NOT IN (SELECT %s FROM t WHERE id IN (0, 97)) FROM t WHERE id IN (0, 1, 97)"
+        // IN / NOT IN subqueries with the rounded column as the value (a, d) and as the
+        // subquery column (b, q): uncorrelated, correlated, empty, and with a NULL in the
+        // subquery, with and without a match.
+        Seq("a" -> "b", "b" -> "a", "d" -> "q", "q" -> "d").foreach { case (v, c) =>
+          def ids(matches: Map[String, Option[BigDecimal]] => Boolean): Seq[Row] =
+            table.filter(r => matches(r._2)).map(r => Row(r._1))
+          val all = table.map(_._2(c))
+          checkAnswer(sql(s"SELECT id FROM t WHERE $v IN (SELECT $c FROM t)"),
+            ids(r => in(r(v), all) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE $c IS NOT NULL)"),
+            ids(r => in(r(v), all.filter(_.nonEmpty)) == false))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v NOT IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == false))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id < 0), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id < 0) FROM t"),
+            table.map(r => Row(r._1, false, true)))
+          // Outside a filter, an IN subquery is planned as an existence join and returns false
+          // rather than NULL, whatever the types: IN is true if a row matches, and NOT IN is
+          // false if a row matches or a NULL is involved.
+          val withNull = Seq(1, 2, 97).map(i => table.toMap.apply(i)(c))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id IN (1, 2, 97)), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97)) FROM t"),
+            table.map { case (i, r) =>
+              Row(i, in(r(v), withNull) == true, in(r(v), withNull) == false)
+            })
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97))"),
+            Nil)
+        }
+        // The same as with a common type that does not round.
+        val inSubqueryWithNull = "SELECT id, %s IN (SELECT %s FROM t WHERE id IN (1, 2, 97)), " +
+          "%s NOT IN (SELECT %s FROM t WHERE id IN (1, 2, 97)) FROM t"
         checkAnswer(sql(inSubqueryWithNull.format("a", "b", "a", "b")),
           sql(inSubqueryWithNull.format("CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))",
             "CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))")).collect().toSeq)
-        checkAnswer(sql("SELECT id FROM t WHERE a NOT IN (SELECT b FROM t WHERE id IN (0, 97))"),
-          Nil)
       }
     }
   }
