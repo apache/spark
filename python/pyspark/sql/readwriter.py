@@ -16,7 +16,19 @@
 #
 import sys
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+    overload,
+)
 
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.sql import utils
@@ -36,7 +48,48 @@ if TYPE_CHECKING:
 __all__ = ["DataFrameReader", "DataFrameWriter", "DataFrameWriterV2"]
 
 PathOrPaths = Union[str, List[str]]
-TupleOrListOfString = Union[List[str], Tuple[str, ...]]
+
+
+def _writer_column_names(cols: Sequence[Union[str, Sequence[str]]]) -> Sequence[str]:
+    if len(cols) == 1 and isinstance(cols[0], Sequence) and not isinstance(cols[0], str):
+        return cols[0]
+    return cast(Sequence[str], cols)
+
+
+def _split_writer_columns(
+    col: Union[str, Sequence[str]], cols: Sequence[Optional[str]]
+) -> Tuple[str, List[str]]:
+    if isinstance(col, Sequence) and not isinstance(col, str):
+        if cols:
+            raise PySparkValueError(
+                errorClass="CANNOT_SET_TOGETHER",
+                messageParameters={
+                    "arg_list": f"`col` of type {type(col).__name__} and `cols`",
+                },
+            )
+        col, cols = col[0], col[1:]
+    names = []
+    for c in cols:
+        if not isinstance(c, str):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "cols",
+                    "expected_type": "list[str]",
+                    "arg_type": type(c).__name__,
+                },
+            )
+        names.append(c)
+    if not isinstance(col, str):
+        raise PySparkTypeError(
+            errorClass="NOT_EXPECTED_TYPE",
+            messageParameters={
+                "arg_name": "col",
+                "expected_type": "list[str]",
+                "arg_type": type(col).__name__,
+            },
+        )
+    return col, names
 
 
 class OptionUtils(ABC):
@@ -1502,9 +1555,9 @@ class DataFrameWriter(OptionUtils):
     def partitionBy(self, *cols: str) -> "DataFrameWriter": ...
 
     @overload
-    def partitionBy(self, *cols: List[str]) -> "DataFrameWriter": ...
+    def partitionBy(self, __cols: Sequence[str]) -> "DataFrameWriter": ...
 
-    def partitionBy(self, *cols: Union[str, List[str]]) -> "DataFrameWriter":
+    def partitionBy(self, *cols: Union[str, Sequence[str]]) -> "DataFrameWriter":
         """Partitions the output by the given columns on the file system.
 
         If specified, the output is laid out on the file system similar
@@ -1551,10 +1604,8 @@ class DataFrameWriter(OptionUtils):
         """
         from pyspark.sql.classic.column import _to_seq
 
-        if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
-            cols = cols[0]  # type: ignore[assignment]
         self._jwrite = self._jwrite.partitionBy(
-            _to_seq(self._spark._sc, cast(Iterable["ColumnOrName"], cols))
+            _to_seq(self._spark._sc, _writer_column_names(cols))
         )
         return self
 
@@ -1562,10 +1613,10 @@ class DataFrameWriter(OptionUtils):
     def bucketBy(self, numBuckets: int, col: str, *cols: str) -> "DataFrameWriter": ...
 
     @overload
-    def bucketBy(self, numBuckets: int, col: TupleOrListOfString) -> "DataFrameWriter": ...
+    def bucketBy(self, numBuckets: int, col: Sequence[str]) -> "DataFrameWriter": ...
 
     def bucketBy(
-        self, numBuckets: int, col: Union[str, TupleOrListOfString], *cols: Optional[str]
+        self, numBuckets: int, col: Union[str, Sequence[str]], *cols: Optional[str]
     ) -> "DataFrameWriter":
         """Buckets the output by the given columns. If specified,
         the output is laid out on the file system similar to Hive's bucketing scheme,
@@ -1624,39 +1675,9 @@ class DataFrameWriter(OptionUtils):
                 },
             )
 
-        if isinstance(col, (list, tuple)):
-            if cols:
-                raise PySparkValueError(
-                    errorClass="CANNOT_SET_TOGETHER",
-                    messageParameters={
-                        "arg_list": f"`col` of type {type(col).__name__} and `cols`",
-                    },
-                )
-
-            col, cols = col[0], col[1:]  # type: ignore[assignment]
-
-        for c in cols:
-            if not isinstance(c, str):
-                raise PySparkTypeError(
-                    errorClass="NOT_EXPECTED_TYPE",
-                    messageParameters={
-                        "arg_name": "cols",
-                        "expected_type": "list[str]",
-                        "arg_type": type(c).__name__,
-                    },
-                )
-        if not isinstance(col, str):
-            raise PySparkTypeError(
-                errorClass="NOT_EXPECTED_TYPE",
-                messageParameters={
-                    "arg_name": "col",
-                    "expected_type": "list[str]",
-                    "arg_type": type(col).__name__,
-                },
-            )
-
+        col, remaining_cols = _split_writer_columns(col, cols)
         self._jwrite = self._jwrite.bucketBy(
-            numBuckets, col, _to_seq(self._spark._sc, cast(Iterable["ColumnOrName"], cols))
+            numBuckets, col, _to_seq(self._spark._sc, remaining_cols)
         )
         return self
 
@@ -1664,11 +1685,9 @@ class DataFrameWriter(OptionUtils):
     def sortBy(self, col: str, *cols: str) -> "DataFrameWriter": ...
 
     @overload
-    def sortBy(self, col: TupleOrListOfString) -> "DataFrameWriter": ...
+    def sortBy(self, col: Sequence[str]) -> "DataFrameWriter": ...
 
-    def sortBy(
-        self, col: Union[str, TupleOrListOfString], *cols: Optional[str]
-    ) -> "DataFrameWriter":
+    def sortBy(self, col: Union[str, Sequence[str]], *cols: Optional[str]) -> "DataFrameWriter":
         """Sorts the output in each bucket by the given columns on the file system.
 
         .. versionadded:: 2.3.0
@@ -1708,49 +1727,17 @@ class DataFrameWriter(OptionUtils):
         """
         from pyspark.sql.classic.column import _to_seq
 
-        if isinstance(col, (list, tuple)):
-            if cols:
-                raise PySparkValueError(
-                    errorClass="CANNOT_SET_TOGETHER",
-                    messageParameters={
-                        "arg_list": f"`col` of type {type(col).__name__} and `cols`",
-                    },
-                )
-
-            col, cols = col[0], col[1:]  # type: ignore[assignment]
-
-        for c in cols:
-            if not isinstance(c, str):
-                raise PySparkTypeError(
-                    errorClass="NOT_EXPECTED_TYPE",
-                    messageParameters={
-                        "arg_name": "cols",
-                        "expected_type": "list[str]",
-                        "arg_type": type(c).__name__,
-                    },
-                )
-        if not isinstance(col, str):
-            raise PySparkTypeError(
-                errorClass="NOT_EXPECTED_TYPE",
-                messageParameters={
-                    "arg_name": "col",
-                    "expected_type": "list[str]",
-                    "arg_type": type(col).__name__,
-                },
-            )
-
-        self._jwrite = self._jwrite.sortBy(
-            col, _to_seq(self._spark._sc, cast(Iterable["ColumnOrName"], cols))
-        )
+        col, remaining_cols = _split_writer_columns(col, cols)
+        self._jwrite = self._jwrite.sortBy(col, _to_seq(self._spark._sc, remaining_cols))
         return self
 
     @overload
     def clusterBy(self, *cols: str) -> "DataFrameWriter": ...
 
     @overload
-    def clusterBy(self, *cols: List[str]) -> "DataFrameWriter": ...
+    def clusterBy(self, __cols: Sequence[str]) -> "DataFrameWriter": ...
 
-    def clusterBy(self, *cols: Union[str, List[str]]) -> "DataFrameWriter":
+    def clusterBy(self, *cols: Union[str, Sequence[str]]) -> "DataFrameWriter":
         """Clusters the data by the given columns to optimize query performance.
 
         .. versionadded:: 4.0.0
@@ -1772,10 +1759,9 @@ class DataFrameWriter(OptionUtils):
         """
         from pyspark.sql.classic.column import _to_seq
 
-        if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
-            cols = cols[0]  # type: ignore[assignment]
-        assert len(cols) > 0, "clusterBy needs one or more clustering columns."
-        self._jwrite = self._jwrite.clusterBy(cols[0], _to_seq(self._spark._sc, cols[1:]))
+        names = _writer_column_names(cols)
+        assert len(names) > 0, "clusterBy needs one or more clustering columns."
+        self._jwrite = self._jwrite.clusterBy(names[0], _to_seq(self._spark._sc, names[1:]))
         return self
 
     def save(

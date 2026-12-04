@@ -18,7 +18,7 @@ import json
 import pickle
 import re
 import sys
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Union, cast, overload
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Union, cast, overload
 
 import pyspark.sql.connect.proto as pb2
 from pyspark.errors import (
@@ -38,6 +38,7 @@ from pyspark.sql.connect.plan import (
 from pyspark.sql.connect.readwriter import OptionUtils, to_str
 from pyspark.sql.connect.streaming.query import StreamingQuery
 from pyspark.sql.connect.utils import get_python_ver
+from pyspark.sql.readwriter import _writer_column_names
 from pyspark.sql.streaming.listener import QueryStartedEvent
 from pyspark.sql.streaming.readwriter import (
     DataStreamReader as PySparkDataStreamReader,
@@ -512,15 +513,13 @@ class DataStreamWriter:
     def partitionBy(self, *cols: str) -> "DataStreamWriter": ...
 
     @overload
-    def partitionBy(self, __cols: List[str]) -> "DataStreamWriter": ...
+    def partitionBy(self, __cols: Sequence[str]) -> "DataStreamWriter": ...
 
-    def partitionBy(self, *cols: str) -> "DataStreamWriter":  # type: ignore[misc]
-        if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
-            cols = cols[0]
+    def partitionBy(self, *cols: Union[str, Sequence[str]]) -> "DataStreamWriter":
         # Clear any existing columns (if any).
         while len(self._write_proto.partitioning_column_names) > 0:
             self._write_proto.partitioning_column_names.pop()
-        self._write_proto.partitioning_column_names.extend(cast(List[str], cols))
+        self._write_proto.partitioning_column_names.extend(_writer_column_names(cols))
         return self
 
     partitionBy.__doc__ = PySparkDataStreamWriter.partitionBy.__doc__
@@ -529,15 +528,13 @@ class DataStreamWriter:
     def clusterBy(self, *cols: str) -> "DataStreamWriter": ...
 
     @overload
-    def clusterBy(self, __cols: List[str]) -> "DataStreamWriter": ...
+    def clusterBy(self, __cols: Sequence[str]) -> "DataStreamWriter": ...
 
-    def clusterBy(self, *cols: str) -> "DataStreamWriter":  # type: ignore[misc]
-        if len(cols) == 1 and isinstance(cols[0], (list, tuple)):
-            cols = cols[0]
+    def clusterBy(self, *cols: Union[str, Sequence[str]]) -> "DataStreamWriter":
         # Clear any existing columns (if any).
         while len(self._write_proto.clustering_column_names) > 0:
             self._write_proto.clustering_column_names.pop()
-        self._write_proto.clustering_column_names.extend(cast(List[str], cols))
+        self._write_proto.clustering_column_names.extend(_writer_column_names(cols))
         return self
 
     clusterBy.__doc__ = PySparkDataStreamWriter.clusterBy.__doc__
