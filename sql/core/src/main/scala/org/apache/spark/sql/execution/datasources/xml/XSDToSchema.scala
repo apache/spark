@@ -44,12 +44,28 @@ object XSDToSchema extends Logging{
    * @param xsdPath XSD path
    * @return Spark-compatible schema
    */
-  def read(xsdPath: Path): StructType = {
+  def read(xsdPath: Path): StructType = read(xsdPath, widenDecimals = false)
+
+  /**
+   * Reads a schema from an XSD path, optionally widening decimals inferred from XSD facets.
+   * Note that if the schema consists of one complex parent type which you want to use as
+   * the row tag schema, then you will need to extract the schema of the single resulting
+   * struct in the resulting StructType, and use its StructType as your schema.
+   *
+   * @param xsdPath XSD path
+   * @param widenDecimals whether to widen decimals inferred from XSD
+   *                      `totalDigits`/`fractionDigits` facets. When true, a decimal with
+   *                      `totalDigits=t` and scale `s` is inferred as
+   *                      `DecimalType(min(38, t + s), s)`, preserving the scale. A field capped
+   *                      at 38 therefore holds `38 - s` integer digits.
+   * @return Spark-compatible schema
+   */
+  def read(xsdPath: Path, widenDecimals: Boolean): StructType = {
     val in = ValidatorUtil.openSchemaFile(xsdPath)
     val xmlSchemaCollection = new XmlSchemaCollection()
     xmlSchemaCollection.setBaseUri(xsdPath.toString)
     val xmlSchema = xmlSchemaCollection.read(new InputStreamReader(in))
-    getStructType(xmlSchema)
+    getStructType(xmlSchema, widenDecimals)
   }
 
   /**
@@ -61,49 +77,32 @@ object XSDToSchema extends Logging{
    * @param xsdString XSD as a string
    * @return Spark-compatible schema
    */
-  def read(xsdString: String): StructType = {
-    val xmlSchema = new XmlSchemaCollection().read(new StringReader(xsdString))
-    getStructType(xmlSchema)
-  }
+  def read(xsdString: String): StructType = read(xsdString, widenDecimals = false)
 
   /**
-   * Widens every [[DecimalType]] in the given schema so that decimals inferred from an XSD's
-   * `totalDigits`/`fractionDigits` facets can hold their full integer range without silent
-   * truncation. `read` maps `totalDigits=t, fractionDigits=f` to `DecimalType(t, f)`, which is
-   * correct per the W3C XML Schema spec but leaves only `t - f` integer digits. Because Spark's
-   * decimal scale is fixed while the XSD `fractionDigits` facet is only a maximum, values that
-   * use fewer fractional digits and more integer digits overflow the precision and are silently
-   * read as null. This opt-in utility raises each `DecimalType(p, s)` to
-   * `DecimalType(min(maxPrecision, p + s), s)`, recursing into nested struct fields and array
-   * elements. It does not change `read`'s default inference, so existing callers are unaffected.
+   * Reads a schema from an XSD as a string, optionally widening decimals inferred from XSD
+   * facets.
+   * Note that if the schema consists of one complex parent type which you want to use as
+   * the row tag schema, then you will need to extract the schema of the single resulting
+   * struct in the resulting StructType, and use its StructType as your schema.
    *
-   * @param schema the schema returned by `read`
-   * @param maxPrecision the maximum precision a widened decimal may reach; must not exceed
-   *                     [[DecimalType.MAX_PRECISION]]
-   * @return a copy of the schema with decimal precisions widened
-   * @throws IllegalArgumentException if `maxPrecision` is not in [1, [[DecimalType.MAX_PRECISION]]]
+   * @param xsdString XSD as a string
+   * @param widenDecimals whether to widen decimals inferred from XSD
+   *                      `totalDigits`/`fractionDigits` facets. When true, a decimal with
+   *                      `totalDigits=t` and scale `s` is inferred as
+   *                      `DecimalType(min(38, t + s), s)`, preserving the scale. A field capped
+   *                      at 38 therefore holds `38 - s` integer digits.
+   * @return Spark-compatible schema
    */
-  def extendDecimalPrecision(
-      schema: StructType,
-      maxPrecision: Int = DecimalType.MAX_PRECISION): StructType = {
-    require(maxPrecision > 0 && maxPrecision <= DecimalType.MAX_PRECISION,
-      s"maxPrecision must be in [1, ${DecimalType.MAX_PRECISION}], got $maxPrecision")
-    StructType(schema.map { field =>
-      field.copy(dataType = extendDecimalType(field.dataType, maxPrecision))
-    })
+  def read(xsdString: String, widenDecimals: Boolean): StructType = {
+    val xmlSchema = new XmlSchemaCollection().read(new StringReader(xsdString))
+    getStructType(xmlSchema, widenDecimals)
   }
 
-  private def extendDecimalType(dataType: DataType, maxPrecision: Int): DataType = dataType match {
-    case DecimalType.Fixed(precision, scale) =>
-      DecimalType(math.min(maxPrecision, precision + scale), scale)
-    case struct: StructType =>
-      extendDecimalPrecision(struct, maxPrecision)
-    case ArrayType(elementType, containsNull) =>
-      ArrayType(extendDecimalType(elementType, maxPrecision), containsNull)
-    case other => other
-  }
-
-  private def getStructField(xmlSchema: XmlSchema, schemaType: XmlSchemaType): StructField = {
+  private def getStructField(
+      xmlSchema: XmlSchema,
+      schemaType: XmlSchemaType,
+      widenDecimals: Boolean): StructField = {
     schemaType match {
       // xs:simpleType
       case simpleType: XmlSchemaSimpleType =>
@@ -131,7 +130,13 @@ object XSDToSchema extends Logging{
                 val totalDigits = facets.collectFirst {
                   case facet: XmlSchemaTotalDigitsFacet => facet.getValue.toString.toInt
                 }.getOrElse(38)
-                DecimalType(totalDigits, math.min(totalDigits, fracDigits))
+                val scale = math.min(totalDigits, fracDigits)
+                val precision = if (widenDecimals) {
+                  math.min(DecimalType.MAX_PRECISION, totalDigits + scale)
+                } else {
+                  totalDigits
+                }
+                DecimalType(precision, scale)
               case Constants.XSD_UNSIGNEDLONG |
                    Constants.XSD_INTEGER |
                    Constants.XSD_NEGATIVEINTEGER |
@@ -163,12 +168,14 @@ object XSDToSchema extends Logging{
             content.getContent match {
               case extension: XmlSchemaSimpleContentExtension =>
                 val baseStructField = getStructField(xmlSchema,
-                  xmlSchema.getParent.getTypeByQName(extension.getBaseTypeName))
+                  xmlSchema.getParent.getTypeByQName(extension.getBaseTypeName),
+                  widenDecimals)
                 val value = StructField("_VALUE", baseStructField.dataType)
                 val attributes = extension.getAttributes.asScala.map {
                   case attribute: XmlSchemaAttribute =>
                     val baseStructField = getStructField(xmlSchema,
-                      xmlSchema.getParent.getTypeByQName(attribute.getSchemaTypeName))
+                      xmlSchema.getParent.getTypeByQName(attribute.getSchemaTypeName),
+                      widenDecimals)
                     StructField(s"_${attribute.getName}", baseStructField.dataType,
                       attribute.getUse != XmlSchemaUse.REQUIRED)
                 }.toSeq
@@ -181,7 +188,8 @@ object XSDToSchema extends Logging{
             complexContent match {
               case extension: XmlSchemaComplexContentExtension =>
                 val baseStructField = getStructField(xmlSchema,
-                  xmlSchema.getParent.getTypeByQName(extension.getBaseTypeName))
+                  xmlSchema.getParent.getTypeByQName(extension.getBaseTypeName),
+                  widenDecimals)
                 val baseFields = baseStructField.dataType match {
                   case structType: StructType => structType.fields
                   case others =>
@@ -190,7 +198,8 @@ object XSDToSchema extends Logging{
                     )
                 }
 
-                val extendedFields = getStructFieldsFromParticle(extension.getParticle, xmlSchema)
+                val extendedFields =
+                  getStructFieldsFromParticle(extension.getParticle, xmlSchema, widenDecimals)
                 StructField(
                   schemaType.getQName.getLocalPart,
                   StructType(baseFields ++ extendedFields)
@@ -199,14 +208,18 @@ object XSDToSchema extends Logging{
                 throw new IllegalArgumentException(s"Unsupported content: $unsupported")
             }
           case null =>
-            val childFields = getStructFieldsFromParticle(complexType.getParticle, xmlSchema)
+            val childFields =
+              getStructFieldsFromParticle(complexType.getParticle, xmlSchema, widenDecimals)
             val attributes = complexType.getAttributes.asScala.map {
               case attribute: XmlSchemaAttribute =>
                 val attributeType = attribute.getSchemaTypeName match {
                   case null =>
                     StringType
                   case t =>
-                    getStructField(xmlSchema, xmlSchema.getParent.getTypeByQName(t)).dataType
+                    getStructField(
+                      xmlSchema,
+                      xmlSchema.getParent.getTypeByQName(t),
+                      widenDecimals).dataType
                 }
                 StructField(s"_${attribute.getName}", attributeType,
                   attribute.getUse != XmlSchemaUse.REQUIRED)
@@ -220,27 +233,28 @@ object XSDToSchema extends Logging{
     }
   }
 
-  private def getStructType(xmlSchema: XmlSchema): StructType = {
+  private def getStructType(xmlSchema: XmlSchema, widenDecimals: Boolean): StructType = {
     StructType(xmlSchema.getElements.asScala.toSeq.map { case (_, schemaElement) =>
       val schemaType = schemaElement.getSchemaType
       // if (schemaType.isAnonymous) {
       //   schemaType.setName(qName.getLocalPart)
       // }
-      val rootType = getStructField(xmlSchema, schemaType)
+      val rootType = getStructField(xmlSchema, schemaType, widenDecimals)
       StructField(schemaElement.getName, rootType.dataType, schemaElement.getMinOccurs == 0)
     })
   }
 
   private def getStructFieldsFromParticle(
       particle: XmlSchemaParticle,
-      xmlSchema: XmlSchema
+      xmlSchema: XmlSchema,
+      widenDecimals: Boolean
   ): Seq[StructField] = {
     particle match {
         // xs:all
         case all: XmlSchemaAll =>
           all.getItems.asScala.map {
             case element: XmlSchemaElement =>
-              val baseStructField = getStructField(xmlSchema, element.getSchemaType)
+              val baseStructField = getStructField(xmlSchema, element.getSchemaType, widenDecimals)
               val nullable = element.getMinOccurs == 0
               if (element.getMaxOccurs == 1) {
                 StructField(element.getName, baseStructField.dataType, nullable)
@@ -252,7 +266,7 @@ object XSDToSchema extends Logging{
         case choice: XmlSchemaChoice =>
           choice.getItems.asScala.map {
             case element: XmlSchemaElement =>
-              val baseStructField = getStructField(xmlSchema, element.getSchemaType)
+              val baseStructField = getStructField(xmlSchema, element.getSchemaType, widenDecimals)
               if (element.getMaxOccurs == 1) {
                 StructField(element.getName, baseStructField.dataType, true)
               } else {
@@ -270,7 +284,8 @@ object XSDToSchema extends Logging{
               case choice: XmlSchemaChoice =>
                 choice.getItems.asScala.map { e =>
                   val xme = e.asInstanceOf[XmlSchemaElement]
-                  val baseType = getStructField(xmlSchema, xme.getSchemaType).dataType
+                  val baseType =
+                    getStructField(xmlSchema, xme.getSchemaType, widenDecimals).dataType
                   val dataType = if (xme.getMaxOccurs > 1) ArrayType(baseType) else baseType
                   StructField(xme.getName, dataType, true)
                 }
@@ -280,9 +295,10 @@ object XSDToSchema extends Logging{
                   if (refQName != null) {
                     getStructField(
                       xmlSchema,
-                      xmlSchema.getParent.getElementByQName(refQName).getSchemaType).dataType
+                      xmlSchema.getParent.getElementByQName(refQName).getSchemaType,
+                      widenDecimals).dataType
                   }
-                  else getStructField(xmlSchema, e.getSchemaType).dataType
+                  else getStructField(xmlSchema, e.getSchemaType, widenDecimals).dataType
                 val dataType = if (e.getMaxOccurs > 1) ArrayType(baseType) else baseType
                 val nullable = e.getMinOccurs == 0
                 val structFieldName =

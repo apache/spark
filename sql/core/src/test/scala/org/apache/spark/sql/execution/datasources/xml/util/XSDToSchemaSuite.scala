@@ -130,20 +130,30 @@ class XSDToSchemaSuite extends SharedSparkSession {
     assert(parsedSchema === expectedSchema)
   }
 
-  test("SPARK-56486: extendDecimalPrecision widens decimals and caps at max precision") {
-    val parsedSchema = XSDToSchema.read(new Path(testFile(resDir + "decimal-with-restriction.xsd")))
-    val widenedSchema = XSDToSchema.extendDecimalPrecision(parsedSchema)
-    // decimal_type_3 (12, 6) -> (18, 6); the other two are already at precision 38 (the cap)
-    // and so are left unchanged.
+  test("SPARK-56486: read with widenDecimals=false keeps current decimal inference") {
+    val path = new Path(testFile(resDir + "decimal-with-restriction.xsd"))
+    val expectedSchema = buildSchema(
+      field("decimal_type_3", DecimalType(12, 6), nullable = false),
+      field("decimal_type_1", DecimalType(38, 18), nullable = false),
+      field("decimal_type_2", DecimalType(38, 2), nullable = false)
+    )
+    assert(XSDToSchema.read(path) === expectedSchema)
+    assert(XSDToSchema.read(path, widenDecimals = false) === expectedSchema)
+  }
+
+  test("SPARK-56486: read with widenDecimals=true widens facet-derived decimals") {
+    val path = new Path(testFile(resDir + "decimal-with-restriction.xsd"))
+    // decimal_type_3 (12, 6) -> (18, 6). decimal_type_1 is a facet-less xs:decimal and
+    // decimal_type_2 has only a fractionDigits facet, so both stay at precision 38.
     val expectedSchema = buildSchema(
       field("decimal_type_3", DecimalType(18, 6), nullable = false),
       field("decimal_type_1", DecimalType(38, 18), nullable = false),
       field("decimal_type_2", DecimalType(38, 2), nullable = false)
     )
-    assert(widenedSchema === expectedSchema)
+    assert(XSDToSchema.read(path, widenDecimals = true) === expectedSchema)
   }
 
-  test("SPARK-56486: extendDecimalPrecision recurses into nested struct and array decimals") {
+  test("SPARK-56486: read with widenDecimals=true widens nested and array decimals") {
     val xsdString =
       """<?xml version="1.0" encoding="UTF-8" ?>
         |<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -177,53 +187,35 @@ class XSDToSchemaSuite extends SharedSparkSession {
         |  </xs:element>
         |</xs:schema>
         |""".stripMargin
-    val widenedSchema = XSDToSchema.extendDecimalPrecision(XSDToSchema.read(xsdString))
+    assert(XSDToSchema.read(xsdString, widenDecimals = false) ===
+      XSDToSchema.read(xsdString))
     val expectedSchema = StructType(StructField("root",
       StructType(
         StructField("nested",
           StructType(StructField("amount", DecimalType(25, 5), false) :: Nil), false) ::
         StructField("prices", ArrayType(DecimalType(12, 2)), false) :: Nil),
       false) :: Nil)
-    assert(widenedSchema === expectedSchema)
+    assert(XSDToSchema.read(xsdString, widenDecimals = true) === expectedSchema)
   }
 
-  test("SPARK-56486: extendDecimalPrecision respects an explicit maxPrecision") {
+  test("SPARK-56486: read with widenDecimals=true caps at 38 and keeps the scale") {
     val xsdString =
       """<?xml version="1.0" encoding="UTF-8" ?>
         |<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
         |  <xs:element name="amount">
         |    <xs:simpleType>
         |      <xs:restriction base="xs:decimal">
-        |        <xs:totalDigits value="20"/>
-        |        <xs:fractionDigits value="5"/>
+        |        <xs:totalDigits value="30"/>
+        |        <xs:fractionDigits value="10"/>
         |      </xs:restriction>
         |    </xs:simpleType>
         |  </xs:element>
         |</xs:schema>
         |""".stripMargin
-    val parsedSchema = XSDToSchema.read(xsdString)
-    // read() leaves only 20 - 5 = 15 integer digits, which is where the silent truncation occurs.
-    assert(parsedSchema === buildSchema(field("amount", DecimalType(20, 5), nullable = false)))
-    val widenedSchema = XSDToSchema.extendDecimalPrecision(parsedSchema, maxPrecision = 22)
-    // p + s = 25, but the explicit cap of 22 wins.
-    val expectedSchema = buildSchema(field("amount", DecimalType(22, 5), nullable = false))
-    assert(widenedSchema === expectedSchema)
-  }
-
-  test("SPARK-56486: extendDecimalPrecision rejects an out-of-range maxPrecision") {
-    val schema = XSDToSchema.read(
-      """<?xml version="1.0" encoding="UTF-8" ?>
-        |<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-        |  <xs:element name="amount" type="xs:decimal"/>
-        |</xs:schema>
-        |""".stripMargin)
-    Seq(0, DecimalType.MAX_PRECISION + 1).foreach { invalid =>
-      val e = intercept[IllegalArgumentException] {
-        XSDToSchema.extendDecimalPrecision(schema, maxPrecision = invalid)
-      }
-      assert(e.getMessage.contains(
-        s"maxPrecision must be in [1, ${DecimalType.MAX_PRECISION}], got $invalid"))
-    }
+    // 30 + 10 exceeds DecimalType.MAX_PRECISION, so the precision is capped at 38. The scale
+    // stays 10, leaving 38 - 10 = 28 integer digits.
+    val expectedSchema = buildSchema(field("amount", DecimalType(38, 10), nullable = false))
+    assert(XSDToSchema.read(xsdString, widenDecimals = true) === expectedSchema)
   }
 
   test("Test ref attribute / Issue 617") {
