@@ -269,19 +269,16 @@ if _have_hypothesis:
 
         return wrapper
 
-    def _seed_tuple_examples(tuples, keys=("x", "y", "z")):
-        """Stack one ``@example`` decorator per seed tuple, zipped onto ``keys``."""
+    def _seed_tuple_examples(tuples):
+        """Stack one ``@example`` decorator per seed tuple, bound to ``x``, ``y``, ``z``
+        by position (a pair binds ``x`` and ``y``)."""
 
         def wrapper(method):
             for values in reversed(tuples):
-                method = example(**dict(zip(keys, values)))(method)
+                method = example(**dict(zip(("x", "y", "z"), values)))(method)
             return method
 
         return wrapper
-
-    def _seed_pair_examples(pairs, keys=("x", "y")):
-        """Two-argument ``_seed_tuple_examples``."""
-        return _seed_tuple_examples(pairs, keys)
 
 
 # ---- The UDF templates we exercise --------------------------------------
@@ -683,7 +680,7 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
 
         @_hyp_settings
         @given(x=_long_arith_strategy, y=_long_arith_strategy)
-        @_seed_pair_examples(_LONG_ARITH_PAIR_EDGES)
+        @_seed_tuple_examples(_LONG_ARITH_PAIR_EDGES)
         def test_add_two_matches_python(self, x, y):
             df = self._two_long_arg_df(x, y)
             transpiled, interpreted = self._run(add_two, LongType(), df, "a", "b")
@@ -691,7 +688,7 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
 
         @_hyp_settings
         @given(x=_long_arith_strategy, y=_long_arith_strategy)
-        @_seed_pair_examples(_LONG_ARITH_PAIR_EDGES)
+        @_seed_tuple_examples(_LONG_ARITH_PAIR_EDGES)
         def test_add_two_named_args_matches_python(self, x, y):
             # Same UDF as above but called with kwargs (and intentionally
             # in reversed order) to exercise the named-argument codepath
@@ -715,7 +712,7 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
 
         @_hyp_settings
         @given(x=_long_strategy, y=_long_strategy)
-        @_seed_pair_examples(_BOOLEAN_PAIR_EDGES)
+        @_seed_tuple_examples(_BOOLEAN_PAIR_EDGES)
         def test_both_positive_matches_python(self, x, y):
             df = self._two_long_arg_df(x, y)
             transpiled, interpreted = self._run(both_positive, BooleanType(), df, "a", "b")
@@ -725,7 +722,7 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
 
         @_hyp_settings
         @given(x=_long_strategy, y=_long_strategy)
-        @_seed_pair_examples(_BOOLEAN_PAIR_EDGES)
+        @_seed_tuple_examples(_BOOLEAN_PAIR_EDGES)
         def test_either_positive_matches_python(self, x, y):
             df = self._two_long_arg_df(x, y)
             transpiled, interpreted = self._run(either_positive, BooleanType(), df, "a", "b")
@@ -735,7 +732,7 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
 
         @_hyp_settings
         @given(x=_long_strategy, y=_long_strategy)
-        @_seed_pair_examples(_LONG_PAIR_EDGES)
+        @_seed_tuple_examples(_LONG_PAIR_EDGES)
         def test_eq_pair_matches_python(self, x, y):
             # Python's ``==`` has different NULL semantics from SQL ``=``:
             # ``None == None`` is True, ``None == n`` is False. The
@@ -748,7 +745,7 @@ class UDFTranspileHypothesisTests(ReusedSQLTestCase):
 
         @_hyp_settings
         @given(x=_long_strategy, y=_long_strategy)
-        @_seed_pair_examples(_LONG_PAIR_EDGES)
+        @_seed_tuple_examples(_LONG_PAIR_EDGES)
         def test_neq_pair_matches_python(self, x, y):
             # Sister of ``test_eq_pair_matches_python`` for the NotEq arm.
             df = self._two_long_arg_df(x, y)

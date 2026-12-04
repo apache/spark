@@ -329,12 +329,8 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                     )
 
     def test_udf_transpile_boolean_and_or_lowered(self):
-        # When `and`/`or` operands are syntactically boolean (Compare
-        # results in this case), the transpiler should lower to `&`/`|`,
-        # which short-circuit like Python, and produce results matching
-        # the interpreted UDF.
-        # Each UDF is a single top-level statement (the transpiler
-        # doesn't support multi-statement bodies yet).
+        # `and` / `or` over comparisons lower to `&` / `|` and match the
+        # interpreted UDF.
         from pyspark.sql.types import StructField, StructType
 
         def both_positive(x, y):
@@ -356,11 +352,8 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                 "spark.sql.ansi.enabled": True,
             }
         ):
-            # A NULL operand makes the lowered `>` raise (mirroring Python's
-            # TypeError), unless an earlier operand already short-circuited the
-            # result. We only assert on non-NULL inputs here; the NULL handling
-            # itself is covered by test_udf_transpile_boolop_short_circuits and
-            # the hypothesis suite.
+            # Non-NULL inputs only; NULLs are covered by
+            # test_udf_transpile_boolop_short_circuits and the hypothesis suite.
             for func, x, y, expected in [
                 (both_positive, 1, 2, True),
                 (both_positive, 1, -1, False),
@@ -553,18 +546,9 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                     self.assertEqual(row_gte[0], gte_expected)
 
     def test_udf_transpile_chain_short_circuits(self):
-        # THE test for the chained lowering. Python's chain short-circuits: when
-        # ``a < b`` is false, ``b < c`` is never evaluated, so a NULL ``c`` cannot
-        # raise. The chain's CASE WHEN only reaches a later link once every earlier
-        # one is true, so the fold matches. Nullable *columns* are required: a
-        # literal `None` has no column category, so `1 < 0 < None` just falls back.
-        #
-        # Both of `CaseWhen`'s laziness implementations are exercised: `doGenCode`
-        # under the default FALLBACK factory mode, and `eval` under NO_CODEGEN.
-        # `spark.sql.codegen.wholeStage=false` is NOT enough for the latter -- it
-        # disables whole-stage fusion, but expressions are still compiled through
-        # the codegen factory, so `doGenCode` runs either way. Survival through the
-        # OPTIMIZER is separate; see test_udf_transpile_chain_survives_optimizer.
+        # When `a < b` is false Python never evaluates `b < c`, so a NULL `c`
+        # must not raise. FALLBACK exercises `CaseWhen.doGenCode` and NO_CODEGEN
+        # its `eval` (`codegen.wholeStage=false` would still run `doGenCode`).
         B = BooleanType()
         chain3 = lambda a, b, c: a < b < c  # noqa: E731
         chain4 = lambda a, b, c, d: a < b < c < d  # noqa: E731
@@ -588,61 +572,40 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                 self.assertEqual(self._vals(chain_or, B, "a long, b long", [(5, None)]), [True])
 
     def test_udf_transpile_chain_survives_optimizer(self):
-        # A chain folds to a sequential CASE WHEN, and so do the `and` / `or` of a
-        # body holding a chain or a comparison over a non-basic operand. That fold
-        # is atomic to `splitConjunctivePredicates` and `BooleanSimplification`;
-        # an `&` / `|` fold lets BooleanSimplification move a later operand's NULL
-        # guard ahead of the operands that gate it, or drop one, as it still does
-        # for the `and` / `or` bodies that keep `&` / `|` (see the module
-        # docstring). Each body must return Python's answer, or raise like
-        # Python, fully lowered, under generated and interpreted evaluation.
-        abc = "a long, b long, c long"
-        # Common factor: `(p && g) || (q && g) => g && (p || q)` hoists the shared
-        # guarded operand to the front, where its NULL raises.
-        factor_chains = lambda a, b, c, d: (a < b < c) or (d < b < c)  # noqa: E731
-
-        def factor_and(a, b):
-            return (0 <= a <= 10 and b > 0) or (20 <= a <= 30 and b > 0)
-
-        def factor_nested(a, b, c):
-            return ((b > 0 and a > 0) or (c > 0 and a > 0)) == True  # noqa: E712
-
-        # Absorption: `(p && g) || g => g` drops the guard in `p`, returning True
-        # where Python raises.
-        absorb_chain = lambda a, b, c: (a < b < c) or (b < c)  # noqa: E731
-        absorb_and = lambda a, b: (0 <= a <= 10 and b > 0) or (b > 0)  # noqa: E731
-        # (body, schema, row, Python's answer or None where Python raises TypeError)
-        # `SimplifyConditionals` replaces a CASE WHEN whose values all equal its
-        # ELSE: a last operand that is or folds to the fold's stop value must not
-        # delete the earlier operands' guards.
-        and_false = lambda a: (0 < a < 10) and False  # noqa: E731
-        or_true = lambda a, b: (0 < a < b) or True  # noqa: E731
-        constant_link = lambda a: a < 5 < 3  # noqa: E731
-        nested_or_true = lambda a: ((a > 0) or True) == True  # noqa: E731,E712
+        # The CASE WHEN fold of a chain, and of `and` / `or` in a body holding one,
+        # is atomic to BooleanSimplification, which can hoist or drop the NULL
+        # guards of an `&` / `|` fold (see the module docstring). Each body must
+        # match Python, fully lowered, under generated and interpreted evaluation.
+        null_guard = "cannot compare NULL"
+        # (body over a, b, ..., row, Python's answer or the error it stands for)
         cases = [
-            (and_false, "a long", (None,), None),
-            (or_true, "a long, b long", (None, 5), None),
-            (constant_link, "a long", (None,), None),
-            (nested_or_true, "a long", (None,), None),
-            (factor_chains, abc + ", d long", (5, 1, None, 7), False),
-            (factor_and, "a long, b long", (15, None), False),
-            (factor_nested, abc, (None, -1, -1), False),
-            (absorb_chain, abc, (None, 0, 1), None),
-            (absorb_and, "a long, b long", (None, 5), None),
+            # SimplifyConditionals: a last operand that is or folds to the stop
+            # value must not delete the earlier operands' guards.
+            ("(0 < a < 10) and False", (None,), null_guard),
+            ("(0 < a < b) or True", (None, 5), null_guard),
+            ("a < 5 < 3", (None,), null_guard),
+            ("((a > 0) or True) == True", (None,), null_guard),
+            # Common factor `(p && g) || (q && g) => g && (p || q)` would hoist g.
+            ("(a < b < c) or (d < b < c)", (5, 1, None, 7), False),
+            ("(0 <= a <= 10 and b > 0) or (20 <= a <= 30 and b > 0)", (15, None), False),
+            ("((b > 0 and a > 0) or (c > 0 and a > 0)) == True", (None, -1, -1), False),
+            # Absorption `(p && g) || g => g` would drop p's guard.
+            ("(a < b < c) or (b < c)", (None, 0, 1), null_guard),
+            ("(0 <= a <= 10 and b > 0) or (b > 0)", (None, 5), null_guard),
         ]
         for factory_mode in ("FALLBACK", "NO_CODEGEN"):
             conf = {**_TRANSPILE_ON, "spark.sql.codegen.factoryMode": factory_mode}
-            for i, (func, schema, row, expected) in enumerate(cases):
-                with self.subTest(factory_mode=factory_mode, case=i), self.sql_conf(conf):
-                    df = self.spark.createDataFrame([row], schema)
-                    projected = df.select(self._transpiled_udf(func, BooleanType())(*df.columns))
-                    self.assertEqual(0, self._eval_python_count(projected), "must stay lowered")
-                    if expected is None:
-                        with self.assertRaisesRegex(Exception, "cannot compare NULL"):
-                            projected.collect()
-                    else:
-                        self.assertEqual([expected], [r[0] for r in projected.collect()])
+            for src, row, expected in cases:
+                with self.subTest(factory_mode=factory_mode, src=src), self.sql_conf(conf):
+                    params = "abcd"[: len(row)]
+                    func = self._function_from_source(
+                        f"def f({', '.join(params)}):\n    return {src}\n"
+                    )
+                    df = self.spark.createDataFrame([row], ", ".join(f"{p} long" for p in params))
+                    udf = self._transpiled_udf(func, BooleanType())
+                    self._assert_lowered_result(df.select(udf(*df.columns)), expected)
 
+        abc = "a long, b long, c long"
         # A chain as a filter over an Aggregate: the group (b=1, c=NULL, sa=6) has
         # `sa < b` false, so Python never touches `b < c`. Since SPARK-60633 an `&`
         # fold passes this too; it pins the chain over an aggregate.
@@ -725,13 +688,7 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                 with self.subTest(factory_mode=factory_mode, case=i), self.sql_conf(conf):
                     df = self.spark.createDataFrame([row], schema)
                     udf = self._transpiled_udf(func, return_type)
-                    projected = df.select(udf(*(args or df.columns)))
-                    self.assertEqual(0, self._eval_python_count(projected), "must stay lowered")
-                    if isinstance(expected, str):
-                        with self.assertRaisesRegex(Exception, expected):
-                            projected.collect()
-                    else:
-                        self.assertEqual([expected], [r[0] for r in projected.collect()])
+                    self._assert_lowered_result(df.select(udf(*(args or df.columns))), expected)
 
         # A filter reads a NULL as false, which makes these branches equal there
         # and nowhere else.
@@ -1733,43 +1690,38 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                     self.assertIsNone(result[0])
 
     def test_udf_transpile_nullable_last_boolop_operand(self):
-        # `and` / `or` return their last operand as it is, so it may be NULL:
-        # `false AND v` is false without evaluating `v` and `true AND v` is `v`,
-        # like Python's `False and v` and `True and v`. Returned, as an if/ternary
-        # test and under `not`, with both the `&` and the CASE WHEN fold.
-        B, L = BooleanType(), LongType()
+        # `and` / `or` return their last operand as it is, so it may be NULL, like
+        # Python's `True and v`. Returned, as an if/ternary test and under `not`,
+        # with both the `&` and the CASE WHEN fold.
         rows = [(1, 1), (1, -1), (-1, 1), (-1, -1), (-1, None)]
-        and_last = lambda x, y: (x > 0) and (True if y > 0 else None)  # noqa: E731
-        or_last = lambda x, y: (x < 0) or (True if y > 0 else None)  # noqa: E731
-        guarded = lambda x, y: (x > 0) and ((y < 10) if y is not None else None)  # noqa: E731
-        as_test = lambda x, y: 1 if ((x > 0) and (True if y > 0 else None)) else 0  # noqa: E731
-        negated = lambda x, y: not ((x > 0) and (True if y > 0 else None))  # noqa: E731
-        chain_and = lambda x, y: (0 < x < 10) and (True if y > 0 else None)  # noqa: E731
-        chain_negated = lambda x, y: not ((0 < x < 10) and (True if y > 0 else None))  # noqa: E731
-        # Earlier operands of each shape the never-NULL gate accepts besides a
-        # comparison: a `not`, a ternary with never-NULL branches, a literal.
-        not_first = lambda x, y: (not (x < 0)) and (True if y > 0 else None)  # noqa: E731
-        ternary_first = lambda x, y: ((x > 0) if x > -5 else (x < -9)) and (x < 9)  # noqa: E731
-        literal_first = lambda x, y: True and (x > 0)  # noqa: E731
-        cases = [
-            (not_first, B, rows),
-            (ternary_first, B, rows),
-            (literal_first, B, rows),
-            (and_last, B, rows),
-            (or_last, B, rows),
-            (guarded, B, rows + [(1, None)]),
-            (as_test, L, rows),
-            (negated, B, rows),
-            (chain_and, B, rows),
-            (chain_negated, B, rows),
+        v = "(True if y > 0 else None)"
+        bodies = [
+            f"(x > 0) and {v}",
+            f"(x < 0) or {v}",
+            f"not ((x > 0) and {v})",
+            f"(0 < x < 10) and {v}",
+            f"not ((0 < x < 10) and {v})",
+            # Earlier operands the never-NULL gate accepts besides a comparison.
+            f"(not (x < 0)) and {v}",
+            "((x > 0) if x > -5 else (x < -9)) and (x < 9)",
+            "True and (x > 0)",
+        ]
+        cases = [(src, BooleanType(), rows) for src in bodies] + [
+            (f"1 if ((x > 0) and {v}) else 0", LongType(), rows),
+            (
+                "(x > 0) and ((y < 10) if y is not None else None)",
+                BooleanType(),
+                rows + [(1, None)],
+            ),
         ]
         for factory_mode in ("FALLBACK", "NO_CODEGEN"):
             conf = {"spark.sql.codegen.factoryMode": factory_mode}
-            for i, (func, return_type, func_rows) in enumerate(cases):
-                with self.subTest(factory_mode=factory_mode, case=i), self.sql_conf(conf):
+            for src, return_type, src_rows in cases:
+                with self.subTest(factory_mode=factory_mode, src=src), self.sql_conf(conf):
+                    func = self._function_from_source(f"def f(x, y):\n    return {src}\n")
                     self.assertEqual(
-                        self._vals(func, return_type, "a long, b long", func_rows),
-                        [func(*row) for row in func_rows],
+                        self._vals(func, return_type, "a long, b long", src_rows),
+                        [func(*row) for row in src_rows],
                     )
 
     def test_udf_transpile_loose_null_strictness_folds_with_and_or(self):
@@ -1797,22 +1749,6 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             (compared, None, B, [False, False, False, True, True]),
         ]
         loose = {"spark.sql.experimental.optimizer.transpileNullStrictness": "loose"}
-        # `len()` and `%` still raise under loose, and the optimizer can drop or
-        # hoist an `&` / `|` operand, so a chain-holding body with either falls
-        # back; absorption would reduce `absorbed` to `x > 0`.
-        absorbed = lambda s, x: (0 < len(s) < 10 and x > 0) or (x > 0)  # noqa: E731
-        modulo = lambda x, y: y != 0 and 0 < x % y < 3  # noqa: E731
-        with self.sql_conf({**_TRANSPILE_ON, **loose}):
-            for func in (absorbed, modulo):
-                u, reasons = self._udf_and_warnings(func, B)
-                self.assertEqual([], u.transpiled)
-                self.assertIn("transpileNullStrictness=loose", reasons)
-
-            # Without a chain the body keeps the `&` fold it had before chains.
-            def flat(s):
-                return s is not None and len(s) > 3
-
-            self.assertTrue(self._transpiled_udf(flat, B).transpiled)
         for factory_mode in ("FALLBACK", "NO_CODEGEN"):
             conf = {**loose, "spark.sql.codegen.factoryMode": factory_mode}
             for i, (func, spelled, return_type, expected) in enumerate(cases):
@@ -1823,105 +1759,99 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                         self.assertEqual(self._vals(spelled, return_type, schema, rows), expected)
 
     def test_loose_atomic_folds_with_throwing_operands_fall_back(self):
-        def length(a: int, b: int, s: str):
-            return (a is not None and 0 < len(s) < 10) or (b is not None and 0 < len(s) < 10)
-
-        def modulo(a: int, b: int, n: int, d: int):
-            return (a is not None and 0 < n % d < 10) or (b is not None and 0 < n % d < 10)
-
-        def length_absorption(s: str, x: int):
-            return (0 < len(s) < 10 and x > 0) or x > 0
-
-        def length_skip(s: str):
-            return s is not None and 0 < len(s) < 10
-
-        def modulo_absorption(n: int, d: int, z: int):
-            return (0 < n % d < 3 and z > 0) or z > 0
-
-        def modulo_skip(n: int, d: int):
-            return d != 0 and 0 < n % d < 3
-
-        def addition_skip(a: int, b: int):
-            return (a is not None and 0 < b + 1 < 10) or (a is not None and 0 < b + 1 < 10)
-
-        def negation_skip(x: int, y: int):
-            return y > 0 and 0 < -x < 10
-
+        # Under loose a chain-holding body folds with `&` / `|`, which the optimizer
+        # may reorder or absorb (see the module docstring), so one that also holds
+        # a call or arithmetic -- which still raises under loose -- falls back. It
+        # lowers under strict. Either way it must match Python, and where Python
+        # raises the fallback must too.
+        both = "(a is not None and {0}) or (b is not None and {0})"
+        # (schema, body, rows, None or a row on which Python raises and its error)
         cases = [
-            (negation_skip, "x bigint, y bigint", [(-(2**63), -1), (-5, 1), (5, 1)], None, None),
             (
-                length,
+                "x bigint, y bigint",
+                "y > 0 and 0 < -x < 10",
+                [(-(2**63), -1), (-5, 1), (5, 1)],
+                None,
+            ),
+            (
                 "a bigint, b bigint, s string",
+                both.format("0 < len(s) < 10"),
                 [(None, None, None), (0, None, "abc"), (None, 0, ""), (None, 0, "abcdefghijk")],
-                (0, None, None),
-                "TypeError",
+                ((0, None, None), "TypeError"),
             ),
             (
-                modulo,
                 "a bigint, b bigint, n bigint, d bigint",
+                both.format("0 < n % d < 10"),
                 [(None, None, 1, 0), (0, None, -1, 3), (None, 0, 1, -3), (0, None, 0, 3)],
-                (0, None, 1, 0),
-                "ZeroDivisionError",
+                ((0, None, 1, 0), "ZeroDivisionError"),
             ),
             (
-                length_absorption,
-                "s string, x bigint",
-                [("abc", 5), ("", 5), ("abc", -1)],
-                (None, 5),
-                "TypeError",
-            ),
-            (length_skip, "s string", [(None,), ("",), ("abc",)], None, None),
-            (
-                modulo_absorption,
-                "n bigint, d bigint, z bigint",
-                [(1, 3, 5), (3, 3, 5), (1, 3, -1)],
-                (1, 0, 5),
-                "ZeroDivisionError",
-            ),
-            (modulo_skip, "n bigint, d bigint", [(1, 0), (1, 3), (3, 3)], None, None),
-            (
-                addition_skip,
                 "a bigint, b bigint",
+                # The guard keeps Python from reaching `b + 1`, which overflows.
+                "(a is not None and 0 < b + 1 < 10) or (a is not None and 0 < b + 1 < 10)",
                 [(None, 2**63 - 1), (0, 5), (0, 10)],
                 None,
-                None,
             ),
+            # Absorption would reduce these to `x > 0`, dropping the raising operand.
+            (
+                "s string, x bigint",
+                "(0 < len(s) < 10 and x > 0) or x > 0",
+                [("abc", 5), ("", 5), ("abc", -1)],
+                ((None, 5), "TypeError"),
+            ),
+            (
+                "n bigint, d bigint, x bigint",
+                "(0 < n % d < 3 and x > 0) or x > 0",
+                [(1, 3, 5), (3, 3, 5), (1, 3, -1)],
+                ((1, 0, 5), "ZeroDivisionError"),
+            ),
+            ("s string", "s is not None and 0 < len(s) < 10", [(None,), ("",), ("abc",)], None),
+            ("n bigint, d bigint", "d != 0 and 0 < n % d < 3", [(1, 0), (1, 3), (3, 3)], None),
         ]
-        for func, schema, rows, bad_row, error in cases:
-            with self.subTest(func=func.__name__):
-                for strictness in ("strict", "loose"):
-                    conf = {
-                        **_TRANSPILE_ON,
-                        "spark.sql.experimental.optimizer.transpileNullStrictness": strictness,
-                    }
-                    with self.sql_conf(conf):
-                        pudf = UserDefinedFunction(func, BooleanType())
-                        df = self.spark.createDataFrame(rows, schema)
-                        projected = df.select(pudf(*df.columns))
-                        if strictness == "strict":
-                            self.assertTrue(pudf.transpiled)
-                            self.assertEqual(0, self._eval_python_count(projected))
-                        else:
-                            self.assertEqual([], pudf.transpiled)
-                            self.assertGreater(self._eval_python_count(projected), 0)
-                        self.assertEqual(
-                            [func(*r) for r in rows], [r[0] for r in projected.collect()]
-                        )
-                        self.assertEqual(
-                            sum(bool(func(*r)) for r in rows), df.filter(pudf(*df.columns)).count()
-                        )
-                        if strictness == "loose" and bad_row is not None:
-                            bad = self.spark.createDataFrame([bad_row], schema)
-                            with self.assertRaises(Exception) as raised:
-                                bad.select(pudf(*bad.columns)).collect()
-                            self.assertIn(error, str(raised.exception))
+        strictness_key = "spark.sql.experimental.optimizer.transpileNullStrictness"
+        for schema, body, rows, raising in cases:
+            # Annotated parameters keep one option per body.
+            params = ", ".join(
+                f"{name}: {'str' if t == 'string' else 'int'}"
+                for name, t in (field.split() for field in schema.split(", "))
+            )
+            func = self._function_from_source(f"def f({params}):\n    return {body}\n")
+            for strictness in ("strict", "loose"):
+                conf = {**_TRANSPILE_ON, strictness_key: strictness}
+                with self.subTest(body=body, strictness=strictness), self.sql_conf(conf):
+                    u, reasons = self._udf_and_warnings(func, BooleanType())
+                    df = self.spark.createDataFrame(rows, schema)
+                    projected = df.select(u(*df.columns))
+                    if strictness == "strict":
+                        self.assertTrue(u.transpiled, reasons)
+                        self.assertEqual(0, self._eval_python_count(projected))
+                    else:
+                        self.assertEqual([], u.transpiled)
+                        self.assertIn("transpileNullStrictness=loose", reasons)
+                    self.assertEqual([func(*r) for r in rows], [r[0] for r in projected.collect()])
+                    self.assertEqual(
+                        sum(bool(func(*r)) for r in rows), df.filter(u(*df.columns)).count()
+                    )
+                    if strictness == "loose" and raising is not None:
+                        bad_row, error = raising
+                        bad = self.spark.createDataFrame([bad_row], schema)
+                        with self.assertRaisesRegex(Exception, error):
+                            bad.select(u(*bad.columns)).collect()
 
-        def standalone_len(s: str):
-            return len(s) > 0
+        # Without a chain or nested comparison the body keeps its `&` fold, and
+        # a lone link is not folded at all, so both lower under loose.
+        with self.sql_conf({**_TRANSPILE_ON, strictness_key: "loose"}):
 
-        with self.sql_conf(
-            {**_TRANSPILE_ON, "spark.sql.experimental.optimizer.transpileNullStrictness": "loose"}
-        ):
+            def flat(s: str):
+                return s is not None and len(s) > 3
+
+            def standalone_len(s: str):
+                return len(s) > 0
+
+            self.assertEqual(
+                [False, False, True],
+                self._vals(flat, BooleanType(), "s string", [(None,), ("abc",), ("abcd",)]),
+            )
             self.assertEqual(
                 [False, True],
                 self._vals(standalone_len, BooleanType(), "s string", [("",), ("abc",)]),
@@ -2418,6 +2348,16 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         namespace: dict = {}
         exec(compile(source, filename, "exec"), namespace)
         return namespace["f"]
+
+    def _assert_lowered_result(self, df, expected):
+        """Assert ``df`` has no EvalPython node and yields ``expected`` in its one
+        row, or raises an error matching ``expected`` when it is a string."""
+        self.assertEqual(0, self._eval_python_count(df), "must stay lowered")
+        if isinstance(expected, str):
+            with self.assertRaisesRegex(Exception, expected):
+                df.collect()
+        else:
+            self.assertEqual([expected], [r[0] for r in df.collect()])
 
     def _fallback_reason(self, func, return_type=LongType()):
         """Assert ``func`` produced no options, and hand back the reason it reported."""

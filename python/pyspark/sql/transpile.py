@@ -40,85 +40,54 @@ comparisons such as ``0 <= x <= 100`` -- must keep the ``raise_error`` NULL guar
 in a later operand from firing on rows Python never reaches. Two folds do that:
 
 * ``&`` / ``|``, for ``and`` / ``or``. ``And`` skips its right operand when the
-  left is exactly ``false`` (``Or``: exactly ``true``) in both ``eval`` and
-  ``doGenCode``. A NULL left operand still evaluates the right, so every operand
-  before the last must be a provably non-NULL boolean (see
-  ``_is_never_null_boolean``).
+  left is exactly ``false`` (``Or``: ``true``), so every operand before the last
+  must be a provably non-NULL boolean (see ``_is_never_null_boolean``).
 * A sequential CASE WHEN (``CASE WHEN NOT v1 THEN v1 ... ELSE vN END``; for
-  ``or``, ``WHEN v1 THEN v1``), for the links of a chain and for ``and`` /
-  ``or`` in a body that holds a chain or a comparison over a non-basic operand
-  (see ``_needs_atomic_boolops``). Each later operand sits in a branch that runs
-  only once the earlier ones have not decided the result. Under strict null
-  strictness (the default) every comparison link is total, so no condition is
-  NULL. Under ``transpileNullStrictness=loose`` an ordering link is NULL for a
-  NULL operand and a CASE WHEN would skip it, so loose takes ``&`` / ``|``,
-  whose three-valued logic propagates the NULL. Calls and arithmetic can still raise
-  under loose and the optimizer can drop or hoist an ``&`` / ``|`` operand (see
-  below), so an atomic loose fold in a body holding either falls
-  back to interpreted Python.
+  ``or``, ``WHEN v1 THEN v1``), for the links of a chain, and for ``and`` / ``or``
+  in a body that holds a chain or a comparison over a non-basic operand (see
+  ``_needs_atomic_boolops``). Under strict null strictness (the default) every
+  link is total, so no condition is NULL. Under ``transpileNullStrictness=loose``
+  an ordering link can be NULL, which a CASE WHEN would skip, so loose takes
+  ``&`` / ``|``, and a body that also holds a call or arithmetic (which can still
+  raise) falls back to interpreted Python, as the optimizer may move an ``&`` /
+  ``|`` operand (see below).
 
-The CASE WHEN is not split or reordered by the optimizer:
-``splitConjunctivePredicates`` matches only ``And``, ``BooleanSimplification``'s
-patterns match ``And`` / ``Or``, and subexpression elimination takes a CASE
-WHEN's first condition plus what every condition (or every value) shares, which
-is already in the first condition. So no rule can move a later guard ahead of
-the operands that gate it. ``SimplifyConditionals`` does replace a CASE WHEN
-whose values all equal its ELSE with that value, dropping the conditions and
-their guards, so each branch returns its own operand (which is the stop value
-there) rather than a literal that a last operand such as ``... and False`` could
-equal. The price is pushdown: the predicate moves only as a whole, and over
-nullable operands its guards make it throwable, so it stays above a join
-(SPARK-60903).
+The optimizer does not split or reorder the CASE WHEN: ``splitConjunctivePredicates``
+and ``BooleanSimplification`` match only ``And`` / ``Or``, and subexpression
+elimination takes only what the first condition already holds.
+``SimplifyConditionals`` does replace a CASE WHEN whose values all equal its ELSE,
+dropping the guards in its conditions, so each branch returns its own operand
+rather than a literal that a last operand such as ``... and False`` could equal.
+The price is pushdown: the predicate moves only as a whole, and its guards make
+it throwable, so it stays above a join (SPARK-60903).
 
-An if/ternary is a CASE WHEN whose values are its branches, so that rule drops
-its test, and the errors the test raises, once both branches are one expression.
-The source cannot rule that out: the call makes any two branches one by binding
-their parameters to one argument, as ``f(x, x, c)`` does for ``a if 0 < c < 10
-else b``. So in a body that takes the CASE WHEN fold, a test that can raise gets
-a third branch: ``CASE WHEN t THEN body WHEN NOT t THEN orelse
-ELSE raise_error(...) END``. ``t`` is never NULL, so the ELSE is never reached, but
-no branch equals it and the test stays. A test that cannot raise keeps two
-branches, since dropping it loses nothing, and the expression stays as
-pushable as its operands. An if/ternary in a body that lowered before chains did
-keeps two branches as well, and with them its plan, which leaves this OPEN
-there: measured, ``a if c > 0 else b`` called as ``f(x, x, c)`` returns ``x`` for
-a NULL ``c`` where Python raises TypeError.
+An if/ternary is a CASE WHEN too, and the call can make its branches one
+expression (``f(x, x, c)`` for ``a if 0 < c < 10 else b``), letting that rule drop
+the test and its errors. So in a body that takes the CASE WHEN fold, a test that
+can raise gets a never-reached third branch, ``ELSE raise_error(...)``, that no
+branch equals. In a body that keeps ``&`` / ``|`` this stays OPEN: ``a if c > 0
+else b`` called as ``f(x, x, c)`` returns ``x`` for a NULL ``c`` where Python
+raises TypeError.
 
-The ``&`` / ``|`` fold keeps per-conjunct pushdown, which is why the ``and`` /
-``or`` bodies that lowered before chains did keep it. But its short-circuit is an
-EVALUATION-time property, and the optimizer does not fully preserve it. Measured
-on that fold, not reasoned about:
+The ``&`` / ``|`` fold keeps per-conjunct pushdown, but its short-circuit is an
+evaluation-time property the optimizer does not fully preserve. Measured:
 
-* Predicate pushdown through a JOIN -- CLOSED by SPARK-58627: ``RaiseError`` now
-  overrides ``throwable``, so a guard is no longer pushed below a join onto rows
-  the join drops. ``test_udf_transpile_boolop_short_circuits`` is the regression
-  test.
-* Predicate pushdown through an AGGREGATE, WINDOW, UNION or watermark -- CLOSED
-  by SPARK-60633: a throwable conjunct written after one that stays above the
-  operator now stays above it too.
+* Pushdown through a JOIN -- CLOSED by SPARK-58627 (``RaiseError`` is
+  ``throwable``); ``test_udf_transpile_boolop_short_circuits`` is the
+  regression test. Through an AGGREGATE, WINDOW, UNION or watermark -- CLOSED by
+  SPARK-60633.
 * BooleanSimplification -- OPEN. It matches conjuncts with ``semanticEquals``,
-  which needs ``deterministic`` and ignores ``throwable``; ``RaiseError`` is
-  deterministic. Common-factor elimination (``(a && b) || (a && c) => a && (b
-  || c)``) hoists a shared guard to the FRONT of a conjunction: ``(a < b and
-  b < c) or (d < b and b < c)`` on ``(5, 1, None, 7)`` raises where Python
-  returns False. Absorption (``(a && b) || b => b``) drops a guard instead:
-  ``(a < b and b < c) or (b < c)`` on ``(None, 0, 1)`` returns True where Python
-  would raise TypeError -- a silently wrong answer, not a spurious error.
-* Subexpression elimination -- OPEN. ``spark.sql.subexpressionElimination.enabled``
-  defaults true while ``...skipForShortcutExpr`` defaults FALSE, so a conjunct
-  living only in a short-circuited position is hoisted and evaluated
-  unconditionally. This rule never consults ``Expression.throwable``.
-* NaN ordering -- OPEN, and a value-level difference rather than a fold one:
-  Spark orders NaN above every value where Python's NaN comparisons are all
-  False (SPARK-58781). Equality matches Python since SPARK-59091's NaN guard.
-
-The two OPEN rules are INDEPENDENTLY sufficient, which is worth knowing before
-reaching for a conf to prove a theory: on the common-factor repro, each of
-``skipForShortcutExpr=true``, ``subexpressionElimination.enabled=false`` and
-excluding ``BooleanSimplification`` still raises on its own. Both need a common
-subexpression inside an ``&`` / ``|``, which a user-written ``and`` / ``or``
-that repeats a guarded operand (``(a < b and b < c) or (d < b and b < c)``)
-hands them.
+  which ignores ``throwable``. Common-factor elimination hoists a shared guard to
+  the front: ``(a < b and b < c) or (d < b and b < c)`` on ``(5, 1, None, 7)``
+  raises where Python returns False. Absorption drops one: ``(a < b and b < c) or
+  (b < c)`` on ``(None, 0, 1)`` returns True where Python raises TypeError.
+* Subexpression elimination -- OPEN. ``...skipForShortcutExpr`` defaults false,
+  so a conjunct only in a short-circuited position is evaluated unconditionally.
+  On the common-factor repro this and BooleanSimplification are each sufficient
+  on their own; both need an operand repeated inside an ``&`` / ``|``.
+* NaN ordering -- OPEN, a value-level difference: Spark orders NaN above every
+  value where Python's NaN comparisons are all False (SPARK-58781). Equality
+  matches Python since SPARK-59091.
 
 ``len(s)`` lowers to Catalyst ``length`` for a string operand (SPARK-55214).
 Other ``len`` arguments (numbers, lists, ...) stay interpreted Python.
@@ -401,15 +370,10 @@ def _is_definitely_boolean(node: ast.AST) -> bool:
     """Return True when ``node`` is statically guaranteed to produce a Python
     ``bool`` (or ``None``, which round-trips through ``coalesce``).
 
-    Gates ``if``/ternary tests and ``not``, and labels boolean-producing
-    expressions as the "bool" category: we only let the expression into
-    Catalyst's ``when(coalesce(test, false), ...)`` form when it provably
-    produces a boolean. ``and`` / ``or`` need more of every operand before the
-    last -- Spark's ``NULL AND false`` is ``false`` where Python's ``None and
-    False`` is ``None`` -- so those gate on the stricter
-    ``_is_never_null_boolean``. For ``not`` and the last ``and`` / ``or``
-    operand, anything else (bare Name, arithmetic, other calls, ...) falls back
-    to interpreted Python; an if/ternary test takes ``_truthiness_col`` instead.
+    Gates ``not``, the last ``and`` / ``or`` operand and the boolean form of an
+    if/ternary test (others take ``_truthiness_col``), and labels the "bool"
+    category. Earlier ``and`` / ``or`` operands gate on the stricter
+    ``_is_never_null_boolean``.
     """
     match node:
         case ast.Constant(value=v):
@@ -436,21 +400,13 @@ def _is_definitely_boolean(node: ast.AST) -> bool:
 def _is_never_null_boolean(node: ast.AST) -> bool:
     """Return True when ``node`` lowers to a boolean column that is never NULL.
 
-    Stricter than ``_is_definitely_boolean``, which also accepts operands that
-    may evaluate to NULL. ``and`` / ``or`` need that of every operand before the
-    last: Spark's ``NULL AND false`` is ``false`` where Python's ``None and
-    False`` is ``None``, and rejecting a bare ``None`` operand is not enough
-    because a ternary can evaluate to one (``(True if c else None) and x``). The
-    last operand is returned as it is, NULL included, so it may be NULL.
+    ``and`` / ``or`` need this of every operand before the last: Spark's ``NULL
+    AND false`` is ``false`` where Python's ``None and False`` is ``None``, and a
+    ternary can evaluate to None too (``(True if c else None) and x``). ``not``
+    and if/ternary tests coalesce their operand, so they do not need it.
 
-    ``not`` and if/ternary *tests* do not need this: both wrap the operand in
-    ``coalesce``, so both handle NULL explicitly. ``not`` gates on
-    ``_is_definitely_boolean``; an if/ternary test that fails that gate falls to
-    ``_truthiness_col`` (SPARK-56925), which coalesces in every category, so a
-    bare ``if x`` is total too.
-
-    This answers "would it be NULL?", not "can it be lowered at all" -- it says
-    True for shapes ``_convert_chunk`` goes on to refuse, such as ``x in "abc"``.
+    This answers "could it be NULL?", not "can it be lowered" -- it says True
+    for shapes ``_convert_chunk`` refuses, such as ``x in "abc"``.
     """
     match node:
         case ast.Constant(value=v):
@@ -923,23 +879,16 @@ class CatalystTranspiler(AbstractTranspiler):
         chain (``is_or=False``): the sequential CASE WHEN when ``atomic``,
         otherwise ``&`` / ``|`` (see the module docstring).
 
-        The CASE WHEN needs every operand before the last non-NULL, which
-        comparison links are only under strict null strictness. Under loose an
-        ordering link is NULL for a NULL operand, and a CASE WHEN would skip it
-        and answer from the later operands, so loose folds with ``&`` / ``|``:
-        their three-valued logic propagates the NULL, and no ordering
-        ``raise_error`` guard is left for the optimizer to move. Calls and
-        arithmetic can still raise under loose, though, and BooleanSimplification,
-        subexpression elimination and partition pruning can drop or hoist an
-        ``&`` / ``|`` operand, so an atomic fold in such a body falls back.
-        TODO (SPARK-54783): take the CASE WHEN there when every operand before
-        the last is never NULL under loose.
+        Loose null strictness always takes ``&`` / ``|``: an ordering link can be
+        NULL there, and a CASE WHEN would skip it. Since the optimizer can move an
+        ``&`` / ``|`` operand, an atomic fold in a body with calls or arithmetic
+        (which still raise under loose) falls back instead.
+        TODO (SPARK-54783): take the CASE WHEN under loose when every operand
+        before the last is never NULL.
         """
-        if not atomic or len(operands) == 1:
-            return functools.reduce(operator.or_ if is_or else operator.and_, operands)
-        if self._null_strictness != "loose":
+        if atomic and self._null_strictness != "loose":
             return _short_circuit(operands, stop_on=is_or)
-        if self._holds_raising_lowering:
+        if atomic and len(operands) > 1 and self._holds_raising_lowering:
             raise UnsupportedOperationException(
                 "under transpileNullStrictness=loose a chained or nested comparison "
                 "folds with `&` / `|`, which the optimizer may reorder around the "
@@ -960,27 +909,19 @@ class CatalystTranspiler(AbstractTranspiler):
         """Lower ONE adjacent comparison of a (possibly chained) ``ast.Compare``,
         given its operands' lowered Columns.
 
-        Under strict null strictness the result is never NULL, which callers
-        rely on (under loose, ``_lower_value_compare`` returns NULL for a NULL
-        operand and ``_fold_boolean`` folds accordingly): ``is`` / ``is not`` emit
-        ``isNull`` / ``isNotNull``, ``_lower_eq`` answers every NULL combination
-        with a boolean literal, and ``_lower_value_compare`` raises rather than
-        returning NULL. Its non-NULL branch cannot yield NULL either, because
-        equal operand categories plus the category contract that
-        ``ResolveTranspiledPythonUDFOptions`` enforces on the JVM side
-        (non-decimal ``NumericType`` for "numeric", UTF8_BINARY ``StringType``
-        for "string") leave numeric widening as the only coercion Catalyst
-        inserts, and under ANSI a failing cast raises. That is what lets the
-        strict chain fold wrap each link in ``NOT link`` with no ``coalesce``.
+        Under strict null strictness the result is never NULL, which the CASE WHEN
+        fold relies on to negate a link without ``coalesce``: ``is`` / ``is not``
+        emit ``isNull`` / ``isNotNull``, ``_lower_eq`` answers every NULL
+        combination with a literal, and ``_lower_value_compare`` raises on a NULL
+        operand. The non-NULL comparison cannot yield NULL either: the category
+        contract ``ResolveTranspiledPythonUDFOptions`` enforces leaves numeric
+        widening as the only coercion, and under ANSI a failing cast raises.
         """
         match op:
             case ast.Is() | ast.IsNot():
-                # Only lower `x is None` / `None is x` (and their
-                # `is not` variants) to isNull/isNotNull. For any
-                # other comparator (e.g. `x is 0`, `x is y`) Python
-                # performs an object-identity check that has no SQL
-                # equivalent, so we must fall back to interpreted
-                # Python rather than silently emitting a null check.
+                # Only `x is None` / `None is x` (and `is not`) lower, to
+                # isNull / isNotNull; any other identity check has no SQL
+                # equivalent.
                 is_none_left = _is_none_constant(left_node)
                 is_none_right = _is_none_constant(right_node)
                 if not (is_none_left or is_none_right):
@@ -1138,12 +1079,10 @@ class CatalystTranspiler(AbstractTranspiler):
                     )
                 return result_cat
             case ast.Compare():
-                # Checked by node kind, not through `_is_definitely_boolean`: that
-                # also demands basic-type operands, so it misses `(a < b) == True`,
-                # which then reached the numeric catch-all below and let a boolean
-                # body satisfy a numeric declared return type -- emitting
-                # `cast(<boolean> as bigint)` where the interpreted path returns
-                # NULL. EVERY Python comparison evaluates to a bool.
+                # Every comparison is a bool, whatever its operands. Through
+                # `_is_definitely_boolean`, which demands basic-type operands,
+                # `(a < b) == True` fell to the numeric catch-all and satisfied a
+                # numeric return type.
                 return "bool"
             case _ if _is_definitely_boolean(node):
                 # `not` and boolean ops produce a boolean column. Labeling them
@@ -1203,19 +1142,13 @@ class CatalystTranspiler(AbstractTranspiler):
                 # `+x` -- identity, kept for symmetry with USub.
                 return self._convert_chunk(params, operand)
             case ast.BoolOp(op=op, values=values):
-                # Python `and` / `or` short-circuit and return one of the
-                # operands rather than a strict boolean. For the booleans
-                # produced by Compare / UnaryOp(Not) / nested BoolOps, this maps
-                # cleanly onto `&` / `|`. For non-boolean operands (including
-                # bare parameter names whose runtime type is unknown) the right
-                # semantics would need Python's truthiness rules (0 / "" / None /
-                # [] all falsy), which we can't reproduce without the input
-                # column types -- Spark's `&` / `|` require boolean operands.
-                #
-                # Every operand before the last must also never be NULL: Spark's
-                # `NULL AND false` is `false` where Python's `None and False` is
-                # `None`. The last is returned as it is (`true AND v` is `v`), so
-                # it may be NULL; a literal None there has no boolean type.
+                # Python `and` / `or` return an operand, so only statically
+                # boolean operands map onto Spark's logical And / Or; anything
+                # else would need Python truthiness. Every operand before the
+                # last must also never be NULL: Spark's `NULL AND false` is
+                # `false` where Python's `None and False` is `None`. The last is
+                # returned as it is (`true AND v` is `v`), so it may be NULL, but
+                # a literal None there has no boolean type.
                 # TODO (SPARK-54783): lower a possibly-NULL earlier operand `a` by
                 # folding to `CASE WHEN coalesce(a, false) THEN rest ELSE a END`
                 # (`and`) / `... THEN true ELSE rest END` (`or`), which returns
@@ -1228,12 +1161,9 @@ class CatalystTranspiler(AbstractTranspiler):
                 ):
                     raise UnsupportedOperationException(
                         "each `and` / `or` operand must be statically known to be a boolean, "
-                        "never NULL before the last operand, and the last not a literal None; "
-                        "Python's short-circuit returns the operand itself (so "
-                        "`None and x` is None) while Spark's `&` / `|` build "
-                        "logical And / Or over three-valued logic, so the "
-                        "transpiler refuses to lower this and the UDF falls back "
-                        "to interpreted Python"
+                        "never NULL before the last operand, and the last not a literal None, "
+                        "since Python returns the operand itself (`None and x` is None); the "
+                        "UDF falls back to interpreted Python"
                     )
                 cols = [self._convert_chunk(params, v) for v in values]
                 return self._fold_boolean(cols, isinstance(op, ast.Or), self._atomic_boolops)
@@ -1278,12 +1208,9 @@ class CatalystTranspiler(AbstractTranspiler):
                     test_can_raise,
                 )
             case ast.Compare(left, ops, comps):
-                # `in` / `not in` are container membership rather than value comparisons,
-                # though one can be a link of a chain; they need their own NULL analysis: `in`
-                # semantics depend on the container -- equality for tuple/list,
-                # substring containment for str -- and a `None` probe can raise
-                # (`None in "abc"` -> TypeError). Not lowered yet, so refuse and
-                # fall back.
+                # `in` / `not in` (also as a chain link) are membership, whose
+                # semantics depend on the container (substring for str) and whose
+                # `None` probe can raise, so they are not lowered yet.
                 if any(isinstance(o, (ast.In, ast.NotIn)) for o in ops):
                     raise UnsupportedOperationException(
                         "`in` / `not in` is not supported by the transpiler; the "
@@ -1296,15 +1223,10 @@ class CatalystTranspiler(AbstractTranspiler):
                         "UDF falls back to interpreted Python"
                     )
                 # `a OP1 b OP2 c` is `(a OP1 b) and (b OP2 c)` with `b` evaluated
-                # once. Each operand is lowered once and its Column handed to both
-                # adjacent links; reading it twice is safe because SPARK-58626
-                # gives a repeated argument one column per row (before it,
-                # `50 < x < 60` over `rand(7) * 100` was ~30% true where Python is
-                # ~10%).
-                #
-                # Under strict null strictness the links fold to a sequential
-                # CASE WHEN rather than `&` (see the module docstring): every
-                # link is total there, so no condition is NULL.
+                # once. Each operand is lowered once and its Column shared by both
+                # adjacent links; SPARK-58626 gives a repeated argument one column
+                # per row, so `50 < x < 60` over `rand()` reads one draw. The links
+                # take the CASE WHEN fold (see the module docstring).
                 nodes = [left, *comps]
                 cols = [self._convert_chunk(params, n) for n in nodes]
                 return self._fold_boolean(
