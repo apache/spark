@@ -998,10 +998,16 @@ trait CharVarcharTestSuite extends QueryTest {
       val comparisons = plan.collect { case f: Filter => f.condition }.flatMap(_.collect {
         case e: EqualTo => e.left
       })
-      assert(comparisons.length == 2 && comparisons.forall {
+      val (paddings, columns) = comparisons.partition {
         case CharVarcharUtils.ReadSidePadding(_: Attribute, 5) => true
         case _ => false
-      })
+      }
+      if (conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)) {
+        // The scan of the longer child pads its values itself, so its comparison reads the column.
+        assert(paddings.length == 1 && columns.length == 1 && columns.head.isInstanceOf[Attribute])
+      } else {
+        assert(paddings.length == 2 && columns.isEmpty)
+      }
     }
   }
 
