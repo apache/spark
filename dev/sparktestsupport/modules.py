@@ -1941,7 +1941,9 @@ rust_sdk = Module(
         "sql/native/rust/",
         "examples/src/main/rust/",
         r"sql/core/src/main/resources/org/apache/spark/sql/datasource/spark_datasource\.h",
+        r"dev/test-rust-sdk$",
     ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/test-rust-sdk")],
 )
 
 build = Module(
