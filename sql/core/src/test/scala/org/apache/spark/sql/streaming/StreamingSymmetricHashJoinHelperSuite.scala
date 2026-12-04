@@ -55,24 +55,24 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   private def rules(legacyMode: Boolean): JoinEvictionRules =
     if (legacyMode) JoinEvictionRules.legacy else defaultRules
 
-  // The state watermarks bound the rows that each input can still emit, for the output watermark.
+  // The state watermark of an input is the cutoff by which the join evicts it, so it bounds the
+  // rows that the input can still emit, for the output watermark.
   test("state watermark of an input that no rising cutoff bounds") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermark)()
     def leftStateWatermark(condition: Expression, rules: JoinEvictionRules): Option[Long] =
       StreamingSymmetricHashJoinHelper.getStateWatermark(Seq(leftTime), Seq(rightTime), Nil, Nil,
-        Some(condition), Some(200000L), allowMultipleEventTimeColumns = false, rules)._1
+        Some(condition), Some(200000L), rules)._1
     // The casts count as exact here, so the values show only which conjuncts give a cutoff.
     val newRules = defaultRules.copy(inexactTermsAsExact = true)
     val earlierRules = newRules.copy(anySignCutoffs = true)
-    // Every row that the left input emits through a match is above 10 s.
+    // Neither conjunct evicts the left input, so it has no state watermark. Earlier versions
+    // evicted it up to 10 s, or up to 100 s minus the watermark.
     val constantOnly = leftTime.cast(LongType) > 10
-    assert(leftStateWatermark(constantOnly, newRules) === Some(10000L))
-    assert(leftStateWatermark(constantOnly, earlierRules) === Some(10000L))
-    // Earlier versions evicted the left rows at or below 100 s minus the watermark. The left
-    // input now keeps them, so the conjunct gives no state watermark.
     val negativeSign = leftTime.cast(LongType) + rightTime.cast(LongType) > 100
+    assert(leftStateWatermark(constantOnly, newRules) === None)
+    assert(leftStateWatermark(constantOnly, earlierRules) === Some(10000L))
     assert(leftStateWatermark(negativeSign, newRules) === None)
     assert(leftStateWatermark(negativeSign, earlierRules) === Some(-100000L))
     // A rising cutoff is not capped by a constant-only conjunct.

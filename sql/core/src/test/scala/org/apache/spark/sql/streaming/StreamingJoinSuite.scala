@@ -2019,7 +2019,7 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
       val (first, second) = if (leftFirst) (leftData, rightData) else (rightData, leftData)
       // The constant bound gives the left input no cutoff that rises with the right watermark, so
       // a new query fails (SPARK-61985). A checkpoint of an earlier version keeps running it.
-      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS.key -> "true") {
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
         testStream(joined)(
           first,
           CheckNewAnswer(),

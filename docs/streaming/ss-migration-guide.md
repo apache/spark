@@ -208,9 +208,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
   A new outer join without a watermark in the join keys whose only time ranges are of these two
   kinds now fails in its first micro-batch, because it would never output its unmatched rows. A
-  new query in which an operator that drops late rows follows a join whose only time range on an
-  input subtracts the other input's time fails too, as described above for an input whose state
-  is never evicted. To run such a query, add a time range such as
+  new query in which an operator that drops late rows follows a join whose only time ranges on an
+  input are of these two kinds fails too, as described above for an input whose state is never
+  evicted. To run such a query, add a time range such as
   `leftTime > rightTime - INTERVAL 5 SECONDS`, or a watermark in the join keys. An inner or left
   semi join with only such conditions keeps every row in its state. Queries restarted from
   checkpoints written by earlier Spark versions keep their previous behavior.
