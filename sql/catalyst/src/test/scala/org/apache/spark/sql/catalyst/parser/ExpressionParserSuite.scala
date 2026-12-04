@@ -652,12 +652,42 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("`c`.a[b]", UnresolvedAttribute("c.a").getItem($"b"))
   }
 
-  test("invalid semi-structured extract path") {
-    checkError(
-      exception = parseException("c:['']"),
-      condition = "PARSE_SYNTAX_ERROR",
-      parameters = Map("error" -> "'['']'", "hint" -> ""),
-      queryContext = Array(ExpectedContext("c:['']", 0, 5)))
+  test("semi-structured extract paths") {
+    Seq(false, true).foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+        Seq("['']", """[""]""").foreach { path =>
+          assertEqual(s"c:$path", Alias(SemiStructuredExtract($"c", "$" + path, legacy), "")())
+        }
+        // The legacy mode keeps the names of the JSON path parser, which read `['*']` as a
+        // wildcard.
+        val starAlias = if (legacy) "a" else "*"
+        assertEqual("c:a['*']",
+          Alias(SemiStructuredExtract($"c", "$.a['*']", legacy), starAlias)())
+        assertEqual("c:a['*'][0]",
+          Alias(SemiStructuredExtract($"c", "$.a['*'][0]", legacy), starAlias)())
+        assertEqual("c:a['*']['b']",
+          Alias(SemiStructuredExtract($"c", "$.a['*']['b']", legacy), "b")())
+        if (legacy) {
+          assertEqual("c:['*']", SemiStructuredExtract($"c", "$['*']", legacy))
+        } else {
+          assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
+        }
+        val alias = if (legacy) """a\nb""" else "a\nb"
+        assertEqual("""c:['a\nb']""",
+          Alias(SemiStructuredExtract($"c", """$['a\nb']""", legacy), alias)())
+      }
+    }
+  }
+
+  test("invalid semi-structured extract paths") {
+    Seq("[2147483648]", "['a''b']").foreach { field =>
+      val query = s"c:$field"
+      checkError(
+        exception = parseException(query),
+        condition = "PARSE_SYNTAX_ERROR",
+        parameters = Map("error" -> s"'$field'", "hint" -> ""),
+        queryContext = Array(ExpectedContext(query, 0, query.length - 1)))
+    }
   }
 
   test("parenthesis") {
