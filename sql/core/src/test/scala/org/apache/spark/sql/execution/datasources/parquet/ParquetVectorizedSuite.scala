@@ -709,14 +709,8 @@ class ParquetVectorizedSuite extends ParquetTest with SharedSparkSession {
 
   test("SPARK-59854: a dictionary that cannot be decoded reports the column") {
     Seq(
-      // A PLAIN BINARY dictionary page that declares 3 entries but holds only 1, which cuts off
-      // the length of the second entry.
-      ("binary", new DictionaryPage(BytesInput.from(Array[Byte](1, 0, 0, 0, 'x')), 3,
-        Encoding.PLAIN_DICTIONARY), classOf[IndexOutOfBoundsException]),
-      // A dictionary page with a negative dictionary size.
-      ("int32", new DictionaryPage(BytesInput.from(Array[Byte](1, 0, 0, 0)), -1,
-        Encoding.PLAIN_DICTIONARY), classOf[NegativeArraySizeException]),
-      // A dictionary page with an encoding that has no dictionary.
+      // A dictionary page with an encoding that has no dictionary. The size and the entries of a
+      // PLAIN dictionary page are checked before it is decoded, see SPARK-60316.
       ("int32", new DictionaryPage(BytesInput.from(Array[Byte](1, 0, 0, 0)), 1,
         Encoding.DELTA_BINARY_PACKED), classOf[UnsupportedOperationException])
     ).foreach { case (columnType, dictionaryPage, errorClass) =>
@@ -727,6 +721,74 @@ class ParquetVectorizedSuite extends ParquetTest with SharedSparkSession {
         e.getMessage)
       assert(e.getCause.getClass == errorClass, e)
     }
+  }
+
+  test("SPARK-60316: a dictionary page that does not hold its entries is rejected") {
+    def page(bytes: Seq[Int], size: Int): DictionaryPage =
+      new DictionaryPage(BytesInput.from(bytes.map(_.toByte).toArray), size,
+        Encoding.PLAIN_DICTIONARY)
+    // Without the check, a huge size fails with an OutOfMemoryError when parquet-java allocates
+    // the dictionary, before it reads any entry.
+    val hugeSize = 0x7FFFFFF0
+    Seq(
+      ("int32", page(Seq(1, 0, 0, 0), hugeSize), s"Invalid dictionary size: $hugeSize entries " +
+        s"of type INT32 need at least ${4L * hugeSize} bytes, but the page has 4"),
+      ("binary", page(Seq(1, 0, 0, 0, 'x'), hugeSize), s"Invalid dictionary size: $hugeSize " +
+        s"entries of type BINARY need at least ${4L * hugeSize} bytes, but the page has 5"),
+      ("boolean", page(Seq(1), hugeSize), s"Invalid dictionary size: $hugeSize entries of type " +
+        s"BOOLEAN need at least ${(hugeSize + 7L) / 8} bytes, but the page has 1"),
+      ("int64", page(Seq.fill(8)(0), 2),
+        "Invalid dictionary size: 2 entries of type INT64 need at least 16 bytes, but the page " +
+          "has 8"),
+      ("double", page(Seq.fill(8)(0), 2),
+        "Invalid dictionary size: 2 entries of type DOUBLE need at least 16 bytes, but the page " +
+          "has 8"),
+      ("float", page(Seq.fill(4)(0), 2),
+        "Invalid dictionary size: 2 entries of type FLOAT need at least 8 bytes, but the page " +
+          "has 4"),
+      // Without the check, this fails with an ArrayIndexOutOfBoundsException when the third entry
+      // is read.
+      ("fixed_len_byte_array(4)", page(1 to 8, 3),
+        "Invalid dictionary size: 3 entries of type FIXED_LEN_BYTE_ARRAY need at least 12 " +
+          "bytes, but the page has 8"),
+      ("int32", page(Seq(1, 0, 0, 0), -1), "Invalid dictionary size: -1"),
+      // The second entry claims 5 bytes, but only 'c' and 'd' are left. Without the check, the
+      // entry reads past the page.
+      ("binary", page(Seq(2, 0, 0, 0, 'a', 'b', 5, 0, 0, 0, 'c', 'd'), 2),
+        "Invalid dictionary page: entry 1 of 2 has length 5, but the page has 2 bytes left"),
+      ("binary", page(Seq(0xFF, 0xFF, 0xFF, 0xFF, 'a'), 1),
+        "Invalid dictionary page: entry 0 of 1 has length -1, but the page has 1 bytes left"),
+      // The first entry leaves 3 bytes, less than the length of the second entry.
+      ("binary", page(Seq(1, 0, 0, 0, 'x', 0, 0, 0), 2),
+        "Invalid dictionary page: the length of entry 1 of 2 needs 4 bytes, but the page has 3 " +
+          "left")
+    ).foreach { case (columnType, dictionaryPage, error) =>
+      val e = readCorruptedPage(columnType, Some(dictionaryPage), oneValueWithDictionaryId0, 1,
+        Encoding.RLE_DICTIONARY)
+      assert(e.getMessage.startsWith(s"could not decode the dictionary for [a] optional " +
+        s"$columnType a: $error"), e.getMessage)
+      assert(e.getCause.isInstanceOf[ParquetDecodingException], e)
+      assert(e.getCause.getMessage == error, e)
+    }
+  }
+
+  test("SPARK-60316: a dictionary page that holds its entries exactly is read") {
+    // Entries of length 0 and 2, then a third that ends at the end of the page.
+    val parquetSchema =
+      MessageTypeParser.parseMessageType("message root { optional binary a (UTF8); }")
+    val ty = parquetSchema.asGroupType().getType("a").asPrimitiveType()
+    val cd = new ColumnDescriptor(Array("a"), ty, 0, 1)
+    val memPageStore = new MemPageStore(3)
+    val pageWriter = memPageStore.getPageWriter(cd)
+    pageWriter.writeDictionaryPage(new DictionaryPage(BytesInput.from(
+      Array[Byte](0, 0, 0, 0, 2, 0, 0, 0, 'a', 'b', 1, 0, 0, 0, 'c')), 3,
+      Encoding.PLAIN_DICTIONARY))
+    // Three non-null values: the definition levels (length 2, an RLE run of 3 x 1), then the
+    // dictionary ids 2, 1 and 0 (bit width 2, one bit-packed group of 8 values in 2 bytes).
+    pageWriter.writePage(BytesInput.from(Array[Byte](2, 0, 0, 0, 3 << 1, 1, 2, 3, 0x06, 0)), 3, 3,
+      Statistics.createStats(ty), Encoding.RLE, Encoding.RLE, Encoding.RLE_DICTIONARY)
+    checkAnswer(3, parquetSchema, memPageStore,
+      Seq(Row("c"), Row("ab"), Row("")), batchSize = 3)
   }
 
   test("SPARK-59854: an invalid DELTA_BINARY_PACKED header reports the column") {

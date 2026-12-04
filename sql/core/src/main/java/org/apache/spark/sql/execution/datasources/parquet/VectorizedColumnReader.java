@@ -18,6 +18,8 @@
 package org.apache.spark.sql.execution.datasources.parquet;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.ZoneId;
 import java.util.Map;
 
@@ -157,7 +159,8 @@ public class VectorizedColumnReader {
       // This decompresses the page eagerly for some codecs, e.g. ZSTD.
       DictionaryPage dictionaryPage = pageReader.readDictionaryPage();
       if (dictionaryPage != null) {
-        dict = dictionaryPage.getEncoding().initDictionary(descriptor, dictionaryPage);
+        dict = dictionaryPage.getEncoding().initDictionary(
+          descriptor, checkDictionaryPage(descriptor, dictionaryPage));
       }
     } catch (IOException e) {
       throw new IOException("could not decode the dictionary for " + descriptor, e);
@@ -168,10 +171,11 @@ public class VectorizedColumnReader {
         UnsupportedOperationException e) {
       // Reading the dictionary page decompresses it, for some codecs only when initDictionary
       // reads its bytes, and initDictionary parses it. A corrupted page or page header makes
-      // them throw these: an IndexOutOfBoundsException when a BINARY dictionary ends within the
-      // length of an entry, a NegativeArraySizeException for a negative size, and an
-      // UnsupportedOperationException for an encoding that has no dictionary. An entry that
-      // claims more bytes than the page has is not detected here (SPARK-60316).
+      // them throw these: an UnsupportedOperationException for an encoding that has no
+      // dictionary, and an IndexOutOfBoundsException when a BINARY dictionary ends within the
+      // length of an entry or a NegativeArraySizeException for a negative size, which
+      // `checkDictionaryPage` now rejects before. Those two are still caught in case another
+      // corruption throws them.
       throw new ParquetDecodingException(
         "could not decode the dictionary for " + descriptor + ": " + e, e);
     }
@@ -186,6 +190,70 @@ public class VectorizedColumnReader {
     assert "LEGACY".equals(int96RebaseMode) || "EXCEPTION".equals(int96RebaseMode) ||
       "CORRECTED".equals(int96RebaseMode);
     this.writerVersion = writerVersion;
+  }
+
+  /**
+   * Checks a PLAIN dictionary page against its bytes before `Encoding.initDictionary` decodes it,
+   * and returns the page to decode. parquet-java allocates an array of the declared dictionary
+   * size first, so a corrupted size can fail the executor with an OutOfMemoryError, and it does
+   * not check a BINARY entry against the page, so an entry longer than the rest of the page reads
+   * the bytes after it. This rejects a negative size, a size whose entries cannot fit in the page,
+   * and a BINARY entry that does not end within the page.
+   *
+   * Reading the bytes of the page consumes them for the codecs that decompress lazily, so the
+   * page returned for BINARY holds the bytes that were read. `initDictionary` reads all of them
+   * as well, so this does not read more than it did before.
+   */
+  private static DictionaryPage checkDictionaryPage(
+      ColumnDescriptor descriptor,
+      DictionaryPage page) throws IOException {
+    Encoding encoding = page.getEncoding();
+    if (encoding != Encoding.PLAIN && encoding != Encoding.PLAIN_DICTIONARY) {
+      // initDictionary fails for these.
+      return page;
+    }
+    int size = page.getDictionarySize();
+    if (size < 0) {
+      throw new ParquetDecodingException("Invalid dictionary size: " + size);
+    }
+    PrimitiveType type = descriptor.getPrimitiveType();
+    long minPageSize = switch (type.getPrimitiveTypeName()) {
+      case BOOLEAN -> (size + 7L) / 8;
+      case INT32, FLOAT -> 4L * size;
+      case INT64, DOUBLE -> 8L * size;
+      case INT96 -> 12L * size;
+      case FIXED_LEN_BYTE_ARRAY -> (long) type.getTypeLength() * size;
+      // The 4-byte length of every entry.
+      case BINARY -> 4L * size;
+    };
+    long pageSize = page.getBytes().size();
+    if (minPageSize > pageSize) {
+      throw new ParquetDecodingException("Invalid dictionary size: " + size + " entries of type " +
+        type.getPrimitiveTypeName() + " need at least " + minPageSize +
+        " bytes, but the page has " + pageSize);
+    }
+    if (type.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.BINARY) {
+      return page;
+    }
+    ByteBuffer bytes = page.getBytes().toByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+    // initDictionary reads the entries from the position of the buffer.
+    int offset = bytes.position();
+    for (int i = 0; i < size; i++) {
+      int remaining = bytes.limit() - offset;
+      if (remaining < 4) {
+        throw new ParquetDecodingException("Invalid dictionary page: the length of entry " + i +
+          " of " + size + " needs 4 bytes, but the page has " + remaining + " left");
+      }
+      int length = bytes.getInt(offset);
+      offset += 4;
+      remaining -= 4;
+      if (length < 0 || length > remaining) {
+        throw new ParquetDecodingException("Invalid dictionary page: entry " + i + " of " + size +
+          " has length " + length + ", but the page has " + remaining + " bytes left");
+      }
+      offset += length;
+    }
+    return new DictionaryPage(BytesInput.from(bytes), page.getUncompressedSize(), size, encoding);
   }
 
   private boolean isLazyDecodingSupported(

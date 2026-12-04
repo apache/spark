@@ -2840,6 +2840,30 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-60316: a dictionary entry longer than the rest of the page reports the column") {
+    val options = Map("compression" -> "uncompressed")
+    val e = readCorruptedFile("cast(id % 3 as string) as a", options) { bytes =>
+      // The dictionary page of the only column chunk starts right after the magic number.
+      val start = ParquetFileWriter.MAGIC.length
+      val in = new ByteArrayInputStream(bytes, start, bytes.length - start)
+      val header = Util.readPageHeader(in)
+      assert(header.getType == PageType.DICTIONARY_PAGE)
+      assert(header.getDictionary_page_header.getNum_values == 3)
+      // The entries '0', '1' and '2', each a 4-byte length and a byte. Let the last one claim
+      // 4 bytes. In an uncompressed column chunk the dictionary is a slice of the bytes of the
+      // chunk, so without the check it reads 3 bytes of the next page header and returns them.
+      val pageStart = bytes.length - in.available()
+      assert(bytes.slice(pageStart, pageStart + 15).sameElements(
+        Array[Byte](1, 0, 0, 0, '0', 1, 0, 0, 0, '1', 1, 0, 0, 0, '2')))
+      bytes(pageStart + 10) = 4
+    }
+    val errors = causes(e).filter(c =>
+      Option(c.getMessage).exists(_.startsWith("could not decode the dictionary for [a]")))
+    assert(errors.size == 1, e)
+    assert(errors.head.getMessage.endsWith(
+      "Invalid dictionary page: entry 2 of 3 has length 4, but the page has 1 bytes left"), e)
+  }
+
   private def binaryCaptureSchema: StructType = new StructType()
     .add("value", BinaryType)
     .add("elements", ArrayType(BinaryType))
