@@ -923,7 +923,6 @@ class Analyzer(
       ApplyDefaultCollation ::
       ResolveWindowOrder ::
       ResolveWindowFrame ::
-      ResolveInterpolateFunctions ::
       ResolveNaturalAndUsingJoin ::
       ResolveOutputRelation ::
       new ResolveTableConstraints(catalogManager, plan => execute(plan)) ::

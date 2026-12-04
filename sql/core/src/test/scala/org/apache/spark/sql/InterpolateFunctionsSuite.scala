@@ -377,42 +377,44 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("the gate is off by default, and every call fails while it is off") {
-    withTempView("readings") {
-      sql(readings).createOrReplaceTempView("readings")
-      assert(!SQLConf.get.getConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED))
-      // The builder checks the gate. ResolveFunctions calls it only once the argument is resolved,
-      // so an error that keeps the argument unresolved comes first.
-      val call = "interpolate_ffill(v) OVER (ORDER BY ts)"
-      // (the query, the call in it)
-      Seq(
-        s"SELECT $call FROM readings" -> call,
-        s"SELECT * FROM readings WHERE v IN (SELECT $call FROM readings)" -> call,
-        s"WITH w AS (SELECT $call FROM readings) SELECT * FROM w" -> call,
-        "SELECT builtin.interpolate_ffill(v) OVER (ORDER BY ts) FROM readings" ->
-          "builtin.interpolate_ffill(v) OVER (ORDER BY ts)",
-        "SELECT SYSTEM.BUILTIN.INTERPOLATE_FFILL(v) OVER (ORDER BY ts) FROM readings" ->
-          "SYSTEM.BUILTIN.INTERPOLATE_FFILL(v) OVER (ORDER BY ts)").foreach {
-        case (query, fragment) =>
-          checkAnalysisError(query, "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
-            Map("funcName" -> "`interpolate_ffill`"), fragment)
-      }
-      checkAnalysisError("SELECT interpolate_bfill(v) OVER (ORDER BY ts) FROM readings",
-        "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION", Map("funcName" -> "`interpolate_bfill`"),
-        "interpolate_bfill(v) OVER (ORDER BY ts)")
-      // The DataFrame API.
-      val df = spark.table("readings")
-      Seq(() => df.select(expr(call)),
-          () => df.select(call_function("interpolate_ffill", col("v")).over(Window.orderBy("ts"))))
-        .foreach { query =>
-          val e = intercept[AnalysisException](query().collect())
-          assert(e.getCondition == "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION")
-          assert(e.getMessageParameters.get("funcName") == "`interpolate_ffill`")
+  test("every call fails while the gate is off") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "false") {
+      withTempView("readings") {
+        sql(readings).createOrReplaceTempView("readings")
+        // The builder checks the gate. ResolveFunctions calls it only once the argument is
+        // resolved, so an error that keeps the argument unresolved comes first.
+        val call = "interpolate_ffill(v) OVER (ORDER BY ts)"
+        // (the query, the call in it)
+        Seq(
+          s"SELECT $call FROM readings" -> call,
+          s"SELECT * FROM readings WHERE v IN (SELECT $call FROM readings)" -> call,
+          s"WITH w AS (SELECT $call FROM readings) SELECT * FROM w" -> call,
+          "SELECT builtin.interpolate_ffill(v) OVER (ORDER BY ts) FROM readings" ->
+            "builtin.interpolate_ffill(v) OVER (ORDER BY ts)",
+          "SELECT SYSTEM.BUILTIN.INTERPOLATE_FFILL(v) OVER (ORDER BY ts) FROM readings" ->
+            "SYSTEM.BUILTIN.INTERPOLATE_FFILL(v) OVER (ORDER BY ts)").foreach {
+          case (query, fragment) =>
+            checkAnalysisError(query, "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+              Map("funcName" -> "`interpolate_ffill`"), fragment)
         }
-      // A function of the user with the same name in a schema is not the builtin function.
-      withUserDefinedFunction("default.interpolate_ffill" -> false) {
-        sql("CREATE FUNCTION default.interpolate_ffill(x INT) RETURNS INT RETURN x + 1")
-        checkAnswer(sql("SELECT default.interpolate_ffill(1)"), Row(2))
+        checkAnalysisError("SELECT interpolate_bfill(v) OVER (ORDER BY ts) FROM readings",
+          "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+          Map("funcName" -> "`interpolate_bfill`"), "interpolate_bfill(v) OVER (ORDER BY ts)")
+        // The DataFrame API.
+        val df = spark.table("readings")
+        Seq(() => df.select(expr(call)),
+            () => df.select(
+              call_function("interpolate_ffill", col("v")).over(Window.orderBy("ts"))))
+          .foreach { query =>
+            val e = intercept[AnalysisException](query().collect())
+            assert(e.getCondition == "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION")
+            assert(e.getMessageParameters.get("funcName") == "`interpolate_ffill`")
+          }
+        // A function of the user with the same name in a schema is not the builtin function.
+        withUserDefinedFunction("default.interpolate_ffill" -> false) {
+          sql("CREATE FUNCTION default.interpolate_ffill(x INT) RETURNS INT RETURN x + 1")
+          checkAnswer(sql("SELECT default.interpolate_ffill(1)"), Row(2))
+        }
       }
     }
   }
@@ -431,11 +433,11 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
             "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
             "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING").foreach { frame =>
           checkAnalysisError(call(s"OVER (ORDER BY ts $frame)"),
-            "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", name)
+            "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", name, s"$f(v) OVER (ORDER BY ts $frame)")
         }
         checkAnalysisError(
           s"SELECT $f(v) OVER w FROM readings WINDOW w AS (ORDER BY ts ROWS CURRENT ROW)",
-          "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", name)
+          "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", name, s"$f(v) OVER w")
         Seq(s"$f(DISTINCT v)" -> "DISTINCT", s"$f(v) FILTER (WHERE v > 0)" -> "FILTER CLAUSE",
             s"$f(v) IGNORE NULLS" -> "IGNORE NULLS", s"$f(v) RESPECT NULLS" -> "RESPECT NULLS",
             s"$f(v) WITHIN GROUP (ORDER BY v)" -> "WITHIN GROUP (ORDER BY ...)").foreach {

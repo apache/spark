@@ -22,27 +22,21 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{AnyTimestampNanoType, DateType, TimestampNTZType, TimestampType}
 
 /**
- * The checks of an INTERPOLATE window function call for the [[ResolveInterpolateFunctions]] rule.
- * For `f(v) OVER (PARTITION BY p ORDER BY o)`, the function gets the ORDER BY expression `o` and
- * the frame of the whole partition. One window frame then fills the NULL values of `v`, together
- * with the other INTERPOLATE calls of the same window.
+ * The checks of an INTERPOLATE window function call, for [[WindowResolution.resolveOrder]]. For
+ * `f(v) OVER (PARTITION BY p ORDER BY o)`, the function gets the ORDER BY expression `o` and the
+ * frame of the whole partition. One window frame then fills the NULL values of `v`, together with
+ * the other INTERPOLATE calls of the same window.
  */
 object InterpolateResolution {
 
-  /** Whether `w` is an INTERPOLATE call that is ready to be checked and resolved. */
-  def canResolve(w: WindowExpression): Boolean = w.windowFunction match {
-    case f: InterpolateFunction =>
-      f.order.isEmpty && f.resolved &&
-        (w.windowSpec.partitionSpec ++ w.windowSpec.orderSpec).forall(_.resolved)
-    case _ => false
-  }
-
   /**
-   * Checks the call and resolves it. It raises the first error in this order. The number of ORDER
-   * BY expressions, the ORDER BY type, a TIMESTAMP_LTZ or TIMESTAMP_NTZ ORDER BY with a precision
-   * from 7 to 9, and last a streaming input. Each error points to the call in the query.
+   * Checks the ORDER BY of the call, then gives the function its ORDER BY expression and the
+   * window the frame of the whole partition. It raises the first error in this order. The number
+   * of ORDER BY expressions, then the ORDER BY type, with its own error for a TIMESTAMP_LTZ or
+   * TIMESTAMP_NTZ ORDER BY with a precision from 7 to 9. Each error points to the call in the
+   * query. CheckAnalysis rejects a streaming input after these checks.
    */
-  def resolve(w: WindowExpression, streaming: Boolean): WindowExpression = {
+  def resolve(w: WindowExpression): WindowExpression = {
     val function = w.windowFunction.asInstanceOf[InterpolateFunction]
     val spec = w.windowSpec
     val name = function.prettyName
@@ -54,18 +48,12 @@ object InterpolateResolution {
     }
     val order = spec.orderSpec.head.child
     order.dataType match {
-      case DateType | TimestampType | TimestampNTZType | _: AnyTimestampNanoType =>
+      case DateType | TimestampType | TimestampNTZType =>
+      case _: AnyTimestampNanoType =>
+        throw QueryCompilationErrors.interpolateTimestampNanosNotSupportedError(
+          name, order, w.origin)
       case _ =>
         throw QueryCompilationErrors.interpolateOrderByTypeMismatchError(name, order, w.origin)
-    }
-    if (order.dataType.isInstanceOf[AnyTimestampNanoType]) {
-      throw QueryCompilationErrors.interpolateTimestampNanosNotSupportedError(
-        name, order, w.origin)
-    }
-    // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per micro-batch,
-    // because the rows around a value can arrive in a later batch.
-    if (streaming) {
-      throw QueryCompilationErrors.interpolateStreamingNotSupportedError(name, w.origin)
     }
     WindowExpression(function.withOrder(Seq(order)), spec.copy(frameSpecification = function.frame))
   }

@@ -764,6 +764,10 @@ final class InterpolateWindowFunctionFrame(
   // For each function, 2 fields. The value, and whether the ORDER BY value is NULL.
   private[this] def inputsOf(f: InterpolateFunction): Seq[Expression] =
     Seq(f.child, IsNull(f.order.head))
+  /** The field of `inputsOf` that holds the value of the function at `slot`. */
+  private[this] def valueField(slot: Int): Int = 2 * slot
+  /** The field of `inputsOf` that says whether the ORDER BY value at `slot` is NULL. */
+  private[this] def orderIsNullField(slot: Int): Int = 2 * slot + 1
   private[this] def projection(fs: Seq[InterpolateFunction]): MutableProjection =
     newMutableProjection(fs.flatMap(inputsOf), inputSchema)
   private[this] val rowInputs = projection(functions.toImmutableArraySeq)
@@ -772,9 +776,9 @@ final class InterpolateWindowFunctionFrame(
     if (f.isInstanceOf[InterpolateBFill]) projection(Seq(f)) else null
   }
 
-  /** Whether the row is a source of the function at `at` in `row`. */
-  private[this] def isSource(row: InternalRow, at: Int): Boolean =
-    !row.isNullAt(2 * at) && !row.getBoolean(2 * at + 1)
+  /** Whether the row is a source of the function at `slot` in `row`. */
+  private[this] def isSource(row: InternalRow, slot: Int): Boolean =
+    !row.isNullAt(valueField(slot)) && !row.getBoolean(orderIsNullField(slot))
 
   /** Rows of the partition currently being processed. */
   private[this] var input: ExternalAppendOnlyUnsafeRowArray = null
@@ -839,7 +843,7 @@ final class InterpolateWindowFunctionFrame(
         val inputs = aheadInputs(i)(iterator.next())
         aheadIndex(i) += 1
         if (isSource(inputs, 0)) {
-          next(i) = InternalRow.copyValue(inputs.get(0, functions(i).dataType))
+          next(i) = InternalRow.copyValue(inputs.get(valueField(0), functions(i).dataType))
           nextSource(i) = aheadIndex(i) - 1
         }
       }
@@ -850,9 +854,9 @@ final class InterpolateWindowFunctionFrame(
     val inputs = rowInputs(current)
     var i = 0
     while (i < numFunctions) {
-      val result = if (!inputs.isNullAt(2 * i) || inputs.getBoolean(2 * i + 1)) {
+      val result = if (!inputs.isNullAt(valueField(i)) || inputs.getBoolean(orderIsNullField(i))) {
         // A row with a value or with a NULL ORDER BY value keeps its value.
-        val value = inputs.get(2 * i, functions(i).dataType)
+        val value = inputs.get(valueField(i), functions(i).dataType)
         if (!isBfill(i) && isSource(inputs, i)) {
           previous(i) = InternalRow.copyValue(value)
         }

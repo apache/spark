@@ -55,6 +55,20 @@ FROM readings WHERE device_id = 'p1'
 GROUP BY ts
 ORDER BY ts;
 
+-- An aggregate ORDER BY expression in a GROUP BY query. d2 has no value, so FFILL takes the value
+-- of d1, which has the earlier max(ts), and BFILL takes the value of d3.
+SELECT device_id, max(ts) AS last_ts, max(v) AS v,
+  INTERPOLATE_FFILL(max(v)) OVER (ORDER BY max(ts)) AS ffill,
+  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill
+FROM VALUES
+  ('d1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 10),
+  ('d1', TIMESTAMP_NTZ '2026-01-01 00:05:00', NULL),
+  ('d2', TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+  ('d3', TIMESTAMP_NTZ '2026-01-01 00:20:00', 30)
+  AS t(device_id, ts, v)
+GROUP BY device_id
+ORDER BY device_id;
+
 -- A window frame is not allowed, also in a named window.
 SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
 FROM readings;

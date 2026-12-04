@@ -104,7 +104,6 @@ object RuleIdCollection {
       "org.apache.spark.sql.catalyst.analysis.ResolveFetchCursor" ::
       "org.apache.spark.sql.catalyst.analysis.ResolveBinBy" ::
       "org.apache.spark.sql.catalyst.analysis.ResolveGapFill" ::
-      "org.apache.spark.sql.catalyst.analysis.ResolveInterpolateFunctions" ::
       "org.apache.spark.sql.catalyst.analysis.ResolveAsOfJoin" ::
       "org.apache.spark.sql.catalyst.analysis.ResolveSetVariable" ::
       "org.apache.spark.sql.catalyst.analysis.ResolveTableConstraints" ::

@@ -18,7 +18,6 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.sql.catalyst.analysis.ExpressionBuilder
-import org.apache.spark.sql.catalyst.trees.TreePattern.{INTERPOLATE_FUNCTION, TreePattern}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
@@ -41,7 +40,6 @@ abstract class InterpolateFunction extends WindowFunction with Unevaluable {
   override def dataType: DataType = child.dataType
   override def nullable: Boolean = true
   override def sql: String = s"$prettyName(${child.sql})"
-  final override val nodePatterns: Seq[TreePattern] = Seq(INTERPOLATE_FUNCTION)
 
   // A fill can come from any row of the partition.
   override def frame: WindowFrame = InterpolateFunction.frame
