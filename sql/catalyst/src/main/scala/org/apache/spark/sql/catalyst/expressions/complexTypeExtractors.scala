@@ -382,19 +382,21 @@ case class GetArrayItem(
 
   protected override def nullSafeEval(value: Any, ordinal: Any): Any = {
     val baseValue = value.asInstanceOf[ArrayData]
-    val index = ordinal.asInstanceOf[Number].intValue()
     if (failOnError) {
-      // Check the bounds on the ordinal itself rather than on `index`: narrowed to an Int, a
+      // Check the bounds on the ordinal itself, before narrowing it to an Int: narrowed first, a
       // BIGINT ordinal outside the INT range could wrap around into a valid position.
-      ArrayExpressionUtils.checkArrayIndex(
+      val index = ArrayExpressionUtils.checkArrayIndex(
         baseValue.numElements(), ordinal.asInstanceOf[Number].longValue(), getContextOrNull())
       if (baseValue.isNullAt(index)) null else baseValue.get(index, dataType)
-    } else if (index >= baseValue.numElements() || index < 0) {
-      null
-    } else if (baseValue.isNullAt(index)) {
-      null
     } else {
-      baseValue.get(index, dataType)
+      val index = ordinal.asInstanceOf[Number].intValue()
+      if (index >= baseValue.numElements() || index < 0) {
+        null
+      } else if (baseValue.isNullAt(index)) {
+        null
+      } else {
+        baseValue.get(index, dataType)
+      }
     }
   }
 
