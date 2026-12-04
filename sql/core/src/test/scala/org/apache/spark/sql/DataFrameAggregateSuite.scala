@@ -304,6 +304,45 @@ class DataFrameAggregateSuite extends SharedSparkSession
     )
   }
 
+  test("SPARK-62651: grouping analytics match an array-of-struct field key spelled in " +
+      "another case") {
+    val query =
+      "SELECT grouping_id(), items.SKU, count(*) FROM orders GROUP BY ROLLUP(items.sku, items)"
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      withTempView("orders") {
+        sql(
+          """CREATE TEMP VIEW orders AS SELECT * FROM VALUES
+            |  (1, array(named_struct('sku', 'a', 'qty', 1))),
+            |  (2, array(named_struct('sku', 'a', 'qty', 3))),
+            |  (3, array(named_struct('sku', 'b', 'qty', 2)))
+            |  AS t(order_id, items)""".stripMargin)
+        val expected = Row(0, Seq("a"), 1) :: Row(0, Seq("a"), 1) :: Row(0, Seq("b"), 1) ::
+          Row(1, Seq("a"), 2) :: Row(1, Seq("b"), 1) :: Row(3, null, 3) :: Nil
+        checkAnswer(sql(query), expected)
+        // Same spelling: unchanged.
+        checkAnswer(sql(query.replace("items.SKU", "items.sku")), expected)
+        // The rolled-up field key is NULL, not recomputed from the `items` key.
+        checkAnswer(
+          sql("SELECT grouping_id(), items.SKU, count(*) FROM orders " +
+            "GROUP BY ROLLUP(items, items.sku)"),
+          Row(0, Seq("a"), 1) :: Row(0, Seq("a"), 1) :: Row(0, Seq("b"), 1) ::
+            Row(1, null, 1) :: Row(1, null, 1) :: Row(1, null, 1) :: Row(3, null, 3) :: Nil)
+        // Plain GROUP BY.
+        checkAnswer(
+          sql("SELECT items.QTY, count(*) FROM orders GROUP BY items.qty"),
+          Row(Seq(1), 1) :: Row(Seq(2), 1) :: Row(Seq(3), 1) :: Nil)
+      }
+    }
+    // Case-sensitive: distinct `sku` and `SKU` fields stay distinct (items.SKU is not a key).
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkAnswer(
+        sql("SELECT grouping_id(), items.SKU, count(*) FROM VALUES " +
+          "(array(named_struct('sku', 'a', 'SKU', 'x'))) AS t(items) " +
+          "GROUP BY ROLLUP(items.sku, items)"),
+        Row(0, Seq("x"), 1) :: Row(1, null, 1) :: Row(3, null, 1) :: Nil)
+    }
+  }
+
   test("cube overlapping columns") {
     checkAnswer(
       testData2.cube($"a" + $"b", $"b").agg(sum($"a" - $"b")),
