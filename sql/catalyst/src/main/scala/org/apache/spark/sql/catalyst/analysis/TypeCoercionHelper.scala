@@ -451,6 +451,10 @@ abstract class TypeCoercionHelper {
    */
   object InTypeCoercion {
     def apply(expression: Expression): Expression = expression match {
+      // Compare decimals exactly when their common type would round one of them.
+      case DecimalPrecisionTypeCoercion.ExactInSubquery(exact) => exact
+      case DecimalPrecisionTypeCoercion.ExactIn(exact) => exact
+
       // Handle type casting required between value expression and subquery output
       // in IN subquery.
       case i @ InSubquery(lhs, l: ListQuery) if !i.resolved && lhs.length == l.plan.output.length =>

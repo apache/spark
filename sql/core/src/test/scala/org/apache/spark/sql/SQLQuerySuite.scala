@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex}
+import org.apache.spark.sql.catalyst.expressions.{Cast, CodegenObjectFactoryMode, Expression, GenericRow, Hex, RoundCeil, RoundFloor}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -3318,6 +3318,223 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       checkAnswer(df2, Array(Row(100)))
       val df3 = sql("select case when 1=2 then 1 else 1.000000000000000000000001 end / 10")
       checkAnswer(df3, Array(Row(new java.math.BigDecimal("0.100000000000000000000000100"))))
+    }
+  }
+
+  test("SPARK-62676: decimal comparison whose common type exceeds the max precision compares " +
+      "exactly") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      // (a DECIMAL(38, 6), b DECIMAL(38, 3), z DECIMAL(38, 0), q BIGINT, d DECIMAL(38, 20)). The
+      // common type of a and b is DECIMAL(38, 3), of a and z DECIMAL(38, 0) and of q and d
+      // DECIMAL(38, 18), so casting to it would round a and d.
+      val rows = Seq(
+        ("1.000500", "1.001", "1", 5L, "5.00000000000000000001"),
+        ("149.999600", "150.000", "150", 7L, "7"),
+        ("0.650000", "0.650", "1", 5L, "4.99999999999999999999"),
+        ("1.270400", "1.270", "1", -5L, "-5.00000000000000000001"),
+        ("-1.000500", "-1.001", "-1", -5L, "-4.99999999999999999999"),
+        ("-1.000400", "-1.000", "-1", 3L, "3.00000000000000000005"),
+        ("2.000000", "1.999", "2", 3L, "2.99999999999999999995"))
+      def compare(x: BigDecimal, y: BigDecimal): Seq[Boolean] = {
+        val c = x.compare(y)
+        Seq(c == 0, c < 0, c <= 0, c > 0, c >= 0)
+      }
+      def equal(x: String, y: String): Boolean = BigDecimal(x).compare(BigDecimal(y)) == 0
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, a DECIMAL(38, 6), b DECIMAL(38, 3), z DECIMAL(38, 0), " +
+          "q BIGINT, d DECIMAL(38, 20)) USING parquet")
+        val values = rows.zipWithIndex.map { case (r, i) =>
+          (i +: r.productIterator.toSeq).mkString("(", ", ", ")")
+        }
+        sql(s"INSERT INTO t VALUES ${values.mkString(", ")}, (97, NULL, NULL, NULL, NULL, NULL), " +
+          "(98, NULL, 1.0, 1, NULL, 1.0), (99, 1.0, NULL, NULL, 1, NULL)")
+        val df = sql("SELECT id, a = b, a < b, a <= b, a > b, a >= b, b > a, b <= a, a <=> b, " +
+          "a IN (b), a NOT IN (b, 0), a = z, a < z, q = d, q < d, q <= d, q > d, q >= d, d > q, " +
+          "d <= q, q <=> d FROM t")
+        val expected = rows.zipWithIndex.map { case ((a, b, z, q, d), i) =>
+          val ab = compare(BigDecimal(a), BigDecimal(b))
+          val az = compare(BigDecimal(a), BigDecimal(z))
+          val qd = compare(BigDecimal(q), BigDecimal(d))
+          Row(Seq(i) ++ ab ++ Seq(ab(1), ab(4), ab(0), ab(0), !ab(0)) ++ az.take(2) ++
+            qd ++ Seq(qd(1), qd(4), qd(0)): _*)
+        } ++ Seq(97 -> true, 98 -> false, 99 -> false).map { case (i, bothNull) =>
+          Row(Seq(i) ++ Seq.fill(7)(null) ++ Seq(bothNull) ++ Seq.fill(11)(null) ++
+            Seq(bothNull): _*)
+        }
+        checkAnswer(df, expected)
+        // The rewrite keeps the names of unaliased columns.
+        assert(df.columns.slice(1, 3).toSeq == Seq("(a = b)", "(a < b)"))
+        assert(df.columns(9) == "(a IN (b))")
+
+        // Each form of IN: the value is rounded, literal items are rounded, or neither alone.
+        def in(value: Option[BigDecimal], items: Seq[Option[BigDecimal]]): Any = {
+          if (value.isEmpty) null
+          else if (items.flatten.exists(_.compare(value.get) == 0)) true
+          else if (items.contains(None)) null
+          else false
+        }
+        def decimal(s: String): Option[BigDecimal] = Option(s).map(BigDecimal(_))
+        val nullRows = Seq((97, None, None, None), (98, None, decimal("1.0"), decimal("1")),
+          (99, decimal("1.0"), None, None))
+        val dataRows = rows.zipWithIndex.map { case ((a, b, z, _, _), i) =>
+          (i, decimal(a), decimal(b), decimal(z))
+        }
+        checkAnswer(
+          sql("SELECT id, a IN (b, NULL), b IN (1.0010, 0.6505, NULL), b IN (0.6505), " +
+            "b NOT IN (1.2700, 1.0005), b IN (a, z) FROM t"),
+          (dataRows ++ nullRows).map { case (i, a, b, z) =>
+            val notIn = in(b, Seq(decimal("1.27"), decimal("1.0005"))) match {
+              case x: Boolean => !x
+              case _ => null
+            }
+            Row(i, in(a, Seq(b, None)), in(b, Seq(decimal("1.001"), decimal("0.6505"), None)),
+              in(b, Seq(decimal("0.6505"))), notIn, in(b, Seq(a, z)))
+          })
+        // BIGINT vs DECIMAL(38, 20), whose common type DECIMAL(38, 18) rounds d.
+        val columns = Seq("a", "b", "z", "q", "d")
+        val table: Seq[(Int, Map[String, Option[BigDecimal]])] = rows.zipWithIndex.map {
+          case (r, i) => i -> columns.zip(r.productIterator.map(v => decimal(v.toString))).toMap
+        } ++ Seq(
+          97 -> columns.map(_ -> None).toMap,
+          98 -> Map("a" -> None, "b" -> decimal("1.0"), "z" -> decimal("1"), "q" -> None,
+            "d" -> decimal("1.0")),
+          99 -> Map("a" -> decimal("1.0"), "b" -> None, "z" -> None, "q" -> decimal("1"),
+            "d" -> None))
+        def not(x: Any): Any = x match {
+          case b: Boolean => !b
+          case _ => null
+        }
+        checkAnswer(
+          sql("SELECT id, q IN (d), q IN (d, NULL), d IN (q, 7), q NOT IN (d, 0), " +
+            "q IN (5.00000000000000000001, 7.00000000000000000000) FROM t"),
+          table.map { case (i, r) =>
+            Row(i, in(r("q"), Seq(r("d"))), in(r("q"), Seq(r("d"), None)),
+              in(r("d"), Seq(r("q"), decimal("7"))), not(in(r("q"), Seq(r("d"), decimal("0")))),
+              in(r("q"), Seq(decimal("5.00000000000000000001"), decimal("7"))))
+          })
+
+        // Expressions built from comparisons.
+        checkAnswer(
+          sql("SELECT id, a BETWEEN b AND b, NULLIF(a, b), CASE a WHEN b THEN 1 ELSE 0 END, " +
+            "decode(a, b, 1, 0), q BETWEEN d AND d FROM t"),
+          rows.zipWithIndex.map { case ((a, b, _, q, d), i) =>
+            val ab = equal(a, b)
+            Row(i, ab, if (ab) null else BigDecimal(a), if (ab) 1 else 0, if (ab) 1 else 0,
+              equal(q.toString, d))
+          } ++ Seq(Row(97, null, null, 0, 1, null), Row(98, null, null, 0, 0, null),
+            Row(99, null, BigDecimal("1.000000"), 0, 0, null)))
+        checkAnswer(
+          sql("SELECT id, map_contains_key(map(a, 0), b), map_contains_key(map(b, 0), a), " +
+            "map_contains_key(map(q, 0), d), map_contains_key(map(d, 0), q) FROM t " +
+            "WHERE id < 97"),
+          rows.zipWithIndex.map { case ((a, b, _, q, d), i) =>
+            Row(i, equal(a, b), equal(a, b), equal(q.toString, d), equal(q.toString, d))
+          })
+        checkAnswer(
+          sql("SELECT map_contains_key(map(a, 0), CAST(NULL AS DECIMAL(38, 3))) FROM t " +
+            "WHERE id = 0"),
+          Row(null))
+        // The key type DECIMAL(1, -37) cannot hold the cutoff 10^36 for the integral digits of
+        // DECIMAL(38, 2), so the cutoff for the keys that can match must not round to zero.
+        withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+          checkAnswer(
+            sql("SELECT map_contains_key(map(0E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(0E37BD, 1), CAST(0.01 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(1E37BD, 1), CAST(0 AS DECIMAL(38, 2)))"),
+            Row(true, false, false))
+        }
+
+        val as = rows.map(_._1) :+ "1.0"
+        val bs = rows.map(_._2) :+ "1.0"
+        val joinCount = as.flatMap(a => bs.map(equal(a, _))).count(identity)
+        checkAnswer(sql("SELECT count(*) FROM t l JOIN t r ON l.a = r.b"), Row(joinCount))
+        // IN / NOT IN subqueries with the rounded column as the value (a, d) and as the
+        // subquery column (b, q): uncorrelated, correlated, empty, and with a NULL in the
+        // subquery, with and without a match.
+        Seq("a" -> "b", "b" -> "a", "d" -> "q", "q" -> "d").foreach { case (v, c) =>
+          def ids(matches: Map[String, Option[BigDecimal]] => Boolean): Seq[Row] =
+            table.filter(r => matches(r._2)).map(r => Row(r._1))
+          val all = table.map(_._2(c))
+          checkAnswer(sql(s"SELECT id FROM t WHERE $v IN (SELECT $c FROM t)"),
+            ids(r => in(r(v), all) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE $c IS NOT NULL)"),
+            ids(r => in(r(v), all.filter(_.nonEmpty)) == false))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v NOT IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == false))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id < 0), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id < 0) FROM t"),
+            table.map(r => Row(r._1, false, true)))
+          // Outside a filter, an IN subquery is planned as an existence join and returns false
+          // rather than NULL, whatever the types: IN is true if a row matches, and NOT IN is
+          // false if a row matches or a NULL is involved.
+          val withNull = Seq(1, 2, 97).map(i => table.toMap.apply(i)(c))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id IN (1, 2, 97)), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97)) FROM t"),
+            table.map { case (i, r) =>
+              Row(i, in(r(v), withNull) == true, in(r(v), withNull) == false)
+            })
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97))"),
+            Nil)
+        }
+        // The same as with a common type that does not round.
+        val inSubqueryWithNull = "SELECT id, %s IN (SELECT %s FROM t WHERE id IN (1, 2, 97)), " +
+          "%s NOT IN (SELECT %s FROM t WHERE id IN (1, 2, 97)) FROM t"
+        checkAnswer(sql(inSubqueryWithNull.format("a", "b", "a", "b")),
+          sql(inSubqueryWithNull.format("CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))",
+            "CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))")).collect().toSeq)
+      }
+    }
+  }
+
+  test("SPARK-62676: decimal comparisons that are not rewritten to compare exactly") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      def roundings(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
+        _.expressions.flatMap(_.collect { case e @ (_: RoundFloor | _: RoundCeil) => e })
+      }
+      def narrowingCasts(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
+        _.expressions.flatMap(_.collect {
+          case c @ Cast(DecimalExpression(_, childScale), DecimalType.Fixed(_, s), _, _)
+              if childScale > s => c
+        })
+      }
+      withTable("t") {
+        sql("CREATE TABLE t (a DECIMAL(38, 6), b DECIMAL(38, 3), c DECIMAL(20, 3)) USING parquet")
+        val exact = sql("SELECT a = b, a < b, a IN (b, 1.5), a IN (SELECT b FROM t) FROM t")
+        assert(roundings(exact).nonEmpty)
+        assert(narrowingCasts(exact).isEmpty)
+        // A nondeterministic operand keeps the rounding cast to the common type.
+        Seq("CAST(rand(7) AS DECIMAL(38, 6)) = b", "CAST(rand(7) AS DECIMAL(38, 6)) < b",
+            "CAST(rand(7) AS DECIMAL(38, 6)) IN (b)",
+            "CAST(rand(7) AS DECIMAL(38, 6)) IN (SELECT b FROM t)").foreach { predicate =>
+          val df = sql(s"SELECT $predicate FROM t")
+          assert(roundings(df).isEmpty, predicate)
+          assert(narrowingCasts(df).nonEmpty, predicate)
+        }
+        // Comparisons whose common type fits in the max precision are not rewritten.
+        Seq("SELECT a = c, a < c, a IN (c, 1.5), a IN (SELECT c FROM t) FROM t",
+            "SELECT b = c FROM t").foreach { query =>
+          val df = sql(query)
+          assert(roundings(df).isEmpty, query)
+          assert(narrowingCasts(df).isEmpty, query)
+        }
+        // Result types of other expressions keep rounding to the common type.
+        assert(sql("SELECT a FROM t UNION ALL SELECT b FROM t").schema.head.dataType ==
+          DecimalType(38, 3))
+        assert(sql("SELECT coalesce(a, b), CASE WHEN a > 0 THEN a ELSE b END FROM t").schema
+          .map(_.dataType) == Seq(DecimalType(38, 3), DecimalType(38, 3)))
+        // The exact comparison of NOT NULL operands is nullable.
+        val nonNull = sql("SELECT CAST(id AS DECIMAL(38, 6)) = CAST(id AS DECIMAL(38, 3)) " +
+          "FROM range(1)")
+        assert(nonNull.schema.head.nullable)
+      }
     }
   }
 

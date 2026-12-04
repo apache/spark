@@ -24,7 +24,7 @@ import scala.reflect.ClassTag
 
 import org.apache.spark.{QueryContext, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion, UnresolvedAttribute, UnresolvedSeed}
+import org.apache.spark.sql.catalyst.analysis.{DecimalPrecisionTypeCoercion, TypeCheckResult, TypeCoercion, UnresolvedAttribute, UnresolvedSeed}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.KnownNotContainsNull
 import org.apache.spark.sql.catalyst.expressions.codegen._
@@ -255,11 +255,17 @@ case class MapContainsKey(left: Expression, right: Expression)
   with ImplicitCastInputTypes
   with QueryErrorsBase {
 
-  override lazy val replacement: Expression = ArrayContains(MapKeys(left), right)
+  // Compares the keys exactly, without casting them to a common type that rounds.
+  @transient private lazy val exactDecimalLookup: Option[Expression] =
+    DecimalPrecisionTypeCoercion.exactMapContainsKey(left, right)
+
+  override lazy val replacement: Expression =
+    exactDecimalLookup.getOrElse(ArrayContains(MapKeys(left), right))
 
   override def inputTypes: Seq[AbstractDataType] = {
     (left.dataType, right.dataType) match {
       case (_, NullType) => Seq.empty
+      case (mapType, keyType) if exactDecimalLookup.isDefined => Seq(mapType, keyType)
       case (MapType(kt, vt, valueContainsNull), dt) =>
         TypeCoercion.findWiderTypeWithoutStringPromotionForTwo(kt, dt) match {
           case Some(widerType) => Seq(MapType(widerType, vt, valueContainsNull), widerType)
@@ -277,6 +283,7 @@ case class MapContainsKey(left: Expression, right: Expression)
           Map("functionName" -> toSQLId(prettyName)))
       case (MapType(kt, _, _), dt) if DataTypeUtils.sameType(kt, dt) =>
         TypeUtils.checkForOrderingExpr(kt, prettyName)
+      case _ if exactDecimalLookup.isDefined => TypeCheckResult.TypeCheckSuccess
       case _ =>
         DataTypeMismatch(
           errorSubClass = "MAP_FUNCTION_DIFF_TYPES",
