@@ -700,6 +700,29 @@ class ParametersSuite extends SharedSparkSession {
     )
   }
 
+  test("a cast of a literal is allowed as an argument") {
+    checkAnswer(
+      spark.sql("SELECT typeof(:a), :a", Map("a" -> lit(1).cast("bigint"))),
+      Row("bigint", 1L))
+    checkAnswer(
+      spark.sql("SELECT typeof(?), ?", Array(lit(1).cast("tinyint"), lit(1).cast("tinyint"))),
+      Row("tinyint", 1.toByte))
+    checkAnswer(
+      spark.sql("SELECT :a", Map("a" -> array(lit(1).cast("smallint")))),
+      Row(Seq(1.toShort)))
+    // A cast of an expression that is not a literal is still not allowed.
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.sql("SELECT :a", Map("a" -> (lit(1) + lit(1)).cast("bigint")))
+      },
+      condition = "INVALID_SQL_ARG",
+      parameters = Map("name" -> "a"),
+      context = ExpectedContext(
+        fragment = "cast",
+        callSitePattern = getCurrentClassCallSitePattern)
+    )
+  }
+
   test("SPARK-46481: Test variable folding") {
     sql("DECLARE a INT = 1")
     sql("SET VAR a = 1")
