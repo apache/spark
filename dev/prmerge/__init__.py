@@ -1,5 +1,3 @@
-#!/usr/bin/env bash
-
 #
 # Licensed to the Apache Software Foundation (ASF) under one or more
 # contributor license agreements.  See the NOTICE file distributed with
@@ -16,20 +14,3 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-
-SPARK_PROFILES=${1:-"-Pkinesis-asl -Pcredential-aws -Pspark-ganglia-lgpl -Pkubernetes -Pyarn -Phive -Phive-thriftserver -Pjvm-profiler"}
-
-# NOTE: echo "q" is needed because SBT prompts the user for input on encountering a build file
-# with failure (either resolution or compilation); the "q" makes SBT quit.
-ERRORS=$(echo -e "q\n" \
-    | build/sbt ${SPARK_PROFILES} checkstyle test:checkstyle \
-    | awk '{if($1~/error/)print}' \
-)
-
-if test ! -z "$ERRORS"; then
-    echo -e "Checkstyle failed at following occurrences:\n$ERRORS"
-    exit 1
-else
-    echo -e "Checkstyle checks passed."
-fi
-

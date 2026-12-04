@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Spark Configuration
 title: Configuration
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -707,10 +706,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
   </td>
   <td>3.0.0</td>
 </tr>
@@ -725,10 +724,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
 
     <code>spark.executor.defaultJavaOptions</code> will be prepended to this configuration.
   </td>
@@ -1949,7 +1948,7 @@ Apart from these, the following properties are also available, and may be useful
     which will be also effective when accessing the application on history server. The new log urls must be
     permanent, otherwise you might have dead link for executor log urls.
     <p/>
-    For now, only YARN and K8s cluster manager supports this configuration
+    For now, only the YARN and K8s cluster managers support this configuration
   </td>
   <td>3.0.0</td>
 </tr>

@@ -17,6 +17,7 @@
 
 package org.apache.spark.ui
 
+import java.lang.management.ManagementFactory
 import java.net.{BindException, ServerSocket}
 import java.net.{URI, URL}
 import java.nio.charset.StandardCharsets
@@ -485,6 +486,41 @@ class UISuite extends SparkFunSuite {
       sparkUI.attachAllHandlers()
       assert(TestUtils.httpResponseMessage(url).contains(sc.appName))
       sparkUI.stop()
+    }
+  }
+
+  test("SPARK-62535: attachAllHandlers does not run while a web UI filter is being added") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+      .set(UI.UI_ENABLED, false)
+
+    withSpark(new SparkContext(conf)) { sc =>
+      val sparkUI = SparkUI.create(Some(sc), sc.statusStore, sc.conf, sc.env.securityManager,
+        sc.appName, "", sc.startTime)
+      sparkUI.bind()
+      val attacher = new Thread(() => sparkUI.attachAllHandlers(), "attach-all-handlers")
+      try {
+        // YarnSchedulerBackend.addWebUIFilter holds the UI lock while it adds a filter to the
+        // handlers. If the handlers are attached at the same time, Jetty can lose the filter
+        // but keep its mapping, so attachAllHandlers has to wait for the lock.
+        sparkUI.synchronized {
+          attacher.start()
+          // Wait until the attacher is blocked on this UI's monitor, not on some other lock.
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            val lock = Option(ManagementFactory.getThreadMXBean.getThreadInfo(attacher.threadId))
+              .flatMap(info => Option(info.getLockInfo))
+            assert(lock.map(_.getIdentityHashCode) === Some(System.identityHashCode(sparkUI)))
+          }
+        }
+        attacher.join(10000)
+        assert(!attacher.isAlive)
+        val url = new URI(sparkUI.webUrl + "/jobs").toURL
+        assert(TestUtils.httpResponseMessage(url).contains(sc.appName))
+      } finally {
+        attacher.join(10000)
+        sparkUI.stop()
+      }
     }
   }
 

@@ -393,7 +393,7 @@ case class CachedRDDBuilder(
           val result = input
           val fileScans = cachedPlan.collect { case scan: FileSourceScanExec => scan }
           val scansAreStrict = fileScans.size == fileSourceOptions.size && fileScans.forall {
-            scan => scan.inputRDD match {
+            scan => scan.fileRDD match {
               case fileRDD: FileScanRDD => fileRDD.hasStrictFileReads
               case _ => false
             }

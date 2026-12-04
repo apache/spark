@@ -32,6 +32,7 @@ import org.apache.spark.storage.BlockId;
 import org.apache.spark.unsafe.Platform;
 
 import java.io.*;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Reads spill files written by {@link UnsafeSorterSpillWriter} (see that class for a description
@@ -44,6 +45,10 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
 
   private InputStream in;
   private DataInputStream din;
+  // The task completion listener closes the file through this holder, not through the reader, so
+  // a reader that its caller dropped can be garbage collected with its record buffer before the
+  // task ends.
+  private final StreamCloser streamCloser = new StreamCloser();
 
   // Variables that change with every record read:
   private int recordLength;
@@ -81,15 +86,17 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
         this.in = serializerManager.wrapStream(blockId, bs);
       }
       this.din = new DataInputStream(this.in);
+      streamCloser.in.set(this.in);
       numRecords = numRecordsRemaining = din.readInt();
     } catch (IOException e) {
       Closeables.close(bs, /* swallowIOException = */ true);
       throw e;
     }
     if (taskContext != null) {
+      final StreamCloser closer = streamCloser;
       taskContext.addTaskCompletionListener(context -> {
         try {
-          close();
+          closer.close();
         } catch (IOException e) {
           logger.info("error while closing UnsafeSorterSpillReader", e);
         }
@@ -122,6 +129,12 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
     if (taskContext != null) {
       taskContext.killTaskIfInterrupted();
     }
+    // The file is closed after the last record, by close(), or by the task completion listener
+    // when the task ends. A thread that the task does not wait for can still call this after
+    // that, so it fails here instead of reading the closed stream.
+    if (streamCloser.isClosed()) {
+      throw new IOException("The spill reader is closed.");
+    }
     recordLength = din.readInt();
     keyPrefix = din.readLong();
     if (recordLength > arr.length) {
@@ -131,7 +144,8 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
     JavaUtils.readFully(in, arr, 0, recordLength);
     numRecordsRemaining--;
     if (numRecordsRemaining == 0) {
-      close();
+      // The caller still reads this record, so only the file is closed here.
+      closeStream();
     }
   }
 
@@ -155,15 +169,47 @@ public final class UnsafeSorterSpillReader extends UnsafeSorterIterator implemen
     return keyPrefix;
   }
 
+  /**
+   * Closes the file and drops the record buffer, so the current record can no longer be read from
+   * this reader. A caller that still holds a closed reader, such as a chain of spill readers, then
+   * does not keep its buffer.
+   */
   @Override
   public void close() throws IOException {
-   if (in != null) {
-     try {
-       in.close();
-     } finally {
-       in = null;
-       din = null;
-     }
-   }
+    try {
+      closeStream();
+    } finally {
+      arr = null;
+      baseObject = null;
+    }
+  }
+
+  private void closeStream() throws IOException {
+    try {
+      streamCloser.close();
+    } finally {
+      in = null;
+      din = null;
+    }
+  }
+
+  /** Closes the file stream of a reader at most once. */
+  private static final class StreamCloser {
+    // The reading thread and the task completion listener can close at the same time. Taking the
+    // stream in one atomic step lets only one of them close it, and a reading thread sees a close
+    // by the listener.
+    private final AtomicReference<InputStream> in = new AtomicReference<>();
+
+    boolean isClosed() {
+      return in.get() == null;
+    }
+
+    void close() throws IOException {
+      // The holder is marked closed before the stream closes, so a reading thread stops early.
+      final InputStream stream = in.getAndSet(null);
+      if (stream != null) {
+        stream.close();
+      }
+    }
   }
 }
