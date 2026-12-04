@@ -145,9 +145,9 @@ def _replace_char_varchar_with_collation_preserving_string(
 
 if TYPE_CHECKING:
     import pyspark.sql.connect.proto as pb2
+    from pyspark.sql.column import Column
     from pyspark.sql.connect._typing import OptionalPrimitiveType
     from pyspark.sql.connect.catalog import Catalog
-    from pyspark.sql.connect.column import Column
     from pyspark.sql.connect.datasource import DataSourceRegistration
     from pyspark.sql.connect.shell.progress import ProgressHandler
     from pyspark.sql.connect.tvf import TableValuedFunction
