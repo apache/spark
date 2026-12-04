@@ -661,7 +661,19 @@ class FeatureTestsMixin:
         sent = ("a b " * 100 + "a c " * 10).split(" ")
         df = self.spark.createDataFrame([(sent,), (sent,)], ["sentence"]).coalesce(1)
 
-        w2v = Word2Vec(vectorSize=3, seed=42, inputCol="sentence", outputCol="model")
+        self.assertEqual(Word2Vec().getIntermediateStorageLevel(), "MEMORY_ONLY")
+        w2v = Word2Vec(
+            vectorSize=3,
+            seed=42,
+            inputCol="sentence",
+            outputCol="model",
+            intermediateStorageLevel="DISK_ONLY",
+        )
+        self.assertEqual(w2v.getIntermediateStorageLevel(), "DISK_ONLY")
+        w2v.setParams(intermediateStorageLevel="MEMORY_AND_DISK")
+        self.assertEqual(w2v.getIntermediateStorageLevel(), "MEMORY_AND_DISK")
+        w2v.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(w2v.getIntermediateStorageLevel(), "DISK_ONLY")
         w2v.setMaxIter(1)
         self.assertEqual(w2v.getInputCol(), "sentence")
         self.assertEqual(w2v.getOutputCol(), "model")
@@ -671,6 +683,7 @@ class FeatureTestsMixin:
 
         model = w2v.fit(df)
         self.assertEqual(w2v.uid, model.uid)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(model.getVectors().columns, ["word", "vector"])
         self.assertEqual(model.getVectors().count(), 3)
 
@@ -693,10 +706,12 @@ class FeatureTestsMixin:
         with tempfile.TemporaryDirectory(prefix="word2vec") as d:
             w2v.write().overwrite().save(d)
             w2v2 = Word2Vec.load(d)
+            self.assertEqual(w2v2.getIntermediateStorageLevel(), "DISK_ONLY")
             self.assertEqual(str(w2v), str(w2v2))
 
             model.write().overwrite().save(d)
             model2 = Word2VecModel.load(d)
+            self.assertEqual(model2.getIntermediateStorageLevel(), "DISK_ONLY")
             self.assertEqual(str(model), str(model2))
 
     def test_imputer(self):
