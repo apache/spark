@@ -339,7 +339,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       assert(JoinEvictionRules.fromConf(SQLConf.get) ===
         fixed.copy(seesThroughUnixTimeFunctions = false))
     }
-    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS.key -> "true") {
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
       val earlierCutoffs = JoinEvictionRules.fromConf(SQLConf.get)
       assert(earlierCutoffs === fixed.copy(anySignCutoffs = true))
       assert(earlierCutoffs.cutoffConjuncts === CutoffConjuncts.AnySign)
@@ -474,20 +474,17 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
     // Test conjuncts whose cutoff does not rise with the watermark of 10 s, for each rule.
     import CutoffConjuncts._
-    Seq[(String, (Option[Long], Option[Long], Option[Long]))](
-      "cast(leftTime AS LONG) > 10" -> (None, Some(10000), Some(10000)),
-      "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100" -> (None, None, Some(90000)),
-      "100 < CAST(rightTime AS LONG) + CAST(leftTime AS LONG)" -> (None, None, Some(90000)),
+    Seq[(String, (Option[Long], Option[Long]))](
+      "cast(leftTime AS LONG) > 10" -> (None, Some(10000)),
+      "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100" -> (None, Some(90000)),
+      "100 < CAST(rightTime AS LONG) + CAST(leftTime AS LONG)" -> (None, Some(90000)),
       // The lowest cutoff of the conjuncts that the rule takes.
       "leftTime > rightTime + interval 5 seconds AND cast(leftTime AS LONG) > 10" ->
-        (Some(15000), Some(10000), Some(10000)),
+        (Some(15000), Some(10000)),
       "leftTime > rightTime + interval 95 seconds AND " +
-        "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100" ->
-        (Some(105000), Some(105000), Some(90000))
-    ).foreach { case (condition, (rising, risingOrConstant, anySign)) =>
+        "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100" -> (Some(105000), Some(90000))
+    ).foreach { case (condition, (rising, anySign)) =>
       assert(watermarkFrom(condition) === rising, condition)
-      assert(watermarkFrom(condition, cutoffConjuncts = RisingOrConstant) === risingOrConstant,
-        condition)
       assert(watermarkFrom(condition, cutoffConjuncts = AnySign) === anySign, condition)
     }
 

@@ -114,7 +114,7 @@ class OffsetSeqLogSuite extends SharedSparkSession {
   }
 
   test("SPARK-61985: old checkpoints take join cutoffs from conjuncts of any sign") {
-    val entry = SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS
     val (_, offsets) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsets.metadataOpt.get
     assert(!metadata.conf.contains(entry.key))

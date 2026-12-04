@@ -60,8 +60,8 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                           and restored checkpoints keep it.
  * @param anySignCutoffs every range conjunct gives a cutoff, whatever the sign of the other
  *                       input's watermark in it, see
- *                       `spark.sql.streaming.join.legacy.anySignCutoffs`. Otherwise, outside the
- *                       legacy mode, only the conjuncts of [[CutoffConjuncts.RisingOnly]] do.
+ *                       `spark.sql.streaming.join.legacy.useAnySignCutoffs`. Otherwise, outside
+ *                       the legacy mode, only the conjuncts of [[CutoffConjuncts.RisingOnly]] do.
  */
 case class JoinEvictionRules(
     legacyMode: Boolean,
@@ -115,7 +115,7 @@ object JoinEvictionRules {
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS),
       wholeInputFallback = legacyMode || restoredEviction &&
         (!fixRestoredCheckpoint || outerJoin && restoredOuterJoinKeepsWholeInputFallback),
-      anySignCutoffs = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS))
+      anySignCutoffs = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS))
   }
 }
 
@@ -133,13 +133,6 @@ object CutoffConjuncts {
    * other input matches a row at or below it.
    */
   case object RisingOnly extends CutoffConjuncts
-
-  /**
-   * Also conjuncts without `otherTime`, such as `CAST(stateTime AS LONG) > 10`. Their cutoff never
-   * rises, so it cannot evict state, but every row that the input emits through a match is above
-   * it. It bounds the join's output watermark for an input that no rising cutoff bounds.
-   */
-  case object RisingOrConstant extends CutoffConjuncts
 
   /**
    * Every conjunct, also one in which `otherTime` has a negative sign, as in
@@ -589,7 +582,6 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     }
     val givesCutoff = cutoffConjuncts match {
       case CutoffConjuncts.RisingOnly => watermarkTerms.nonEmpty && !hasNegativeWatermarkTerm
-      case CutoffConjuncts.RisingOrConstant => !hasNegativeWatermarkTerm
       case CutoffConjuncts.AnySign => true
     }
     if (!givesCutoff) {

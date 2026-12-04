@@ -57,7 +57,7 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
     (leftInput, rightInput, left, right)
   }
 
-  private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_ANY_SIGN_CUTOFFS.key
+  private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key
 
   // Removes the conf from the latest offset log entry, as versions without it wrote it.
   private def removeLegacyConf(checkpoint: File): Unit = {
@@ -225,6 +225,53 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
             CheckNewAnswer(),
             AddData(rightInput, (1, 460L)),
             CheckNewAnswer(Row(1, 100L, 460L)))
+        }
+      }
+    }
+
+    // The left input is bounded by the right watermark only through its DATE column cast to
+    // TIMESTAMP, which eviction does not evaluate, and otherwise only by a negative-sign conjunct.
+    // So it gets no cutoff: the inner join keeps the left row (1, 60) for the right row (1, 200),
+    // and the left outer join fails, since it would never output the unmatched left rows.
+    for (joinType <- Seq("inner", "left_outer")) {
+      test(s"an input bounded only through a DATE column cast to TIMESTAMP gets no cutoff, " +
+          s"V$version $joinType") {
+        withJoinStateVersion(version) {
+          withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+            val leftInput = MemoryStream[(Int, Long, Int)]
+            val rightInput = MemoryStream[(Int, Long)]
+            val left = leftInput.toDF().toDF("leftKey", "time", "days")
+              .select($"leftKey", timestamp_seconds($"time").as("lt"),
+                date_from_unix_date($"days").as("ld"))
+              .withWatermark("lt", "0 seconds")
+            val right = rightInput.toDF().toDF("rightKey", "time")
+              .select($"rightKey", timestamp_seconds($"time").as("rt"))
+              .withWatermark("rt", "0 seconds")
+            val joined = left.join(right, expr("leftKey = rightKey AND " +
+                "CAST(ld AS TIMESTAMP) >= rt AND CAST(lt AS LONG) + CAST(rt AS LONG) > 100"),
+                joinType)
+              .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+            val firstBatch = StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 60L, 1), (8, 100L, 0)), AddData(rightInput, (9, 100L))))
+            if (joinType == "inner") {
+              testStream(joined)(
+                firstBatch,
+                CheckNewAnswer(),
+                AddData(rightInput, (9, 101L)),
+                CheckNewAnswer(),
+                AddData(rightInput, (1, 200L)),
+                CheckNewAnswer(Row(1, 60L, 200L)))
+            } else {
+              testStream(joined)(
+                firstBatch,
+                ExpectFailure[AnalysisException] { e =>
+                  checkError(
+                    e.asInstanceOf[AnalysisException],
+                    condition = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED",
+                    parameters = Map("side" -> "left", "joinType" -> "LEFT OUTER"))
+                })
+            }
+          }
         }
       }
     }
