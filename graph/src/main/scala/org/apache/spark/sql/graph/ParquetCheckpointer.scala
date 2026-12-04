@@ -59,6 +59,8 @@ private[spark] class ParquetCheckpointer(spark: SparkSession, dir: Path)
   private val root = fs.makeQualified(dir)
   private var nextId = 0
 
+  override protected def pushCutsLineage: Boolean = true
+
   override protected def store(
       df: DataFrame,
       name: String,
