@@ -619,6 +619,73 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62675: char type comparison with a subquery that returns a constant string") {
+    def checkTable(): Unit = {
+      // A subquery that returns a constant string is padded like the string literal, so each
+      // condition returns the same rows as the condition with the literal.
+      Seq(
+        "c = (SELECT 'US')" -> "c = 'US'",
+        "(SELECT 'US') = c" -> "'US' = c",
+        "c <> (SELECT 'US')" -> "c <> 'US'",
+        "c < (SELECT 'US')" -> "c < 'US'",
+        "c = (SELECT v FROM (SELECT 'US' AS v) s)" -> "c = 'US'",
+        "c = (SELECT 'US    ')" -> "c = 'US    '",
+        "c = (SELECT CAST(NULL AS STRING))" -> "c = CAST(NULL AS STRING)",
+        "c IN ('XX', (SELECT 'US'))" -> "c IN ('XX', 'US')",
+        "c IN ((SELECT 'US'), (SELECT 'DE'))" -> "c IN ('US', 'DE')",
+        "c IN ('XX', (SELECT 'US    '))" -> "c IN ('XX', 'US    ')",
+        "c NOT IN ('XX', (SELECT 'US'))" -> "c NOT IN ('XX', 'US')",
+        "c IN (SELECT 'US' AS v)" -> "c IN ('US')",
+        "c IN (SELECT 'US    ' AS v)" -> "c IN ('US    ')",
+        "c NOT IN (SELECT 'US' AS v)" -> "c NOT IN ('US')",
+        "c = (WITH k AS (SELECT 'US' AS v) SELECT v FROM k)" -> "c = 'US'"
+      ).foreach { case (cond, literalCond) =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $cond"),
+            sql(s"SELECT id FROM t WHERE $literalCond"))
+        }
+      }
+      checkAnswer(sql("SELECT id FROM t WHERE c = (SELECT 'US')"), Seq(Row(1), Row(3)))
+      checkAnswer(sql("SELECT id FROM t WHERE c <> (SELECT 'US')"), Row(2))
+
+      // A constant read through a CTE.
+      Seq(
+        "c = (SELECT v FROM k)",
+        "c IN ('XX', (SELECT v FROM k))",
+        "c IN (SELECT v FROM k)").foreach { cond =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"WITH k AS (SELECT 'US' AS v) SELECT id FROM t WHERE $cond"),
+            Seq(Row(1), Row(3)))
+        }
+      }
+      checkAnswer(
+        sql("WITH k AS (SELECT 'US' AS v) SELECT id FROM t WHERE c NOT IN (SELECT v FROM k)"),
+        Row(2))
+
+      // A subquery that returns a STRING column is compared without padding, like the column.
+      Seq(
+        "c = (SELECT s FROM t WHERE id = 1)",
+        "c = s",
+        "c IN (SELECT s FROM t)").foreach { cond =>
+        withClue(cond) {
+          checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), Nil)
+        }
+      }
+    }
+
+    withTable("t") {
+      sql(s"CREATE TABLE t(id INT, c CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO t VALUES (1, 'US', 'US'), (2, 'DE', 'DE'), (3, 'US', 'US')")
+      checkTable()
+      // Without read-side padding the column is padded in the predicate instead of at scan.
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        checkTable()
+      }
+    }
+  }
+
   test("char type comparison: partition pruning") {
     withTable("t") {
       sql(s"CREATE TABLE t(i INT, c1 CHAR(2), c2 VARCHAR(5)) USING $format PARTITIONED BY (c1, c2)")
