@@ -1625,15 +1625,51 @@ class EnsureRequirementsSuite extends SharedSparkSession {
         case other => fail(s"expected ShuffleExchangeExec above partially clustered join: $other")
       }
 
-      // A distribution that KeyGroupedPartitioning could not have satisfied on the first pass
-      // (such as AllTuples) still inserts a shuffle above an aligned child.
+      // If a re-run reorders the join keys, the local sort is updated to match the new ordering
+      // without adding shuffles.
+      val a2 = AttributeReference("a2", IntegerType)()
+      val b2 = AttributeReference("b2", IntegerType)()
+      val reorderedSmj = SortMergeJoinExec(
+        Seq(a2, a1), Seq(b2, b1), Inner, None, pass1.children.head, pass1.children(1))
+      val plannedReordered = EnsureRequirements.apply(reorderedSmj)
+      assert(plannedReordered.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      assert(SortOrder.orderingSatisfies(
+        plannedReordered.children.head.outputOrdering, reorderedSmj.requiredChildOrdering.head))
+      assert(SortOrder.orderingSatisfies(
+        plannedReordered.children(1).outputOrdering, reorderedSmj.requiredChildOrdering(1)))
+
+      // A single-key side satisfies `AllTuples` on the first pass (`numPartitions == 1`), and
+      // keeps its replicated child without inserting a `SinglePartition` shuffle on the re-run.
+      val oneKeyOrig = Seq(InternalRow(1))
+      val threeSplitsOrig = Seq(InternalRow(1), InternalRow(1), InternalRow(1))
+      val oneKeyLeft = DynamicKeyGroupedDummyPlan(
+        Seq(a1),
+        KeyGroupedPartitioning(Seq(a1), 1, oneKeyOrig, oneKeyOrig))
+      assert(oneKeyLeft.outputPartitioning.satisfies(AllTuples))
+      val threeSplitsRight = DynamicKeyGroupedDummyPlan(
+        Seq(b1),
+        KeyGroupedPartitioning(Seq(b1), 1, oneKeyOrig, threeSplitsOrig))
+      val oneKeyPass1 = EnsureRequirements.apply(
+        SortMergeJoinExec(Seq(a1), Seq(b1), Inner, None, oneKeyLeft, threeSplitsRight))
       val allTuplesParent = DummySparkPlan(
-        children = Seq(pass1.children.head),
+        children = Seq(oneKeyPass1.children.head),
         requiredChildDistribution = Seq(AllTuples),
         requiredChildOrdering = Seq(Nil))
-      EnsureRequirements.apply(allTuplesParent).children.head match {
-        case ShuffleExchangeExec(SinglePartition, _, _, _) =>
-        case other => fail(s"expected SinglePartition shuffle for AllTuples: $other")
+      assert(EnsureRequirements.apply(allTuplesParent)
+        .collect { case s: ShuffleExchangeExec => s }.isEmpty)
+
+      // A `BroadcastDistribution` requirement (which `KeyGroupedPartitioning` cannot satisfy on
+      // the first pass) still inserts a `BroadcastExchangeExec`.
+      val mode = BroadcastHashJoinExec(
+        Seq(b1), Seq(a1), Inner, BuildRight, None, threeSplitsRight, oneKeyPass1.children.head)
+        .requiredChildDistribution(1).asInstanceOf[BroadcastDistribution].mode
+      val bcastParent = DummySparkPlan(
+        children = Seq(oneKeyPass1.children.head),
+        requiredChildDistribution = Seq(BroadcastDistribution(mode)),
+        requiredChildOrdering = Seq(Nil))
+      EnsureRequirements.apply(bcastParent).children.head match {
+        case _: BroadcastExchangeExec =>
+        case other => fail(s"expected BroadcastExchangeExec: $other")
       }
     }
   }

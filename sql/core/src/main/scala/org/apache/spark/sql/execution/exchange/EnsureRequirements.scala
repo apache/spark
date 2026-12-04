@@ -69,14 +69,21 @@ case class EnsureRequirements(
     // been passed yet was already aligned (along with every operator up to that join) by an
     // earlier run of this rule, e.g. before `OptimizeSkewedJoin` re-applies `EnsureRequirements`.
     // Keep `originalChildren` so the re-run neither re-derives the alignment nor inserts a
-    // shuffle above a replicated scan.
+    // shuffle above a replicated scan, while restoring any child orderings changed by join-key
+    // reordering.
     if (originalChildren.exists(hasPartiallyClusteredScanOutsideJoin) &&
         originalChildren.zip(requiredChildDistributions).forall {
-          case (c, _: ClusteredDistribution | _: OrderedDistribution) =>
+          case (c, _: ClusteredDistribution | _: OrderedDistribution | AllTuples) =>
             hasPartiallyClusteredOutput(c)
           case (c, d) => c.outputPartitioning.satisfies(d)
         }) {
-      return originalChildren
+      return originalChildren.zip(requiredChildOrderings).map { case (child, requiredOrdering) =>
+        if (SortOrder.orderingSatisfies(child.outputOrdering, requiredOrdering)) {
+          child
+        } else {
+          SortExec(requiredOrdering, global = false, child = child)
+        }
+      }
     }
     // Ensure that the operator's children satisfy their output distribution requirements.
     var children = originalChildren.zip(requiredChildDistributions).map {
@@ -435,8 +442,9 @@ case class EnsureRequirements(
    * Whether [[populateSpjParams]] can reorder every branch that feeds `plan`'s partitioning. A
    * broadcast build side does not feed it, so the walk stops there as `populateSpjParams` does.
    * Any other branch must end at a [[BatchScanExec]] without crossing a global [[SortExec]], an
-   * [[AttachDistributedSequenceExec]], or a shuffle (such as a one-side key-grouped shuffle):
-   * those, like a cached or checkpointed scan, keep their existing partition order.
+   * [[AttachDistributedSequenceExec]], a [[SampleExec]], or a shuffle (such as a one-side
+   * key-grouped shuffle): those, like a cached or checkpointed scan, keep their existing
+   * partition order.
    */
   private def canReorderPartitions(plan: SparkPlan): Boolean = plan match {
     case _: BatchScanExec => true
@@ -445,6 +453,9 @@ case class EnsureRequirements(
     case s: SortExec if s.global => false
     // A distributed sequence numbers rows in the scan's partition order.
     case _: AttachDistributedSequenceExec => false
+    // A sample seeds itself with the partition index, so reordering the scan under it would
+    // change which rows it keeps.
+    case _: SampleExec => false
     case _: BroadcastExchangeLike | _: BroadcastQueryStageExec |
         ReusedExchangeExec(_, _: BroadcastExchangeLike) => true
     case _: ShuffleExchangeLike | _: ShuffleQueryStageExec |
