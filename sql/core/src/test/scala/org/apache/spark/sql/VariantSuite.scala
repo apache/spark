@@ -29,6 +29,7 @@ import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, ExpressionEvalHelper, Literal}
 import org.apache.spark.sql.catalyst.expressions.variant.{VariantExplode, VariantExpressionEvalUtils, VariantGet}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.errors.QueryExecutionErrors.toSQLId
 import org.apache.spark.sql.execution.WholeStageCodegenExec
 import org.apache.spark.sql.functions._
@@ -237,11 +238,12 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         sql("SELECT variant_delete(parse_json('{}'))").collect()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("variant_delete"),
         "expectedNum" -> "> 1",
         "actualNum" -> "1",
-        "docroot" -> "https://spark.apache.org/docs/latest"))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("non-literal variant_delete") {
@@ -825,11 +827,12 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         sql("SELECT variant_pick(parse_json('{}'))").collect()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("variant_pick"),
         "expectedNum" -> "> 1",
         "actualNum" -> "1",
-        "docroot" -> "https://spark.apache.org/docs/latest"))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("variant_pick with dynamic paths") {
@@ -1749,6 +1752,158 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     for (expr <- Seq("schema_of_variant", "schema_of_variant_agg")) {
       val q = s"""select $expr(parse_json('{"STRUCT": {"!special!": true}}'))"""
       checkAnswer(sql(q), Row("""OBJECT<STRUCT: OBJECT<`!special!`: BOOLEAN>>"""))
+    }
+  }
+
+  private def withVariantEvents(f: => Unit): Unit = withTempView("events") {
+    sql("""SELECT event_id, parse_json(j) AS payload FROM VALUES
+          |  (1, '{"user_id": 42, "country": "US"}'),
+          |  (2, '{"user_id": null, "country": "DE"}'),
+          |  (3, '{"country": "FR"}'),
+          |  (4, '{"user_id": 0, "country": "JP"}') AS t(event_id, j)""".stripMargin)
+      .createOrReplaceTempView("events")
+    f
+  }
+
+  private val notNullUserIdQuery =
+    """SELECT event_id, p.user_id, p.user_id IS NULL FROM (
+      |  SELECT DISTINCT event_id, payload::STRUCT<user_id: BIGINT NOT NULL, country: STRING> AS p
+      |  FROM events)""".stripMargin
+
+  test("SPARK-61831: cast from variant to a type with a non-nullable nested slot fails analysis") {
+    withVariantEvents {
+      def assertRejected(
+          df: => DataFrame,
+          condition: String = "DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET"): Unit = {
+        val e = intercept[AnalysisException](df.collect())
+        assert(e.getCondition == condition, e.getMessage)
+        if (condition.endsWith("CAST_VARIANT_TO_NON_NULLABLE_TARGET")) {
+          assert(e.getMessageParameters.get("config") ==
+            s"\"${SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key}\"")
+        } else {
+          assert(!e.getMessage.contains(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key),
+            e.getMessage)
+        }
+      }
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          // The JSON null (row 2) and the missing key (row 3) would put NULL in user_id.
+          assertRejected(sql(notNullUserIdQuery))
+          Seq("CAST", "TRY_CAST").foreach { castFn =>
+            Seq(
+              "STRUCT<user_id: BIGINT NOT NULL, country: STRING>",
+              "STRUCT<user_id: BIGINT, c: STRUCT<x: INT NOT NULL>>",
+              "ARRAY<STRUCT<user_id: BIGINT NOT NULL>>",
+              "MAP<STRING, STRUCT<user_id: BIGINT NOT NULL>>",
+              // A nullable FILE field is a valid target, so the other field selects this error.
+              "STRUCT<f: FILE, user_id: BIGINT NOT NULL>",
+              // A missing key leaves even a VARIANT field NULL.
+              "STRUCT<user_id: VARIANT NOT NULL>").foreach { t =>
+              assertRejected(sql(s"SELECT $castFn(payload AS $t) FROM events"))
+            }
+            // A VARIANT nested in a struct goes through the same check. Its cast can fail for other
+            // reasons as well, so it reports the generic error.
+            assertRejected(sql(s"SELECT $castFn(named_struct('v', payload) AS " +
+              "STRUCT<v: STRUCT<user_id: BIGINT NOT NULL>>) FROM events"),
+              "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+            // VARIANT cannot be cast to a map with an INT key at all, so a non-nullable slot does
+            // not select the dedicated error and the legacy conf is not named.
+            assertRejected(sql(s"SELECT $castFn(payload AS STRUCT<m: MAP<INT, BIGINT> NOT NULL>) " +
+              "FROM events"), "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+            // The legacy conf does not allow a FILE in a non-nullable slot, so it is not named.
+            Seq("STRUCT<f: FILE NOT NULL>", "STRUCT<f: FILE NOT NULL, user_id: BIGINT NOT NULL>")
+              .foreach { t =>
+                assertRejected(sql(s"SELECT $castFn(payload AS $t) FROM events"),
+                  "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+              }
+          }
+          val intKeyMap = MapType(IntegerType, LongType, valueContainsNull = false)
+          Seq(intKeyMap, StructType(Seq(StructField("m", intKeyMap)))).foreach { t =>
+            assertRejected(sql("SELECT payload FROM events").select(col("payload").cast(t)),
+              "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+          }
+          // Non-nullable array elements and map values: [1, null] and {"a": null}.
+          val arrayDf = sql("SELECT parse_json('[1, null]') AS v")
+          val mapDf = sql("""SELECT parse_json('{"a": null}') AS v""")
+          assertRejected(arrayDf.select(col("v").cast(ArrayType(LongType, containsNull = false))))
+          assertRejected(
+            mapDf.select(col("v").cast(MapType(StringType, LongType, valueContainsNull = false))))
+          // An element that is an array is NULL for a JSON null, even if its elements are VARIANT.
+          assertRejected(sql("SELECT parse_json('[[1], null]') AS v").select(col("v").cast(
+            ArrayType(ArrayType(VariantType, containsNull = false), containsNull = false))))
+
+          // A non-nullable VARIANT element or value holds a variant null for a JSON null, so
+          // these casts are accepted.
+          checkAnswer(arrayDf.select(col("v").cast(ArrayType(VariantType, containsNull = false))
+            .as("a")).selectExpr("transform(a, x -> to_json(x))"), Row(Seq("1", "null")))
+          checkAnswer(mapDf.select(col("v")
+            .cast(MapType(StringType, VariantType, valueContainsNull = false)).as("m"))
+            .selectExpr("to_json(m['a'])", "m['a'] IS NULL"), Row("null", false))
+          val nestedVariantArray = StructType(Seq(
+            StructField("a", ArrayType(VariantType, containsNull = false))))
+          checkAnswer(sql("""SELECT parse_json('{"a": [1, null]}') AS v""")
+            .select(col("v").cast(nestedVariantArray).as("s"))
+            .selectExpr("transform(s.a, x -> to_json(x))"), Row(Seq("1", "null")))
+
+          // Nullable targets are still accepted, keep the NULLs and keep the genuine 0 (row 4).
+          val expected =
+            Seq(Row(1, 42L, false), Row(2, null, true), Row(3, null, true), Row(4, 0L, false))
+          checkAnswer(sql(notNullUserIdQuery.replace("BIGINT NOT NULL", "BIGINT")), expected)
+          checkAnswer(sql(
+            """SELECT event_id, p.user_id, p.user_id IS NULL FROM (
+              |  SELECT DISTINCT event_id, variant_get(payload, '$',
+              |    'STRUCT<user_id: BIGINT NOT NULL, country: STRING>') AS p
+              |  FROM events)""".stripMargin), expected)
+          checkAnswer(sql("SELECT parse_json('[1, null]')::ARRAY<BIGINT>"), Row(Seq(1L, null)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-61831: the dedicated error names the variant source and the full target type") {
+    val config = s"\"${SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key}\""
+    withVariantEvents {
+      val structTarget = "STRUCT<user_id: BIGINT NOT NULL, country: STRING>"
+      val castExpr = s"CAST(payload AS $structTarget)"
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT $castExpr FROM events").collect()
+        },
+        condition = "DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+        sqlState = "42K09",
+        parameters = Map(
+          "sqlExpr" -> "\"payload\"",
+          "srcType" -> "\"VARIANT\"",
+          "targetType" -> s"\"${structTarget}\"",
+          "config" -> config),
+        context = ExpectedContext(fragment = castExpr, start = 7, stop = 6 + castExpr.length))
+    }
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT parse_json('[1, null]') AS v")
+          .select(col("v").cast(ArrayType(LongType, containsNull = false))).collect()
+      },
+      condition = "DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+      sqlState = "42K09",
+      parameters = Map(
+        "sqlExpr" -> "\"v\"",
+        "srcType" -> "\"VARIANT\"",
+        "targetType" -> "\"ARRAY<BIGINT>\"",
+        "config" -> config),
+      context =
+        ExpectedContext(fragment = "cast", callSitePattern = getCurrentClassCallSitePattern))
+  }
+
+  test("SPARK-61831: with the legacy conf, a cast from variant to a non-nullable nested slot " +
+      "reads a missing value as 0") {
+    withVariantEvents {
+      withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // The NULL user_id of rows 2 and 3 is read as 0 and IS NULL is false, the same as the
+        // genuine 0 of row 4.
+        checkAnswer(sql(notNullUserIdQuery),
+          Seq(Row(1, 42L, false), Row(2, 0L, false), Row(3, 0L, false), Row(4, 0L, false)))
+      }
     }
   }
 }

@@ -1,7 +1,6 @@
 ---
 layout: global
 title: "Migration Guide: Structured Streaming"
-displayTitle: "Migration Guide: Structured Streaming"
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -24,6 +23,40 @@ Many items of SQL migration can be applied when migrating Structured Streaming t
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
 
 ## Upgrading from Structured Streaming 4.4 to 4.5
+
+- Since Spark 4.5, a watermark defined on a window column, such as
+  `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
+  end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
+  plus the delay. The end of the window is the first field named `end`; `withWatermark` requires it
+  to be a timestamp for a struct column. By default, state eviction also reads that field instead of
+  the second field of the struct. With stream-stream join state format 4, a watermarked struct whose
+  `end` field is not second or that has more than 64 fields can have a different time index after an
+  upgrade with the default setting or a change to the flag. A NULL `end` can also change its index
+  on upgrade or after a flag change. Rows kept under an old index may no longer match; restart
+  the join from a new checkpoint. State format 4 now keeps a row whose `end` is NULL, as formats 2
+  and 3 do.
+  Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
+  The watermark and expiry previously used the internal layout of the
+  window struct instead of its end. That gave a meaningless time
+  near 1970, so the watermark and event time statistics in `StreamingQueryProgress` stayed near
+  1970: state was not evicted, append mode aggregations did not emit, and late rows were not
+  dropped. With the `max` multiple watermark policy and another watermarked input, the window
+  input's watermark now counts. The global watermark can move ahead, so more rows of the other
+  inputs can be dropped as late. The shift is at most the window length only when the inputs have
+  the same delay and latest event time. For `dropDuplicatesWithinWatermark` on a window column
+  derived from a watermarked timestamp column, keys were removed at the end of each micro-batch, so
+  duplicates in later micro-batches were emitted; they are now dropped. Existing queries use the end
+  of the window after a restart: the first micro-batch after the restart computes the watermark from
+  the latest window end minus the delay, and the next micro-batch uses it. Rows older than that are
+  then dropped as late, windows kept in state are emitted and evicted, and event time timers and
+  timeouts fire. Keys that `dropDuplicatesWithinWatermark` kept before the upgrade expire at that
+  point too, so a later duplicate of such a key is emitted once more. To keep the previous behavior,
+  set `spark.sql.streaming.watermark.readWindowEnd` to `false` before the query first runs with the
+  fix. The conf is not recorded in the checkpoint. Changing it later does not move an advanced
+  watermark back. The window input may stop advancing its watermark, so append mode aggregations and
+  event time timers may stop making progress; with the `max` policy, another input can still advance
+  the global watermark. A `dropDuplicatesWithinWatermark` key keeps its stored expiry, so duplicates
+  depend on that expiry and the global watermark after the flag changes.
 
 - Since Spark 4.5, a new streaming query plans a stream-stream join over a streaming union as
   one join. Earlier versions planned one join per union input for a left semi join, and, with
