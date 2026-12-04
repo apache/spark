@@ -61,20 +61,23 @@ class ResponseValidator extends Logging {
     isSessionActive.getAcquire
   }
 
+  private def withSessionErrorHandling[T](fn: => T): T = {
+    try {
+      fn
+    } catch {
+      case e: StatusRuntimeException
+          if e.getStatus.getCode == Status.Code.INTERNAL &&
+            (e.getMessage.contains("[INVALID_HANDLE.SESSION_CHANGED]") ||
+              e.getMessage.contains("[INVALID_HANDLE.SESSION_CLOSED]") ||
+              (serverSideSessionId.isDefined &&
+                e.getMessage.contains("[INVALID_HANDLE.SESSION_NOT_FOUND]"))) =>
+        isSessionActive.setRelease(false)
+        throw e
+    }
+  }
+
   def verifyResponse[RespT <: GeneratedMessage](fn: => RespT): RespT = {
-    val response =
-      try {
-        fn
-      } catch {
-        case e: StatusRuntimeException
-            if e.getStatus.getCode == Status.Code.INTERNAL &&
-              (e.getMessage.contains("[INVALID_HANDLE.SESSION_CHANGED]") ||
-                e.getMessage.contains("[INVALID_HANDLE.SESSION_CLOSED]") ||
-                (serverSideSessionId.isDefined &&
-                  e.getMessage.contains("[INVALID_HANDLE.SESSION_NOT_FOUND]"))) =>
-          isSessionActive.setRelease(false)
-          throw e
-      }
+    val response = withSessionErrorHandling(fn)
     val field = response.getDescriptorForType.findFieldByName("server_side_session_id")
     // If the field does not exist, we ignore it. New / Old message might not contain it and this
     // behavior allows us to be compatible.
@@ -110,6 +113,8 @@ class ResponseValidator extends Logging {
     new WrappedCloseableIterator[T] {
 
       override def innerIterator: Iterator[T] = inner
+
+      override def hasNext: Boolean = withSessionErrorHandling(innerIterator.hasNext)
 
       override def next(): T = {
         verifyResponse {
