@@ -452,9 +452,11 @@ class RangeJoinSQLSuite extends QueryTest with SharedSparkSession with AdaptiveS
     setupIpLookupViews()
     val range = "s.ip_add_int >= l.BEGIN_IP2LONG AND s.ip_add_int <= l.END_IP2LONG"
     val expected = sql(
-      s"SELECT s.id FROM signin_ip s WHERE EXISTS (SELECT 1 FROM ip_lookup l WHERE $range)").collect()
+      s"SELECT s.id FROM signin_ip s " +
+        s"WHERE EXISTS (SELECT 1 FROM ip_lookup l WHERE $range)").collect()
     withRangeJoin(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
-      // `ip + rand(1) >= begin` is `ip >= begin` for an integer ip: if ip < begin, ip + rand < begin.
+      // `ip + rand(1) >= begin` is `ip >= begin` for an integer ip: when ip < begin,
+      // ip + rand < begin.
       val df = sql(
         s"SELECT s.id FROM signin_ip s WHERE EXISTS (SELECT 1 FROM ip_lookup l " +
           s"WHERE $range AND s.ip_add_int + rand(1) >= l.BEGIN_IP2LONG)")
