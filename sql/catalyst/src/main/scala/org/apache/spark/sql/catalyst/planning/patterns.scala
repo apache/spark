@@ -323,16 +323,25 @@ object ExtractFiltersAndInnerJoins extends PredicateHelper {
    */
   private def flattenBelow(plan: LogicalPlan, parentJoinType: InnerLike)
       : (Seq[(LogicalPlan, InnerLike)], Seq[Expression]) = {
+    if (keepsAsOnePlan(plan)) {
+      (Seq((plan, Inner)), Seq.empty)
+    } else {
+      flattenJoin(plan, parentJoinType)
+    }
+  }
+
+  /**
+   * Returns true if `plan`, below the top join or filter, is an inner join without a hint, or a
+   * filter directly over one, whose condition has a conjunct that may not move, which
+   * [[flattenBelow]] keeps as one plan.
+   */
+  def keepsAsOnePlan(plan: LogicalPlan): Boolean = {
     val condition = plan match {
       case Join(_, _, _: InnerLike, cond, JoinHint.NONE) => cond
       case Filter(cond, Join(_, _, _: InnerLike, _, JoinHint.NONE)) => Some(cond)
       case _ => None
     }
-    if (condition.exists(hasImmovableConjunct(_, plan.children))) {
-      (Seq((plan, Inner)), Seq.empty)
-    } else {
-      flattenJoin(plan, parentJoinType)
-    }
+    condition.exists(hasImmovableConjunct(_, plan.children))
   }
 
   def unapply(plan: LogicalPlan)
