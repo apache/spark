@@ -21,7 +21,7 @@ import java.time.Instant
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreSaveExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -31,17 +31,20 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.tags.SlowSQLTest
 
 /**
- * Stream-stream joins whose range condition adds whole days to an event time or casts it to a
- * number. The earlier rules count a whole day or a cast as exact, which can put the cutoff above a
- * row that a later row of the other input still matches. A checkpoint written without
- * spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact keeps the earlier rules after a
- * restart, and a new checkpoint keeps the new ones.
+ * Stream-stream joins whose range condition adds whole days to an event time, casts it to a
+ * number, or bounds it through a unix time function such as unix_seconds. The earlier rules count
+ * a whole day or a cast as exact, which can put the cutoff above a row that a later row of the
+ * other input still matches, and derive no cutoff through those functions. A checkpoint written
+ * without the legacy confs keeps the earlier rules after a restart, and a new checkpoint keeps the
+ * new ones.
  */
 @SlowSQLTest
 class StreamingJoinInexactCutoffSuite extends StreamTest {
   import testImplicits._
 
   private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key
+  private val unixLegacyConf =
+    SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key
 
   private def millis(instant: String): Long = Instant.parse(instant).toEpochMilli
 
@@ -52,7 +55,8 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
             SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> version.toString,
             SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
             SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-            legacyConf -> "false") {
+            legacyConf -> "false",
+            unixLegacyConf -> "false") {
           body
         }
       }
@@ -154,6 +158,58 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
     }
   }
 
+  testWithStateFormats("a unix_micros bound evicts the input that a later window reads") {
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val leftInput = MemoryStream[(Int, Long)]
+      val rightInput = MemoryStream[(Int, Long)]
+      val left = leftInput.toDF().toDF("lk", "ms")
+        .select($"lk", timestamp_millis($"ms").as("lt"))
+        .withWatermark("lt", "0 seconds")
+      val right = rightInput.toDF().toDF("rk", "ms")
+        .select($"rk", timestamp_millis($"ms").as("rt"))
+        .withWatermark("rt", "0 seconds")
+      val counts = left.join(right, expr("lk = rk AND unix_micros(rt) > unix_micros(lt)"))
+        .groupBy(window($"rt", "10 seconds")).count()
+        .select(unix_millis($"window.start"), $"count")
+      testStream(counts, OutputMode.Append())(
+        MultiAddData((leftInput, Seq((1, 1000L))), (rightInput, Seq((1, 5000L)))),
+        CheckNewAnswer(),
+        MultiAddData((leftInput, Seq((2, 20000L))), (rightInput, Seq((2, 25000L)))),
+        CheckNewAnswer(),
+        // At a watermark of 20 s, every left row of a later batch is above 20 s, and the right
+        // row at 5 s matches only left rows below 5 s, so it is evicted.
+        AddData(leftInput, (3, 30000L)),
+        CheckNewAnswer(Row(0L, 1L)),
+        Execute { query =>
+          val join = query.lastProgress.stateOperators
+            .find(_.operatorName == "symmetricHashJoin").get
+          assert(join.numRowsRemoved == 1)
+          assert(join.numRowsTotal == 4)
+        })
+    }
+  }
+
+  Seq("unix_seconds" -> 1L, "unix_millis" -> 1000L, "unix_micros" -> 1000000L,
+      "unix_timestamp" -> 1L, "to_unix_timestamp" -> 1L).foreach {
+    case (function, perSecond) =>
+      testWithStateFormats(s"a left outer join bounded through $function emits unmatched rows") {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val leftInput = MemoryStream[(Int, Long)]
+          val rightInput = MemoryStream[(Int, Long)]
+          val joined = leftOuterJoin(leftInput, rightInput, s"$function(rt) >= $function(lt) " +
+            s"AND $function(rt) <= $function(lt) + ${10 * perSecond}")
+          testStream(joined)(
+            AddData(leftInput, (1, 1000L)),
+            CheckNewAnswer(),
+            moveWatermark(leftInput, rightInput, 100000L),
+            CheckNewAnswer(),
+            // At a watermark of 100 s, a right row can match only a left row above 90 s.
+            AddData(rightInput, (9, 100001L)),
+            CheckNewAnswer(Row(1, 1000L, null, null)))
+        }
+      }
+  }
+
   /** Inputs of (key, time in ms), each with a 0 second watermark on its time, lt or rt. */
   private def watermarkedInputs(
       leftInput: MemoryStream[(Int, Long)],
@@ -165,6 +221,40 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
       .select($"rk", timestamp_millis($"ms").as("rt"))
       .withWatermark("rt", "0 seconds")
     (left, right)
+  }
+
+  private val sameSignBound = "lk = rk AND unix_seconds(lt) + unix_seconds(rt) > 100"
+
+  testWithStateFormats("an inner join bounded by unix_seconds of both times keeps its matches") {
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val leftInput = MemoryStream[(Int, Long)]
+      val rightInput = MemoryStream[(Int, Long)]
+      val (left, right) = watermarkedInputs(leftInput, rightInput)
+      val joined = left.join(right, expr(sameSignBound))
+        .select($"lk", unix_millis($"lt"), unix_millis($"rt"))
+      testStream(joined)(
+        MultiAddData((leftInput, Seq((1, 35000L), (8, 60000L))), (rightInput, Seq((9, 60000L)))),
+        CheckNewAnswer(),
+        // At a watermark of 60 s, a later right row can be far above it, so it can match a left
+        // row of any time.
+        AddData(rightInput, (7, 61000L)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, 70000L)),
+        CheckNewAnswer(Row(1, 35000L, 70000L)))
+    }
+  }
+
+  testWithStateFormats("a left outer join bounded only by unix_seconds of both times fails") {
+    val (left, right) = watermarkedInputs(MemoryStream[(Int, Long)], MemoryStream[(Int, Long)])
+    val joined = left.join(right, expr(sameSignBound), "left_outer")
+    try {
+      val e = intercept[AnalysisException] {
+        joined.writeStream.format("memory").queryName("sameSignOuterJoin").start()
+      }
+      assert(e.getMessage.contains("is not supported without a watermark in the join keys"))
+    } finally {
+      spark.streams.active.foreach(_.stop())
+    }
   }
 
   Seq(true, false).foreach { oldCheckpoint =>
@@ -209,6 +299,77 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
               assert(aggregation.eventTimeWatermarkForEviction === Some(outputWatermark))
             },
             StopStream)
+        }
+      }
+    }
+  }
+
+  // On 4.0+, BETWEEN with an input that is not an attribute hides it in a common expression,
+  // which the solver does not see through; that is handled separately.
+  private val unixMillisBound =
+    "lk = rk AND unix_millis(rt) >= unix_millis(lt) AND unix_millis(rt) <= unix_millis(lt) + 10000"
+
+  testWithStateFormats("a join bounded only through unix_millis fails under the earlier rules") {
+    val (left, right) = watermarkedInputs(MemoryStream[(Int, Long)], MemoryStream[(Int, Long)])
+    val joined = left.join(right, expr(unixMillisBound), "left_outer")
+    withSQLConf(unixLegacyConf -> "true") {
+      try {
+        val e = intercept[AnalysisException] {
+          joined.writeStream.format("memory").queryName("unixLegacyOuterJoin").start()
+        }
+        assert(e.getMessage.contains("is not supported without a watermark in the join keys"))
+      } finally {
+        spark.streams.active.foreach(_.stop())
+      }
+    }
+  }
+
+  Seq(true, false).foreach { oldCheckpoint =>
+    val name = if (oldCheckpoint) {
+      "a checkpoint without the unix conf fails at restart when bounded only through unix_seconds"
+    } else {
+      "a new checkpoint keeps a bound only through unix_seconds after a restart"
+    }
+    testWithStateFormats(name) {
+      withTempDir { checkpointDir =>
+        val checkpoint = checkpointDir.getCanonicalPath
+        val leftInput = MemoryStream[(Int, Long)]
+        val rightInput = MemoryStream[(Int, Long)]
+        val (left, right) = watermarkedInputs(leftInput, rightInput)
+        // On 4.0+, BETWEEN with an input that is not an attribute hides it in a common
+        // expression, which the solver does not see through; that is handled separately.
+        val unixBound = "lk = rk AND unix_seconds(rt) >= unix_seconds(lt) AND " +
+          "unix_seconds(rt) <= unix_seconds(lt) + 10"
+        val intervalBound = "lk = rk AND rt BETWEEN lt AND lt + INTERVAL 10 SECONDS"
+        def start(condition: String): StreamingQuery =
+          // The memory sink does not recover from a checkpoint in Append mode.
+          left.join(right, expr(condition), "left_outer").writeStream.format("noop")
+            .option("checkpointLocation", checkpoint)
+            .start()
+        try {
+          // The old checkpoint gets the key removed below, and the restart changes its join
+          // condition to one bounded only through unix_seconds.
+          val first = start(if (oldCheckpoint) intervalBound else unixBound)
+          leftInput.addData((1, 1000L))
+          first.processAllAvailable()
+          first.stop()
+
+          if (oldCheckpoint) {
+            removeConfFromOffsetLog(checkpoint, unixLegacyConf)
+            // The checkpoint restores the earlier rules, which give the left input no cutoff.
+            val e = intercept[AnalysisException](start(unixBound))
+            assert(e.getMessage.contains("is not supported without a watermark in the join keys"))
+          } else {
+            // The checkpoint pins the new rules, whatever the session sets.
+            withSQLConf(unixLegacyConf -> "true") {
+              val restarted = start(unixBound)
+              rightInput.addData((9, 100000L))
+              restarted.processAllAvailable()
+              assert(restarted.isActive)
+            }
+          }
+        } finally {
+          spark.streams.active.foreach(_.stop())
         }
       }
     }
