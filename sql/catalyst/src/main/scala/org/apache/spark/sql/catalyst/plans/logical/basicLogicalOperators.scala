@@ -2814,10 +2814,20 @@ case class AsOfJoin(
 
   override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
 
-  // The mark changes neither the rows nor the columns of the join, so a SQL ASOF JOIN USING and
-  // the same DataFrame join on column names share a cache.
-  override protected def doCanonicalize(): LogicalPlan =
-    super.doCanonicalize().asInstanceOf[AsOfJoin].copy(fromDataFrameUsingColumns = false)
+  // The mark changes neither the rows nor the columns of the join, so it does not keep a SQL ASOF
+  // JOIN USING and the same DataFrame join on column names from sharing a cache. Once the match
+  // condition is materialized, `asOfCondition` says whether exact matches count, so the canonical
+  // form leaves out `allowExactMatches` as well; a SQL join keeps it true even for `>` and `<`.
+  // With the sort-merge as-of join off, the batch DataFrame join takes another execution
+  // strategy, so the two still do not share one.
+  override protected def doCanonicalize(): LogicalPlan = {
+    val join = super.doCanonicalize().asInstanceOf[AsOfJoin]
+    val materialized = join.matchLeftOperand.isEmpty && join.matchOperator.isEmpty &&
+      join.matchRightOperand.isEmpty
+    join.copy(
+      fromDataFrameUsingColumns = false,
+      allowExactMatches = materialized || join.allowExactMatches)
+  }
 
   override def output: Seq[Attribute] =
     AsOfJoin.computeOutput(joinType, left.output, right.output)

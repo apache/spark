@@ -351,6 +351,61 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
       }
   }
 
+  // A SQL `>` or `<` match condition keeps allowExactMatches true; only its condition is strict.
+  // Fails if the field stays in the canonical form after analysis, so the strict SQL join and the
+  // DataFrame join without exact matches do not share a cache, or if a join that keeps exact
+  // matches reads the cache of a strict join, or the reverse. The trade and the quote of the
+  // same sym at ts 1 and at ts 6 make the strict and the other joins give different rows.
+  gridTest("a strict SQL ASOF JOIN and the DataFrame join without exact matches share a cache")(
+    asOfConfs.filter { case (_, sortMerge, _) => sortMerge }) {
+    case (singlePass, sortMerge, ansi) =>
+      withTempView("trades", "quotes") {
+        val trades = Seq((1, "A", 10), (4, "A", 20), (6, "B", 30))
+          .toDF("ts", "sym", "qty").asInstanceOf[classic.DataFrame]
+        val quotes = Seq((1, "A", 100), (3, "A", 200), (6, "B", 300), (8, "B", 400))
+          .toDF("ts", "sym", "bid").asInstanceOf[classic.DataFrame]
+        trades.createOrReplaceTempView("trades")
+        quotes.createOrReplaceTempView("quotes")
+        withAsOfConf(singlePass, sortMerge, ansi) {
+          def readsCache(df: DataFrame): Boolean =
+            df.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+          for {
+            using <- Seq(Nil, Seq("sym"))
+            (joinType, sqlJoinType) <- Seq("inner" -> "INNER", "left" -> "LEFT")
+            (op, direction) <- Seq(">" -> "backward", "<" -> "forward")
+          } {
+            val usingClause = if (using.isEmpty) "" else s"USING (${using.mkString(", ")})"
+            val strictSql = "strict SQL" -> (() => sql(
+              s"""SELECT * FROM trades $sqlJoinType ASOF JOIN quotes
+                 |MATCH_CONDITION (trades.ts $op quotes.ts) $usingClause""".stripMargin))
+            def dfJoin(allowExactMatches: Boolean): () => DataFrame = () => usingJoin(
+              trades, quotes, using, joinType, allowExactMatches = allowExactMatches,
+              direction = direction)
+            val strictDf = "DataFrame without exact matches" -> dfJoin(allowExactMatches = false)
+            val exactDf = "DataFrame with exact matches" -> dfJoin(allowExactMatches = true)
+            val strictRows = sortedRows(strictSql._2())
+            assert(sortedRows(strictDf._2()) == strictRows)
+            assert(sortedRows(exactDf._2()) != strictRows)
+            val cases = Seq(
+              (strictSql, strictDf, true), (strictDf, strictSql, true),
+              (strictSql, exactDf, false), (exactDf, strictSql, false))
+            for (((cachedName, cached), (otherName, other), shares) <- cases) {
+              withClue(s"using $using, $joinType, $op, $otherName with $cachedName cached: ") {
+                val expected = sortedRows(other())
+                val cachedJoin = cached().cache()
+                try {
+                  assert(readsCache(other()) == shares, other().queryExecution.withCachedData)
+                  assert(sortedRows(other()) == expected)
+                } finally {
+                  cachedJoin.unpersist(blocking = true)
+                }
+              }
+            }
+          }
+        }
+      }
+  }
+
   // Fails if the legacy flag no longer gives the old output: the key column of both sides.
   gridTest("usingColumns with the legacy flag equals the join on key equality")(asOfConfs) {
     case (singlePass, sortMerge, ansi) =>
