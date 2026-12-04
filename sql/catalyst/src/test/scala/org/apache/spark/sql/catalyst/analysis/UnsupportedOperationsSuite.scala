@@ -573,70 +573,77 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)),
     outputMode = Complete)
 
-  test("Global watermark limit - the error gives the cause and the fix for each shape") {
-    def eventTimeTimeoutFmgws(isMapGroupsWithState: Boolean): LogicalPlan =
-      TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null,
-        if (isMapGroupsWithState) Update else Append, isMapGroupsWithState,
-        GroupStateTimeout.EventTimeTimeout(), streamRelation)
+  test("Global watermark limit - the error names the upstream operator and the fix") {
+    def eventTimeTimeoutFmgws(isMapGroupsWithState: Boolean, operatorMode: OutputMode)
+        : LogicalPlan =
+      TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null, operatorMode,
+        isMapGroupsWithState, GroupStateTimeout.EventTimeTimeout(), streamRelation)
     val eventTimeTimeoutPandas = FlatMapGroupsInPandasWithState(att, Seq(att), Seq(att),
       new StructType(), Append, GroupStateTimeout.EventTimeTimeout(), streamRelation)
-    val newRowCause = "and the downstream stateful operator takes each emitted row as a new " +
-      "row instead of an update of an earlier one"
-    val appendModeFix = "To fix the query, run the query in Append output mode. In that " +
-      "mode, each streaming aggregation and distinct must group by a column that has a " +
-      "watermark, mapGroupsWithState must be replaced with flatMapGroupsWithState in Append " +
-      "mode, streaming data cannot be sorted, and a real-time trigger cannot be used."
-    val updatedRows = "that query reads a row again each time it is written, so it must " +
-      "handle updated rows"
-    val lateRowCause = "can emit rows older than the watermark, and the downstream stateful " +
-      "operator can treat those rows as late and drop them"
-    val eventTimeFix = "To fix the query, use transformWithState with an event time column " +
-      "instead"
-    // (plan, output mode, upstream operator, expected parts of the message, unexpected part)
+    val reEmits = "emits rows again in later triggers"
+    val lateRows = "rows older than the watermark"
+    val appendOutputMode = "To fix the query, run the query in Append output mode."
+    val tws = "To fix the query, use transformWithState with an event time column instead."
+    val twsAppend = "To fix the query, use transformWithState in Append mode with an event " +
+      "time column instead."
+    // (plan, output mode, upstream operator, phrases of the cause and the fix)
     val cases = Seq(
       (Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)), Update,
-        "a streaming aggregation in Update output mode",
-        Seq(s"The aggregation emits a row again each time the row changes, $newRowCause",
-          appendModeFix, updatedRows),
-        lateRowCause),
+        "a streaming aggregation in Update output mode", Seq(reEmits, appendOutputMode)),
+      (Aggregate(Nil, aggExprs("c"), Distinct(streamRelation)), Update,
+        "a streaming distinct in Update output mode", Seq(reEmits, appendOutputMode)),
       (Aggregate(Nil, aggExprs("c"), Distinct(streamRelation)), Complete,
-        "a streaming distinct in Complete output mode",
-        Seq(s"The distinct emits every row again at each trigger, $newRowCause",
-          appendModeFix, updatedRows),
-        lateRowCause),
+        "a streaming distinct in Complete output mode", Seq(reEmits, appendOutputMode)),
       (TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null, Update,
         isMapGroupsWithState = true, null,
         Aggregate(Seq(attributeWithWatermark), aggExprs("c"), streamRelation)), Update,
-        "a streaming aggregation in Update output mode",
-        Seq(newRowCause, appendModeFix, updatedRows),
-        lateRowCause),
-      (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(isMapGroupsWithState = false)),
-        Append, "flatMapGroupsWithState with an event time timeout",
-        Seq(s"flatMapGroupsWithState $lateRowCause", eventTimeFix,
-          "write the output of flatMapGroupsWithState to a sink"),
-        updatedRows),
-      (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(isMapGroupsWithState = true)),
-        Update, "mapGroupsWithState with an event time timeout",
-        Seq(s"mapGroupsWithState $lateRowCause", eventTimeFix),
-        updatedRows),
+        "a streaming aggregation in Update output mode", Seq(reEmits, appendOutputMode)),
+      (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(isMapGroupsWithState = false, Append)),
+        Append, "flatMapGroupsWithState with an event time timeout", Seq(lateRows, tws)),
       (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutPandas), Append,
-        "applyInPandasWithState with an event time timeout",
-        Seq(s"applyInPandasWithState $lateRowCause", eventTimeFix),
-        updatedRows))
-    cases.foreach { case (plan, outputMode, upstream, expected, unexpected) =>
+        "applyInPandasWithState with an event time timeout", Seq(lateRows, tws)),
+      (Aggregate(Nil, aggExprs("c"), eventTimeTimeoutFmgws(isMapGroupsWithState = true, Update)),
+        Update, "mapGroupsWithState in Update mode with an event time timeout",
+        Seq("a row for a key again in every trigger", lateRows, twsAppend)),
+      (Deduplicate(Seq(attributeWithWatermark),
+        eventTimeTimeoutFmgws(isMapGroupsWithState = false, Update)), Update,
+        "flatMapGroupsWithState in Update mode with an event time timeout",
+        Seq("a row for a key again in every trigger", lateRows, twsAppend)))
+    cases.foreach { case (plan, outputMode, upstream, phrases) =>
       val e = intercept[AnalysisException] {
         UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit(
           wrapInStreaming(plan), outputMode)
       }
       assert(e.message.contains("Detected chained stateful operators that can return " +
         s"wrong results. The query has a stateful operator after $upstream."), e.message)
-      expected.foreach(part => assert(e.message.contains(part), e.message))
-      assert(e.message.contains("run the downstream stateful operator in a separate query"))
-      assert(!e.message.contains(unexpected), e.message)
-      assert(!e.message.contains("checkCorrectness"), e.message)
-      assert(!e.message.contains("global watermark"), e.message)
+      phrases.foreach(phrase => assert(e.message.contains(phrase), e.message))
+      assert(e.message.contains("see the entry for SPARK-62617 in the Structured Streaming " +
+        "migration guide"), e.message)
+      Seq("checkCorrectness", "global watermark", "programming guide")
+        .foreach(phrase => assert(!e.message.contains(phrase), e.message))
     }
   }
+
+  // The Append mode replacement that the migration guide suggests for flatMapGroupsWithState
+  // in Update mode passes the other checks when the query also runs in Append output mode.
+  assertSupportedInStreamingPlan(
+    "flatMapGroupsWithState(Append) with processing time timeout followed by dedup " +
+      "(with event-time) in Append mode",
+    Deduplicate(Seq(attributeWithWatermark),
+      TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null, Append,
+        isMapGroupsWithState = false, GroupStateTimeout.ProcessingTimeTimeout(),
+        streamRelation)),
+    outputMode = Append)
+
+  assertNotSupportedInStreamingPlan(
+    "flatMapGroupsWithState(Append) with processing time timeout followed by dedup " +
+      "(with event-time) in Update mode",
+    Deduplicate(Seq(attributeWithWatermark),
+      TestFlatMapGroupsWithState(null, att, att, Seq(att), Seq(att), att, null, Append,
+        isMapGroupsWithState = false, GroupStateTimeout.ProcessingTimeTimeout(),
+        streamRelation)),
+    outputMode = Update,
+    expectedMsgs = Seq("flatMapGroupsWithState in append mode is not supported with Update"))
 
   test("Global watermark limit - the retired config does not skip the check") {
     val key = "spark.sql.streaming.statefulOperator.checkCorrectness.enabled"
