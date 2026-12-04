@@ -3563,10 +3563,10 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   test("SPARK-62561: an own-key layout does not pair with a function of the other side's key") {
     // The left side is partitioned by `bucket(4, a)`, its own join key, and the right side by
     // `bucket(4, b)`, a function of its join key `b`. The join `bucket(4, a) = b` is not
-    // co-partitioned: a matching row sits under `bucket(4, a)` on the left and under `b` on the
-    // right, so neither side can serve and both are shuffled. The V2 co-partition key requirement
-    // reads the left expression's reference `a`, which is not a key, so it is turned off here to
-    // reach the pairing.
+    // co-partitioned: a matching row sits under `bucket(4, a)` on the left and under
+    // `bucket(4, b)` on the right, so neither side can serve and both are shuffled. The V2
+    // co-partition key requirement reads the left expression's reference `a`, which is not a key,
+    // so it is turned off here to reach the pairing.
     val keys = Seq(InternalRow(1), InternalRow(2))
     val left = new DummySparkPlanWithBatchScanChild(
       outputPartitioning = KeyedPartitioning(Seq(bucket(4, exprA)), keys))

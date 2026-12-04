@@ -1067,9 +1067,9 @@ case class KeyedPartitioning(
    * it, so the config and the rule stay one rule rather than two spellings.
    *
    * Only an expression over a single column covers that column. One over several, e.g. `b + c`,
-   * maps to no position (`KeyedShuffleSpec.keyPositions`). The spec turns it away or projects it
-   * away, so its columns are not covered. Unlike `positionsCoveringClusterKeys`, this reads the
-   * references only, as `keyPositions` does.
+   * maps to no position (`KeyedShuffleSpec.keyPositions`), so its columns are not covered, also
+   * where the spec pairs the expression as its own cluster key. Unlike
+   * `positionsCoveringClusterKeys`, this reads the references only, as `keyPositions` does.
    */
   def meetsCoPartitionKeyRequirement(required: ClusteredDistribution): Boolean =
     !SQLConf.get.v2BucketingRequireAllClusterKeysForCoPartition ||
@@ -2304,9 +2304,9 @@ case class KeyedShuffleSpec(
    * the form a keyed shuffle the planner built reports. `keysSatisfy` already admits it
    * (`isFunctionOfClusterKeys`'s `isClusterKey` arm). Kept out of [[keyPositions]], which
    * `createPartitioning` rebuilds over (re-applying a transform that is itself a cluster key
-   * would evaluate it twice) and `canCreatePartitioning` reads. `areKeysCompatible` pairs two
-   * sides only when both meet through this form; one placed by its key and one placed by a
-   * function of it are not one key space.
+   * would evaluate it twice) and `canCreatePartitioning` reads. `areKeysCompatible` pairs a
+   * position through this form only when both sides meet through it. One placed by its key and
+   * one placed by a function of it are not one key space.
    */
   private lazy val identityPositions: Seq[BitSet] = partitioning.expressions.map { e =>
     distribution.clusteringKeyPositions.getOrElse(e.canonicalized, BitSet.empty)
@@ -2390,7 +2390,12 @@ case class KeyedShuffleSpec(
       // as they stand: the join equality puts matching rows in the same slot. `createPartitioning`
       // builds exactly this layout for a one-side shuffle, and `keysSatisfy` already admits the
       // form. `canPairAsItsKey` keeps a reduced key space and a transform whose argument is not a
-      // bare column.
+      // bare column out of it.
+      //
+      // The transform comparison describes one key space only where both sides are functions of
+      // the shared cluster key, which is the reference form. A side placed by its own key is not
+      // a function of it: pairing `f(a)` with `f(b)` on `f` alone, when the join is `f(a) = b`,
+      // would put matching rows in different partitions.
       //
       // TODO(SPARK-62615): a one-side shuffle onto a transform template lays the shuffled side
       // out on the transform rebuilt over its join key (`createPartitioning`). When that key is
@@ -2398,10 +2403,6 @@ case class KeyedShuffleSpec(
       // type-coerced key, the layout maps to no position in either form, so the pair is still
       // refused here and `keysSatisfy` does not admit it for that clustering either. Only a
       // transform rebuilt over a bare-column join key is handled so far.
-      // The transform comparison describes one key space only where both sides are functions of
-      // the shared cluster key, which is the reference form. A side placed by its own key is not
-      // a function of it: pairing `f(a)` with `f(b)` on `f` alone, when the join is `f(a) = b`,
-      // would put matching rows in different partitions.
       pairsAsItsKey(other, i) ||
         (keyPositions(i).intersect(other.keyPositions(i)).nonEmpty &&
           isTransformExpressionCompatible(left, right, allowReduce && !unknownKeys))
