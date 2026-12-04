@@ -27,7 +27,7 @@ import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, Unres
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, PipeSetBoundary, PipeSetInput, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.catalyst.streaming.{Unassigned, UserProvided}
@@ -1401,5 +1401,155 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(
       intercepted.getMessage.contains("No handler found for extension type: " +
         "type.googleapis.com/google.protobuf.StringValue"))
+  }
+
+  private def sqlRelation(query: String, planId: Long): proto.Relation =
+    proto.Relation
+      .newBuilder()
+      .setSql(proto.SQL.newBuilder().setQuery(query))
+      .setCommon(proto.RelationCommon.newBuilder().setPlanId(planId))
+      .build()
+
+  private def selectRelation(input: proto.Relation, column: String): proto.Relation = {
+    val expression = if (column.endsWith("*")) {
+      proto.Expression
+        .newBuilder()
+        .setUnresolvedStar(UnresolvedStar.newBuilder().setUnparsedTarget(column))
+    } else {
+      proto.Expression
+        .newBuilder()
+        .setUnresolvedAttribute(
+          proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier(column))
+    }
+    proto.Relation
+      .newBuilder()
+      .setProject(proto.Project.newBuilder().setInput(input).addExpressions(expression))
+      .build()
+  }
+
+  test("SPARK-59146: pipe SET retained columns do not reach DataFrame operations on SQL") {
+    val setRelation = sqlRelation("VALUES (1, 10) AS t(a, b) |> SET a = a + 1", planId = 1L)
+
+    val error = intercept[AnalysisException] {
+      Dataset.ofRows(spark, transform(selectRelation(setRelation, "t.a")))
+    }
+    assert(error.getCondition === "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+
+    val qualifiedStar = Dataset.ofRows(spark, transform(selectRelation(setRelation, "t.*")))
+    assert(qualifiedStar.schema.fieldNames === Array("b"))
+    assert(qualifiedStar.collect() === Array(Row(10)))
+
+    // References inside the SQL statement still reach the retained columns.
+    val insideStatement =
+      sqlRelation("VALUES (1, 10) AS t(a, b) |> SET a = a + 1 |> SELECT a, t.a", planId = 2L)
+    assert(Dataset.ofRows(spark, transform(insideStatement)).collect() === Array(Row(2, 1)))
+
+    // A hidden USING join key below the SET stays reachable, as in classic Spark.
+    val joinQuery = "VALUES (1, 10) AS l(k, v) |> INNER JOIN VALUES (1, 20) AS r(k, w) " +
+      "USING (k) |> SET v = v + 1"
+    val hiddenKey =
+      Dataset.ofRows(spark, transform(selectRelation(sqlRelation(joinQuery, 3L), "r.k")))
+    assert(hiddenKey.collect() === Array(Row(1)))
+    assert(spark.sql(joinQuery).select("r.k").collect() === Array(Row(1)))
+
+    // So does a hidden key that a later USING join copies into its hidden output.
+    val laterJoinQuery = "FROM VALUES (1, 10) AS o(id, x) JOIN VALUES (1, 20) AS p(id, y) " +
+      "USING (id) |> SET x = 0 |> JOIN VALUES (1, 30) AS q(id, z) USING (id)"
+    val laterJoinKey =
+      Dataset.ofRows(spark, transform(selectRelation(sqlRelation(laterJoinQuery, 5L), "p.id")))
+    assert(laterJoinKey.collect() === Array(Row(1)))
+    assert(spark.sql(laterJoinQuery).select("p.id").collect() === Array(Row(1)))
+  }
+
+  test("SPARK-59146: a SQL relation keeps its plan id when its pipe SET boundary is removed") {
+    val sqlRelationId = 6L
+    val setRelation = sqlRelation(
+      "VALUES (1, 10) AS t1(k, v) |> SET v = v + 1 " +
+        "|> INNER JOIN VALUES (1, 20) AS t2(k, w) USING (k)",
+      planId = sqlRelationId)
+
+    // The analyzed root, the wrapper of the USING join, carries the relation's plan id.
+    val analyzed = Dataset.ofRows(spark, transform(setRelation)).queryExecution.analyzed
+    assert(!analyzed.exists {
+      case _: PipeSetBoundary | _: PipeSetInput => true
+      case _ => false
+    })
+    assert(analyzed.getTagValue(LogicalPlan.PLAN_ID_TAG) === Some(sqlRelationId))
+    assert(analyzed.exists {
+      case project: logical.Project =>
+        project.getTagValue(logical.Project.hiddenOutputTag).isDefined
+      case _ => false
+    })
+
+    // NA drop analyzes the relation on its own, so a later reference by its plan id resolves
+    // against that analyzed plan.
+    val naDrop = proto.Relation
+      .newBuilder()
+      .setDropNa(proto.NADrop.newBuilder().setInput(setRelation))
+      .build()
+    val keyByPlanId = proto.Expression
+      .newBuilder()
+      .setUnresolvedAttribute(
+        proto.Expression.UnresolvedAttribute
+          .newBuilder()
+          .setUnparsedIdentifier("k")
+          .setPlanId(sqlRelationId))
+    val selectKey = proto.Relation
+      .newBuilder()
+      .setProject(proto.Project.newBuilder().setInput(naDrop).addExpressions(keyByPlanId))
+      .build()
+    assert(Dataset.ofRows(spark, transform(selectKey)).collect() === Array(Row(1)))
+  }
+
+  test("SPARK-59146: statements whose query uses pipe SET are not wrapped in a boundary") {
+    def hasBoundary(query: String): Boolean =
+      transform(sqlRelation(query, planId = 7L)).exists(_.isInstanceOf[PipeSetBoundary])
+
+    val pipeSetQuery = "SELECT 1 AS a |> SET a = 2"
+    assert(hasBoundary(pipeSetQuery))
+    // The parser also defers a table function or a table named by a computed IDENTIFIER, without
+    // plan children. Such a query is still wrapped.
+    Seq(
+      "SELECT * FROM IDENTIFIER('ra' || 'nge')(0, 1) |> SET id = 2",
+      "SELECT * FROM IDENTIFIER('pipe_set_' || 'source') |> SET a = 2").foreach { query =>
+      withClue(s"Query: $query") {
+        assert(hasBoundary(query))
+      }
+    }
+    Seq(
+      s"INSERT INTO pipe_set_target $pipeSetQuery",
+      s"CREATE TABLE pipe_set_target AS $pipeSetQuery",
+      s"CREATE VIEW pipe_set_view AS $pipeSetQuery",
+      s"CREATE TEMPORARY VIEW IDENTIFIER('pipe_set_view') AS $pipeSetQuery").foreach {
+      statement =>
+        withClue(s"Statement: $statement") {
+          assert(!hasBoundary(statement))
+        }
+    }
+  }
+
+  test("SPARK-59146: a cached pipe SET relation hides retained columns in single-pass analysis") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      val planner = new SparkConnectPlanner(sessionHolder)
+      val setRelation = sqlRelation("VALUES (1, 10) AS t(a, b) |> SET a = a + 1", planId = 4L)
+
+      // Analyze the relation on its own first, as a schema request does, so that the plan cache
+      // holds the plan that this analysis tagged.
+      val schema = Dataset
+        .ofRows(sessionHolder.session, planner.transformRelation(setRelation, cachePlan = true))
+        .schema
+      assert(schema.fieldNames === Array("a", "b"))
+
+      val error = intercept[AnalysisException] {
+        Dataset.ofRows(
+          sessionHolder.session,
+          planner.transformRelation(selectRelation(setRelation, "t.a"), cachePlan = true))
+      }
+      assert(error.getCondition === "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+    }
   }
 }

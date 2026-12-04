@@ -47,7 +47,7 @@ import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn}
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn, MetadataColumnHelper}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
 // `View` is excluded to avoid clashing with the logical-plan `View` imported via
 // `org.apache.spark.sql.catalyst.plans.logical._`.
@@ -1006,6 +1006,7 @@ class Analyzer(
       UpdateOuterReferences),
     Batch("Cleanup", fixedPoint,
       CleanupAliases),
+    Batch("Eliminate Resolved Pipe SET Inputs", Once, EliminateResolvedPipeSetInputs),
     Batch("HandleSpecialCommand", Once,
       HandleSpecialCommand),
     Batch("Remove watermark for batch query", Once,
@@ -1366,9 +1367,8 @@ class Analyzer(
       plan.resolveOperatorsDownWithPruning(AlwaysProcess.fn, ruleId) {
         case hint: UnresolvedHint => hint
         // Add metadata output to all node types
-        case node if node.children.nonEmpty && node.resolved && hasMetadataCol(node) =>
-          val inputAttrs = AttributeSet(node.children.flatMap(_.output))
-          val metaCols = getMetadataAttributes(node).filterNot(inputAttrs.contains)
+        case node if node.children.nonEmpty && node.resolved =>
+          val metaCols = getMissingMetadataAttributes(node)
           if (metaCols.isEmpty) {
             node
           } else {
@@ -1389,27 +1389,37 @@ class Analyzer(
       }
     }
 
-    private def getMetadataAttributes(plan: LogicalPlan): Seq[Attribute] = {
+    /**
+     * Returns the metadata attributes that `plan` references and its children do not output, in
+     * the order of its expressions. If an attribute is resolved before being labeled as metadata
+     * (i.e. from the originating Dataset), it is matched by expression ID against the children's
+     * metadata output, which yields the first child's attribute.
+     *
+     * This rule visits every node in every analysis, and the attributes of a node can share their
+     * expression IDs with wide metadata output, such as the input row that a pipe SET retained.
+     * So the children's metadata output is read and indexed by expression ID at most once per
+     * visited node, when the node references an attribute that is not labeled as metadata, and
+     * the children's output is collected only after a metadata attribute is found.
+     */
+    private def getMissingMetadataAttributes(plan: LogicalPlan): Seq[Attribute] = {
+      lazy val childMetadataAttributesById: util.Map[ExprId, Attribute] = {
+        val childMetadataOutputs = plan.children.map(_.metadataOutput)
+        if (childMetadataOutputs.forall(_.isEmpty)) {
+          util.Collections.emptyMap[ExprId, Attribute]()
+        } else {
+          val attributesById = new util.HashMap[ExprId, Attribute]
+          childMetadataOutputs.foreach(_.foreach { attribute =>
+            attributesById.putIfAbsent(attribute.exprId, attribute)
+          })
+          attributesById
+        }
+      }
+      lazy val inputAttrs = AttributeSet(plan.children.flatMap(_.output))
       plan.expressions.flatMap(_.collect {
         case a: Attribute if a.isMetadataCol => a
-        case a: Attribute
-          if plan.children.exists(c => c.metadataOutput.exists(_.exprId == a.exprId)) =>
-          plan.children.collectFirst {
-            case c if c.metadataOutput.exists(_.exprId == a.exprId) =>
-              c.metadataOutput.find(_.exprId == a.exprId).get
-          }.get
-      })
-    }
-
-    private def hasMetadataCol(plan: LogicalPlan): Boolean = {
-      plan.expressions.exists(_.exists {
-        case a: Attribute =>
-          // If an attribute is resolved before being labeled as metadata
-          // (i.e. from the originating Dataset), we check with expression ID
-          a.isMetadataCol ||
-            plan.children.exists(c => c.metadataOutput.exists(_.exprId == a.exprId))
-        case _ => false
-      })
+        case a: Attribute if childMetadataAttributesById.containsKey(a.exprId) =>
+          childMetadataAttributesById.get(a.exprId)
+      }).filterNot(inputAttrs.contains)
     }
 
     // DELETE, UPDATE and MERGE on a table that supports row-level operations are rewritten into
@@ -1446,7 +1456,9 @@ class Analyzer(
         val uniqueMetadataColumns = if (onlyUniqueAndNecessaryMetadataColumns) {
           val actualRequiredExprIds = new util.HashSet[ExprId](requiredAttrIds.asJava)
           p.projectList.foreach(ne => actualRequiredExprIds.remove(ne.exprId))
-          p.metadataOutput.filter(attr => actualRequiredExprIds.contains(attr.exprId))
+          // Take one column per expression ID: the metadata output of a pipe SET, EVAL or DROP
+          // can list a column both in its retained input row and as a hidden join key.
+          p.metadataOutput.filter(attr => actualRequiredExprIds.remove(attr.exprId))
         } else {
           p.metadataOutput
         }
@@ -2242,7 +2254,11 @@ class Analyzer(
                     resolvesToCountBuiltin &&
                     f.arguments.length == 1) {
                   f.arguments.foreach {
-                    case u: UnresolvedStar if u.isQualifiedByTable(child.output, resolver) =>
+                    // The input row a pipe SET retained still belongs to its table, unlike
+                    // hidden USING join keys.
+                    case u: UnresolvedStar if u.isQualifiedByTable(
+                        child.output ++ child.metadataOutput.filter(_.pipeSetRetained),
+                        resolver) =>
                       throw QueryCompilationErrors
                         .singleTableStarInCountNotAllowedError(u.target.get.mkString("."))
                     case _ => // do nothing

@@ -157,11 +157,88 @@ abstract class LogicalPlan
     }
   }
 
+  /**
+   * Returns the visible output, `visibleAttributes`, together with the input columns that a SQL
+   * pipe SET retained in `metadataOutput` (see [[PipeSetInput]]) and that the visible output
+   * does not contain. Multi-part names resolve against this sequence first, so a qualified
+   * reference to a retained column takes precedence over a struct field of a visible column.
+   * Other qualified-access-only metadata, such as the hidden keys of a USING or NATURAL join,
+   * stays in the fallback tier. Without retained columns, `visibleAttributes` itself is returned.
+   */
+  private def outputWithPipeSetRetained(
+      visibleAttributes: AttributeSeq,
+      metadataOutput: Seq[Attribute]): AttributeSeq = {
+    val retained = metadataOutput.filter(_.pipeSetRetained)
+    if (retained.isEmpty) {
+      visibleAttributes
+    } else {
+      val outputSet = AttributeSet(visibleAttributes.attrs)
+      new AttributeSeq(visibleAttributes.attrs ++ retained.filterNot(outputSet.contains))
+    }
+  }
+
+  /**
+   * Resolves `nameParts` in the following tiers:
+   *  - A single-part name resolves against `visibleAttributes` first. Metadata output is only
+   *    evaluated when the visible output does not resolve it.
+   *  - A multi-part name resolves against `visibleAndRetainedAttributes` first. When its
+   *    candidates include both visible columns and columns a pipe SET retained, the visible ones
+   *    win, as in the single-pass resolver.
+   *  - Otherwise the name resolves against `metadataAttributes`.
+   */
+  private def resolveInTiers(
+      nameParts: Seq[String],
+      resolver: Resolver,
+      optionalNamePartIndices: Set[Int],
+      visibleAttributes: AttributeSeq,
+      visibleAndRetainedAttributes: => AttributeSeq,
+      metadataAttributes: => AttributeSeq): Option[NamedExpression] = {
+    val firstTier = if (nameParts.length > 1) {
+      resolvePreferringVisible(
+        visibleAndRetainedAttributes, nameParts, resolver, optionalNamePartIndices)
+    } else {
+      visibleAttributes.resolve(nameParts, resolver, optionalNamePartIndices)
+    }
+    firstTier.orElse(metadataAttributes.resolve(nameParts, resolver, optionalNamePartIndices))
+  }
+
+  private def resolvePreferringVisible(
+      attributes: AttributeSeq,
+      nameParts: Seq[String],
+      resolver: Resolver,
+      optionalNamePartIndices: Set[Int]): Option[NamedExpression] = {
+    val (candidates, nestedFields) = attributes.getCandidatesForResolution(nameParts, resolver)
+    // The pipe SET retained marker is still present here; `resolveCandidates` removes it.
+    val (retainedCandidates, visibleCandidates) = candidates.partition(_.pipeSetRetained)
+    val preferredCandidates = if (retainedCandidates.nonEmpty && visibleCandidates.nonEmpty) {
+      visibleCandidates
+    } else {
+      candidates
+    }
+    attributes.resolveCandidates(
+      nameParts, resolver, preferredCandidates, nestedFields, optionalNamePartIndices) match {
+      case Seq() => None
+      case Seq(a) => Some(a)
+      case ambiguousReferences =>
+        throw QueryCompilationErrors.ambiguousReferenceError(
+          UnresolvedAttribute(nameParts).name,
+          ambiguousReferences.map(_.toAttribute))
+    }
+  }
+
+  private[this] lazy val childMetadataOutput = children.flatMap(_.metadataOutput)
+
   private[this] lazy val childAttributes = AttributeSeq.fromNormalOutput(children.flatMap(_.output))
 
-  private[this] lazy val childMetadataAttributes = AttributeSeq(children.flatMap(_.metadataOutput))
+  private[this] lazy val childAttributesWithPipeSetRetained =
+    outputWithPipeSetRetained(childAttributes, childMetadataOutput)
+
+  private[this] lazy val childMetadataAttributes = AttributeSeq(childMetadataOutput)
 
   private[this] lazy val outputAttributes = AttributeSeq.fromNormalOutput(output)
+
+  private[this] lazy val outputAttributesWithPipeSetRetained =
+    outputWithPipeSetRetained(outputAttributes, metadataOutput)
 
   private[this] lazy val outputMetadataAttributes = AttributeSeq(metadataOutput)
 
@@ -183,8 +260,13 @@ abstract class LogicalPlan
       nameParts: Seq[String],
       resolver: Resolver,
       optionalNamePartIndices: Set[Int]): Option[NamedExpression] =
-    childAttributes.resolve(nameParts, resolver, optionalNamePartIndices)
-      .orElse(childMetadataAttributes.resolve(nameParts, resolver, optionalNamePartIndices))
+    resolveInTiers(
+      nameParts,
+      resolver,
+      optionalNamePartIndices,
+      childAttributes,
+      childAttributesWithPipeSetRetained,
+      childMetadataAttributes)
 
   /**
    * Optionally resolves the given strings to a [[NamedExpression]] based on the output of this
@@ -204,8 +286,13 @@ abstract class LogicalPlan
       nameParts: Seq[String],
       resolver: Resolver,
       optionalNamePartIndices: Set[Int]): Option[NamedExpression] =
-    outputAttributes.resolve(nameParts, resolver, optionalNamePartIndices)
-      .orElse(outputMetadataAttributes.resolve(nameParts, resolver, optionalNamePartIndices))
+    resolveInTiers(
+      nameParts,
+      resolver,
+      optionalNamePartIndices,
+      outputAttributes,
+      outputAttributesWithPipeSetRetained,
+      outputMetadataAttributes)
 
   /**
    * Given an attribute name, split it to name parts by dot, but

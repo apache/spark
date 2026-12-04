@@ -35,7 +35,8 @@ import org.apache.spark.sql.internal.SQLConf
  * [[ScalarSubquery]], [[ListQuery]], and [[Exists]].
  */
 class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolver: Resolver)
-    extends CoercesExpressionTypes {
+    extends CoercesExpressionTypes
+    with RetainsOriginalJoinOutput {
   private val scopes = resolver.getNameScopes
   private val operatorResolutionContextStack = resolver.getOperatorResolutionContextStack
   private val traversals = expressionResolver.getExpressionTreeTraversals
@@ -163,6 +164,9 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
    *    under the subquery root.
    *  - Fresh [[SubqueryRegistry]] scope to isolate the subquery expression plan resolution.
    *  - Fresh [[OperatorResolutionContext]] in order to preserve the context of the outer operator.
+   * The resolved plan is trimmed to the subquery's output, as at the other boundaries, so that
+   * columns appended below its root, such as the input row that a pipe SET retained, neither
+   * reach the subquery's output nor fail the validation of its width.
    * Collect outer references from the resolved subquery plan to use them as the subquery
    * expression's `outerAttrs`.
    */
@@ -179,7 +183,10 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
     operatorResolutionContextStack.push(unresolvedSubqueryPlan, isSubqueryRoot = true)
 
     val resolvedSubqueryExpressionPlan = try {
-      val resolvedPlan = resolver.resolve(unresolvedSubqueryPlan)
+      val resolvedPlan = retainOriginalJoinOutputAtBoundary(
+        plan = resolver.resolve(unresolvedSubqueryPlan),
+        outputExpressions = scopes.current.output
+      )
 
       val outerReferences = processOuterReferences(resolvedPlan)
 

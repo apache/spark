@@ -17,10 +17,28 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import org.apache.spark.sql.catalyst.analysis.{
+  PlanWithUnresolvedIdentifier,
+  UnresolvedExecuteImmediate
+}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Command,
+  CTEInChildren,
+  ExecutableDuringAnalysis,
+  LogicalPlan,
+  Project,
+  UnaryNode
+}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{PIPE_EXPRESSION, PIPE_OPERATOR, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{
+  PIPE_EXPRESSION,
+  PIPE_OPERATOR,
+  PLAN_EXPRESSION,
+  PROJECT,
+  TreePattern
+}
+import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.DataType
 
@@ -53,11 +71,188 @@ case class PipeOperator(child: LogicalPlan) extends UnaryNode {
   override def withNewChildInternal(newChild: LogicalPlan): PipeOperator = copy(child = newChild)
 }
 
-/** This rule removes all PipeOperator nodes from a logical plan at the end of analysis. */
+/**
+ * Preserves the qualified input row of a SQL pipe SET, EVAL or DROP operator as metadata output.
+ *
+ * The projection of these operators replaces assigned columns or removes dropped columns in its
+ * visible output. Keeping the original row as qualified-access-only metadata lets a later `t.a`
+ * or `t.*` continue to refer to the input row without changing the operator's output schema or
+ * unqualified star expansion.
+ */
+case class PipeSetInput(child: LogicalPlan) extends UnaryNode {
+  final override val nodePatterns: Seq[TreePattern] = Seq(PIPE_OPERATOR)
+
+  override def output: Seq[Attribute] = child.output
+  override def maxRows: Option[Long] = child.maxRows
+  override def maxRowsPerPartition: Option[Long] = child.maxRowsPerPartition
+
+  // A node and its children are immutable, so the retained row is derived once per instance
+  // rather than on every lookup, which would re-derive every earlier assignment's row.
+  //
+  // The retained row consists of the visible input row and the rows that earlier pipe operators
+  // retained. Other qualified-access-only attributes, such as the hidden keys of a USING or
+  // NATURAL join, pass through unchanged, so that they keep resolving, expanding and surviving
+  // analysis as they do without this operator. The single-pass resolver can carry such a hidden
+  // key in the output of the join's projection, so it is left out of the visible input row too.
+  //
+  // An ordinary metadata column, such as `_metadata`, that was selected into the input also
+  // passes through beside its retained copy: unqualified names skip qualified-access-only
+  // attributes, so they resolve through the ordinary copy once a later projection removed the
+  // column from the visible output, as they do without this operator.
+  override lazy val metadataOutput: Seq[Attribute] = {
+    val childMetadataOutput = child.metadataOutput
+    val visibleChildOutput = child.output.filter { attribute =>
+      !attribute.qualifiedAccessOnly || attribute.pipeSetRetained
+    }
+    val retainedQualifiedOutput = AttributeSeq
+      .mergeHiddenAndVisibleOutput(
+        childMetadataOutput.filter(_.pipeSetRetained), visibleChildOutput)
+      .filter(_.qualifier.nonEmpty)
+      .map(_.markAsQualifiedAccessOnly().markAsPipeSetRetained())
+    retainedQualifiedOutput ++ childMetadataOutput.filterNot(_.pipeSetRetained)
+  }
+
+  override def withNewChildInternal(newChild: LogicalPlan): PipeSetInput = copy(child = newChild)
+}
+
+/**
+ * Hides the columns that a SQL pipe SET retained (see [[PipeSetInput]]) from the operators above
+ * a parsed SQL query that is analyzed together with them, as Spark Connect does when a client
+ * composes a DataFrame operation on a SQL relation. References inside the query resolve below
+ * this node and still see the retained row; operators above it see only the query's output and
+ * the metadata output that the query has once analysis removed the retained rows, as they would
+ * after classic `spark.sql` analyzed the query eagerly. A hidden USING join key below a pipe SET,
+ * for example, stays reachable.
+ */
+case class PipeSetBoundary(child: LogicalPlan) extends UnaryNode {
+  final override val nodePatterns: Seq[TreePattern] = Seq(PIPE_OPERATOR)
+
+  override def output: Seq[Attribute] = child.output
+  override def maxRows: Option[Long] = child.maxRows
+  override def maxRowsPerPartition: Option[Long] = child.maxRowsPerPartition
+
+  // A node and its children are immutable, so this is derived once per instance.
+  override lazy val metadataOutput: Seq[Attribute] =
+    EliminateResolvedPipeSetInputs.withoutRetainedRows(child).metadataOutput
+
+  override def withNewChildInternal(newChild: LogicalPlan): PipeSetBoundary =
+    copy(child = newChild)
+}
+
+object PipeSetBoundary {
+
+  /**
+   * Wraps a parsed SQL query that uses pipe SET, EVAL or DROP in a [[PipeSetBoundary]]. Plans
+   * that contain a command or a statement are left unchanged, because they are executed rather
+   * than composed. This includes a statement named by an IDENTIFIER clause, such as
+   * `CREATE VIEW IDENTIFIER(...) AS ...`, which the parser defers building until analysis: its
+   * [[PlanWithUnresolvedIdentifier]] carries the statement's query as a child.
+   */
+  def wrapQuery(plan: LogicalPlan): LogicalPlan = {
+    val usesPipeSet = plan.containsPattern(PIPE_OPERATOR) && plan.exists {
+      case _: PipeSetInput => true
+      case _ => false
+    }
+    val isQuery = !plan.exists {
+      case _: Command | _: CTEInChildren | _: ExecutableDuringAnalysis |
+          _: UnresolvedExecuteImmediate => true
+      case deferredStatement: PlanWithUnresolvedIdentifier => deferredStatement.children.nonEmpty
+      case _ => false
+    }
+    if (usesPipeSet && isQuery) PipeSetBoundary(plan) else plan
+  }
+}
+
+/**
+ * Removes resolved [[PipeSetInput]] and [[PipeSetBoundary]] nodes before analyzed plans cross a
+ * Dataset boundary.
+ *
+ * Qualified source attributes referenced later in the same pipe query have already been
+ * materialized by this point. Removing the marker and any retained attributes copied to hidden
+ * output prevents them from being resolved by a subsequent Dataset operation.
+ *
+ * The rule skips already-analyzed sub-plans, which their own analysis cleaned, and enters
+ * expressions only where a subquery occurs. It also cleans a [[Project]] whose marker an
+ * extension rule already removed. A cleaned [[Project]] is rebuilt rather than updated in place,
+ * so that name lookups cached on the old instance are not reused.
+ */
+object EliminateResolvedPipeSetInputs extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan = cleanup(plan, onlyResolved = true)
+
+  /**
+   * Returns `plan` without the retained rows of its pipe SET operators, resolved or not. This is
+   * the operator tree whose metadata output the cleaned plan exposes after analysis.
+   */
+  private[sql] def withoutRetainedRows(plan: LogicalPlan): LogicalPlan =
+    cleanup(plan, onlyResolved = false)
+
+  /**
+   * Cleans `plan` bottom-up. A cleaned [[Project]] is structurally equal to the original one, so
+   * the traversal keeps replacements by reference rather than by equality, as `transform` would.
+   */
+  private def cleanup(plan: LogicalPlan, onlyResolved: Boolean): LogicalPlan = {
+    if (plan.analyzed || !plan.containsAnyPattern(PIPE_OPERATOR, PLAN_EXPRESSION, PROJECT)) {
+      return plan
+    }
+    val withCleanedChildren = plan.mapChildrenWithReferenceEquality(cleanup(_, onlyResolved))
+    val withCleanedSubqueries = if (withCleanedChildren.containsPattern(PLAN_EXPRESSION)) {
+      withCleanedChildren.mapExpressionsWithReferenceEquality(
+        cleanupSubqueries(_, onlyResolved))
+    } else {
+      withCleanedChildren
+    }
+    withCleanedSubqueries match {
+      case marker @ (_: PipeSetInput | _: PipeSetBoundary) if !onlyResolved || marker.resolved =>
+        val child = marker.children.head
+        if (onlyResolved) {
+          // `copyTagsFrom` copies nothing into a child that already has tags, such as the
+          // wrapper of a USING join, so forward the Spark Connect plan id explicitly, as
+          // ResolveNaturalAndUsingJoin does for its replacement Project.
+          child.copyTagsFrom(marker)
+          marker.getTagValue(LogicalPlan.PLAN_ID_TAG)
+            .foreach(child.setTagValue(LogicalPlan.PLAN_ID_TAG, _))
+        }
+        child
+      case project: Project => withoutRetainedHiddenOutput(project)
+      case other => other
+    }
+  }
+
+  private def cleanupSubqueries(expression: Expression, onlyResolved: Boolean): Expression = {
+    if (!expression.containsPattern(PLAN_EXPRESSION)) {
+      expression
+    } else {
+      expression.transformDownWithReferenceEquality {
+        case subquery: SubqueryExpression =>
+          val newPlan = cleanup(subquery.plan, onlyResolved)
+          if (newPlan eq subquery.plan) subquery else subquery.withNewPlan(newPlan)
+      }
+    }
+  }
+
+  /**
+   * Removes retained attributes from a [[Project]]'s hidden output. The [[Project]] is rebuilt
+   * rather than updated in place, so that name lookups cached on the old instance are not reused.
+   */
+  private def withoutRetainedHiddenOutput(project: Project): Project =
+    project.getTagValue(Project.hiddenOutputTag) match {
+      case Some(hiddenOutput) if hiddenOutput.exists(_.pipeSetRetained) =>
+        val cleanedProject = project.copy()
+        cleanedProject.copyTagsFrom(project)
+        cleanedProject.setTagValue(
+          Project.hiddenOutputTag, hiddenOutput.filterNot(_.pipeSetRetained))
+        cleanedProject
+      case _ => project
+    }
+}
+
+/** This rule removes transparent pipe-operator nodes from a logical plan after analysis. */
 object EliminatePipeOperators extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(PIPE_OPERATOR), ruleId) {
     case PipeOperator(child) => child
+    case PipeSetInput(child) => child
+    case PipeSetBoundary(child) => child
   }
 }
 

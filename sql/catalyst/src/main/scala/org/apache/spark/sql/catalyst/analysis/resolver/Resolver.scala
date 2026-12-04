@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import java.util.HashMap
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
@@ -46,13 +47,16 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeSet,
+  EliminateResolvedPipeSetInputs,
   Expression,
-  ExprId
+  ExprId,
+  PipeSetBoundary,
+  PipeSetInput
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
-import org.apache.spark.sql.catalyst.util.EvaluateUnresolvedInlineTable
+import org.apache.spark.sql.catalyst.util.{EvaluateUnresolvedInlineTable, MetadataColumnHelper}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 
@@ -96,7 +100,8 @@ class Resolver(
     extends LogicalPlanResolver
     with ResolverMetricTracker
     with DelegatesResolutionToExtensions
-    with QueryErrorsBase {
+    with QueryErrorsBase
+    with RetainsOriginalJoinOutput {
   private val planLogger = new PlanLogger
   private val subqueryRegistry = new SubqueryRegistry
   private val scopes = new NameScopeStack(
@@ -141,7 +146,9 @@ class Resolver(
    * `planRewriter` is used to rewrite the plan and the subqueries inside by applying
    * `planRewriteRules`.
    */
-  private val planRewriter = new PlanRewriter(planRewriteRules, extendedRewriteRules)
+  private val planRewriter = new PlanRewriter(
+    planRewriteRules,
+    extendedRewriteRules :+ EliminateResolvedPipeSetInputs)
 
   /**
    * [[relationMetadataProvider]] is used to resolve metadata for relations. It's initialized with
@@ -250,9 +257,13 @@ class Resolver(
         recordProfile("resolve") {
           resolve(planAfterHintResolution)
         }
+      val resolvedPlanWithOriginalJoinOutput = retainOriginalJoinOutputAtBoundary(
+        plan = resolvedPlan,
+        outputExpressions = scopes.current.output
+      )
 
       recordProfile("rewrite") {
-        planRewriter.rewriteWithSubqueries(resolvedPlan)
+        planRewriter.rewriteWithSubqueries(resolvedPlanWithOriginalJoinOutput)
       }
     }
   }
@@ -290,6 +301,10 @@ class Resolver(
             handleResolvedWithCte(withCte)
           case unresolvedProject: Project =>
             projectResolver.resolve(unresolvedProject)
+          case unresolvedPipeSetInput: PipeSetInput =>
+            resolvePipeSetInput(unresolvedPipeSetInput)
+          case unresolvedPipeSetBoundary: PipeSetBoundary =>
+            resolvePipeSetBoundary(unresolvedPipeSetBoundary)
           case unresolvedAggregate: Aggregate =>
             aggregateResolver.resolve(unresolvedAggregate)
           case unresolvedFilter: Filter =>
@@ -366,6 +381,109 @@ class Resolver(
   }
 
   /**
+   * Resolves the input marker of a pipe SET assignment and exposes its original qualified row as
+   * hidden output. The visible output remains unchanged so unqualified references continue to see
+   * the values produced by earlier assignments.
+   */
+  private def resolvePipeSetInput(unresolvedPipeSetInput: PipeSetInput): LogicalPlan = {
+    val resolvedPipeSetInput =
+      unresolvedPipeSetInput.copy(child = resolve(unresolvedPipeSetInput.child))
+    val hiddenOutput = mergePipeSetInputMetadataOutput(
+      scopes.current.hiddenOutput,
+      resolvedPipeSetInput.metadataOutput
+    )
+    scopes.overwriteCurrent(hiddenOutput = Some(hiddenOutput))
+    resolvedPipeSetInput
+  }
+
+  /**
+   * Merges the metadata output of a resolved [[PipeSetInput]] into the scope's hidden output.
+   * Each hidden attribute takes the next unused metadata entry with its expression ID, preferring
+   * one with the same pipe SET retained mark, and the unused metadata entries follow in their
+   * order. The preference matters for a hidden USING join key that a projection re-exposed: the
+   * metadata output has it both as part of the retained input row and as the hidden key, and the
+   * scope's hidden key must stay the hidden key, as in the fixed-point analyzer.
+   */
+  private def mergePipeSetInputMetadataOutput(
+      hiddenOutput: Seq[Attribute],
+      metadataOutput: Seq[Attribute]): Seq[Attribute] = {
+    val metadata = metadataOutput.toIndexedSeq
+    val unusedIndices = mutable.HashMap.empty[(ExprId, Boolean), mutable.Queue[Int]]
+    metadata.zipWithIndex.foreach {
+      case (attribute, index) =>
+        unusedIndices
+          .getOrElseUpdate((attribute.exprId, attribute.pipeSetRetained), mutable.Queue.empty[Int])
+          .enqueue(index)
+    }
+    val used = Array.fill(metadata.length)(false)
+    def takeUnused(exprId: ExprId, pipeSetRetained: Boolean): Option[Attribute] =
+      unusedIndices.get((exprId, pipeSetRetained)).filter(_.nonEmpty).map { indices =>
+        val index = indices.dequeue()
+        used(index) = true
+        metadata(index)
+      }
+    // Materialized so that the bookkeeping completes before the unused entries are collected.
+    val mergedHiddenOutput = hiddenOutput.toIndexedSeq.map { attribute =>
+      takeUnused(attribute.exprId, attribute.pipeSetRetained)
+        .orElse(takeUnused(attribute.exprId, !attribute.pipeSetRetained))
+        .getOrElse(attribute)
+    }
+    mergedHiddenOutput ++ metadata.zipWithIndex.collect {
+      case (attribute, index) if !used(index) => attribute
+    }
+  }
+
+  /**
+   * Resolves the boundary that hides the columns pipe SET retained from the operators above a
+   * parsed SQL query. In the scope's hidden output it keeps a retained attribute only when the
+   * boundary's metadata output still has an attribute with its expression ID, such as a metadata
+   * column or a hidden USING join key that a projection below the SET re-exposed, and then in that
+   * form. Other hidden attributes, such as the hidden keys of a USING or NATURAL join below the
+   * SET, are kept as they are. Like a [[SubqueryAlias]], it trims its child to the scope output,
+   * so the other retained columns that a non-top-level SET projection appended do not leak above
+   * it; the appended columns of the kept attributes stay, and [[PruneMetadataColumns]] removes
+   * those that nothing above references.
+   */
+  private def resolvePipeSetBoundary(unresolvedPipeSetBoundary: PipeSetBoundary): LogicalPlan = {
+    val resolvedChild = resolve(unresolvedPipeSetBoundary.child)
+
+    val metadataOutputByExprId = PipeSetBoundary(resolvedChild).metadataOutput
+      .map(attribute => attribute.exprId -> attribute)
+      .toMap
+    val keptRetainedExprIds = new java.util.HashSet[ExprId]
+    val keptOtherExprIds = new java.util.HashSet[ExprId]
+    // Materialized so that the bookkeeping completes before the kept appended output reads it.
+    val hiddenOutput = scopes.current.hiddenOutput.toIndexedSeq.flatMap { attribute =>
+      if (attribute.pipeSetRetained) {
+        // A retained row can repeat an attribute; keep at most one entry for it.
+        metadataOutputByExprId.get(attribute.exprId).filter { _ =>
+          keptRetainedExprIds.add(attribute.exprId)
+        }
+      } else {
+        keptOtherExprIds.add(attribute.exprId)
+        Some(attribute)
+      }
+    }
+
+    // A non-top-level SET projection appends the retained row and the hidden join keys that its
+    // input carries, as qualified-access-only columns.
+    val scopeOutputExprIds = scopes.current.output.map(_.exprId).toSet
+    val keptAppendedOutput = resolvedChild.output.filter { attribute =>
+      !scopeOutputExprIds.contains(attribute.exprId) &&
+      (keptRetainedExprIds.contains(attribute.exprId) ||
+        (attribute.qualifiedAccessOnly && !attribute.pipeSetRetained &&
+          keptOtherExprIds.contains(attribute.exprId)))
+    }
+    val resolvedChildWithScopeOutput = retainOriginalJoinOutputAtBoundary(
+      plan = resolvedChild,
+      outputExpressions = scopes.current.output ++ keptAppendedOutput
+    )
+    scopes.overwriteCurrent(hiddenOutput = Some(hiddenOutput))
+
+    unresolvedPipeSetBoundary.copy(child = resolvedChildWithScopeOutput)
+  }
+
+  /**
    * [[UnresolvedWith]] contains a list of unresolved CTE definitions, which are represented by
    * (name, subquery) pairs, and an actual child query. First we resolve the CTE definitions
    * strictly in their declaration order, so they become available for other lower definitions
@@ -384,7 +502,11 @@ class Resolver(
       cteRegistry.pushScope()
 
       val resolvedCtePlan = try {
-        resolve(cteRelation.plan)
+        val plan = resolve(cteRelation.plan)
+        retainOriginalJoinOutputAtBoundary(
+          plan = plan,
+          outputExpressions = scopes.current.output
+        )
       } finally {
         cteRegistry.popScope()
         scopes.popScope()
@@ -489,8 +611,13 @@ class Resolver(
    *  {{{ spark.sql("SELECT * FROM VALUES (1, 2)").select("col1").as("q1").select("col2"); }}}
    */
   private def resolveSubqueryAlias(unresolvedSubqueryAlias: SubqueryAlias): LogicalPlan = {
+    val resolvedChild = resolve(unresolvedSubqueryAlias.child)
+    val resolvedChildWithOriginalOutput = retainOriginalJoinOutputAtBoundary(
+      plan = resolvedChild,
+      outputExpressions = scopes.current.output
+    )
     val resolvedSubqueryAlias =
-      unresolvedSubqueryAlias.copy(child = resolve(unresolvedSubqueryAlias.child))
+      unresolvedSubqueryAlias.copy(child = resolvedChildWithOriginalOutput)
 
     val qualifier = resolvedSubqueryAlias.identifier.qualifier :+ resolvedSubqueryAlias.alias
     val output = scopes.current.output.map(attribute => attribute.withQualifier(qualifier))
@@ -644,7 +771,12 @@ class Resolver(
    * programs. In that case we simply recurse into the child plan.
    */
   private def handleResolvedCteRelationDef(cteRelationDef: CTERelationDef): LogicalPlan = {
-    cteRelationDef.copy(child = resolve(cteRelationDef.child))
+    val resolvedChild = resolve(cteRelationDef.child)
+    val resolvedChildWithOriginalOutput = retainOriginalJoinOutputAtBoundary(
+      plan = resolvedChild,
+      outputExpressions = scopes.current.output
+    )
+    cteRelationDef.copy(child = resolvedChildWithOriginalOutput)
   }
 
   /**
