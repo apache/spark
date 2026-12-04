@@ -153,7 +153,9 @@ private[sql] object DataSourceV2Utils extends Logging {
     table match {
       case _: SupportsRead if table.supports(BATCH_READ) =>
         Option(DataSourceV2Relation.create(table, catalog, ident, dsOptions, timeTravelSpec))
-      case _: SupportsRead if table.supports(EXTERNAL_LOOKUP) =>
+      // With external lookup joins disabled, the table is read as a table without batch reads.
+      case _: SupportsRead
+          if table.supports(EXTERNAL_LOOKUP) && ExternalLookupRelations.lookupJoinsEnabled =>
         // The V1 fallback would serve batch reads of a lookup-only table, which the table does
         // not declare, so the provider must not offer one.
         provider match {

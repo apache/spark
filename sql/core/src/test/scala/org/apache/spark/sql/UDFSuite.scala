@@ -26,7 +26,7 @@ import scala.collection.immutable
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkException}
+import org.apache.spark.SparkException
 import org.apache.spark.sql.api.java._
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, OuterScopes}
@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.{Literal, ScalaUDF}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{QueryExecution, SimpleMode, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.aggregate.{ScalaAggregator, ScalaUDAF}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
@@ -137,11 +138,12 @@ class UDFSuite extends SharedSparkSession {
         df.selectExpr("substr('abcd', 2, 3, 4)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("substr"),
         "expectedNum" -> "[2, 3]",
         "actualNum" -> "4",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         fragment = "substr('abcd', 2, 3, 4)",
@@ -158,17 +160,45 @@ class UDFSuite extends SharedSparkSession {
         df.selectExpr("foo(2, 3, 4)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("foo"),
         "expectedNum" -> "1",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         fragment = "foo(2, 3, 4)",
         start = 0,
         stop = 11)
     )
+  }
+
+  test("SPARK-62146: error reporting for named arguments - udf") {
+    val legacyUdaf = new UserDefinedAggregateFunction {
+      def inputSchema: StructType = new StructType().add("a", LongType)
+      def bufferSchema: StructType = new StructType().add("sum", LongType)
+      def dataType: DataType = LongType
+      def deterministic: Boolean = true
+      def initialize(buffer: MutableAggregationBuffer): Unit = {}
+      def update(buffer: MutableAggregationBuffer, input: Row): Unit = {}
+      def merge(buffer1: MutableAggregationBuffer, buffer2: Row): Unit = {}
+      def evaluate(buffer: Row): Any = buffer.getLong(0)
+    }
+    withUserDefinedFunction("f1" -> true, "f2" -> true, "f3" -> true, "f4" -> true) {
+      spark.udf.register("f1", (x: Long) => x + 1)
+      spark.udf.register("f2", udf((x: Long) => x + 1))
+      spark.udf.register("f3", udaf(KryoBufAggregator()))
+      spark.udf.register("f4", legacyUdaf)
+      Seq("f1", "f2", "f3", "f4").foreach { name =>
+        val call = s"$name(x => 1L)"
+        checkError(
+          exception = intercept[AnalysisException](sql(s"SELECT $call").collect()),
+          condition = "NAMED_PARAMETERS_NOT_SUPPORTED",
+          parameters = Map("functionName" -> toSQLId(name)),
+          context = ExpectedContext(fragment = call, start = 7, stop = 6 + call.length))
+      }
+    }
   }
 
   test("error reporting for undefined functions") {
