@@ -696,33 +696,41 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
     )
   }
 
-  test("stream stream inner join preserves repeated subtraction terms") {
-    val leftInput = MemoryStream[(Int, Int)]
-    val rightInput = MemoryStream[(Int, Int)]
-    val left = leftInput.toDF().toDF("leftKey", "time")
-      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
-      .withWatermark("leftTime", "10 seconds")
-    val right = rightInput.toDF().toDF("rightKey", "time")
-      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-      .withWatermark("rightTime", "10 seconds")
-    val joined = left.join(right, expr("leftKey = rightKey AND " +
-      "CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT) - 2 - 2"))
-      .select($"leftKey", $"leftTime".cast("int"), $"rightTime".cast("int"))
+  // Under the earlier rules the state cutoff is 10 - 2 - 2 = 6 s, and deduplicating the constants
+  // gives 8 s, which evicts the left row at 8 s although it still matches an on-time right row.
+  // The two casts each lower the cutoff by a second under the rules for new checkpoints, to 4 s,
+  // and that regression then gives 6 s, which these rows do not tell apart.
+  Seq(true, false).foreach { inexactTermsAsExact =>
+    test("stream stream inner join preserves repeated subtraction terms, " +
+        s"inexactCutoffTermsAsExact = $inexactTermsAsExact") {
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key ->
+          inexactTermsAsExact.toString) {
+        val leftInput = MemoryStream[(Int, Int)]
+        val rightInput = MemoryStream[(Int, Int)]
+        val left = leftInput.toDF().toDF("leftKey", "time")
+          .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+          .withWatermark("leftTime", "10 seconds")
+        val right = rightInput.toDF().toDF("rightKey", "time")
+          .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+          .withWatermark("rightTime", "10 seconds")
+        val joined = left.join(right, expr("leftKey = rightKey AND " +
+          "CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT) - 2 - 2"))
+          .select($"leftKey", $"leftTime".cast("int"), $"rightTime".cast("int"))
 
-    testStream(joined)(
-      MultiAddData(leftInput, (1, 8))(rightInput, (1, 9)),
-      CheckNewAnswer((1, 8, 9)),
-      // Advance both input watermarks to 10s using keys that cannot match.
-      MultiAddData(leftInput, (2, 20))(rightInput, (3, 20)),
-      CheckNewAnswer(),
-      Execute { query =>
-        assert(query.lastProgress.eventTime.get("watermark") == "1970-01-01T00:00:10.000Z")
-      },
-      // The state cutoff is 10 - 2 - 2 = 6s. Deduplicating the constants gives 8s,
-      // evicting the left row even though it can still match an on-time right row.
-      AddData(rightInput, (1, 11)),
-      CheckNewAnswer((1, 8, 11))
-    )
+        testStream(joined)(
+          MultiAddData(leftInput, (1, 8))(rightInput, (1, 9)),
+          CheckNewAnswer((1, 8, 9)),
+          // Advance both input watermarks to 10s using keys that cannot match.
+          MultiAddData(leftInput, (2, 20))(rightInput, (3, 20)),
+          CheckNewAnswer(),
+          Execute { query =>
+            assert(query.lastProgress.eventTime.get("watermark") == "1970-01-01T00:00:10.000Z")
+          },
+          AddData(rightInput, (1, 11)),
+          CheckNewAnswer((1, 8, 11))
+        )
+      }
+    }
   }
 
   testWithAppendAndUpdate("stream stream inner join with time range - with watermark" +
@@ -3203,8 +3211,9 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   // America/Los_Angeles has daylight saving time, so a day there can be 23 or 25 hours, and UTC
   // has a fixed offset, so a day there is 24 hours, as the solver counts it.
-  // The right rows are evicted in the batch that stores them only under the cutoffs of
-  // checkpoints written before SPARK-61381, which count a whole day as 24 hours.
+  // In America/Los_Angeles the rules for new checkpoints lower the right cutoff by an hour, so
+  // the right rows below are not evicted in the batch that stores them. Those cases use the
+  // earlier rules, which still evict them there.
   for ((zone, exact) <- Seq("America/Los_Angeles" -> false, "UTC" -> true);
       (condition, index) <- wholeDayBounds.zipWithIndex) {
     val action = if (exact) "skips" else "stores"
@@ -3212,7 +3221,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
         s"bound ${index + 1}") {
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone,
-          SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") {
+          SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> (!exact).toString) {
         val (leftInput, rightInput, joined) = leftSemiJoin(condition)
         val day = 86400
         testStream(joined)(

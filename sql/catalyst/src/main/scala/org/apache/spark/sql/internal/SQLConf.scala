@@ -4725,15 +4725,14 @@ object SQLConf {
       .internal()
       .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
         "join solving a state cutoff from its range condition counts each whole day added to " +
-        "a time as 24 hours, reads each cast to a number as its input, and derives no cutoff " +
-        "through unix_seconds, unix_millis or unix_micros. When false, the cutoff is lowered " +
-        "by 36 hours, the largest change in UTC offset, for each addition of whole days; by " +
-        "one unit of the target type for each cast to an integral type, or to a DECIMAL with " +
-        "fewer fractional digits than its input; by 2^-23 of a bound on the values rounded, " +
-        "about twice the largest of them, for each cast to FLOAT and each FLOAT addition or " +
-        "subtraction; and by one " +
-        "unit for each unix_seconds or unix_millis. The checkpoint pins the value across " +
-        "restarts. Checkpoints written without this setting restore true.")
+        "a time as 24 hours and reads each cast to a number as its input. When false, the " +
+        "cutoff is lowered, for each addition of whole days, by the range of UTC offsets of " +
+        "the time zone it is added in: none for a fixed offset such as UTC, and 36 hours for a " +
+        "zone that cannot be resolved; by one unit of the target type for each cast to an " +
+        "integral type, or to a DECIMAL with fewer fractional digits than its input; and by " +
+        "2^-23 of a bound on the values rounded, about twice the largest of them, for each " +
+        "cast to FLOAT and each FLOAT addition or subtraction. The checkpoint pins the value " +
+        "across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

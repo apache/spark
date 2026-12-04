@@ -21,7 +21,7 @@ import java.time.Instant
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreSaveExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -31,10 +31,9 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.tags.SlowSQLTest
 
 /**
- * Stream-stream joins whose range condition adds whole days to an event time, casts it to a
- * number, or bounds it through unix_seconds, unix_millis or unix_micros. The earlier rules count a
- * whole day or a cast as exact, which can put the cutoff above a row that a later row of the other
- * input still matches, and derive no cutoff through those functions. A checkpoint written without
+ * Stream-stream joins whose range condition adds whole days to an event time or casts it to a
+ * number. The earlier rules count a whole day or a cast as exact, which can put the cutoff above a
+ * row that a later row of the other input still matches. A checkpoint written without
  * spark.sql.streaming.join.legacy.inexactCutoffTermsAsExact keeps the earlier rules after a
  * restart, and a new checkpoint keeps the new ones.
  */
@@ -52,7 +51,8 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
         withSQLConf(
             SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> version.toString,
             SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
-            SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+            SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+            legacyConf -> "false") {
           body
         }
       }
@@ -118,7 +118,9 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
   }
 
   private val day = 24L * 60 * 60 * 1000
-  private val margin = 36L * 60 * 60 * 1000
+  // The UTC offsets of America/Los_Angeles span one hour, so each whole-day addition there lowers
+  // the cutoff by an hour. A day in UTC is always 24 hours.
+  private val hour = 60L * 60 * 1000
 
   /** Moves the watermark of both inputs to `watermark` ms, with rows that match nothing. */
   private def moveWatermark(
@@ -127,80 +129,29 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
       watermark: Long): StreamAction =
     MultiAddData((leftInput, Seq((8, watermark))), (rightInput, Seq((9, watermark))))
 
-  testWithStateFormats("INTERVAL 24 HOURS in UTC evicts 36 hours after the exact cutoff") {
-    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      val leftInput = MemoryStream[(Int, Long)]
-      val rightInput = MemoryStream[(Int, Long)]
-      val joined = leftOuterJoin(leftInput, rightInput,
-        "rt BETWEEN lt AND lt + INTERVAL 24 HOURS")
-      // The left cutoff is the watermark less a day, 36 hours and 1 ms.
-      val leftTime = 1000000L
-      val evicted = leftTime + day + margin + 1
-      testStream(joined)(
-        AddData(leftInput, (1, leftTime)),
-        CheckNewAnswer(),
-        moveWatermark(leftInput, rightInput, leftTime + day + 1),
-        CheckNewAnswer(),
-        moveWatermark(leftInput, rightInput, evicted - 1),
-        // This batch runs at a watermark of a day and 1 ms past the left row, where the exact
-        // cutoff reaches it.
-        CheckNewAnswer(),
-        moveWatermark(leftInput, rightInput, evicted),
-        CheckNewAnswer(),
-        AddData(rightInput, (9, evicted + 1)),
-        CheckNewAnswer(Row(1, leftTime, null, null)))
-    }
-  }
-
-  testWithStateFormats("a unix_micros bound evicts the input that a later window reads") {
-    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      val leftInput = MemoryStream[(Int, Long)]
-      val rightInput = MemoryStream[(Int, Long)]
-      val left = leftInput.toDF().toDF("lk", "ms")
-        .select($"lk", timestamp_millis($"ms").as("lt"))
-        .withWatermark("lt", "0 seconds")
-      val right = rightInput.toDF().toDF("rk", "ms")
-        .select($"rk", timestamp_millis($"ms").as("rt"))
-        .withWatermark("rt", "0 seconds")
-      val counts = left.join(right, expr("lk = rk AND unix_micros(rt) > unix_micros(lt)"))
-        .groupBy(window($"rt", "10 seconds")).count()
-        .select(unix_millis($"window.start"), $"count")
-      testStream(counts, OutputMode.Append())(
-        MultiAddData((leftInput, Seq((1, 1000L))), (rightInput, Seq((1, 5000L)))),
-        CheckNewAnswer(),
-        MultiAddData((leftInput, Seq((2, 20000L))), (rightInput, Seq((2, 25000L)))),
-        CheckNewAnswer(),
-        // At a watermark of 20 s, every left row of a later batch is above 20 s, and the right
-        // row at 5 s matches only left rows below 5 s, so it is evicted.
-        AddData(leftInput, (3, 30000L)),
-        CheckNewAnswer(Row(0L, 1L)),
-        Execute { query =>
-          val join = query.lastProgress.stateOperators
-            .find(_.operatorName == "symmetricHashJoin").get
-          assert(join.numRowsRemoved == 1)
-          assert(join.numRowsTotal == 4)
-        })
-    }
-  }
-
-  Seq("unix_seconds" -> 1L, "unix_millis" -> 1000L, "unix_micros" -> 1000000L).foreach {
-    case (function, perSecond) =>
-      testWithStateFormats(s"a left outer join bounded through $function emits unmatched rows") {
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-          val leftInput = MemoryStream[(Int, Long)]
-          val rightInput = MemoryStream[(Int, Long)]
-          val joined = leftOuterJoin(leftInput, rightInput, s"$function(rt) >= $function(lt) " +
-            s"AND $function(rt) <= $function(lt) + ${10 * perSecond}")
-          testStream(joined)(
-            AddData(leftInput, (1, 1000L)),
-            CheckNewAnswer(),
-            moveWatermark(leftInput, rightInput, 100000L),
-            CheckNewAnswer(),
-            // At a watermark of 100 s, a right row can match only a left row above 90 s.
-            AddData(rightInput, (9, 100001L)),
-            CheckNewAnswer(Row(1, 1000L, null, null)))
-        }
+  Seq("UTC" -> 0L, "America/Los_Angeles" -> hour).foreach { case (zone, margin) =>
+    val when = if (margin == 0L) "at the exact cutoff" else "an hour after the exact cutoff"
+    testWithStateFormats(s"INTERVAL 24 HOURS in $zone evicts $when") {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+        val leftInput = MemoryStream[(Int, Long)]
+        val rightInput = MemoryStream[(Int, Long)]
+        val joined = leftOuterJoin(leftInput, rightInput,
+          "rt BETWEEN lt AND lt + INTERVAL 24 HOURS")
+        // The left cutoff is the watermark less a day, the margin and 1 ms.
+        val leftTime = 1000000L
+        val evicted = leftTime + day + margin + 1
+        testStream(joined)(
+          AddData(leftInput, (1, leftTime)),
+          CheckNewAnswer(),
+          moveWatermark(leftInput, rightInput, evicted - 1),
+          CheckNewAnswer(),
+          moveWatermark(leftInput, rightInput, evicted),
+          // This batch runs at a watermark 1 ms before the one that evicts the left row.
+          CheckNewAnswer(),
+          AddData(rightInput, (9, evicted + 1)),
+          CheckNewAnswer(Row(1, leftTime, null, null)))
       }
+    }
   }
 
   /** Inputs of (key, time in ms), each with a 0 second watermark on its time, lt or rt. */
@@ -216,44 +167,10 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
     (left, right)
   }
 
-  private val sameSignBound = "lk = rk AND unix_seconds(lt) + unix_seconds(rt) > 100"
-
-  testWithStateFormats("an inner join bounded by unix_seconds of both times keeps its matches") {
-    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      val leftInput = MemoryStream[(Int, Long)]
-      val rightInput = MemoryStream[(Int, Long)]
-      val (left, right) = watermarkedInputs(leftInput, rightInput)
-      val joined = left.join(right, expr(sameSignBound))
-        .select($"lk", unix_millis($"lt"), unix_millis($"rt"))
-      testStream(joined)(
-        MultiAddData((leftInput, Seq((1, 35000L), (8, 60000L))), (rightInput, Seq((9, 60000L)))),
-        CheckNewAnswer(),
-        // At a watermark of 60 s, a later right row can be far above it, so it can match a left
-        // row of any time.
-        AddData(rightInput, (7, 61000L)),
-        CheckNewAnswer(),
-        AddData(rightInput, (1, 70000L)),
-        CheckNewAnswer(Row(1, 35000L, 70000L)))
-    }
-  }
-
-  testWithStateFormats("a left outer join bounded only by unix_seconds of both times fails") {
-    val (left, right) = watermarkedInputs(MemoryStream[(Int, Long)], MemoryStream[(Int, Long)])
-    val joined = left.join(right, expr(sameSignBound), "left_outer")
-    try {
-      val e = intercept[AnalysisException] {
-        joined.writeStream.format("memory").queryName("sameSignOuterJoin").start()
-      }
-      assert(e.getMessage.contains("is not supported without a watermark in the join keys"))
-    } finally {
-      spark.streams.active.foreach(_.stop())
-    }
-  }
-
   Seq(true, false).foreach { oldCheckpoint =>
     val rules = if (oldCheckpoint) "the earlier" else "the conservative"
     testWithStateFormats(s"the join hands $rules cutoff on to the operator after it") {
-      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
         withTempDir { checkpointDir =>
           val checkpoint = checkpointDir.getCanonicalPath
           val leftInput = MemoryStream[(Int, Long)]
@@ -276,7 +193,7 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
           // The left cutoff is below the right one and the input watermark, so it is the output
           // watermark of the join.
           val watermark = leftTime + 3 * day
-          val outputWatermark = watermark - day - (if (oldCheckpoint) 0L else margin) - 1
+          val outputWatermark = watermark - day - (if (oldCheckpoint) 0L else hour) - 1
           testStream(counts)(
             StartStream(
               additionalConfs = Map(legacyConf -> (!oldCheckpoint).toString),
@@ -324,7 +241,7 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
       "a new checkpoint keeps the conservative cutoff after a restart"
     }
     testWithStateFormats(name) {
-      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
         withTempDir { checkpointDir =>
           val checkpoint = checkpointDir.getCanonicalPath
           val leftInput = MemoryStream[(Int, Long)]

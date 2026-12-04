@@ -710,9 +710,9 @@ object UnsupportedOperationChecker extends Logging {
 
     // Check if the nullable side has a watermark, and there's a range condition which
     // implies a state value watermark on the first side.
-    // Only whether a cutoff exists matters here. The rules for new checkpoints give one for every
-    // condition the earlier rules give one for, and also through unix_seconds, unix_millis and
-    // unix_micros. This check runs before the confs of a checkpoint are restored.
+    // Only whether a cutoff exists matters here. Both cutoff rules give one for the same
+    // conditions, since the rules for new checkpoints only lower it, so this check does not depend
+    // on the rules that a checkpoint pins, which are restored after it runs.
     def hasCutoff(stateSide: LogicalPlan, otherSide: LogicalPlan): Boolean =
       StreamingJoinHelper.getStateValueWatermark(stateSide.outputSet, otherSide.outputSet,
         join.condition, Some(1000000), inexactTermsAsExact = false).isDefined

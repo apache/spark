@@ -378,7 +378,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             isExactShiftOf(c.left, left) && isExactShiftOf(c.right, right)
         case _ => false
       }.flatMap { conjunct =>
-        // These conjuncts have no term that the solver counts inexactly.
+        // These conjuncts shift a column only by literal intervals without months, add whole
+        // days only in a zone with a fixed offset, where a day is 24 hours, and cast only from
+        // TIMESTAMP to TIMESTAMP, so the earlier counting is exact for them.
         StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(right)),
           AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true)
       }.maxOption
