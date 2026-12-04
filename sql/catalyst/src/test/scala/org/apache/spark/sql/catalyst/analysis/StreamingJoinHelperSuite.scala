@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import java.time.Duration
+
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
@@ -178,6 +180,31 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       rightTime.cast(LongType) <= leftTime.cast(LongType) + 120L) === None)
   }
 
+  test("state watermark extraction ignores columns outside both attribute sets") {
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val leftOffset = AttributeReference("leftOffset", LongType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val rightDelay = AttributeReference("rightDelay", DayTimeIntervalType())()
+    val conditions = Seq(
+      leftTime > TimestampAddInterval(rightTime, rightDelay),
+      leftTime.cast(LongType) + leftOffset > rightTime.cast(LongType))
+    val logAppender = new LogAppender("state watermark extraction")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      conditions.foreach { condition =>
+        withClue(condition.sql) {
+          // Eviction solves one column of an input at a time, so the other columns of the input
+          // are in neither attribute set, and their values are unknown.
+          assert(StreamingJoinHelper.getStateValueWatermark(
+            AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
+            Some(condition), Some(10000L), inexactTermsAsExact = false) === None)
+        }
+      }
+    }
+    assert(!logAppender.loggingEvents.exists(
+      _.getMessage.getFormattedMessage.contains("Error trying to extract state constraint")))
+  }
+
   test("state value watermark column prefers the event time and takes only TIMESTAMP columns") {
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = metadata)()
@@ -186,7 +213,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     def column(condition: Expression): Option[Attribute] =
       StreamingJoinHelper.getStateValueWatermarkColumn(Seq(expiry, leftTime, leftNtz),
-        AttributeSet(Seq(rightTime)), Some(condition), Some(10000L)).map(_._1)
+        AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact = false)
+        .map(_._1)
     // expiry comes first in input order, but state format 4 probes by the event time.
     assert(column(expiry > rightTime && leftTime > rightTime) === Some(leftTime))
     assert(column(expiry > rightTime) === Some(expiry))
@@ -198,7 +226,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       .foreach { case (inputAttributes, expected) =>
         assert(StreamingJoinHelper.getStateValueWatermarkColumn(inputAttributes,
           AttributeSet(Seq(rightTime)), Some(rightTime <= expiry && rightTime <= deadline),
-          Some(10000L)).map(_._1) === Some(expected))
+          Some(10000L), inexactTermsAsExact = false).map(_._1) === Some(expected))
       }
 
     // A column that the condition bounds only from above is skipped.
@@ -206,7 +234,78 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val validTo = AttributeReference("validTo", TimestampType)()
     assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, validFrom, validTo),
       AttributeSet(Seq(rightTime)), Some(rightTime >= validFrom && rightTime <= validTo),
-      Some(10000L)) === Some((validTo, 9999L)))
+      Some(10000L), inexactTermsAsExact = false) === Some((validTo, 9999L)))
+  }
+
+  test("state eviction follows the eviction rules") {
+    import JoinStateEviction._
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType, metadata = metadata)()
+    val expiry = AttributeReference("expiry", TimestampType)()
+    val leftDate = AttributeReference("leftDate", DateType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = Seq(leftTime, expiry, leftDate)
+    val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
+      inexactTermsAsExact = false)
+    val withoutFix = defaultRules.copy(evictByBoundedColumn = false)
+    def eviction(
+        condition: Expression,
+        rules: JoinEvictionRules,
+        input: Seq[Attribute] = left,
+        keyOrdinal: Option[Int] = None): JoinStateEviction =
+      StreamingJoinHelper.stateEviction(input, Seq(rightTime), keyOrdinal, Some(condition), rules)
+
+    val byExpiry = rightTime >= leftTime && rightTime <= expiry
+    assert(eviction(byExpiry, defaultRules) === ByValue(expiry, conditionBoundsColumn = true))
+    // Without the fix, and in the legacy mode, the cutoff from expiry applies to the event time.
+    assert(eviction(byExpiry, withoutFix) === ByValue(leftTime, conditionBoundsColumn = false))
+    assert(eviction(byExpiry, JoinEvictionRules.legacy) ===
+      ByValue(leftTime, conditionBoundsColumn = false))
+    // Only the legacy mode keeps the earlier rule for an event time that the condition bounds.
+    assert(eviction(leftTime > rightTime, withoutFix) ===
+      ByValue(leftTime, conditionBoundsColumn = true))
+    assert(eviction(leftTime > rightTime, JoinEvictionRules.legacy) ===
+      ByValue(leftTime, conditionBoundsColumn = false))
+    // A bound only through a DATE column cast to TIMESTAMP falls back to the whole input.
+    assert(eviction(Cast(leftDate, TimestampType, Some("UTC")) >= rightTime, defaultRules) ===
+      ByValue(leftTime, conditionBoundsColumn = false))
+    assert(eviction(leftTime < rightTime, defaultRules) === NotEvicted)
+    assert(eviction(byExpiry, defaultRules, input = Seq(expiry, leftDate)) === NotEvicted)
+    assert(eviction(byExpiry, defaultRules, keyOrdinal = Some(1)) === ByKey(1))
+
+    def cutoff(eviction: ByValue): Option[Long] = StreamingJoinHelper.stateValueCutoff(
+      eviction, left, Seq(rightTime),
+      Some(byExpiry && leftTime > TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(-5)))),
+      Some(10000L), defaultRules)
+    // The bounded column is solved on its own, and the whole input takes the lowest cutoff.
+    assert(cutoff(ByValue(expiry, conditionBoundsColumn = true)) === Some(9999L))
+    assert(cutoff(ByValue(leftTime, conditionBoundsColumn = true)) === Some(5000L))
+    assert(cutoff(ByValue(leftTime, conditionBoundsColumn = false)) === Some(5000L))
+  }
+
+  test("eviction rules from the confs") {
+    val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
+      inexactTermsAsExact = false)
+    val earlier = fixed.copy(evictByBoundedColumn = false)
+    val legacyMode = fixed.copy(legacyMode = true, evictByBoundedColumn = false)
+    // A restored checkpoint keeps the earlier eviction, unless the join may switch to the new one.
+    Seq(
+      (true, false, false) -> fixed,
+      (true, true, false) -> earlier,
+      (true, true, true) -> fixed,
+      (false, false, true) -> legacyMode,
+      (false, true, true) -> legacyMode).foreach {
+      case ((allowMultiple, legacyEviction, fixRestoredCheckpoint), expected) =>
+        withSQLConf(
+            SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> allowMultiple.toString,
+            SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> legacyEviction.toString) {
+          assert(JoinEvictionRules.fromConf(SQLConf.get, fixRestoredCheckpoint) === expected)
+        }
+    }
+    // The cutoffs follow their own conf.
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") {
+      assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(inexactTermsAsExact = true))
+    }
   }
 
   test("extract watermark from time condition") {

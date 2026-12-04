@@ -245,6 +245,13 @@ object UnsupportedOperationChecker extends Logging {
               "join keys have a watermark, so join that input on its event time there"
           }.getOrElse("Add a watermark in the join keys or a range condition that bounds that " +
             "input by the other input's watermark")
+          case (side, input, other, None) if input.output.exists(hasEventTimeCol) &&
+              evictingColumn(input, other, condition).isDefined && counts(input) =>
+            val name = QueryCompilationErrors.toSQLId(
+              Seq(evictingColumn(input, other, condition).get.name))
+            side -> (s"Its state is evicted by $name, which the join condition bounds, not by " +
+              "its event time, so add a range condition that bounds the event time of that " +
+              "input by the other input's watermark, or a watermark in the join keys")
           case (side, input, _, _) if !input.output.exists(hasEventTimeCol) &&
               input.output.exists(a => nestsEventTime(a.dataType)) && counts(input) =>
             side -> ("Its event time is only inside a struct, array or map column, which state " +
@@ -268,6 +275,17 @@ object UnsupportedOperationChecker extends Logging {
     }
     column.exists(c => eventTimes.nonEmpty && eventTimes.forall(_.semanticEquals(c)))
   }
+
+  // The column other than its event time that StreamingJoinHelper.stateEviction evicts the input
+  // by, with the rules that the checkpoint restores, when the join keys have no watermark. A
+  // stateful operator follows the join, so a restored checkpoint keeps its eviction.
+  private def evictingColumn(
+      input: LogicalPlan, other: LogicalPlan, condition: Option[Expression]): Option[Attribute] =
+    StreamingJoinHelper.stateEviction(input.output, other.output, joinKeyOrdinalForWatermark = None,
+        condition, JoinEvictionRules.fromConf(SQLConf.get)) match {
+      case JoinStateEviction.ByValue(column, _) if !hasEventTimeCol(column) => Some(column)
+      case _ => None
+    }
 
   private def nestsEventTime(dataType: DataType): Boolean = dataType match {
     case s: StructType => s.fields.exists { f =>

@@ -4784,23 +4784,6 @@ object SQLConf {
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
       .createWithDefault(2)
 
-  val STREAMING_JOIN_STATE_V4_INDEX_VERSION =
-    buildConf("spark.sql.streaming.join.stateFormatV4.indexVersion")
-      .internal()
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .doc("How state format version 4 of stream-stream joins orders the state of an input that " +
-        "it evicts by a range condition. 0: by the event time of the input, as in 4.4 and " +
-        "earlier and with spark.sql.streaming.statefulOperator.allowMultiple set to false. 1: by " +
-        "the column that the default mode evicts the input by, which is the event time for an " +
-        "input bounded only through a column cast to TIMESTAMP. A streaming query keeps the " +
-        "version recorded in its checkpoint, and one restarted from a checkpoint without it uses " +
-        "0. With 0, the default mode fails to run a join that evicts such an input by a " +
-        "TIMESTAMP column other than its event time.")
-      .version("4.5.0")
-      .intConf
-      .checkValue(v => v == 0 || v == 1, "Valid versions are 0 and 1")
-      .createWithDefault(1)
-
   val STREAMING_SESSION_WINDOW_MERGE_SESSIONS_IN_LOCAL_PARTITION =
     buildConf("spark.sql.streaming.sessionWindow.merge.sessions.in.local.partition")
       .doc("When true, streaming session window sorts and merge sessions in local partition " +
@@ -4867,6 +4850,21 @@ object SQLConf {
         "records the session value, false by default, and pins it across restarts. A checkpoint " +
         "written before this conf existed restores true, so that a query restarted from it " +
         "keeps running.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME =
+    buildConf("spark.sql.streaming.join.legacy.evictByEventTime")
+      .internal()
+      .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
+        "by its event time, with the cutoff of another TIMESTAMP column that the join condition " +
+        "bounds, as Spark 4.4 and earlier do. This can emit outer join rows too early and lose " +
+        "matches. A new checkpoint records false. A checkpoint written before this conf existed " +
+        "restores true, so that a query restarted from it keeps the state it can read. With " +
+        "state format versions 1 to 3, such a query uses the new eviction anyway when no " +
+        "stateful operator follows the join.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

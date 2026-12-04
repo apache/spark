@@ -1223,6 +1223,26 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  // The condition bounds only expiry of the left input, so eviction picks it and the state keeps
+  // left rows of any event time. A checkpoint that restores the earlier eviction by the event time
+  // keeps that cutoff on it, and so does a condition that bounds the event time too.
+  test("join output watermark: an input evicted by another column") {
+    val expiry = AttributeReference("ex", TimestampType)()
+    def plan(condition: Expression): LogicalPlan = Aggregate(Seq(leftTime), Seq(leftTime),
+      joinOf(Seq(leftKey, leftTime, expiry), Seq(rightKey, rightTime), condition))
+    val byExpiry = leftKey === rightKey && rightTime >= leftTime && rightTime <= expiry
+    val e = intercept[AnalysisException](
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan(byExpiry)))
+    assert(e.getMessage.contains(
+      "the state of the left input of a stream-stream join has no cutoff"))
+    assert(e.getMessage.contains("Its state is evicted by `ex`, which the join condition bounds"))
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true") {
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan(byExpiry))
+    }
+    UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+      plan(byExpiry && leftTime >= rightTime))
+  }
+
   // Only the right input has no cutoff. A union maps the traced columns by position into each of
   // its inputs that holds the join, and a later join traces each of its inputs.
   private val oneSidedJoin = joinOf(Seq(leftKey, leftTime), Seq(rightKey, rightTime),
