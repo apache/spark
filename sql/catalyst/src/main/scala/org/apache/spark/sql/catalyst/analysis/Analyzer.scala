@@ -3526,6 +3526,65 @@ class Analyzer(
       }
     }
 
+    /**
+     * Pushes down the lateral column aliases that the generator of `generate` reads, such as `a`
+     * in `SELECT array(1, 2) AS a, explode(a) AS x`. [[ResolveLateralColumnAliasReference]] only
+     * resolves a [[LateralColumnAliasReference]] in a [[Project]] or an [[Aggregate]], never in a
+     * [[Generate]], so this function evaluates the referenced aliases of `projectList`, and
+     * transitively the aliases they reference, in a new [[Project]] between `generate` and its
+     * child. The generator and the rest of `projectList` then read the alias attributes:
+     * {{{
+     *   Project [a, x]
+     *   +- Generate explode(a), [x]
+     *      +- Project [<child output>, array(1, 2) AS a]
+     *         +- <child>
+     * }}}
+     * Each alias is thus evaluated once per input row, and the generator and the SELECT list see
+     * the same value. A pushed-down alias that references another pushed-down alias is resolved by
+     * [[ResolveLateralColumnAliasReference]] in the new [[Project]].
+     *
+     * @param projectList the SELECT list, with the generator replaced by its output attributes.
+     * @return the rewritten plan, or None if the generator references a lateral column alias that
+     *         is not an alias of `projectList`.
+     */
+    private def pushDownLateralAliases(
+        projectList: Seq[NamedExpression],
+        generate: Generate): Option[LogicalPlan] = {
+      val aliases = projectList.collect { case a: Alias => a.exprId -> a }.toMap
+      val pushedDownIds = mutable.HashSet.empty[ExprId]
+      // Adds the aliases referenced by `e`, and recursively the aliases they reference, to
+      // `pushedDownIds`. Returns false if `e` references an alias that is not in `projectList`.
+      def collectReferencedAliases(e: Expression): Boolean = e.collect {
+        case lcaRef: LateralColumnAliasReference => lcaRef.a
+      }.forall {
+        case a: AttributeReference if aliases.contains(a.exprId) =>
+          !pushedDownIds.add(a.exprId) || collectReferencedAliases(aliases(a.exprId).child)
+        case _ => false
+      }
+
+      if (!collectReferencedAliases(generate.generator)) {
+        None
+      } else {
+        def readPushedDownAliases(e: Expression): Expression =
+          e.transformWithPruning(_.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
+            case LateralColumnAliasReference(ne, _, a: AttributeReference)
+                if pushedDownIds.contains(a.exprId) => ne
+          }
+        val pushedDownAliases = projectList.collect {
+          case a: Alias if pushedDownIds.contains(a.exprId) => a
+        }
+        val newProjectList = projectList.map {
+          case a: Alias if pushedDownIds.contains(a.exprId) => a.toAttribute
+          case e => readPushedDownAliases(e).asInstanceOf[NamedExpression]
+        }
+        val newGenerate = generate.copy(
+          generator = trimAliases(readPushedDownAliases(generate.generator))
+            .asInstanceOf[Generator],
+          child = Project(generate.child.output ++ pushedDownAliases, generate.child))
+        Some(Project(newProjectList, newGenerate))
+      }
+    }
+
     def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
       _.containsPattern(GENERATOR), ruleId) {
       case p @ Project(Seq(UnresolvedStarWithColumns(_, _, _)), _) =>
@@ -3618,10 +3677,12 @@ class Analyzer(
             }
           }
 
-        if (resolvedGenerator.isDefined) {
-          Project(newProjectList, resolvedGenerator.get)
-        } else {
-          p
+        resolvedGenerator match {
+          // The generator reads lateral column aliases, which must be evaluated below it.
+          case Some(g) if g.generator.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE) =>
+            pushDownLateralAliases(newProjectList, g).getOrElse(Project(newProjectList, g))
+          case Some(g) => Project(newProjectList, g)
+          case None => p
         }
 
       case g @ Generate(GeneratorOuter(generator), _, _, _, _, _) =>

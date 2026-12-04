@@ -1385,6 +1385,63 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     )
   }
 
+  testOnAndOff("Lateral column alias as generator input without aggregation") {
+    withTempView("events") {
+      sql(
+        """
+          |CREATE TEMPORARY VIEW events AS SELECT * FROM VALUES
+          |  (1, 'A,B', '{"items":[{"k":"A"},{"k":"B"}]}'),
+          |  (2, 'C', '{"items":[{"k":"C"}]}')
+          |  AS t(event_id, tags, payload)
+          |""".stripMargin)
+
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT event_id, lower(tags) AS tag_text, explode(split(tag_text, ',')) AS tag " +
+          "FROM events",
+        Row(1, "a,b", "a") :: Row(1, "a,b", "b") :: Row(2, "c", "c") :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT event_id, split(tags, ',') AS tag_list, explode(tag_list) AS tag FROM events",
+        Row(1, Seq("A", "B"), "A") :: Row(1, Seq("A", "B"), "B") ::
+          Row(2, Seq("C"), "C") :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT split(tags, ',') AS tag_list, posexplode(tag_list) AS (pos, tag) FROM events",
+        Row(Seq("A", "B"), 0, "A") :: Row(Seq("A", "B"), 1, "B") ::
+          Row(Seq("C"), 0, "C") :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT event_id, CASE WHEN event_id = 1 THEN split(tags, ',') END AS tag_list, " +
+          "explode_outer(tag_list) AS tag FROM events",
+        Row(1, Seq("A", "B"), "A") :: Row(1, Seq("A", "B"), "B") :: Row(2, null, null) :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT event_id, from_json(payload, 'items ARRAY<STRUCT<k: STRING>>') AS j, " +
+          "inline(j.items) FROM events",
+        Row(1, Row(Seq(Row("A"), Row("B"))), "A") ::
+          Row(1, Row(Seq(Row("A"), Row("B"))), "B") ::
+          Row(2, Row(Seq(Row("C"))), "C") :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "WITH cte AS (SELECT event_id, split(tags, ',') AS tag_list, explode(tag_list) AS tag " +
+          "FROM events) SELECT event_id, tag FROM cte",
+        Row(1, "A") :: Row(1, "B") :: Row(2, "C") :: Nil)
+      // A chained alias is evaluated below the generator together with the alias it reads, and
+      // an alias also referenced after the generator reads the same pushed-down value.
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT event_id AS a, a * 10 AS b, explode(array(a, b)) AS v, b + 1 AS c FROM events",
+        Row(1, 10, 1, 11) :: Row(1, 10, 10, 11) :: Row(2, 20, 2, 21) :: Row(2, 20, 20, 21) :: Nil)
+      // Two generators, both or only the second one reading a lateral alias.
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT split(tags, ',') AS l, explode(l) AS x, explode(array(size(l))) AS y FROM events",
+        Row(Seq("A", "B"), "A", 2) :: Row(Seq("A", "B"), "B", 2) :: Row(Seq("C"), "C", 1) :: Nil)
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT split(tags, ',') AS l, explode(array(0)) AS z, explode(l) AS x FROM events",
+        Row(Seq("A", "B"), 0, "A") :: Row(Seq("A", "B"), 0, "B") :: Row(Seq("C"), 0, "C") :: Nil)
+      // A nondeterministic alias is evaluated once per input row, so the generator input and the
+      // SELECT-list column see the same value.
+      checkAnswerWhenOnAndExceptionWhenOff(
+        "SELECT count(*), count_if(r = v) FROM " +
+          "(SELECT rand() AS r, explode(array(r, r)) AS v FROM range(10))",
+        Row(20, 20) :: Nil)
+    }
+  }
+
   test("Order in inner project lists should respect original project list order") {
     val plan = sql("SELECT 0 AS a, 1 AS b, b AS c, a AS d").queryExecution.analyzed
     plan match {
