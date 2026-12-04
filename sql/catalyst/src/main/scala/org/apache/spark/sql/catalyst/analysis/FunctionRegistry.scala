@@ -973,7 +973,12 @@ object FunctionRegistry {
   }
 
   registerInternalExpression[Product]("product")
-  registerInternalExpression[BloomFilterAggregate]("bloom_filter_agg")
+  // `DataFrameStatFunctions.bloomFilter` gets the bloom filter of the size it asks for. The max
+  // numbers of items and bits of runtime bloom filters do not cap it.
+  private val (bloomFilterInfo, bloomFilterBuilder) =
+    FunctionRegistryBase.build[BloomFilterAggregate]("bloom_filter_agg", None)
+  internal.internalRegisterFunction(FunctionIdentifier("bloom_filter_agg"), bloomFilterInfo,
+    bloomFilterBuilder.andThen(_.copy(capped = false)))
   registerInternalExpression[CollectTopK]("collect_top_k")
   registerInternalExpression[TimestampAdd]("timestampadd")
   registerInternalExpression[TimestampDiff]("timestampdiff")
