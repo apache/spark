@@ -626,7 +626,7 @@ object PositionResult {
  *     whether the row path ended in `[*]`, and the trie of the column paths, resolves the columns
  *     of every row that the [[org.apache.spark.sql.catalyst.expressions.JsonTable]] generator
  *     produces. `$.items[*]` (containerPath `$.items`, `explodeRoot` = true) explodes an array into
- *     rows; `$` or `$.x` (`explodeRoot` = false) yields exactly one row. [[streamRows]] does the
+ *     rows; `$` or `$.x` (`explodeRoot` = false) yields at most one row. [[streamRows]] does the
  *     same but resolves the rows one at a time as they are pulled.
  *   - [[lookup]] -- `JSON_VALUE` single-scalar extraction, over a wildcard-free path
  *     (`explodeRoot` = false).
