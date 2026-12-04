@@ -263,7 +263,7 @@ class JDBCRDD(
   override def getPartitions: Array[Partition] = partitions
 
   override def getExternalEngineQuery: String = {
-    generateJdbcQuery(partition = None)
+    JdbcUtils.withTimestampPushdown(options)(generateJdbcQuery(partition = None))
   }
 
   /**
@@ -337,7 +337,7 @@ class JDBCRDD(
       case None =>
     }
 
-    val sqlText = generateJdbcQuery(Some(part))
+    val sqlText = JdbcUtils.withTimestampPushdown(options)(generateJdbcQuery(Some(part)))
     logInfo(log"Generated JDBC query to fetch data: ${MDC(SQL_TEXT, sqlText)}")
     stmt = conn.prepareStatement(sqlText,
         ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)
