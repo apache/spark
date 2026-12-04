@@ -19,12 +19,14 @@ package org.apache.spark.sql.streaming
 
 import java.time.Duration
 
+import org.apache.spark.sql.catalyst.analysis.JoinEvictionRules
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateValueWatermarkPredicate}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinConditionSplitPredicates, JoinStateKeyWatermarkPredicate, JoinStateOrder, JoinStateValueWatermarkPredicate}
+import org.apache.spark.sql.execution.streaming.state.StreamingJoinOperatorProperties
 import org.apache.spark.sql.types._
 
 class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
@@ -41,6 +43,11 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   val left = new LocalTableScanExec(Seq(leftAttributeA, leftAttributeB), Seq(), None)
   val right = new LocalTableScanExec(Seq(rightAttributeC, rightAttributeD), Seq(), None)
 
+  private val defaultRules =
+    JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true, inexactTermsAsExact = false)
+  private def rules(legacyMode: Boolean): JoinEvictionRules =
+    if (legacyMode) JoinEvictionRules.legacy else defaultRules
+
   test("value predicate tests the column that the condition bounds, except in the legacy mode") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
@@ -51,7 +58,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     Seq(false -> expiry, true -> leftTime).foreach { case (legacyMode, column) =>
       val predicates = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(100000L), None,
-        useFirstEventTimeColumn = legacyMode)
+        rules(legacyMode))
       assert(predicates.left.get.expr.references === AttributeSet(column))
     }
   }
@@ -66,18 +73,10 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       rightTime <= expiry
     val predicates = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
       Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(200000L),
-      Some(100000L), useFirstEventTimeColumn = false)
+      Some(100000L), defaultRules)
     val predicate = predicates.left.get.asInstanceOf[JoinStateValueWatermarkPredicate]
     assert(predicate.expr.references === AttributeSet(leftTime))
     assert(predicate.prevStateWatermark === Some(99999L))
-
-    // In a later batch of a run, the previous batch evicted leftTime up to its own cutoff, which
-    // the scan start caps at the late watermark.
-    val later = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
-      Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(200000L),
-      Some(100000L), useFirstEventTimeColumn = false, isFirstBatch = false)
-    assert(later.left.get.asInstanceOf[JoinStateValueWatermarkPredicate].prevStateWatermark ===
-      Some(100000L))
   }
 
   test("value predicate bounds its column only when the default mode picks the column") {
@@ -86,23 +85,19 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     val expiry = AttributeReference("expiry", TimestampType)()
     val leftDate = AttributeReference("leftDate", DateType)()
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermark)()
-    def predicate(condition: Expression, legacyMode: Boolean, isFirstBatch: Boolean = true)
-        : JoinStateValueWatermarkPredicate =
+    def predicate(condition: Expression, legacyMode: Boolean): JoinStateValueWatermarkPredicate =
       StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(leftTime, expiry, leftDate), Seq(rightTime), Nil, Nil, Some(condition),
-        Some(200000L), Some(100000L), legacyMode, isFirstBatch)
+        Some(200000L), Some(100000L), rules(legacyMode))
         .left.get.asInstanceOf[JoinStateValueWatermarkPredicate]
     assert(predicate(rightTime <= expiry, legacyMode = false).conditionBoundsColumn)
     assert(!predicate(rightTime <= expiry, legacyMode = true).conditionBoundsColumn)
     // The condition bounds only leftDate, so the input falls back to its event time and keeps the
-    // scan start solved over the whole input in every batch.
-    val castBounded = Cast(leftDate, TimestampType, Some("UTC")) >= rightTime
-    Seq(true, false).foreach { isFirstBatch =>
-      val p = predicate(castBounded, legacyMode = false, isFirstBatch)
-      assert(p.expr.references === AttributeSet(leftTime))
-      assert(!p.conditionBoundsColumn)
-      assert(p.prevStateWatermark === Some(99999L))
-    }
+    // scan start solved over the whole input.
+    val p = predicate(Cast(leftDate, TimestampType, Some("UTC")) >= rightTime, legacyMode = false)
+    assert(p.expr.references === AttributeSet(leftTime))
+    assert(!p.conditionBoundsColumn)
+    assert(p.prevStateWatermark === Some(99999L))
   }
 
   test("a checkpoint without the join output watermark check keeps only a pick of the event " +
@@ -114,7 +109,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     def predicate(condition: Expression): JoinStateValueWatermarkPredicate =
       StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(200000L), None,
-        useFirstEventTimeColumn = false, checkJoinOutputWatermark = false)
+        defaultRules.copy(evictByBoundedColumn = false))
         .left.get.asInstanceOf[JoinStateValueWatermarkPredicate]
     // The event time keeps its own cutoff, above the one from expiry.
     val bothBounded = predicate(
@@ -128,6 +123,30 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     assert(expiryBounded.expr.references === AttributeSet(leftTime))
     assert(expiryBounded.stateWatermark === 199999L)
     assert(!expiryBounded.conditionBoundsColumn)
+  }
+
+  test("operator properties record the state order of each input") {
+    import JoinStateOrder._
+    val orders = Seq(ByKey(0)("window"), ByEventTime(1)("leftTime"), ByColumn(2)("expiry"),
+      Unordered)
+    for (left <- orders; right <- orders) {
+      val properties = StreamingJoinOperatorProperties(true, Some(left), Some(right))
+      assert(StreamingJoinOperatorProperties.fromJson(properties.json) === properties)
+    }
+    // `==`: the expression DSL gives strings another `===`.
+    assert(StreamingJoinOperatorProperties(true, Some(ByColumn(2)("expiry"))).json ==
+      """{"useVirtualColumnFamilies":true,""" +
+        """"leftStateOrder":{"by":"column","ordinal":2,"name":"expiry"}}""")
+    // Earlier versions record no order, and only the ordinals tell two orders apart.
+    assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
+      StreamingJoinOperatorProperties(true))
+    assert(ByColumn(2)("expiry") === ByColumn(2)("deadline"))
+    assert(ByColumn(2)("expiry") !== ByEventTime(2)("expiry"))
+    // An order of a later version never equals one of this version.
+    val later = StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true,""" +
+      """"leftStateOrder":{"by":"cast","ordinal":2,"fromType":"date"}}""")
+    assert(later.leftStateOrder.get.isInstanceOf[Unrecognized])
+    assert(!orders.contains(later.leftStateOrder.get))
   }
 
   test("empty") {

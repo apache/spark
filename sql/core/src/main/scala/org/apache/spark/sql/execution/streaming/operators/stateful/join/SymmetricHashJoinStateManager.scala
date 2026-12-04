@@ -290,8 +290,9 @@ class SymmetricHashJoinStateManagerV4(
       case window: StructType => Some(WatermarkSupport.windowEndField(window))
       case _ => None
     }
+  // The column that orders the state, which is a window struct only when it is the event time.
   private val eventTimeColWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
-    eventTimeColIdxOpt.flatMap(idx => windowEnd(inputValueAttributes(idx).dataType))
+    timestampColIdxOpt.flatMap(idx => windowEnd(inputValueAttributes(idx).dataType))
   private val joinKeyWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
     joinKeyOrdinalForWatermark.flatMap(idx => windowEnd(keyAttributes(idx).dataType))
 

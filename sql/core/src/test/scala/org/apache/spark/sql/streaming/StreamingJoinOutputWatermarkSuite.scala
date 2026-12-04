@@ -269,6 +269,83 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
+  // The join evicts the left input by expiry, so its state keeps rows of any leftTime.
+  private def countJoinedByExpiry(joinType: String = "inner")
+      : (MemoryStream[(Int, Long)], MemoryStream[(Int, Long)], DataFrame) = {
+    val (leftInput, left) = input("left")
+    val (rightInput, right) = input("right")
+    val result = left.withColumn("expiry", expr("leftTime + INTERVAL 10 MINUTES"))
+      .join(right, expr("leftKey = rightKey AND rightTime BETWEEN leftTime AND expiry"), joinType)
+      .groupBy(window($"leftTime", "10 seconds")).count()
+      .select($"window.start".cast("long"), $"count")
+    (leftInput, rightInput, result)
+  }
+
+  test("reject a join evicted by another column before a window aggregation") {
+    withJoinConf {
+      val (leftInput, _, result) = countJoinedByExpiry()
+      testStream(result)(AddData(leftInput, (1, 5L)), expectRejected("left"))
+    }
+  }
+
+  // The left input is bounded only through a DATE column cast to TIMESTAMP, so the join keeps
+  // evicting it by its event time.
+  test("accept a join bounded through a cast column before a window aggregation") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (rightInput, right) = input("right")
+      val result = left.withColumn("leftDate", expr("date_add(to_date(leftTime), 1)"))
+        .join(right, expr("leftKey = rightKey AND " +
+          "rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)"))
+        .groupBy(window($"leftTime", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count")
+      testStream(result)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer(),
+        MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
+        AddData(rightInput, (2, 41L)), CheckNewAnswer((0L, 1L)))
+    }
+  }
+
+  // An earlier version evicted the left input by leftTime and emitted its outer row at the
+  // watermark 390 s, which the aggregation counted. A restarted query keeps that eviction, because
+  // an aggregation follows the join, so the check does not flag the left input.
+  test("a join evicted by another column keeps the earlier eviction from an older checkpoint") {
+    withJoinConf {
+      withSQLConf(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION.key -> "2") {
+        withTempDir { checkpoint =>
+          val (leftInput, rightInput, result) = countJoinedByExpiry("left_outer")
+          val start = StartStream(checkpointLocation = checkpoint.getCanonicalPath)
+          withSQLConf(SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false") {
+            testStream(result)(start,
+              MultiAddData(leftInput, (1, 100L))(rightInput, (9, 100L)), CheckNewAnswer(),
+              StopStream)
+          }
+          removeLegacyConf(checkpoint)
+          removeLegacyConf(checkpoint, SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key)
+          val logAppender = new LogAppender("join output watermark")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(result)(start,
+              MultiAddData(leftInput, (8, 400L))(rightInput, (9, 400L)), CheckNewAnswer(),
+              AddData(rightInput, (9, 400L)), CheckNewAnswer((100L, 1L)),
+              AddData(rightInput, (1, 460L)), CheckNewAnswer())
+          }
+          assert(!logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+            "the state of the left input of a stream-stream join has no cutoff")))
+        }
+      }
+    }
+  }
+
+  test("a join evicted by another column before a window aggregation runs in the legacy mode") {
+    withJoinConf {
+      withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
+        val (leftInput, rightInput, result) = countJoinedByExpiry()
+        testStream(result)(
+          MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer())
+      }
+    }
+  }
+
   test("a key-only join before a window aggregation runs with unsupported operation checks off") {
     withJoinConf {
       withSQLConf(SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false") {
@@ -311,8 +388,9 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   }
 
   // Removes the conf from the latest offset log entry, as versions without it wrote it.
-  private def removeLegacyConf(checkpoint: File): Unit = {
-    val key = SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key
+  private def removeLegacyConf(
+      checkpoint: File,
+      key: String = SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key): Unit = {
     val offsetsPath = new File(checkpoint, "offsets").getCanonicalPath
     val log = new OffsetSeqLog(spark, offsetsPath)
     val (batchId, offsets) = log.getLatest().get

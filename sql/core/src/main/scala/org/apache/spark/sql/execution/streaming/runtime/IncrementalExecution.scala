@@ -731,8 +731,22 @@ class IncrementalExecution(
       }
     }
 
+    // Tells each stream-stream join whether a stateful operator follows it. Such an operator can
+    // depend on the join's output watermark, so that join keeps the eviction its checkpoint
+    // restores; see StreamingSymmetricHashJoinExec.hasStatefulOperatorAfter.
+    private def markJoinsFollowedByStatefulOperator(
+        plan: SparkPlan, followed: Boolean = false): SparkPlan = {
+      val withChildren = plan.withNewChildren(plan.children.map(
+        markJoinsFollowedByStatefulOperator(_, followed || plan.isInstanceOf[StatefulOperator])))
+      withChildren match {
+        case j: StreamingSymmetricHashJoinExec if j.hasStatefulOperatorAfter != followed =>
+          j.copy(hasStatefulOperatorAfter = followed)
+        case p => p
+      }
+    }
+
     override def apply(plan: SparkPlan): SparkPlan = {
-      val planWithStateOpId = plan transform composedRule
+      val planWithStateOpId = markJoinsFollowedByStatefulOperator(plan) transform composedRule
       // Need to check before write to metadata because we need to detect add operator
       // Only check when streaming is restarting and is first batch
       if (isFirstBatch && currentBatchId != 0) {

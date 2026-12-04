@@ -156,6 +156,28 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   input on its event time, or the end of its window, at that key position instead. Queries
   restarted from checkpoints written before Spark 4.5 only log a warning.
 
+- Since Spark 4.5, a stream-stream join evicts the state of an input with its own watermark by
+  the TIMESTAMP column of that input that the join condition bounds, for example by `expiry` in
+  `rightTime BETWEEN leftTime AND expiry`. Earlier versions evicted by the event time with the
+  cutoff of that column, and could emit outer join rows too early and lose matches.
+  - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
+    at its first micro-batch when it follows such a join and its event time can come from that
+    input, as described above for an input whose state is never evicted. Bound the event time of
+    that input by the other input's watermark too.
+  - NULL eviction columns: in such a join, and in a time-interval join such as
+    `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
+    is NULL can never match. An outer join now emits it when it arrives, and no join keeps it in
+    state. With state format versions 1 to 3, such rows that a checkpoint of an earlier version
+    holds are evicted, and emitted by an outer join, after the upgrade.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version uses the new
+    eviction with state format versions 1 to 3 when no stateful operator follows the join.
+    Otherwise it keeps evicting such an input by its event time, with the earlier handling of NULL
+    values; start it from a new checkpoint to use the new eviction.
+  - State format version 4 orders the state of each input by the column that evicts it, and
+    records that order in the checkpoint. A restart that would order it differently, for example
+    after a change of the join condition, fails with
+    `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE`; start the query from a new checkpoint.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join

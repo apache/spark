@@ -23,14 +23,16 @@ import java.nio.file.Files
 
 import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
+import org.json4s.{DefaultFormats, Formats, JString}
+import org.json4s.jackson.JsonMethods.{compact, parse, render}
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
-import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.JoinStateValueWatermarkPredicate
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinHelper.{JoinStateOrder, JoinStateValueWatermarkPredicate}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
+import org.apache.spark.sql.execution.streaming.state.{RocksDBStateStoreProvider, StreamingJoinOperatorProperties}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.tags.SlowSQLTest
@@ -61,27 +63,30 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
       .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
       .withWatermark("rightTime", "60 seconds")
     val condition = expr(s"leftKey = rightKey AND $range")
-    val joined = if (joinType == "right_outer") {
-      right.join(left, condition, joinType)
-    } else {
-      left.join(right, condition, joinType)
+    val joined = joinType match {
+      case "right_outer" => right.join(left, condition, joinType)
+      // Only the outer rows of the left input are checked: right key 9 never matches.
+      case "full_outer" =>
+        left.join(right, condition, joinType).where("coalesce(rightKey, 0) <> 9")
+      case _ => left.join(right, condition, joinType)
     }
     val result = joined.select($"leftKey", $"rightTime".cast("long").as("matchTime"),
       $"leftTime".cast("long"))
     (leftInput, rightInput, result)
   }
 
-  // State format 3 shares the eviction code of format 2.
+  // State format 3 shares the eviction code of format 2. The outer joins also check the inner
+  // matches. A full outer join needs a cutoff on both inputs, which only `between` gives.
   for {
     version <- Seq(2, 4)
-    joinType <- Seq("inner", "left_outer", "right_outer")
-    shape <- Seq("between", "conjunction", "upper", "interval")
+    (joinType, shape) <- Seq("left_outer", "right_outer").flatMap { joinType =>
+      Seq("between", "upper", "interval").map(joinType -> _)
+    } :+ ("full_outer" -> "between")
   } {
     test(s"range eviction uses the bounded column, V$version $joinType $shape") {
       withJoinConf(version) {
         val range = shape match {
           case "between" => "rightTime BETWEEN leftTime AND expiry"
-          case "conjunction" => "rightTime >= leftTime AND rightTime <= expiry"
           case "interval" => "rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES"
           case _ => "rightTime <= expiry"
         }
@@ -108,14 +113,14 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             AddData(leftInput, (8, 1000L, 1600L)), AddData(rightInput, (9, 1000L)))),
           CheckNewAnswer(),
           AddData(rightInput, (9, 1100L)),
-          CheckNewAnswer((if (joinType != "inner") Seq(Row(2, null, 100L)) else Nil): _*)
+          CheckNewAnswer(Row(2, null, 100L))
         )
       }
     }
   }
 
   for {
-    version <- Seq(2, 3, 4)
+    version <- Seq(2, 4)
     joinType <- Seq("left_outer", "right_outer")
   } {
     test(s"range eviction includes newly admitted expired values, V$version $joinType") {
@@ -337,16 +342,48 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  private val indexVersionKey = SQLConf.STREAMING_JOIN_STATE_V4_INDEX_VERSION.key
-
-  private def indexVersion(checkpoint: File): Option[String] = {
-    new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath).getLatest().get._2
-      .metadataOpt.get.conf.get(indexVersionKey)
+  // The files of the operator metadata of the join, which state format version 4 writes.
+  private def operatorMetadataFiles(checkpoint: File): Seq[File] = {
+    val dir = new File(checkpoint, "state/0/_metadata/v2")
+    Option(dir.listFiles()).toSeq.flatten
+      .filter(f => f.isFile && f.getName.forall(_.isDigit)).sortBy(_.getName.toLong)
   }
 
-  // Removes the V4 index version from the latest offset log entry, to test a checkpoint that
-  // records only the other confs of this version.
-  private def removeIndexVersion(checkpoint: File): Unit = removeConfs(checkpoint, indexVersionKey)
+  private def operatorProperties(file: File): StreamingJoinOperatorProperties = {
+    implicit val formats: Formats = DefaultFormats
+    val lines = new String(Files.readAllBytes(file.toPath), UTF_8).split("\n")
+    StreamingJoinOperatorProperties.fromJson(
+      (parse(lines(1)) \ "operatorPropertiesJson").extract[String])
+  }
+
+  // The order of the state of each input that the latest operator metadata records.
+  private def stateOrders(checkpoint: File): (Option[JoinStateOrder], Option[JoinStateOrder]) = {
+    val properties = operatorProperties(operatorMetadataFiles(checkpoint).last)
+    (properties.leftStateOrder, properties.rightStateOrder)
+  }
+
+  // Rewrites the recorded state orders in the operator metadata.
+  private def rewriteStateOrders(checkpoint: File)(
+      f: StreamingJoinOperatorProperties => StreamingJoinOperatorProperties): Unit = {
+    operatorMetadataFiles(checkpoint).foreach { file =>
+      val lines = new String(Files.readAllBytes(file.toPath), UTF_8).split("\n")
+      val updated = parse(lines(1)).transformField {
+        case ("operatorPropertiesJson", _) =>
+          ("operatorPropertiesJson", JString(f(operatorProperties(file)).json))
+      }
+      Files.write(file.toPath, s"${lines(0)}\n${compact(render(updated))}".getBytes(UTF_8))
+      new File(file.getParentFile, s".${file.getName}.crc").delete()
+    }
+  }
+
+  // Removes the recorded state orders from the operator metadata, as earlier versions wrote it.
+  private def removeStateOrders(checkpoint: File): Unit =
+    rewriteStateOrders(checkpoint)(_.copy(leftStateOrder = None, rightStateOrder = None))
+
+  private val legacyEvictionKey = SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key
+
+  private val byLeftTime = Some(JoinStateOrder.ByEventTime(1)("leftTime"))
+  private val byExpiry = Some(JoinStateOrder.ByColumn(2)("expiry"))
 
   // Removes confs from the latest offset log entry, as versions without them wrote it.
   private def removeConfs(checkpoint: File, keys: String*): Unit = {
@@ -378,7 +415,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  test("V4 restart from an older checkpoint keeps evicting by the event time") {
+  test("V4 restart from a checkpoint without the recorded state order keeps evicting by the " +
+      "event time") {
     withJoinConf(4) {
       withTempDir { checkpoint =>
         val (leftInput, rightInput, result) = joinWithExpiry(
@@ -389,8 +427,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             AddData(leftInput, (1, 100L, 700L), (2, 100L, 700L)), AddData(rightInput, (9, 100L)))),
           CheckNewAnswer(),
           StopStream)
-        assert(indexVersion(checkpoint) === Some("1"))
-        removeIndexVersion(checkpoint)
+        assert(stateOrders(checkpoint)._1 === byLeftTime)
+        removeStateOrders(checkpoint)
+        assert(stateOrders(checkpoint)._1 === None)
         testStream(result)(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           AddData(rightInput, (1, 160L)),
@@ -402,7 +441,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
           AddData(rightInput, (9, 1000L)),
           CheckNewAnswer(Row(2, null, 100L)),
           StopStream)
-        assert(indexVersion(checkpoint) === Some("0"))
+        // The restart records the order.
+        assert(stateOrders(checkpoint)._1 === byLeftTime)
       }
     }
   }
@@ -423,7 +463,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               CheckNewAnswer(),
               StopStream)
           }
-          assert(indexVersion(checkpoint) === Some(if (legacyFirst) "0" else "1"))
+          val (checkpointOrder, queryOrder) =
+            if (legacyFirst) (byLeftTime, byExpiry) else (byExpiry, byLeftTime)
+          assert(stateOrders(checkpoint)._1 === checkpointOrder)
           withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> legacyFirst.toString) {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
@@ -432,11 +474,13 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
                 checkError(
                   e.asInstanceOf[AnalysisException],
                   condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                  parameters = Map("side" -> "left", "column" -> "`expiry`"))
+                  parameters = Map("side" -> "left",
+                    "checkpointOrder" -> checkpointOrder.get.sql,
+                    "queryOrder" -> queryOrder.get.sql))
               })
           }
-          // The failed restart keeps the recorded version.
-          assert(indexVersion(checkpoint) === Some(if (legacyFirst) "0" else "1"))
+          // The failed restart keeps the recorded order.
+          assert(stateOrders(checkpoint)._1 === checkpointOrder)
         }
       }
     }
@@ -470,8 +514,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // Within a run, the V4 scan of the left input starts at the event time's own cutoff, which is
-  // above the cutoff from expiry.
+  // In every batch, the V4 scan of the left input starts at the cutoff solved over the whole input,
+  // which the cutoff from expiry lowers below the event time's own cutoff.
   test("V4 range eviction by the event time over several batches of a run") {
     withJoinConf(4) {
       val (leftInput, rightInput, result) = joinWithExpiry("leftTime >= " +
@@ -488,14 +532,13 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         StreamProgressLockedActions(Seq(
           AddData(leftInput, (2, 1200L, 5000L)), AddData(rightInput, (9, 1300L)))),
         CheckNewAnswer(),
-        // The late-events watermark is 940 s. This batch scans the left input from the cutoff on
-        // leftTime at it, not from the lower cutoff from expiry.
+        // The late-events watermark is 940 s, at which the cutoff from expiry is 840 s.
         Execute { q =>
           val join = q.lastExecution.executedPlan.collectFirst {
             case j: StreamingSymmetricHashJoinExec => j
           }.get
           assert(join.stateWatermarkPredicates.left.get
-            .asInstanceOf[JoinStateValueWatermarkPredicate].prevStateWatermark === Some(929999L))
+            .asInstanceOf[JoinStateValueWatermarkPredicate].prevStateWatermark === Some(839999L))
         },
         // The watermark is 1140 s, so the cutoff on leftTime is 1130 s.
         AddData(rightInput, (2, 1300L)),
@@ -517,7 +560,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             AddData(leftInput, (1, 100L, 700L), (2, 100L, 700L)), AddData(rightInput, (9, 100L)))),
           CheckNewAnswer(),
           StopStream)
-        assert(indexVersion(checkpoint) === Some("1"))
+        assert(stateOrders(checkpoint)._1 === byLeftTime)
         withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
           testStream(result)(
             StartStream(checkpointLocation = checkpoint.getCanonicalPath),
@@ -553,23 +596,24 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               checkError(
                 e.asInstanceOf[AnalysisException],
                 condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                parameters = Map("side" -> "right", "column" -> "`expiry`"))
+                parameters = Map("side" -> "right",
+                  "checkpointOrder" -> "the column `expiry`",
+                  "queryOrder" -> "the event time `leftTime`"))
             })
         }
       }
     }
   }
 
-  // Without the join output watermark check, the default mode keeps evicting by the event time and
-  // orders the state by it, as the legacy mode does.
+  // A checkpoint that restores the earlier eviction keeps evicting by the event time with state
+  // format version 4, and orders the state by it, as the legacy mode does.
   for (joinType <- Seq("left_outer", "right_outer")) {
-    test(s"V4 restart in the legacy mode of a checkpoint without the join output watermark " +
-        s"check, $joinType") {
+    test(s"V4 restart in the legacy mode of a checkpoint with the earlier eviction, $joinType") {
       withJoinConf(4) {
         withTempDir { checkpoint =>
           val (leftInput, rightInput, result) =
             joinWithExpiry("rightTime BETWEEN leftTime AND expiry", joinType)
-          withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_JOIN_OUTPUT_WATERMARK.key -> "false") {
+          withSQLConf(legacyEvictionKey -> "true") {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
               StreamProgressLockedActions(Seq(
@@ -578,7 +622,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               CheckNewAnswer(),
               StopStream)
           }
-          assert(indexVersion(checkpoint) === Some("1"))
+          val orders = stateOrders(checkpoint)
+          assert((if (joinType == "left_outer") orders._1 else orders._2) === byLeftTime)
           withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
             testStream(result)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
@@ -595,10 +640,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A checkpoint written before the join output watermark check keeps a pick of the event time,
-  // so a row with a NULL event time that the legacy mode stored is evicted after the upgrade.
+  // The condition bounds the event time, so a row with a NULL event time that the legacy mode
+  // stored is evicted after the upgrade.
   test("a stored row whose event time is NULL is evicted after a restart from a checkpoint " +
-      "without the join output watermark check") {
+      "of an earlier version") {
     withJoinConf(2) {
       withTempDir { checkpoint =>
         val (leftInput, rightInput, result) = joinWithExpiry(
@@ -614,7 +659,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             CheckNewAnswer(),
             StopStream)
         }
-        removeConfs(checkpoint, SQLConf.STATEFUL_OPERATOR_CHECK_JOIN_OUTPUT_WATERMARK.key)
+        removeConfs(checkpoint, legacyEvictionKey)
         testStream(result)(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           AddData(rightInput, (9, 400L)),
@@ -625,7 +670,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 
   // Only state format 4 orders the state by the column, and the check covers both inputs.
   for ((version, joinType) <- Seq((2, "left_outer"), (4, "right_outer"))) {
-    test(s"restart from a checkpoint without the index version, V$version $joinType") {
+    test(s"restart from a checkpoint without the recorded state order, V$version $joinType") {
       withJoinConf(version) {
         withTempDir { checkpoint =>
           val (leftInput, rightInput, result) =
@@ -636,7 +681,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               AddData(leftInput, (1, 100L, 700L)), AddData(rightInput, (9, 100L)))),
             CheckNewAnswer(),
             StopStream)
-          removeIndexVersion(checkpoint)
+          // Such a checkpoint orders the state as the earlier rules do, by the event time.
+          removeStateOrders(checkpoint)
           testStream(result)(
             StartStream(checkpointLocation = checkpoint.getCanonicalPath),
             AddData(rightInput, (1, 460L)),
@@ -645,7 +691,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
                 checkError(
                   e.asInstanceOf[AnalysisException],
                   condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-                  parameters = Map("side" -> "right", "column" -> "`expiry`"))
+                  parameters = Map("side" -> "right",
+                    "checkpointOrder" -> "the event time `leftTime`",
+                    "queryOrder" -> "the column `expiry`"))
               }
             } else {
               CheckNewAnswer(Row(1, 460L, 100L))
@@ -677,7 +725,186 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
           AddData(rightInput, (1, 460L)),
           CheckNewAnswer(),
           StopStream)
-        assert(indexVersion(checkpoint) === Some("0"))
+        assert(stateOrders(checkpoint) ===
+          (byLeftTime, Some(JoinStateOrder.ByEventTime(1)("rightTime"))))
+      }
+    }
+  }
+
+  // The output keeps expiry, so that the state schema does not change with the condition.
+  private def joinKeepingExpiry(
+      leftInput: MemoryStream[(Int, Long, Long)],
+      rightInput: MemoryStream[(Int, Long)],
+      range: String): DataFrame = {
+    val left = leftInput.toDF().toDF("leftKey", "start", "end")
+      .select($"leftKey", timestamp_seconds($"start").as("leftTime"),
+        timestamp_seconds($"end").as("expiry"))
+      .withWatermark("leftTime", "60 seconds")
+    val right = rightInput.toDF().toDF("rightKey", "time")
+      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+      .withWatermark("rightTime", "60 seconds")
+    left.join(right, expr(s"leftKey = rightKey AND $range"), "left_outer")
+      .select($"leftKey", $"rightTime".cast("long").as("matchTime"), $"leftTime".cast("long"),
+        $"expiry".cast("long"))
+  }
+
+  // State format 4 indexed the left row by leftTime, which the new condition no longer bounds, so
+  // evicting it by expiry through that index would lose the match at 460 s.
+  for (version <- Seq(2, 4)) {
+    test(s"restart after a condition change that orders the state by another column, V$version") {
+      withJoinConf(version) {
+        withTempDir { checkpoint =>
+          val leftInput = MemoryStream[(Int, Long, Long)]
+          val rightInput = MemoryStream[(Int, Long)]
+          testStream(joinKeepingExpiry(leftInput, rightInput,
+              "rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES"))(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 100L, 2000L)), AddData(rightInput, (9, 100L)))),
+            CheckNewAnswer(),
+            StopStream)
+          val restart = Seq(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (8, 400L, 3000L)), AddData(rightInput, (9, 400L)))))
+          val afterRestart = if (version == 4) {
+            Seq(ExpectFailure[AnalysisException] { e =>
+              checkError(
+                e.asInstanceOf[AnalysisException],
+                condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
+                parameters = Map("side" -> "left",
+                  "checkpointOrder" -> "the event time `leftTime`",
+                  "queryOrder" -> "the column `expiry`"))
+            })
+          } else {
+            // The watermark is 340 s, below expiry.
+            Seq(CheckNewAnswer(),
+              AddData(rightInput, (9, 400L)), CheckNewAnswer(),
+              AddData(rightInput, (1, 460L)), CheckNewAnswer(Row(1, 460L, 100L, 2000L)))
+          }
+          testStream(joinKeepingExpiry(leftInput, rightInput,
+            "rightTime BETWEEN leftTime AND expiry"))(restart ++ afterRestart: _*)
+          if (version == 4) {
+            assert(stateOrders(checkpoint)._1 === byLeftTime)
+          }
+        }
+      }
+    }
+  }
+
+  // The event time of the left input is a window, which the condition does not bound. Earlier
+  // versions applied the cutoff from expiry to the end of the window, and emitted (1, null) at the
+  // watermark 340 s, before its match at 460 s. The output keeps the whole window: with only its
+  // start, the optimizer would replace the window by its start below the join, and the input
+  // would have no event time.
+  for (version <- Seq(2, 4)) {
+    test(s"range eviction uses the bounded column of an input with a window event time, " +
+        s"V$version") {
+      withJoinConf(version) {
+        val leftInput = MemoryStream[(Int, Long, Long)]
+        val rightInput = MemoryStream[(Int, Long)]
+        val left = leftInput.toDF().toDF("leftKey", "start", "end")
+          .select($"leftKey", window(timestamp_seconds($"start"), "10 seconds").as("leftWindow"),
+            timestamp_seconds($"end").as("expiry"))
+          .withWatermark("leftWindow", "60 seconds")
+        val right = rightInput.toDF().toDF("rightKey", "time")
+          .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+          .withWatermark("rightTime", "60 seconds")
+        val result = left.join(right,
+            expr("leftKey = rightKey AND rightTime BETWEEN leftWindow.start AND expiry"),
+            "left_outer")
+          .select($"leftKey", $"rightTime".cast("long"), $"leftWindow")
+        val firstWindow = Row(new java.sql.Timestamp(100000L), new java.sql.Timestamp(110000L))
+        testStream(result)(
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (1, 100L, 700L), (2, 100L, 700L)), AddData(rightInput, (9, 100L)))),
+          CheckNewAnswer(),
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (8, 400L, 1000L)), AddData(rightInput, (9, 400L)))),
+          CheckNewAnswer(),
+          AddData(rightInput, (9, 400L)),
+          CheckNewAnswer(),
+          AddData(rightInput, (1, 460L)),
+          CheckNewAnswer(Row(1, 460L, firstWindow)),
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (8, 1000L, 1600L)), AddData(rightInput, (9, 1000L)))),
+          CheckNewAnswer(),
+          AddData(rightInput, (9, 1100L)),
+          CheckNewAnswer(Row(2, null, firstWindow)))
+      }
+    }
+  }
+
+  // A checkpoint of an earlier version restores the earlier eviction. State format version 2
+  // orders nothing by the evicting column, so a join that feeds the sink directly switches to the
+  // new eviction and keeps the match at 460 s. Under an aggregation it keeps the earlier eviction,
+  // see StreamingJoinOutputWatermarkSuite.
+  test("V2 restart of a join that feeds the sink from a checkpoint of an earlier version") {
+    withJoinConf(2) {
+      withTempDir { checkpoint =>
+        val (leftInput, rightInput, result) =
+          joinWithExpiry("rightTime BETWEEN leftTime AND expiry", "left_outer")
+        withSQLConf(legacyEvictionKey -> "true") {
+          testStream(result)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 100L, 700L), (2, 100L, 700L)),
+              AddData(rightInput, (9, 100L)))),
+            CheckNewAnswer(),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (8, 400L, 1000L)), AddData(rightInput, (9, 400L)))),
+            CheckNewAnswer(),
+            StopStream)
+        }
+        removeConfs(checkpoint, legacyEvictionKey)
+        testStream(result)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          // The watermark is 340 s, below expiry.
+          AddData(rightInput, (9, 400L)),
+          CheckNewAnswer(),
+          AddData(rightInput, (1, 460L)),
+          CheckNewAnswer(Row(1, 460L, 100L)))
+      }
+    }
+  }
+
+  // Random buckets index nothing, so a change from or to them leaves the stored rows in state.
+  // That loses no row of an input whose unmatched rows the join does not emit, but such rows of
+  // an outer input would never be emitted.
+  test("V4 restart when the checkpoint orders the state by random buckets") {
+    withJoinConf(4) {
+      withTempDir { checkpoint =>
+        val (leftInput, rightInput, result) =
+          joinWithExpiry("rightTime BETWEEN leftTime AND expiry", "left_outer")
+        testStream(result)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (1, 100L, 700L)), AddData(rightInput, (9, 100L)))),
+          CheckNewAnswer(),
+          StopStream)
+        rewriteStateOrders(checkpoint)(_.copy(rightStateOrder = Some(JoinStateOrder.Unordered)))
+        val logAppender = new LogAppender("state order of random buckets")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(result)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(rightInput, (1, 160L)),
+            CheckNewAnswer(Row(1, 160L, 100L)),
+            StopStream)
+        }
+        assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+          "orders the state of the right input of a stream-stream join by random buckets")))
+        rewriteStateOrders(checkpoint)(_.copy(leftStateOrder = Some(JoinStateOrder.Unordered)))
+        testStream(result)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(rightInput, (9, 400L)),
+          ExpectFailure[AnalysisException] { e =>
+            checkError(
+              e.asInstanceOf[AnalysisException],
+              condition = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
+              parameters = Map("side" -> "left",
+                "checkpointOrder" -> "random buckets",
+                "queryOrder" -> "the column `expiry`"))
+          })
       }
     }
   }

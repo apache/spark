@@ -22,10 +22,11 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
+import org.apache.spark.internal.LogKeys.{JOIN_SIDE, NEW_VALUE, OLD_VALUE}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
+import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, JoinedRow, Literal, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
@@ -34,7 +35,6 @@ import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.streaming.operators.stateful.{SchemaValidationUtils, StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorStateInfo, StatefulOperatorsUtils, StatefulOpStateStoreCheckpointInfo, StateStoreWriter, WatermarkSupport}
@@ -138,6 +138,9 @@ import org.apache.spark.util.{CompletionIterator, SerializableConfiguration}
  *                                 [[JoinStateWatermarkPredicates]]
  * @param left      Left child plan
  * @param right     Right child plan
+ * @param hasStatefulOperatorAfter whether a stateful operator follows this join, which then can
+ *                                 depend on its output watermark. The planner of each micro-batch
+ *                                 sets it from the physical plan.
  */
 case class StreamingSymmetricHashJoinExec(
     leftKeys: Seq[Expression],
@@ -151,7 +154,8 @@ case class StreamingSymmetricHashJoinExec(
     stateFormatVersion: Int,
     left: SparkPlan,
     right: SparkPlan,
-    outputMode: Option[OutputMode])
+    outputMode: Option[OutputMode],
+    hasStatefulOperatorAfter: Boolean = true)
     extends BinaryExecNode with StateStoreWriter with SchemaValidationUtils {
 
   def this(
@@ -303,13 +307,67 @@ case class StreamingSymmetricHashJoinExec(
         case (storeName, schemaPath) =>
           StateStoreMetadataV2(storeName, 0, info.numPartitions, schemaPath)
       }.toArray
-      val properties = StreamingJoinOperatorProperties(useVirtualColumnFamilies)
+      val properties = if (stateFormatVersion == 4) {
+        StreamingJoinOperatorProperties(
+          useVirtualColumnFamilies, Some(leftStateOrder), Some(rightStateOrder))
+      } else {
+        StreamingJoinOperatorProperties(useVirtualColumnFamilies)
+      }
       OperatorStateMetadataV2(operatorInfo, stateStoreInfo, properties.json)
     } else {
       val stateStoreInfo =
         stateStoreNames.map(StateStoreMetadataV1(_, 0, info.numPartitions)).toArray
       OperatorStateMetadataV1(operatorInfo, stateStoreInfo)
     }
+  }
+
+  /**
+   * State format version 4 orders the state of each input by a column, so a restart must keep
+   * that order: the state was indexed by it. A checkpoint that does not record it was written by a
+   * version that ordered the state as the earlier eviction rules do.
+   */
+  override def validateNewMetadata(
+      oldMetadata: OperatorStateMetadata,
+      newMetadata: OperatorStateMetadata): Unit = (oldMetadata, newMetadata) match {
+    case (oldV2: OperatorStateMetadataV2, newV2: OperatorStateMetadataV2)
+        if stateFormatVersion == 4 =>
+      val oldProperties = StreamingJoinOperatorProperties.fromJson(oldV2.operatorPropertiesJson)
+      val newProperties = StreamingJoinOperatorProperties.fromJson(newV2.operatorPropertiesJson)
+      Seq(
+        (LeftSide, oldProperties.leftStateOrder, newProperties.leftStateOrder),
+        (RightSide, oldProperties.rightStateOrder, newProperties.rightStateOrder)).foreach {
+        case (side, checkpointOrder, Some(queryOrder)) =>
+          val expected =
+            checkpointOrder.getOrElse(stateOrder(side, JoinEvictionRules.legacy))
+          if (expected != queryOrder) {
+            // Random buckets index nothing, so neither run can evict what the other stored:
+            // those rows stay. That keeps state only, unless the join emits unmatched rows of
+            // this input, which it then never emits.
+            val keepsRowsOnly = (expected == JoinStateOrder.Unordered ||
+              queryOrder == JoinStateOrder.Unordered) && !emitsUnmatchedRows(side)
+            if (keepsRowsOnly) {
+              logWarning(log"The checkpoint orders the state of the " +
+                log"${MDC(JOIN_SIDE, side.toString)} input of a stream-stream join by " +
+                log"${MDC(OLD_VALUE, expected.sql)}, but this query orders it by " +
+                log"${MDC(NEW_VALUE, queryOrder.sql)}. The rows that the checkpoint holds " +
+                log"are never evicted.")
+            } else {
+              throw new AnalysisException(
+                errorClass = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
+                messageParameters = Map(
+                  "side" -> side.toString,
+                  "checkpointOrder" -> expected.sql,
+                  "queryOrder" -> queryOrder.sql))
+            }
+          }
+        case _ =>
+      }
+    case _ =>
+  }
+
+  private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
+    case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true
+    case _ => false
   }
 
   override def getColFamilySchemas(
@@ -406,33 +464,14 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   protected override def doExecute(): RDD[InternalRow] = {
-    // The legacy mode orders the V4 state of an input by its event time (index version 0), so its
-    // checkpoints cannot evict that state by another column. Index version 1 orders it by the
-    // column that the default mode picks, which the legacy mode cannot evict. A checkpoint of an
-    // earlier version passes: it restores index version 0, and the join output watermark check as
-    // false, for which the default mode keeps the event time.
-    val indexVersion = conf.getConf(SQLConf.STREAMING_JOIN_STATE_V4_INDEX_VERSION)
-    if (stateFormatVersion == 4 && (indexVersion == 0 || !allowMultipleStatefulOperators)) {
-      Seq((LeftSide, stateWatermarkPredicates.left, left.output, right.output),
-          (RightSide, stateWatermarkPredicates.right, right.output, left.output)).foreach {
-        case (side, predicate, attributes, otherAttributes) =>
-          val eventTime = WatermarkSupport.findEventTimeColumnIndex(
-            attributes, allowMultipleEventTimeColumns = false)
-          val column = if (indexVersion == 0) {
-            stateValueWatermarkColumnOrdinal(predicate, attributes)
-          } else {
-            predicate.collect { case _: JoinStateValueWatermarkPredicate =>
-              pickStateValueWatermarkColumn(attributes, otherAttributes, condition.full, Some(0L),
-                conf.getConf(SQLConf.STATEFUL_OPERATOR_CHECK_JOIN_OUTPUT_WATERMARK))
-            }.flatten.map { case (c, _) => attributes.indexWhere(_.semanticEquals(c)) }
-          }
-          column.filterNot(eventTime.contains).foreach { i =>
-            throw new AnalysisException(
-              errorClass = "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE",
-              messageParameters = Map(
-                "side" -> side.toString, "column" -> toSQLId(attributes(i).name)))
-          }
-      }
+    Seq((stateWatermarkPredicates.left, leftStateOrder, left.output),
+        (stateWatermarkPredicates.right, rightStateOrder, right.output)).foreach {
+      case (predicate, order, input) =>
+        assert(predicate.forall {
+          case _: JoinStateKeyWatermarkPredicate => order.isInstanceOf[JoinStateOrder.ByKey]
+          case p: JoinStateValueWatermarkPredicate =>
+            order.valueOrdinal.contains(input.indexWhere(p.expr.references.contains))
+        }, s"The state watermark predicate $predicate does not follow the state order $order")
     }
     val stateStoreCoord = session.sessionState.streamingQueryManager.stateStoreCoordinator
     metrics // initialize metrics
@@ -475,8 +514,6 @@ case class StreamingSymmetricHashJoinExec(
     // Create left and right side hash joiners and store in the joiner manager.
     // Both sides should use the same store generator if we are re-using the same store instance.
     val joinStateManagerStoreGenerator = new JoinStateManagerStoreGenerator()
-    val joinKeyOrdinalForWatermark =
-      StreamingSymmetricHashJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
     val joinerManager = OneSideHashJoinerManager(
       new OneSideHashJoiner(
         LeftSide, left.output, leftKeys, leftInputIter,
@@ -756,6 +793,11 @@ case class StreamingSymmetricHashJoinExec(
     val preJoinFilter =
       Predicate.create(preJoinFilterExpr.getOrElse(Literal(true)), inputAttributes).eval _
 
+    private[this] val (thisSideStateOrder, otherSideStateOrder) = joinSide match {
+      case LeftSide => (leftStateOrder, rightStateOrder)
+      case RightSide => (rightStateOrder, leftStateOrder)
+    }
+
     private val joinStateManager = SymmetricHashJoinStateManager(
       joinSide = joinSide,
       inputValueAttributes = inputAttributes,
@@ -770,8 +812,7 @@ case class StreamingSymmetricHashJoinExec(
       skippedNullValueCount = skippedNullValueCount,
       joinStoreGenerator = joinStateManagerStoreGenerator,
       joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark,
-      stateValueWatermarkColumnOrdinal =
-        stateValueWatermarkColumnOrdinal(stateWatermarkPredicate, inputAttributes))
+      stateValueWatermarkColumnOrdinal = thisSideStateOrder.valueOrdinal)
 
     private[this] val keyGenerator = UnsafeProjection.create(joinKeys, inputAttributes)
 
@@ -798,6 +839,27 @@ case class StreamingSymmetricHashJoinExec(
     private[this] var numRemovedFromOtherSideDuringJoinCount = 0
     private[this] val allowMultipleStatefulOperators: Boolean =
       conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
+
+    // When the join condition bounds the column that the value predicate tests, a row with a NULL
+    // in it can never match, and `column <= cutoff` never holds for it. For the exceptions, which
+    // test the event time that the condition need not bound, see StreamingJoinHelper.stateEviction.
+    private[this] val isEvictionColumnNull: UnsafeRow => Boolean = stateWatermarkPredicate match {
+      case Some(JoinStateValueWatermarkPredicate(LessThanOrEqual(column, _), _, _, true)) =>
+        Predicate.create(IsNull(column), inputAttributes).eval _
+      case _ => _ => false
+    }
+
+    // Such a row is not stored, but an earlier version or the legacy mode can have stored one.
+    // TODO: [SPARK-62038] State format 4 evicts by ranges of its index, which stores a NULL at
+    //  timestamp 0, below the scan start, so it still keeps such rows.
+    private[this] val stateValueWatermarkPredicateFunc = stateWatermarkPredicate match {
+      case Some(JoinStateValueWatermarkPredicate(expr @ LessThanOrEqual(column, _), _, _, true)) =>
+        Predicate.create(Or(expr, IsNull(column)), inputAttributes).eval _
+      case Some(JoinStateValueWatermarkPredicate(expr, _, _, _)) =>
+        Predicate.create(expr, inputAttributes).eval _
+      case _ =>
+        Predicate.create(Literal(false), Seq.empty).eval _  // false = do not remove if no predicate
+    }
 
     // For the right side of a left semi join: whether a cutoff at the late-events watermark that
     // is exact today shows that no left row passing late filtering can match a key and row.
@@ -841,7 +903,17 @@ case class StreamingSymmetricHashJoinExec(
           thisTime <- thisEventTime
           otherTime <- otherEventTime
           offsets <- StreamingJoinHelper.getRangeScanOffsets(condition.full, thisTime, otherTime)
-        } yield offsets
+        } yield {
+          // The probe scans the state of the other input by its event time, so that state must be
+          // ordered by it, or by a watermarked key, which the scan does not use. A bound on the
+          // other input's event time from this input's event time alone also bounds it for
+          // eviction, which picks the event time first, see StreamingJoinHelper.stateEviction.
+          assert(otherSideStateOrder.isInstanceOf[JoinStateOrder.ByEventTime] ||
+            otherSideStateOrder.isInstanceOf[JoinStateOrder.ByKey],
+            s"The range scan of the $joinSide input needs the other input's state ordered by " +
+              s"its event time, not by $otherSideStateOrder")
+          offsets
+        }
       }
     }
 
@@ -1012,7 +1084,7 @@ case class StreamingSymmetricHashJoinExec(
 
           // if the input is not evicted in this batch (hence need to be persisted)
           val isNotEvictingInThisBatch =
-            !stateKeyWatermarkPredicateFunc(key) && !skipsEvictingRightRow(thisRow)
+            !stateKeyWatermarkPredicateFunc(key) && !stateValueWatermarkPredicateFunc(thisRow)
 
           isNotEvictingInThisBatch ||
             // if a left row of this batch, which probes after this side, can still match it
