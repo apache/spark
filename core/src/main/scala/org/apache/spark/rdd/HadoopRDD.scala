@@ -113,7 +113,10 @@ class HadoopRDD[K, V](
   extends RDD[(K, V)](sc, Nil) with Logging {
 
   // `clean` may return a new closure instead of cleaning it in place, so keep the returned
-  // one. Referencing `initLocalJobConfFuncOpt` only here keeps it out of the RDD's fields.
+  // one. A constructor parameter becomes a field only when it is read outside the constructor.
+  // `initLocalJobConfFuncOpt` is read only here, so the compiler does not generate a field for
+  // it and the uncleaned closure is not serialized with the RDD. Any read outside the
+  // constructor would re-add the field.
   private val cleanedInitLocalJobConfFuncOpt: Option[JobConf => Unit] =
     initLocalJobConfFuncOpt.map(sparkContext.clean(_))
 
