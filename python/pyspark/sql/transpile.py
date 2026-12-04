@@ -66,8 +66,8 @@ expression (``f(x, x, c)`` for ``a if 0 < c < 10 else b``), letting that rule dr
 the test and its errors. So in a body that takes the CASE WHEN fold, a test that
 can raise gets a never-reached third branch, ``ELSE raise_error(...)``, that no
 branch equals. In a body that keeps ``&`` / ``|`` this stays OPEN: ``a if c > 0
-else b`` called as ``f(x, x, c)`` returns ``x`` for a NULL ``c`` where Python
-raises TypeError.
+else b`` called as ``f(x, x, c)`` returns ``x`` for a NULL ``c`` where
+Python raises TypeError.
 
 The ``&`` / ``|`` fold keeps per-conjunct pushdown, but its short-circuit is an
 evaluation-time property the optimizer does not fully preserve. Measured:
