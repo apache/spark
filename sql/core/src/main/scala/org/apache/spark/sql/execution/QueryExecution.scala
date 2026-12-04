@@ -299,7 +299,7 @@ class QueryExecution(
         sparkSession,
         commandExecuted,
         versionedOnly = true,
-        useSharedRelationCache = transactionOpt.isEmpty)
+        transaction = transactionOpt)
     } else {
       commandExecuted
     }

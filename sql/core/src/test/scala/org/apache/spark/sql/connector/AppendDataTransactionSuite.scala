@@ -34,12 +34,13 @@ import org.apache.spark.sql.connector.catalog.{
   TxnTableCatalog}
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, V2TableRefreshUtil}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.sql.util.SchemaValidationMode.{ALLOW_NEW_FIELDS, PROHIBIT_CHANGES}
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
@@ -720,6 +721,106 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
         "a nontransactional read should reuse the cached relation's table")
       assert(cachedScans(df.queryExecution.executedPlan).nonEmpty)
       checkAnswer(df, Seq(Row(10, 1000, "hr"), Row(20, 2000, "software")))
+    }
+  }
+
+  test("shared relation cache: transaction reuses relations from another catalog") {
+    withSQLConf(
+      "spark.sql.catalog.other" ->
+        classOf[NameEqualityInMemoryRowLevelOperationTableCatalog].getName) {
+      withCachedSource { _ =>
+        val otherSource = "other.ns1.source_table"
+        withTable(otherSource) {
+          sql(s"CREATE TABLE $otherSource (pk INT NOT NULL, salary INT, dep STRING)")
+          sql(s"INSERT INTO $otherSource VALUES (30, 3000, 'finance')")
+          val cachedOther = spark.table(otherSource)
+          cachedOther.cache()
+          cachedOther.count()
+          val expectedTable = cachedOther.queryExecution.analyzed.collect {
+            case r: DataSourceV2Relation => r.table
+          }.head
+
+          // Make a catalog reload distinguishable from reuse during both analysis and refresh.
+          val otherCatalog = spark.sessionState.catalogManager.catalog("other")
+            .asInstanceOf[NameEqualityInMemoryRowLevelOperationTableCatalog]
+          val liveOther = otherCatalog.liveTable(sourceIdent)
+            .asInstanceOf[InMemoryRowLevelOperationTable]
+          liveOther.increaseVersion()
+
+          val qes = withQueryExecutionsCaptured(spark) {
+            sql(s"INSERT INTO $tableNameAsString " +
+              s"SELECT * FROM $sourceNameAsString UNION ALL SELECT * FROM $otherSource")
+          }
+          assert(qes.size === 1)
+          val qe = qes.head
+          val txn = catalog.lastTransaction
+          assert(txn.currentState === Committed)
+          val txnSource = txn.catalog.txnTables(sourceIdent)
+          val txnRelations = sourceRelations(qe.analyzed).filter(
+            _.catalog.exists(_.name() == "cat"))
+          assert(txnRelations.nonEmpty)
+          txnRelations.foreach(r => assert(r.table eq txnSource))
+
+          Seq(qe.analyzed, qe.tableVersionsRefreshed).foreach { plan =>
+            val otherRelations = plan.collectWithSubqueries {
+              case r: DataSourceV2Relation if r.catalog.exists(_.name() == "other") => r
+            }
+            assert(otherRelations.size === 1)
+            assert(otherRelations.head.table eq expectedTable,
+              "another catalog's relation should retain shared cache reuse")
+          }
+          // An uncached table outside the transaction must still refresh to its current version.
+          cachedOther.unpersist()
+          liveOther.increaseVersion()
+          val refreshed = V2TableRefreshUtil.refresh(
+            spark, qe.analyzed, versionedOnly = true,
+            transaction = Some(txn))
+          val refreshedOther = refreshed.collectWithSubqueries {
+            case r: DataSourceV2Relation if r.catalog.exists(_.name() == "other") => r.table
+          }
+          assert(refreshedOther.size === 1)
+          assert(refreshedOther.head.version() === liveOther.version())
+          assert(refreshedOther.head.version() !== expectedTable.version())
+          sourceRelations(refreshed).filter(_.catalog.exists(_.name() == "cat"))
+            .foreach(r => assert(r.table eq txnSource))
+
+          checkAnswer(
+            sql(s"SELECT * FROM $tableNameAsString"),
+            Seq(Row(1, 100, "hr"), Row(10, 1000, "hr"), Row(20, 2000, "software"),
+              Row(30, 3000, "finance")))
+        }
+      }
+    }
+  }
+
+  test("table refresh leaves transaction catalog relations unchanged") {
+    withCachedSource { _ =>
+      val plan = spark.sessionState.sqlParser.parsePlan(
+        s"INSERT INTO $tableNameAsString SELECT * FROM $sourceNameAsString")
+      val write = spark.sessionState.executePlan(plan).analyzed
+      val qe = spark.sessionState.executePlan(write)
+      val relations = sourceRelations(qe.analyzed)
+      val txn = catalog.transaction
+      assert(txn != null, "analysis should have started a transaction")
+      try {
+        assert(!txn.isClosed)
+        assertAnalyzedSourceIsTransactionTable(txn, qe)
+        val loadsBeforeRefresh = txn.catalog.loadTableCalls.toList
+
+        Seq(ALLOW_NEW_FIELDS, PROHIBIT_CHANGES).foreach { mode =>
+          relations.foreach { relation =>
+            val refreshed = V2TableRefreshUtil.refresh(
+              spark, relation, versionedOnly = false, schemaValidationMode = mode,
+              transaction = Some(txn))
+            assert(refreshed eq relation, "refresh must preserve the pinned relation unchanged")
+            assert(txn.catalog.loadTableCalls.toList === loadsBeforeRefresh,
+              "refresh must not reload a table from the transaction catalog")
+          }
+        }
+      } finally {
+        txn.abort()
+        txn.close()
+      }
     }
   }
 

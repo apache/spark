@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Util
+import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.util.SchemaValidationMode
@@ -43,9 +44,11 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Tables with time travel specifications and changelogs with an explicit ending bound are
-   * skipped because they reference captured historical data.
-   * Open-ended changelogs are refreshed even when only versioned tables are refreshed.
+   * Relations from the active transaction's catalog are left unchanged: analysis has already
+   * rebound them through that catalog to pin their state. Tables with time travel
+   * specifications and changelogs with an explicit ending bound are skipped because they
+   * reference captured historical data. Open-ended changelogs are refreshed even when
+   * only versioned tables are refreshed.
    *
    * Schema validation mode depends on the underlying plan. Commands, for instance,
    * prohibit any schema changes while queries permit adding columns.
@@ -53,16 +56,16 @@ private[sql] object V2TableRefreshUtil extends Logging {
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
-   * @param useSharedRelationCache whether tables may be taken from the shared relation cache
+   * @param transaction active transaction whose catalog relations must remain unchanged
    * @return plan with refreshed table metadata
    */
   def refresh(
       spark: SparkSession,
       plan: LogicalPlan,
       versionedOnly: Boolean = false,
-      useSharedRelationCache: Boolean = true): LogicalPlan = {
+      transaction: Option[Transaction] = None): LogicalPlan = {
     refresh(
-      spark, plan, versionedOnly, determineSchemaValidationMode(plan), useSharedRelationCache)
+      spark, plan, versionedOnly, determineSchemaValidationMode(plan), transaction)
   }
 
   /**
@@ -74,18 +77,17 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Tables with time travel specifications and changelogs with an explicit ending bound are
-   * skipped because they reference captured historical data.
-   * Open-ended changelogs are refreshed even when only versioned tables are refreshed.
+   * Relations from the active transaction's catalog are left unchanged: analysis has already
+   * rebound them through that catalog to pin their state. Tables with time travel
+   * specifications and changelogs with an explicit ending bound are skipped because they
+   * reference captured historical data. Open-ended changelogs are refreshed even when
+   * only versioned tables are refreshed.
    *
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
    * @param schemaValidationMode schema validation mode to use
-   * @param useSharedRelationCache whether tables may be taken from the shared relation cache.
-   *                               Must be false inside a transaction: a shared cache match does
-   *                               not prove that the cached table is the snapshot the
-   *                               transaction catalog pinned.
+   * @param transaction active transaction whose catalog relations must remain unchanged
    * @return plan with refreshed table metadata
    */
   def refresh(
@@ -93,10 +95,13 @@ private[sql] object V2TableRefreshUtil extends Logging {
       plan: LogicalPlan,
       versionedOnly: Boolean,
       schemaValidationMode: SchemaValidationMode,
-      useSharedRelationCache: Boolean): LogicalPlan = {
+      transaction: Option[Transaction]): LogicalPlan = {
     val currentTables = mutable.HashMap.empty[CurrentTableKey, Table]
     val currentChangelogs = mutable.HashMap.empty[ChangelogCacheKey, ChangelogTable]
     plan transformWithSubqueries {
+      // Analysis has already loaded these relations through the transaction's pinning catalog.
+      case r: DataSourceV2Relation
+          if transaction.exists(txn => r.catalog.exists(_.name == txn.catalog.name)) => r
       case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
           if isRefreshEligible(r, versionedOnly) =>
         val currentTable = r.table match {
@@ -111,12 +116,7 @@ private[sql] object V2TableRefreshUtil extends Logging {
             val stateOptions = CatalogV2Util.extractTableStateOptions(catalog, r.options)
             currentTables.getOrElseUpdate((catalog, ident, stateOptions), {
               val tableName = V2TableUtil.toQualifiedName(catalog, ident)
-              val cachedRelation = if (useSharedRelationCache) {
-                lookupCachedRelation(spark, catalog, ident, r.table, stateOptions)
-              } else {
-                None
-              }
-              cachedRelation match {
+              lookupCachedRelation(spark, catalog, ident, r.table, stateOptions) match {
                 case Some(cached) =>
                   logDebug(s"Refreshing table metadata for $tableName using shared relation cache")
                   cached.table
