@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Lea
 import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils, NormalizedColumn}
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -41,7 +41,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantIn
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{BooleanType, CharType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -126,13 +126,33 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val (normalizedFiltersOnNormalized, normalizedFiltersOnRaw) =
         normalizedFiltersWithoutSubquery.partition(
           _.references.intersect(sHolder.normalizedAttributes).nonEmpty)
+      // A source that takes V2 predicates is offered a filter on top-level CHAR columns that the
+      // scan pads, in the form the padding in a plan would give it, so that the source evaluates
+      // the padding on the raw values with CHAR_READ_SIDE_PADDING. The other filters on normalized
+      // columns stay above the scan.
+      val charPaddings = sHolder.charPaddings
+      val (normalizedFiltersOnPaddedChars, normalizedFiltersKeptAbove) =
+        normalizedFiltersOnNormalized.partition { filter =>
+          charPaddings.nonEmpty && filter.deterministic &&
+            filter.references.intersect(sHolder.normalizedAttributes)
+              .forall(attr => charPaddings.contains(attr.exprId)) &&
+            PushDownUtils.getsFilter(sHolder.builder, padChars(filter, charPaddings))
+        }
 
       // `pushedFilters` will be pushed down and evaluated in the underlying data sources.
       // `postScanFilters` need to be evaluated after the scan.
       // `postScanFilters` and `pushedFilters` can overlap, e.g. the parquet row group filter.
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(sHolder.relation)
-      val (pushedFilters, postScanFiltersWithoutSubquery) = PushDownUtils.pushFilters(
-        sHolder.builder, normalizedFiltersOnRaw, partitionPredicateFields)
+      val (pushedFilters, postScanFiltersOfPushed) = PushDownUtils.pushFilters(
+        sHolder.builder,
+        normalizedFiltersOnRaw ++ normalizedFiltersOnPaddedChars.map(padChars(_, charPaddings)),
+        partitionPredicateFields)
+      // The filters that the source returns are the ones that the query had.
+      val postScanFiltersWithoutSubquery = if (normalizedFiltersOnPaddedChars.isEmpty) {
+        postScanFiltersOfPushed
+      } else {
+        postScanFiltersOfPushed.map(unpadChars(_, charPaddings))
+      }
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
           .getOrElse(throw new NoSuchElementException("The left node doesn't have pushedFilters"))
@@ -151,7 +171,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val postScanFilters = if (normalizedFiltersOnNormalized.isEmpty) {
         postScanFiltersWithoutSubquery ++ normalizedFiltersWithSubquery
       } else {
-        (postScanFiltersWithoutSubquery ++ normalizedFiltersOnNormalized).sortBy { filter =>
+        (postScanFiltersWithoutSubquery ++ normalizedFiltersKeptAbove).sortBy { filter =>
           val position = normalizedFilters.indexOf(filter)
           if (position < 0) Int.MaxValue else position
         } ++ normalizedFiltersWithSubquery
@@ -165,6 +185,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       sHolder.pushedFilterExpressions = normalizedFiltersOnRaw
         .filterNot(postScanFilterSet.contains)
         .filter(_.deterministic)
+      // A filter that the source took in its padded form is not a raw-value filter, which is what
+      // a merge re-pushes, so it is not recorded; the scan is not merged instead.
+      sHolder.pushedPaddedChars =
+        normalizedFiltersOnPaddedChars.exists(!postScanFilterSet.contains(_))
       val fullyPushedFilterSet = ExpressionSet(sHolder.pushedFilterExpressions)
       // Collect inferred filters only after an eligible Catalyst callback; V1/V2 interfaces take
       // precedence when a builder implements multiple filter APIs.
@@ -190,6 +214,23 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
       val filterCondition = postScanFilters.reduceLeftOption(And)
       filterCondition.map(Filter(_, sHolder)).getOrElse(sHolder)
+  }
+
+  // Replaces the top-level CHAR columns that `paddings` has by their read-side padding, which
+  // is what a plan has in place of the column when the scan does not pad the values.
+  private def padChars(filter: Expression, paddings: Map[ExprId, Expression]): Expression = {
+    // transformUp: the padding refers to the column, so it must not be visited again.
+    filter.transformUp {
+      case attr: AttributeReference if paddings.contains(attr.exprId) => paddings(attr.exprId)
+    }
+  }
+
+  // The inverse of padChars.
+  private def unpadChars(filter: Expression, paddings: Map[ExprId, Expression]): Expression = {
+    filter.transformUp {
+      case CharVarcharUtils.ReadSidePadding(attr: AttributeReference, _)
+          if paddings.contains(attr.exprId) => attr
+    }
   }
 
   def pushDownJoin(plan: LogicalPlan): LogicalPlan = plan.transformUp {
@@ -917,10 +958,11 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
    * plain-scan state to [[ScanBuilderHolder]], record it in `getPushedDownOperators` and list it
    * in [[hasRowSelectingOperators]] when it decides which rows the scan returns, which keeps the
    * scan not-mergeable too. List it here when a merge cannot reproduce it but it works on each row
-   * by itself.
+   * by itself, as a filter that a source took in the padded form of a CHAR column does, see
+   * [[ScanBuilderHolder.pushedPaddedChars]].
    */
   private def hasBlockingPushdown(holder: ScanBuilderHolder): Boolean =
-    hasRowSelectingPushdown(holder)
+    hasRowSelectingPushdown(holder) || holder.pushedPaddedChars
 
   /**
    * Whether the scan took a pushed operation that decides which rows it returns, rather than one
@@ -1470,6 +1512,29 @@ case class ScanBuilderHolder(
   def normalizesValues: Boolean = normalizedAttributes.nonEmpty
 
   /**
+   * The read-side padding of each top-level CHAR column that the scan pads, by the ID of the
+   * column, if the builder takes V2 predicates, and does not take V1 filters, which cannot
+   * express the padding. It is empty for any other builder, and when the scan checks the values
+   * instead of padding them, as the standard semantics of CHAR/VARCHAR require: a source must not
+   * see a value that the check would reject or trim.
+   */
+  lazy val charPaddings: Map[ExprId, Expression] = {
+    val takesV2Predicates = builder.isInstanceOf[SupportsPushDownV2Filters] &&
+      !builder.isInstanceOf[SupportsPushDownFilters]
+    CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output) match {
+      case Some(normalization) if takesV2Predicates &&
+          normalization.mode == CharVarcharReadMode.Padding =>
+        normalization.columns.collect { case NormalizedColumn(ordinal, rawType: CharType) =>
+          val attr = relation.output(ordinal)
+          attr.exprId -> CharVarcharUtils.addPaddingForScan(
+            attr, rawType, CharVarcharReadMode.Padding,
+            CharVarcharUtils.hasCharVarchar(attr.dataType))
+        }.toMap
+      case _ => Map.empty
+    }
+  }
+
+  /**
    * Whether the scan normalizes a column that holds a variant, such as a struct with a variant and
    * a CHAR field. A variant extraction rewrites the type of such a column, so the scan could not
    * derive its normalization from the raw type of the column any more.
@@ -1503,6 +1568,10 @@ case class ScanBuilderHolder(
   var pushedVariants: Option[VariantInRelation] = None
 
   var pushedFilterExpressions: Seq[Expression] = Seq.empty
+
+  // Whether the source took a filter on a CHAR column that the scan pads, as a predicate on the
+  // padding of the raw values, see charPaddings. Such a filter is not in pushedFilterExpressions.
+  var pushedPaddedChars: Boolean = false
 
   var inferredFilterExpressions: Seq[Expression] = Seq.empty
 }

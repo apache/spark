@@ -17,15 +17,19 @@
 
 package org.apache.spark.sql.connector
 
+import scala.jdk.CollectionConverters._
+
 import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, QueryTest, Row, SparkSession, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, EqualTo, Expression, IsNotNull, Literal}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.util.{CharVarcharCodegenUtils, CharVarcharUtils}
 import org.apache.spark.sql.connector.catalog.{InMemoryBaseTable, InMemoryTableCatalog, SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, LiteralValue, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownRequiredColumns, V1Scan}
+import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, V1Scan}
 import org.apache.spark.sql.execution.{FilterExec, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -33,6 +37,7 @@ import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
+import org.apache.spark.sql.sources
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{CharType, IntegerType, Metadata, StringType, StructType, VarcharType}
@@ -428,6 +433,123 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
       }
     }
   }
+
+  // The filters of the planner that a CharVarcharFilterTable source was offered for `df`.
+  private def offeredFilters(df: DataFrame): Seq[String] = {
+    CharVarcharFilterData.offered.clear()
+    df.queryExecution.sparkPlan
+    CharVarcharFilterData.offered.asScala.toSeq
+  }
+
+  private def filterSource(mode: String): DataFrame = {
+    spark.read.format(classOf[CharVarcharFilterTableProvider].getName)
+      .option("mode", mode).load()
+  }
+
+  private def hasFilterExec(df: DataFrame): Boolean = {
+    df.queryExecution.sparkPlan.collectFirst { case f: FilterExec => f }.isDefined
+  }
+
+  private def offeredPadding(offered: Seq[String]): Boolean = {
+    offered.exists(_.contains(CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING))
+  }
+
+  test("a CHAR predicate that the source supports is pushed, with the rows of the other setting") {
+    Seq("c = 'a'", "c = 'ab   '", "c = 'abcde'", "c IS NOT NULL", "c <> 'a'", "c = 'abcdefg'",
+        "c IN ('a', 'abcde')", "c = 'a' OR c = 'ab'", "c = 'a' AND id > 1").foreach { cond =>
+      val expected = withSQLConf(scanOff) {
+        filterSource("v2").filter(cond).select("id").collect().toSeq
+      }
+      withSQLConf(scanOn) {
+        val df = filterSource("v2").filter(cond).select("id")
+        val offered = offeredFilters(df)
+        checkAnswer(df, expected)
+        if (cond == "c = 'a'") {
+          // The source evaluated the padding on the raw values, and Spark kept no filter.
+          assert(offeredPadding(offered), offered.mkString(", "))
+          assert(!hasFilterExec(df), df.queryExecution.sparkPlan.toString)
+          assert(expected == Seq(Row(2)))
+        }
+      }
+    }
+  }
+
+  test("a CHAR predicate that the source rejects stays above the scan, unchanged") {
+    Seq("c = 'a'", "c IN ('a', 'abcde')").foreach { cond =>
+      val expected = withSQLConf(scanOff) {
+        filterSource("v2reject").filter(cond).select("id").collect().toSeq
+      }
+      withSQLConf(scanOn) {
+        val df = filterSource("v2reject").filter(cond).select("id")
+        val offered = offeredFilters(df)
+        assert(offeredPadding(offered), offered.mkString(", "))
+        checkAnswer(df, expected)
+        // The filter above the scan is the one of the query, over the normalized column.
+        val filters = df.queryExecution.sparkPlan.collect { case f: FilterExec => f.condition }
+        assert(filters.nonEmpty)
+        filters.foreach { condition =>
+          assert(!condition.exists(_.isInstanceOf[StaticInvoke]), condition.toString)
+        }
+        if (cond == "c = 'a'") {
+          assert(filters.exists(_.exists {
+            case Literal(v: UTF8String, _) => v.toString == "a    "
+            case _ => false
+          }), filters.toString)
+        }
+      }
+    }
+  }
+
+  test("under standard semantics, no CHAR or VARCHAR predicate is pushed") {
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      Seq("c = 'a'", "c IS NOT NULL", "v = 'ab'").foreach { cond =>
+        val expected = withSQLConf(scanOff) {
+          filterSource("v2").filter(cond).select("id").collect().toSeq
+        }
+        withSQLConf(scanOn) {
+          val df = filterSource("v2").filter(cond).select("id")
+          assert(offeredFilters(df).isEmpty, cond)
+          checkAnswer(df, expected)
+          assert(hasFilterExec(df))
+        }
+      }
+    }
+  }
+
+  test("a VARCHAR predicate is not given the padding of a CHAR column") {
+    withSQLConf(scanOn) {
+      val df = filterSource("v2").filter("v = 'ab'").select("id")
+      val offered = offeredFilters(df)
+      assert(!offeredPadding(offered), offered.mkString(", "))
+      checkAnswer(df, Row(1))
+    }
+  }
+
+  test("a predicate on a CHAR field of a struct is not pushed") {
+    val cond = "s.f = 'a'"
+    val expected = withSQLConf(scanOff) {
+      filterSource("v2").filter(cond).select("id").collect().toSeq
+    }
+    withSQLConf(scanOn) {
+      val df = filterSource("v2").filter(cond).select("id")
+      assert(offeredFilters(df).isEmpty)
+      checkAnswer(df, expected)
+      assert(hasFilterExec(df))
+    }
+  }
+
+  test("a source that takes V1 filters does not get a CHAR predicate") {
+    val expected = withSQLConf(scanOff) {
+      filterSource("v1").filter("c = 'a'").select("id").collect().toSeq
+    }
+    withSQLConf(scanOn) {
+      val df = filterSource("v1").filter("c = 'a'").select("id")
+      assert(offeredFilters(df).isEmpty)
+      checkAnswer(df, expected)
+      assert(hasFilterExec(df))
+    }
+    assert(expected == Seq(Row(2)))
+  }
 }
 
 /** The table of the sources below: raw CHAR values, which the sources do not pad. */
@@ -679,6 +801,133 @@ class CharVarcharInferredFilterTableProvider extends SimpleTableProvider {
 
         override def build(): Scan = new CharVarcharColumnarScan
       }
+    }
+  }
+}
+
+/** The table of the V2 filter sources: raw CHAR values, with a CHAR field in a struct. */
+object CharVarcharFilterData {
+  val schema: StructType = new StructType().add("id", "int").add("c", CharType(5))
+    .add("v", VarcharType(3)).add("s", new StructType().add("f", CharType(5)))
+
+  private def u(s: String): UTF8String = UTF8String.fromString(s)
+
+  val rows: Seq[InternalRow] = Seq(
+    InternalRow(1, u("ab"), u("ab"), InternalRow(u("ab"))),
+    InternalRow(2, u("a"), u("abc"), InternalRow(u("a"))),
+    InternalRow(3, u("abcde"), u("x"), InternalRow(u("abcde"))),
+    InternalRow(4, null, null, null))
+
+  /** The filters that the planner offered the sources, recorded by the driver. */
+  val offered = new java.util.concurrent.CopyOnWriteArrayList[String]()
+}
+
+/** A condition that a source evaluates on the raw rows. */
+sealed trait CharVarcharFilterCondition extends Serializable
+case object CharIsNotNull extends CharVarcharFilterCondition
+case class CharPaddedEquals(length: Int, value: String) extends CharVarcharFilterCondition
+
+/**
+ * A source of raw CHAR values whose scan builder takes the filters as the option `mode` says:
+ * `v2` takes V2 predicates and evaluates `CHAR_READ_SIDE_PADDING(c, n, ' ') = value` and
+ * `c IS NOT NULL`, `v2reject` takes the same, but rejects the padding, and `v1` takes V1 filters,
+ * which it rejects.
+ */
+class CharVarcharFilterTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = {
+    new CharVarcharFilterTable(options.getOrDefault("mode", "v2"))
+  }
+}
+
+class CharVarcharFilterTable(mode: String) extends Table with SupportsRead {
+  override def name(): String = "char-varchar-filter"
+
+  override def schema(): StructType = CharVarcharFilterData.schema
+
+  override def capabilities(): java.util.Set[TableCapability] = {
+    java.util.EnumSet.of(TableCapability.BATCH_READ)
+  }
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = mode match {
+    case "v1" => new ScanBuilder with SupportsPushDownFilters {
+      override def pushFilters(filters: Array[sources.Filter]): Array[sources.Filter] = {
+        filters.foreach(f => CharVarcharFilterData.offered.add(f.toString))
+        filters
+      }
+
+      override def pushedFilters(): Array[sources.Filter] = Array.empty
+
+      override def build(): Scan = new CharVarcharFilterScan(Seq.empty)
+    }
+    case _ => new ScanBuilder with SupportsPushDownV2Filters {
+      private var pushed = Array.empty[Predicate]
+      private var conditions = Seq.empty[CharVarcharFilterCondition]
+
+      override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+        predicates.foreach(p => CharVarcharFilterData.offered.add(p.toString))
+        val (accepted, rejected) = predicates.partition(toCondition(_).isDefined)
+        pushed = accepted
+        conditions = accepted.toSeq.flatMap(toCondition)
+        rejected
+      }
+
+      override def pushedPredicates(): Array[Predicate] = pushed
+
+      override def build(): Scan = new CharVarcharFilterScan(conditions)
+
+      private def toCondition(p: Predicate): Option[CharVarcharFilterCondition] = {
+        (p.name(), p.children().toSeq) match {
+          case ("=", Seq(g: GeneralScalarExpression, v: LiteralValue[_]))
+              if mode == "v2" && g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING =>
+            g.children().toSeq match {
+              case Seq(r: NamedReference, LiteralValue(n: Int, _), _)
+                  if r.fieldNames().toSeq == Seq("c") =>
+                Some(CharPaddedEquals(n, v.value.toString))
+              case _ => None
+            }
+          case ("IS_NOT_NULL", Seq(r: NamedReference)) if r.fieldNames().toSeq == Seq("c") =>
+            Some(CharIsNotNull)
+          case _ => None
+        }
+      }
+    }
+  }
+}
+
+class CharVarcharFilterScan(conditions: Seq[CharVarcharFilterCondition])
+  extends Scan with Batch {
+  // The scan reports STRING with the declared type in the metadata, as the V1 source above does.
+  override def readSchema(): StructType = {
+    CharVarcharUtils.replaceCharVarcharWithStringInSchema(CharVarcharFilterData.schema)
+  }
+
+  override def toBatch: Batch = this
+
+  override def planInputPartitions(): Array[InputPartition] = Array(new InputPartition {})
+
+  override def createReaderFactory(): PartitionReaderFactory = {
+    new CharVarcharFilterReaderFactory(conditions)
+  }
+}
+
+/** Returns the raw rows that satisfy the conditions, which it evaluates on the raw values. */
+class CharVarcharFilterReaderFactory(conditions: Seq[CharVarcharFilterCondition])
+  extends PartitionReaderFactory {
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    val rows = CharVarcharFilterData.rows.iterator.filter { row =>
+      conditions.forall {
+        case CharIsNotNull => !row.isNullAt(1)
+        case CharPaddedEquals(length, value) =>
+          !row.isNullAt(1) &&
+            CharVarcharCodegenUtils.readSidePadding(row.getUTF8String(1), length).toString == value
+      }
+    }
+    new PartitionReader[InternalRow] {
+      override def next(): Boolean = rows.hasNext
+
+      override def get(): InternalRow = rows.next()
+
+      override def close(): Unit = {}
     }
   }
 }
