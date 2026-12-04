@@ -25,6 +25,7 @@ import org.json4s.jackson.JsonMethods.parse
 
 import org.apache.spark.sql.{AnalysisException, QueryTest}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.plans.logical.{MergeIntoTable, UpdateTable}
 import org.apache.spark.sql.connector.catalog.{
   Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog
 }
@@ -34,6 +35,7 @@ import org.apache.spark.sql.connector.catalog.procedures.{
   UnboundProcedure
 }
 import org.apache.spark.sql.connector.read.Scan
+import org.apache.spark.sql.execution.CommandExecutionMode
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataTypes, StructType}
@@ -772,6 +774,36 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
           val j = evalStatement(statement)
           assert(j \ "analyze_success" === JBool(true), statement)
           assert(j \ "select_list" === typedColumns("id" -> jsonInt, "v" -> jsonInt), statement)
+        }
+      } finally {
+        spark.sessionState.catalogManager.reset()
+        spark.sessionState.conf.unsetConf(s"spark.sql.catalog.$catalog")
+      }
+    }
+  }
+
+  test("ANALYZE of DSv2 UPDATE and MERGE that are not rewritten reports no command columns") {
+    val catalog = "parse_sql_no_rl"
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        s"spark.sql.catalog.$catalog" -> classOf[InMemoryCatalog].getName) {
+      try {
+        sql(s"CREATE NAMESPACE $catalog.ns")
+        sql(s"CREATE TABLE $catalog.ns.t (id INT, v INT)")
+        sql(s"CREATE TABLE $catalog.ns.src (id INT, v INT)")
+        Seq(
+          s"UPDATE $catalog.ns.t SET v = 2 WHERE id = 1",
+          s"MERGE INTO $catalog.ns.t AS t USING $catalog.ns.src AS s ON t.id = s.id " +
+            "WHEN MATCHED THEN UPDATE SET *").foreach { statement =>
+          // not rewritten, as the table doesn't support row-level operations
+          val analyzed = spark.sessionState.executePlan(
+            spark.sessionState.sqlParser.parsePlan(statement), CommandExecutionMode.SKIP).analyzed
+          assert(analyzed.isInstanceOf[UpdateTable] || analyzed.isInstanceOf[MergeIntoTable],
+            statement)
+
+          val j = evalStatement(statement)
+          assert(j \ "analyze_success" === JBool(true), statement)
+          assert(j \ "select_list" === JNothing, statement)
         }
       } finally {
         spark.sessionState.catalogManager.reset()

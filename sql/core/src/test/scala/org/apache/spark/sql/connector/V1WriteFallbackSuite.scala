@@ -253,15 +253,13 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
     }
   }
 
-  test("V1 fallback writers return unknown command output without row metrics") {
+  // Returns the INSERT and insert-only MERGE outputs of an append with the given write.
+  private def v1FallbackCommandOutputs(write: V1Write): (Seq[Seq[Long]], Seq[Seq[Long]]) = {
     val table = new InMemoryTableWithV1Fallback(
       "test",
       StructType(Nil),
       Array.empty,
       Map.empty.asJava)
-    val write = new V1Write {
-      override def toInsertableRelation: InsertableRelation = (_, _) => ()
-    }
 
     def commandOutput(output: Seq[Attribute], isInsertOnlyMerge: Boolean): Seq[Seq[Long]] = {
       AppendDataExecV1(
@@ -270,10 +268,36 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
       }
     }
 
-    assert(commandOutput(
-      V2CommandOutputs.insertOutput, isInsertOnlyMerge = false) === Seq(Seq(-1L, -1L)))
-    assert(commandOutput(
-      V2CommandOutputs.mergeOutput, isInsertOnlyMerge = true) === Seq(Seq(-1L, 0L, 0L, -1L)))
+    (commandOutput(V2CommandOutputs.insertOutput, isInsertOnlyMerge = false),
+      commandOutput(V2CommandOutputs.mergeOutput, isInsertOnlyMerge = true))
+  }
+
+  test("V1 fallback writers return unknown command output without row metrics") {
+    val write = new V1Write {
+      override def toInsertableRelation: InsertableRelation = (_, _) => ()
+    }
+
+    val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(write)
+    assert(insertOutput === Seq(Seq(-1L, -1L)))
+    assert(mergeOutput === Seq(Seq(-1L, 0L, 0L, -1L)))
+  }
+
+  test("V1 fallback writers return output rows minus copied rows as inserted rows") {
+    val write = new V1Write {
+      override def toInsertableRelation: InsertableRelation = (_, _) => ()
+
+      override def supportedCustomMetrics(): Array[CustomMetric] = Array(
+        SupportedV1WriteMetric("numOutputRows", "Number of output rows"),
+        SupportedV1WriteMetric("numCopiedRows", "Number of copied rows"))
+
+      override def reportDriverMetrics(): Array[CustomTaskMetric] = Array(
+        ReportedV1WriteMetric("numOutputRows", 5L),
+        ReportedV1WriteMetric("numCopiedRows", 2L))
+    }
+
+    val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(write)
+    assert(insertOutput === Seq(Seq(3L, 3L)))
+    assert(mergeOutput === Seq(Seq(3L, 0L, 0L, 3L)))
   }
 }
 
@@ -434,6 +458,8 @@ class InMemoryV1Provider
     getRelation
   }
 }
+
+case class ReportedV1WriteMetric(name: String, value: Long) extends CustomTaskMetric
 
 case class SupportedV1WriteMetric(name: String, description: String) extends CustomSumMetric {
   def this() = this("dummy", "")

@@ -22,6 +22,7 @@ import java.sql.{Array => _, _}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.connect.client.SparkResult
 import org.apache.spark.sql.connect.client.jdbc.util.JdbcErrorUtils
+import org.apache.spark.sql.types.{LongType, StructType}
 
 class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
 
@@ -87,15 +88,13 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     }
   }
 
-  private def hasResultSet(sparkResult: SparkResult[_]): Boolean = {
+  private def hasResultSet(sparkResult: SparkResult[_], isCommandResult: Boolean): Boolean = {
     val schema = sparkResult.schema
-    schema.nonEmpty && !SparkConnectStatement.isUpdateCountSchema(schema.fieldNames)
+    schema.nonEmpty && !(isCommandResult && SparkConnectStatement.isUpdateCountSchema(schema))
   }
 
   // Reads the affected-row count of a recognized DML command, which returns a single row.
-  // Returns 0 for results that don't carry an update count (e.g., DDL). Also returns 0 when the
-  // command doesn't know its count and returns -1: JDBC has no value for an unknown update count,
-  // and -1 from getUpdateCount means that there are no more results.
+  // Returns 0 for results that don't carry an update count (e.g., DDL) and for unknown counts.
   private def extractUpdateCount(sparkResult: SparkResult[_]): Int = {
     val schema = sparkResult.schema
     if (!schema.fieldNames.contains("num_affected_rows")) return 0
@@ -123,12 +122,14 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
 
     JdbcErrorUtils.mapToSQLException {
       var df = conn.spark.sql(sql)
+      // Commands return their result as a local relation. Check before the limit wraps it.
+      val isCommandResult = df.plan.getRoot.hasLocalRelation
       if (maxRows > 0) {
         df = df.limit(maxRows)
       }
       val sparkResult = df.collectResult()
       operationId = sparkResult.operationId
-      if (hasResultSet(sparkResult)) {
+      if (hasResultSet(sparkResult, isCommandResult)) {
         resultSet = new SparkConnectResultSet(sparkResult, this)
         true
       } else {
@@ -326,14 +327,14 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
 }
 
 private[jdbc] object SparkConnectStatement {
-  // Keep these schemas exact. The schema alone cannot distinguish command output from a SELECT
-  // that aliases one of its columns as num_affected_rows.
+  // Output schemas of the DML commands that return their affected-row counts.
   private val updateCountSchemas = Set(
     Set("num_affected_rows"), // DELETE, UPDATE
     Set("num_affected_rows", "num_inserted_rows"), // INSERT, INSERT OVERWRITE, CTAS, RTAS
     Set("num_affected_rows", "num_updated_rows", "num_deleted_rows", "num_inserted_rows")) // MERGE
 
-  private[jdbc] def isUpdateCountSchema(fieldNames: Array[String]): Boolean = {
-    updateCountSchemas.contains(fieldNames.toSet)
+  private[jdbc] def isUpdateCountSchema(schema: StructType): Boolean = {
+    updateCountSchemas.contains(schema.fieldNames.toSet) &&
+      schema.fields.forall(_.dataType == LongType)
   }
 }

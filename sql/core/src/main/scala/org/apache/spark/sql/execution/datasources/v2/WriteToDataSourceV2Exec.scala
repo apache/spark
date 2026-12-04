@@ -95,7 +95,7 @@ case class CreateTableAsSelectExec(
   override protected def run(): Seq[InternalRow] = {
     if (catalog.tableExists(ident)) {
       if (ifNotExists) {
-        return Nil
+        return Seq(InternalRow(0L, 0L))
       }
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
@@ -144,7 +144,7 @@ case class AtomicCreateTableAsSelectExec(
   override protected def run(): Seq[InternalRow] = {
     if (catalog.tableExists(ident)) {
       if (ifNotExists) {
-        return Nil
+        return Seq(InternalRow(0L, 0L))
       }
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
