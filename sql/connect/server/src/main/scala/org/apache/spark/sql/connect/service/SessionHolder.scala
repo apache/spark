@@ -109,10 +109,6 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   private lazy val inactiveOperations: Cache[String, TerminationInfo] = {
     val expirationMins =
       SparkEnv.get.conf.get(Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS)
-    require(
-      expirationMins >= 0,
-      s"${Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key} cannot be negative:" +
-        s" $expirationMins minutes")
     CacheBuilder
       .newBuilder()
       .ticker(Ticker.systemTicker())

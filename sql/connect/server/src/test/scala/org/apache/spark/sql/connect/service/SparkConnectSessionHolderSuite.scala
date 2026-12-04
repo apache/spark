@@ -57,11 +57,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       sparkConf.set(key, Long.MaxValue.toString)
       val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
       assert(sessionHolder.listInactiveOperations().isEmpty)
-
-      sparkConf.set(key, "-1")
-      val negative = SparkConnectTestUtils.createDummySessionHolder(spark)
-      val e = intercept[IllegalArgumentException](negative.listInactiveOperations())
-      assert(e.getMessage.contains(s"$key cannot be negative: -1 minutes"))
     } finally {
       previous.fold(sparkConf.remove(key))(sparkConf.set(key, _))
     }

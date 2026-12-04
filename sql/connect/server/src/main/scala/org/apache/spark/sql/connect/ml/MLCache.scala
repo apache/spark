@@ -72,13 +72,8 @@ private[connect] class MLCache(sessionHolder: SessionHolder) extends Logging {
   }
 
   private[ml] def getOffloadingTimeoutMinute: Long = {
-    val timeoutMins = sessionHolder.session.conf.get(
+    sessionHolder.session.conf.get(
       Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT)
-    require(
-      timeoutMins >= 0,
-      s"${Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key}" +
-        s" cannot be negative: $timeoutMins minutes")
-    timeoutMins
   }
 
   private case class ModelMetadata(

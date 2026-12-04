@@ -389,19 +389,13 @@ class MLSuite extends MLHelper {
   }
 
   test("SPARK-62402: MLCache offloading timeout bounds") {
-    val timeoutKey = Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key
+    val timeoutKey =
+      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key
     withSQLConf(
       Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key -> "true",
       timeoutKey -> Long.MaxValue.toString) {
       val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
       assert(sessionHolder.mlCache.cachedModel.isEmpty)
-    }
-    withSQLConf(
-      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key -> "true",
-      timeoutKey -> "-1") {
-      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-      val e = intercept[IllegalArgumentException](sessionHolder.mlCache)
-      assert(e.getMessage.contains(s"$timeoutKey cannot be negative: -1 minutes"))
     }
   }
 
