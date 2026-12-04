@@ -263,7 +263,8 @@ private[sql] object OrcFilters extends OrcFiltersBase {
     def getType(attribute: String): PredicateLeaf.Type =
       getPredicateLeafType(dataTypeMap(attribute).fieldType)
 
-    // IsNull and IsNotNull have no value, so they don't depend on `acceptsValue`.
+    // IsNull, IsNotNull and `<=> NULL` don't depend on `acceptsValue`: the first two have no
+    // value, and `<=> NULL` is exact at every precision.
     def canPushValue(attribute: String): Boolean =
       dataTypeMap.contains(attribute) && acceptsValue(attribute)
 
@@ -299,10 +300,11 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           .isNull(dataTypeMap(name).fieldName, getType(name)).end())
 
       // SPARK-59605: NULLs in an IN list are inert (`x IN (.., NULL)` matches the same rows as IN
-      // on the non-null values) and ORC's `in` cannot take them, so they are dropped. (Parquet
-      // instead keeps the NULL as a set or equality member.) An empty or all-NULL list leaves
-      // nothing to push. Under Not(In), NOT(IN(non-nulls)) is over-inclusive but safe because ORC
-      // pushdown is advisory and Spark re-applies the full predicate after the scan.
+      // on the non-null values). A null literal fails castLiteralValue for some types and ORC's
+      // predicate evaluation for others, so the NULLs are dropped. (Parquet instead keeps the NULL
+      // as a set or equality member.) An empty or all-NULL list leaves nothing to push.
+      // Under Not(In), NOT(IN(non-nulls)) is over-inclusive but safe because ORC pushdown is
+      // advisory and Spark re-applies the full predicate after the scan.
       case In(name, values) if values.isEmpty || values.contains(null) =>
         val nonNullValues = values.filter(_ != null)
         if (nonNullValues.isEmpty) {

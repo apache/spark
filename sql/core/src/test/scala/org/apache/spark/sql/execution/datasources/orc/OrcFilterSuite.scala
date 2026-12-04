@@ -605,7 +605,8 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
             LessThanOrEqual(name, value),
             GreaterThan(name, value),
             GreaterThanOrEqual(name, value),
-            In(name, Array[Any](value))
+            In(name, Array[Any](value)),
+            In(name, Array[Any](value, null))
           ).foreach { filter =>
             assert(createFilter(filter).isDefined === (readPrecision >= filePrecision),
               s"$filter, $clue")
@@ -921,6 +922,8 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
       assert(sarg(EqualNullSafe(name, null)) === sarg(IsNull(name)))
       assert(sarg(EqualNullSafe(name, null)).isDefined)
     }
+    // A `<=> NULL` on a column outside the ORC schema is not pushed.
+    assert(sarg(EqualNullSafe("missing", null)).isEmpty)
   }
 
   test("SPARK-27160: Fix casting of the DecimalType literal") {
