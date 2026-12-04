@@ -53,7 +53,9 @@ class SparkConnectConnection(val url: String, val info: Properties) extends Conn
       throw new SQLException("JDBC Connection is closed.")
     }
     if (!client.isSessionValid) {
-      throw new SQLException(s"Spark Connect Session ${client.sessionId} is invalid.")
+      throw new SQLNonTransientConnectionException(
+        s"Spark Connect Session ${client.sessionId} is invalid.",
+        "08003")
     }
   }
 

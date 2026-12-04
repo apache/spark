@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.connect.client.jdbc
 
-import java.sql.SQLException
+import java.sql.{SQLException, SQLNonTransientConnectionException}
 
 import org.apache.spark.sql.connect.client.jdbc.test.JdbcHelper
 import org.apache.spark.sql.connect.test.{ConnectFunSuite, RemoteSparkSession}
@@ -47,9 +47,10 @@ class SparkConnectConnectionSuite
         assert(!connection.isValid(timeout))
         assert(!client.isSessionValid)
 
-        val e = intercept[SQLException] {
+        val e = intercept[SQLNonTransientConnectionException] {
           connection.getSchema()
         }
+        assert(e.getSQLState == "08003")
         assert(e.getMessage == s"Spark Connect Session ${client.sessionId} is invalid.")
       }
     }
