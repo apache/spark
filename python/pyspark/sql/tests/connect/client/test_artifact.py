@@ -14,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-import atexit
 import hashlib
 import os
 import shutil
@@ -277,9 +276,6 @@ class GlobalPyFilesSetupMixin:
     @classmethod
     def with_global_py_files(cls, conf):
         cls.global_py_files_dir = tempfile.mkdtemp(prefix="global_py_files")
-        # Deleted when the tests exit, not with the class: if this class starts the JVM, its
-        # conf stays in the JVM's system properties, where later Spark contexts read it.
-        atexit.register(shutil.rmtree, cls.global_py_files_dir, ignore_errors=True)
         paths = []
         for name, value in [
             ("global_py_files_module.py", "global module"),
@@ -295,6 +291,33 @@ class GlobalPyFilesSetupMixin:
         paths.append(package)
         # As spark-submit does with --py-files outside YARN.
         return conf.set("spark.files", ",".join(paths)).set("spark.submit.pyFiles", ",".join(paths))
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            try:
+                cls.clear_global_py_files_properties()
+            finally:
+                shutil.rmtree(cls.global_py_files_dir, ignore_errors=True)
+
+    @classmethod
+    def clear_global_py_files_properties(cls):
+        # If this class started the JVM, spark-submit made its conf system properties of the
+        # JVM, which the later Spark contexts in it would read. spark-submit rewrites the
+        # values, so match them by this class's directory.
+        if is_remote_only():
+            return
+        from pyspark.core.context import SparkContext
+
+        if SparkContext._jvm is None:
+            return
+        system = SparkContext._jvm.java.lang.System
+        for key in ["spark.files", "spark.submit.pyFiles"]:
+            value = system.getProperty(key)
+            if value is not None and cls.global_py_files_dir in value:
+                system.clearProperty(key)
 
     @staticmethod
     def global_py_files_udf():
