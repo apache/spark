@@ -47,7 +47,8 @@ abstract class PythonMicroBatchStreamBase(
   with AcceptsLatestSeenOffset
   with Logging {
 
-  private val batchDelayNs = SQLConf.get.getConf(SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY)
+  private val batchDelayNs =
+    SQLConf.get.getConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY)
   private val maxRecords = SQLConf.get.arrowMaxRecordsPerBatch
   private val dataSourceFunction = ds.source.createPythonFunction(
     ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema)).dataSource)

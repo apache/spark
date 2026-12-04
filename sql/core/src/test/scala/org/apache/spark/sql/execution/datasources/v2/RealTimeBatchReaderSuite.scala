@@ -237,7 +237,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
 
   test("coalescing configuration preserves submillisecond precision and rejects invalid values") {
     val conf = new SQLConf
-    val entry = SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY
+    val entry = SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY
     assert(conf.getConf(entry) == 10000000L)
     conf.setConfString(entry.key, "500us")
     assert(conf.getConf(entry) == 500000L)

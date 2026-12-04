@@ -183,7 +183,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       withSQLConf(
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
-        SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "10ms",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "10ms",
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
         SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
           "false") {
@@ -197,7 +197,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
               PythonRealTimeSinkGate.firstRow = new CountDownLatch(1)
               PythonRealTimeSinkGate.release = new CountDownLatch(1)
               val delay = if (start == 0) "10ms" else "500us"
-              withSQLConf(SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> delay) {
+              withSQLConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> delay) {
                 val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
                 val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
                 val committedBefore = commits.getLatest().map(_._1)
@@ -290,7 +290,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
         SQLConf.PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> (operation == "pruned").toString,
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
-        SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
         SQLConf.SHUFFLE_PARTITIONS.key -> "1",
         SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
         SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
@@ -420,7 +420,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       withSQLConf(
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
-        SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
         SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
           "false") {
         withTempDir { directory =>
@@ -484,7 +484,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     registerSource()
     withSQLConf(
       SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-      SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0") {
+      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0") {
       withTempDir { directory =>
         val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
         val left = spark.readStream.format(sourceName).option("tag", "left")
@@ -819,7 +819,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             |        return {"0": 0}""".stripMargin))
       withSQLConf(
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-        SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
         SQLConf.STREAMING_STOP_TIMEOUT.key -> (if (failure == "writer-wait") "2s" else "0ms"),
         SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
           async.toString,
@@ -1093,7 +1093,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       registerSource(gated)
       withSQLConf(
         SQLConf.STREAMING_STOP_TIMEOUT.key -> (if (stopMode == "timeout") "2s" else "0ms"),
-        SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
         SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
           classOf[FailureInjectionCheckpointFileManager].getName,
@@ -1541,7 +1541,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       |""".stripMargin)
     withSQLConf(
       SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-      SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "0ms",
+      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
       SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key -> "false") {
       withTempDir { directory =>
         val previousClock = LowLatencyClock.getClock
@@ -1764,7 +1764,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     val source = registerSource(sourceScript.replace(
       "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
       "return iter([]), None"))
-    withSQLConf(SQLConf.PYTHON_SOURCE_MAX_BATCH_DELAY.key -> "500us") {
+    withSQLConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "500us") {
       val ds = new PythonDataSourceV2
       ds.setShortName(sourceName)
       val schema = StructType.fromDDL("id INT")

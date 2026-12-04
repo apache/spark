@@ -4742,7 +4742,7 @@ object SQLConf {
     .timeConf(TimeUnit.MILLISECONDS)
     .createWithDefault(5000)
 
-  val PYTHON_SOURCE_MAX_BATCH_DELAY =
+  val PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY =
     buildConf("spark.sql.streaming.pythonSource.realTimeMode.maxBatchDelay")
       .internal()
       .doc("Maximum extra wait combining finite Python real-time source polls in one response. " +
