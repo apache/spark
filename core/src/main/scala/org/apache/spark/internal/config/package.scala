@@ -2942,7 +2942,7 @@ package object config {
         "sketch uses partition indexes and the re-sampling seed does not depend on the RDD id; " +
         "bounds repeat when the input data, partition membership, and row order within each " +
         "partition are unchanged.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
