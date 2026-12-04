@@ -21,6 +21,7 @@ import java.time.{LocalDate, LocalDateTime, LocalTime, ZoneId}
 
 import scala.collection.immutable.HashSet
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans.DslLogicalPlan
 import org.apache.spark.sql.catalyst.expressions._
@@ -31,8 +32,9 @@ import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelper {
 
@@ -444,6 +446,284 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsLit2, timePartsAllZero = false)
     val tsNTZLit2 = Literal.create(tsNTZ.withSecond(30), TimestampNTZType)
     doTest(tsNTZLit2, timePartsAllZero = false)
+  }
+
+  test("SPARK-62378: Support unwrap date type to string type") {
+    val maxDateLit = Literal.create(LocalDate.of(9999, 12, 31), DateType)
+    val dateToStrCast = Cast(f7, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    // DateType's [0001-01-01, 9999-12-31] contract is not enforced anywhere (e.g. DateAdd does
+    // unchecked Int arithmetic), so the unwrap must guard against out-of-range column values at
+    // runtime. Outside the range, Cast(Date, String) gains a sign prefix. For years <= 0, the
+    // formatted string always sorts before in-range literals, matching date order. For years
+    // >= 10000, however, the '+' prefix sorts before in-range digits, flipping the comparison.
+    // The range guard thus only needs to protect against years >= 10000 (f7 > maxDateLit). The
+    // range-predicate rewrite also requires fromExp to be cheap to duplicate (see
+    // CollapseProject.isCheap), which f7 -- a BoundReference -- satisfies the same as an
+    // Attribute would.
+    def boundedRewrite(rewritten: Expression, original: Predicate): Expression = {
+      original match {
+        case _: LessThan | _: LessThanOrEqual =>
+          Or(rewritten, GreaterThan(f7, maxDateLit))
+        case _: GreaterThan | _: GreaterThanOrEqual =>
+          And(rewritten, LessThanOrEqual(f7, maxDateLit))
+      }
+    }
+
+    assertEquivalent(dateToStrCast > "2023-01-01",
+      boundedRewrite(f7 > dateLit, dateToStrCast > "2023-01-01"))
+    assertEquivalent(dateToStrCast >= "2023-01-01",
+      boundedRewrite(f7 >= dateLit, dateToStrCast >= "2023-01-01"))
+    assertEquivalent(dateToStrCast < "2023-01-01",
+      boundedRewrite(f7 < dateLit, dateToStrCast < "2023-01-01"))
+    assertEquivalent(dateToStrCast <= "2023-01-01",
+      boundedRewrite(f7 <= dateLit, dateToStrCast <= "2023-01-01"))
+
+    // Literal-on-the-left is canonicalized to Cast-on-the-left by unwrapCast's generic `swap`
+    // before this case ever runs, and `swap` has no case for the `Or`/`And` the range rewrite
+    // returns, so the resulting plan keeps the canonicalized (not the original) orientation in
+    // both branches.
+    assertEquivalent("2023-01-01" >= dateToStrCast,
+      boundedRewrite(f7 <= dateLit, dateToStrCast <= "2023-01-01"))
+
+    // Unlike the range predicates above, `=`/`<=>` need no cheap-fromExp restriction or runtime
+    // range guard: day-count equality between `fromExp` and the literal's decoded value agrees with
+    // string equality between their `Cast(_, StringType)` forms regardless of DateType's
+    // documented range or fromExp's shape, since that formatting stays injective outside the
+    // range -- it just stops being order-preserving -- and the rewrite embeds fromExp only once.
+    assertEquivalent(dateToStrCast === "2023-01-01", f7 === dateLit)
+    assertEquivalent(dateToStrCast <=> "2023-01-01", f7 <=> dateLit)
+
+    // A non-canonical literal (missing zero-padding) can still parse to a valid date, but
+    // string-ordering it against canonical date strings is not equivalent to date-ordering it.
+    // This fails the round-trip check before fromExp's cheapness is even considered, so the
+    // outcome doesn't depend on fromExp's shape.
+    val nonCanonical = dateToStrCast <= "2023-1-1"
+    assertEquivalent(nonCanonical, nonCanonical)
+
+    val unparseable = dateToStrCast <= "foobar"
+    assertEquivalent(unparseable, unparseable)
+
+    val nullLit = dateToStrCast <= Literal.create(null, StringType)
+    assertEquivalent(nullLit, nullLit)
+  }
+
+  test("SPARK-62378: range guard is unsound under legacy time parser policy") {
+    // The range-guard rewrite assumes: for ANY date outside DateType's documented
+    // [0001-01-01, 9999-12-31] range, Cast(date, String) sorts before EVERY in-range, canonical
+    // date string, regardless of the out-of-range date's actual magnitude. Under the default
+    // (CORRECTED/EXCEPTION) formatter that holds, because every out-of-range year gets a '+'/'-'
+    // sign prefix, and '+'/'-' (0x2B/0x2D) sort (ASCII) before any digit (0x30-0x39).
+    //
+    // Under `spark.sql.legacy.timeParserPolicy=LEGACY`, Cast(date, String) instead uses
+    // `java.text.SimpleDateFormat("yyyy-MM-dd")`, whose "yyyy" pattern does not sign-prefix or
+    // truncate -- it just prints however many digits the year needs. A big enough out-of-range
+    // year (e.g. 99999) then formats as a plain digit string that can sort AFTER an in-range
+    // literal, breaking the invariant the rewrite depends on. This is why unwrapStringToDate must
+    // return None entirely under LEGACY, rather than only guarding the range predicates.
+    val bigYearDays = LocalDate.of(99999, 1, 1).toEpochDay.toInt
+    val bigYearRow = create_row(null, null, null, null, null, null, bigYearDays, null)
+
+    withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> LegacyBehaviorPolicy.LEGACY.toString) {
+      val formatted = Cast(f7, StringType, ansiEnabled = false).eval(bigYearRow)
+      assert(formatted === UTF8String.fromString("99999-01-01"),
+        "precondition: LEGACY must not sign-prefix out-of-range years")
+
+      // Ground truth: "99999-01-01" does not sort before "2024-01-01" ('9' > '2'), so the
+      // original (un-rewritten) predicate is false for this row.
+      val original = Cast(f7, StringType) < "2024-01-01"
+      assert(original.eval(bigYearRow) == false)
+
+      // What the range-guard rewrite would produce if it fired here: it assumes every
+      // out-of-range column value makes `<` trivially true, via `f7 > maxDateLit`.
+      val maxDateLit =
+        Literal(SparkDateTimeUtils.localDateToDays(LocalDate.of(9999, 12, 31)), DateType)
+      val dateLit = Literal(SparkDateTimeUtils.localDateToDays(LocalDate.of(2024, 1, 1)), DateType)
+      val wouldBeRewritten = Or(GreaterThan(f7, maxDateLit), LessThan(f7, dateLit))
+      assert(wouldBeRewritten.eval(bigYearRow) == true)
+
+      // The two disagree -- proving the rewrite would be unsound here -- so the rule must skip
+      // it entirely under LEGACY, which it does: the optimized plan is left untouched.
+      assert(original.eval(bigYearRow) != wouldBeRewritten.eval(bigYearRow))
+      assertEquivalent(original, original, evaluate = false)
+    }
+  }
+
+  test("SPARK-62378: range predicates require fromExp to be cheap to duplicate") {
+    // The range-predicate rewrite embeds `fromExp` twice (once in the range guard, once more
+    // in the rewritten comparison), so it only applies when `fromExp` is cheap to re-evaluate --
+    // see `CollapseProject.isCheap`, which accepts e.g. Attribute and BoundReference but not an
+    // arbitrary computed expression. `DateAdd(f7, 1)` isn't cheap, so it's left untouched for the
+    // range predicates, but `=`/`<=>` embed `fromExp` only once either way and still rewrite.
+    val computedDate = DateAdd(f7, Literal(1))
+    val dateToStrCast = Cast(computedDate, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    val gt = dateToStrCast > "2023-01-01"
+    assertEquivalent(gt, gt)
+    val lte = dateToStrCast <= "2023-01-01"
+    assertEquivalent(lte, lte)
+
+    assertEquivalent(dateToStrCast === "2023-01-01", computedDate === dateLit)
+    assertEquivalent(dateToStrCast <=> "2023-01-01", computedDate <=> dateLit)
+  }
+
+  test("SPARK-62378: range predicates require fromExp to be deterministic") {
+    // CollapseProject.isCheap accepts a PythonUDF unconditionally (see Optimizer.isCheap), but a
+    // Python UDF can be nondeterministic. Embedding one twice -- once in the range guard, once
+    // more in the rewritten comparison -- would then risk two different evaluations for what
+    // should be a single value, so the range-predicate rewrite must also require fromExp to be
+    // deterministic. `=`/`<=>` embed fromExp only once either way and still rewrite.
+    val nondeterministicDate = PythonUDF(
+      "udf", null, DateType, Seq(f7), PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = false)
+    val dateToStrCast = Cast(nondeterministicDate, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    val gt = dateToStrCast > "2023-01-01"
+    assertEquivalent(gt, gt, evaluate = false)
+    val lte = dateToStrCast <= "2023-01-01"
+    assertEquivalent(lte, lte, evaluate = false)
+
+    assertEquivalent(
+      dateToStrCast === "2023-01-01", nondeterministicDate === dateLit, evaluate = false)
+    assertEquivalent(
+      dateToStrCast <=> "2023-01-01", nondeterministicDate <=> dateLit, evaluate = false)
+  }
+
+  test("SPARK-62378: range predicates never rewrite a Nondeterministic fromExp") {
+    // Unlike the PythonUDF case above, CollapseProject.isCheap already declines every
+    // Nondeterministic expression today: the `Nondeterministic` trait forces `foldable = false`,
+    // and nothing else in isCheap's pattern match covers it. This test pins the outcome against
+    // `fromExp.deterministic` directly, independent of isCheap's current implementation, so it
+    // keeps failing if isCheap is ever changed to accept some other cheap-looking Nondeterministic
+    // expression the way it already does for PythonUDF.
+    val nondeterministicDate = CurrentBatchTimestamp(0L, DateType)
+    assert(!nondeterministicDate.deterministic)
+    val dateToStrCast = Cast(nondeterministicDate, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    val gt = dateToStrCast > "2023-01-01"
+    assertEquivalent(gt, gt, evaluate = false)
+    val lte = dateToStrCast <= "2023-01-01"
+    assertEquivalent(lte, lte, evaluate = false)
+
+    assertEquivalent(
+      dateToStrCast === "2023-01-01", nondeterministicDate === dateLit, evaluate = false)
+    assertEquivalent(
+      dateToStrCast <=> "2023-01-01", nondeterministicDate <=> dateLit, evaluate = false)
+  }
+
+  test("SPARK-62378: range-predicate rewrite's runtime guard is correct for an " +
+    "out-of-range column value") {
+    // The range-predicate rewrite only fires for a cheap fromExp (see CollapseProject.isCheap),
+    // which f7 -- already a BoundReference -- satisfies, so `.eval(row)` works directly below
+    // without needing to re-bind `original`/`optimized` against testRelation's schema.
+    val dateToStrCast = Cast(f7, StringType)
+    val original = dateToStrCast <= "2024-01-01"
+    val optimized = Optimize.execute(testRelation.where(original).analyze)
+      .asInstanceOf[Filter].condition
+
+    // date_add(DATE'9999-12-31', 100) is allowed by Spark (DateAdd does unchecked Int
+    // arithmetic), landing in year ~10000; Cast(Date, String) then formats it as the
+    // non-fixed-width "+10000-04-09", which sorts lexicographically BEFORE "2024-01-01"
+    // despite being chronologically after it.
+    val outOfRangeDays = LocalDate.of(9999, 12, 31).plusDays(100).toEpochDay.toInt
+    val outOfRangeRow = create_row(null, null, null, null, null, null, outOfRangeDays, null)
+    assert(original.eval(outOfRangeRow) == true)
+    checkEvaluation(optimized, original.eval(outOfRangeRow), outOfRangeRow)
+
+    val inRangeDays = LocalDate.of(2023, 1, 1).toEpochDay.toInt
+    val inRangeRow = create_row(null, null, null, null, null, null, inRangeDays, null)
+    checkEvaluation(optimized, original.eval(inRangeRow), inRangeRow)
+
+    val nullRow = create_row(null, null, null, null, null, null, null, null)
+    checkEvaluation(optimized, original.eval(nullRow), nullRow)
+  }
+
+  test("SPARK-62378: falls back when the literal is outside DateType's documented " +
+    "[0001-01-01, 9999-12-31] range") {
+    // '+10000-04-09' parses to a valid Date (year 10000) and, like canonical in-range dates,
+    // round-trips back through Cast(Date, String) to the exact same string, so it passes
+    // unwrapStringToDate's canonicality check. But its day-count sorts AFTER every in-range date,
+    // while its formatted string ('+10000-04-09') sorts BEFORE every in-range, canonical date
+    // string (ASCII '+' < '0'-'9'). A range-predicate rewrite that only checks fromExp's range
+    // (not the literal's) would therefore flip the comparison's result for an in-range column --
+    // e.g. "2024-01-01" <= "+10000-04-09" is false by string order, but 2024-01-01 <= DATE
+    // '10000-04-09' is true by date order. The rewrite must decline to fire in this case.
+    val g: AttributeReference = testRelation.output(6).asInstanceOf[AttributeReference]
+    val dateToStrCast = Cast(g, StringType)
+    val outOfRangeLit = "+10000-04-09"
+
+    for (original <- Seq(
+        dateToStrCast < outOfRangeLit,
+        dateToStrCast <= outOfRangeLit,
+        dateToStrCast > outOfRangeLit,
+        dateToStrCast >= outOfRangeLit)) {
+      // No rewrite at all: the optimized plan keeps the original Cast-based comparison.
+      assertEquivalent(original, original, evaluate = false)
+    }
+
+    val boundOriginal = BindReferences.bindReference(
+      dateToStrCast <= outOfRangeLit, testRelation.output)
+    val inRangeDays = LocalDate.of(2024, 1, 1).toEpochDay.toInt
+    val inRangeRow = create_row(null, null, null, null, null, null, inRangeDays, null)
+    assert(boundOriginal.eval(inRangeRow) == false)
+  }
+
+  test("SPARK-62378: falls back when the literal's year is <= 0") {
+    // '-0005-01-01' round-trips through Cast(Date, String) exactly (like '+10000-04-09' above),
+    // but unlike that over-range case, a negative-year literal alone doesn't break order against
+    // an in-range column -- it only breaks order against another negative-year, out-of-range
+    // column: "-0010-01-01" < "-0005-01-01" by date order (year -10 is earlier), but
+    // "-0010-01-01" > "-0005-01-01" by string order (same '-' prefix, then digit-magnitude
+    // comparison: "0010" > "0005"). So the rewrite must decline for negative-year literals too,
+    // not just over-range ones -- `canRewriteRangePredicate` also checks the literal's lower bound.
+    val g: AttributeReference = testRelation.output(6).asInstanceOf[AttributeReference]
+    val dateToStrCast = Cast(g, StringType)
+    val outOfRangeLit = "-0005-01-01"
+
+    for (original <- Seq(
+        dateToStrCast < outOfRangeLit,
+        dateToStrCast <= outOfRangeLit,
+        dateToStrCast > outOfRangeLit,
+        dateToStrCast >= outOfRangeLit)) {
+      assertEquivalent(original, original, evaluate = false)
+    }
+
+    val boundOriginal = BindReferences.bindReference(
+      dateToStrCast < outOfRangeLit, testRelation.output)
+    val alsoOutOfRangeDays = LocalDate.of(-10, 1, 1).toEpochDay.toInt
+    val alsoOutOfRangeRow = create_row(null, null, null, null, null, null, alsoOutOfRangeDays, null)
+    // Ground truth: "-0010-01-01" does not sort before "-0005-01-01" ('1' > '0' at the first
+    // differing digit), so the original predicate is false for this row.
+    assert(boundOriginal.eval(alsoOutOfRangeRow) == false)
+
+    // What a max-bound-only literal check in `canRewriteRangePredicate` would (wrongly) produce:
+    // `g > maxDateLit` is false
+    // (g is very negative), but `g < literalDate` is true (year -10 is chronologically before
+    // year -5) -- the opposite of the correct answer above.
+    val maxDateLit =
+      Literal(SparkDateTimeUtils.localDateToDays(LocalDate.of(9999, 12, 31)), DateType)
+    val literalDate = Literal(LocalDate.of(-5, 1, 1).toEpochDay.toInt, DateType)
+    val wouldBeRewritten = Or(GreaterThan(g, maxDateLit), LessThan(g, literalDate))
+    val boundWouldBeRewritten = BindReferences.bindReference(wouldBeRewritten, testRelation.output)
+    assert(boundWouldBeRewritten.eval(alsoOutOfRangeRow) == true)
+    assert(boundOriginal.eval(alsoOutOfRangeRow) != boundWouldBeRewritten.eval(alsoOutOfRangeRow))
+  }
+
+  test("SPARK-62378: needs no range guard for `=`/`<=>` outside DateType's " +
+    "documented [0001-01-01, 9999-12-31] range") {
+    val dateToStrCast = Cast(f7, StringType)
+    val outOfRangeDays = LocalDate.of(9999, 12, 31).plusDays(100).toEpochDay.toInt
+    val outOfRangeRow = create_row(null, null, null, null, null, null, outOfRangeDays, null)
+
+    for (original <- Seq(dateToStrCast === "2024-01-01", dateToStrCast <=> "2024-01-01")) {
+      val optimized = Optimize.execute(testRelation.where(original).analyze)
+        .asInstanceOf[Filter].condition
+      assert(original.eval(outOfRangeRow) == false)
+      checkEvaluation(optimized, original.eval(outOfRangeRow), outOfRangeRow)
+    }
   }
 
   test("SPARK-46502: Support unwrap timestamp_ntz to timestamp type") {
