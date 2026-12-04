@@ -170,11 +170,7 @@
                 <input id="nav-trigger" class="nav-trigger" checked type="checkbox">
                 <label for="nav-trigger"></label>
                 <div class="content-with-sidebar mr-3" id="content">
-                    {% if page.displayTitle %}
-                        <h1 class="title">{{ page.displayTitle }}</h1>
-                    {% else %}
-                        <h1 class="title">{{ page.title }}</h1>
-                    {% endif %}
+                    <h1 class="title">{{ page.title }}</h1>
 
                     {{ content }}
 
@@ -182,11 +178,7 @@
             {% else %}
                 <div class="content mr-3" id="content">
                     {% if page.url != "/" %}
-                        {% if page.displayTitle %}
-                            <h1 class="title">{{ page.displayTitle }}</h1>
-                        {% else %}
-                            <h1 class="title">{{ page.title }}</h1>
-                        {% endif %}
+                        <h1 class="title">{{ page.title }}</h1>
                     {% endif %}
                     {{ content }}
                 </div>

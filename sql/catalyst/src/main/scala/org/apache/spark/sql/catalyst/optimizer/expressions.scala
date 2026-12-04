@@ -74,12 +74,16 @@ object ConstantFolding extends Rule[LogicalPlan] {
     case _ => false
   }
 
+  /** The literal that `expr`, a foldable expression, evaluates to. Throws if evaluation fails. */
+  private[sql] def evalToLiteral(expr: Expression): Literal =
+    Literal.create(expr.freshCopyIfContainsStatefulExpression().eval(EmptyRow), expr.dataType)
+
   private def tryFold(
       expr: Expression,
       isConditionalBranch: Boolean,
       failed: java.util.Set[Expression]): Expression = {
     try {
-      Literal.create(expr.freshCopyIfContainsStatefulExpression().eval(EmptyRow), expr.dataType)
+      evalToLiteral(expr)
     } catch {
       case NonFatal(_) if isConditionalBranch =>
         // When doing constant folding inside conditional expressions, we should not fail
