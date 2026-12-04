@@ -835,11 +835,12 @@ case class EnsureRequirements(
           .map((_, 1))
       // A marked side's spec holds every merged key, because `filtersKeys` keeps the merge from
       // narrowing it and its partner's keys are a subset of its own. So the merge can take the
-      // order that spec reports instead of the sorted one, and the sizes alone say it applies. For
-      // a grouped marked child that is its declared order, which makes its alignment the identity.
-      // So it keeps its hash routing, and it can still be the shuffle template of a later join. The
-      // spec of an ungrouped child is grouped and sorted already, and a marked partner declares
-      // the same order.
+      // order that spec reports instead of the sorted one, and the sizes alone say it applies.
+      // That order is as deterministic as the sorted one (SPARK-41471), since the side's producer
+      // fixed it. For a grouped marked child it is the declared order, which makes its alignment
+      // the identity. So a routed (`HASH_ROUTING`) child keeps its hash routing, and it can still
+      // be the shuffle template of a later join. The spec of an ungrouped child is grouped and
+      // sorted already, and a marked partner declares the same order.
       Seq((leftPartitioning, leftReducers), (rightPartitioning, rightReducers)).collectFirst {
         case (p, None) if p.mayContainUnknownPartitionKeys &&
             p.numPartitions == mergedPartitionKeys.size => p.partitionKeys

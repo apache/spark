@@ -12637,26 +12637,28 @@ class KeyGroupedPartitioningSuite
       withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
         checkAnswer(sql(query), expected)
       }
-      withSQLConf(
-          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
-          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
-          SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
-          "spark.sql.autoBroadcastJoinThreshold" -> "-1",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        val df = sql(query)
-        checkAnswer(df, expected)
-        // Three one-side shuffles, all keyed with unknown partition keys: rt onto the union, rt2
-        // onto ra2, and the final join's one-side shuffle of b onto r2. Before SPARK-59050 the
-        // final join storage-partitioned (only the first two shuffles) and silently lost the id=5
-        // row.
-        //
-        // The second join needs no shuffle (SPARK-59575). rs is aligned to the marked side's key
-        // order, and it holds only keys the marked side declares. The validation assert pins that
-        // both sides still satisfy the join's distribution.
-        assert(ValidateRequirements.validate(df.queryExecution.executedPlan),
-          "the executed plan must satisfy every operator's required distribution")
-        assertShuffleMayContainUnknownPartitionKeys(df.queryExecution.executedPlan,
-          Seq(true, true, true))
+      Seq(false, true).foreach { aqe =>
+        withSQLConf(
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+            "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          val plan = stripAQEPlan(df.queryExecution.executedPlan)
+          // Three one-side shuffles, all keyed with unknown partition keys: rt onto the union,
+          // rt2 onto ra2, and the final join's one-side shuffle of b onto r2. Before SPARK-59050
+          // the final join storage-partitioned (only the first two shuffles) and silently lost the
+          // id=5 row.
+          //
+          // The second join needs no shuffle (SPARK-59575). rs is aligned to the marked side's key
+          // order, and it holds only keys the marked side declares. The validation assert pins
+          // that both sides still satisfy the join's distribution.
+          assert(ValidateRequirements.validate(plan),
+            s"aqe=$aqe: the executed plan must satisfy every operator's required distribution")
+          assertShuffleMayContainUnknownPartitionKeys(plan, Seq(true, true, true))
+        }
       }
     }
   }
@@ -12699,16 +12701,25 @@ class KeyGroupedPartitioningSuite
             SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
           Seq(false, true).foreach { aqe =>
             withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
-              val df =
-                sql("SELECT gc.id, gc.d, gp.data FROM gc JOIN testcat.ns.gp ON gc.id = gp.id")
-              checkAnswer(df, expected)
-              if (!aqe) {
-                val plan = df.queryExecution.executedPlan
-                assert(cachedScansAreRoutedMarked(plan), s"the cached side is marked:\n$plan")
-                assert(ValidateRequirements.validate(plan))
-                assert(collectAllShuffles(plan).size == 2,
-                  s"the gate declines the pairing and both sides shuffle:\n$plan")
+              val appender = new LogAppender("the pairing gate")
+              withLogAppender(appender, loggerNames = Seq(classOf[EnsureRequirements].getName),
+                  level = Some(Level.INFO)) {
+                val df =
+                  sql("SELECT gc.id, gc.d, gp.data FROM gc JOIN testcat.ns.gp ON gc.id = gp.id")
+                checkAnswer(df, expected)
+                if (!aqe) {
+                  val plan = df.queryExecution.executedPlan
+                  assert(cachedScansAreRoutedMarked(plan), s"the cached side is marked:\n$plan")
+                  assert(ValidateRequirements.validate(plan))
+                  assert(collectAllShuffles(plan).size == 2,
+                    s"the gate declines the pairing and both sides shuffle:\n$plan")
+                }
               }
+              // Every earlier refusal in `checkKeyGroupCompatible` gives the same two shuffles,
+              // so the log is what shows that the gate itself declined.
+              assert(appender.loggingEvents.exists(_.getMessage.getFormattedMessage
+                .contains("Not storage-partitioning this join after all")),
+                s"aqe=$aqe: the pairing gate declines the join")
             }
           }
         }
@@ -12859,21 +12870,23 @@ class KeyGroupedPartitioningSuite
              |  ) u RIGHT OUTER JOIN st tt ON u.id = tt.id
              |) m LEFT OUTER JOIN testcat.ns.$other s ON m.id = s.id""".stripMargin
         val query = side("ss") + "\nUNION ALL\n" + side("ssub")
-        withClue(s"$first first: ") {
-          withSQLConf(
-              SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
-              SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
-              SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
-              SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
-              "spark.sql.autoBroadcastJoinThreshold" -> "-1",
-              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-            val df = sql(query)
-            checkAnswer(df, expected)
-            val plan = df.queryExecution.executedPlan
-            assert(plan.collect { case r: ReusedExchangeExec => r }.nonEmpty,
-              s"the second branch reuses the shuffle of st:\n$plan")
-            assert(collectAllShuffles(plan).size === 1, s"one shuffle of st:\n$plan")
-            assert(ValidateRequirements.validate(plan))
+        Seq(false, true).foreach { aqe =>
+          withClue(s"$first first, aqe=$aqe: ") {
+            withSQLConf(
+                SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+                SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+                SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+                SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+                "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+                SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+              val df = sql(query)
+              checkAnswer(df, expected)
+              val plan = stripAQEPlan(df.queryExecution.executedPlan)
+              assert(collect(plan) { case r: ReusedExchangeExec => r }.nonEmpty,
+                s"the second branch reuses the shuffle of st:\n$plan")
+              assert(collectAllShuffles(plan).size === 1, s"one shuffle of st:\n$plan")
+              assert(ValidateRequirements.validate(plan))
+            }
           }
         }
       }

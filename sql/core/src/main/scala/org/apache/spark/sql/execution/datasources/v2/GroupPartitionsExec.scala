@@ -361,12 +361,15 @@ case class GroupPartitionsExec(
   /**
    * Whether the child still reports the partitioning this node was planned over. Compared
    * semantically as well, because a `ReusedExchangeExec` reports the reused exchange's
-   * partitioning remapped onto its own output (`ReusedExchangeExec.updateAttr`). That is the
-   * planned partitioning, but it need not be `==` to it.
+   * partitioning remapped onto its own output (`ReusedExchangeExec.updateAttr`). The remap can
+   * change attribute names, qualifiers and metadata, which `==` compares but `semanticEquals`
+   * does not. The exprIds and the layout still have to match.
    */
   private def childMatchesPlanned: Boolean = {
-    child.outputPartitioning == childPartitioning ||
-      ((child.outputPartitioning, childPartitioning) match {
+    // A join's `outputPartitioning` builds its `PartitioningCollection` afresh on every call.
+    val actual = child.outputPartitioning
+    actual == childPartitioning ||
+      ((actual, childPartitioning) match {
         case (a: Expression, b: Expression) => a.semanticEquals(b)
         case _ => false
       })

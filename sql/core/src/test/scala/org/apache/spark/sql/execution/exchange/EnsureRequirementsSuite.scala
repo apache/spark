@@ -3305,9 +3305,9 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     // A generated sweep asserting the property rather than a count: every plan this rule produces
     // for a pair of shapes has to satisfy both children's required distribution. Plain regrouping
     // keeps a marked layout keyed, with lost routing if partitions move. Rewritten keys, or an
-    // expected-key alignment that prunes, pads, splits or replicates, drop the keyed claim, so
-    // either insertion site must account for the grouping node's output before deciding the child's
-    // fate.
+    // expected-key alignment that prunes, pads, replicates, or splits other than as the identity,
+    // drop the keyed claim, so either insertion site must account for the grouping node's output
+    // before deciding the child's fate.
     //
     // `v2BucketingPartiallyClusteredDistributionEnabled` is deliberately not one of the cells.
     // That family leaves both children keyed but ungrouped on purpose, so neither satisfies its
