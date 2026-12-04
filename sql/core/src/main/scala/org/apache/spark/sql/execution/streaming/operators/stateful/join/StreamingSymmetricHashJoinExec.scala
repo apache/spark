@@ -296,7 +296,7 @@ case class StreamingSymmetricHashJoinExec(
    */
   private def stateOrderCast(side: JoinSide): Option[Expression] =
     stateEviction(side, evictionRules) match {
-      case JoinStateEviction.ByValue(_, _, cast) => cast
+      case eviction @ JoinStateEviction.ByValue(_, _, Some(_)) => Some(eviction.evicted)
       case _ => None
     }
 
@@ -307,6 +307,13 @@ case class StreamingSymmetricHashJoinExec(
    */
   private[sql] lazy val leftStateOrder: JoinStateOrder = stateOrder(LeftSide, evictionRules)
   private[sql] lazy val rightStateOrder: JoinStateOrder = stateOrder(RightSide, evictionRules)
+
+  // The cast whose value orders the state format version 4 state of each input, derived on the
+  // driver with the state orders, so that tasks do not run the cutoff solver again.
+  private lazy val leftStateOrderCast: Option[Expression] =
+    if (stateFormatVersion == 4) stateOrderCast(LeftSide) else None
+  private lazy val rightStateOrderCast: Option[Expression] =
+    if (stateFormatVersion == 4) stateOrderCast(RightSide) else None
 
   private val useVirtualColumnFamilies = stateFormatVersion >= 3
 
@@ -583,6 +590,8 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   protected override def doExecute(): RDD[InternalRow] = {
+    // Forces the lazy values that the tasks read, so that the driver derives them.
+    (leftStateOrderCast, rightStateOrderCast)
     Seq((stateWatermarkPredicates.left, leftStateOrder, left.output),
         (stateWatermarkPredicates.right, rightStateOrder, right.output)).foreach {
       case (predicate, order, input) =>
@@ -932,7 +941,10 @@ case class StreamingSymmetricHashJoinExec(
       joinStoreGenerator = joinStateManagerStoreGenerator,
       joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark,
       stateValueWatermarkColumnOrdinal = thisSideStateOrder.valueOrdinal,
-      stateValueWatermarkCast = stateOrderCast(joinSide))
+      stateValueWatermarkCast = joinSide match {
+        case LeftSide => leftStateOrderCast
+        case RightSide => rightStateOrderCast
+      })
 
     private[this] val keyGenerator = UnsafeProjection.create(joinKeys, inputAttributes)
 
