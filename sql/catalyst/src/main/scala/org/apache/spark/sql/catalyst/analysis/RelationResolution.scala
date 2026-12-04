@@ -492,7 +492,7 @@ class RelationResolution(
     // or that it carries the transaction's state. Keep the table loaded through the transaction
     // catalog instead. Cached data can still be reused after planning, when the connector
     // accepts the cached scans through `Transaction.registerScans`.
-    if (catalogManager.transaction.isDefined) {
+    if (catalogManager.transaction.exists(_.catalog.name == catalog.name)) {
       None
     } else {
       CatalogV2Util.lookupCachedRelationWithStateOptions(
