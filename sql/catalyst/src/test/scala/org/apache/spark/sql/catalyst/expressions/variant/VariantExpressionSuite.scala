@@ -27,6 +27,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.ResolveTimeZone
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -267,6 +268,32 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   private def tryVariantGet(input: String, path: String, dataType: DataType): VariantGet =
     VariantGet(Literal(parseJson(input)), Literal(path), dataType, failOnError = false)
+
+  // String literals can't hold invalid UTF-8, so this builds `prefix<0xFF>suffix` from raw bytes.
+  private def withInvalidUtf8(prefix: String, suffix: String): UTF8String = UTF8String.concat(
+    UTF8String.fromString(prefix), UTF8String.fromBytes(Array(0xFF.toByte)),
+    UTF8String.fromString(suffix))
+
+  private val invalidUtf8Path = withInvalidUtf8("$['a", "']")
+
+  // Malformed (no closing `']`), so errors report the decoded path "$['a" + U+FFFD.
+  private val malformedInvalidUtf8Path = withInvalidUtf8("$['a", "")
+
+  private val invalidUtf8PathLiteral = Literal(invalidUtf8Path, StringType)
+
+  private def testVariantGet(input: String, path: Expression, dataType: DataType, output: Any)
+      : Unit = {
+    val variant = Literal(parseJson(input))
+    checkEvaluation(VariantGet(variant, path, dataType, failOnError = true), output)
+    checkEvaluation(
+      VariantGet(
+        VariantGet(variant, path, VariantType, failOnError = true),
+        Literal("$"),
+        dataType,
+        failOnError = true),
+      output)
+    checkEvaluation(VariantGet(variant, path, dataType, failOnError = false), output)
+  }
 
   private def testVariantGet(input: String, path: String, dataType: DataType, output: Any): Unit = {
     checkEvaluation(variantGet(input, path, dataType), output)
@@ -740,6 +767,10 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     testVariantGet("""{"你好": {"世界": "hello"}}""", """$['你好']["世界"]""", StringType, "hello")
     // scalastyle:on nonascii
     testVariantGet("[1, 2, 3]", "$[2147483647]", IntegerType, null)
+    // scalastyle:off nonascii
+    testVariantGet("{\"a\uFFFD\": 1}", invalidUtf8PathLiteral, IntegerType, 1)
+    testVariantGet("{\"a\uFFFD\": [1]}", invalidUtf8PathLiteral, ArrayType(IntegerType), Array(1))
+    // scalastyle:on nonascii
 
     testVariantGet("""{"a'b": 1}""", """$['a\'b']""", IntegerType, 1)
     testVariantGet("""{"a']b": 1}""", """$['a\']b']""", IntegerType, 1)
@@ -807,6 +838,17 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkInvalidPath("$[\"\"\"]")
     checkInvalidPath("""$['a\']""")
     checkInvalidPath("""$["a\"]""")
+
+    // scalastyle:off nonascii
+    Seq("variant_get" -> true, "try_variant_get" -> false).foreach {
+      case (name, failOnError) =>
+        checkErrorInExpression[SparkRuntimeException](
+          VariantGet(Literal(parseJson("0")), Literal(malformedInvalidUtf8Path, StringType),
+            IntegerType, failOnError),
+          "INVALID_VARIANT_GET_PATH",
+          Map("path" -> "$['a\uFFFD", "functionName" -> s"`$name`"))
+    }
+    // scalastyle:on nonascii
   }
 
   test("legacy Variant paths treat backslashes literally") {
@@ -1781,6 +1823,20 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkDelete(
       """{"key with spaces": 1, "a": 2}""", Seq("$['key with spaces']"), """{"a":2}""")
     checkDelete("""{"fb:testid": 1, "a": 2}""", Seq("$.fb:testid"), """{"a":2}""")
+    // scalastyle:off nonascii
+    def checkDeleteExpr(input: String, paths: Seq[Expression], expected: String): Unit = {
+      val expr = VariantDelete(Literal(parseJson(input)) +: paths)
+      checkEvaluation(ResolveTimeZone.resolveTimeZones(Cast(expr, StringType)), expected)
+    }
+    checkDeleteExpr("{\"a\uFFFD\": 1, \"b\": 2}", Seq(invalidUtf8PathLiteral), """{"b":2}""")
+    checkDeleteExpr(
+      "{\"a\uFFFD\": 1, \"b\uFFFD\": 2, \"c\uFFFD\": 3, \"d\": 4}",
+      Seq(
+        invalidUtf8PathLiteral,
+        Literal(withInvalidUtf8("$['b", "']"), StringType),
+        Literal(withInvalidUtf8("$['c", "']"), StringType)),
+      """{"d":4}""")
+    // scalastyle:on nonascii
 
     checkDelete("""{"a": 1, "b": 2}""", Seq(null, "$.a"), """{"b":2}""")
 
@@ -1847,6 +1903,13 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         "INVALID_VARIANT_PATH",
         Map("path" -> path, "functionName" -> "`variant_delete`"))
     }
+    // scalastyle:off nonascii
+    checkErrorInExpression[SparkRuntimeException](
+      VariantDelete(Seq(
+        Literal(parseJson("""{"a": 1}""")), Literal(malformedInvalidUtf8Path, StringType))),
+      "INVALID_VARIANT_PATH",
+      Map("path" -> "$['a\uFFFD", "functionName" -> "`variant_delete`"))
+    // scalastyle:on nonascii
 
     val noPaths = VariantDelete(Seq(Literal(parseJson("""{"a": 1}"""))))
     intercept[org.apache.spark.sql.AnalysisException] {
@@ -1941,6 +2004,17 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkInsert(
       """{"a": 1}""", "$['key with spaces']", Literal(2), """{"a":1,"key with spaces":2}""")
     checkInsert("""{"a": 1}""", "$.fb:testid", Literal(2), """{"a":1,"fb:testid":2}""")
+    // scalastyle:off nonascii
+    def checkInsertExpr(input: String, path: Expression, value: Expression, expected: String)
+        : Unit = {
+      Seq(true, false).foreach { failOnError =>
+        val expr = VariantInsert(Literal(parseJson(input)), path, value, failOnError)
+        checkEvaluation(ResolveTimeZone.resolveTimeZones(Cast(expr, StringType)), expected)
+      }
+    }
+    checkInsertExpr(
+      """{"b": 1}""", invalidUtf8PathLiteral, Literal(2), "{\"a\uFFFD\":2,\"b\":1}")
+    // scalastyle:on nonascii
 
     // Insert a variant null (the JSON null literal) vs. a verbatim string vs. structured JSON.
     checkInsert("""{"a": 1}""", "$.b", Literal(parseJson("null")), """{"a":1,"b":null}""")
@@ -2059,6 +2133,13 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
           InternalRow(null),
           "INVALID_VARIANT_PATH",
           Map("path" -> "abc", "functionName" -> s"`$name`"))
+        // scalastyle:off nonascii
+        checkErrorInExpression[SparkRuntimeException](
+          VariantInsert(Literal(parseJson("{}")), Literal(malformedInvalidUtf8Path, StringType),
+            Literal(1), failOnError),
+          "INVALID_VARIANT_PATH",
+          Map("path" -> "$['a\uFFFD", "functionName" -> s"`$name`"))
+        // scalastyle:on nonascii
     }
 
     val tooBig = "x".repeat(16 * 1024 * 1024)
@@ -2161,6 +2242,15 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkSet("""{"你好": 1}""", """$['你好']""", Literal(2), """{"你好":2}""")
     checkSet("""{"a": 1}""", """$['世界']""", Literal(2), """{"a":1,"世界":2}""")
     checkSet("{}", """$['café']['über']""", Literal("naïve"), """{"café":{"über":"naïve"}}""")
+    def checkSetExpr(input: String, path: Expression, value: Expression, expected: String)
+        : Unit = {
+      Seq(true, false).foreach { failOnError =>
+        val expr =
+          VariantSet(Literal(parseJson(input)), path, value, Literal(true), failOnError)
+        checkEvaluation(ResolveTimeZone.resolveTimeZones(Cast(expr, StringType)), expected)
+      }
+    }
+    checkSetExpr("{\"a\uFFFD\": 1}", invalidUtf8PathLiteral, Literal(2), "{\"a\uFFFD\":2}")
     // scalastyle:on nonascii
 
     // create_if_missing = false.
@@ -2303,6 +2393,13 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
           InternalRow(null),
           "INVALID_VARIANT_PATH",
           Map("path" -> "$", "functionName" -> s"`$name`"))
+        // scalastyle:off nonascii
+        checkErrorInExpression[SparkRuntimeException](
+          VariantSet(Literal(parseJson("{}")), Literal(malformedInvalidUtf8Path, StringType),
+            Literal(1), Literal(true), failOnError),
+          "INVALID_VARIANT_PATH",
+          Map("path" -> "$['a\uFFFD", "functionName" -> s"`$name`"))
+        // scalastyle:on nonascii
     }
   }
 
@@ -2374,6 +2471,15 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // scalastyle:off nonascii
     checkAppend("""{"你好": [1]}""", """$['你好']""", Literal(2), """{"你好":[1,2]}""")
     checkAppend("[]", "$", Literal("café"), """["café"]""")
+    def checkAppendExpr(input: String, path: Expression, value: Expression, expected: String)
+        : Unit = {
+      Seq(true, false).foreach { failOnError =>
+        val expr = VariantArrayAppend(Literal(parseJson(input)), path, value, failOnError)
+        checkEvaluation(ResolveTimeZone.resolveTimeZones(Cast(expr, StringType)), expected)
+      }
+    }
+    checkAppendExpr(
+      "{\"a\uFFFD\": [1]}", invalidUtf8PathLiteral, Literal(2), "{\"a\uFFFD\":[1,2]}")
     // scalastyle:on nonascii
 
     // A missing key or out-of-range index leaves the variant unchanged.
@@ -2454,6 +2560,13 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
           InternalRow(null),
           "INVALID_VARIANT_PATH",
           Map("path" -> "abc", "functionName" -> s"`$name`"))
+        // scalastyle:off nonascii
+        checkErrorInExpression[SparkRuntimeException](
+          VariantArrayAppend(Literal(parseJson("[]")),
+            Literal(malformedInvalidUtf8Path, StringType), Literal(1), failOnError),
+          "INVALID_VARIANT_PATH",
+          Map("path" -> "$['a\uFFFD", "functionName" -> s"`$name`"))
+        // scalastyle:on nonascii
     }
     checkErrorInExpression[SparkRuntimeException](
       VariantArrayAppend(Literal(parseJson("[]")), Literal(""), Literal(1)),
@@ -2599,6 +2712,19 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkPick(
       """{"日本語": {"x": 1, "y": 2}}""", Seq("$['日本語'].x"), """{"日本語":{"x":1}}""")
     checkPick("""{"ключ": [10, 20, 30]}""", Seq("$.ключ[1]"), """{"ключ":[20]}""")
+    def checkPickExpr(input: String, paths: Seq[Expression], expected: String): Unit = {
+      val expr = VariantPick(Literal(parseJson(input)) +: paths)
+      checkEvaluation(ResolveTimeZone.resolveTimeZones(Cast(expr, StringType)), expected)
+    }
+    checkPickExpr("{\"a\uFFFD\": 1, \"b\": 2}", Seq(invalidUtf8PathLiteral), "{\"a\uFFFD\":1}")
+    // Three paths with an invalid byte at once.
+    checkPickExpr(
+      "{\"a\uFFFD\": 1, \"b\uFFFD\": 2, \"c\uFFFD\": 3, \"d\": 4}",
+      Seq(
+        invalidUtf8PathLiteral,
+        Literal(withInvalidUtf8("$['b", "']"), StringType),
+        Literal(withInvalidUtf8("$['c", "']"), StringType)),
+      "{\"a\uFFFD\":1,\"b\uFFFD\":2,\"c\uFFFD\":3}")
     // scalastyle:on nonascii
 
     // Larger object trees built from several paths.
@@ -2712,6 +2838,13 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       VariantPick(Seq(Literal(parseJson("""{"a": 1}""")), Literal("""$["a\"]"""))),
       "INVALID_VARIANT_PATH",
       Map("path" -> """$["a\"]""", "functionName" -> "`variant_pick`"))
+    // scalastyle:off nonascii
+    checkErrorInExpression[SparkRuntimeException](
+      VariantPick(Seq(
+        Literal(parseJson("""{"a": 1}""")), Literal(malformedInvalidUtf8Path, StringType))),
+      "INVALID_VARIANT_PATH",
+      Map("path" -> "$['a\uFFFD", "functionName" -> "`variant_pick`"))
+    // scalastyle:on nonascii
 
     // A malformed constant path is rejected in both interpreted and codegen modes even when the
     // input variant is NULL: the path is parsed before the NULL short-circuit.
@@ -2735,5 +2868,94 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     intercept[org.apache.spark.sql.AnalysisException] {
       noPaths.checkInputDataTypes()
     }
+  }
+
+  private def evalInUtc(e: VariantGet): Any = e.withTimeZone("UTC").eval()
+
+  test("variant_get to FILE: a FILE of unknown mode, also nested, is a valid target") {
+    Seq(FileType(), ArrayType(FileType()), new StructType().add("f", FileType()),
+        MapType(StringType, FileType())).foreach { dt =>
+      assert(variantGet("""{"uri": "a"}""", "$", dt).checkInputDataTypes().isSuccess, dt)
+    }
+    Seq(FileType.external, ArrayType(FileType.external)).foreach { dt =>
+      assert(variantGet("""{"uri": "a"}""", "$", dt).checkInputDataTypes().isFailure, dt)
+    }
+  }
+
+  test("variant_get to FILE: the public fields, by name") {
+    val row = evalInUtc(variantGet(
+      """{"uri": "s3://b/a", "offset": 1, "size": 2, "Content_Type": "text/plain", "x": 3}""",
+      "$", FileType())).asInstanceOf[InternalRow]
+    assert(row.numFields == FileType.FIELDS.length)
+    assert(row.getUTF8String(FileType.URI_INDEX).toString == "s3://b/a")
+    assert(row.getLong(FileType.OFFSET_INDEX) == 1L)
+    assert(row.getLong(FileType.SIZE_INDEX) == 2L)
+    assert(row.getUTF8String(FileType.CONTENT_TYPE_INDEX).toString == "text/plain")
+    assert(row.isNullAt(FileType.CHECKSUM_INDEX))
+    assert(row.isNullAt(FileType.INLINE_INDEX))
+    // A variant string does not hold the inline bytes, so an `inline` key is ignored.
+    val withInline = evalInUtc(variantGet("""{"uri": "a", "inline": "SU5MSU5F"}""", "$",
+      FileType())).asInstanceOf[InternalRow]
+    assert(withInline.isNullAt(FileType.INLINE_INDEX))
+    // A value that is not an object is not a FILE.
+    checkErrorInExpression[SparkRuntimeException](variantGet("1", "$", FileType()),
+      "INVALID_VARIANT_CAST", Map("value" -> "1", "dataType" -> "\"FILE\""))
+    checkEvaluation(tryVariantGet("1", "$", FileType()), null)
+  }
+
+  test("try_variant_get returns NULL for an invalid FILE value, like any failed cast") {
+    val invalid = Seq(
+      ("""{"size": 1}""", "CAST_TO_FILE_TYPE.NULL_URI", Map("sourceType" -> "\"VARIANT\"")),
+      ("""{"uri": null}""", "CAST_TO_FILE_TYPE.NULL_URI", Map("sourceType" -> "\"VARIANT\"")),
+      ("""{"uri": "a", "URI": "b"}""", "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+        Map("sourceType" -> "\"VARIANT\"", "fieldName" -> "`uri`")))
+    def checkFile(value: Any): InternalRow = {
+      assert(value != null)
+      val row = value.asInstanceOf[InternalRow]
+      assert(row.getUTF8String(FileType.URI_INDEX).toString == "a")
+      row
+    }
+    // Keys match the FILE fields case-insensitively, whatever spark.sql.caseSensitive says.
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        for ((json, condition, parameters) <- invalid) {
+          checkEvaluation(tryVariantGet(json, "$", FileType()), null)
+          checkErrorInExpression[SparkRuntimeException](
+            variantGet(json, "$", FileType()), condition, parameters)
+          checkError(
+            exception = intercept[SparkRuntimeException](
+              evalInUtc(variantGet(json, "$", FileType()))),
+            condition = condition,
+            sqlState = "22023",
+            parameters = parameters)
+        }
+        checkFile(evalInUtc(variantGet("""{"URI": "a"}""", "$", FileType())))
+      }
+    }
+    checkFile(evalInUtc(variantGet("""{"uri": "a"}""", "$", FileType())))
+    checkFile(evalInUtc(tryVariantGet("""{"uri": "a"}""", "$", FileType())))
+    // A field that fails to cast is NULL, and the row with a valid uri is kept.
+    val badSize = checkFile(
+      evalInUtc(tryVariantGet("""{"uri": "a", "size": "big"}""", "$", FileType())))
+    assert(badSize.isNullAt(FileType.SIZE_INDEX))
+
+    // Only the invalid element or field is NULL, as for other nested variant casts.
+    val array = evalInUtc(tryVariantGet("""[{"uri": "a"}, {"size": 1}]""", "$",
+      ArrayType(FileType()))).asInstanceOf[ArrayData]
+    assert(array.numElements() == 2 && !array.isNullAt(0) && array.isNullAt(1))
+    // TRY_CAST from VARIANT casts with failOnError = false too.
+    val tryCast = Cast(Literal(parseJson("""[{"uri": "a"}, {"size": 1}]""")),
+      ArrayType(FileType()), Some("UTC"), EvalMode.TRY).eval().asInstanceOf[ArrayData]
+    assert(tryCast.numElements() == 2 && !tryCast.isNullAt(0) && tryCast.isNullAt(1))
+    val struct = evalInUtc(tryVariantGet("""{"f": {"size": 1}, "g": 1}""", "$",
+      new StructType().add("f", FileType()).add("g", IntegerType))).asInstanceOf[InternalRow]
+    assert(struct.isNullAt(0) && struct.getInt(1) == 1)
+  }
+
+  test("a FILE cannot be cast to a variant yet") {
+    val file = Literal.create(null, FileType())
+    assert(Cast(file, VariantType).checkInputDataTypes().isFailure)
+    assert(ToVariantObject(Literal.create(null, ArrayType(FileType())))
+      .checkInputDataTypes().isFailure)
   }
 }

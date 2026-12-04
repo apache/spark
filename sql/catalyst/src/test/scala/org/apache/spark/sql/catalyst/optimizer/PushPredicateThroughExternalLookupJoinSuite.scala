@@ -31,11 +31,26 @@ import org.apache.spark.sql.catalyst.plans.logical.{ExternalLookupJoin, Join, Jo
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DoubleType, IntegerType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.udf.worker.UDFWorkerSpecification
 
 class PushPredicateThroughExternalLookupJoinSuite extends PlanTest {
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    SQLConf.get.setConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED, true)
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      SQLConf.get.unsetConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED)
+    } finally {
+      super.afterAll()
+    }
+  }
+
   private object Optimize extends RuleExecutor[LogicalPlan] {
     val batches = Batch("Push down predicates", FixedPoint(10), PushDownPredicates) :: Nil
   }
@@ -281,6 +296,28 @@ class PushPredicateThroughExternalLookupJoinSuite extends PlanTest {
     comparePlans(
       Optimize.execute(inner.where(bothSidesConjunct && throwing)),
       expectedJoin(inner, conjuncts = Seq(keysEqual, bothSidesConjunct)).where(throwing))
+  }
+
+  test("SPARK-62137: keep a filter conjunct that can fail above an inner, left semi or left " +
+    "anti join after a throwing conjunct of its condition") {
+    // The condition of an inner, left semi or left anti join decides which stream rows reach the
+    // filter above it, so after its throwing conjunct, a filter conjunct that can fail, as an
+    // addition in ANSI mode can, stays above the join, while one that cannot fail moves. A left
+    // outer join keeps every stream row, so both move below it.
+    val throwing =
+      If(streamKey < 0, Cast(new RaiseError(Literal("bad")), BooleanType), streamKey =!= 2)
+    val canFail = Add(streamKey, Literal(1), NumericEvalContext(EvalMode.ANSI)) > 0
+    lookupJoinTypes.foreach { joinType =>
+      val join = lookupJoin(joinType, keysEqual, throwing)
+      val expected = if (joinType == LeftOuter) {
+        expectedJoin(join, stream.where(canFail && streamKey > 1),
+          conjuncts = Seq(keysEqual, throwing))
+      } else {
+        expectedJoin(join, stream.where(streamKey > 1), conjuncts = Seq(keysEqual, throwing))
+          .where(canFail)
+      }
+      comparePlans(Optimize.execute(join.where(canFail && streamKey > 1)), expected)
+    }
   }
 
   test("a filter that rejects null lookup columns turns a left outer lookup join into inner") {

@@ -33,11 +33,6 @@
 .vscode
 artifacts/
 /lib/
-R-unit-tests.log
-R/unit-tests.out
-R/cran-check.out
-R/pkg/vignettes/sparkr-vignettes.html
-R/pkg/tests/fulltests/Rplots.pdf
 build/*.jar
 build/apache-maven*
 build/scala*
@@ -64,7 +59,6 @@ sql/docs
 sql/mkdocs.yml
 sql/site
 lib_managed/
-lint-r-report.log
 lint-js-report.log
 log/
 logs/
