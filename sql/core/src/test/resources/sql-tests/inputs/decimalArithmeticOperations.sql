@@ -122,4 +122,15 @@ select 1.0123456789012345678901234567890123456e31BD / 1.0;
 select 1.0123456789012345678901234567890123456e31BD / 0.1;
 select 1.0123456789012345678901234567890123456e31BD / 10.0;
 
+-- SPARK-62676: comparisons whose common type exceeds the max precision compare exactly
+select cast(1.0005 as decimal(38, 6)) = cast(1.001 as decimal(38, 3)),
+  cast(1.0005 as decimal(38, 6)) < cast(1.001 as decimal(38, 3)),
+  cast(1.0005 as decimal(38, 6)) >= cast(1.001 as decimal(38, 3));
+select cast(1.0005 as decimal(38, 6)) in (cast(1.001 as decimal(38, 3)), null),
+  cast(1.0005 as decimal(38, 6)) not in (cast(1.001 as decimal(38, 3)), 2);
+select cast(5 as bigint) = cast(5.00000000000000000001 as decimal(38, 20)),
+  cast(5 as bigint) < cast(5.00000000000000000001 as decimal(38, 20));
+select map_contains_key(map(cast(1.0005 as decimal(38, 6)), 0), cast(1.001 as decimal(38, 3))),
+  map_contains_key(map(cast(1.001 as decimal(38, 3)), 0), cast(1.0005 as decimal(38, 6)));
+
 drop table decimals_test;
