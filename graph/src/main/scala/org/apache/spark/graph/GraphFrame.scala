@@ -20,6 +20,7 @@ package org.apache.spark.graph
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
 import org.apache.spark.graph.lib.{AggregateMessages, AggregateNeighbors}
+import org.apache.spark.graph.lib.connectivity.AllPaths
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
@@ -524,6 +525,17 @@ class GraphFrame private (
    * @since 4.5.0
    */
   def aggregateNeighbors: AggregateNeighbors = new AggregateNeighbors(this)
+
+  /**
+   * All simple paths between the selected vertices. See `AllPaths` for detailed documentation.
+   *
+   * @return
+   *   a new `AllPaths` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def allPaths: AllPaths = new AllPaths(this)
 
   /**
    * A string representation of the graph schema, with "id" first among the vertex columns and
