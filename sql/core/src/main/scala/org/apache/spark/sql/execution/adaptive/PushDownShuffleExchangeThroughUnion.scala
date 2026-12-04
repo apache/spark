@@ -22,6 +22,7 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Expression, SessionWindow, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.TransformExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial => PartialAggregate}
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
 import org.apache.spark.sql.catalyst.plans.physical.{
@@ -801,13 +802,14 @@ case class PushDownShuffleExchangeThroughUnion(
    * is also how the callers ask how many children move and whether any of them is laid out at
    * all.
    *
-   * A keyed target also has to be a template `EnsureRequirements` would admit and one Spark can
-   * evaluate, which is `KeyedShuffleSpec(keyed, required).canCreatePartitioning` and
-   * `canEvaluatePartitioning`. The rebuilt union's layout is a result and cannot answer for the
-   * template, so the question is settled here. It compares the target, in the union's attributes,
-   * with `required`, in the consumer's; a project between the exchange and the union can rename
-   * the attribute the requirement names, and the target is then declined. That shape is
-   * unreachable: the logical optimizer pushes a deterministic project into the union's children.
+   * A keyed target also has to be a template `EnsureRequirements` would admit, and Spark must be
+   * able to evaluate the target's own expressions, because this rule retargets the other children
+   * onto them; `EnsureRequirements` rebuilds them through `createPartitioning` instead. The
+   * rebuilt union's layout is a result and cannot answer for the template, so the question is
+   * settled here. It compares the target, in the union's attributes, with `required`, in the
+   * consumer's; a project between the exchange and the union can rename the attribute the
+   * requirement names, and the target is then declined. That shape is unreachable: the logical
+   * optimizer pushes a deterministic project into the union's children.
    */
   private def candidateTargets(
       layouts: Seq[Seq[Partitioning with Expression]],
@@ -836,7 +838,12 @@ case class PushDownShuffleExchangeThroughUnion(
         val admitted = target match {
           case keyed: KeyedPartitioning =>
             val targetSpec = KeyedShuffleSpec(keyed, required)
-            targetSpec.canEvaluatePartitioning && targetSpec.canCreatePartitioning
+            // This rule evaluates the target's own expressions; ask quietly, it may not be chosen.
+            val ownExpressionsEvaluable = keyed.expressions.forall {
+              case t: TransformExpression => t.isEvaluableQuietly.getOrElse(false)
+              case _ => true
+            }
+            ownExpressionsEvaluable && targetSpec.canCreatePartitioning
           case _ => true
         }
         if (admitted) {

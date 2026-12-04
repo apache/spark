@@ -1142,11 +1142,8 @@ case class EnsureRequirements(
         // `positions` index the layout `g` reports, while `g.child` holds the raw partition
         // expressions, so they are composed rather than replaced. The two index spaces differ
         // whenever `g` already projects, which happens on two paths. `resolveChild` projects a
-        // co-partitioned child onto its cluster keys before the pairing declines, and the two
-        // derivations disagree about which positions those are. `positionsCoveringClusterKeys`
-        // also keeps an expression that *is* a cluster key, where `KeyedShuffleSpec.keyPositions`
-        // reads an expression's reference. And a re-run reads the positions off a report an
-        // earlier pass already projected.
+        // co-partitioned child onto its cluster keys before the pairing declines, and a re-run
+        // reads the positions off a report an earlier pass already projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
         val newGroupPartitions = GroupPartitionsExec(
           g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)
