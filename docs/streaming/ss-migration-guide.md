@@ -83,23 +83,36 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 - Since Spark 4.5, the internal config
   `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` is retired and has no effect.
-  Spark always fails a streaming query in which a stateful operator follows an operator that can
-  emit rows older than the watermark: a streaming aggregation or `distinct` in Update or Complete
-  output mode, or `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an
-  event time timeout. The downstream operator would drop those rows as late, so the query could
-  return wrong results. The only exception is a session that turns off all streaming
+  Spark always fails a streaming query in which a stateful operator follows one of these operators,
+  because the query can return wrong results:
+  - A streaming aggregation or `distinct` in Update or Complete output mode. It emits a row again
+    each time the row changes (Update) or every row at each trigger (Complete), and the downstream
+    operator takes each emitted row as a new row. The downstream operator can also drop rows older
+    than the watermark as late.
+  - `flatMapGroupsWithState`, `mapGroupsWithState` or `applyInPandasWithState` with an event time
+    timeout. It can emit rows older than the watermark, which the downstream operator can drop as
+    late.
+
+  A `dropDuplicates` whose columns do not include the event time column does not count as such a
+  downstream operator. The only exception to the failure is a session that turns off all streaming
   unsupported-operation checks with `spark.sql.streaming.unsupportedOperationCheck`. Earlier
-  versions let such a query run, with only a warning, when the config was set to `false`. Setting
-  the config no longer skips the check; it only logs a warning that it is retired and ignored. Such
-  a query also fails when it restarts from an existing checkpoint. To fix it, follow the error
-  message. For an aggregation or `distinct`, run the query in Append output mode; then each
-  streaming aggregation and `distinct` must group by a column that has a watermark,
-  `mapGroupsWithState` must be replaced with `flatMapGroupsWithState` in Append mode, and a
-  real-time trigger cannot be used. For an event time timeout, use `transformWithState` with an
-  event time column instead. In both cases, you can instead run the downstream stateful operator in
-  a separate query. A rewrite that adds, removes or replaces a stateful operator must start from a
-  new checkpoint location. (See [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) for
-  more details.)
+  versions let such a query run, with only a warning, when the config was set to `false`. Some of
+  those queries returned correct results, because their downstream operator dropped or re-counted no
+  rows; they fail now too. Setting the config no longer skips the check; it only logs a warning that
+  it is retired and ignored. Such a query also fails when it restarts from an existing checkpoint.
+  To fix it, follow the error message:
+  - For an aggregation or `distinct`, run the query in Append output mode. In that mode, each
+    streaming aggregation and `distinct` must group by a column that has a watermark,
+    `mapGroupsWithState` must be replaced with `flatMapGroupsWithState` in Append mode, streaming
+    data cannot be sorted, and a real-time trigger cannot be used.
+  - For an event time timeout, use `transformWithState` with an event time column instead.
+  - In both cases, you can instead run the downstream stateful operator in a separate query that
+    reads the output of the upstream operator from a sink. After an aggregation or `distinct` in
+    Update or Complete output mode, that query reads a row again each time it is written, so it must
+    handle updated rows.
+
+  A rewrite that adds, removes or replaces a stateful operator must start from a new checkpoint
+  location. (See [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) for more details.)
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
