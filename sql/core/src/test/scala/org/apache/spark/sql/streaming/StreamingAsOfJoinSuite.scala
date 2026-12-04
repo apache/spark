@@ -107,6 +107,30 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("stream-static ASOF join with a static ASOF JOIN USING of a CTE with itself") {
+    withTradeQuoteViews { input =>
+      val joined = sql(
+        """
+          |WITH q AS (SELECT * FROM static_quotes)
+          |SELECT t.trade_time, t.symbol, p.prev_bid
+          |FROM streaming_trades t ASOF JOIN (
+          |  SELECT cur.quote_time, symbol, prev.bid_price AS prev_bid
+          |  FROM q cur LEFT ASOF JOIN q prev
+          |    MATCH_CONDITION (cur.quote_time > prev.quote_time) USING (symbol)) p
+          |  MATCH_CONDITION (t.trade_time >= p.quote_time)
+          |  ON t.symbol = p.symbol
+          |""".stripMargin)
+
+      testStream(joined)(
+        AddData(input,
+          (timestamp("2026-06-29 10:00:09"), "AAPL", 100),
+          (timestamp("2026-06-29 10:00:09"), "MSFT", 50)),
+        CheckNewAnswer(
+          Row(timestamp("2026-06-29 10:00:09"), "AAPL", 18010),
+          Row(timestamp("2026-06-29 10:00:09"), "MSFT", null)))
+    }
+  }
+
   Seq("inner", "left").foreach { joinType =>
     test(s"SPARK-62248: stream-static DataFrame $joinType as-of join") {
       withTradeQuoteViews { input =>
