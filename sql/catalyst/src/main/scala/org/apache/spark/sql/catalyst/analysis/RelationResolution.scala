@@ -490,8 +490,9 @@ class RelationResolution(
     // A shared cache match only proves that the catalog, identifier, table ID and state options
     // are equal. It does not prove that the cached table is the snapshot the transaction pinned,
     // or that it carries the transaction's state. Keep the table loaded through the transaction
-    // catalog instead. Cached data can still be reused after planning, when the connector
-    // accepts the cached scans through `Transaction.registerScans`.
+    // catalog instead. Cached data can still be reused during subsequent logical cache
+    // substitution, before optimization and physical planning, when the connector accepts
+    // the cached scans through `Transaction.registerScans`.
     if (catalogManager.transaction.exists(_.catalog.name == catalog.name)) {
       None
     } else {
