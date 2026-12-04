@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.Arrays
+
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.{ParallelCollectionRDD, RDD}
 import org.apache.spark.serializer.Serializer
@@ -28,6 +30,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.metric.{SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.execution.python.HybridRowQueue
+import org.apache.spark.unsafe.array.ByteArrayMethods
 
 /**
  * The operator takes limited number of elements from its child operator.
@@ -414,38 +417,142 @@ case class TakeOrderedAndProjectExec(
 object TakeOrderedAndProjectExec {
   /**
    * Returns the `num` smallest rows of `input` by `ord`, in ascending order. Unlike
-   * `Utils.takeOrdered(input.map(_.copy()), num)`, this copies a row only when it is actually
-   * retained in the bounded top-K, rather than copying every input row up front. This matters
-   * because `input` typically yields a single reused `UnsafeRow`, so only the retained rows need
-   * a detached copy.
+   * `Utils.takeOrdered(input.map(_.copy()), num)`, this copies a row only when it enters the
+   * bounded top-K buffer, rather than copying every input row up front. This matters because
+   * `input` typically yields a single reused `UnsafeRow`, so only rows that pass the current
+   * threshold need a detached copy.
    */
   private[execution] def takeOrderedByCopyOnRetain(
       input: Iterator[InternalRow],
       num: Int,
       ord: Ordering[InternalRow]): Iterator[InternalRow] = {
-    if (num <= 0) {
+    if (num <= 0 || !input.hasNext) {
       return Iterator.empty
     }
-    // Max-heap by `ord` (via ord.reverse): the head is the largest of the retained rows, i.e. the
-    // eviction threshold. A row is copied only when it enters the heap.
-    val heap =
-      new java.util.PriorityQueue[InternalRow](math.max(1, math.min(num, 1024)), ord.reverse)
-    while (input.hasNext) {
-      val row = input.next()
-      if (heap.size < num) {
-        heap.add(row.copy())
-      } else if (ord.compare(row, heap.peek()) < 0) {
-        heap.poll()
-        heap.add(row.copy())
+    if (num == 1) {
+      var best = input.next().copy()
+      while (input.hasNext) {
+        val row = input.next()
+        if (ord.compare(row, best) < 0) {
+          best = row.copy()
+        }
+      }
+      return Iterator.single(best)
+    }
+
+    val maxArrayLen = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+    val trimSize = if (num <= maxArrayLen / 2) num * 2 else maxArrayLen
+    var buf = new Array[InternalRow](math.min(num, 1024))
+    var size = 0
+    var threshold: InternalRow = null
+
+    // Fill up to `num` copied rows, tracking the maximum as the initial rejection threshold.
+    while (size < num && input.hasNext) {
+      val row = input.next().copy()
+      if (size == buf.length) {
+        buf = Arrays.copyOf(buf, math.min(trimSize.toLong, buf.length.toLong * 2L).toInt)
+      }
+      buf(size) = row
+      size += 1
+      if (threshold == null || ord.compare(row, threshold) > 0) {
+        threshold = row
       }
     }
-    // Drain into ascending order: poll yields the largest remaining row first under ord.reverse.
-    val result = new Array[InternalRow](heap.size)
-    var i = result.length
-    while (i > 0) {
-      i -= 1
-      result(i) = heap.poll()
+
+    // Only copy a live row when it is strictly smaller than the current threshold. Whenever the
+    // buffer reaches `trimSize`, partition down to the `num` smallest and tighten `threshold`.
+    while (input.hasNext) {
+      val row = input.next()
+      if (ord.compare(row, threshold) < 0) {
+        if (size == buf.length) {
+          buf = Arrays.copyOf(buf, math.min(trimSize.toLong, buf.length.toLong * 2L).toInt)
+        }
+        buf(size) = row.copy()
+        size += 1
+        if (size == trimSize) {
+          threshold = partitionTopK(buf, num, size, ord)
+          Arrays.fill(buf.asInstanceOf[Array[Object]], num, size, null)
+          size = num
+        }
+      }
     }
+
+    if (size > num) {
+      partitionTopK(buf, num, size, ord)
+      size = num
+    }
+    Arrays.sort(buf, 0, size, ord)
+    val result = if (buf.length == size) buf else Arrays.copyOf(buf, size)
     result.iterator
+  }
+
+  /**
+   * Partitions `buf[0 until size]` in place so that `buf[0 until num]` holds the `num` smallest
+   * elements by `ord` and `buf(num - 1)` is the maximum among them. Returns `buf(num - 1)`.
+   */
+  private def partitionTopK(
+      buf: Array[InternalRow],
+      num: Int,
+      size: Int,
+      ord: Ordering[InternalRow]): InternalRow = {
+    val target = num - 1
+    var left = 0
+    var right = size - 1
+    // Cap partition rounds (introselect) so adversarial inputs stay O(size log size).
+    var maxSteps = (32 - Integer.numberOfLeadingZeros(size)) * 3
+    while (left < right) {
+      if (maxSteps == 0) {
+        Arrays.sort(buf, left, right + 1, ord)
+        return buf(target)
+      }
+      maxSteps -= 1
+      val mid = (left + right) >>> 1
+      val pivot = medianOfThree(buf(left), buf(mid), buf(right), ord)
+      // 3-way partition: [left..lt-1] < pivot, [lt..gt] == pivot, [gt+1..right] > pivot.
+      var lt = left
+      var i = left
+      var gt = right
+      while (i <= gt) {
+        val cmp = ord.compare(buf(i), pivot)
+        if (cmp < 0) {
+          val tmp = buf(lt)
+          buf(lt) = buf(i)
+          buf(i) = tmp
+          lt += 1
+          i += 1
+        } else if (cmp > 0) {
+          val tmp = buf(i)
+          buf(i) = buf(gt)
+          buf(gt) = tmp
+          gt -= 1
+        } else {
+          i += 1
+        }
+      }
+      if (target < lt) {
+        right = lt - 1
+      } else if (target > gt) {
+        left = gt + 1
+      } else {
+        return buf(target)
+      }
+    }
+    buf(target)
+  }
+
+  private def medianOfThree(
+      a: InternalRow,
+      b: InternalRow,
+      c: InternalRow,
+      ord: Ordering[InternalRow]): InternalRow = {
+    if (ord.compare(a, b) <= 0) {
+      if (ord.compare(b, c) <= 0) b
+      else if (ord.compare(a, c) <= 0) c
+      else a
+    } else {
+      if (ord.compare(a, c) <= 0) a
+      else if (ord.compare(b, c) <= 0) c
+      else b
+    }
   }
 }
