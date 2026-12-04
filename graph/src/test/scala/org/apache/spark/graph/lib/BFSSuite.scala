@@ -24,7 +24,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
-import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.functions.{array, col}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
@@ -297,6 +297,48 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
       Seq(("a", "z"), ("z", "c"), ("a", "b"), ("b", "c")).toDF("src", "dst"))
     withPaths(dangling.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "c")) { paths =>
       checkAnswer(vertexIds(paths, 2), Row(Seq("a", "b", "c")))
+    }
+  }
+
+  test("NULL in the conditions and in the edge filter is false") {
+    // "b" has no kind, and the edge a -> c has no weight.
+    val nulls = GraphFrame(
+      Seq[(String, String)](("a", "start"), ("b", null), ("c", "end"), ("d", "end"))
+        .toDF("id", "kind"),
+      Seq[(String, String, Integer)](("a", "c", null), ("a", "b", 1), ("b", "d", 1))
+        .toDF("src", "dst", "weight"))
+    withPaths(nulls.bfs.fromExpr(col("kind") === "start").toExpr(col("kind") === "end")) {
+      paths => checkAnswer(vertexIds(paths, 1), Row(Seq("a", "c")))
+    }
+    // a -> c is not used, and "b", with a NULL target condition, is not a target.
+    withPaths(
+      nulls.bfs
+        .fromExpr(col("kind") === "start")
+        .toExpr(col("kind") === "end")
+        .edgeFilter(col("weight") > 0)) { paths =>
+      checkAnswer(vertexIds(paths, 2), Row(Seq("a", "b", "d")))
+    }
+    // "b", with a NULL start condition, is not a start: b -> d would be shorter.
+    withPaths(
+      nulls.bfs
+        .fromExpr(col("kind") =!= "end")
+        .toExpr(col("kind") === "end")
+        .edgeFilter(col("weight") > 0)) { paths =>
+      checkAnswer(vertexIds(paths, 2), Row(Seq("a", "b", "d")))
+    }
+  }
+
+  test("unresolved columns fail also when there is nothing to search") {
+    Seq(
+      g.bfs.fromExpr(col("unknown") === 1).toExpr(col("id") === "b"),
+      g.bfs.fromExpr(col("id") === "a").toExpr(col("unknown") === 1),
+      // No start vertex: the search would stop before it reads the edges.
+      g.bfs
+        .fromExpr(col("id") === "none")
+        .toExpr(col("id") === "b")
+        .edgeFilter(col("unknown") === 1)).foreach { bfs =>
+      val e = intercept[AnalysisException](bfs.run())
+      assert(e.getCondition.startsWith("UNRESOLVED_COLUMN"), e.getMessage)
     }
   }
 
