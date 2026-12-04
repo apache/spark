@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 import java.util.ArrayDeque
 
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation, ViewResolution}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -39,6 +39,7 @@ class ViewResolver(
     with ResolverMetricTracker
     {
   private val cteRegistry = resolver.getCteRegistry
+  private val scopes = resolver.getNameScopes
   private val sourceUnresolvedRelationStack = new ArrayDeque[UnresolvedRelation]
   private val viewResolutionContextStack = new ArrayDeque[ViewResolutionContext]
 
@@ -90,7 +91,7 @@ class ViewResolver(
    *     [[UnresolvedRelation.options]].
    */
   override def resolve(unresolvedView: View): View = {
-    val (resolvedChild, usedViewResolutionContext) = withViewResolutionContext(unresolvedView) {
+    val (resolvedViewQuery, usedViewResolutionContext) = withViewResolutionContext(unresolvedView) {
       SQLConf.withExistingConf(
         View.effectiveSQLConf(
           configs = unresolvedView.desc.viewSQLConfigs,
@@ -109,6 +110,11 @@ class ViewResolver(
       }
     }
 
+    val resolvedChild =
+      ViewResolution.withQueryCharVarcharTypes(unresolvedView.desc, resolvedViewQuery)
+    if (resolvedChild ne resolvedViewQuery) {
+      scopes.overwriteOutputAndExtendHiddenOutput(output = resolvedChild.output)
+    }
     resolvedChild.setAnalyzed()
 
     val options = if (sourceUnresolvedRelationStack.isEmpty()) {

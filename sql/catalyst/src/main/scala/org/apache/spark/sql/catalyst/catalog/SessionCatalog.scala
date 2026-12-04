@@ -1201,7 +1201,8 @@ class SessionCatalog(
       ** For legacy behavior, we cast the column to the expected type using safe cast only.
       ** For schema compensation, we cast the column to the expected type using any cast
       *  in ansi mode.
-      ** For schema (type) evolution, we take the column as is.
+      ** For schema (type) evolution, we take the column as is. Its CHAR/VARCHAR type replaces
+      *  the stored one once it is resolved, see `ViewResolution.withQueryCharVarcharTypes`.
       */
       case SchemaBinding => UpCast(col, toField.dataType)
       case SchemaUnsupported => if (conf.viewSchemaCompensation) {
