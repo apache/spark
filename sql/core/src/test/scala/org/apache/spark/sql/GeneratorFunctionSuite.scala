@@ -18,11 +18,12 @@
 package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Expression, Generator}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Generator, Unnest}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.Generate
 import org.apache.spark.sql.catalyst.trees.LeafLike
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -835,7 +836,9 @@ class GeneratorFunctionSuite extends SharedSparkSession {
   }
 
   test("SPARK-62411: nested fields are pruned through UNNEST as through explode") {
-    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
       withTempView("docs") {
         spark.range(3)
           .selectExpr("id",
@@ -900,6 +903,134 @@ class GeneratorFunctionSuite extends SharedSparkSession {
         checkAnswer(
           sql("SELECT doc.a[1].x, item FROM docs, LATERAL UNNEST(doc.items) AS u(item)"),
           Row(3, 7) :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST does not run a failing extraction below a join") {
+    withSQLConf(
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("a", "b") {
+        // `doc.a[1]` is out of bounds on the row of `a` that the join drops.
+        spark.range(1, 3)
+          .selectExpr("id AS k", "named_struct('ts', concat('t', id), 'a', IF(id = 1, " +
+            "array(named_struct('items', array(0), 'z', 0), " +
+            "named_struct('items', array(7, 8), 'z', 0)), " +
+            "array(named_struct('items', array(0), 'z', 0)))) AS doc")
+          .createOrReplaceTempView("a")
+        spark.range(1, 2).selectExpr("id AS k").createOrReplaceTempView("b")
+        val from = "FROM a JOIN b ON a.k = b.k, LATERAL UNNEST(a.doc.a[1].items) AS u(item)"
+        checkAnswer(sql(s"SELECT a.k, a.doc.ts, item $from"),
+          Row(1L, "t1", 7) :: Row(1L, "t1", 8) :: Nil)
+        checkAnswer(sql(s"SELECT a.k, item $from"), Row(1L, 7) :: Row(1L, 8) :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST does not run a failing extraction of the plan below it") {
+    withSQLConf(
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("a", "b") {
+        // `doc.a[1]` is out of bounds on the row of `a` with no match in `b`.
+        spark.range(1, 3)
+          .selectExpr("id AS k", "named_struct('ts', concat('t', id), 'extra', 'x', " +
+            "'a', IF(id = 1, array(named_struct('x', 0), named_struct('x', 5)), " +
+            "array(named_struct('x', 0))), 'items', array(id * 10, id * 10 + 1)) AS doc")
+          .createOrReplaceTempView("a")
+        spark.range(1, 2).selectExpr("id AS k", "id AS x").createOrReplaceTempView("b")
+        // The failure needs an UNNEST above a sort-merge join, which evaluates its inputs eagerly.
+        def unnestOverJoin(df: DataFrame): Generate = {
+          assert(df.queryExecution.sparkPlan.exists(_.isInstanceOf[SortMergeJoinExec]),
+            df.queryExecution.sparkPlan)
+          df.queryExecution.optimizedPlan
+            .collectFirst { case g: Generate if g.generator.isInstanceOf[Unnest] => g }
+            .getOrElse(fail(s"No UNNEST in ${df.queryExecution.optimizedPlan}"))
+        }
+        val matched = Row(1L, "t1", 10L) :: Row(1L, "t1", 11L) :: Nil
+        Seq(
+          "SELECT a.k, a.doc.ts, item FROM a JOIN b ON a.k = b.k AND a.doc.a[1].x > b.x, " +
+            "LATERAL UNNEST(a.doc.items) AS u(item)" -> matched,
+          "SELECT a.k, a.doc.ts, item FROM a LEFT JOIN b ON a.k = b.k AND a.doc.a[1].x > 0, " +
+            "LATERAL UNNEST(a.doc.items) AS u(item)" ->
+            (matched ++ (Row(2L, "t2", 20L) :: Row(2L, "t2", 21L) :: Nil)),
+          "SELECT t.k, t.d.ts, item FROM (SELECT a.k, a.doc AS d FROM a JOIN b " +
+            "ON a.k = b.k AND a.doc.a[1].x > b.x) t, LATERAL UNNEST(t.d.items) AS u(item)" ->
+            matched,
+          "SELECT t.v, item FROM (SELECT a.doc, a.doc.a[1].x AS v FROM a JOIN b ON a.k = b.k) t, " +
+            "LATERAL UNNEST(t.doc.items) AS u(item)" -> (Row(5, 10L) :: Row(5, 11L) :: Nil),
+          // The read and the struct are linked by an alias defined below the read.
+          "SELECT t.v, item FROM (SELECT s.doc, s.d.a[1].x AS v FROM (SELECT a.doc, a.doc AS d " +
+            "FROM a JOIN b ON a.k = b.k) s) t, LATERAL UNNEST(t.doc.items) AS u(item)" ->
+            (Row(5, 10L) :: Row(5, 11L) :: Nil),
+          "SELECT t.v, item FROM (SELECT s.d, s.doc.a[1].x AS v FROM (SELECT a.doc, a.doc AS d " +
+            "FROM a JOIN b ON a.k = b.k) s) t, LATERAL UNNEST(t.d.items) AS u(item)" ->
+            (Row(5, 10L) :: Row(5, 11L) :: Nil),
+          "SELECT t.k, t.doc.ts, item FROM (SELECT k, doc FROM a WHERE k = 1 UNION ALL " +
+            "SELECT a.k, a.doc FROM a JOIN b ON a.k = b.k AND a.doc.a[1].x > b.x) t, " +
+            "LATERAL UNNEST(t.doc.items) AS u(item)" -> (matched ++ matched)
+        ).foreach { case (query, expected) =>
+          val df = sql(query)
+          unnestOverJoin(df)
+          checkAnswer(df, expected)
+        }
+        // A struct that the plan below reads only through field reads is still pruned.
+        val pruned = sql("SELECT a.k, a.doc.ts, item FROM a JOIN b ON a.k = b.k, " +
+          "LATERAL UNNEST(a.doc.items) AS u(item)")
+        val generate = unnestOverJoin(pruned)
+        checkAnswer(pruned, matched)
+        assert(generate.requiredChildOutput.forall(!_.dataType.isInstanceOf[StructType]),
+          generate.requiredChildOutput)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST does not run a failing index that defines a column below it") {
+    withSQLConf(
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("a", "b") {
+        // `doc.a[1]` is out of bounds on the row of `a` that the join drops.
+        spark.range(1, 3)
+          .selectExpr("id AS k", "named_struct('ts', concat('t', id), 'a', IF(id = 1, " +
+            "array(named_struct('items', array(0), 'z', 0), " +
+            "named_struct('items', array(7, 8), 'z', 5)), " +
+            "array(named_struct('items', array(0), 'z', 0))), 'more', array(id * 10)) AS doc")
+          .createOrReplaceTempView("a")
+        spark.range(1, 2).selectExpr("id AS k").createOrReplaceTempView("b")
+        // The failure needs an UNNEST above a sort-merge join, which evaluates its inputs eagerly.
+        def unnestInput(df: DataFrame): Seq[Attribute] = {
+          assert(df.queryExecution.sparkPlan.exists(_.isInstanceOf[SortMergeJoinExec]),
+            df.queryExecution.sparkPlan)
+          df.queryExecution.optimizedPlan
+            .collectFirst { case g: Generate if g.generator.isInstanceOf[Unnest] => g.child }
+            .getOrElse(fail(s"No UNNEST in ${df.queryExecution.optimizedPlan}"))
+            .output
+        }
+        val join = "FROM a JOIN b ON a.k = b.k"
+        Seq(
+          s"SELECT t.k, item FROM (SELECT a.k, a.doc.a[1] AS f $join) t, " +
+            "LATERAL UNNEST(t.f.items) AS u(item)" -> (Row(1L, 7) :: Row(1L, 8) :: Nil),
+          s"SELECT t.f.z, item FROM (SELECT a.doc.more AS m, a.doc.a[1] AS f $join) t, " +
+            "LATERAL UNNEST(t.m) AS u(item)" -> (Row(5, 10L) :: Nil),
+          // element_at and field reads below the UNNEST still let it prune.
+          s"SELECT t.k, item FROM (SELECT a.k, element_at(a.doc.a, 2) AS f $join) t, " +
+            "LATERAL UNNEST(t.f.items) AS u(item)" -> (Row(1L, 7) :: Row(1L, 8) :: Nil),
+          s"SELECT a.k, item $join AND a.doc.ts = 't1', LATERAL UNNEST(a.doc.more) AS u(item)" ->
+            (Row(1L, 10L) :: Nil)
+        ).zip(Seq(false, false, true, true)).foreach { case ((query, expected), pruned) =>
+          val df = sql(query)
+          val input = unnestInput(df)
+          checkAnswer(df, expected)
+          assert(input.forall(!_.dataType.isInstanceOf[StructType]) == pruned, s"$query: $input")
+        }
       }
     }
   }
