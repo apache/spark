@@ -249,29 +249,37 @@ class MapStateSuite extends StateVariableSuiteBase {
       ImplicitGroupingKeyTracker.setImplicitKey("test_key")
 
       testState.updateValue("k1", "v1")
+      testState.updateValue("k2", "v2")
       val firstExpirationMs = testState.getTTLValue("k1").get._2
       assert(firstExpirationMs === timestampMs + 60000)
+      assert(testState.getTTLValue("k2").get._2 === firstExpirationMs)
 
-      // Seed the state left by older Spark: remove only the primary row.
+      // Seed the state left by older Spark: remove only the primary rows, so both TTL index
+      // entries stay behind. k2 is never written again, so its leftover entry has no primary row.
       val stalePrimaryKeys = store.iterator("testState").map(_.key.copy()).toSeq
-      assert(stalePrimaryKeys.size === 1)
-      store.remove(stalePrimaryKeys.head, "testState")
+      assert(stalePrimaryKeys.size === 2)
+      stalePrimaryKeys.foreach(store.remove(_, "testState"))
       assert(testState.getTTLValue("k1").isEmpty)
-      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq === Seq(firstExpirationMs))
+      assert(testState.getTTLValue("k2").isEmpty)
+      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq.sorted ===
+        Seq(firstExpirationMs, firstExpirationMs))
 
-      // Rewrite the key in a later batch with a later expiration.
+      // Rewrite only k1 in a later batch with a later expiration.
       timestampMs = 4000L
       testState.updateValue("k1", "v2")
       val secondExpirationMs = testState.getTTLValue("k1").get._2
       assert(secondExpirationMs === timestampMs + 60000)
       assert(testState.getKeyValuesInTTLState().map(_._2).toSeq.sorted ===
-        Seq(firstExpirationMs, secondExpirationMs))
+        Seq(firstExpirationMs, firstExpirationMs, secondExpirationMs))
 
-      // At the old expiry, drop the orphaned index entry and keep the rewritten row.
+      // At the old expiry, both leftover index entries are dropped and nothing is counted.
+      // k1 was rewritten with a later expiry, so its row stays. k2 has no row, so there is
+      // nothing to delete and nothing to count.
       assert(testState.clearExpiredStateForAllKeys(firstExpirationMs) === 0L)
       assert(testState.getWithoutEnforcingTTL("k1").contains("v2"))
       assert(testState.getTTLValue("k1").contains(("v2", secondExpirationMs)))
-      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq === Seq(secondExpirationMs))
+      assert(testState.getWithoutEnforcingTTL("k2").isEmpty)
+      assert(testState.getKeyValuesInTTLState().toSeq === Seq(("k1", secondExpirationMs)))
 
       // At the new expiry, remove the rewritten row as well.
       assert(testState.clearExpiredStateForAllKeys(secondExpirationMs) === 1L)
