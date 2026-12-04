@@ -1895,9 +1895,13 @@ Some of them are as follows.
     in the join keys while that input's key is not its event time. The join can emit old rows of
     that input, which the operator would drop as late. Spark follows the operator's event time
     down to the join through projections, generators, unions and the operators that pass their
-    input's columns through. Where it cannot follow it, for example through flatMapGroupsWithState
-    without an event-time timeout, every input whose rows the join emits counts, so the right
-    input of a left semi join never does. An input that has its event time only inside a struct,
+    input's columns through, and through an operator that computes new columns, such as a typed
+    map or mapInPandas, into all the columns of its inputs. The path ends at the event-time
+    column that transformWithState names, as Spark fails the query when transformWithState emits
+    a row at or below the watermark. Where Spark cannot follow the event time, that is through a
+    stateful operator that does not drop late rows by it, such as flatMapGroupsWithState without
+    an event-time timeout, every input whose rows the join emits counts, so the right input of a
+    left semi join never does. An input that has its event time only inside a struct,
     array or map column counts as never evicted.
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.

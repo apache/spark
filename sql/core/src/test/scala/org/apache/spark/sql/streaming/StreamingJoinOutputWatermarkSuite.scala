@@ -18,6 +18,7 @@
 package org.apache.spark.sql.streaming
 
 import java.io.File
+import java.sql.Timestamp
 
 import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
@@ -119,6 +120,59 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         testStream(query(otherLeft.join(otherRight, expr(oneSidedRange)), "rightTime"))(
           AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
       }
+    }
+  }
+
+  // The window reads the event-time column that transformWithState names, which Spark checks
+  // against the watermark, so the query runs and counts every joined row.
+  test("a range join bounded on one side only before transformWithState with an event-time " +
+      "column") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (rightInput, right) = input("right")
+      val result = left.join(right, expr(oneSidedRange)).select($"leftKey", $"leftTime")
+        .as[(Int, Timestamp)].groupByKey(_._1)
+        .transformWithState(new EmitInputRowsProcessor, "_2", OutputMode.Append())
+        .groupBy(window($"_2", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count")
+      testStream(result)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer(),
+        MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
+        AddData(rightInput, (2, 41L)), CheckNewAnswer((0L, 1L)),
+        MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
+        AddData(rightInput, (3, 101L)), CheckNewAnswer((40L, 2L)))
+    }
+  }
+
+  // A typed map computes its rows only from the joined rows of the same micro-batch, so its
+  // time comes from the bounded left input here, and the union's first input gives it the
+  // watermark the window reads. The same map over the right input is rejected.
+  test("a stream unioned with a typed map over a range join bounded on one side only") {
+    withJoinConf {
+      def query(key: String, time: String)
+          : (MemoryStream[(Int, Long)], MemoryStream[(Int, Long)], MemoryStream[(Int, Long)],
+            DataFrame) = {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        val (otherInput, other) = input("other")
+        val mapped = left.join(right, expr(oneSidedRange)).select(col(key), col(time))
+          .as[(Int, Timestamp)].map(identity).toDF("otherKey", "otherTime")
+        (leftInput, rightInput, otherInput, other.union(mapped)
+          .groupBy(window($"otherTime", "10 seconds")).count()
+          .select($"window.start".cast("long"), $"count"))
+      }
+      val (leftInput, rightInput, otherInput, accepted) = query("leftKey", "leftTime")
+      def addAll(other: Long, left: Long, right: Long): StreamAction =
+        StreamProgressLockedActions(Seq(AddData(otherInput, (7, other)),
+          AddData(leftInput, (left.toInt, left)), AddData(rightInput, (left.toInt, right))))
+      testStream(accepted)(
+        addAll(6L, 5L, 8L), CheckNewAnswer(),
+        addAll(40L, 40L, 40L), CheckNewAnswer(),
+        AddData(rightInput, (40, 41L)), CheckNewAnswer((0L, 2L)),
+        addAll(100L, 100L, 100L), CheckNewAnswer(),
+        AddData(rightInput, (100, 101L)), CheckNewAnswer((40L, 3L)))
+      val (otherLeftInput, _, _, rejected) = query("rightKey", "rightTime")
+      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
     }
   }
 
@@ -274,4 +328,15 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     assert(path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, false))
     assert(log.add(batchId, updated))
   }
+}
+
+/** Emits each input row as it arrives. */
+class EmitInputRowsProcessor
+  extends StatefulProcessor[Int, (Int, Timestamp), (Int, Timestamp)] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {}
+
+  override def handleInputRows(
+      key: Int,
+      rows: Iterator[(Int, Timestamp)],
+      timerValues: TimerValues): Iterator[(Int, Timestamp)] = rows
 }
