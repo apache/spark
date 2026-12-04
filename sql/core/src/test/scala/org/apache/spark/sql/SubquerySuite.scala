@@ -3777,4 +3777,71 @@ class SubquerySuite extends SharedSparkSession
       }
     }
   }
+
+  test("SPARK-62351: nondeterministic subquery in GROUP BY") {
+    withTempView("u", "v") {
+      sql("CREATE TEMP VIEW u AS SELECT * FROM VALUES (1, 10), (2, 20), (50, 30) AS u(a, b)")
+      sql("CREATE TEMP VIEW v AS SELECT * FROM VALUES (1), (2) AS v(c)")
+      // Nondeterministic subquery plans whose results do not depend on rand.
+      val values = "SELECT c FROM v WHERE rand(1) < 2"
+      val max = s"(SELECT max(c) FROM ($values))"
+      checkAnswer(sql(s"SELECT $max, count(*) FROM u GROUP BY $max"), Row(2, 3))
+      checkAnswer(
+        sql(s"SELECT a, a IN ($values), count(*) FROM u GROUP BY a, a IN ($values)"),
+        Seq(Row(1, true, 1), Row(2, true, 1), Row(50, false, 1)))
+      checkAnswer(
+        sql(s"SELECT a, EXISTS ($values), count(*) FROM u GROUP BY a, EXISTS ($values)"),
+        Seq(Row(1, true, 1), Row(2, true, 1), Row(50, true, 1)))
+      // The same subquery in the select list reads the grouping value. Otherwise `a` in it is
+      // neither grouped nor aggregated.
+      checkAnswer(
+        sql(s"SELECT a IN ($values), count(*) FROM u GROUP BY a IN ($values)"),
+        Seq(Row(true, 2), Row(false, 1)))
+
+      // Correlated subqueries.
+      val scalar = "(SELECT max(c) FROM v WHERE c = u.a AND rand(1) < 2)"
+      checkAnswer(
+        sql(s"SELECT $scalar, count(*) FROM u GROUP BY $scalar"),
+        Seq(Row(1, 1), Row(2, 1), Row(null, 1)))
+      checkAnswer(sql(s"SELECT count(*) FROM u GROUP BY $scalar"), Seq(Row(1), Row(1), Row(1)))
+      Seq(
+        "EXISTS (SELECT 1 FROM v WHERE c = u.a AND rand(1) < 2)",
+        "a IN (SELECT c FROM v WHERE c > u.a - 10 AND rand(1) < 2)").foreach { subquery =>
+        checkAnswer(
+          sql(s"SELECT a, $subquery, count(*) FROM u GROUP BY a, $subquery"),
+          Seq(Row(1, true, 1), Row(2, true, 1), Row(50, false, 1)))
+      }
+    }
+  }
+
+  test("SPARK-62351: nondeterministic subquery with other nondeterministic expressions in " +
+      "GROUP BY") {
+    withTempView("u", "v", "w") {
+      sql("CREATE TEMP VIEW u AS SELECT * FROM VALUES (1, 10), (2, 20), (50, 30) AS u(a, b)")
+      sql("CREATE TEMP VIEW v AS SELECT * FROM VALUES (1), (2) AS v(c)")
+      sql("CREATE TEMP VIEW w AS SELECT * FROM VALUES (true), (true) AS w(c)")
+      val max = "(SELECT max(c) FROM v WHERE rand(1) < 2)"
+      // The subquery in the select list is not the grouping expression and stays as it is.
+      checkAnswer(
+        sql(s"SELECT $max, count(*) FROM u GROUP BY shuffle(array($max))"),
+        Row(2, 3))
+
+      // The rand in the IN values is evaluated once, so `r` and `b` agree on every row.
+      val in = "(rand(1) < 0.5) IN (SELECT c FROM w WHERE rand(2) < 2)"
+      val rows = sql(
+        s"SELECT rand(1) < 0.5 AS r, $in AS b, count(*) AS cnt FROM range(0, 1000, 1, 4) " +
+          s"GROUP BY rand(1) < 0.5, $in").collect()
+      assert(rows.nonEmpty && rows.forall(row => row.get(0) == row.get(1)))
+      assert(rows.map(_.getLong(2)).sum == 1000)
+
+      // An outer aggregate in the GROUP BY of a subquery is still rejected with a user error.
+      Seq("c + min(u.b), rand(1)", "c + min(u.b) + rand(1)").foreach { groupBy =>
+        val e = intercept[AnalysisException] {
+          sql("SELECT a, count(*) FROM u GROUP BY a " +
+            s"HAVING EXISTS (SELECT 1 FROM v GROUP BY $groupBy)").collect()
+        }
+        assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE")
+      }
+    }
+  }
 }
