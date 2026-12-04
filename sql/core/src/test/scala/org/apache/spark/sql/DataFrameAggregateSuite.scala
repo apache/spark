@@ -2158,6 +2158,29 @@ class DataFrameAggregateSuite extends SharedSparkSession
     )
   }
 
+  test("SPARK-62602: histogram_numeric rounds DECIMAL bin centers once") {
+    // The 106/94 split puts the low bin center at 1.1247 (1.123447 for the scale-4 column).
+    // Rounding it to the precision first gave 1.125 (1.12345) and then 1.13 (1.1235).
+    def dec(s: String): java.math.BigDecimal = new java.math.BigDecimal(s)
+    withSQLConf(SQLConf.HISTOGRAM_NUMERIC_PROPAGATE_INPUT_TYPE.key -> "true") {
+      val df = spark.range(0, 202, 1, 1)
+        .selectExpr(
+          "CAST(IF(id < 106, 1.12, IF(id < 200, 1.13, 9.99)) AS DECIMAL(4, 2)) AS p",
+          "CAST(IF(id < 106, 1.1234, IF(id < 200, 1.1235, 9.9999)) AS DECIMAL(6, 4)) AS r",
+          "CAST(id % 3 + 1 AS DECIMAL(4, 2)) AS q")
+        .selectExpr("histogram_numeric(p, 2)", "histogram_numeric(-p, 2)",
+          "histogram_numeric(r, 2)", "histogram_numeric(q, 3)",
+          "histogram_numeric(CAST(q AS DOUBLE), 3)")
+      checkAnswer(df, Row(
+        Seq(Row(dec("1.12"), 200.0), Row(dec("9.99"), 2.0)),
+        Seq(Row(dec("-9.99"), 2.0), Row(dec("-1.12"), 200.0)),
+        Seq(Row(dec("1.1234"), 200.0), Row(dec("9.9999"), 2.0)),
+        // Centers that are exact at the input scale, and DOUBLE inputs, do not change.
+        Seq(Row(dec("1.00"), 68.0), Row(dec("2.00"), 67.0), Row(dec("3.00"), 67.0)),
+        Seq(Row(1.0, 68.0), Row(2.0, 67.0), Row(3.0, 67.0))))
+    }
+  }
+
   Seq(true, false).foreach { value =>
     test(s"SPARK-31620: agg with subquery (whole-stage-codegen = $value)") {
       withSQLConf(
