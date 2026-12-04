@@ -234,6 +234,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
       ReplaceExceptWithFilter,
       ReplaceExceptWithAntiJoin,
       ReplaceDistinctWithAggregate),
+    // "Replace Operators" turns Intersect and Except into joins on null-safe equalities. Those
+    // equalities are canonicalized here, before operator optimization can fold or evaluate them.
+    Batch("Insert Variant Canonicalization after Replace Operators", Once,
+      InsertVariantCanonicalizationInExpressions),
     Batch("Aggregate", fixedPoint,
       RemoveLiteralFromGroupExpressions,
       RemoveRepetitionFromGroupExpressions),
@@ -299,6 +303,15 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators),
+    // This batch must run after "Replace Operators", "Distinct Aggregate Rewrite" and
+    // "RewriteSubquery". They turn Distinct, Deduplicate and set operations into Aggregates,
+    // split distinct aggregates into an Expand with two Aggregates, and turn subqueries into
+    // joins, with the Aggregates and equalities of their domain joins. Here every grouping key,
+    // partitioning key and join equality exists in its final form.
+    Batch("Insert Variant Canonicalization", Once,
+      InsertVariantCanonicalizationInExpressions,
+      InsertVariantCanonicalizationInAggregate,
+      InsertVariantCanonicalizationInKeys),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression)))
@@ -333,6 +346,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RewriteExceptAll.ruleName,
       RewriteIntersectAll.ruleName,
       ReplaceDistinctWithAggregate.ruleName,
+      InsertVariantCanonicalizationInExpressions.ruleName,
+      InsertVariantCanonicalizationInAggregate.ruleName,
+      InsertVariantCanonicalizationInKeys.ruleName,
       PullupCorrelatedPredicates.ruleName,
       RewriteCorrelatedScalarSubquery.ruleName,
       RewritePredicateSubquery.ruleName,
@@ -373,6 +389,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       SpecialDatetimeValues,
       RewriteAsOfJoin,
       RewriteNearestByJoin,
+      // Canonicalize the Variant comparisons a query writes before a later rule can evaluate
+      // them, for example on inline tables and local relations.
+      InsertVariantCanonicalizationInExpressions,
       EvalInlineTables,
       ReplaceTranspose,
       RewriteCollationJoin

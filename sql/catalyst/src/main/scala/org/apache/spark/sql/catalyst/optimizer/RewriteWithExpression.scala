@@ -388,6 +388,10 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       isNestedWith: Boolean = false): Expression = {
     if (!e.containsPattern(WITH_EXPRESSION)) return e
     e match {
+      // A Variant canonicalization shares its input only within itself. Keep that scope: its
+      // consumer may be a filtered aggregate or a lambda that evaluates it only for some rows.
+      case canonicalized: KnownVariantCanonicalized => inlineWithsThatGainNothing(canonicalized)
+
       // Do not handle nested With in one pass. Leave it to the next rule executor batch.
       case w: With if !isNestedWith =>
         // Rewrite nested With expressions first
