@@ -1382,6 +1382,21 @@ class ParquetV2QuerySuite extends ParquetQuerySuite {
       .sparkConf
       .set(SQLConf.USE_V1_SOURCE_LIST, "")
 
+  test("skip empty write partitions except for partition zero") {
+    for ((id, expectedFiles) <- Seq((-1, 1), (0, 1), (3, 2))) {
+      withTempDir { dir =>
+        val path = dir.getCanonicalPath
+        withTempView("target") {
+          spark.read.schema("id LONG").parquet(path).createOrReplaceTempView("target")
+          spark.range(0, 4, 1, 4).where($"id" === id).writeTo("target").append()
+        }
+        val result = spark.read.parquet(path)
+        assert(result.inputFiles.length == expectedFiles)
+        checkAnswer(result, if (id < 0) Seq.empty else Seq(Row(id.toLong)))
+      }
+    }
+  }
+
   test("returning batch for wide table") {
     withSQLConf(SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "10") {
       withTempPath { dir =>
