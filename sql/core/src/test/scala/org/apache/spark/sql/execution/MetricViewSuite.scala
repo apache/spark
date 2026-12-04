@@ -464,6 +464,32 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62597: reject DISTINCT and FILTER of measure() instead of ignoring them") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(DISTINCT count_sum) FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "DISTINCT"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(DISTINCT count_sum)", start = 7, stop = 33)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(count_sum) FILTER (WHERE region = 'region_1') " +
+            "FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "FILTER CLAUSE"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(count_sum) FILTER (WHERE region = 'region_1')",
+          start = 7,
+          stop = 59)))
+    }
+  }
+
   test("test union of same aggregated metric view dataframe") {
     val metricView = MetricView(
       "0.1", AssetSource(testTableName), None, testMetricViewColumns)
@@ -498,6 +524,28 @@ abstract class MetricViewSuite extends QueryTest {
 
       // Verify that distinct values are the same as the original
       checkAnswer(unionDf.distinct(), df)
+    }
+  }
+
+  test("SPARK-62595: measure() fails analysis unless it reads a measure of a metric view") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count) FROM $testTableName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure(count)\""),
+        queryContext = Array(ExpectedContext(fragment = "measure(count)", start = 7, stop = 20)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count_sum + 1) FROM $testMetricViewName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure((count_sum + 1))\""),
+        queryContext = Array(
+          ExpectedContext(fragment = "measure(count_sum + 1)", start = 7, stop = 28)))
     }
   }
 }

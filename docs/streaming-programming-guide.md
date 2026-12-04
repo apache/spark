@@ -1,7 +1,6 @@
 ---
 layout: global
-displayTitle: Spark Streaming Programming Guide
-title: Spark Streaming
+title: Spark Streaming Programming Guide
 description: Spark Streaming programming guide and tutorial for Spark SPARK_VERSION_SHORT
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
