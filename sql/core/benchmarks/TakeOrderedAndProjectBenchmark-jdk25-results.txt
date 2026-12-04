@@ -2,11 +2,20 @@
 TakeOrderedAndProject
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
 TakeOrderedAndProject with SMJ:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------
-TakeOrderedAndProject with SMJ for doExecute                 223            260          34          0.0       22266.0       1.0X
-TakeOrderedAndProject with SMJ for executeCollect             99            135          44          0.1        9855.5       2.3X
+TakeOrderedAndProject with SMJ for doExecute                 222            235          22          0.0       22165.2       1.0X
+TakeOrderedAndProject with SMJ for executeCollect             87             95           8          0.1        8718.6       2.5X
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+TakeOrderedAndProject unsorted:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+unsorted random for doExecute                       110            112           3         45.6          21.9       1.0X
+unsorted random for executeCollect                  112            127          20         44.8          22.3       1.0X
+unsorted reverse-sorted for doExecute               356            371          24         14.0          71.2       0.3X
+unsorted wide row for doExecute                     166            177          10         30.0          33.3       0.7X
 
 
