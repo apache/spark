@@ -35,7 +35,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{CharType, IntegerType, StringType, StructType, VarcharType}
+import org.apache.spark.sql.types.{CharType, IntegerType, Metadata, StringType, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.unsafe.types.UTF8String
@@ -284,6 +284,31 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
           }
         }
       }
+    }
+  }
+
+  // The scan takes the declared type of a column from the output of its relation, not from the
+  // schema it reports, which a source may build without it.
+  test("a scan that reports plain STRING for CHAR columns returns the padded values") {
+    val format = classOf[CharVarcharBareStringTableProvider].getName
+    Seq(scanOff, scanOn).foreach { flag =>
+      withSQLConf(flag) {
+        def df: DataFrame = spark.read.format(format).load()
+        checkAnswer(df.select("id", "c").orderBy("id"),
+          Seq(Row(1, "ab   "), Row(2, "a    "), Row(3, "abcde")))
+        // The projection lists the columns in another order than the table does.
+        checkAnswer(df.select("c", "id").orderBy("id"),
+          Seq(Row("ab   ", 1), Row("a    ", 2), Row("abcde", 3)))
+        checkAnswer(df.filter("c = 'a    '").select("id"), Row(2))
+      }
+    }
+    withSQLConf(scanOn) {
+      val scan = batchScanOf(spark.read.format(format).load().select("c", "id"))
+      val ordinal = scan.output.indexWhere(_.name == "c")
+      assert(CharVarcharUtils.getRawType(scan.output(ordinal).metadata).isEmpty,
+        "the scan output must have lost the declared type")
+      assert(scan.charVarcharReadNormalization.map(_.columns.map(_.ordinal)) ==
+        Some(Seq(ordinal)))
     }
   }
 
@@ -537,6 +562,77 @@ class CharVarcharColumnarScan extends Scan with Batch {
 
         override def close(): Unit = {}
       }
+  }
+}
+
+/**
+ * A source whose scan reports plain STRING for the CHAR and VARCHAR columns it returns, with no
+ * declared type in the field metadata, as a source does that builds its read schema itself. The
+ * table declares the types, which only the output of its relation carries.
+ */
+class CharVarcharBareStringTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = {
+    new CharVarcharBareStringTable
+  }
+}
+
+class CharVarcharBareStringTable extends Table with SupportsRead {
+  override def name(): String = "char-varchar-bare-string"
+
+  override def schema(): StructType = CharVarcharRawData.schema
+
+  override def capabilities(): java.util.Set[TableCapability] = {
+    java.util.EnumSet.of(TableCapability.BATCH_READ)
+  }
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+    new ScanBuilder with SupportsPushDownRequiredColumns {
+      private var requiredSchema: StructType = CharVarcharRawData.schema
+
+      override def pruneColumns(requiredSchema: StructType): Unit = {
+        this.requiredSchema = requiredSchema
+      }
+
+      override def build(): Scan = {
+        val required = StructType(
+          CharVarcharUtils.replaceCharVarcharWithStringInSchema(requiredSchema)
+            .map(_.copy(metadata = Metadata.empty)))
+        new CharVarcharBareStringScan(required)
+      }
+    }
+  }
+}
+
+class CharVarcharBareStringScan(required: StructType) extends Scan with Batch {
+  override def readSchema(): StructType = required
+
+  override def toBatch: Batch = this
+
+  override def planInputPartitions(): Array[InputPartition] = Array(new InputPartition {})
+
+  override def createReaderFactory(): PartitionReaderFactory = {
+    // The ordinals, not the scan, go to the factory, which is serialized, unlike the scan.
+    val ordinals = required.map(field => CharVarcharRawData.schema.fieldIndex(field.name))
+    new CharVarcharBareStringReaderFactory(ordinals)
+  }
+}
+
+/** Returns the raw values of the columns at `ordinals` of the table: it does not pad or check. */
+class CharVarcharBareStringReaderFactory(ordinals: Seq[Int]) extends PartitionReaderFactory {
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    val rows = CharVarcharRawData.rows.iterator.map { row =>
+      InternalRow.fromSeq(ordinals.map(row.get).map {
+        case s: String => UTF8String.fromString(s)
+        case other => other
+      })
+    }
+    new PartitionReader[InternalRow] {
+      override def next(): Boolean = rows.hasNext
+
+      override def get(): InternalRow = rows.next()
+
+      override def close(): Unit = {}
+    }
   }
 }
 
