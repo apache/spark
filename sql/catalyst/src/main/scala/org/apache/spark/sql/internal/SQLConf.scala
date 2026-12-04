@@ -8277,6 +8277,20 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET =
+    buildConf("spark.sql.legacy.variant.allowCastToNonNullableTarget")
+      .internal()
+      .doc("When true, a cast from VARIANT to a type with a non-nullable nested struct field, " +
+        "or a non-nullable array element or map value of a type other than VARIANT, is " +
+        "accepted, and a missing key, a JSON null in a slot whose type is not VARIANT, or under " +
+        "TRY_CAST a value that fails to cast then puts NULL in that non-nullable slot. A FILE in " +
+        "a non-nullable slot is rejected whatever this setting. When false, such a cast fails " +
+        "analysis.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val VARIANT_ALLOW_READING_SHREDDED =
     buildConf("spark.sql.variant.allowReadingShredded")
       .internal()
