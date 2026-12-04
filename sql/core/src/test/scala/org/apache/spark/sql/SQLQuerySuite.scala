@@ -5484,6 +5484,41 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       }
     }
   }
+
+  test("SPARK-62605: nested cast keeps the FLOAT rounding of an INT/BIGINT value") {
+    // CAST(CAST(x AS FLOAT) AS DOUBLE) for INT/BIGINT x beyond +-2^24, explicit and through an
+    // implicit cast, next to exact inner casts (INT -> BIGINT -> DOUBLE / FLOAT) and a NULL.
+    def check(expected: Seq[Row]): Unit = {
+      checkAnswer(sql(
+        """SELECT id, CAST(CAST(i AS FLOAT) AS DOUBLE), CAST(CAST(l AS FLOAT) AS DOUBLE),
+          |  CAST(CAST(i AS BIGINT) AS DOUBLE), CAST(CAST(i AS BIGINT) AS FLOAT), f * 1.5D
+          |FROM (SELECT *, CAST(l AS FLOAT) AS f FROM t)""".stripMargin), expected)
+    }
+    withTable("t") {
+      Seq[(Int, Option[Int], Option[Long])]((1, Some(16777217), Some(16777217L)),
+        (2, Some(33554435), Some(33554435L)), (3, Some(5), Some(5L)),
+        (4, Some(-16777217), Some(-16777217L)), (5, None, None),
+        (6, None, Some(9007199254740995L)))
+        .toDF("id", "i", "l").write.saveAsTable("t")
+      check(Seq(
+        Row(1, 1.6777216E7, 1.6777216E7, 1.6777217E7, 1.6777216E7f, 2.5165824E7),
+        Row(2, 3.3554436E7, 3.3554436E7, 3.3554435E7, 3.3554436E7f, 5.0331654E7),
+        Row(3, 5.0, 5.0, 5.0, 5.0f, 7.5),
+        Row(4, -1.6777216E7, -1.6777216E7, -1.6777217E7, -1.6777216E7f, -2.5165824E7),
+        Row(5, null, null, null, null, null),
+        Row(6, null, 9.007199254740992E15, null, null, 1.3510798882111488E16)))
+      // The legacy behavior drops the rounding inner cast.
+      withSQLConf(SQLConf.LEGACY_SIMPLIFY_CASTS_DROP_LOSSY_INNER_CAST.key -> "true") {
+        check(Seq(
+          Row(1, 1.6777217E7, 1.6777217E7, 1.6777217E7, 1.6777216E7f, 2.51658255E7),
+          Row(2, 3.3554435E7, 3.3554435E7, 3.3554435E7, 3.3554436E7f, 5.03316525E7),
+          Row(3, 5.0, 5.0, 5.0, 5.0f, 7.5),
+          Row(4, -1.6777217E7, -1.6777217E7, -1.6777217E7, -1.6777216E7f, -2.51658255E7),
+          Row(5, null, null, null, null, null),
+          Row(6, null, 9.007199254740996E15, null, null, 1.3510798882111494E16)))
+      }
+    }
+  }
 }
 
 case class Foo(bar: Option[String])
