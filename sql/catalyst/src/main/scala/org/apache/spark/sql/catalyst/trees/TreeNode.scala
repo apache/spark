@@ -1239,9 +1239,10 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    *
    * That line repeats the first line generated while the inner child was shown in full, which is
    * usually its own line but can be a descendant's, e.g. the first operator under a whole-stage
-   * codegen node. Without operator ids it also refers to that line by its number in the tree
-   * string, as numbered by [[numberedTreeString]], since e.g. every adaptive cached plan starts
-   * with the same line. An inner child that generates no line is repeated by its simple string.
+   * codegen node. Without operator ids it also says how many lines above it that line is, since
+   * e.g. every adaptive cached plan starts with the same line. The count is relative so that it
+   * stays correct wherever the tree string is embedded. An inner child that generates no line is
+   * repeated by its simple string.
    */
   protected def printInnerChildrenOnce: Boolean = false
 
@@ -1284,8 +1285,12 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
               append(line)
               append(" (already shown above)\n")
             case (line, lineNumber) =>
+              // Count back from this line rather than from the start of the tree string, which
+              // is usually embedded in a longer string, e.g. after the header of an explain.
+              val linesAbove = state.numLines - lineNumber
               append(line)
-              append(s" (already shown above at line $lineNumber)\n")
+              append(s" (already shown $linesAbove ${if (linesAbove == 1) "line" else "lines"} " +
+                "above)\n")
             case null =>
               append(innerChild.simpleString(maxFields))
               append(" (already shown above)\n")

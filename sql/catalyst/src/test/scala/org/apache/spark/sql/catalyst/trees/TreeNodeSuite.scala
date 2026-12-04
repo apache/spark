@@ -1082,8 +1082,11 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
         |:     +- Distinct
         |:        +- JsonTestTreeNode shared
         |+- SharedInnerPlanLeaf b
-        |      +- Distinct (already shown above at line 2)
+        |      +- Distinct (already shown 3 lines above)
         |""".stripMargin)
+    // The count is relative, so it stays correct when the tree string follows other text.
+    val embedded = ("header\n" + plan.treeString).split("\n")
+    assert(embedded(6 - 3) == ":     +- Distinct")
     // With operator ids, the id in the repeated line identifies the shared inner child.
     assert(plan.treeString(verbose = false, printOperatorId = true)
       .endsWith(" (already shown above)\n"))
@@ -1091,9 +1094,7 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
     assert(plan.treeString == plan.treeString)
 
     // The numbering follows the lines of the tree string.
-    val numberedLines = plan.numberedTreeString.split("\n")
-    assert(numberedLines.length === 6)
-    assert(numberedLines(2) == "02 :     +- Distinct")
+    assert(plan.numberedTreeString.split("\n").length === 6)
     Seq(plan, first, shared, sharedLeaf, second, shared).zipWithIndex.foreach {
       case (node, number) => assert(plan(number) eq node, s"node number $number")
     }
