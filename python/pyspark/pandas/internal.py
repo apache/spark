@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import CategoricalDtype, is_integer_dtype  # noqa: F401
+from pandas.api.types import CategoricalDtype, is_integer_dtype, is_object_dtype  # noqa: F401
 
 from pyspark import pandas as ps
 from pyspark._globals import _NoValue, _NoValueType
@@ -64,10 +64,13 @@ from pyspark.sql.internal import InternalFunction as SF
 from pyspark.sql.types import (  # noqa: F401
     BooleanType,
     DataType,
+    DayTimeIntervalType,
     LongType,
     StringType,
     StructField,
     StructType,
+    TimestampNTZType,
+    TimestampType,
     _drop_metadata,
 )
 from pyspark.sql.utils import is_remote, is_timestamp_ntz_preferred
@@ -1196,6 +1199,15 @@ class InternalFrame:
                     name=pdf.index.name,
                 )
 
+        # pandas infers a DatetimeIndex or TimedeltaIndex from an object column of timestamps
+        # or timedeltas, which drops the object dtype carried in the index metadata.
+        if (
+            len(index_columns) == 1
+            and is_object_dtype(fields[0].dtype)
+            and isinstance(pdf.index, (pd.DatetimeIndex, pd.TimedeltaIndex))
+        ):
+            pdf.index = pdf.index.astype(fields[0].dtype)
+
         pdf.index.names = [
             name if name is None or len(name) > 1 else name[0] for name in index_names
         ]
@@ -1512,6 +1524,11 @@ class InternalFrame:
             data_fields,
         ) = InternalFrame.prepare_pandas_frame(pdf, prefer_timestamp_ntz=prefer_timestamp_ntz)
 
+        # An object column of timestamps or timedeltas is stored as datetime64 or timedelta64, as
+        # for an Index or a Series, so that the object dtype only comes from `astype(object)`.
+        index_fields = [InternalFrame._with_datetime_like_dtype(f) for f in index_fields]
+        data_fields = [InternalFrame._with_datetime_like_dtype(f) for f in data_fields]
+
         schema = StructType([field.struct_field for field in index_fields + data_fields])
 
         sdf = default_session().createDataFrame(pdf, schema=schema)
@@ -1525,6 +1542,15 @@ class InternalFrame:
             data_fields=data_fields,
             column_label_names=column_label_names,
         )
+
+    @staticmethod
+    def _with_datetime_like_dtype(field: InternalField) -> InternalField:
+        """Use datetime64 or timedelta64 for an object field of timestamps or timedeltas."""
+        if is_object_dtype(field.dtype) and isinstance(
+            field.spark_type, (TimestampType, TimestampNTZType, DayTimeIntervalType)
+        ):
+            return field.copy(dtype=spark_type_to_pandas_dtype(field.spark_type))
+        return field
 
     @staticmethod
     def prepare_pandas_frame(
