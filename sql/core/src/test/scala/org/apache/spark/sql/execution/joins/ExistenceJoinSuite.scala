@@ -34,6 +34,21 @@ import org.apache.spark.sql.types.{BooleanType, DoubleType, IntegerType, StructT
 class ExistenceJoinSuite extends SharedSparkSession {
   import testImplicits.{localSeqToDatasetHolder, newProductEncoder, toRichColumn}
 
+  test("SPARK-62518: initialize nondeterministic broadcast nested loop conditions") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      val result = sql(
+        """
+          |SELECT a, EXISTS (
+          |  SELECT 1 FROM VALUES (1), (2) AS v(c) WHERE c > u.a - 10 + rand(1))
+          |FROM VALUES (1), (2), (50) AS u(a)
+          |""".stripMargin)
+      assert(result.queryExecution.executedPlan.exists(_.isInstanceOf[BroadcastNestedLoopJoinExec]))
+      checkAnswer(result, Seq(Row(1, true), Row(2, true), Row(50, false)))
+    }
+  }
+
   private val EnsureRequirements = new EnsureRequirements()
 
   private lazy val left = spark.createDataFrame(
