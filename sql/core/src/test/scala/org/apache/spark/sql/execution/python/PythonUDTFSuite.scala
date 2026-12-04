@@ -17,15 +17,26 @@
 
 package org.apache.spark.sql.execution.python
 
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+
+import scala.jdk.CollectionConverters._
+
+import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Expression, FunctionTableSubqueryArgumentExpression, Literal}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, AttributeReference, Expression, FunctionTableSubqueryArgumentExpression, Literal, PythonUDTF, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, OneRowRelation, Project, Repartition, RepartitionByExpression, Sort, SubqueryAlias}
+import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan}
+import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{BinaryType, IntegerType, StringType, StructType}
+import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.util.Utils
 
 class PythonUDTFSuite extends SharedSparkSession {
 
@@ -418,5 +429,177 @@ class PythonUDTFSuite extends SharedSparkSession {
           "ORDER BY device_id, data_ds",
         start = 27,
         stop = 122))
+  }
+
+  test("EvalPythonUDTFExec projects pass-through columns before HybridRowQueue") {
+    PythonUDTFSuite.resetQueueTracking()
+    val idAttr = AttributeReference("id", IntegerType)()
+    val blob1Attr = AttributeReference("blob1", BinaryType)()
+    val blob2Attr = AttributeReference("blob2", BinaryType)()
+    val outAttr = AttributeReference("out", IntegerType)()
+    val childOutput = Seq(idAttr, blob1Attr, blob2Attr)
+
+    val toUnsafe = UnsafeProjection.create(childOutput, childOutput)
+    val largeBlob = new Array[Byte](50 * 1024)
+    val inputRow = toUnsafe(InternalRow(42, largeBlob, largeBlob)).copy()
+    assert(inputRow.getSizeInBytes > 100 * 1024)
+
+    val udtfExpr = PythonUDTF(
+      name = "dummy_udtf",
+      func = new DummyUDF,
+      elementSchema = new StructType().add("out", IntegerType, nullable = true),
+      pickledAnalyzeResult = None,
+      children = Seq(blob1Attr, blob2Attr),
+      evalType = PythonEvalType.SQL_TABLE_UDF,
+      udfDeterministic = true)
+
+    val exec = PythonUDTFSuite.TestEvalPythonUDTFExec(
+      udtfExpr,
+      requiredChildOutput = Seq(idAttr),
+      resultAttrs = Seq(outAttr),
+      child = LocalTableScanExec(childOutput, Seq(inputRow), None),
+      expectedBlobLen = largeBlob.length)
+
+    val rows = exec.executeCollect()
+    assert(PythonUDTFSuite.queueCreated.get())
+    assert(PythonUDTFSuite.createdQueueFields.get() == 1)
+    assert(PythonUDTFSuite.queuedRowSizes.asScala.toSeq == Seq(16))
+    // 1 row from eval(inputRow), 1 null row (`def eval(): yield`), and 1 extra row from terminate()
+    assert(rows.length == 3)
+    assert(rows(0).getInt(0) == 42 && rows(0).getInt(1) == 100)
+    assert(rows(1).getInt(0) == 42 && rows(1).isNullAt(1))
+    assert(rows(2).getInt(0) == 42 && rows(2).getInt(1) == 999)
+  }
+
+  test("EvalPythonUDTFExec skips HybridRowQueue when requiredChildOutput is empty") {
+    PythonUDTFSuite.resetQueueTracking()
+    val blobAttr = AttributeReference("blob", BinaryType)()
+    val outAttr = AttributeReference("out", IntegerType)()
+    val childOutput = Seq(blobAttr)
+    val toUnsafe = UnsafeProjection.create(childOutput, childOutput)
+    val blob = new Array[Byte](1024)
+    val inputRow = toUnsafe(InternalRow(blob)).copy()
+
+    val udtfExpr = PythonUDTF(
+      name = "dummy_udtf",
+      func = new DummyUDF,
+      elementSchema = new StructType().add("out", IntegerType, nullable = true),
+      pickledAnalyzeResult = None,
+      children = Seq(blobAttr),
+      evalType = PythonEvalType.SQL_TABLE_UDF,
+      udfDeterministic = true)
+
+    val exec = PythonUDTFSuite.TestEvalPythonUDTFExec(
+      udtfExpr,
+      requiredChildOutput = Nil,
+      resultAttrs = Seq(outAttr),
+      child = LocalTableScanExec(childOutput, Seq(inputRow), None),
+      expectedBlobLen = blob.length)
+
+    val rows = exec.executeCollect()
+    assert(!PythonUDTFSuite.queueCreated.get())
+    assert(rows.length == 3)
+    assert(rows(0).numFields == 1 && rows(0).getInt(0) == 100)
+    assert(rows(1).numFields == 1 && rows(1).isNullAt(0))
+    assert(rows(2).numFields == 1 && rows(2).getInt(0) == 999)
+  }
+
+  test("EvalPythonUDTFExec preserves requiredChildOutput order when child attributes reorder") {
+    PythonUDTFSuite.resetQueueTracking()
+    val aAttr = AttributeReference("a", IntegerType)()
+    val bAttr = AttributeReference("b", StringType)()
+    val outAttr = AttributeReference("out", IntegerType)()
+    val childOutput = Seq(aAttr, bAttr)
+    val toUnsafe = UnsafeProjection.create(childOutput, childOutput)
+    val inputRow = toUnsafe(InternalRow(7, UTF8String.fromString("hello"))).copy()
+
+    val udtfExpr = PythonUDTF(
+      name = "dummy_udtf",
+      func = new DummyUDF,
+      elementSchema = new StructType().add("out", IntegerType, nullable = true),
+      pickledAnalyzeResult = None,
+      children = Seq(aAttr),
+      evalType = PythonEvalType.SQL_TABLE_UDF,
+      udfDeterministic = true)
+
+    val exec = PythonUDTFSuite.TestEvalPythonUDTFExec(
+      udtfExpr,
+      requiredChildOutput = Seq(bAttr, aAttr),
+      resultAttrs = Seq(outAttr),
+      child = LocalTableScanExec(childOutput, Seq(inputRow), None),
+      expectedBlobLen = -1)
+
+    val rows = exec.executeCollect()
+    assert(PythonUDTFSuite.queueCreated.get())
+    assert(rows.length == 3)
+    assert(rows(0).getUTF8String(0).toString == "hello" &&
+      rows(0).getInt(1) == 7 && rows(0).getInt(2) == 100)
+    assert(rows(1).getUTF8String(0).toString == "hello" &&
+      rows(1).getInt(1) == 7 && rows(1).isNullAt(2))
+    assert(rows(2).getUTF8String(0).toString == "hello" &&
+      rows(2).getInt(1) == 7 && rows(2).getInt(2) == 999)
+  }
+}
+
+object PythonUDTFSuite {
+  val queueCreated = new AtomicBoolean(false)
+  val createdQueueFields = new AtomicInteger(-1)
+  val queuedRowSizes = new ConcurrentLinkedQueue[Int]()
+
+  def resetQueueTracking(): Unit = {
+    queueCreated.set(false)
+    createdQueueFields.set(-1)
+    queuedRowSizes.clear()
+  }
+
+  case class TestEvalPythonUDTFExec(
+      udtf: PythonUDTF,
+      requiredChildOutput: Seq[Attribute],
+      resultAttrs: Seq[Attribute],
+      child: SparkPlan,
+      expectedBlobLen: Int) extends EvalPythonUDTFExec {
+
+    override protected def createRowQueue(
+        context: TaskContext,
+        numFields: Int,
+        lockFree: Boolean): HybridRowQueue = {
+      queueCreated.set(true)
+      createdQueueFields.set(numFields)
+      val queue = new HybridRowQueue(
+          context.taskMemoryManager(),
+          Utils.createTempDir().getCanonicalFile,
+          numFields,
+          SparkEnv.get.serializerManager,
+          lockFree) {
+        override def add(row: UnsafeRow): QueueMode.Value = {
+          queuedRowSizes.add(row.getSizeInBytes)
+          super.add(row)
+        }
+      }
+      queue
+    }
+
+    override protected def evaluate(
+        argMetas: Array[ArgumentMetadata],
+        iter: Iterator[InternalRow],
+        schema: StructType,
+        context: TaskContext): Iterator[Iterator[InternalRow]] = {
+      val perInputRows = iter.map { projected =>
+        if (expectedBlobLen >= 0) {
+          (0 until schema.length).foreach { idx =>
+            assert(projected.getBinary(idx).length == expectedBlobLen)
+          }
+        }
+        Iterator(InternalRow(100), null)
+      }.toSeq
+      if (perInputRows.nonEmpty) {
+        (perInputRows :+ Iterator(InternalRow(999))).iterator
+      } else {
+        Iterator.empty
+      }
+    }
+
+    override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
+      copy(child = newChild)
   }
 }

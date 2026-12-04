@@ -52,22 +52,22 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
       schema: StructType,
       context: TaskContext): Iterator[Iterator[InternalRow]]
 
+  protected def createRowQueue(
+      context: TaskContext,
+      numFields: Int,
+      lockFree: Boolean): HybridRowQueue = {
+    HybridRowQueue(
+      context.taskMemoryManager(),
+      new File(Utils.getLocalDir(SparkEnv.get.conf)),
+      numFields,
+      lockFree = lockFree)
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val inputRDD = child.execute().map(_.copy())
 
     inputRDD.mapPartitions { iter =>
       val context = TaskContext.get()
-
-      // The queue used to buffer input rows so we can drain it to
-      // combine input with output from Python.
-      // In pipelined mode the queue's add() runs in the writer thread and remove() runs in
-      // the task thread; use lock-free mode to skip per-row synchronization.
-      val pipelined = SparkEnv.get.conf.get(PYTHON_UDF_PIPELINED_EXECUTION)
-      val queue = HybridRowQueue(context.taskMemoryManager(),
-        new File(Utils.getLocalDir(SparkEnv.get.conf)), child.output.length, lockFree = pipelined)
-      context.addTaskCompletionListener[Unit] { ctx =>
-        queue.close()
-      }
 
       // flatten all the arguments
       val allInputs = new ArrayBuffer[Expression]
@@ -95,49 +95,78 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
         StructField(s"_$i", dt)
       }.toArray)
 
-      // Add rows to the queue to join later with the result.
-      // Also keep track of the number rows added to the queue.
-      // This is needed to process extra output rows from the `terminate()` call of the UDTF.
-      var count = 0L
-      val projectedRowIter = iter.map { inputRow =>
-        queue.add(inputRow.asInstanceOf[UnsafeRow])
-        count += 1
-        projection(inputRow)
-      }
-
-      val outputRowIterator = evaluate(argMetas, projectedRowIter, schema, context)
-
-      val pruneChildForResult: InternalRow => InternalRow =
-        if (child.outputSet == AttributeSet(requiredChildOutput)) {
-          identity
-        } else {
-          UnsafeProjection.create(requiredChildOutput, child.output)
-        }
-
-      val joined = new JoinedRow
       val nullRow = new GenericInternalRow(udtf.elementSchema.length)
       val resultProj = UnsafeProjection.create(output, output)
 
-      outputRowIterator.flatMap { outputRows =>
-        // If `count` is greater than zero, it means there are remaining input rows in the queue.
-        // In this case, the output rows of the UDTF are joined with the corresponding input row
-        // in the queue.
-        if (count > 0) {
-          val left = queue.remove()
-          count -= 1
-          joined.withLeft(pruneChildForResult(left))
+      if (requiredChildOutput.isEmpty) {
+        // No column of the child is passed through, so the results from the UDTF (including any
+        // extra rows from `terminate()`) are the output rows.
+        evaluate(argMetas, iter.map(projection), schema, context).flatMap { outputRows =>
+          outputRows.map { r =>
+            // When the UDTF's result is None, such as `def eval(): yield`,
+            // project a null row to avoid NullPointerException.
+            if (r == null) {
+              resultProj(nullRow)
+            } else {
+              resultProj(r)
+            }
+          }
         }
-        // If `count` is zero, it means all input rows have been consumed. Any additional rows
-        // from the UDTF are from the `terminate()` call. We leave the left side as the last
-        // element of its child output to keep it consistent with the Generate implementation
-        // and Hive UDTFs.
-        outputRows.map { r =>
-          // When the UDTF's result is None, such as `def eval(): yield`,
-          // we join it with a null row to avoid NullPointerException.
-          if (r == null) {
-            resultProj(joined.withRight(nullRow))
+      } else {
+        // The queue used to buffer the passed-through columns of the input rows so we can drain it
+        // to combine them with output from Python.
+        // In pipelined mode the queue's add() runs in the writer thread and remove() runs in
+        // the task thread; use lock-free mode to skip per-row synchronization.
+        val pipelined = SparkEnv.get.conf.get(PYTHON_UDF_PIPELINED_EXECUTION)
+        val queue = createRowQueue(context, requiredChildOutput.length, pipelined)
+        context.addTaskCompletionListener[Unit] { _ =>
+          queue.close()
+        }
+
+        // The queue copies each row it adds, so a projection may reuse its output row.
+        val passThrough: InternalRow => UnsafeRow =
+          if (requiredChildOutput.map(_.exprId) == child.output.map(_.exprId)) {
+            _.asInstanceOf[UnsafeRow]
           } else {
-            resultProj(joined.withRight(r))
+            val passThroughProj = UnsafeProjection.create(requiredChildOutput, child.output)
+            passThroughProj.initialize(context.partitionId())
+            passThroughProj(_)
+          }
+
+        // Add the passed-through columns to the queue to join later with the result.
+        // Also keep track of the number of rows added to the queue.
+        // This is needed to process extra output rows from the `terminate()` call of the UDTF.
+        var count = 0L
+        val projectedRowIter = iter.map { inputRow =>
+          queue.add(passThrough(inputRow))
+          count += 1
+          projection(inputRow)
+        }
+
+        val outputRowIterator = evaluate(argMetas, projectedRowIter, schema, context)
+        val joined = new JoinedRow
+
+        outputRowIterator.flatMap { outputRows =>
+          // If `count` is greater than zero, it means there are remaining input rows in the queue.
+          // In this case, the output rows of the UDTF are joined with the corresponding input row
+          // in the queue.
+          if (count > 0) {
+            val left = queue.remove()
+            count -= 1
+            joined.withLeft(left)
+          }
+          // If `count` is zero, it means all input rows have been consumed. Any additional rows
+          // from the UDTF are from the `terminate()` call. We leave the left side as the last
+          // element of its child output to keep it consistent with the Generate implementation
+          // and Hive UDTFs.
+          outputRows.map { r =>
+            // When the UDTF's result is None, such as `def eval(): yield`,
+            // we join it with a null row to avoid NullPointerException.
+            if (r == null) {
+              resultProj(joined.withRight(nullRow))
+            } else {
+              resultProj(joined.withRight(r))
+            }
           }
         }
       }
