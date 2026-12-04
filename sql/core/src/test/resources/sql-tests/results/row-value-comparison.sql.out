@@ -114,7 +114,7 @@ struct<id:int>
 SELECT id, (w, b) = (1, 2), (w, b) <> (1, 2), (w, b) < (1, 3), (w, b) >= (1, 3)
 FROM row_values ORDER BY id
 -- !query schema
-struct<id:int,((w = 1) AND (b = 2)):boolean,(NOT ((w = 1) AND (b = 2))):boolean,((w < 1) OR ((w = 1) AND (b < 3))):boolean,((w > 1) OR ((w = 1) AND (b >= 3))):boolean>
+struct<id:int,((w = 1) AND (b = 2)):boolean,(NOT ((w = 1) AND (b = 2))):boolean,((w, b) < (1, 3)):boolean,((w, b) >= (1, 3)):boolean>
 -- !query output
 1	NULL	NULL	NULL	NULL
 2	true	false	true	false
@@ -126,7 +126,7 @@ struct<id:int,((w = 1) AND (b = 2)):boolean,(NOT ((w = 1) AND (b = 2))):boolean,
 SELECT (1, 2, NULL) < (1, 2, 3), (1, 2, NULL) < (1, 3, 0), (1, NULL, 3) = (1, 2, 3),
   (1, NULL, 3) = (1, 2, 4), (w + 1, b) = (2, 2) FROM row_values WHERE id = 2
 -- !query schema
-struct<((1 < 1) OR ((1 = 1) AND ((2 < 2) OR ((2 = 2) AND (NULL < 3))))):boolean,((1 < 1) OR ((1 = 1) AND ((2 < 3) OR ((2 = 3) AND (NULL < 0))))):boolean,(((1 = 1) AND (NULL = 2)) AND (3 = 3)):boolean,(((1 = 1) AND (NULL = 2)) AND (3 = 4)):boolean,(((w + 1) = 2) AND (b = 2)):boolean>
+struct<((1, 2, NULL) < (1, 2, 3)):boolean,((1, 2, NULL) < (1, 3, 0)):boolean,(((1 = 1) AND (NULL = 2)) AND (3 = 3)):boolean,(((1 = 1) AND (NULL = 2)) AND (3 = 4)):boolean,(((w + 1) = 2) AND (b = 2)):boolean>
 -- !query output
 NULL	true	NULL	false	true
 
@@ -255,6 +255,25 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "(1, 2) = (1, 2, 3)"
   } ]
 }
+
+
+-- !query
+SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
+-- !query schema
+struct<id:int,(named_struct(id, id, w, w, b, b, col2, 0) IS NOT NULL):boolean>
+-- !query output
+1	true
+2	true
+3	true
+4	true
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id
+-- !query schema
+struct<id:int>
+-- !query output
+1
 
 
 -- !query

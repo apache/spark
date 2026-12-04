@@ -3871,8 +3871,11 @@ class AstBuilder extends DataTypeAstBuilder
    */
   private def rowValueFields(ctx: ParserRuleContext, e: Expression): Option[Seq[Expression]] = {
     (ctx, e) match {
+      // TODO: a star such as `(t.*, c)` stands for an unknown number of fields until
+      // the analyzer expands it, so such a row value is still compared as a struct.
       case (v: ValueExpressionDefaultContext, struct: CreateNamedStruct)
-          if v.primaryExpression.isInstanceOf[RowConstructorContext] =>
+          if v.primaryExpression.isInstanceOf[RowConstructorContext] &&
+            !struct.valExprs.exists(_.isInstanceOf[Star]) =>
         Some(struct.valExprs.map {
           case a: Alias => a.child
           case other => other
@@ -3898,30 +3901,28 @@ class AstBuilder extends DataTypeAstBuilder
 
   /**
    * Compares row values field by field (ISO/IEC 9075-2 8.2), so that a NULL field makes the
-   * result unknown unless an earlier field decides it: `(a, b) < (x, y)` is
-   * `a < x OR (a = x AND b < y)`.
+   * result unknown unless an earlier field decides it: `(a, b) = (x, y)` is `a = x AND b = y`,
+   * and `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueOrdering]]).
+   *
+   * TODO: the inner fields of nested row values, row value IN lists (SPARK-24395),
+   * BETWEEN and `CASE (a, b) WHEN` still compare row values as structs.
    */
   private def compareRowValues(
       left: Seq[Expression],
       operator: Int,
       right: Seq[Expression]): Expression = {
-    val pairs = left.zip(right)
-    def lexicographic(
-        strict: (Expression, Expression) => Expression,
-        last: (Expression, Expression) => Expression): Expression = {
-      pairs.init.foldRight(last(pairs.last._1, pairs.last._2)) { case ((l, r), rest) =>
-        Or(strict(l, r), And(EqualTo(l, r), rest))
-      }
-    }
+    def ordering(symbol: String): Expression = UnresolvedFunction(
+      Seq(RowValueOrdering.functionNames(symbol)), left ++ right, isDistinct = false,
+      isInternal = true)
     operator match {
       case SqlBaseParser.EQ =>
-        pairs.map { case (l, r) => EqualTo(l, r) }.reduce[Expression](And(_, _))
+        left.zip(right).map { case (l, r) => EqualTo(l, r) }.reduce[Expression](And(_, _))
       case SqlBaseParser.NEQ | SqlBaseParser.NEQJ =>
         Not(compareRowValues(left, SqlBaseParser.EQ, right))
-      case SqlBaseParser.LT => lexicographic(LessThan(_, _), LessThan(_, _))
-      case SqlBaseParser.LTE => lexicographic(LessThan(_, _), LessThanOrEqual(_, _))
-      case SqlBaseParser.GT => lexicographic(GreaterThan(_, _), GreaterThan(_, _))
-      case SqlBaseParser.GTE => lexicographic(GreaterThan(_, _), GreaterThanOrEqual(_, _))
+      case SqlBaseParser.LT => ordering("<")
+      case SqlBaseParser.LTE => ordering("<=")
+      case SqlBaseParser.GT => ordering(">")
+      case SqlBaseParser.GTE => ordering(">=")
     }
   }
 

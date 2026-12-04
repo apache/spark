@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex}
+import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex, Rand}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -5482,6 +5482,37 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
         }
       }
+    }
+  }
+
+  test("SPARK-62678: a row value ordering comparison evaluates each field once") {
+    def randCount(query: String): Int = sql(query).queryExecution.optimizedPlan
+      .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length
+    val query = "SELECT id FROM range(10) WHERE (rand(), id) < (0.5D, 3L)"
+    assert(randCount(query) == 1)
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "true") {
+      assert(randCount(query) == 2)
+    }
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+      assert(randCount(query) == 1)
+    }
+
+    // Leading fields that are aggregates, window functions or subqueries are bound once too.
+    checkAnswer(
+      sql("SELECT (max(id), 1) < (2, 1), (rank() OVER (ORDER BY max(id)), 0) >= (1, 0) " +
+        "FROM range(3) GROUP BY id % 2"),
+      Seq(Row(false, true), Row(true, true)))
+    checkAnswer(
+      sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
+      Seq(Row(0), Row(1), Row(2)))
+
+    // Column fields are inlined, so the field-wise predicates still reach the scan.
+    withTable("row_value_t") {
+      sql("CREATE TABLE row_value_t USING parquet AS SELECT 1 AS w, 2 AS b")
+      val df = sql("SELECT * FROM row_value_t WHERE (w, b) < (1, 3)")
+      checkAnswer(df, Row(1, 2))
+      assert(df.queryExecution.executedPlan.toString.contains(
+        "PushedFilters: [Or(LessThan(w,1),And(EqualTo(w,1),LessThan(b,3)))]"))
     }
   }
 }

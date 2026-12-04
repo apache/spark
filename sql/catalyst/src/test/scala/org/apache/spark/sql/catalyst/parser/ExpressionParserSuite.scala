@@ -601,16 +601,19 @@ class ExpressionParserSuite extends AnalysisTest {
   }
 
   test("row value comparisons compare field by field") {
+    def ordering(name: String, fields: Expression*): Expression =
+      UnresolvedFunction(Seq(name), fields, isDistinct = false, isInternal = true)
     assertEqual("(a, b) = (x, y)", $"a" === $"x" && $"b" === $"y")
     assertEqual("(a, b) == (x, y)", $"a" === $"x" && $"b" === $"y")
     assertEqual("(a, b) <> (x, y)", !($"a" === $"x" && $"b" === $"y"))
     assertEqual("(a, b) != (x, y)", !($"a" === $"x" && $"b" === $"y"))
-    assertEqual("(a, b) < (x, y)", $"a" < $"x" || ($"a" === $"x" && $"b" < $"y"))
-    assertEqual("(a, b) <= (x, y)", $"a" < $"x" || ($"a" === $"x" && $"b" <= $"y"))
-    assertEqual("(a, b) > (x, y)", $"a" > $"x" || ($"a" === $"x" && $"b" > $"y"))
-    assertEqual("(a, b) >= (x, y)", $"a" > $"x" || ($"a" === $"x" && $"b" >= $"y"))
+    assertEqual("(a, b, c) = (x, y, z)", $"a" === $"x" && $"b" === $"y" && $"c" === $"z")
+    assertEqual("(a, b) < (x, y)", ordering("row_value_lt", $"a", $"b", $"x", $"y"))
+    assertEqual("(a, b) <= (x, y)", ordering("row_value_le", $"a", $"b", $"x", $"y"))
+    assertEqual("(a, b) > (x, y)", ordering("row_value_gt", $"a", $"b", $"x", $"y"))
+    assertEqual("(a, b) >= (x, y)", ordering("row_value_ge", $"a", $"b", $"x", $"y"))
     assertEqual("(a, b, c) < (x, y, z)",
-      $"a" < $"x" || ($"a" === $"x" && ($"b" < $"y" || ($"b" === $"y" && $"c" < $"z"))))
+      ordering("row_value_lt", $"a", $"b", $"c", $"x", $"y", $"z"))
     // Aliases and redundant parentheses do not hide a row value constructor.
     assertEqual("(a AS p, b AS q) = (x, y)", $"a" === $"x" && $"b" === $"y")
     assertEqual("((a, b)) = (((x, y)))", $"a" === $"x" && $"b" === $"y")
@@ -618,11 +621,13 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("((a, b), c) = ((x, y), z)",
       CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y")) && $"c" === $"z")
 
-    // Null-safe equality, different degrees and STRUCT-typed values compare structs.
+    // Null-safe equality, different degrees, star fields and STRUCT-typed values compare structs.
     assertEqual("(a, b) <=> (x, y)",
       CreateStruct(Seq($"a", $"b")) <=> CreateStruct(Seq($"x", $"y")))
     assertEqual("(a, b) = (x, y, z)",
       CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y", $"z")))
+    assertEqual("(t.*, c) = (x, y)",
+      CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c")) === CreateStruct(Seq($"x", $"y")))
     assertEqual("s = (x, y)", $"s" === CreateStruct(Seq($"x", $"y")))
     assertEqual("struct(a, b) < struct(x, y)",
       CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
@@ -648,6 +653,8 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("not ((a, b) is null)", !($"a".isNull && $"b".isNull))
     assertEqual("((a, b), c) is null", CreateStruct(Seq($"a", $"b")).isNull && $"c".isNull)
     assertEqual("s is null", $"s".isNull)
+    assertEqual("(t.*, c) is not null",
+      CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c")).isNotNull)
     assertEqual("struct(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
 
     withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {

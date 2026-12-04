@@ -8837,7 +8837,7 @@ object SQLConf {
         "row value constructors of the same degree compares field by field and is NULL when " +
         "a NULL field decides it, (a, b) IS NULL is true when every field is NULL and " +
         "(a, b) IS NOT NULL is true when no field is NULL, as in the SQL standard.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)

@@ -58,7 +58,7 @@ SELECT id FROM row_values WHERE (w, b) < (1, 3) ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter ((w#x < 1) OR ((w#x = 1) AND (b#x < 3)))
+   +- Filter ((w#x, b#x) < (1, 3))
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -68,7 +68,7 @@ SELECT id FROM row_values WHERE (w, b) <= (1, 2) ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter ((w#x < 1) OR ((w#x = 1) AND (b#x <= 2)))
+   +- Filter ((w#x, b#x) <= (1, 2))
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -78,7 +78,7 @@ SELECT id FROM row_values WHERE (w, b) > (1, 1) ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter ((w#x > 1) OR ((w#x = 1) AND (b#x > 1)))
+   +- Filter ((w#x, b#x) > (1, 1))
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -88,7 +88,7 @@ SELECT id FROM row_values WHERE (w, b) >= (1, 2) ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter ((w#x > 1) OR ((w#x = 1) AND (b#x >= 2)))
+   +- Filter ((w#x, b#x) >= (1, 2))
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -98,7 +98,7 @@ SELECT id FROM row_values WHERE NOT ((w, b) < (1, 3)) ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter NOT ((w#x < 1) OR ((w#x = 1) AND (b#x < 3)))
+   +- Filter NOT ((w#x, b#x) < (1, 3))
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -108,7 +108,7 @@ SELECT id FROM row_values WHERE (w, b) < (2, 0) ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter ((w#x < 2) OR ((w#x = 2) AND (b#x < 0)))
+   +- Filter ((w#x, b#x) < (2, 0))
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -118,7 +118,7 @@ SELECT id FROM row_values WHERE (w, b) > (0, 5) ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter ((w#x > 0) OR ((w#x = 0) AND (b#x > 5)))
+   +- Filter ((w#x, b#x) > (0, 5))
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -128,7 +128,7 @@ SELECT id, (w, b) = (1, 2), (w, b) <> (1, 2), (w, b) < (1, 3), (w, b) >= (1, 3)
 FROM row_values ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, ((w#x = 1) AND (b#x = 2)) AS ((w = 1) AND (b = 2))#x, NOT ((w#x = 1) AND (b#x = 2)) AS (NOT ((w = 1) AND (b = 2)))#x, ((w#x < 1) OR ((w#x = 1) AND (b#x < 3))) AS ((w < 1) OR ((w = 1) AND (b < 3)))#x, ((w#x > 1) OR ((w#x = 1) AND (b#x >= 3))) AS ((w > 1) OR ((w = 1) AND (b >= 3)))#x]
++- Project [id#x, ((w#x = 1) AND (b#x = 2)) AS ((w = 1) AND (b = 2))#x, NOT ((w#x = 1) AND (b#x = 2)) AS (NOT ((w = 1) AND (b = 2)))#x, ((w#x, b#x) < (1, 3)) AS ((w, b) < (1, 3))#x, ((w#x, b#x) >= (1, 3)) AS ((w, b) >= (1, 3))#x]
    +- SubqueryAlias spark_catalog.default.row_values
       +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -137,7 +137,7 @@ Sort [id#x ASC NULLS FIRST], true
 SELECT (1, 2, NULL) < (1, 2, 3), (1, 2, NULL) < (1, 3, 0), (1, NULL, 3) = (1, 2, 3),
   (1, NULL, 3) = (1, 2, 4), (w + 1, b) = (2, 2) FROM row_values WHERE id = 2
 -- !query analysis
-Project [((1 < 1) OR ((1 = 1) AND ((2 < 2) OR ((2 = 2) AND (cast(null as int) < 3))))) AS ((1 < 1) OR ((1 = 1) AND ((2 < 2) OR ((2 = 2) AND (NULL < 3)))))#x, ((1 < 1) OR ((1 = 1) AND ((2 < 3) OR ((2 = 3) AND (cast(null as int) < 0))))) AS ((1 < 1) OR ((1 = 1) AND ((2 < 3) OR ((2 = 3) AND (NULL < 0)))))#x, (((1 = 1) AND (cast(null as int) = 2)) AND (3 = 3)) AS (((1 = 1) AND (NULL = 2)) AND (3 = 3))#x, (((1 = 1) AND (cast(null as int) = 2)) AND (3 = 4)) AS (((1 = 1) AND (NULL = 2)) AND (3 = 4))#x, (((w#x + 1) = 2) AND (b#x = 2)) AS (((w + 1) = 2) AND (b = 2))#x]
+Project [((1, 2, null) < (1, 2, 3)) AS ((1, 2, NULL) < (1, 2, 3))#x, ((1, 2, null) < (1, 3, 0)) AS ((1, 2, NULL) < (1, 3, 0))#x, (((1 = 1) AND (cast(null as int) = 2)) AND (3 = 3)) AS (((1 = 1) AND (NULL = 2)) AND (3 = 3))#x, (((1 = 1) AND (cast(null as int) = 2)) AND (3 = 4)) AS (((1 = 1) AND (NULL = 2)) AND (3 = 4))#x, (((w#x + 1) = 2) AND (b#x = 2)) AS (((w + 1) = 2) AND (b = 2))#x]
 +- Filter (id#x = 2)
    +- SubqueryAlias spark_catalog.default.row_values
       +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
@@ -269,6 +269,27 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "(1, 2) = (1, 2, 3)"
   } ]
 }
+
+
+-- !query
+SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, isnotnull(named_struct(id, id#x, w, w#x, b, b#x, col2, 0)) AS (named_struct(id, id, w, w, b, b, col2, 0) IS NOT NULL)#x]
+   +- SubqueryAlias r
+      +- SubqueryAlias spark_catalog.default.row_values
+         +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x]
+   +- Filter (named_struct(id, id#x, w, w#x, b, b#x, col2, 0) = named_struct(col1, 1, col2, 1, col3, cast(null as int), col4, 0))
+      +- SubqueryAlias r
+         +- SubqueryAlias spark_catalog.default.row_values
+            +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
 
 -- !query

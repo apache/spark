@@ -1268,6 +1268,17 @@ object FunctionRegistry {
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
     registerInternalExpression[VectorToArray]("vector_to_array")
+    // The parser compares row value constructors with these, e.g. `(a, b) < (x, y)` is
+    // `row_value_lt(a, b, x, y)`.
+    RowValueOrdering.functionNames.foreach { case (symbol, name) =>
+      internal.registerFunction(
+        FunctionIdentifier(name),
+        new ExpressionInfo(classOf[RowValueOrdering].getCanonicalName, name),
+        (fields: Seq[Expression]) => {
+          val (left, right) = fields.splitAt(fields.length / 2)
+          RowValueOrdering(symbol, left, right)
+        })
+    }
   }
 
   registerInternalExpressions()

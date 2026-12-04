@@ -37,7 +37,8 @@ SELECT id FROM row_values WHERE (w, b) IS NOT NULL ORDER BY id;
 SELECT id FROM VALUES (1, NULL, NULL), (2, 1, NULL), (3, 1, 2) AS v(id, w, b)
 WHERE (w, b) IS NULL;
 
--- Unchanged: null-safe equality, STRUCT values, nested rows, IN lists and different degrees.
+-- Unchanged: null-safe equality, STRUCT values, IN lists, different degrees and the inner fields
+-- of nested rows, which compare as structs while the outer row compares field by field.
 SELECT id, (w, b) <=> (1, CAST(NULL AS INT)) FROM row_values ORDER BY id;
 SELECT id FROM row_values WHERE named_struct('w', w, 'b', b) < named_struct('w', 1, 'b', 3)
 ORDER BY id;
@@ -47,6 +48,8 @@ SELECT ((1, NULL), 2) = ((1, NULL), 2), ((1, NULL), NULL) = ((1, NULL), 2);
 SELECT id FROM row_values WHERE (w, b) IN ((1, 2), (1, CAST(NULL AS INT))) ORDER BY id;
 SELECT id FROM row_values WHERE (w, b) NOT IN ((1, 2)) ORDER BY id;
 SELECT (1, 2) = (1, 2, 3);
+SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id;
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id;
 
 -- The legacy configuration compares row values as structs.
 SET spark.sql.legacy.rowValueComparison.asStruct=true;
