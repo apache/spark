@@ -1998,8 +1998,9 @@ class SparkSession(SparkConversionMixin):
         Parameters
         ----------
         path : str
-            Directory holding the dataset. The caller supplies it, so a scheduled pipeline can
-            keep its runs apart by including a run identifier in it.
+            Directory holding the dataset. The caller supplies it, so a scheduled pipeline (for
+            example one run by an orchestrator such as Apache Airflow) can keep its runs apart by
+            including a run identifier in it.
         create : function
             Zero-argument function returning the :class:`DataFrame` to store. It is called only
             when ``path`` does not already hold a complete dataset.
@@ -2026,6 +2027,14 @@ class SparkSession(SparkConversionMixin):
         ...     spark.getOrCreateDataFrame(path, lambda: spark.range(3)).count()
         ...     spark.getOrCreateDataFrame(path, lambda: spark.range(100)).count()
         3
+        3
+
+        Keep each scheduled run in its own directory by including its run identifier in ``path``:
+
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     run_id = "2026-12-01"  # e.g. the run id from your orchestrator
+        ...     path = os.path.join(d, "stage1", run_id)
+        ...     spark.getOrCreateDataFrame(path, lambda: spark.range(3)).count()
         3
         """
         if not self._jsparkSession.isDataFrameMaterialized(path):
