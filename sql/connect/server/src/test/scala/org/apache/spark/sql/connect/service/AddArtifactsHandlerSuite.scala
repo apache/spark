@@ -46,7 +46,9 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.{IvyTestUtils, MavenUtils, ThreadUtils, Utils}
 import org.apache.spark.util.MavenUtils.MavenCoordinate
 
-class AddArtifactsHandlerSuite extends SharedSparkSession with ResourceHelper
+class AddArtifactsHandlerSuite
+    extends SharedSparkSession
+    with ResourceHelper
     with SharedSparkConnectSession {
 
   private val CHUNK_SIZE: Int = 32 * 1024

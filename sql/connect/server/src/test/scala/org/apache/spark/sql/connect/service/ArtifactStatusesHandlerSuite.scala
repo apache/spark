@@ -38,7 +38,9 @@ private class DummyStreamObserver(p: Promise[ArtifactStatusesResponse])
   override def onCompleted(): Unit = {}
 }
 
-class ArtifactStatusesHandlerSuite extends SharedSparkSession with ResourceHelper
+class ArtifactStatusesHandlerSuite
+    extends SharedSparkSession
+    with ResourceHelper
     with SharedSparkConnectSession {
 
   val sessionId = UUID.randomUUID().toString

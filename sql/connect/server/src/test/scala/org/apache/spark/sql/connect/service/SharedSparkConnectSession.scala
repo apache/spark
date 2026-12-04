@@ -23,9 +23,9 @@ import org.apache.spark.sql.test.SharedSparkSession
 /**
  * Mixin for Spark Connect test suites that use [[SparkConnectService.sessionManager]].
  *
- * Registers a base-session creator once per suite (beforeAll) so suite execution order in
- * a shared JVM does not matter, and flushes all sessions around every test (beforeEach /
- * afterEach) so no session leaks between tests or into the next suite.
+ * Registers a base-session creator once per suite (beforeAll) so suite execution order in a
+ * shared JVM does not matter, and flushes all sessions around every test (beforeEach / afterEach)
+ * so no session leaks between tests or into the next suite.
  */
 trait SharedSparkConnectSession extends SharedSparkSession { self: Suite =>
 
