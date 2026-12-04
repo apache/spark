@@ -183,8 +183,12 @@ case class SortMergeJoinExec(
       left.execute().zipPartitionsWithEvaluator(right.execute(), evaluatorFactory)
     } else {
       left.execute().zipPartitions(right.execute()) { (leftIter, rightIter) =>
+        // a small hack to obtain the correct partition index
+        Iterator((leftIter, rightIter))
+      }.mapPartitionsWithIndex { (partitionIndex, zippedIter) =>
+        val (leftIter, rightIter) = zippedIter.next()
         val evaluator = evaluatorFactory.createEvaluator()
-        evaluator.eval(0, leftIter, rightIter)
+        evaluator.eval(partitionIndex, leftIter, rightIter)
       }
     }
   }
