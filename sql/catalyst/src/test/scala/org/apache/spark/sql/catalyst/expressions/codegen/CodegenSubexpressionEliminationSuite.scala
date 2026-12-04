@@ -129,28 +129,112 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
 
   test("SPARK-60332: GeneratePredicate evaluates a contained common subexpression before the " +
       "conjunct that first references the containing one") {
-    // `(a + b) + c` is common to the second and the third conjuncts, and the IF branch of the
-    // first one holds `(a + c) + b`, equal to it under the canonicalization of `+`, but without
-    // `a + b`, which is common to the last three conjuncts. The function of `(a + b) + c` reads the
-    // state of `a + b`, so `a + b` is evaluated before the first conjunct, which references the
-    // containing subexpression, not before the second, which is the first to reference `a + b`:
-    // otherwise `(a + b) + c` would read the default or the previous row's `a + b`.
-    val Seq(a, b, c, d, x) = (0 to 4).map(i => BoundReference(i, IntegerType, nullable = true))
+    // `(a + b) + c` is common to the second and the third conjuncts, and the first one holds
+    // `(a + c) + b`, equal to it under the canonicalization of `+`, but without `a + b`, which is
+    // common to the last three conjuncts. The function of `(a + b) + c` reads the state of
+    // `a + b`, so `a + b` is evaluated before the first conjunct, which evaluates the containing
+    // subexpression, not before the second, which is the first to reference `a + b`: otherwise
+    // `(a + b) + c` would read the default or the previous row's `a + b`.
+    val Seq(a, b, c, d) = (0 to 3).map(i => BoundReference(i, IntegerType, nullable = true))
     val cond = And(And(And(
-      GreaterThan(If(GreaterThan(x, Literal(0)), Add(Add(a, c), b), d), Literal(0)),
+      GreaterThan(Add(Add(a, c), b), d),
       GreaterThan(Add(Add(a, b), c), Literal(1))),
       LessThan(Add(Add(a, b), c), Literal(10))),
       GreaterThan(Add(a, b), Literal(5)))
     val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
     instance.initialize(0)
     // Rows with different values, in both orders, so that a stale state shows. The last one
-    // takes the IF branch and passes every conjunct, so a stale `(a + b) + c` or `a + b` from the
-    // row before it, -4 or -5, would drop it.
-    val rows = Seq(InternalRow(3, 3, 1, 1, 0), InternalRow(1, 1, 1, 1, 1),
-      InternalRow(3, 3, 1, 1, 0), InternalRow(-5, 0, 1, 1, 0), InternalRow(3, 3, 1, 1, 1))
+    // passes every conjunct, so a stale `(a + b) + c` or `a + b` from the row before it, -4 or
+    // -5, would drop it.
+    val rows = Seq(InternalRow(3, 3, 1, 1), InternalRow(1, 1, 1, 1),
+      InternalRow(3, 3, 1, 1), InternalRow(-5, 0, 1, 1), InternalRow(3, 3, 1, 1))
     rows.foreach { row =>
       assert(instance.eval(row) === cond.eval(row), row)
     }
+  }
+
+  test("SPARK-60774: GeneratePredicate does not evaluate a common subexpression before a " +
+      "conjunct that holds it only where it may not be evaluated") {
+    // `Not(leaf)` is common to the last two conjuncts, and the first one holds it only in a part
+    // that it may not evaluate: a branch of IF or CASE WHEN, a later argument of COALESCE, the
+    // right side of AND or OR, or an element of the list of IN. So `Not(leaf)` is evaluated just
+    // before the second conjunct, and here, where the first one is FALSE without evaluating it,
+    // `leaf` is not evaluated at all, as `And.eval` does.
+    def first(c: Expression, leaf: Expression): Seq[(String, Expression)] = Seq(
+      "IF" -> If(c, Not(leaf), Literal(false)),
+      "CASE WHEN" -> CaseWhen(Seq(c -> Not(leaf)), Literal(false)),
+      "COALESCE" -> Coalesce(Seq(c, Not(leaf))),
+      "AND" -> EqualTo(And(c, Not(leaf)), Literal(true)),
+      "OR" -> Not(Or(Not(c), Not(leaf))),
+      "IN" -> Not(In(Not(c), Seq(Literal(true), Not(leaf)))))
+    first(Literal(false), Literal(false)).indices.foreach { i =>
+      val c = ExprWithEvaluatedState(id = 2)
+      val leaf = ExprWithEvaluatedState(id = 1)
+      val (name, firstConjunct) = first(c, leaf)(i)
+      val cond = And(And(firstConjunct, Not(leaf)), Not(leaf))
+      val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
+      instance.initialize(0)
+      withClue(s"$name: ") {
+        assert(instance.eval(null) === false)
+        assert(c.evaluations === 1)
+        assert(leaf.evaluations === 0)
+      }
+    }
+  }
+
+  test("SPARK-60774: GeneratePredicate evaluates a conditional occurrence of a common " +
+      "subexpression in a conjunct before its state") {
+    // The first conjunct takes the IF branch that holds `Not(leaf)`, before `Not(leaf)` is
+    // evaluated for the next two conjuncts, so the branch evaluates it itself instead of reading
+    // its state, whose default is FALSE. `leaf` is evaluated once by the branch and once for the
+    // other two conjuncts.
+    val leaf = ExprWithEvaluatedState(id = 1)
+    val cond = And(And(If(ExprWithEvaluatedState(true, id = 2), Not(leaf), Literal(false)),
+      Not(leaf)), Not(leaf))
+    val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
+    instance.initialize(0)
+    assert(instance.eval(null) === true)
+    assert(leaf.evaluations === 2)
+  }
+
+  test("SPARK-60774: GeneratePredicate does not evaluate a common subexpression that another " +
+      "one holds only where it may not be evaluated before the conjunct that evaluates it") {
+    // `s`, an IF whose branch holds `Not(leaf)`, is common to the first and the last conjuncts,
+    // and `Not(leaf)` to the second and the third. The function of `s` would read the state of
+    // `Not(leaf)`, which would then be evaluated before the first conjunct, so `Not(leaf)` is not
+    // eliminated: the FALSE first conjunct stops the evaluation without evaluating `leaf`, as
+    // `And.eval` does. The same with an empty IN, which does not evaluate its value unless the
+    // legacy behavior is on.
+    withSQLConf(SQLConf.LEGACY_NULL_IN_EMPTY_LIST_BEHAVIOR.key -> "false") {
+      Seq(
+        "IF" -> ((c: Expression, e: Expression) => If(c, e, Literal(false))),
+        "IN" -> ((_: Expression, e: Expression) => In(e, Nil))).foreach {
+        case (name, holder) =>
+          val leaf = ExprWithEvaluatedState(id = 1)
+          val s = holder(ExprWithEvaluatedState(id = 2), Not(leaf))
+          val cond = And(And(And(s, Not(leaf)), Not(leaf)), Not(s))
+          val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
+          instance.initialize(0)
+          withClue(s"$name: ") {
+            assert(instance.eval(null) === false)
+            assert(leaf.evaluations === 0)
+          }
+      }
+    }
+  }
+
+  test("SPARK-60774: GeneratePredicate does not eliminate a common subexpression that no " +
+      "conjunct always evaluates") {
+    // `Not(leaf)` is common to the right sides of the ORs of both conjuncts, so neither of them
+    // always evaluates it, and it is not evaluated ahead of them. The FALSE first conjunct stops
+    // the evaluation without evaluating `leaf`.
+    val leaf = ExprWithEvaluatedState(id = 1)
+    val Seq(c1, c2) = Seq(2, 3).map(id => ExprWithEvaluatedState(true, id = id))
+    val cond = And(Not(Or(c1, Not(leaf))), Not(Or(c2, Not(leaf))))
+    val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
+    instance.initialize(0)
+    assert(instance.eval(null) === false)
+    assert(leaf.evaluations === 0)
   }
 
   test("SPARK-60332: GeneratePredicate eliminates the subexpressions of the whole predicate") {
