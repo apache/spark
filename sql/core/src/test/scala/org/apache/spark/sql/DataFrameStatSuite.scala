@@ -542,6 +542,18 @@ class DataFrameStatSuite extends SharedSparkSession {
     assert(0.until(1000).forall(i => filter4.mightContain(i * 3)))
   }
 
+  test("SPARK-62645: the max numbers of items and bits of runtime bloom filters do not cap " +
+      "bloomFilter") {
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "10",
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "64") {
+      val filter = spark.range(1000).stat.bloomFilter("id", 1000, 0.03)
+      // The bits that 1000 items need for 3%, rounded up to 64-bit words.
+      assert(filter.bitSize() == 7360)
+      assert(filter.expectedFpp() < 0.04)
+    }
+  }
+
   test("SPARK-34165: Add count_distinct to summary") {
     val person3: DataFrame = Seq(
       ("Luis", 1, 99),
