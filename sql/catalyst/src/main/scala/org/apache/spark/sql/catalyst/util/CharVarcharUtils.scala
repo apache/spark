@@ -506,6 +506,64 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   /**
+   * Matches the padding or widening that a comparison of CHAR or VARCHAR values, or a set
+   * operation of such values of different types, adds to a value, or that a query writes
+   * explicitly: rpad with spaces of a CHAR value to a length at least its own, unless writes do
+   * not pad CHAR values, or a cast of a CHAR value to a CHAR or VARCHAR type at least as long, or
+   * of a VARCHAR value to a VARCHAR type at least as long, of the same collation. Extracts the
+   * value, the target length N, whether the target pads to N, and the declared length M of the
+   * value. Values longer than N can become equal, as rpad truncates them, and so can unpadded CHAR
+   * values that differ only in trailing spaces, also ones longer than M, such as 'ab   ' and the
+   * padded 'ab ' of a CHAR(3) value padded to 5. So the result is not unique where the value is.
+   */
+  private[sql] object CharVarcharWidening {
+    def unapply(e: Expression): Option[(Expression, Int, Boolean, Int)] = e match {
+      // A cast of the same collation to a type that `StringHelper.isMoreConstrained` allows, the
+      // condition under which type coercion casts one CHAR or VARCHAR type to another.
+      case Cast(child, to: StringType, _, _) =>
+        for {
+          (n, padsToLength) <- lengthOf(to)
+          from <- declaredType(child)
+          if from.collationId == to.collationId && StringHelper.isMoreConstrained(from, to)
+          (m, _) <- lengthOf(from)
+        } yield (child, n, padsToLength, m)
+      // `createStringRPad` gives the pad the type of the padded value, so the pad of a CHAR(N)
+      // value is N spaces, which pads the same way as one space. On the legacy path that treats
+      // CHAR as STRING, writes do not pad CHAR values, so the stored values can differ only in
+      // trailing spaces, which rpad makes equal.
+      case StringRPad(child, Literal(n: Int, IntegerType), Literal(pad: UTF8String, _))
+          if pad.numBytes > 0 && pad.toString.forall(_ == ' ') &&
+            shouldApplyWriteSideLengthCheck(SQLConf.get) =>
+        declaredType(child).map(_.constraint).collect {
+          case FixedLength(m) if m <= n => (child, n, true, m)
+        }
+      case _ => None
+    }
+
+    /** The length of a CHAR or VARCHAR type, and whether it pads values to that length. */
+    private def lengthOf(dataType: StringType): Option[(Int, Boolean)] = dataType.constraint match {
+      case FixedLength(n) => Some((n, true))
+      case MaxLength(n) => Some((n, false))
+      case NoConstraint => None
+    }
+
+    // The CHAR or VARCHAR type of a value, also of a column read as STRING with its declared type
+    // in the metadata, and of the read-side padding of a CHAR column, which a predicate pushed
+    // below the read-side Project compares.
+    private def declaredType(e: Expression): Option[StringType] = e.dataType match {
+      case s: StringType if !StringHelper.isPlainString(s) => Some(s)
+      case s: StringType => e match {
+        case a: Attribute => getRawType(a.metadata).collect {
+          case t: StringType if !StringHelper.isPlainString(t) => t
+        }
+        case ReadSidePaddingOrCheck(_, n, true) => Some(new CharType(n, Some(s.collationId)))
+        case _ => None
+      }
+      case _ => None
+    }
+  }
+
+  /**
    * Return expressions to apply char type padding for the string comparison between the given
    * attributes. When comparing two char type columns/fields, we need to pad the shorter one to
    * the longer length.

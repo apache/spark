@@ -31,6 +31,15 @@ trait StatsEstimationTestBase extends SparkFunSuite {
 
   var originalCBOValue: Boolean = false
   var originalPlanStatsValue: Boolean = false
+  // Confs that the estimates under test depend on, pinned to their defaults: the CHAR/VARCHAR
+  // modes (read-side padding and the estimate of explicit rpad depend on them; `firstClassRead`
+  // turns one on), and the propagation of distinct keys (uniqueness depends on it).
+  private val pinnedConfs = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO -> false,
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS -> false,
+    SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING -> false,
+    SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED -> true)
+  private var originalPinnedValues: Seq[Boolean] = Nil
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -38,11 +47,16 @@ trait StatsEstimationTestBase extends SparkFunSuite {
     originalCBOValue = SQLConf.get.getConf(SQLConf.CBO_ENABLED)
     originalPlanStatsValue = SQLConf.get.getConf(SQLConf.PLAN_STATS_ENABLED)
     SQLConf.get.setConf(SQLConf.CBO_ENABLED, true)
+    originalPinnedValues = pinnedConfs.map { case (conf, _) => SQLConf.get.getConf(conf) }
+    pinnedConfs.foreach { case (conf, value) => SQLConf.get.setConf(conf, value) }
   }
 
   override def afterAll(): Unit = {
     SQLConf.get.setConf(SQLConf.CBO_ENABLED, originalCBOValue)
     SQLConf.get.setConf(SQLConf.PLAN_STATS_ENABLED, originalPlanStatsValue)
+    pinnedConfs.zip(originalPinnedValues).foreach { case ((conf, _), value) =>
+      SQLConf.get.setConf(conf, value)
+    }
     super.afterAll()
   }
 
