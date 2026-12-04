@@ -17,9 +17,45 @@
 
 # This file is ported from spark/util/StatCounter.scala
 
+# ======================================================================================
+# HONORS PROJECT IMPROVEMENTS (Alex Ryan, CS544)
+#
+# StatCounter is the object returned by ``rdd.stats()``. Before these changes, the only
+# ways to see its results were a one-line repr like
+#     (count: 4, mean: 2.5, stdev: 1.118033988749895, max: 4.0, min: 1.0)
+# or ``asDict()``. The improvements below make the statistics easier to read, easier to
+# export, and bring the Python API in line with the Scala StatCounter it was ported from.
+#
+# Every improvement is marked in the code below with a "[Honors improvement N/8]" header
+# comment explaining what was missing before and what the change improves:
+#
+#   1/8  popVariance(), popStdev()  - Scala has had these since Spark 2.1.0; Python never
+#                                     got them. They name the "divide by N" statistics
+#                                     explicitly, instead of the ambiguous variance()/stdev().
+#   2/8  range()                    - max - min in one call; returns NaN for empty data
+#                                     instead of the misleading -inf.
+#   3/8  _summaryRows()             - one private list of (name, value) pairs that every
+#                                     output method below is built from, so they always agree.
+#   4/8  summary()                  - a readable, aligned text table for print().
+#   5/8  _repr_html_()              - Jupyter notebooks show rdd.stats() as an HTML table.
+#   6/8  toJSON()                   - export the statistics as strict, valid JSON, including
+#                                     the exact internal state needed by fromJSON().
+#   7/8  toPandas()                 - export the statistics as a pandas Series for plotting
+#                                     or further analysis.
+#   8/8  fromJSON()                 - rebuild a working StatCounter from saved JSON, so saved
+#                                     stats (e.g. yesterday's) can be merged with new ones
+#                                     without re-reading the original data.
+# ======================================================================================
+
 import copy
+import json  # [Honors improvements 6/8 and 8/8] used by toJSON() and fromJSON()
 import math
-from typing import Callable, Dict, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+
+if TYPE_CHECKING:
+    # [Honors improvement 7/8] only imported for type hints; pandas stays an optional
+    # dependency because toPandas() imports it lazily at call time.
+    import pandas as pd
 
 
 class StatCounter:
@@ -168,4 +204,395 @@ class StatCounter:
             self.stdev(),
             self.max(),
             self.min(),
+        )
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 1/8] popVariance() and popStdev()
+    # Before: the Scala StatCounter (core/.../util/StatCounter.scala) gained popVariance
+    #         and popStdev in Spark 2.1.0, but this Python port never got them. Code that
+    #         works on rdd.stats() in Scala failed in Python with AttributeError.
+    # After:  Python has the same two methods. Like in Scala, they return exactly the
+    #         same numbers as variance()/stdev() (dividing by N); the point is the
+    #         explicit name. "variance" alone is ambiguous (N or N-1?), so with these a
+    #         reader can tell population statistics apart from sampleVariance()/sampleStdev().
+    # ----------------------------------------------------------------------------------
+    def popVariance(self) -> float:
+        """
+        Return the population variance of the values, which divides by N.
+
+        This is the same value as :meth:`variance`, under the explicit name used by
+        the Scala ``StatCounter``.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        float
+            the population variance, or NaN if there are no values
+
+        See Also
+        --------
+        StatCounter.sampleVariance
+
+        Examples
+        --------
+        >>> StatCounter([1.0, 2.0, 3.0, 4.0]).popVariance()
+        1.25
+        """
+        # Reuse the existing method so the two can never disagree.
+        return self.variance()
+
+    def popStdev(self) -> float:
+        """
+        Return the population standard deviation of the values, which divides by N.
+
+        This is the same value as :meth:`stdev`, under the explicit name used by
+        the Scala ``StatCounter``.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        float
+            the population standard deviation, or NaN if there are no values
+
+        See Also
+        --------
+        StatCounter.sampleStdev
+
+        Examples
+        --------
+        >>> StatCounter([1.0, 2.0, 3.0, 4.0]).popStdev()
+        1.118033988749895
+        """
+        return self.stdev()
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 2/8] range()
+    # Before: there was no range method. Users had to write s.max() - s.min(), and on an
+    #         empty StatCounter that silently gives -inf - inf = -inf, which looks like a
+    #         real (and very strange) answer.
+    # After:  one call, and it returns NaN when there is no data, the same way
+    #         variance() and stdev() already report "no answer" for empty input.
+    # Why it helps: the spread of the data (largest minus smallest) is one of the first
+    #         numbers people look at, and summary() below shows it too.
+    # ----------------------------------------------------------------------------------
+    def range(self) -> float:
+        """
+        Return the difference between the largest and smallest values.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        float
+            ``max() - min()``, or NaN if there are no values
+
+        Examples
+        --------
+        >>> StatCounter([1.0, 2.0, 3.0, 4.0]).range()
+        3.0
+        >>> StatCounter().range()
+        nan
+        """
+        if self.n == 0:
+            # min() is +inf and max() is -inf until a value is merged in.
+            return float("nan")
+        return self.max() - self.min()
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 3/8] _summaryRows() and _formatStat()
+    # Before: there was no shared description of "all the statistics", so each output
+    #         format would have to list them again (and could drift apart).
+    # After:  summary(), _repr_html_(), toJSON() and toPandas() are all built from this
+    #         one ordered list, so they always show the same statistics in the same order.
+    # Design choice: the labels are the method names (variance vs sampleVariance), and
+    #         this deliberately does NOT use asDict(). asDict(sample=...) has its sample
+    #         and population branches swapped (asDict() returns the N-1 numbers), and an
+    #         existing test locks that behavior in, so building on it would print
+    #         mislabeled numbers. Calling each method directly avoids that ambiguity.
+    # ----------------------------------------------------------------------------------
+    def _summaryRows(self) -> List[Tuple[str, float]]:
+        """Return every statistic as an ordered list of ``(name, value)`` pairs."""
+        return [
+            ("count", self.count()),
+            ("mean", self.mean()),
+            ("sum", self.sum()),
+            # float() because, without numpy installed, min/max keep the caller's own
+            # type (e.g. int 1 instead of 1.0); this keeps every non-count value a float.
+            ("min", float(self.min())),
+            ("max", float(self.max())),
+            ("range", self.range()),
+            ("variance", self.variance()),
+            ("sampleVariance", self.sampleVariance()),
+            ("stdev", self.stdev()),
+            ("sampleStdev", self.sampleStdev()),
+        ]
+
+    @staticmethod
+    def _formatStat(value: float) -> str:
+        """Format one statistic for display: counts as whole numbers, others to 4 places."""
+        if isinstance(value, int):
+            return str(value)
+        # "%.4f" also handles the special values: it prints nan, inf and -inf.
+        return "%.4f" % value
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 4/8] summary()
+    # Before: print(rdd.stats()) gave one long line with full float precision and only
+    #         five statistics; sum, range and the sample statistics were not shown.
+    # After:  a readable table with one statistic per line and aligned values, similar
+    #         to pandas' describe(). It returns a string (instead of printing) so callers
+    #         can also log it or write it to a file.
+    # ----------------------------------------------------------------------------------
+    def summary(self) -> str:
+        """
+        Return all of the statistics as a readable, aligned text table.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        str
+            one line per statistic; print it to display the table
+
+        Examples
+        --------
+        >>> print(StatCounter([1.0, 2.0, 3.0, 4.0]).summary())
+        count                    4
+        mean                2.5000
+        sum                10.0000
+        min                 1.0000
+        max                 4.0000
+        range               3.0000
+        variance            1.2500
+        sampleVariance      1.6667
+        stdev               1.1180
+        sampleStdev         1.2910
+        """
+        lines = []
+        for name, value in self._summaryRows():
+            # %-15s pads the name on the right to 15 characters (the longest name,
+            # "sampleVariance", is 14), and %10s pads the value on the left, so the
+            # names line up on the left and the numbers line up on the right.
+            lines.append("%-15s %10s" % (name, StatCounter._formatStat(value)))
+        return "\n".join(lines)
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 5/8] _repr_html_()
+    # Before: in a Jupyter notebook, evaluating rdd.stats() showed the plain one-line
+    #         repr. SparkContext and DataFrame already define _repr_html_, but
+    #         StatCounter did not.
+    # After:  Jupyter automatically calls _repr_html_() when an object is the last
+    #         expression in a cell, so rdd.stats() now renders as a two-column table.
+    #         Nothing changes outside notebooks.
+    # ----------------------------------------------------------------------------------
+    def _repr_html_(self) -> str:
+        """Return an HTML table of the statistics, for display in Jupyter notebooks."""
+        # The names are fixed strings and the values are formatted numbers, so nothing
+        # here can contain HTML special characters that would need escaping.
+        rows = "".join(
+            "<tr><th>%s</th><td>%s</td></tr>" % (name, StatCounter._formatStat(value))
+            for name, value in self._summaryRows()
+        )
+        return "<table><tr><th>statistic</th><th>value</th></tr>%s</table>" % rows
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 6/8] toJSON()
+    # Before: to save or send the statistics, users called json.dumps(stats.asDict()).
+    #         That silently writes NaN and Infinity (which StatCounter returns for empty
+    #         or single-value data), and those are not valid JSON, so strict parsers
+    #         (JavaScript's JSON.parse, many web APIs) reject the output.
+    # After:  one call that always produces valid JSON: NaN and +/-inf become null.
+    #         The output also has a "state" section with the five numbers StatCounter
+    #         keeps internally (see improvement 8/8), so the JSON can be loaded back.
+    # ----------------------------------------------------------------------------------
+    def toJSON(self) -> str:
+        """
+        Return all of the statistics as a JSON object string.
+
+        Values that are NaN or infinite (for example the variance of an empty
+        StatCounter) are written as ``null``, so the result is always valid JSON.
+
+        The object also contains a ``"state"`` entry holding the exact internal
+        state of this StatCounter. :meth:`fromJSON` uses it to rebuild an identical
+        StatCounter, which can then be merged with new data.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        str
+            a JSON object mapping each statistic's name to its value, plus ``"state"``
+
+        See Also
+        --------
+        StatCounter.fromJSON
+
+        Examples
+        --------
+        >>> StatCounter([1.0, 2.0, 3.0, 4.0]).toJSON()  # doctest: +ELLIPSIS
+        '{"count": 4, "mean": 2.5, "sum": 10.0, "min": 1.0, "max": 4.0, "range": 3.0, ...}'
+        >>> StatCounter().toJSON()  # doctest: +ELLIPSIS
+        '{"count": 0, "mean": 0.0, "sum": 0.0, "min": null, "max": null, "range": null, ...}'
+        """
+        result: Dict[str, Any] = {}
+        for name, value in self._summaryRows():
+            # math.isfinite is False for nan, inf and -inf; JSON has no way to write
+            # those, so null ("no value") is the honest replacement.
+            result[name] = value if math.isfinite(value) else None
+
+        # [Honors improvement 8/8] Save the internal state as well. The statistics above
+        # are rounded results (e.g. stdev is a square root), and you cannot get the
+        # running sums back from them exactly. These five numbers are everything
+        # StatCounter stores, so fromJSON() can rebuild it with nothing lost.
+        result["state"] = {
+            "n": self.n,
+            "mu": StatCounter._encodeFloat(self.mu),
+            "m2": StatCounter._encodeFloat(self.m2),
+            "minValue": StatCounter._encodeFloat(self.minValue),
+            "maxValue": StatCounter._encodeFloat(self.maxValue),
+        }
+        return json.dumps(result)
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 8/8] fromJSON(), with _encodeFloat() and _STATE_FIELDS
+    # Before: once a StatCounter was saved anywhere (a file, a database, a message queue),
+    #         it could not be turned back into a StatCounter. To combine yesterday's
+    #         stats with today's you had to re-read and re-process ALL the old data.
+    # After:  StatCounter.fromJSON(saved_text) rebuilds the exact StatCounter, and
+    #         because StatCounter is mergeable (that is how Spark combines the results of
+    #         each partition), it can be merged with new stats:
+    #             total = StatCounter.fromJSON(yesterday_json).mergeStats(today_stats)
+    #         This is the same idea as a MapReduce combiner: keep small partial results
+    #         and merge them, instead of recomputing from the raw data.
+    # Design choice: an empty StatCounter has min = +inf and max = -inf, which are not
+    #         valid JSON. Instead of null (which would lose which one it was), the state
+    #         stores them as the strings "inf", "-inf" or "nan". Python's float()
+    #         reads those strings directly, so loading is exact and the JSON stays valid.
+    # ----------------------------------------------------------------------------------
+
+    # The five numbers StatCounter keeps internally (see __init__), in the order they
+    # appear in the "state" section of toJSON().
+    _STATE_FIELDS = ("n", "mu", "m2", "minValue", "maxValue")
+
+    @staticmethod
+    def _encodeFloat(value: float) -> Union[float, str]:
+        """Return value as a JSON-safe float, or as "inf", "-inf" or "nan" if not finite."""
+        if math.isfinite(value):
+            return float(value)  # float() also turns numpy.float64 into a plain float
+        return str(float(value))  # str(float("inf")) == "inf", and float("inf") reads it back
+
+    @classmethod
+    def fromJSON(cls, text: str) -> "StatCounter":
+        """
+        Rebuild a StatCounter from a string produced by :meth:`toJSON`.
+
+        The result is identical to the StatCounter that was saved, so it can be used
+        like any other StatCounter, including merging it with new statistics.
+
+        .. versionadded:: 5.0.0
+
+        Parameters
+        ----------
+        text : str
+            a JSON string returned by :meth:`toJSON`
+
+        Returns
+        -------
+        :class:`StatCounter`
+            a StatCounter with the same internal state as the one that was saved
+
+        Raises
+        ------
+        ValueError
+            if ``text`` is not JSON produced by :meth:`toJSON`
+
+        See Also
+        --------
+        StatCounter.toJSON
+        StatCounter.mergeStats
+
+        Examples
+        --------
+        >>> saved = StatCounter([1.0, 2.0]).toJSON()
+        >>> restored = StatCounter.fromJSON(saved)
+        >>> restored.mergeStats(StatCounter([3.0, 4.0])).mean()
+        2.5
+        """
+        try:
+            data = json.loads(text)
+        except ValueError as e:  # json.JSONDecodeError is a subclass of ValueError
+            raise ValueError("StatCounter.fromJSON: input is not valid JSON: %s" % e) from e
+
+        # Check the shape before reading it, so mistakes get a clear message instead of
+        # a confusing KeyError or TypeError.
+        if not isinstance(data, dict) or not isinstance(data.get("state"), dict):
+            raise ValueError(
+                'StatCounter.fromJSON: missing the "state" section; '
+                "the input must come from StatCounter.toJSON()"
+            )
+        state = data["state"]
+        missing = [field for field in cls._STATE_FIELDS if field not in state]
+        if missing:
+            raise ValueError(
+                'StatCounter.fromJSON: the "state" section is missing %s' % ", ".join(missing)
+            )
+
+        # Start from an empty StatCounter (so the numpy/math helpers set up in __init__
+        # exist), then put the saved numbers back. float() accepts both numbers and the
+        # "inf"/"-inf"/"nan" strings written by _encodeFloat().
+        stats = cls()
+        stats.n = int(state["n"])
+        stats.mu = float(state["mu"])
+        stats.m2 = float(state["m2"])
+        stats.minValue = float(state["minValue"])
+        stats.maxValue = float(state["maxValue"])
+        return stats
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 7/8] toPandas()
+    # Before: there was no direct way to get the statistics into pandas, the usual
+    #         Python tool for tables and plots (DataFrame already has toPandas()).
+    # After:  one call returns a pandas Series indexed by statistic name, ready for
+    #         .plot(), .round(), or joining with other results.
+    # Design choice: pandas is imported inside the method (lazily), so it stays an
+    #         optional dependency; users without pandas only get an error if they call
+    #         this method. require_minimum_pandas_version() gives Spark's standard error
+    #         message if pandas is missing or too old.
+    # ----------------------------------------------------------------------------------
+    def toPandas(self) -> "pd.Series":
+        """
+        Return all of the statistics as a pandas Series indexed by statistic name.
+
+        All values are stored as floats, so ``count`` appears as, e.g., ``4.0``.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        :class:`pandas.Series`
+            a float Series named ``"stats"``
+
+        Notes
+        -----
+        This method requires pandas to be installed.
+
+        Examples
+        --------
+        >>> print(StatCounter([1.0, 2.0, 3.0, 4.0]).toPandas()["range"])
+        3.0
+        """
+        from pyspark.sql.pandas.utils import require_minimum_pandas_version
+
+        require_minimum_pandas_version()
+
+        import pandas as pd
+
+        rows = self._summaryRows()
+        return pd.Series(
+            [value for _, value in rows],
+            index=[name for name, _ in rows],
+            name="stats",
+            dtype="float64",  # one dtype for the whole Series, so count becomes 4.0
         )

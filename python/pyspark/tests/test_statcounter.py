@@ -14,10 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import json
 import math
+import unittest
 
 from pyspark.statcounter import StatCounter
-from pyspark.testing.utils import ReusedPySparkTestCase
+from pyspark.testing.utils import (
+    ReusedPySparkTestCase,
+    have_pandas,
+    pandas_requirement_message,
+)
 
 
 class StatCounterTests(ReusedPySparkTestCase):
@@ -116,6 +122,166 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertEqual(stats.sum(), 20.0)
         self.assertAlmostEqual(stats.variance(), 1.25)
         self.assertAlmostEqual(stats.sampleVariance(), 1.4285714285714286)
+
+    # ----------------------------------------------------------------------------------
+    # Tests for the honors project improvements in pyspark/statcounter.py.
+    # Each test names the "[Honors improvement N/8]" it covers.
+    # ----------------------------------------------------------------------------------
+
+    # [Honors improvement 1/8] popVariance() / popStdev() match Scala and the existing
+    # population methods, both for an RDD's stats and for an empty StatCounter.
+    def test_pop_variance_and_stdev(self):
+        stats = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats()
+        self.assertAlmostEqual(stats.popVariance(), 1.25)
+        self.assertAlmostEqual(stats.popStdev(), 1.118033988749895)
+        self.assertEqual(stats.popVariance(), stats.variance())
+        self.assertEqual(stats.popStdev(), stats.stdev())
+
+        empty = StatCounter()
+        self.assertTrue(math.isnan(empty.popVariance()))
+        self.assertTrue(math.isnan(empty.popStdev()))
+
+    # [Honors improvement 2/8] range() is max - min, and NaN (not -inf) when empty.
+    def test_range(self):
+        stats = self.sc.parallelize([4.0, -1.0, 2.5]).stats()
+        self.assertEqual(stats.range(), 5.0)
+        self.assertEqual(StatCounter([7.0]).range(), 0.0)
+        self.assertTrue(math.isnan(StatCounter().range()))
+
+    # [Honors improvements 3/8 and 4/8] summary() prints every row of _summaryRows()
+    # as an aligned table.
+    def test_summary(self):
+        stats = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats()
+        expected = "\n".join(
+            [
+                "count                    4",
+                "mean                2.5000",
+                "sum                10.0000",
+                "min                 1.0000",
+                "max                 4.0000",
+                "range               3.0000",
+                "variance            1.2500",
+                "sampleVariance      1.6667",
+                "stdev               1.1180",
+                "sampleStdev         1.2910",
+            ]
+        )
+        self.assertEqual(stats.summary(), expected)
+
+    # [Honors improvement 4/8] summary() must not crash on an empty StatCounter, and
+    # shows nan/inf for the statistics that have no value yet.
+    def test_summary_empty(self):
+        lines = StatCounter().summary().split("\n")
+        self.assertEqual(len(lines), 10)
+        self.assertEqual(lines[0], "count                    0")
+        self.assertTrue(lines[5].startswith("range") and lines[5].endswith("nan"))
+
+    # [Honors improvement 5/8] _repr_html_() renders one table row per statistic.
+    def test_repr_html(self):
+        html = StatCounter([1.0, 2.0, 3.0, 4.0])._repr_html_()
+        self.assertTrue(html.startswith("<table>") and html.endswith("</table>"))
+        # One header row plus one row for each of the 10 statistics.
+        self.assertEqual(html.count("<tr>"), 11)
+        self.assertIn("<tr><th>range</th><td>3.0000</td></tr>", html)
+
+    # [Honors improvement 6/8] toJSON() round-trips through json.loads with full precision.
+    def test_to_json(self):
+        stats = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats()
+        result = json.loads(stats.toJSON())
+        self.assertEqual(result["count"], 4)
+        self.assertEqual(result["range"], 3.0)
+        self.assertAlmostEqual(result["sampleStdev"], 1.2909944487358056)
+        # 10 statistics plus the "state" section used by fromJSON() (improvement 8/8).
+        self.assertEqual(len(result), 11)
+        self.assertEqual(
+            result["state"], {"n": 4, "mu": 2.5, "m2": 5.0, "minValue": 1.0, "maxValue": 4.0}
+        )
+
+    # [Honors improvement 6/8] NaN and infinity become null, so the output is strict JSON.
+    def test_to_json_empty_is_valid_json(self):
+        text = StatCounter().toJSON()
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        # parse_constant is only called for NaN/Infinity; fail the test if it ever is.
+        result = json.loads(text, parse_constant=lambda c: self.fail("invalid JSON: " + c))
+        self.assertIsNone(result["variance"])
+        self.assertIsNone(result["min"])
+        self.assertEqual(result["count"], 0)
+
+    # [Honors improvement 7/8] toPandas() returns a float Series indexed by name.
+    @unittest.skipIf(not have_pandas, pandas_requirement_message)
+    def test_to_pandas(self):
+        series = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats().toPandas()
+        self.assertEqual(series.name, "stats")
+        self.assertEqual(str(series.dtype), "float64")
+        self.assertEqual(series["count"], 4.0)
+        self.assertEqual(series["range"], 3.0)
+        self.assertAlmostEqual(series["stdev"], 1.118033988749895)
+
+    # Helper for the fromJSON() tests: the five internal numbers of a StatCounter.
+    @staticmethod
+    def _state(stats):
+        return (stats.n, stats.mu, stats.m2, stats.minValue, stats.maxValue)
+
+    # [Honors improvement 8/8] toJSON() -> fromJSON() gives back exactly the same
+    # StatCounter: every internal number and every statistic match, with nothing rounded.
+    def test_from_json_round_trip(self):
+        original = self.sc.parallelize([1.5, -2.0, 3.25, 10.0, 0.1]).stats()
+        restored = StatCounter.fromJSON(original.toJSON())
+        self.assertIsInstance(restored, StatCounter)
+        self.assertEqual(self._state(restored), self._state(original))
+        self.assertEqual(restored.summary(), original.summary())
+        # Saving the restored copy again produces the same JSON.
+        self.assertEqual(restored.toJSON(), original.toJSON())
+
+    # [Honors improvement 8/8] The main use case: merge saved stats with new stats and
+    # get the same answer as computing stats over all of the data at once.
+    def test_from_json_then_merge_matches_full_data(self):
+        day1 = [1.0, 2.0, 3.5, 8.0]
+        day2 = [10.0, -4.0, 6.25]
+        saved_day1 = self.sc.parallelize(day1).stats().toJSON()
+        day2_stats = self.sc.parallelize(day2).stats()
+
+        combined = StatCounter.fromJSON(saved_day1).mergeStats(day2_stats)
+        everything = self.sc.parallelize(day1 + day2).stats()
+
+        self.assertEqual(combined.count(), everything.count())
+        self.assertAlmostEqual(combined.mean(), everything.mean())
+        self.assertAlmostEqual(combined.variance(), everything.variance())
+        self.assertAlmostEqual(combined.sampleStdev(), everything.sampleStdev())
+        self.assertEqual(combined.min(), everything.min())
+        self.assertEqual(combined.max(), everything.max())
+
+    # [Honors improvement 8/8] An empty StatCounter (min = +inf, max = -inf) survives the
+    # round trip, keeps strict JSON, and still works when values are added afterwards.
+    def test_from_json_empty(self):
+        text = StatCounter().toJSON()
+        state = json.loads(text, parse_constant=lambda c: self.fail("invalid JSON: " + c))["state"]
+        self.assertEqual(state["minValue"], "inf")
+        self.assertEqual(state["maxValue"], "-inf")
+
+        restored = StatCounter.fromJSON(text)
+        self.assertEqual(restored.count(), 0)
+        self.assertEqual(restored.min(), float("inf"))
+        self.assertEqual(restored.max(), float("-inf"))
+
+        restored.merge(5.0)
+        self.assertEqual(restored.count(), 1)
+        self.assertEqual(restored.min(), 5.0)
+        self.assertEqual(restored.max(), 5.0)
+
+    # [Honors improvement 8/8] Input that did not come from toJSON() gets a clear
+    # ValueError instead of a confusing KeyError or a half-built StatCounter.
+    def test_from_json_rejects_bad_input(self):
+        bad_inputs = [
+            "not json at all",
+            "[1, 2, 3]",
+            '{"count": 4, "mean": 2.5}',  # stats without the "state" section
+            '{"state": {"n": 4, "mu": 2.5}}',  # "state" with fields missing
+        ]
+        for text in bad_inputs:
+            with self.assertRaises(ValueError, msg=text):
+                StatCounter.fromJSON(text)
 
 
 if __name__ == "__main__":
