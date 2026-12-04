@@ -31,12 +31,13 @@ class KllMergeAggSuite extends SparkFunSuite {
   // Sketch bytes in order, with None for a NULL.
   private type Rows = Seq[Option[Array[Byte]]]
 
-  private def newAgg(t: String, lowestK: Boolean): KllMergeAggBase[_ <: KllSketch] = {
+  // `smallestK` is true for the k rule, which is the legacy conf off.
+  private def newAgg(t: String, smallestK: Boolean): KllMergeAggBase[_ <: KllSketch] = {
     val child = BoundReference(0, BinaryType, nullable = true)
     t match {
-      case "bigint" => KllMergeAggBigint(child, lowestK = lowestK)
-      case "float" => KllMergeAggFloat(child, lowestK = lowestK)
-      case "double" => KllMergeAggDouble(child, lowestK = lowestK)
+      case "bigint" => KllMergeAggBigint(child, legacyFirstInputK = !smallestK)
+      case "float" => KllMergeAggFloat(child, legacyFirstInputK = !smallestK)
+      case "double" => KllMergeAggDouble(child, legacyFirstInputK = !smallestK)
     }
   }
 
@@ -44,9 +45,9 @@ class KllMergeAggSuite extends SparkFunSuite {
   // and deserialize, and merges them in order. Returns the result.
   private def updateAndMerge(
       t: String,
-      lowestK: Boolean,
+      smallestK: Boolean,
       partitions: Seq[Rows]): KllSketch =
-    KllSketchTestUtils.heapify(t, updateAndMerge(newAgg(t, lowestK), partitions))
+    KllSketchTestUtils.heapify(t, updateAndMerge(newAgg(t, smallestK), partitions))
 
   private def updateAndMerge[T <: KllSketch](
       agg: KllMergeAggBase[T],
@@ -75,27 +76,27 @@ class KllMergeAggSuite extends SparkFunSuite {
       val partitions = bounds.zip(bounds.tail).map { case (from, until) =>
         order.slice(from, until).map { case (k, n) => Option(KllSketchTestUtils.sketch(t, k, n)) }
       }
-      val merged = updateAndMerge(t, lowestK = true, partitions)
+      val merged = updateAndMerge(t, smallestK = true, partitions)
       assert((merged.getK, merged.getN) == ((k, inputs.map(_._2.toLong).sum)), (t, order, cuts))
     }
   }
 
-  test("SPARK-61368: a buffer without input is serialized as zero bytes with the conf on, " +
-      "and as an empty sketch with it off") {
-    for (t <- types; on <- Seq(true, false)) {
-      val agg = newAgg(t, on)
+  test("SPARK-61368: a buffer without input is serialized as zero bytes with the k rule, " +
+      "and as an empty sketch with the legacy conf on") {
+    for (t <- types; smallestK <- Seq(true, false)) {
+      val agg = newAgg(t, smallestK)
       val serialized = agg.serialize(None)
-      if (on) {
+      if (smallestK) {
         assert(serialized.isEmpty, t)
         assert(agg.deserialize(serialized).isEmpty, t)
       } else {
-        // With the conf off, it is an empty sketch with the default k, as before.
+        // With the legacy conf on, it is an empty sketch with the default k, as before.
         val sketch = KllSketchTestUtils.heapify(t, serialized)
         assert(sketch.isEmpty && sketch.getK == 200, t)
       }
       // The result without input is an empty sketch with the default k.
       val result = KllSketchTestUtils.heapify(t, agg.eval(None).asInstanceOf[Array[Byte]])
-      assert(result.isEmpty && result.getK == 200, (t, on))
+      assert(result.isEmpty && result.getK == 200, (t, smallestK))
     }
   }
 }

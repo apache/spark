@@ -1339,7 +1339,7 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
     def sketchOf(k: Int, n: Int): Array[Byte] =
       spark.sql(s"SELECT kll_sketch_agg_bigint(id, $k) FROM range($n)").head().getAs[Array[Byte]](0)
     val inputData = MemoryStream[(Int, Option[Array[Byte]])]
-    val aggregated = withSQLConf(SQLConf.KLL_MERGE_LOWEST_K.key -> "true") {
+    val aggregated = withSQLConf(SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key -> "false") {
       inputData.toDF().toDF("g", "s")
         .groupBy("g")
         .agg(expr("kll_merge_agg_bigint(s)").as("m"))

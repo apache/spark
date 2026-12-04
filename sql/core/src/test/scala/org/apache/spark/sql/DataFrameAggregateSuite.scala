@@ -4549,7 +4549,7 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   test("kll_merge_agg with different k values") {
-    withSQLConf(SQLConf.KLL_MERGE_LOWEST_K.key -> "true") {
+    withSQLConf(SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key -> "false") {
       // Create sketches with different k values
       val df1 = Seq(1, 2, 3).toDF("value")
       val df2 = Seq(4, 5, 6).toDF("value")

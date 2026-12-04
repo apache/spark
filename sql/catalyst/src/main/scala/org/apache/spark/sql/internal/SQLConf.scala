@@ -6582,17 +6582,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val KLL_MERGE_LOWEST_K =
-    buildConf("spark.sql.function.kllMerge.lowestK.enabled")
+  val LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K =
+    buildConf("spark.sql.legacy.kllMergeAgg.firstInputK")
       .internal()
-      .doc("When true, kll_merge_agg_{bigint,float,double} without k return a sketch with the " +
-        "smallest k among the non-empty input sketches, whether they compacted or not. If every " +
-        "input is empty, they use the smallest k among all of them. When false, the result keeps " +
-        "the k of the first sketch that the merge reads, as in earlier versions.")
+      .doc("When true, kll_merge_agg_{bigint,float,double} without k keep the k of the first " +
+        "input sketch that the aggregate reads, as in Spark 4.4 and earlier. When false, they " +
+        "take the smallest k among the non-empty input sketches, or among all of them if every " +
+        "one is empty, and k 200 with no non-NULL input.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
 
   val ELT_OUTPUT_AS_STRING = buildConf("spark.sql.function.eltOutputAsString")
     .doc("When this option is set to false and all inputs are binary, `elt` returns " +
@@ -11209,7 +11209,7 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def parseSqlEnabled: Boolean = getConf(PARSE_SQL_ENABLED)
 
-  def kllMergeLowestK: Boolean = getConf(KLL_MERGE_LOWEST_K)
+  def legacyKllMergeAggFirstInputK: Boolean = getConf(LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K)
 
   def eltOutputAsString: Boolean = getConf(ELT_OUTPUT_AS_STRING)
 

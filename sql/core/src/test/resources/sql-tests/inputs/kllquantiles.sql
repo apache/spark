@@ -318,14 +318,14 @@ FROM (SELECT /*+ COALESCE(1) */ s FROM (
     UNION ALL
     SELECT kll_sketch_agg_bigint(id, 8) AS s FROM range(0)));
 
--- With the k rule off, the result takes the k of the first input (here 1000)
-SET spark.sql.function.kllMerge.lowestK.enabled=false;
+-- With the legacy conf on, the result takes the k of the first input (here 1000)
+SET spark.sql.legacy.kllMergeAgg.firstInputK=true;
 SELECT regexp_extract(kll_sketch_to_string_bigint(kll_merge_agg_bigint(s)), 'K +: ([0-9]+)', 1) AS k
 FROM (SELECT /*+ COALESCE(1) */ s FROM (
     SELECT kll_sketch_agg_bigint(id, 1000) AS s FROM range(10)
     UNION ALL
     SELECT kll_sketch_agg_bigint(id) AS s FROM range(100000)));
-RESET spark.sql.function.kllMerge.lowestK.enabled;
+RESET spark.sql.legacy.kllMergeAgg.firstInputK;
 
 -- Tests verifying that NULL input values are ignored by aggregate functions
 

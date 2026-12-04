@@ -546,11 +546,11 @@ struct<k:string>
 
 
 -- !query
-SET spark.sql.function.kllMerge.lowestK.enabled=false
+SET spark.sql.legacy.kllMergeAgg.firstInputK=true
 -- !query schema
 struct<key:string,value:string>
 -- !query output
-spark.sql.function.kllMerge.lowestK.enabled	false
+spark.sql.legacy.kllMergeAgg.firstInputK	true
 
 
 -- !query
@@ -566,7 +566,7 @@ struct<k:string>
 
 
 -- !query
-RESET spark.sql.function.kllMerge.lowestK.enabled
+RESET spark.sql.legacy.kllMergeAgg.firstInputK
 -- !query schema
 struct<>
 -- !query output

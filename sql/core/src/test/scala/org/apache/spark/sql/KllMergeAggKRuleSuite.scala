@@ -36,7 +36,8 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
   import KllSketchTestUtils.{heapify, sketch}
 
   private object KllMergeAggKRule {
-    val confKey = SQLConf.KLL_MERGE_LOWEST_K.key
+    // smallestK is true for the k rule, which is the legacy conf off.
+    val confKey = SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key
     val types = Seq("bigint", "float", "double")
     // An input with c items compacts for every k that the tests use with c.
     val c = 10000
@@ -75,8 +76,8 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     def mergedInOrder(
         t: String,
         cases: Seq[Seq[Option[Array[Byte]]]],
-        lowestK: Boolean): Seq[(Int, Long)] = {
-      withSQLConf(confKey -> lowestK.toString,
+        smallestK: Boolean): Seq[(Int, Long)] = {
+      withSQLConf(confKey -> (!smallestK).toString,
           SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
         val rows = for ((inputs, id) <- cases.zipWithIndex; s <- inputs) yield (id, s)
         val df = spark.sparkContext.parallelize(rows, 1).toDF("id", "s").groupBy("id")
@@ -93,9 +94,9 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
         t: String,
         rows: Seq[Option[Array[Byte]]],
         numPartitions: Int,
-        lowestK: Boolean,
+        smallestK: Boolean,
         kArg: String = ""): Array[Byte] =
-      withSQLConf(confKey -> lowestK.toString) {
+      withSQLConf(confKey -> (!smallestK).toString) {
         spark.sparkContext.parallelize(rows, numPartitions).toDF("s")
           .agg(expr(s"kll_merge_agg_$t(s$kArg)")).head().getAs[Array[Byte]](0)
       }
@@ -104,21 +105,21 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
         t: String,
         rows: Seq[(Int, Option[Array[Byte]])],
         numPartitions: Int,
-        lowestK: Boolean): Map[Int, (Int, Long)] =
-      withSQLConf(confKey -> lowestK.toString) {
+        smallestK: Boolean): Map[Int, (Int, Long)] =
+      withSQLConf(confKey -> (!smallestK).toString) {
         spark.sparkContext.parallelize(rows, numPartitions).toDF("g", "s").groupBy("g")
           .agg(expr(s"kll_merge_agg_$t(s)")).collect()
           .map(r => r.getInt(0) -> kAndN(t, r.getAs[Array[Byte]](1))).toMap
       }
   }
 
-  test("SPARK-61368: kll_merge_agg without k follows the k rule with the conf on, " +
-      "and the k of the first input with it off") {
+  test("SPARK-61368: kll_merge_agg without k follows the k rule, " +
+      "and the k of the first input with the legacy conf on") {
     import KllMergeAggKRule._
 
     // Ten exact inputs whose merge compacts.
     val tenExact = Seq(1300, 1000, 1900, 1100, 1600, 1200, 1800, 1400, 1700, 1500).map((_, 1000))
-    // (k, n) of each input, merged in this order, and the expected k with the conf on.
+    // (k, n) of each input, merged in this order, and the expected k with the k rule.
     val examples: Seq[(Seq[(Int, Int)], Int)] = Seq(
       // The smallest k of the non-empty inputs, compacting or exact, in any position.
       Seq((400, 8000), (100, 2000)) -> 100,
@@ -188,7 +189,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     // No input compacts, but the result does. It has the smallest k.
     for (inputs <- Seq(Seq((100, 60), (200, 60)), tenExact)) {
       val rows = inputs.map { case (k, n) => Some(sketch("bigint", k, n)) }
-      val merged = mergedGlobal("bigint", rows, 1, lowestK = true)
+      val merged = mergedGlobal("bigint", rows, 1, smallestK = true)
       assert(state("bigint", merged) == ((inputs.map(_._1).min, inputs.map(_._2.toLong).sum, true)))
     }
 
@@ -201,8 +202,8 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
         assert(state(t, bytes)._3 == (n > k), (t, k, n))
         Some(bytes)
       })
-      assert(mergedInOrder(t, sketches, lowestK = true) == cases.map(_._2).zip(ns), t)
-      assert(mergedInOrder(t, sketches, lowestK = false) ==
+      assert(mergedInOrder(t, sketches, smallestK = true) == cases.map(_._2).zip(ns), t)
+      assert(mergedInOrder(t, sketches, smallestK = false) ==
         cases.map(_._1.head._1).zip(ns), t)
     }
   }
@@ -217,7 +218,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
       val layouts = Seq(None +: sketches, sketches :+ None, None +: sketches.reverse,
         sketches.reverse :+ None)
       for (rows <- layouts) {
-        assert(kAndN(t, mergedGlobal(t, rows, rows.size + 2, lowestK = true)) ==
+        assert(kAndN(t, mergedGlobal(t, rows, rows.size + 2, smallestK = true)) ==
           ((k, n)), (t, inputs))
       }
     }
@@ -230,7 +231,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     for (t <- types; (inputs, k) <- anyOrder) {
       val sketches = inputs.map { case (k, n) => Some(sketch(t, k, n)) }
       val n = inputs.map(_._2.toLong).sum
-      withSQLConf(confKey -> "true") {
+      withSQLConf(confKey -> "false") {
         // Each input appears twice, and DISTINCT keeps one of them.
         val rows = None +: (sketches ++ sketches)
         val distinct = spark.sparkContext.parallelize(rows, rows.size + 2).toDF("s")
@@ -243,9 +244,9 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
           .agg(expr(s"kll_merge_agg_$t(s) FILTER (WHERE keep)")).head().getAs[Array[Byte]](0)
         assert(kAndN(t, filtered) == ((k, n)), (t, inputs))
       }
-      // Conf off: the k of the first input read. One partition and one shuffle partition
+      // Legacy conf on: the k of the first input read. One partition and one shuffle partition
       // keep the read order.
-      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      withSQLConf(confKey -> "true", SQLConf.SHUFFLE_PARTITIONS.key -> "1",
           SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
         val rows = None +: (sketches ++ sketches)
         val distinct = spark.sparkContext.parallelize(rows, 1).toDF("s")
@@ -277,7 +278,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
       val inputs = for (g <- 0 until groups; in <- kinds(g % kinds.size)._1) yield (g, in)
       val expected = (0 until groups).map(g => g -> kinds(g % kinds.size)._2).toMap
       for (objectHash <- Seq(true, false); threshold <- Seq(1, 128); numPartitions <- Seq(1, 4)) {
-        withSQLConf(confKey -> "true", SQLConf.USE_OBJECT_HASH_AGG.key -> objectHash.toString,
+        withSQLConf(confKey -> "false", SQLConf.USE_OBJECT_HASH_AGG.key -> objectHash.toString,
             SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> threshold.toString) {
           val shuffled = new Random(threshold).shuffle(inputs)
           val rows = shuffled.map { case (g, in) => (g, sketchOf(in)) }
@@ -290,9 +291,9 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
             else plan.isInstanceOf[SortAggregateExec], plan)
         }
       }
-      // Conf off: the sort fallback does not keep the row order. Without the fallback, one
+      // Legacy conf on: the sort fallback does not keep the row order. Without the fallback, one
       // partition reads the rows in order, so each group keeps the k of its first input.
-      withSQLConf(confKey -> "false", SQLConf.USE_OBJECT_HASH_AGG.key -> "true",
+      withSQLConf(confKey -> "true", SQLConf.USE_OBJECT_HASH_AGG.key -> "true",
           SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
         val shuffled = new Random(1).shuffle(inputs)
         val firstK = shuffled.groupBy(_._1).map { case (g, rs) => g -> rs.head._2._1 }
@@ -313,12 +314,12 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     // The frame (-2, -1) holds no rows for the first row of each window partition.
     val frames = Seq((Window.unboundedPreceding, Window.currentRow), (-1L, Window.currentRow),
       (-2L, 1L), (-2L, -1L))
-    for (t <- types; on <- Seq(true, false); (start, end) <- frames) {
+    for (t <- types; smallestK <- Seq(true, false); (start, end) <- frames) {
       // Window partition 1 has the inputs in reverse order.
       val orders = Seq(inputs, inputs.reverse)
       val rows = for ((ordered, p) <- orders.zipWithIndex; (in, i) <- ordered.zipWithIndex)
         yield (p, i, in.map { case (k, n) => sketch(t, k, n) })
-      withSQLConf(confKey -> on.toString) {
+      withSQLConf(confKey -> (!smallestK).toString) {
         val window = Window.partitionBy("p").orderBy("i").rowsBetween(start, end)
         val ks = rows.toDF("p", "i", "s")
           .select($"p", $"i", expr(s"kll_merge_agg_$t(s)").over(window).as("m"))
@@ -327,25 +328,27 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
         val expected = for (ordered <- orders; i <- ordered.indices) yield {
           val from = if (start == Window.unboundedPreceding) 0 else math.max(0, i + start.toInt)
           val frame = ordered.slice(from, i + end.toInt + 1).flatten
-          if (on) ruleK(frame) else frame.headOption.map(_._1).getOrElse(200)
+          if (smallestK) ruleK(frame) else frame.headOption.map(_._1).getOrElse(200)
         }
-        assert(ks == expected, (t, on, start, end))
+        assert(ks == expected, (t, smallestK, start, end))
       }
     }
   }
 
-  // The inner merge compacts. The nested and the flat merge give the same k: 100 with the conf
-  // on, and the k of the first input (1000) with it off.
+  // The inner merge compacts. The nested and the flat merge give the same k: 100 with the k
+  // rule, and the k of the first input (1000) with the legacy conf on.
   test("SPARK-61368: kll_merge_agg gives the same k for a nested and a flat merge") {
     import KllMergeAggKRule._
-    for (t <- types; on <- Seq(true, false)) {
+    for (t <- types; smallestK <- Seq(true, false)) {
       val first = Some(sketch(t, 1000, 10))
       val rest = Seq(Some(sketch(t, 100, 60)), Some(sketch(t, 200, 60)))
-      val inner = mergedGlobal(t, rest, 1, on)
-      assert(state(t, inner) == ((100, 120L, true)), (t, on))
-      val k = if (on) 100 else 1000
-      assert(kAndN(t, mergedGlobal(t, Seq(first, Some(inner)), 1, on)) == ((k, 130L)), (t, on))
-      assert(kAndN(t, mergedGlobal(t, first +: rest, 1, on)) == ((k, 130L)), (t, on))
+      val inner = mergedGlobal(t, rest, 1, smallestK)
+      assert(state(t, inner) == ((100, 120L, true)), (t, smallestK))
+      val k = if (smallestK) 100 else 1000
+      assert(kAndN(t, mergedGlobal(t, Seq(first, Some(inner)), 1, smallestK)) == ((k, 130L)),
+        (t, smallestK))
+      assert(kAndN(t, mergedGlobal(t, first +: rest, 1, smallestK)) == ((k, 130L)),
+        (t, smallestK))
     }
   }
 
@@ -361,7 +364,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     for (t <- types; numPartitions <- Seq(1, 3, 7)) {
       val rows = for (((order, _), g) <- orders.zipWithIndex; (k, n) <- order)
         yield (g, sketch(t, k, n))
-      withSQLConf(confKey -> "true") {
+      withSQLConf(confKey -> "false") {
         val ks = spark.sparkContext.parallelize(rows, numPartitions).toDF("g", "s")
           .groupBy("g").agg(expr(s"kll_merge_agg_$t(s)")).collect()
           .map(r => r.getInt(0) -> kAndN(t, r.getAs[Array[Byte]](1))).toMap
@@ -374,27 +377,28 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
 
   test("SPARK-61368: kll_merge_agg skips NULL inputs and gives the default k without input") {
     import KllMergeAggKRule._
-    // Inputs in merge order, with None for a NULL, and the expected k with the conf on and off.
+    // Inputs in merge order, with None for a NULL. The expected k is kSmallest for the k rule,
+    // and kFirst for the legacy conf on.
     val cases = Seq(
       Seq(None) -> ((200, 200)),
       Seq(None, None) -> ((200, 200)),
       Seq(None, Some((1000, 0))) -> ((1000, 1000)),
       Seq(None, Some((1000, 10)), None, Some((100, c))) -> ((100, 1000)),
       Seq(Some((1000, 0)), None, Some((400, 10))) -> ((400, 1000)))
-    for (t <- types; on <- Seq(true, false)) {
+    for (t <- types; smallestK <- Seq(true, false)) {
       val sketches = cases.map(_._1.map(_.map { case (k, n) => sketch(t, k, n) }))
-      val expected = cases.map { case (inputs, (kOn, kOff)) =>
-        (if (on) kOn else kOff, inputs.flatten.map(_._2.toLong).sum)
+      val expected = cases.map { case (inputs, (kSmallest, kFirst)) =>
+        (if (smallestK) kSmallest else kFirst, inputs.flatten.map(_._2.toLong).sum)
       }
-      assert(mergedInOrder(t, sketches, on) == expected, (t, on))
-      assert(kAndN(t, mergedGlobal(t, Seq.empty, 2, on)) == ((200, 0L)), (t, on))
+      assert(mergedInOrder(t, sketches, smallestK) == expected, (t, smallestK))
+      assert(kAndN(t, mergedGlobal(t, Seq.empty, 2, smallestK)) == ((200, 0L)), (t, smallestK))
     }
   }
 
   test("SPARK-61368: kll_merge_agg takes the smallest k of the empty sketches that SQL " +
       "builds, and gives the default k for only NULLs") {
     import KllMergeAggKRule._
-    for (t <- types; on <- Seq(true, false)) {
+    for (t <- types; smallestK <- Seq(true, false)) {
       def sketchOf(query: String): Array[Byte] = sql(query).head().getAs[Array[Byte]](0)
       // Empty sketches as users get them: over no rows, over only NULLs, and from a merge of
       // only NULL sketches.
@@ -403,18 +407,20 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
       val mergedNulls = sketchOf(s"SELECT kll_merge_agg_$t(CAST(NULL AS BINARY)) FROM range(5)")
       assert(Seq(noRows, onlyNulls, mergedNulls).map(state(t, _)) ==
         Seq((1000, 0L, false), (8, 0L, false), (200, 0L, false)), t)
-      // Inputs in merge order and the expected k with the conf on and off.
+      // Inputs in merge order and the expected k with the k rule and with the legacy conf on.
       val cases = Seq(
         Seq(noRows, onlyNulls) -> ((8, 1000)),
         Seq(onlyNulls, noRows) -> ((8, 8)),
         Seq(mergedNulls, noRows) -> ((200, 200)),
         Seq(noRows, mergedNulls, onlyNulls) -> ((8, 1000)))
-      assert(mergedInOrder(t, cases.map(_._1.map(Some(_))), on) ==
-        cases.map { case (_, (kOn, kOff)) => (if (on) kOn else kOff, 0L) }, (t, on))
+      assert(mergedInOrder(t, cases.map(_._1.map(Some(_))), smallestK) ==
+        cases.map { case (_, (kSmallest, kFirst)) =>
+          (if (smallestK) kSmallest else kFirst, 0L)
+        }, (t, smallestK))
     }
   }
 
-  test("SPARK-61368: kll_merge_agg with k keeps that k, with the conf on and off") {
+  test("SPARK-61368: kll_merge_agg with k keeps that k, with and without the k rule") {
     import KllMergeAggKRule._
     val cases = Seq(
       Seq(Some((100, c)), Some((100, c))),
@@ -422,11 +428,12 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
       Seq(Some((1000, 0)), Some((1000, 0))),
       Seq(Some((8, 3)), None),
       Seq(None))
-    for (t <- types; on <- Seq(true, false); numPartitions <- Seq(1, 2, 4); inputs <- cases) {
+    for (t <- types; smallestK <- Seq(true, false); numPartitions <- Seq(1, 2, 4);
+        inputs <- cases) {
       val rows = inputs.map(_.map { case (k, n) => sketch(t, k, n) })
       val n = inputs.flatten.map(_._2.toLong).sum
-      assert(kAndN(t, mergedGlobal(t, rows, numPartitions, on, kArg = ", 400")) == ((400, n)),
-        (t, on, numPartitions, inputs))
+      assert(kAndN(t, mergedGlobal(t, rows, numPartitions, smallestK, kArg = ", 400")) ==
+        ((400, n)), (t, smallestK, numPartitions, inputs))
     }
   }
 
@@ -435,13 +442,13 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     val rows = Seq(sketch("bigint", 1000, 10), sketch("bigint", 200, c))
     def merged(): DataFrame =
       spark.sparkContext.parallelize(rows, 1).toDF("s").agg(expr("kll_merge_agg_bigint(s)"))
-    val builtOn = withSQLConf(confKey -> "true") { merged() }
-    val builtOff = withSQLConf(confKey -> "false") { merged() }
-    withSQLConf(confKey -> "false") {
-      assert(kAndN("bigint", builtOn.head().getAs[Array[Byte]](0)) == ((200, 10L + c)))
-    }
+    val builtSmallest = withSQLConf(confKey -> "false") { merged() }
+    val builtFirst = withSQLConf(confKey -> "true") { merged() }
     withSQLConf(confKey -> "true") {
-      assert(kAndN("bigint", builtOff.head().getAs[Array[Byte]](0)) == ((1000, 10L + c)))
+      assert(kAndN("bigint", builtSmallest.head().getAs[Array[Byte]](0)) == ((200, 10L + c)))
+    }
+    withSQLConf(confKey -> "false") {
+      assert(kAndN("bigint", builtFirst.head().getAs[Array[Byte]](0)) == ((1000, 10L + c)))
     }
   }
 
@@ -450,7 +457,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     import KllMergeAggKRule._
     for (t <- types; numPartitions <- Seq(1, 2)) {
       val rows = Seq(Some(sketch(t, 400, 50000)), Some(sketch(t, 100, 50000, 50000)))
-      val merged = mergedGlobal(t, rows, numPartitions, lowestK = true)
+      val merged = mergedGlobal(t, rows, numPartitions, smallestK = true)
       assert(kAndN(t, merged) == ((100, 100000L)), (t, numPartitions))
       val rank = Seq(merged).toDF("m")
         .selectExpr(s"kll_sketch_get_rank_$t(m, CAST(50000 AS $t))").head().getDouble(0)
@@ -464,19 +471,19 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     for (t <- types; nulls <- 1 to 3; pos <- 0 to nulls) {
       val rows = Seq.fill(nulls)(Option.empty[Array[Byte]])
         .patch(pos, Seq(Some(sketch(t, 1000, 10))), 0)
-      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, lowestK = true) ==
+      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, smallestK = true) ==
         Map(1 -> ((1000, 10L))), (t, nulls, pos))
       for (numPartitions <- Seq(rows.size, rows.size + 2)) {
-        val merged = mergedGlobal(t, rows, numPartitions, lowestK = true)
+        val merged = mergedGlobal(t, rows, numPartitions, smallestK = true)
         assert(kAndN(t, merged) == ((1000, 10L)), (t, nulls, pos, numPartitions))
       }
     }
-    // With the conf off, the first input sets k: a NULL partition read first gives k 200.
+    // With the legacy conf on, the first input sets k: a NULL partition read first gives k 200.
     for (t <- types) {
       val data = Some(sketch(t, 1000, 10))
-      assert(kAndN(t, mergedGlobal(t, Seq(None, data), 2, lowestK = false)) ==
+      assert(kAndN(t, mergedGlobal(t, Seq(None, data), 2, smallestK = false)) ==
         ((200, 10L)), t)
-      assert(kAndN(t, mergedGlobal(t, Seq(data, None), 2, lowestK = false)) ==
+      assert(kAndN(t, mergedGlobal(t, Seq(data, None), 2, smallestK = false)) ==
         ((1000, 10L)), t)
     }
   }
@@ -486,9 +493,9 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     for (t <- types; nulls <- 1 to 2; pos <- 0 to nulls) {
       val rows = Seq.fill(nulls)(Option.empty[Array[Byte]])
         .patch(pos, Seq(Some(sketch(t, 400, 0))), 0)
-      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, lowestK = true) ==
+      assert(mergedByGroup(t, rows.map(1 -> _), rows.size, smallestK = true) ==
         Map(1 -> ((400, 0L))), (t, nulls, pos))
-      assert(kAndN(t, mergedGlobal(t, rows, rows.size, lowestK = true)) ==
+      assert(kAndN(t, mergedGlobal(t, rows, rows.size, smallestK = true)) ==
         ((400, 0L)), (t, nulls, pos))
     }
   }
@@ -497,9 +504,9 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
     import KllMergeAggKRule._
     for (t <- types) {
       val rows = Seq.fill(3)(Option.empty[Array[Byte]])
-      assert(mergedByGroup(t, rows.map(1 -> _), 3, lowestK = true) ==
+      assert(mergedByGroup(t, rows.map(1 -> _), 3, smallestK = true) ==
         Map(1 -> ((200, 0L))), t)
-      assert(kAndN(t, mergedGlobal(t, rows, 5, lowestK = true)) == ((200, 0L)), t)
+      assert(kAndN(t, mergedGlobal(t, rows, 5, smallestK = true)) == ((200, 0L)), t)
     }
   }
 
@@ -515,7 +522,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
       4 -> Some(sketch(t, 1000, 10)), 4 -> Some(sketch(t, 8, 3)))
     for (t <- types; seed <- 0 until 3) {
       val rows = rowsOf(t)
-      withSQLConf(confKey -> "true") {
+      withSQLConf(confKey -> "false") {
         // DISTINCT makes the plan multi-stage, so both merges go through partial merges.
         val df = spark.sparkContext.parallelize(new Random(seed).shuffle(rows), rows.size + seed)
           .toDF("g", "s").groupBy("g")
@@ -529,11 +536,11 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
         assert(collect(plan) { case a: BaseAggregateExec => a }.size >= 3, plan)
       }
     }
-    // Conf off: each group keeps the k of its first non-NULL row. One partition and one shuffle
-    // partition keep the row order.
-    val expectedOff = expected.updated(4, (1000, 13L))
+    // Legacy conf on: each group keeps the k of its first non-NULL row. One partition and one
+    // shuffle partition keep the row order.
+    val expectedFirst = expected.updated(4, (1000, 13L))
     for (t <- types) {
-      withSQLConf(confKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      withSQLConf(confKey -> "true", SQLConf.SHUFFLE_PARTITIONS.key -> "1",
           SQLConf.OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key -> "100000") {
         val df = spark.sparkContext.parallelize(rowsOf(t), 1).toDF("g", "s").groupBy("g")
           .agg(expr(s"kll_merge_agg_$t(s)").as("m"),
@@ -541,7 +548,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
         val ks = df.collect().map { r =>
           r.getInt(0) -> (kAndN(t, r.getAs[Array[Byte]](1)), kAndN(t, r.getAs[Array[Byte]](2)))
         }.toMap
-        assert(ks == expectedOff.map { case (g, k) => g -> (k, k) }, t)
+        assert(ks == expectedFirst.map { case (g, k) => g -> (k, k) }, t)
       }
     }
   }
@@ -554,7 +561,7 @@ class KllMergeAggKRuleSuite extends QueryTest with SharedSparkSession
         Some(sketch(t, 400, 3)))
       // Only NULL partitions and an empty k 400 sketch: the empty k 400 sets k.
       val empties = Seq(None, Some(sketch(t, 400, 0)), None)
-      withSQLConf(confKey -> "true") {
+      withSQLConf(confKey -> "false") {
         for ((name, rows, expected) <- Seq(("mixed", mixed, (400, 13L)),
             ("empties", empties, (400, 0L)))) {
           val observation = Observation(name)

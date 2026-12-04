@@ -535,7 +535,7 @@ case class KllMergeAggBigint(
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
     override val inputAggBufferOffset: Int = 0,
-    lowestK: Boolean = SQLConf.get.kllMergeLowestK)
+    legacyFirstInputK: Boolean = SQLConf.get.legacyKllMergeAggFirstInputK)
     extends KllMergeAggBase[KllLongsSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -621,7 +621,7 @@ case class KllMergeAggFloat(
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
     override val inputAggBufferOffset: Int = 0,
-    lowestK: Boolean = SQLConf.get.kllMergeLowestK)
+    legacyFirstInputK: Boolean = SQLConf.get.legacyKllMergeAggFirstInputK)
     extends KllMergeAggBase[KllFloatsSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -707,7 +707,7 @@ case class KllMergeAggDouble(
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
     override val inputAggBufferOffset: Int = 0,
-    lowestK: Boolean = SQLConf.get.kllMergeLowestK)
+    legacyFirstInputK: Boolean = SQLConf.get.legacyKllMergeAggFirstInputK)
     extends KllMergeAggBase[KllDoublesSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -751,9 +751,9 @@ abstract class KllMergeAggBase[T <: KllSketch]
 
   def child: Expression
 
-  def lowestK: Boolean
+  def legacyFirstInputK: Boolean
 
-  // Leaves out `lowestK`, so plan strings do not change.
+  // Leaves out `legacyFirstInputK`, so plan strings do not change.
   override protected def stringArgs: Iterator[Any] =
     Iterator(child, kExpr, mutableAggBufferOffset, inputAggBufferOffset)
 
@@ -829,7 +829,7 @@ abstract class KllMergeAggBase[T <: KllSketch]
   private def mergeSketch(sketchOption: Option[T], input: T, heapInput: => T): T =
     sketchOption match {
       // A merge keeps the k of its target, so the buffer goes into the input when the input wins.
-      case Some(buffer) if takesLowestK && inputWins(buffer, input) =>
+      case Some(buffer) if kExpr.isEmpty && !legacyFirstInputK && inputWins(buffer, input) =>
         val sketch = heapInput
         sketch.merge(buffer)
         sketch
@@ -838,8 +838,6 @@ abstract class KllMergeAggBase[T <: KllSketch]
         sketch.merge(input)
         sketch
     }
-
-  private def takesLowestK: Boolean = kExpr.isEmpty && lowestK
 
   // A non-empty sketch wins over an empty one, then the smaller k wins.
   private def inputWins(buffer: T, input: T): Boolean =
@@ -876,7 +874,7 @@ abstract class KllMergeAggBase[T <: KllSketch]
       case Some(sketch) => toByteArray(sketch)
       // Zero bytes deserialize as no input, also in released versions. So a partition without
       // input sketches does not add an empty sketch with the default k to the final merge.
-      case None if takesLowestK => Array.emptyByteArray
+      case None if kExpr.isEmpty && !legacyFirstInputK => Array.emptyByteArray
       case None => toByteArray(newHeapInstance(kValue))
     }
   }
