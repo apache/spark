@@ -145,7 +145,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       val rightKey = AttributeReference("rightKey", TimestampType, metadata = watermark)()
       val predicates = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(key, other), Seq(rightKey), Seq(key), Seq(rightKey), None,
-        Some(20000L), Some(10000L), false)
+        Some(20000L), Some(10000L), false, inexactTermsAsExact = false)
       val expectedPrevious =
         if (watermarkColumn == WatermarkColumn.JoinKey) Some(10000L) else None
       assert(predicates.left.exists {

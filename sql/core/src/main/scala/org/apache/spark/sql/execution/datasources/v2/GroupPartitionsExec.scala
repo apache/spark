@@ -18,9 +18,9 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import scala.collection.mutable.ArrayBuffer
+import scala.collection.mutable.{ArrayBuffer, BitSet}
 
-import org.apache.spark.{Partition, SparkException}
+import org.apache.spark.SparkException
 import org.apache.spark.rdd.{CoalescedRDD, PartitionCoalescer, PartitionGroup, RDD, SortedMergeCoalescedRDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparabl
 import org.apache.spark.sql.execution.{SafeForKWayMerge, SparkPlan, SQLExecution, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.storage.StorageLevel
 
 /**
  * Physical operator that groups input partitions by their partition keys.
@@ -39,9 +40,10 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * storage-partitioned joins to align partitions from different sides of the join.
  *
  * Everything that says how the node was decided is `@transient`, since only the driver plans and
- * the executors read the groups through [[GroupedPartitionCoalescer]] rather than through this
- * node. The two partitionings are not, matching `ShuffleExchangeExec`'s, since they are what the
- * node claims rather than how it arrived at the claim.
+ * groups the partitions, through [[GroupedPartitionCoalescer]], and the executors read the
+ * coalesced partitions rather than this node. The two partitionings are not, matching
+ * `ShuffleExchangeExec`'s, since they are what the node claims rather than how it arrived at the
+ * claim.
  *
  * @param child The child plan providing bucketed/partitioned input
  * @param grouping What this node does to the child's partitions, derived once at planning time by
@@ -126,18 +128,24 @@ case class GroupPartitionsExec(
    * where this check passes, and `UnknownPartitioning`, where re-deriving reports the same thing.
    *
    * The comparison is by reference for a child that reports the same object, which the columnar and
-   * codegen wrappers do. A rule that rewrites a subquery in the runtime or storage filters of a
-   * `BatchScanExec` after `EnsureRequirements` rebuilds it, so there it compares the partition keys
-   * by value. Such rules are `PlanAdaptiveDynamicPruningFilters` and `ReuseAdaptiveSubquery` with
-   * AQE, and `ReuseExchangeAndSubquery` without it. The rebuilt node shares the input partitions
-   * the first one planned (`PlannedScan`), so its keys come from the same partitions.
+   * codegen wrappers do. A rule after `EnsureRequirements` that rewrites a subquery in the runtime
+   * or storage filters of a `BatchScanExec` rebuilds the scan. So does one that rewrites the
+   * aggregate below the scan. This node then compares the partition keys by value. The rules for
+   * the filters are `PlanAdaptiveDynamicPruningFilters` and `ReuseAdaptiveSubquery` with AQE, and
+   * `ReuseExchangeAndSubquery` without it. The rebuilt node shares the input partitions the first
+   * one planned (`PlannedScan`), so its keys come from the same partitions.
+   *
+   * `ReuseExchangeAndSubquery` can also replace the exchange below this node with a
+   * `ReusedExchangeExec`, which reports the reused exchange's partitioning over its own output.
+   * `childMatchesPlanned` accepts it, since the reused exchange holds the same partitions, so the
+   * indices in `grouping` stay valid.
    *
    * Asked on the read rather than in `withNewChildInternal` because canonicalization rebuilds this
    * node over a canonicalized child whose partitioning cannot be read at all: a canonicalized
    * `BatchScanExec` throws from `reportedKeyedPartitioning`.
    */
   @transient override lazy val outputPartitioning: Partitioning =
-    if (child.outputPartitioning == childPartitioning) {
+    if (childMatchesPlanned) {
       plannedPartitioning
     } else {
       UnknownPartitioning(grouping.partitions.size)
@@ -230,21 +238,24 @@ case class GroupPartitionsExec(
   //
   // --- Concrete example of an unsafe operator: SortExec + SortMergeJoinExec ---
   //
-  // SortExec stores its active sorter in a plain var field (`rowSorter`) on the plan node.
-  // When the k-way merge initialises its N partition iterators, each one drives the same SortExec
-  // instance and calls createSorter(), which assigns rowSorter = newSorter -- overwriting the
-  // field each time. After all N iterators are initialised, rowSorter holds only the sorter
-  // created for the *last* partition.
+  // SortExec stores its active sorter in a plain var field (`rowSorter`) of its
+  // `SortExecSorterHolder`, one per SortExec instance in a task. When the k-way merge
+  // initialises its N partition iterators, each one drives the same SortExec instance and calls
+  // createSorter() on its holder, which assigns rowSorter = newSorter -- overwriting the field
+  // each time. After all N iterators are initialised, rowSorter holds only the sorter created for
+  // the *last* partition.
   //
   // SortMergeJoinExec performs eager resource cleanup: when a join partition is exhausted it
-  // calls cleanupResources() on its children, which reaches SortExec.cleanupResources(). That
-  // method calls rowSorter.cleanupResources() -- but rowSorter now holds the last-created sorter,
-  // not the one belonging to the just-exhausted partition. If that last sorter is still being
-  // actively read by another partition in the k-way merge, freeing it causes a use-after-free.
+  // closes the sorters of the SortExecs below it, through their holders (`taskResourceCleaner`).
+  // That calls rowSorter.cleanupResources() -- but
+  // rowSorter now holds the last-created sorter, not the one belonging to the just-exhausted
+  // partition. If that last sorter is still being actively read by another partition in the
+  // k-way merge, freeing it causes a use-after-free.
   //
   // To be conservative, we use a whitelist. An unknown node type counts as unsafe, so the merge
   // is not planned and the node concatenates. Only node types explicitly confirmed to store no
-  // per-partition state in shared (plan node) instance fields are permitted.
+  // per-partition state in shared (plan node) instance fields are permitted where their rows reach
+  // this node.
   //
   // --- Interaction with late plan-tree mutations ---
   //
@@ -257,11 +268,15 @@ case class GroupPartitionsExec(
   // whitelist so the evaluation stays consistent. So is the `DebugExec` that the `debug()` helper
   // (`org.apache.spark.sql.execution.debug`) wraps every node in without AQE. A rule that breaks
   // this under a planned merge fails the query at execution, see `checkPlannedMergeRuns`.
-  @transient private lazy val childIsSafeForKWayMerge: Boolean =
-    !child.exists {
-      case _: SafeForKWayMerge => false
-      case _ => true
-    }
+  @transient private lazy val childIsSafeForKWayMerge: Boolean = unsafeForKWayMerge(child).isEmpty
+
+  // The first node from `plan` down through `kWayMergeInputs` that does not mix in
+  // `SafeForKWayMerge`, if any.
+  private def unsafeForKWayMerge(plan: SparkPlan): Option[SparkPlan] = plan match {
+    case safe: SafeForKWayMerge => safe.kWayMergeInputs.iterator.flatMap(unsafeForKWayMerge)
+      .nextOption()
+    case unsafe => Some(unsafe)
+  }
 
   // A merge by an empty ordering would run but sort nothing.
   require(sortedMergeOrdering.forall(_.nonEmpty), "A k-way merge needs an ordering to merge by")
@@ -344,6 +359,23 @@ case class GroupPartitionsExec(
   }
 
   /**
+   * Whether the child still reports the partitioning this node was planned over. Compared
+   * semantically as well, because a `ReusedExchangeExec` reports the reused exchange's
+   * partitioning remapped onto its own output (`ReusedExchangeExec.updateAttr`). The remap can
+   * change attribute names, qualifiers and metadata, which `==` compares but `semanticEquals`
+   * does not. The exprIds and the layout still have to match.
+   */
+  private def childMatchesPlanned: Boolean = {
+    // A join's `outputPartitioning` builds its `PartitioningCollection` afresh on every call.
+    val actual = child.outputPartitioning
+    actual == childPartitioning ||
+      ((actual, childPartitioning) match {
+        case (a: Expression, b: Expression) => a.semanticEquals(b)
+        case _ => false
+      })
+  }
+
+  /**
    * `grouping.partitions` indexes the child's partitions as of planning, so a child that no longer
    * reports what this node was decided over would be coalesced on the wrong indices.
    * `outputPartitioning` gives up its keyed claim in that case, which lets `ValidateRequirements`
@@ -353,7 +385,7 @@ case class GroupPartitionsExec(
    * starts.
    */
   private def checkChildStillMatches(): Unit = {
-    if (child.outputPartitioning != childPartitioning) {
+    if (!childMatchesPlanned) {
       throw SparkException.internalError(
         "GroupPartitionsExec's child no longer reports the partitioning it was planned over")
     }
@@ -362,13 +394,14 @@ case class GroupPartitionsExec(
   /**
    * Fails a planned merge that would not run. The parent's required ordering was checked against
    * the merge, so no sort was added above it. A rule after `EnsureRequirements` can still put a
-   * node outside the `SafeForKWayMerge` whitelist below this one. This node would then concatenate
-   * and hand the parent unsorted rows. No built-in rule does that, see `childIsSafeForKWayMerge`.
+   * node outside the `SafeForKWayMerge` whitelist where its rows reach this one. This node would
+   * then concatenate and hand the parent unsorted rows. No built-in rule does that, see
+   * `childIsSafeForKWayMerge`.
    * Like `checkChildStillMatches`, this makes the failure explicit if one starts.
    */
   private def checkPlannedMergeRuns(): Unit = {
     if (mergeIsPlanned && !childIsSafeForKWayMerge) {
-      val blocker = child.find(!_.isInstanceOf[SafeForKWayMerge]).map(_.nodeName)
+      val blocker = unsafeForKWayMerge(child).map(_.nodeName)
       throw SparkException.internalError(
         "GroupPartitionsExec was planned with a k-way merge, but its child holds " +
           s"${blocker.getOrElse("a node")}, which does not mix in SafeForKWayMerge")
@@ -500,7 +533,7 @@ case class GroupPartitionsExec(
     // `outputPartitioning` gives up the claim for and `checkChildStillMatches` refuses at
     // execution, so there is nothing here to move them into: they would be read against a key
     // space this node was not decided for.
-    if (child.outputPartitioning != childPartitioning) {
+    if (!childMatchesPlanned) {
       return None
     }
     // The member of each child's partitioning this reads has to be the one `grouping` reads, since
@@ -587,6 +620,16 @@ private[sql] case class PartitionGrouping(
     numReplicatedPartitionReads: Int) {
 
   def isGrouped: Boolean = layout.isGrouped
+
+  /**
+   * Whether the grouping is the identity, or only moves or merges the child's partitions and keeps
+   * each key in one slot. Every input partition lands in exactly one output group, and every output
+   * group holds at least one. So, unless `keysRewritten`, the node declares the child's keys and no
+   * others, each in one slot, or as the child had them for an identity. Always true outside the
+   * alignment path.
+   */
+  def keepsGroupsWhole: Boolean =
+    isIdentity || (numPrunedPartitions == 0 && isGrouped && partitions.forall(_._2.nonEmpty))
 }
 
 private[sql] object GroupPartitionsExec {
@@ -625,9 +668,7 @@ private[sql] object GroupPartitionsExec {
     val grouping = computeGrouping(
       childKp, joinKeyPositions, expectedPartitionKeys, reducers, ungroupingOrigin)
     GroupPartitionsExec(child, grouping,
-      computeOutputPartitioning(
-        childExpr, grouping, joinKeyPositions, reducers,
-        hasExpectedKeys = expectedPartitionKeys.isDefined),
+      computeOutputPartitioning(childExpr, grouping, joinKeyPositions, reducers),
       childPartitioning, joinKeyPositions, expectedPartitionKeys.map(_.size), reducers,
       ungroupingOrigin, sortedMergeOrdering)
   }
@@ -642,8 +683,7 @@ private[sql] object GroupPartitionsExec {
       p: Partitioning with Expression,
       grouping: PartitionGrouping,
       joinKeyPositions: Option[Seq[Int]],
-      reducers: Option[Seq[Option[KeyReducer]]],
-      hasExpectedKeys: Boolean): Partitioning = {
+      reducers: Option[Seq[Option[KeyReducer]]]): Partitioning = {
     // There can be multiple `KeyedPartitioning`s in an output partitioning of a join, but they
     // can only differ in `expressions`, since they share one `KeyLayout` (enforced by
     // `PartitioningCollection`). So the grouping is computed once, and the layout it describes
@@ -657,17 +697,26 @@ private[sql] object GroupPartitionsExec {
     // A marked layout keeps its keyed claim through a plain regrouping: coalescing the partitions
     // that share a key leaves every key's rows, declared or not, in the group named for the
     // declared key they reached, and full-key clustering is all a `ClusteredDistribution` reads.
-    // `computeGrouping` reports that layout as `ROUTING_LOST`, since the regrouping moved an
-    // undeclared key's group off `hash(key) % numPartitions`.
+    // An expected-key alignment that keeps the groups whole, because it only reorders or coalesces
+    // them, is a plain regrouping too. `computeGrouping` reports such a layout as `ROUTING_LOST`,
+    // since the regrouping moved an undeclared key's group off `hash(key) % numPartitions`.
     //
-    // A key rewrite or non-identity expected-key alignment re-labels or replicates the groups, so
-    // those shapes give the keyed claim up, and only the physical output count is reported, which
-    // is the count a parent's `PartitioningCollection` needs for uniformity.
+    // The other shapes give the keyed claim up:
+    // - a key rewrite re-labels the groups;
+    // - a pruned group takes its undeclared rows with it, though the join pruned it by the
+    //   declared keys alone;
+    // - a padded slot declares a key the child did not, whose rows may sit undeclared in another
+    //   key's group;
+    // - a key expected in several slots, to split or replicate it, unless the split is the
+    //   identity and leaves every partition where it was. A join asks for that under partial
+    //   clustering, which a cached marked layout can meet.
+    // Only the physical output count is reported then, which is the count a parent's
+    // `PartitioningCollection` needs for uniformity.
     //
     // The state read off `p` is the one `computeGrouping` copies into `grouping.layout`; a change
     // to that copy has to move this guard with it.
     if (PartitioningCollection.keyedUnknownKeysOf(p).isDefined &&
-        (grouping.keysRewritten || (hasExpectedKeys && !grouping.isIdentity))) {
+        (grouping.keysRewritten || !grouping.keepsGroupsWhole)) {
       UnknownPartitioning(grouping.partitions.size)
     } else {
       // One instance for every member, so they share it by reference. It already carries the
@@ -724,9 +773,12 @@ private[sql] object GroupPartitionsExec {
       numInputPartitions: Int) = {
     var isGrouped = true
     var numReplicatedPartitionReads = 0
-    // Splits the alignment references, accumulated over the expected keys. Every producer of
-    // `expectedPartitionKeys` deduplicates the keys, so no split is counted twice here.
-    var numMatchedPartitions = 0
+    // The splits the alignment references. Every producer of `expectedPartitionKeys` deduplicates
+    // the keys. A repeated key the child holds would emit one group twice under a grouped report,
+    // so a split referenced twice is rejected here, which needs no key hash. A repeated key the
+    // child does not hold only pads, and a pad gives a marked claim up anyway
+    // (`PartitionGrouping.keepsGroupsWhole`).
+    val referencedPartitions = new BitSet(numInputPartitions)
     val alignedPartitions = expectedPartitionKeys.flatMap { case (key, numSplits) =>
       // Every producer derives the split counts from a `groupBy` size or the literal 1; a
       // non-positive count would emit a different partition count for the key than the other
@@ -734,7 +786,10 @@ private[sql] object GroupPartitionsExec {
       assert(numSplits > 0, s"expected partition key split count must be positive: $numSplits")
       if (numSplits > 1) isGrouped = false
       val splits = keyMap.getOrElse(key, Seq.empty)
-      numMatchedPartitions += splits.size
+      splits.foreach { i =>
+        assert(!referencedPartitions.contains(i), "expected partition keys must be distinct")
+        referencedPartitions += i
+      }
       if (distributePartitions) {
         // `padTo` only pads, never truncates, so a key holding more splits than its expected
         // count would be emitted more times than the count says, while `isGrouped` can still
@@ -759,8 +814,8 @@ private[sql] object GroupPartitionsExec {
       }
     }
     // The keyMap's groups partition the input indices between them, so the pruned inputs are the
-    // total minus the matched.
-    val numPrunedPartitions = numInputPartitions - numMatchedPartitions
+    // ones no expected key references.
+    val numPrunedPartitions = numInputPartitions - referencedPartitions.size
     (alignedPartitions, isGrouped, numPrunedPartitions, numReplicatedPartitionReads)
   }
 
@@ -863,34 +918,69 @@ private[sql] object GroupPartitionsExec {
  *
  * Unlike Spark's default coalescer which tries to minimize data movement, this coalescer
  * groups partitions based on their partition keys to maintain the grouping semantics
- * required for storage-partitioned operations.
+ * required for storage-partitioned operations. V2 scan partition packing uses it for its groups
+ * too. When nothing in the parent's narrow lineage is persisted, a group names a location if it
+ * has several partitions, shares none of them with another group, and more of its partitions
+ * prefer one host than any other host. Every other group leaves its location to the scheduler.
  *
  * @param groupedPartitions Sequence where each element is a sequence of input partition
- *                         indices that should be grouped together
+ *                         indices that should be grouped together. Only the driver reads it,
+ *                         so it is not serialized into tasks.
  */
 class GroupedPartitionCoalescer(
-    val groupedPartitions: Seq[Seq[Int]]
+    @transient val groupedPartitions: Seq[Seq[Int]]
   ) extends PartitionCoalescer with Serializable {
 
   override def coalesce(maxPartitions: Int, parent: RDD[_]): Array[PartitionGroup] = {
+    require(groupedPartitions.size == maxPartitions, s"GroupedPartitionCoalescer has " +
+      s"${groupedPartitions.size} groups but was asked for $maxPartitions partitions")
+    // Groups that share partitions, as the slots of a key under `REPLICATED_FOR_JOIN` do, would all
+    // name the same host when one is ahead, and a zip copies it into every task of the key. Left to
+    // the scheduler, each task gets the locations of the zip's first side that has any, as on
+    // master: its own split's when the split side comes first.
+    lazy val shared =
+      groupedPartitions.flatten.groupMapReduce(identity)(_ => 1)(_ + _).filter(_._2 > 1).keySet
+    // The scheduler looks cached blocks up when it submits each stage, while a group gets its
+    // location once, when the partitions are computed.
+    lazy val persisted =
+      (parent +: parent.getNarrowAncestors).exists(_.getStorageLevel != StorageLevel.NONE)
     groupedPartitions.map { partitionIndices =>
-      val partitions = new ArrayBuffer[Partition](partitionIndices.size)
-      val preferredLocations = new ArrayBuffer[String](partitionIndices.size)
-      partitionIndices.foreach { partitionIndex =>
-        val partition = parent.partitions(partitionIndex)
-        partitions += partition
-        preferredLocations ++= parent.preferredLocations(partition)
-      }
-      // Select the most common location as the preferred location
-      val preferredLocation = preferredLocations
-        .groupBy(identity)
-        .view.mapValues(_.size)
-        .maxByOption(_._2)
-        .map(_._1)
-      val partitionGroup = new PartitionGroup(preferredLocation)
+      // Read the partitions before the vote: otherwise the scheduler would compute them while it
+      // holds its cache-location map, against the lock order that `DAGScheduler` documents.
+      val partitions = partitionIndices.map(parent.partitions(_))
+      // A group of one leaves its location to the scheduler, which then offers every location of
+      // its partition. The checks above run only for groups of several partitions.
+      val votes = partitionIndices.size > 1 && !partitionIndices.exists(shared) && !persisted
+      val partitionGroup =
+        new PartitionGroup(if (votes) preferredLocation(parent, partitionIndices) else None)
       partitionGroup.partitions ++= partitions
       partitionGroup
     }.toArray
+  }
+
+  /**
+   * The host that more of the given partitions prefer than any other host, or the only location
+   * that they name on it, such as an executor. With no host ahead it is None, and the scheduler
+   * offers the locations of the first partition that has any. Naming a tied host would mostly
+   * narrow that offer, though in a group of three or more that partition can miss them. As in
+   * `DefaultPartitionCoalescer`, a partition's locations are the ones the scheduler would use
+   * for it, found through the parent's lineage, since a parent such as a scan's mapped RDD
+   * reports none of its own.
+   */
+  private def preferredLocation(parent: RDD[_], partitionIndices: Seq[Int]): Option[String] = {
+    val locations = partitionIndices.map(parent.context.getPreferredLocs(parent, _))
+    // A partition counts once for each host, however it names the host.
+    val counts = locations.flatMap(_.map(_.host).distinct).groupBy(identity).view
+      .mapValues(_.size).toSeq
+    val top = counts.map(_._2).maxOption
+    counts.collect { case (host, count) if top.contains(count) => host } match {
+      case Seq(host) =>
+        locations.flatten.filter(_.host == host).map(_.toString).distinct match {
+          case Seq(location) => Some(location)
+          case _ => Some(host)
+        }
+      case _ => None
+    }
   }
 }
 

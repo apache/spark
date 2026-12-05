@@ -186,7 +186,8 @@ private[spark] object ClosureCleaner extends Logging {
   }
 
   /**
-   * Helper method to clean the given closure in place.
+   * Helper method to clean the given closure. The closure may not be cleaned in place (see
+   * the return value), so callers must use the returned closure, not the given one.
    *
    * The mechanism is to traverse the hierarchy of enclosing closures and null out any
    * references along the way that are not actually used by the starting closure, but are
@@ -225,8 +226,10 @@ private[spark] object ClosureCleaner extends Logging {
    * @param accessedFields    a map from a class to a set of its fields that are accessed by
    *                          the starting closure
    * @return Some(cleaned closure) if the closure was cleaned, None otherwise.
-   *         On the clone-based path (Java 22+ or when explicitly enabled), the returned
-   *         closure is a new lambda instance with cleaned outer references.
+   *         On the clone-based path, the returned closure is a new lambda instance with
+   *         cleaned outer references. This path is used when it is explicitly enabled, on
+   *         Java 22+, or when `jdk.reflect.useDirectMethodHandle` is not set to false, so it
+   *         is the default on every supported JDK.
    *         On the legacy mutation path, the closure is mutated in place and
    *         Some with the same reference is returned.
    */

@@ -524,6 +524,27 @@ abstract class SchemaPruningSuite
     checkAnswer(query, Row(true) :: Row(true) :: Nil)
   }
 
+  testSchemaPruning("select ArrayAggregate over nested fields of array of struct") {
+    val query = spark.table("contacts")
+      .where("p = 1")
+      .selectExpr("aggregate(friends, name.middle, (acc, f) -> concat(acc, f.last), " +
+        "acc -> concat(name.first, acc))")
+
+    checkScan(query,
+      "struct<name:struct<first:string,middle:string>,friends:array<struct<last:string>>>")
+    checkAnswer(query, Row("JaneX.Smith") :: Row("JohnY.") :: Nil)
+  }
+
+  testSchemaPruning("do not prune ArrayAggregate when the whole element is used") {
+    val query = spark.table("contacts")
+      .where("p = 1")
+      .selectExpr("aggregate(friends, '', (acc, f) -> concat(acc, to_json(f)))")
+
+    checkScan(query, "struct<friends:array<struct<first:string,middle:string,last:string>>>")
+    checkAnswer(query,
+      Row("""{"first":"Susan","middle":"Z.","last":"Smith"}""") :: Row("") :: Nil)
+  }
+
   testSchemaPruning("select nested field returned by ArrayFilter") {
     val query = spark.table("contacts")
       .where("p = 1")
