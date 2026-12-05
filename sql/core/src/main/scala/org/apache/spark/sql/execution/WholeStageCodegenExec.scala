@@ -1249,6 +1249,10 @@ case class CollapseCodegenStages(
         // The child of BinBy should do codegen separately.
         b.withNewChildren(b.children.map(
           child => InputAdapter(insertWholeStageCodegen(child))))
+      case g: GenerateExec if g.startsCodegenStage =>
+        // The child of an UNNEST Generate should do codegen separately.
+        g.withNewChildren(g.children.map(
+          child => InputAdapter(insertWholeStageCodegen(child))))
       case p => p.withNewChildren(p.children.map(insertInputAdapter))
     }
   }
