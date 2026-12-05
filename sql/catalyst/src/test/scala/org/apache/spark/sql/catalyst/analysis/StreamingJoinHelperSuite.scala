@@ -306,22 +306,20 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
     val legacyMode = earlier.copy(legacyMode = true)
-    // A restored checkpoint keeps the earlier eviction, unless the join may switch to the new
-    // one. Then an outer join keeps the whole-input fallback, which it needs to emit rows.
+    // A restored checkpoint keeps the earlier eviction, unless the join may switch to eviction
+    // by the bounded column. Either way, it keeps the whole-input fallback.
     Seq(
-      (true, false, false, false) -> fixed,
-      (true, false, false, true) -> fixed,
-      (true, true, false, false) -> earlier,
-      (true, true, true, false) -> fixed,
-      (true, true, true, true) -> fixed.copy(wholeInputFallback = true),
-      (false, false, true, false) -> legacyMode,
-      (false, true, true, true) -> legacyMode).foreach {
-      case ((allowMultiple, legacyEviction, fixRestoredCheckpoint, outerJoin), expected) =>
+      (true, false, false) -> fixed,
+      (true, false, true) -> fixed,
+      (true, true, false) -> earlier,
+      (true, true, true) -> fixed.copy(wholeInputFallback = true),
+      (false, false, true) -> legacyMode,
+      (false, true, true) -> legacyMode).foreach {
+      case ((allowMultiple, legacyEviction, fixRestoredCheckpoint), expected) =>
         withSQLConf(
             SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> allowMultiple.toString,
             SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> legacyEviction.toString) {
-          assert(JoinEvictionRules.fromConf(SQLConf.get, fixRestoredCheckpoint, outerJoin) ===
-            expected)
+          assert(JoinEvictionRules.fromConf(SQLConf.get, fixRestoredCheckpoint) === expected)
         }
     }
     // The cutoffs follow their own conf.

@@ -229,7 +229,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     ExpectFailure[AnalysisException] { e =>
       checkError(
         e.asInstanceOf[AnalysisException],
-        condition = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED",
+        condition = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.UNEVALUABLE_BOUND",
         parameters = Map("side" -> side, "joinType" -> joinType))
     }
 
@@ -1009,7 +1009,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   private def untilMatchAt460(
       leftInput: MemoryStream[(Int, Long, Long)],
       rightInput: MemoryStream[(Int, Long)],
-      unmatched: Seq[Row]): Seq[StreamAction] = Seq(
+      unmatched: Seq[Row],
+      matches: Boolean): Seq[StreamAction] = Seq(
     StreamProgressLockedActions(Seq(
       AddData(leftInput, (1, 100L, 2000L)), AddData(rightInput, (9, 100L)))),
     CheckNewAnswer(),
@@ -1020,7 +1021,13 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     AddData(rightInput, (9, 400L)),
     CheckNewAnswer(unmatched: _*),
     AddData(rightInput, (1, 460L)),
-    CheckNewAnswer((if (unmatched.isEmpty) Seq(Row(1, 460L, 100L)) else Nil): _*))
+    CheckNewAnswer((if (matches) Seq(Row(1, 460L, 100L)) else Nil): _*))
+
+  private val neverEvictedWarning = "is never evicted, so its state grows without limit"
+  private val earlierEvictionWarning = "The checkpoint keeps the earlier eviction of the left input"
+
+  private def warnings(logAppender: LogAppender, text: String): Seq[String] =
+    logAppender.loggingEvents.map(_.getMessage.getFormattedMessage).filter(_.contains(text)).toSeq
 
   for {
     version <- Seq(2, 4)
@@ -1029,7 +1036,13 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     test(s"an input bounded only through a $bound is not evicted, V$version") {
       withJoinConf(version) {
         val (leftInput, rightInput, result) = joinBoundedThroughNumber(bound, "inner")
-        testStream(result)(untilMatchAt460(leftInput, rightInput, Nil): _*)
+        val logAppender = new LogAppender("never evicted input")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(result)(untilMatchAt460(leftInput, rightInput, Nil, matches = true): _*)
+        }
+        val neverEvicted = warnings(logAppender, neverEvictedWarning)
+        assert(neverEvicted.size == 1 &&
+          neverEvicted.head.contains("The left input of a stream-stream INNER join"))
       }
     }
 
@@ -1043,9 +1056,35 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
+  // An inner join with watermarks and no range condition was never evicted, and gets no warning.
+  test("an input with no range condition logs no warning") {
+    withJoinConf(2) {
+      val leftInput = MemoryStream[(Int, Long)]
+      val rightInput = MemoryStream[(Int, Long)]
+      val left = leftInput.toDF().toDF("leftKey", "time")
+        .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+        .withWatermark("leftTime", "60 seconds")
+      val right = rightInput.toDF().toDF("rightKey", "time")
+        .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+        .withWatermark("rightTime", "60 seconds")
+      val result = left.join(right, expr("leftKey = rightKey"))
+        .select($"leftKey", $"leftTime".cast("long"), $"rightTime".cast("long"))
+      val logAppender = new LogAppender("no range condition")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(result)(
+          AddData(leftInput, (1, 100L)),
+          CheckNewAnswer(),
+          AddData(rightInput, (1, 500L)),
+          CheckNewAnswer(Row(1, 100L, 500L)))
+      }
+      assert(warnings(logAppender, neverEvictedWarning).isEmpty)
+      assert(warnings(logAppender, earlierEvictionWarning).isEmpty)
+    }
+  }
+
   // A checkpoint that restores the earlier eviction, with state format version 2 and no stateful
-  // operator after the join: the inner join stops evicting the left input, while the outer join
-  // keeps the earlier eviction by leftTime, which emits (1, null) at 340 s and loses the match.
+  // operator after the join: either join keeps the earlier eviction by leftTime, which loses the
+  // match at 460 s, and the outer join emits (1, null) at 340 s. The restart logs a warning.
   for (joinType <- Seq("inner", "left_outer")) {
     test(s"V2 restart from the earlier eviction of an input bounded only through a number, " +
         s"$joinType") {
@@ -1053,7 +1092,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         withTempDir { checkpoint =>
           val (leftInput, rightInput, result) = joinBoundedThroughNumber("number", joinType)
           val actions = untilMatchAt460(leftInput, rightInput,
-            if (joinType == "inner") Nil else Seq(Row(1, null, 100L)))
+            if (joinType == "inner") Nil else Seq(Row(1, null, 100L)), matches = false)
           // As a checkpoint of an earlier version restores them.
           withSQLConf(legacyEvictionKey -> "true",
               SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") {
@@ -1061,8 +1100,14 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
                 actions.take(2) :+ StopStream: _*)
           }
-          testStream(result)(
-            StartStream(checkpointLocation = checkpoint.getCanonicalPath) +: actions.drop(2): _*)
+          val logAppender = new LogAppender("earlier eviction")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(result)(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
+                actions.drop(2): _*)
+          }
+          assert(warnings(logAppender, earlierEvictionWarning).nonEmpty)
+          assert(warnings(logAppender, neverEvictedWarning).isEmpty)
         }
       }
     }

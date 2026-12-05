@@ -757,7 +757,7 @@ class IncrementalExecution(
       // restored, on the joins with the eviction rules of this run.
       if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
         planWithStateOpId.foreach {
-          case j: StreamingSymmetricHashJoinExec => j.checkEmittedInputsEvicted()
+          case j: StreamingSymmetricHashJoinExec => j.checkStateEviction()
           case _ =>
         }
       }

@@ -8746,8 +8746,15 @@
   },
   "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED" : {
     "message" : [
-      "The <side> input of a stream-stream <joinType> join would never be evicted, so the join would never emit its unmatched rows. Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join."
+      "The <side> input of a stream-stream <joinType> join would never be evicted, so the join would never emit its unmatched rows."
     ],
+    "subClass" : {
+      "UNEVALUABLE_BOUND" : {
+        "message" : [
+          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join."
+        ]
+      }
+    },
     "sqlState" : "0A000"
   },
   "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE" : {

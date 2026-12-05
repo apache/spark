@@ -57,7 +57,9 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                           with the cutoff solved over the whole input, as earlier versions did.
  *                           Nothing ties the event time to the column that the condition bounds,
  *                           so that cutoff can evict rows that still match. Only the legacy mode
- *                           and restored checkpoints keep it.
+ *                           and restored checkpoints keep it: switching a restored input to no
+ *                           eviction would change a running query from bounded state to state
+ *                           that grows without limit.
  */
 case class JoinEvictionRules(
     legacyMode: Boolean,
@@ -75,26 +77,18 @@ object JoinEvictionRules {
     evictByBoundedColumn = false, inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
     wholeInputFallback = true)
 
-  // A restored outer join that switches to the new eviction (see `fixRestoredCheckpoint`) keeps
-  // the earlier eviction of an input that the condition bounds through no column that eviction
-  // accepts: without eviction, the join would stop emitting that input's unmatched rows. With
-  // false, such an input is not evicted, and StreamingSymmetricHashJoinExec fails the restart.
-  private val restoredOuterJoinKeepsWholeInputFallback = true
-
   /**
    * The rules of a join, from the confs that the checkpoint restores.
    *
-   * @param fixRestoredCheckpoint the join can switch to the new eviction even for a checkpoint
-   *                              that restores the old one: its state format orders nothing by
-   *                              the evicting column (versions 1 to 3), and no stateful operator
-   *                              follows it, so no later operator depends on its old output
-   *                              watermark.
-   * @param outerJoin the join emits the unmatched rows of an input.
+   * @param fixRestoredCheckpoint the join can switch to eviction by the bounded column even for
+   *                              a checkpoint that restores the old eviction: its state format
+   *                              orders nothing by the evicting column (versions 1 to 3), and no
+   *                              stateful operator follows it, so no later operator depends on
+   *                              its old output watermark. It keeps `wholeInputFallback`.
    */
   def fromConf(
       conf: SQLConf,
-      fixRestoredCheckpoint: Boolean = false,
-      outerJoin: Boolean = false): JoinEvictionRules = {
+      fixRestoredCheckpoint: Boolean = false): JoinEvictionRules = {
     val legacyMode = !conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
     val restoredEviction = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME)
     JoinEvictionRules(
@@ -104,8 +98,7 @@ object JoinEvictionRules {
         conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
       seesThroughUnixTimeFunctions =
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS),
-      wholeInputFallback = legacyMode || restoredEviction &&
-        (!fixRestoredCheckpoint || outerJoin && restoredOuterJoinKeepsWholeInputFallback))
+      wholeInputFallback = legacyMode || restoredEviction)
   }
 }
 

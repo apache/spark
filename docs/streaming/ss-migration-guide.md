@@ -164,25 +164,26 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     at its first micro-batch when it follows such a join and its event time can come from that
     input, as described above for an input whose state is never evicted. Bound the event time of
     that input by the other input's watermark too.
-  - Inputs bounded only through other values: a join no longer evicts an input with its own
-    watermark that the condition bounds only through a column or expression that eviction
-    cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP or arithmetic inside
-    a cast. Earlier versions applied that cutoff to the event time, which could evict rows that
-    still match. An inner or left semi join keeps such an input's state, and an outer join that
-    emits its unmatched rows fails at its first micro-batch with
-    `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. Bound the event time of that input, or a TIMESTAMP
-    column of it, by the other input's watermark.
+  - Inputs bounded only through other values: a query started from a new checkpoint no longer evicts
+    an input with its own watermark that the condition bounds only through a column or expression
+    that eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP or
+    arithmetic inside a cast. Earlier versions applied that cutoff to the event time, which could
+    evict rows that still match. An inner or left semi join keeps such an input's state and logs a
+    warning at its first micro-batch, and an outer join that emits its unmatched rows fails at its
+    first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. Bound the event time of that
+    input, or a TIMESTAMP column of it, by the other input's watermark.
   - NULL eviction columns: in such a join, and in a time-interval join such as
     `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
     is NULL can never match. An outer join now emits it when it arrives, and no join keeps it in
     state. With state format versions 1 to 3, such rows that a checkpoint of an earlier version
     holds are evicted, and emitted by an outer join, after the upgrade.
-  - Restarted queries: a query restarted from a checkpoint of an earlier version uses the new
-    eviction with state format versions 1 to 3 when no stateful operator follows the join; an
-    inner or left semi join then stops evicting an input bounded only through other values, and an
-    outer join keeps evicting such an input as before. Otherwise it keeps evicting such inputs by
-    their event time, with the earlier handling of NULL values; start it from a new checkpoint to
-    use the new eviction.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version evicts by the
+    bounded column with state format versions 1 to 3 when no stateful operator follows the join.
+    Otherwise it keeps evicting such inputs by their event time, with the earlier handling of NULL
+    values. Either way, it keeps evicting an input bounded only through other values by its event
+    time, as before, so that its state stays bounded. Where it keeps the earlier eviction, it logs
+    a warning at its first micro-batch, as that eviction can miss matches; start it from a new
+    checkpoint to use the new eviction.
   - State format version 4 orders the state of each input by the column that evicts it, and
     records that order in the checkpoint. A restart that would order it differently, for example
     after a change of the join condition, fails with
