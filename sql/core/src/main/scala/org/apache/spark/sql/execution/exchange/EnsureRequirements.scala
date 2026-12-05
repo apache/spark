@@ -293,6 +293,31 @@ case class EnsureRequirements(
     // on its own required distribution.
     val pairedMembers = target.map(_.pairedMembers).getOrElse(Seq.fill(children.length)(None))
 
+    // Where co-partitioned children are shuffled, each has its keys stored as the column of every
+    // sibling layout that can create a partitioning, picked or not, see
+    // `KeyedShuffleSpec.requireKeysStoredAlike`. An operator that pairs its children's groups by
+    // key rows, e.g. a cogroup that does not coerce its keys, can pair them wrongly otherwise,
+    // whichever child is shuffled and onto whatever layout, e.g. where a layout Spark cannot
+    // evaluate (SPARK-61812) leaves the children to the hash shuffle. A join's keys always pass,
+    // see `TransformExpression.keysStoredAlike`. Children that pair as they stand are shuffled
+    // nowhere, and their keys are left to SPARK-60782.
+    val shuffled = coPartitioned.zip(pairedMembers).exists {
+      case (required, pairedMember) => required.isDefined && pairedMember.isEmpty
+    }
+    if (shuffled) coPartitioned.zipWithIndex.foreach {
+      case (Some(required), i) =>
+        specs.zipWithIndex.foreach {
+          case (Some(spec), j) if j != i =>
+            spec.flatten.foreach {
+              case keyed: KeyedShuffleSpec if keyed.canCreatePartitioning =>
+                keyed.requireKeysStoredAlike(required.clustering)
+              case _ =>
+            }
+          case _ =>
+        }
+      case _ =>
+    }
+
     children.lazyZip(coPartitioned).lazyZip(pairedMembers).map {
       case (child, None, _) =>
         child
