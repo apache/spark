@@ -380,17 +380,18 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
       // Offered conjuncts become `storageFilters` on the scan and stay in the post-scan Filter too.
       // This runs here because eligibility depends on the data columns the reader reads.
       val readerDataColumns = readDataColumns ++ generatedMetadataColumns
-      // A scan that normalizes its values returns rows, and the storage filters need a batch read.
-      // It normalizes only the columns that the query reads: the projection above the scan drops
-      // the others, such as a partition column that the query does not use. The normalization is
-      // derived from the scan output without the checked column below, which is the output of a
-      // scan that normalizes: it is offered no storage filters, so it gets no checked column.
+      // A scan that normalizes nested values returns rows, and the storage filters need a batch
+      // read. A scan that normalizes only top-level values returns batches, so it keeps them. It
+      // normalizes only the columns that the query reads: the projection above the scan drops the
+      // others, such as a partition column that the query does not use. The normalization is
+      // derived from the scan output without the checked column below.
       val scanNormalization = l.charVarcharReadMode.flatMap { mode =>
         CharVarcharReadNormalization.fromScanOutput(
           mode, readerDataColumns ++ partitionColumns ++ constantMetadataColumns, l.output,
           requiredAttributes.contains)
       }
-      val storageFilters = if (scanNormalization.isDefined) Nil else storageFiltersFor(
+      val normalizesRowsOnly = scanNormalization.exists(!_.supportsColumnar)
+      val storageFilters = if (normalizesRowsOnly) Nil else storageFiltersFor(
         normalizedFilters, fsRelation, readDataColumns, readerDataColumns.toStructType)
       // The column the reader marks the rows it checked in, see
       // `FileFormat.buildReaderWithStorageFilters`. `storageFiltersFor` offers filters only to a
@@ -427,7 +428,6 @@ object FileSourceStrategy extends Strategy with PredicateHelper with Logging {
         def qualifies(cond: Expression): Boolean =
           cond.deterministic && !cond.containsPattern(PLAN_EXPRESSION) &&
             cond.references.subsetOf(unnormalizedOutput)
-        // A scan that normalizes is offered no storage filters, so these are the post-scan ones.
         val (leading, following) = afterScanFilters.toSeq.span(qualifies)
         leading ++ following.filter { cond =>
           qualifies(cond) && ExprUtils.canEvaluateUnconditionally(cond)

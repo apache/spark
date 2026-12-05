@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit._
 
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.TaskContext
 import org.apache.spark.internal.LogKeys.{COUNT, MAX_SPLIT_BYTES, OPEN_COST_IN_BYTES}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow, TableIdentifier}
@@ -30,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadNormalization}
+import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadMode, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution
@@ -38,11 +39,13 @@ import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat => ParquetSource}
 import org.apache.spark.sql.execution.datasources.v2.{PushedDownOperators, TableSampleInfo}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
+import org.apache.spark.sql.execution.vectorized.{ConstantColumnVector, OffHeapColumnVector, OnHeapColumnVector}
+import org.apache.spark.sql.execution.vectorized.WritableColumnVector
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources.{BaseRelation, Filter}
-import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 import org.apache.spark.util.collection.BitSet
@@ -116,7 +119,9 @@ case class RowDataSourceScanExec(
     rdd: RDD[InternalRow],
     @transient relation: BaseRelation,
     @transient stream: Option[SparkDataStream],
-    tableIdentifier: Option[TableIdentifier])
+    tableIdentifier: Option[TableIdentifier],
+    // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
+    normalization: Option[CharVarcharReadNormalization] = None)
   extends DataSourceScanExec with InputRDDCodegen {
 
   override lazy val metrics: Map[String, SQLMetric] = {
@@ -141,23 +146,46 @@ case class RowDataSourceScanExec(
     })
   }
 
+  // The rows of `rdd` with their CHAR/VARCHAR values normalized, see `normalization`. The
+  // projection is not thread-safe, so it is created per partition.
+  private lazy val normalizedRdd: RDD[InternalRow] = normalization match {
+    case Some(norm) =>
+      rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val projection = norm.rowProjection(output)
+        projection.initialize(index)
+        iter.map(row => projection(row): InternalRow)
+      }
+    case None => rdd
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
 
-    rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-      val proj = UnsafeProjection.create(schema)
-      proj.initialize(index)
-      iter.map( r => {
-        numOutputRows += 1
-        proj(r)
-      })
+    // The projection of the normalization returns UnsafeRows already.
+    if (normalization.isDefined) {
+      normalizedRdd.mapPartitionsInternal { iter =>
+        iter.map { r =>
+          numOutputRows += 1
+          r
+        }
+      }
+    } else {
+      normalizedRdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val proj = UnsafeProjection.create(schema)
+        proj.initialize(index)
+        iter.map( r => {
+          numOutputRows += 1
+          proj(r)
+        })
+      }
     }
   }
 
-  // Input can be InternalRow, has to be turned into UnsafeRows.
-  override protected val createUnsafeProjection: Boolean = true
+  // Input can be InternalRow, has to be turned into UnsafeRows, unless the normalization
+  // returns UnsafeRows already.
+  override protected val createUnsafeProjection: Boolean = normalization.isEmpty
 
-  override def inputRDD: RDD[InternalRow] = rdd
+  override def inputRDD: RDD[InternalRow] = normalizedRdd
 
   private def seqToString(seq: Seq[Any]): String = seq.mkString("[", ", ", "]")
 
@@ -205,6 +233,11 @@ case class RowDataSourceScanExec(
 
     Map("ReadSchema" -> requiredSchema.catalogString,
       "PushedFilters" -> pushedFilters) ++
+      // Only for a scan that normalizes CHAR/VARCHAR values, which has no projection to show it.
+      normalization.map { norm =>
+        "ReadSideNormalization" ->
+          s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
+      } ++
       pushedDownOperators.aggregation.fold(Map[String, String]()) { v =>
         Map("PushedAggregates" -> seqToString(
           v.aggregateExpressions.map(_.describe()).toImmutableArraySeq),
@@ -801,9 +834,14 @@ case class FileSourceScanExec(
       // Only output columnar if there is WSCG to read it.
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
-      // The normalization works on rows, so a scan that normalizes returns rows.
-      // TODO: normalize the columnar batches of the scan, which also lets it offer storage filters.
-      val decision = requiredWholeStageCodegenSettings && normalization.isEmpty &&
+      // A scan that normalizes nested CHAR/VARCHAR values returns rows, see `supportsColumnar`
+      // of `CharVarcharReadNormalization`. A scan under the check returns rows too if it filters
+      // before it normalizes, as the batches cannot be filtered before the check, see `inputRDD`.
+      val decision = requiredWholeStageCodegenSettings &&
+        normalization.forall { norm =>
+          norm.supportsColumnar && (preNormalizationFilters.isEmpty ||
+            norm.mode == CharVarcharReadMode.Padding)
+        } &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
       decision
@@ -859,11 +897,27 @@ case class FileSourceScanExec(
     readRDD
   }
 
-  // The normalization is applied per partition, as its projection is not thread-safe. Like the
-  // rows of a reader, the projected rows are reused, and a consumer that keeps them copies them.
-  // The rows that `preNormalizationFilters` reject are dropped before the projection, which reads
-  // their raw values, so that they are not normalized, nor checked.
+  // The normalization is applied per partition: the row projection is not thread-safe, and the
+  // batch path owns the vectors it reuses. Like the rows and batches of a reader, the normalized
+  // ones are reused, and a consumer that keeps them copies them. The rows that
+  // `preNormalizationFilters` reject are dropped before the projection, which reads their raw
+  // values, so that they are not normalized, nor checked.
   lazy val inputRDD: RDD[InternalRow] = normalization match {
+    case Some(norm) if supportsColumnar =>
+      // The reader and `vectorTypes` take the conf of the relation's session, as must this.
+      val offHeap = getSqlConf(relation.sparkSession).offHeapColumnVectorEnabled
+      fileRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsWithIndexInternal { (_, batches) =>
+        val columns = norm.columnarFunctions.toArray
+        // The vectors of the normalized columns, reused from one batch to the next. They are
+        // closed when the task ends, as an off-heap vector holds memory of its own.
+        val vectors = new Array[WritableColumnVector](columns.length)
+        Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit] { _ =>
+          vectors.foreach(vector => if (vector != null) vector.close())
+        })
+        batches.map { batch =>
+          normalizeBatch(batch, columns, vectors, offHeap)
+        }
+      }.asInstanceOf[RDD[InternalRow]]
     case Some(norm) =>
       val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
       fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
@@ -877,6 +931,70 @@ case class FileSourceScanExec(
         rows.map(row => projection(row): InternalRow)
       }
     case None => fileRDD
+  }
+
+  // Returns `batch` with each normalized column replaced by its normalized values. The code that
+  // consumes the batch casts each column to the class `vectorTypes` declares for it: a partition
+  // value stays a constant vector, and a data column is on-heap or off-heap by `offHeap`, as
+  // Parquet declares. A data column's vector is reused for the next batch, which the consumer has
+  // finished with by then, as it is for the batches of the reader.
+  private def normalizeBatch(
+      batch: ColumnarBatch,
+      columns: Array[(Int, UTF8String => UTF8String)],
+      vectors: Array[WritableColumnVector],
+      offHeap: Boolean): ColumnarBatch = {
+    val numRows = batch.numRows()
+    val result = Array.tabulate[ColumnVector](batch.numCols())(batch.column)
+    columns.indices.foreach { k =>
+      val (ordinal, normalize) = columns(k)
+      val source = batch.column(ordinal)
+      result(ordinal) = source match {
+        case constant: ConstantColumnVector =>
+          // The value is the same in every row of the batch, so it is normalized once.
+          val target = new ConstantColumnVector(numRows, constant.dataType())
+          if (numRows > 0) {
+            if (constant.isNullAt(0)) {
+              target.setNull()
+            } else {
+              target.setUtf8String(normalize(constant.getUTF8String(0)))
+            }
+          }
+          target
+        case _ =>
+          val target = dataVector(vectors, k, source.dataType(), numRows, offHeap)
+          var row = 0
+          while (row < numRows) {
+            if (source.isNullAt(row)) {
+              target.putNull(row)
+            } else {
+              target.putByteArray(row, normalize(source.getUTF8String(row)).getBytes)
+            }
+            row += 1
+          }
+          target
+      }
+    }
+    new ColumnarBatch(result, numRows)
+  }
+
+  // The vector for the data column at `k` of the batch, allocated for the first batch.
+  private def dataVector(
+      vectors: Array[WritableColumnVector],
+      k: Int,
+      dataType: DataType,
+      numRows: Int,
+      offHeap: Boolean): WritableColumnVector = {
+    if (vectors(k) == null) {
+      val capacity = math.max(numRows, 1)
+      vectors(k) = if (offHeap) {
+        new OffHeapColumnVector(capacity, dataType)
+      } else {
+        new OnHeapColumnVector(capacity, dataType)
+      }
+    }
+    vectors(k).reset()
+    vectors(k).reserve(numRows)
+    vectors(k)
   }
 
   // The storage filters with their scalar subqueries materialized, bound to `requiredSchema`.
