@@ -114,7 +114,7 @@ struct<id:int>
 SELECT id, (w, b) = (1, 2), (w, b) <> (1, 2), (w, b) < (1, 3), (w, b) >= (1, 3)
 FROM row_values ORDER BY id
 -- !query schema
-struct<id:int,((w = 1) AND (b = 2)):boolean,(NOT ((w = 1) AND (b = 2))):boolean,((w, b) < (1, 3)):boolean,((w, b) >= (1, 3)):boolean>
+struct<id:int,((w = 1) AND (b = 2)):boolean,(NOT ((w = 1) AND (b = 2))):boolean,((spark_catalog.default.row_values.w, spark_catalog.default.row_values.b) < (1, 3)):boolean,((spark_catalog.default.row_values.w, spark_catalog.default.row_values.b) >= (1, 3)):boolean>
 -- !query output
 1	NULL	NULL	NULL	NULL
 2	true	false	true	false
@@ -129,6 +129,14 @@ SELECT (1, 2, NULL) < (1, 2, 3), (1, 2, NULL) < (1, 3, 0), (1, NULL, 3) = (1, 2,
 struct<((1, 2, NULL) < (1, 2, 3)):boolean,((1, 2, NULL) < (1, 3, 0)):boolean,(((1 = 1) AND (NULL = 2)) AND (3 = 3)):boolean,(((1 = 1) AND (NULL = 2)) AND (3 = 4)):boolean,(((w + 1) = 2) AND (b = 2)):boolean>
 -- !query output
 NULL	true	NULL	false	true
+
+
+-- !query
+SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT)), (rand(0) * 0, 1) < (1, CAST(NULL AS INT))
+-- !query schema
+struct<(((rand(0) * CAST(0 AS DOUBLE)), 1) < (0, CAST(NULL AS INT))):boolean,(((rand(0) * CAST(0 AS DOUBLE)), 1) < (1, CAST(NULL AS INT))):boolean>
+-- !query output
+NULL	true
 
 
 -- !query
@@ -215,6 +223,28 @@ true	NULL
 
 
 -- !query
+CREATE TABLE row_structs USING parquet AS SELECT id, named_struct('w', w, 'b', b) AS s FROM row_values
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
+  s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
+  s = named_struct('w', 1, 'b', CAST(NULL AS INT)), s IS NULL, s IS NOT NULL
+FROM row_structs ORDER BY id
+-- !query schema
+struct<id:int,(s = named_struct(w, 1, b, 2)):boolean,(NOT (s = named_struct(w, 1, b, 2))):boolean,(s < named_struct(w, 1, b, 3)):boolean,(s >= named_struct(w, 1, b, 3)):boolean,(s = named_struct(w, 1, b, CAST(NULL AS INT))):boolean,(s IS NULL):boolean,(s IS NOT NULL):boolean>
+-- !query output
+1	false	true	true	false	true	false	true
+2	true	false	true	false	false	false	true
+3	false	true	true	false	false	false	true
+4	false	true	false	true	false	false	true
+
+
+-- !query
 SELECT id FROM row_values WHERE (w, b) IN ((1, 2), (1, CAST(NULL AS INT))) ORDER BY id
 -- !query schema
 struct<id:int>
@@ -255,14 +285,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "(1, 2) = (1, 2, 3)"
   } ]
 }
-
-
--- !query
-SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT))
--- !query schema
-struct<(((rand(0) * 0), 1) < (0, CAST(NULL AS INT))):boolean>
--- !query output
-false
 
 
 -- !query
@@ -343,11 +365,41 @@ false	true
 
 
 -- !query
+SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT))
+-- !query schema
+struct<(named_struct(col1, (rand(0) * 0), col2, 1) < named_struct(col1, 0, col2, CAST(NULL AS INT))):boolean>
+-- !query output
+false
+
+
+-- !query
+SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
+  s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
+  s = named_struct('w', 1, 'b', CAST(NULL AS INT)), s IS NULL, s IS NOT NULL
+FROM row_structs ORDER BY id
+-- !query schema
+struct<id:int,(s = named_struct(w, 1, b, 2)):boolean,(NOT (s = named_struct(w, 1, b, 2))):boolean,(s < named_struct(w, 1, b, 3)):boolean,(s >= named_struct(w, 1, b, 3)):boolean,(s = named_struct(w, 1, b, CAST(NULL AS INT))):boolean,(s IS NULL):boolean,(s IS NOT NULL):boolean>
+-- !query output
+1	false	true	true	false	true	false	true
+2	true	false	true	false	false	false	true
+3	false	true	true	false	false	false	true
+4	false	true	false	true	false	false	true
+
+
+-- !query
 SET spark.sql.legacy.rowValueComparison.asStruct=false
 -- !query schema
 struct<key:string,value:string>
 -- !query output
 spark.sql.legacy.rowValueComparison.asStruct	false
+
+
+-- !query
+DROP TABLE row_structs
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query

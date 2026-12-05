@@ -18,7 +18,12 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkException
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.types.{BooleanType, DataType}
 
 /**
  * An ordering comparison (`<`, `<=`, `>` or `>=`) between two row value constructors of the same
@@ -26,32 +31,47 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  * a NULL field makes the result unknown unless an earlier field decides it: `(a, b) < (x, y)` is
  * `a < x OR (a = x AND b < y)`.
  *
- * It is built as `IF(a = x, b < y, a < x)`, which gives the same result, NULL included. Only the
- * predicate of IF is always evaluated, so subexpression elimination does not evaluate a field
- * early that an enclosing AND or OR operand guards, such as `10 / x` in
- * `x = 0 OR (10 / x, b) < (5, 1)`. The parser builds this expression through the internal
- * function registry, so that it is created over resolved fields.
+ * `comparison` is that comparison built as `IF(a = x, b < y, a < x)`, which gives the same result,
+ * NULL included, and which analysis coerces like any comparison. Only the predicate of IF is
+ * always evaluated, so subexpression elimination does not evaluate a field early that an
+ * enclosing AND or OR operand guards, such as `10 / x` in `x = 0 OR (10 / x, b) < (5, 1)`.
+ *
+ * The IF form reads every field but the last twice, and two reads of a nondeterministic field can
+ * disagree. A `With` would read it once, but `RewriteWithExpression` computes it in a project below
+ * the operator: out of any lambda or short-circuiting parent. So when such a field is
+ * nondeterministic, the coerced fields are compared by [[RowValueOrderingOnce]] instead, as
+ * `Right` does for nondeterministic arguments.
+ *
+ * The parser builds this expression through the internal function registry, so that it is created
+ * over resolved fields.
  */
 case class RowValueOrdering private (
     symbol: String,
     left: Seq[Expression],
     right: Seq[Expression],
-    replacement: Expression)
-  extends RuntimeReplaceable with InheritAnalysisRules {
+    comparison: Expression)
+  extends RuntimeReplaceable with UnaryLike[Expression] {
 
-  override def parameters: Seq[Expression] = left ++ right
+  override def child: Expression = comparison
+  override def dataType: DataType = BooleanType
+  override def nullable: Boolean = comparison.nullable
 
-  override def makeSQLString(childrenSQL: Seq[String]): String = format(childrenSQL)
-
-  override def toString: String = format(parameters.map(_.toString))
-
-  private def format(fields: Seq[String]): String = {
-    val (leftFields, rightFields) = fields.splitAt(left.length)
-    s"(${leftFields.mkString("(", ", ", ")")} $symbol ${rightFields.mkString("(", ", ", ")")})"
+  override lazy val replacement: Expression = {
+    if (left.init.forall(_.deterministic) && right.init.forall(_.deterministic)) {
+      comparison
+    } else {
+      val pairs = RowValueOrdering.coercedPairs(comparison)
+      RowValueOrderingOnce(symbol, pairs.map(_._1), pairs.map(_._2))
+    }
   }
 
+  override def sql: String = RowValueOrdering.format(symbol, left.map(_.sql), right.map(_.sql))
+
+  override def toString: String =
+    RowValueOrdering.format(symbol, left.map(_.toString), right.map(_.toString))
+
   override protected def withNewChildInternal(newChild: Expression): RowValueOrdering =
-    copy(replacement = newChild)
+    copy(comparison = newChild)
 }
 
 object RowValueOrdering {
@@ -76,23 +96,73 @@ object RowValueOrdering {
       case other => throw SparkException.internalError(s"Unknown row value ordering: $other")
     }
     val pairs = left.zip(right)
-    val leadingNondeterministic = pairs.init.exists { case (l, r) =>
-      !l.deterministic || !r.deterministic
+    // TODO: a deterministic leading field is evaluated again when its pair is not equal;
+    // comparing every row with RowValueOrderingOnce would remove that cost, but would give up
+    // code generation and subexpression elimination for the common case.
+    val comparison = pairs.init.foldRight(last(pairs.last._1, pairs.last._2)) {
+      case ((l, r), rest) => If(EqualTo(l, r), rest, strict(l, r))
     }
-    val replacement = if (leadingNondeterministic) {
-      // TODO: the IF form reads every field but the last twice, and two reads of a
-      // nondeterministic field can disagree. A `With` would read it once, but
-      // `RewriteWithExpression` computes it in a project below the operator: out of any lambda
-      // or short-circuiting parent. Such rows are still compared as structs until a comparison
-      // that reads each field once exists.
-      last(CreateStruct(left), CreateStruct(right))
-    } else {
-      // TODO: a leading field is evaluated again when its pair is not equal; a comparison that
-      // reads each field once would remove that cost.
-      pairs.init.foldRight(last(pairs.last._1, pairs.last._2)) { case ((l, r), rest) =>
-        If(EqualTo(l, r), rest, strict(l, r))
+    new RowValueOrdering(symbol, left, right, comparison)
+  }
+
+  /** The coerced field pairs of a comparison built by `apply`, in order. */
+  private def coercedPairs(comparison: Expression): Seq[(Expression, Expression)] = {
+    comparison match {
+      case If(EqualTo(l, r), rest, _) => (l, r) +: coercedPairs(rest)
+      case c: BinaryComparison => Seq((c.left, c.right))
+      case other => throw SparkException.internalError(
+        s"Unexpected row value ordering comparison: $other")
+    }
+  }
+
+  private[expressions] def format(
+      symbol: String, left: Seq[String], right: Seq[String]): String = {
+    s"(${left.mkString("(", ", ", ")")} $symbol ${right.mkString("(", ", ", ")")})"
+  }
+}
+
+/**
+ * Compares two rows of coerced fields like [[RowValueOrdering]], reading each field at most once:
+ * the fields of a pair are read only when every earlier pair is equal, so the comparison is NULL
+ * when a NULL field decides it.
+ */
+case class RowValueOrderingOnce(symbol: String, left: Seq[Expression], right: Seq[Expression])
+  extends Expression with CodegenFallback {
+
+  override def children: Seq[Expression] = left ++ right
+  override def dataType: DataType = BooleanType
+  override def nullable: Boolean = children.exists(_.nullable)
+
+  private lazy val orderings = left.map(l => TypeUtils.getInterpretedOrdering(l.dataType))
+
+  override def eval(input: InternalRow): Any = compareFrom(0, input)
+
+  private def compareFrom(i: Int, input: InternalRow): Any = {
+    val l = left(i).eval(input)
+    if (l == null) return null
+    val r = right(i).eval(input)
+    if (r == null) return null
+    val c = orderings(i).compare(l, r)
+    if (i == left.length - 1) {
+      symbol match {
+        case "<" => c < 0
+        case "<=" => c <= 0
+        case ">" => c > 0
+        case ">=" => c >= 0
       }
+    } else if (c == 0) {
+      compareFrom(i + 1, input)
+    } else {
+      if (symbol.startsWith("<")) c < 0 else c > 0
     }
-    new RowValueOrdering(symbol, left, right, replacement)
+  }
+
+  override def toString: String =
+    RowValueOrdering.format(symbol, left.map(_.toString), right.map(_.toString))
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): RowValueOrderingOnce = {
+    val (newLeft, newRight) = newChildren.splitAt(left.length)
+    copy(left = newLeft, right = newRight)
   }
 }

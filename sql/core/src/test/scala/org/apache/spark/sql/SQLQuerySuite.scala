@@ -5511,6 +5511,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(
       sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
       Row(1000))
+    // It is still compared field by field: the equal first fields leave a NULL field to decide.
+    checkAnswer(
+      sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
+      Row(null, true))
 
     // Aggregates, window functions and scalar subqueries as leading fields.
     checkAnswer(
@@ -5520,6 +5524,35 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(
       sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
       Seq(Row(0), Row(1), Row(2)))
+  }
+
+  test("SPARK-62678: STRUCT values and the Column API keep struct comparisons") {
+    import org.apache.spark.sql.functions.{lit, struct}
+    val df = Seq[(Int, Integer, Integer)]((1, 1, null), (2, 1, 2), (3, null, 1), (4, 2, 0))
+      .toDF("id", "w", "b")
+    val s = struct($"w", $"b")
+    val nullField = lit(null).cast("int")
+    val columns = df.select($"id",
+      s === struct(lit(1), lit(2)), s =!= struct(lit(1), lit(2)),
+      s < struct(lit(1), lit(3)), s >= struct(lit(1), lit(3)),
+      s === struct(lit(1), nullField), s.isNull, s.isNotNull)
+    val structColumn = df.select($"id", s.as("s"))
+    val expected = Seq(
+      Row(1, false, true, true, false, true, false, true),
+      Row(2, true, false, true, false, false, false, true),
+      Row(3, false, true, true, false, false, false, true),
+      Row(4, false, true, false, true, false, false, true))
+    Seq("false", "true").foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> legacy) {
+        checkAnswer(columns, expected)
+        checkAnswer(
+          structColumn.selectExpr("id",
+            "s = named_struct('w', 1, 'b', 2)", "s <> named_struct('w', 1, 'b', 2)",
+            "s < named_struct('w', 1, 'b', 3)", "s >= named_struct('w', 1, 'b', 3)",
+            "s = named_struct('w', 1, 'b', CAST(NULL AS INT))", "s IS NULL", "s IS NOT NULL"),
+          expected)
+      }
+    }
   }
 }
 
