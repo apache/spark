@@ -23,7 +23,7 @@ import java.nio.file.Files
 import java.time.LocalDateTime
 
 import org.apache.spark.TestUtils.assertSpilled
-import org.apache.spark.sql.catalyst.expressions.{Attribute, InterpolateFunction, Rand, RowFrame, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, CodegenObjectFactoryMode, InterpolateFunction, Rand, RowFrame, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{call_function, col, expr}
@@ -308,6 +308,39 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
         assertSpilled(sparkContext, "interpolate") {
           checkAnswer(fills(), expected)
+        }
+      }
+    }
+  }
+
+  test("a spilled partition keeps a STRING value that the next rows write over") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      // Two partitions of 2000 rows with unique times. a has a STRING value every 7 rows. A
+      // spilled row is read into a buffer that the next row reuses. b is short on the rows where
+      // a has a value and long on the other rows, so on a row where a is NULL, the bytes of b
+      // cover the place where the bytes of a were. The interpreted projection does not copy a
+      // UTF8_LCASE value, so in that mode only the copy in the frame keeps the value for FFILL.
+      val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
+        "timestamp_seconds(id) AS ts",
+        "IF(id % 7 = 0, concat('a', id), NULL) COLLATE UTF8_LCASE AS a",
+        "concat(repeat('b', IF(id % 7 = 0, 1, 40)), id) AS b")
+      val w = "PARTITION BY p ORDER BY ts"
+      // Without NULL times, a fill is the last value up to the row, or the first value from it.
+      val expected = input.selectExpr("p", "id", "b",
+        s"last_value(a) IGNORE NULLS OVER ($w ROWS UNBOUNDED PRECEDING)",
+        s"first_value(a) IGNORE NULLS OVER ($w ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")
+        .collect().toSeq
+      def fills(): DataFrame = input.selectExpr("p", "id", "b",
+        s"interpolate_ffill(a) OVER ($w)", s"interpolate_bfill(a) OVER ($w)")
+      checkAnswer(fills(), expected)
+      Seq(CodegenObjectFactoryMode.FALLBACK, CodegenObjectFactoryMode.NO_CODEGEN).foreach { mode =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
+            SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
+            SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+          assertSpilled(sparkContext, s"interpolate with STRING values, $mode") {
+            checkAnswer(fills(), expected)
+          }
         }
       }
     }
