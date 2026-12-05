@@ -178,6 +178,14 @@ class IncrementalExecution(
    */
   private val statefulOperatorId = new AtomicInteger(0)
 
+  /**
+   * The stream-stream joins that a stateful operator follows, which can depend on the join's
+   * output watermark, so such a join keeps the eviction its checkpoint restores; see
+   * StreamingSymmetricHashJoinExec.hasStatefulOperatorAfter.
+   */
+  private val joinsFollowedByStatefulOperator: java.util.Set[SparkPlan] =
+    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean])
+
   /** Get the state info of the next stateful operator */
   private def nextStatefulOperationStateInfo(): StatefulOperatorStateInfo = {
     val operatorId = statefulOperatorId.getAndIncrement()
@@ -473,7 +481,8 @@ class IncrementalExecution(
           stateInfo = Some(nextStatefulOperationStateInfo()),
           eventTimeWatermarkForLateEvents = None,
           eventTimeWatermarkForEviction = None,
-          outputMode = Some(outputMode)
+          outputMode = Some(outputMode),
+          hasStatefulOperatorAfter = joinsFollowedByStatefulOperator.contains(j)
         )
 
       case l: StreamingGlobalLimitExec =>
@@ -622,11 +631,7 @@ class IncrementalExecution(
           stateWatermarkPredicates =
             StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
               j.left.output, j.right.output, j.leftKeys, j.rightKeys, j.condition.full,
-              iwEviction, prevBatchLateEventsWm, !allowMultipleStatefulOperators,
-              sparkSession.sessionState.conf.getConf(
-                SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
-              !sparkSession.sessionState.conf.getConf(
-                SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS))
+              iwEviction, prevBatchLateEventsWm, j.evictionRules)
         )
     }
   }
@@ -731,22 +736,31 @@ class IncrementalExecution(
       }
     }
 
-    // Tells each stream-stream join whether a stateful operator follows it. Such an operator can
-    // depend on the join's output watermark, so that join keeps the eviction its checkpoint
-    // restores; see StreamingSymmetricHashJoinExec.hasStatefulOperatorAfter.
-    private def markJoinsFollowedByStatefulOperator(
-        plan: SparkPlan, followed: Boolean = false): SparkPlan = {
-      val withChildren = plan.withNewChildren(plan.children.map(
-        markJoinsFollowedByStatefulOperator(_, followed || plan.isInstanceOf[StatefulOperator])))
-      withChildren match {
-        case j: StreamingSymmetricHashJoinExec if j.hasStatefulOperatorAfter != followed =>
-          j.copy(hasStatefulOperatorAfter = followed)
-        case p => p
+    // The stream-stream joins of the planned plan that a stateful operator follows, by reference.
+    // StateOpIdRule sees these nodes themselves, since a transform keeps the children of a node
+    // that it replaces.
+    private def collectJoinsFollowedByStatefulOperator(plan: SparkPlan): Unit = {
+      joinsFollowedByStatefulOperator.clear()
+      plan.foreach {
+        case s: StatefulOperator => s.children.foreach(_.foreach {
+          case j: StreamingSymmetricHashJoinExec => joinsFollowedByStatefulOperator.add(j)
+          case _ =>
+        })
+        case _ =>
       }
     }
 
     override def apply(plan: SparkPlan): SparkPlan = {
-      val planWithStateOpId = markJoinsFollowedByStatefulOperator(plan) transform composedRule
+      collectJoinsFollowedByStatefulOperator(plan)
+      val planWithStateOpId = plan transform composedRule
+      // Like the join output watermark check, this runs once the confs of the checkpoint are
+      // restored, on the joins with the eviction rules of this run.
+      if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+        planWithStateOpId.foreach {
+          case j: StreamingSymmetricHashJoinExec => j.checkEmittedInputsEvicted()
+          case _ =>
+        }
+      }
       // Need to check before write to metadata because we need to detect add operator
       // Only check when streaming is restarting and is first batch
       if (isFirstBatch && currentBatchId != 0) {

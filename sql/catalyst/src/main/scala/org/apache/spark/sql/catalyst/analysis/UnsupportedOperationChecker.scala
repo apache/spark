@@ -160,7 +160,8 @@ object UnsupportedOperationChecker extends Logging {
 
   /**
    * Checks for an operator that drops late rows after a stream-stream join, when its event time
-   * can come from an input of the join that has a watermark but no state cutoff. It runs in every
+   * can come from an input of the join that has a watermark but no state cutoff on that event
+   * time, such as an input that the join evicts by another column. It runs in every
    * output mode: aggregations drop late rows in update mode too, and a stream-stream join fails
    * analysis in complete mode. It takes the optimized plan, whose join conditions eviction uses,
    * and in which the optimizer has replaced every CTE reference, MATERIALIZED ones included. With
@@ -214,44 +215,43 @@ object UnsupportedOperationChecker extends Logging {
   // input has a cutoff on its event time only when that key is its event-time column, or the end
   // of its window. Otherwise, a range condition that bounds the input by the watermark of the
   // other input gives one. Eviction only uses a top-level event-time column, so an input whose
-  // event time is only nested in a struct, array or map has no cutoff. A left semi join only
-  // emits left rows. Returns the side, and how to give it a cutoff.
+  // event time is only nested in a struct, array or map has no cutoff. An input that
+  // StreamingJoinHelper.stateEviction evicts by another column than its event time has none on it
+  // either, since its state keeps rows of any event time. A left semi join only emits left rows.
+  // Returns the side, and how to give it a cutoff.
   private def joinInputWithoutStateCutoff(
       join: Join, counts: LogicalPlan => Boolean): Option[(String, String)] = join match {
     case Join(left, right, joinType, condition, _) if left.isStreaming && right.isStreaming =>
-      val evictionKeys = join match {
-        case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
-          StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
-            .map(i => (leftKeys(i), rightKeys(i)))
-        case _ => None
+      val (leftKeys, rightKeys) = join match {
+        case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) => (leftKeys, rightKeys)
+        case _ => (Nil, Nil)
       }
-      // The confs of the checkpoint are restored here, so this derives cutoffs as eviction does.
-      val inexactTermsAsExact =
-        SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT)
-      val seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
-        SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
-      def hasCutoff(input: LogicalPlan, other: LogicalPlan, key: Option[Expression]) = key match {
-        case Some(k) => isEventTimeOrWindowEnd(k, input.output.filter(hasEventTimeCol))
-        case None => StreamingJoinHelper.getStateValueWatermark(input.outputSet, other.outputSet,
-          condition, Some(1000000), inexactTermsAsExact, seesThroughUnixTimeFunctions).isDefined
-      }
-      Seq(("left", left, right, evictionKeys.map(_._1)),
-        ("right", right, left, evictionKeys.map(_._2)))
+      val keyOrdinal = StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
+      // The confs of the checkpoint are restored here, so this follows eviction.
+      val rules = JoinEvictionRules.fromConf(SQLConf.get)
+      Seq(("left", left, right, leftKeys), ("right", right, left, rightKeys))
         .take(if (joinType == LeftSemi) 1 else 2)
+        .map { case (side, input, other, keys) =>
+          (side, input, keys, StreamingJoinHelper.stateEviction(
+            input.output, other.output, keyOrdinal, condition, rules))
+        }
         .collectFirst {
-          case (side, input, other, key) if input.output.exists(hasEventTimeCol) &&
-              !hasCutoff(input, other, key) && counts(input) => side -> key.map { k =>
-            s"Its state is evicted by its join key ${k.sql}, not by its event time, as the " +
-              "join keys have a watermark, so join that input on its event time there"
-          }.getOrElse("Add a watermark in the join keys or a range condition that bounds that " +
-            "input by the other input's watermark")
-          case (side, input, other, None) if input.output.exists(hasEventTimeCol) &&
-              evictingColumn(input, other, condition).isDefined && counts(input) =>
-            val name = QueryCompilationErrors.toSQLId(
-              Seq(evictingColumn(input, other, condition).get.name))
-            side -> (s"Its state is evicted by $name, which the join condition bounds, not by " +
-              "its event time, so add a range condition that bounds the event time of that " +
-              "input by the other input's watermark, or a watermark in the join keys")
+          case (side, input, keys, eviction) if input.output.exists(hasEventTimeCol) &&
+              !hasCutoffOnEventTime(eviction, keys, input) && counts(input) =>
+            side -> (eviction match {
+              case JoinStateEviction.ByKey(ordinal) =>
+                s"Its state is evicted by its join key ${keys(ordinal).sql}, not by its event " +
+                  "time, as the join keys have a watermark, so join that input on its event " +
+                  "time there"
+              case JoinStateEviction.ByValue(column, _) =>
+                val name = QueryCompilationErrors.toSQLId(Seq(column.name))
+                s"Its state is evicted by $name, which the join condition bounds, not by its " +
+                  "event time, so add a range condition that bounds the event time of that " +
+                  "input by the other input's watermark, or a watermark in the join keys"
+              case JoinStateEviction.NotEvicted =>
+                "Add a watermark in the join keys or a range condition that bounds the event " +
+                  "time of that input by the other input's watermark"
+            })
           case (side, input, _, _) if !input.output.exists(hasEventTimeCol) &&
               input.output.exists(a => nestsEventTime(a.dataType)) && counts(input) =>
             side -> ("Its event time is only inside a struct, array or map column, which state " +
@@ -276,15 +276,16 @@ object UnsupportedOperationChecker extends Logging {
     column.exists(c => eventTimes.nonEmpty && eventTimes.forall(_.semanticEquals(c)))
   }
 
-  // The column other than its event time that StreamingJoinHelper.stateEviction evicts the input
-  // by, with the rules that the checkpoint restores, when the join keys have no watermark. A
-  // stateful operator follows the join, so a restored checkpoint keeps its eviction.
-  private def evictingColumn(
-      input: LogicalPlan, other: LogicalPlan, condition: Option[Expression]): Option[Attribute] =
-    StreamingJoinHelper.stateEviction(input.output, other.output, joinKeyOrdinalForWatermark = None,
-        condition, JoinEvictionRules.fromConf(SQLConf.get)) match {
-      case JoinStateEviction.ByValue(column, _) if !hasEventTimeCol(column) => Some(column)
-      case _ => None
+  // Whether eviction, as StreamingJoinHelper.stateEviction decides it, bounds the event time of
+  // the input: by a watermarked join key that is its event time or the end of its window, or by
+  // the event time itself.
+  private def hasCutoffOnEventTime(
+      eviction: JoinStateEviction, keys: Seq[Expression], input: LogicalPlan): Boolean =
+    eviction match {
+      case JoinStateEviction.ByKey(ordinal) =>
+        isEventTimeOrWindowEnd(keys(ordinal), input.output.filter(hasEventTimeCol))
+      case JoinStateEviction.ByValue(column, _) => hasEventTimeCol(column)
+      case JoinStateEviction.NotEvicted => false
     }
 
   private def nestsEventTime(dataType: DataType): Boolean = dataType match {
