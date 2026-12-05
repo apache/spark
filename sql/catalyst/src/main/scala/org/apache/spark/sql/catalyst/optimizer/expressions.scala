@@ -797,7 +797,8 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * filters, samples, limits, offsets, sorts, joins, lateral joins, unions, CTEs that are not
    * inlined and projections there, or, for a reference to a CTE there, in its definition, computes
    * with a deterministic expression that [[ExprUtils.canEvaluateUnconditionally]] rejects or that
-   * reads such a column, or passes such a column through, the result columns of an aggregation
+   * reads such a column, or passes such a column through, the failable columns of a
+   * [[LeafNodeWithFailableOutput]], the result columns of an aggregation
    * with grouping keys there whose expression, with each aggregate function taken as its value, is
    * deterministic and rejected by it, and those that a serializer from objects there computes with
    * such an expression.
@@ -828,6 +829,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   private def failableColumnsOf(plan: LogicalPlan, cache: ChildColumns): AttributeSet =
     cached(cache.failable, plan) {
       plan match {
+        case leaf: LeafNodeWithFailableOutput => leaf.failableOutputAttributes
         case Project(projectList, child) =>
           val below = failableColumnsOf(child, cache)
           AttributeSet(projectList.collect {

@@ -54,7 +54,8 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
       batchSize: Int = ArrowBackedDataSourceV2.BATCH_SIZE,
       arrowIdColumn: Boolean = true,
       emptyBatches: Boolean = false,
-      pruneColumns: Boolean = false) = {
+      pruneColumns: Boolean = false,
+      skipFirstBatchRows: Boolean = false) = {
     spark.read
       .format(arrowSource)
       .option("numRows", numRows.toString)
@@ -64,6 +65,7 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
       .option("arrowIdColumn", arrowIdColumn.toString)
       .option("emptyBatches", emptyBatches.toString)
       .option("pruneColumns", pruneColumns.toString)
+      .option("skipFirstBatchRows", skipFirstBatchRows.toString)
       .load()
   }
 
@@ -259,6 +261,48 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62527: columnar Python input batches are sized after CHAR padding") {
+    assume(shouldTestPandasUDFs)
+    withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "5",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "0",
+        SQLConf.ARROW_EXECUTION_MAX_BYTES_PER_BATCH.key -> "128",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_OUTPUT_BATCH.key -> "-1",
+        SQLConf.ARROW_EXECUTION_MAX_BYTES_PER_OUTPUT_BATCH.key -> "-1") {
+      val udf = stringIdentityPandasUDF("arrow_pad_udf")
+      spark.udf.registerPython(udf.name, udf)
+      withTempPath { path =>
+        // One-byte strings on disk. Each padded value reaches the 128-byte input batch limit.
+        spark.range(0, 9, 1, 1).selectExpr("id", "CAST(id AS STRING) AS c")
+          .write.parquet(path.getCanonicalPath)
+        withTable("padded") {
+          sql(s"CREATE TABLE padded (id BIGINT, c CHAR(128)) USING parquet LOCATION '$path'")
+          for ((input, suffix) <- Seq(("c", ""), ("concat(c, '!')", "!"))) {
+            val result = sql(s"SELECT arrow_pad_udf($input) FROM padded")
+            val exec = singleArrowEvalPythonExec(result.queryExecution.executedPlan)
+            assert(exec.supportsColumnar && exec.requiredChildOutput.isEmpty)
+            assert(exec.udfs.head.children.forall(_.isInstanceOf[AttributeReference]) ==
+              suffix.isEmpty, exec.treeString)
+            // With no pass-through columns or output slicing, the identity UDF preserves the
+            // input batches. Without sizing the converted rows, these were batches of 5 and 4.
+            assert(outputBatchSizes(exec) == Seq.fill(9)(1))
+
+            // With a pass-through column, the queued rows still line up across both scan batches.
+            val rows = sql(s"SELECT id, arrow_pad_udf($input) FROM padded").collect()
+            assert(rows.toSeq == (0L until 9L).map(id => Row(id, id.toString + " " * 127 + suffix)))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60325: Input batches without rows are released and skipped") {
     assume(shouldTestPandasUDFs)
     withSQLConf(SQLConf.ARROW_PYSPARK_EXECUTION_ENABLED.key -> "true") {
@@ -289,6 +333,24 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
       Seq("name", "concat(name, '_')").foreach { input =>
         assert(dataSent(input, emptyBatches = true) == dataSent(input, emptyBatches = false))
       }
+    }
+  }
+
+  test("SPARK-62527: an empty row iterator does not end a columnar Python partition") {
+    assume(shouldTestPandasUDFs)
+    withSQLConf(SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "2") {
+      val udf = stringIdentityPandasUDF("arrow_skip_udf")
+      spark.udf.registerPython(udf.name, udf)
+      val result = readArrowSource(numRows = 8, batchSize = 3, pruneColumns = true,
+        skipFirstBatchRows = true).selectExpr("id", "arrow_skip_udf(concat(name, '!'))")
+      val exec = singleArrowEvalPythonExec(result.queryExecution.executedPlan)
+      assert(exec.supportsColumnar && exec.requiredChildOutput.map(_.name) == Seq("id"))
+      assert(!exec.udfs.head.children.head.isInstanceOf[AttributeReference])
+
+      ArrowBackedDataSourceV2.resetBatchCounters()
+      // The first batch reports three physical rows, but its iterator skips all three.
+      assert(result.collect().toSeq == (3 until 8).map(id => Row(id, s"row_$id!")))
+      assert(ArrowBackedDataSourceV2.releasedBatches.get == 3)
     }
   }
 
@@ -574,7 +636,7 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
     } withSQLConf(
         SQLConf.ARROW_PYSPARK_EXECUTION_ENABLED.key -> "true",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
-        // The joined rows would be sliced to this, but the results of Python are not.
+        // Limits the converted inputs of the expression, but not the direct Arrow inputs.
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "30") {
       withClue(s"codegen=$codegen, reuseVectors=$reuseVectors, input=$input: ") {
         // The scan reads only the arguments, so that it stays columnar under the evaluation.
@@ -589,13 +651,14 @@ class ArrowColumnarPythonUDFSuite extends SharedSparkSession {
         assert(arrowExec.supportsColumnar && !arrowExec.supportsRowBased)
         assert(hasColumnarToRowAbove(result.queryExecution.executedPlan))
 
-        // Each input batch has one result batch from Python, over the vectors of its reader.
+        // Each batch sent to Python has one result batch, over the vectors of its reader.
         val batches = SQLExecution.withSQLConfPropagated(spark) {
           arrowExec.executeColumnar().mapPartitionsInternal(_.map { batch =>
             (batch.numRows(), batch.column(0).isInstanceOf[ReusedArrowColumnVector])
           }).collect().toSeq
         }
-        assert(batches == Seq.fill(numBatches)((numRows / numBatches, true)))
+        val sizes = if (input == "name") Seq(100) else Seq(30, 30, 30, 10)
+        assert(batches == Seq.fill(numBatches)(sizes).flatten.map(size => (size, true)))
 
         ArrowBackedDataSourceV2.resetBatchCounters()
         assert(result.collect().map(_.getString(0)).toSeq ==

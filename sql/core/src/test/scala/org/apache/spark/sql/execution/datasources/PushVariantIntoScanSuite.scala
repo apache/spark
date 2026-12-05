@@ -22,10 +22,14 @@ import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
+import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 
 trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
@@ -1671,6 +1675,50 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
               s"Expected s to remain StringType, but got ${byName("s")}")
           case other =>
             fail(s"Unexpected plan shape: ${other.getClass.getName}\n$other")
+        }
+      }
+    }
+  }
+
+  test(s"V2 test - a CHAR sibling is padded alongside a pushed extraction ($readerName)") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      sql("""SELECT parse_json('{"a":7}') AS v, 'x' AS c""").write.partitionBy("c").parquet(path)
+      // The file index discovers c from the directory name and reports a nullable plain STRING.
+      val table = new ParquetTable("t", spark, CaseInsensitiveStringMap.empty(), Seq(path),
+          None, classOf[ParquetFileFormat]) {
+        override lazy val schema: StructType = StructType.fromDDL("v VARIANT, c CHAR(5) NOT NULL")
+      }
+      for {
+        (standard, preserve) <- Seq((false, false), (false, true), (true, false))
+        inScan <- Seq(false, true)
+      } {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString,
+            SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
+          val relation = DataSourceV2Relation.create(table, None, None)
+          val df = Dataset.ofRows(spark, relation)
+            .selectExpr("c", "try_variant_get(v, '$.a', 'int')")
+          val plan = df.queryExecution.optimizedPlan
+          val scan = findScanRelation(plan)
+          assert(scan.scan.readSchema()("c") == StructField("c", StringType))
+          assertShreddedStruct(scan.scan.readSchema()("v").dataType)
+          val c = scan.output.find(_.name == "c").get
+          val declared = scan.relation.output.find(_.name == "c").get
+          val expectedType = if (standard || preserve) CharType(5) else StringType
+          assert(declared.dataType == expectedType && !declared.nullable)
+          assert(plan.output.head.dataType == expectedType)
+          if (inScan) {
+            assert(c.sameRef(declared) && c.metadata == declared.metadata)
+            assert(c.dataType == expectedType && c.nullable && plan.output.head.nullable)
+          } else {
+            assert(!c.sameRef(declared) && c.dataType == StringType)
+          }
+          checkAnswer(df, Row("x    ", 7))
         }
       }
     }

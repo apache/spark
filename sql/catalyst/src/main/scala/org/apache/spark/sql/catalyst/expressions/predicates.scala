@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LeafNode, LocalLimit, LogicalPlan, Offset, Project, Sample, Sort, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LeafNode, LeafNodeWithFailableOutput, LocalLimit, LogicalPlan, Offset, Project, Sample, Sort, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.{CollationFactory, TypeUtils}
 import org.apache.spark.sql.internal.SQLConf
@@ -237,6 +237,8 @@ trait PredicateHelper extends AliasHelper with Logging {
    * above first reads it, and `PushPredicateThroughNonJoin` pushes a condition below a projection
    * with the expression substituted. So a condition over such a column can fail as its expression
    * does. The columns are:
+   *  - A column declared by a [[LeafNodeWithFailableOutput]], such as a normalized map whose
+   *    keys can collide when the predicate first reads it.
    *  - A deterministic column of a [[Project]] whose expression
    *    [[ExprUtils.canEvaluateUnconditionally]] rejects or reads such a column of its child.
    *  - A result column of an [[Aggregate]] whose expression, with each aggregate function taken
@@ -265,6 +267,7 @@ trait PredicateHelper extends AliasHelper with Logging {
    *    this run, and a `Tail` is only at the top of a plan.
    */
   protected def failableOutput(plan: LogicalPlan): AttributeSet = plan match {
+    case leaf: LeafNodeWithFailableOutput => leaf.failableOutputAttributes
     case Project(projectList, child) =>
       val below = failableOutput(child)
       AttributeSet(projectList.collect {

@@ -21,7 +21,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 
 import org.apache.spark.internal.LogKeys.CONFIG
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.{EliminateResolvedHint, InlineCTE}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, CTERelationDef, CTERelationRef,
@@ -30,12 +30,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, CTERelationDef, CT
   LogicalPlan, NearestByJoin, Project, ResolvedHint, SetOperation, SubqueryAlias, UnaryNode, Union,
   View, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{AS_OF_JOIN, CTE, EXTERNAL_LOOKUP_HINT, JOIN,
-  LATERAL_JOIN, LOOKUP_ONLY_RELATION, NEAREST_BY_JOIN, TreePattern}
-import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
+import org.apache.spark.sql.catalyst.trees.TreePattern.{AS_OF_JOIN, CTE, DATA_SOURCE_V2_RELATION,
+  EXTERNAL_LOOKUP_HINT, JOIN, LATERAL_JOIN, LOOKUP_ONLY_RELATION, NEAREST_BY_JOIN, TreePattern}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, CharVarcharUtils,
+  MetadataColumnHelper}
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
-import org.apache.spark.sql.execution.datasources.v2.ExternalLookupRelations
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelations}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -326,13 +327,25 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
     }
 
   /**
-   * The lookup side of an eligible join, without its `EXTERNAL_LOOKUP` hint. The lookup side of an
-   * eligible join is a chain of hints, aliases, views, projections and filters over the table, so
-   * every marker in it is the join's own.
+   * The lookup side of an eligible join, without its `EXTERNAL_LOOKUP` hint and with any batch
+   * scan normalization applied to the lookup rows. The side is a chain of hints, aliases, views,
+   * projections and filters over the table, so every marker in it is the join's own.
    */
   def lookupSide(join: Join): LogicalPlan =
-    join.right.transformUpWithPruning(_.containsPattern(EXTERNAL_LOOKUP_HINT)) {
+    join.right.transformUpWithPruning(
+      _.containsAnyPattern(EXTERNAL_LOOKUP_HINT, DATA_SOURCE_V2_RELATION)) {
       case marker: ExternalLookupHint => marker.child
+      case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+        // Analysis left normalization to the batch scan. A lookup returns stored rows instead.
+        // Restore the projection before optimization so filters, keys and output all see the
+        // normalized values. Only unchanged columns can be offered as raw lookup keys.
+        val normalization = CharVarcharReadNormalization.ofRelation(r.charVarcharReadMode, r.output)
+        val stored = r.output.map(a => CharVarcharUtils.cleanAttrMetadata(a).newInstance())
+        val normalize = CharVarcharReadNormalization.refNormalizer(normalization, stored)
+        val fields = stored.zip(r.output).map { case (raw, out) =>
+          Alias(normalize(raw), out.name)(out.exprId, out.qualifier, Some(out.metadata))
+        }
+        Project(fields, r.copy(output = stored, charVarcharReadMode = None))
     }
 
   /**
