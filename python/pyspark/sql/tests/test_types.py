@@ -95,6 +95,25 @@ from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import PySparkErrorTestUtils
 
 
+class DatetimeConversionTests(unittest.TestCase):
+    def test_nullable_datetime_conversions(self):
+        date = datetime.date(2024, 2, 29)
+        time = datetime.time(12, 34, 56, 123456)
+        timestamp = datetime.datetime.combine(date, time)
+        for data_type, value in (
+            (DateType(), date),
+            (TimeType(), time),
+            (TimestampType(), timestamp),
+            (TimestampNTZType(), timestamp),
+            (TimestampLTZNanosType(), timestamp),
+            (TimestampNTZNanosType(), timestamp),
+        ):
+            with self.subTest(data_type=data_type):
+                self.assertIsNone(data_type.toInternal(None))
+                self.assertIsNone(data_type.fromInternal(None))
+                self.assertEqual(data_type.fromInternal(data_type.toInternal(value)), value)
+
+
 class TypesTestsMixin:
     def test_apply_schema_to_row(self):
         df = self.spark.read.json(self.sc.parallelize(["""{"a":2}"""]))
