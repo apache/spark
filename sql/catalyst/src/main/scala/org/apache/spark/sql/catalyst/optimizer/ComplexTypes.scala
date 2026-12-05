@@ -32,8 +32,11 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
       // Remove redundant field extraction.
       case GetStructField(createNamedStruct: CreateNamedStruct, ordinal, _) =>
         createNamedStruct.valExprs(ordinal)
+      // A nullable struct is read twice below, by the null check and by the field, and two reads
+      // of a nondeterministic struct can disagree.
       case GetStructField(u: UpdateFields, ordinal, _)
-          if !u.structExpr.isInstanceOf[UpdateFields] =>
+          if !u.structExpr.isInstanceOf[UpdateFields] &&
+            (u.structExpr.deterministic || !u.structExpr.nullable) =>
         val structExpr = u.structExpr
         u.newExpr(ordinal) match {
           // if the struct itself is null, then any value extracted from it (expr) will be null
@@ -67,7 +70,9 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
           // out of bounds, mimic the runtime behavior and return null
           Literal(null, ga.dataType)
         }
-      case GetMapValue(CreateMap(elems, _), key) => CaseKeyWhen(key, elems)
+      // `CaseKeyWhen` compares the key with each map key in turn, reading it once per comparison,
+      // and two reads of a nondeterministic key can disagree.
+      case GetMapValue(CreateMap(elems, _), key) if key.deterministic => CaseKeyWhen(key, elems)
     }
   }
 }
