@@ -22,8 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.rdd.{EmptyRDD, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal}
-import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation.hasUnevaluableExpr
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, UnionLoopRef}
 import org.apache.spark.sql.classic.Dataset
@@ -100,6 +99,21 @@ case class UnionLoopExec(
     conf.getConf(SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION)
 
   /**
+   * `ConvertToLocalRelation.hasUnevaluableExpr`, except that a `With` definition is looked through
+   * to its child: `With` binds it to a cell and evaluates it there, and the anchor is the single
+   * row evaluated here anyway. Unlike `ConvertToLocalRelation`, this cannot run a projection on
+   * rows a filter above it would remove, because the anchor has no rows to spare.
+   */
+  private def hasUnevaluableAnchorExpr(expr: Expression): Boolean = {
+    def check(e: Expression): Boolean = e match {
+      case CommonExpressionDef(child, _) => check(child)
+      case e => (e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference]) ||
+        e.children.exists(check)
+    }
+    check(expr)
+  }
+
+  /**
    * This function executes the plan (optionally with appended limit node) and caches the result,
    * with the caching mode specified in config.
    */
@@ -117,7 +131,7 @@ case class UnionLoopExec(
       case l: LocalRelation =>
         (df, l.data.length.toLong)
       case Project(projectList, _: OneRowRelation) =>
-        if (localRelationLimit != 0 && !projectList.exists(hasUnevaluableExpr)) {
+        if (localRelationLimit != 0 && !projectList.exists(hasUnevaluableAnchorExpr)) {
           val projection = new InterpretedMutableProjection(projectList, Nil)
           projection.initialize(0)
           val local = LocalRelation(projectList.map(_.toAttribute),

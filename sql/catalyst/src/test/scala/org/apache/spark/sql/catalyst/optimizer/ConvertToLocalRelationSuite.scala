@@ -99,6 +99,7 @@ class ConvertToLocalRelationSuite extends PlanTest {
 
     assert(element.value.get() == null)
   }
+
 }
 
 
