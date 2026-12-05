@@ -25,6 +25,8 @@ import org.apache.spark.sql.catalyst.planning.ExtractFiltersAndInnerJoins
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, InnerLike, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.LongType
 
 class JoinOptimizationSuite extends PlanTest {
 
@@ -214,5 +216,170 @@ class JoinOptimizationSuite extends PlanTest {
       .where(throwing)
       .select($"a", $"b", $"c", $"d", $"e", $"f")
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  // Generic join graph used by the SPARK-62558 tests. All attributes have distinct names.
+  private val t0 = LocalRelation($"a".int)
+  private val t1 = LocalRelation($"b".int, $"c".int, $"d".int)
+  private val t2 = LocalRelation($"e".int, $"f".int)
+  private val t3 = LocalRelation($"g".int, $"h".int)
+  private val t4 = LocalRelation($"i".int, $"j".int, $"k".int, $"l".int)
+
+  // After `t0 JOIN t1`, `t2` and `t3` are linked to the prefix only by `f = d` and `h = d`.
+  // With `d = 1`, these links derive the new candidate-local bindings `f = 1` and `h = 1`.
+  // By contrast, `c = i` effectively joins `t4` to the prefix. `t2` and `t3` precede `t4` in
+  // the written order, and have effective links `e = j` and `g = k` once `t4` is joined.
+  private def constantBoundLinksQuery(
+      t2ToT1: (Expression, Expression) => Expression,
+      t3ToT1: (Expression, Expression) => Expression,
+      t4ToT1: (Expression, Expression) => Expression): LogicalPlan =
+    t0.join(t1, Cross).join(t2, Cross).join(t3, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"c" === $"i" &&
+        t2ToT1($"f", $"d") && t3ToT1($"h", $"d") && t4ToT1($"l", $"d") &&
+        $"e" === $"j" && $"g" === $"k")
+
+  private val originalOutput = Seq($"a", $"b", $"c", $"d", $"e", $"f", $"g", $"h", $"i",
+    $"j", $"k", $"l")
+
+  test("SPARK-62558: prefer an effective join condition over a candidate-literal binding") {
+    val query = constantBoundLinksQuery(_ === _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d"))
+      .join(t2, Cross, Some($"f" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: fall back when every candidate only has a candidate-literal binding") {
+    // Both remaining candidates have only filter-like links, so their written order is kept.
+    val query = t0.join(t1, Cross).join(t2, Cross).join(t3, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"f" === $"d" && $"h" === $"d")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" === $"d"))
+      .join(t3, Cross, Some($"h" === $"d"))
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep the written order when constraint propagation is disabled") {
+    val query = constantBoundLinksQuery(_ === _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" === $"d"))
+      .join(t3, Cross, Some($"h" === $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j" && $"g" === $"k"))
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      comparePlans(ReorderJoin(query.analyze), answer.analyze)
+    }
+  }
+
+  test("SPARK-62558: keep a null-safe join condition in its written position") {
+    // EqualNullSafe is outside the existing inference, so `t2` remains effective here.
+    val query = constantBoundLinksQuery(_ <=> _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" <=> $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep a cast-wrapped join condition in its written position") {
+    // An equality over two casts is outside the existing inference, so `t2` remains effective.
+    val query = constantBoundLinksQuery(
+      (l, r) => l.cast(LongType) === r.cast(LongType), _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f".cast(LongType) === $"d".cast(LongType)))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep a non-equality join condition in its written position") {
+    // The equality-constraint inference does not classify `f > d` as a constant binding.
+    val query = constantBoundLinksQuery(_ > _, _ === _, _ === _)
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(t2, Cross, Some($"f" > $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+      .join(t3, Cross, Some($"h" === $"d" && $"g" === $"k"))
+      .select(originalOutput: _*)
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep an already filtered candidate in place") {
+    // `f = d` adds no new candidate-local binding because `t2` already has `f = 1`.
+    val filteredT2 = t2.where($"f" === 1)
+    val query = t0.join(t1, Cross).join(filteredT2, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"f" === $"d" &&
+        $"c" === $"i" && $"l" === $"d" && $"e" === $"j")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1))
+      .join(filteredT2, Cross, Some($"f" === $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep a condition that infers a predicate on the joined prefix") {
+    // Only `t2` has a literal binding. `f = d` can infer `d = 1` on the joined prefix, but no
+    // new binding on `t2`, so it remains effective and keeps its position.
+    val filteredT2 = t2.where($"f" === 1)
+    val query = t0.join(t1, Cross).join(filteredT2, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"f" === $"d" && $"c" === $"i" && $"l" === $"d" && $"e" === $"j")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b"))
+      .join(filteredT2, Cross, Some($"f" === $"d"))
+      .join(t4, Cross, Some($"c" === $"i" && $"l" === $"d" && $"e" === $"j"))
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: ignore local conditions when constraint propagation is disabled") {
+    // The literal predicate on the first input is still in `conditions`. It must not enable
+    // constraint inference when constraint propagation is disabled.
+    val query = t0.join(t1, Cross).join(t4, Cross)
+      .where($"a" === 1 && $"a" === $"b" && $"c" === $"i")
+    val answer = t0.join(t1, Cross, Some($"a" === 1 && $"a" === $"b"))
+      .join(t4, Cross, Some($"c" === $"i"))
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      comparePlans(ReorderJoin(query.analyze), answer.analyze)
+    }
+  }
+
+  test("SPARK-62558: keep a wide join without literal bindings unchanged") {
+    // This also guards the planning-time fast path: without any literal binding, the rule must
+    // not run equality-constraint inference for every candidate.
+    val relations = (0 until 28).map(i => LocalRelation($"k$i".int))
+    val links = (1 until 28).map(i => $"k0" === $"k$i")
+    val query = relations.tail.foldLeft[LogicalPlan](relations.head) {
+      case (plan, relation) => plan.join(relation, Cross)
+    }.where(links.reduce(_ && _))
+    val joins = ReorderJoin(query.analyze).collect { case j: Join => j }
+    assert(joins.size == relations.size - 1)
+    assert(joins.map(_.right) == relations.tail.reverse)
+    assert(joins.forall(_.condition.nonEmpty))
+  }
+
+  test("SPARK-62558: use a literal binding inferred through an equality chain") {
+    // `d = 1` and `c = d` make `c = 1` visible in the constraints of `t0 JOIN t1`. Both
+    // `f = c` and `l = c` are therefore filter-like, while `b = i` is effective.
+    val query = t0.join(t1, Cross).join(t2, Cross).join(t4, Cross)
+      .where($"a" === $"b" && $"d" === 1 && $"c" === $"d" && $"f" === $"c" &&
+        $"b" === $"i" && $"l" === $"c" && $"e" === $"j")
+    val answer = t0.join(t1, Cross, Some($"a" === $"b" && $"d" === 1 && $"c" === $"d"))
+      .join(t4, Cross, Some($"b" === $"i" && $"l" === $"c"))
+      .join(t2, Cross, Some($"f" === $"c" && $"e" === $"j"))
+      .select($"a", $"b", $"c", $"d", $"e", $"f", $"i", $"j", $"k", $"l")
+    comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62558: keep a wide join with a literal binding in fallback order") {
+    // Every link only binds its candidate to the same literal. The written order is retained,
+    // and the binding lookup avoids full constraint inference on every candidate.
+    val relations = (0 until 28).map(i => LocalRelation($"k$i".int))
+    val predicates = Seq($"k0" === 1) ++ (1 until 28).map(i => $"k0" === $"k$i")
+    val query = relations.tail.foldLeft[LogicalPlan](relations.head) {
+      case (plan, relation) => plan.join(relation, Cross)
+    }.where(predicates.reduce(_ && _))
+    val joins = ReorderJoin(query.analyze).collect { case j: Join => j }
+    assert(joins.size == relations.size - 1)
+    assert(joins.map(_.right) == relations.tail.reverse)
+    assert(joins.forall(_.condition.nonEmpty))
   }
 }
