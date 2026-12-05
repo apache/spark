@@ -2207,7 +2207,9 @@ case class CoalescedHashShuffleSpec(
  *                          consumer, `GroupPartitionsExec`, rebuilds it over each reported
  *                          `KeyedPartitioning`'s own argument in `outputPartitioning` and
  *                          normalizes it positionally in `doCanonicalize`, so the attribute it
- *                          carries here does not matter.
+ *                          carries here does not matter. Its `storedKey` does: where only this
+ *                          side reduces, it is the other side's, and `GroupPartitionsExec`
+ *                          reports it.
  */
 case class KeyReducer(reducer: Reducer[_, _], reducedExpression: TransformExpression)
 
@@ -2497,11 +2499,17 @@ case class KeyedShuffleSpec(
         case (left: TransformExpression, right: TransformExpression) =>
           if (allowReduce && canReduceKeys) left.isCompatible(right)
           else left.isSameFunction(right)
-        // The reduce evaluates the transform rebuilt over the identity side's column, see
-        // `canEvaluate`.
         case (_: AttributeReference, _: TransformExpression) |
              (_: TransformExpression, _: AttributeReference) =>
-          allowReduce && canReduceKeys && canEvaluate(left) && canEvaluate(right)
+          allowReduce && canReduceKeys && ((left, right) match {
+            // The reduce evaluates the transform rebuilt over the identity side's column, see
+            // `reducersBothWays`, which can be of another stored type than the transform's own,
+            // e.g. two instances of one user-defined type over other decimals.
+            case (a: AttributeReference, t: TransformExpression) =>
+              argumentsAreColumns(t) && canEvaluate(rebuiltOver(t, a))
+            case (t: TransformExpression, a: AttributeReference) =>
+              argumentsAreColumns(t) && canEvaluate(rebuiltOver(t, a))
+          })
         case _ => false
       }
     }
@@ -2555,9 +2563,10 @@ case class KeyedShuffleSpec(
    * join, asking this of the reported transform answers it for the rebuilt one, and the reported
    * one keeps the answer, apart from two instances of one user-defined type over other types, or a
    * template rebuilt over such a key already: `createPartitioning` marks the transform it rebuilds
-   * over such a key, see `TransformExpression.storedKey`. The keys of a cogroup that does not
-   * coerce them, e.g. a Pandas or Arrow cogroup, need not share a type, see
-   * `requireKeysStoredAlike`. True for anything that is not a transform, which needs no call.
+   * over such a key, see `TransformExpression.storedKey`, and the identity reduce asks this of the
+   * rebuilt one. The keys of a cogroup that does not coerce them, e.g. a Pandas or Arrow cogroup,
+   * need not share a type, see `requireKeysStoredAlike`. True for anything that is not a transform,
+   * which needs no call.
    *
    * A Scala class or object that extends `ScalarFunction` directly gets a mixin forwarder to the
    * default `produceResult`, which the lookup finds, so this is true even when the connector
@@ -2684,9 +2693,9 @@ case class KeyedShuffleSpec(
           // Identity transform on this side, arbitrary transform on the other side: create a
           // reducer that applies the other's transform to the raw identity values.
           // `areKeysCompatible` admitted this pair through the reference form, so `t`'s argument is
-          // one bare column, and Spark can evaluate `t`, as far as `canEvaluate` can tell.
-          // `isTransformExpressionCompatible` refuses any other argument or function here, and
-          // `keyPositions` maps an expression with more references to no position.
+          // one bare column, and Spark can evaluate `t` rebuilt over `a`, as far as `canEvaluate`
+          // can tell. `isTransformExpressionCompatible` refuses any other argument or function
+          // here, and `keyPositions` maps an expression with more references to no position.
           // `IdentityReducer` binds `a` to ordinal 0.
           case (a: AttributeReference, t: TransformExpression) =>
             (Some(KeyReducer(IdentityReducer(rebuiltOver(t, a)), t)), None)

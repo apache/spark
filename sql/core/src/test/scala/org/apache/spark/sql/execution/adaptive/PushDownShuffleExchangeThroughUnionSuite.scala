@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.functions.BucketFunction
+import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, DecimalBucketFunction}
 import org.apache.spark.sql.execution.{
   FilterExec, InputAdapter, LocalLimitExec, ProjectExec, QueryExecution, ScalarSubquery, SortExec,
   SparkPlan, SparkStrategy, StampUnionDecisions, SubqueryExec, UnaryExecNode, UnionConfSnapshot,
@@ -54,7 +54,8 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{row_number, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BinaryType, IntegerType}
+import org.apache.spark.sql.types.{BinaryType, DataType, Decimal, DecimalType, IntegerType,
+  UserDefinedType}
 
 class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSparkSession
   with AdaptiveSparkPlanHelper {
@@ -4423,6 +4424,40 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
       // so the rule declines instead of laying the other leg out on it.
       val shifted = parent(bucket(Add(a, Literal(1))))
       assert(pushDown(shifted).fastEquals(shifted))
+    }
+  }
+
+  test("SPARK-61812: a keyed target is not laid over a child holding another stored type") {
+    // Two instances of one user-defined type are equal whatever their `sqlType`, so a union of a
+    // bucketed child over one over a `DECIMAL(10,2)` and a child over one over a `DECIMAL(12,2)` is
+    // one type. The bucket rebound over the moved child's attribute would get more digits than it
+    // declares, so Spark cannot evaluate it, and the union keeps its shuffle.
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
+    withKeyedLayouts {
+      Seq(DecimalType(10, 2) -> true, DecimalType(12, 2) -> false).foreach {
+        case (movedType, pushed) =>
+          val a = AttributeReference("id", new DecimalUDT(DecimalType(10, 2)))()
+          val b = AttributeReference("id", new DecimalUDT(movedType))()
+          val bucket = KeyedPartitioning(Seq(TransformExpression(
+            DecimalBucketFunction(DecimalType(10, 2)), Seq(a), Some(2))),
+            Seq(InternalRow(0), InternalRow(1)))
+          // The child holding another stored type is the first moved one, and the second.
+          val plain = AttributeReference("id", new DecimalUDT(DecimalType(10, 2)))()
+          Seq(Seq(leaf(a, bucket), leaf(b)), Seq(leaf(a, bucket), leaf(plain), leaf(b)))
+            .foreach { children =>
+              val parent = TestPartitioningPlan(
+                children = Seq(ensureShuffle(hash(a, 2), UnionExec(children))),
+                required = Seq(clustered(a)), output = Seq(a))
+              val planned = pushDown(parent)
+              assert(planned.children.head.isInstanceOf[GroupPartitionsExec] == pushed,
+                s"$movedType, ${children.size} children: $planned")
+            }
+      }
     }
   }
 

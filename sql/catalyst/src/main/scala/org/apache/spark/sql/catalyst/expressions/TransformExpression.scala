@@ -252,7 +252,8 @@ case class TransformExpression(
    * Whether [[evaluableFunction]] is defined, without logging why not, or what resolving its call
    * threw. For `KeyedShuffleSpec.createPartitioning`, which fails on a transform it cannot
    * evaluate rather than shuffle otherwise, so that no line claims a join does not evaluate it,
-   * and which makes what was thrown the cause of its error.
+   * and which makes what was thrown the cause of its error; and for the union push-down
+   * (`PushDownShuffleExchangeThroughUnion.rebuildUnion`), which plans no storage-partitioned join.
    */
   private[sql] def isEvaluableQuietly: Try[Boolean] =
     try Success(resolveEvaluableFunction(quiet = true).isDefined) catch {
