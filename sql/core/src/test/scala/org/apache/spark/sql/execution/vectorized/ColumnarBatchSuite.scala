@@ -40,6 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProj
 import org.apache.spark.sql.catalyst.types.ops.TestStructBackedType
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, DateTimeUtils, GenericArrayData, MapData}
 import org.apache.spark.sql.execution.RowToColumnConverter
+import org.apache.spark.sql.execution.datasources.CharVarcharColumnVector
 import org.apache.spark.sql.execution.datasources.parquet.VectorizedPlainValuesReader
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
@@ -1293,6 +1294,62 @@ class ColumnarBatchSuite extends SparkFunSuite {
 
       batch.close()
     }}
+  }
+
+  test("CHAR/VARCHAR batch views preserve reader-specific cleanup") {
+    val calls = mutable.ArrayBuffer.empty[String]
+    val source = new ChildrenOnlyColumnVector(StringType, Array.empty) {
+      override def getUTF8String(rowId: Int): UTF8String = {
+        assert(rowId == 1, "row 0 was never requested")
+        UTF8String.fromString("x ")
+      }
+      override def closeIfFreeable(): Unit = calls += "vector.closeIfFreeable"
+      override def close(): Unit = calls += "vector.close"
+    }
+    val batch = new ColumnarBatch(Array(source), 2) {
+      override def closeIfFreeable(): Unit = calls += "batch.closeIfFreeable"
+      override def close(): Unit = calls += "batch.close"
+    }
+    val normalize = (s: UTF8String) => s.trimRight()
+    val view = CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize))
+    assert(view.getRow(1).getUTF8String(0).toString == "x")
+
+    view.closeIfFreeable()
+    view.column(0).closeIfFreeable()
+    view.column(0).close()
+    view.close()
+    assert(calls == Seq(
+      "batch.closeIfFreeable", "vector.closeIfFreeable", "vector.close", "batch.close"))
+  }
+
+  test("CHAR/VARCHAR batch views lazily normalize a reused constant once per batch") {
+    val source = new ConstantColumnVector(2, StringType)
+    val batch = new ColumnarBatch(Array(source), 2)
+    var evaluations = 0
+    val normalize = (s: UTF8String) => {
+      evaluations += 1
+      s.trimRight()
+    }
+    def nextColumn(): ColumnVector = {
+      CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize)).column(0)
+    }
+
+    Seq("a", "b").zipWithIndex.foreach { case (value, index) =>
+      source.setUtf8String(UTF8String.fromString(value + " "))
+      val column = nextColumn()
+      assert(evaluations == index)
+      assert(column.getUTF8String(1).toString == value)
+      assert(column.getUTF8String(0).toString == value)
+      assert(evaluations == index + 1)
+      column.closeIfFreeable()
+    }
+
+    source.setNull()
+    val column = nextColumn()
+    assert(column.hasNull && column.numNulls() == 2 && column.isNullAt(1))
+    assert(column.getUTF8String(1) == null)
+    assert(evaluations == 2)
+    batch.close()
   }
 
   test("ColumnarBatch customization") {

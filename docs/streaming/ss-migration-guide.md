@@ -24,6 +24,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
+- Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
+  and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs by default. A query
+  can fail to restart if its checkpoint records a previously non-nullable result in its state,
+  as can happen with checkpoints created before Spark 4.3. The query can report
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` for a state key, such as a grouping key, or
+  `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` for a state value, such as an input column retained
+  by a stream-stream join. To restore the previous nullability and the error when a getter
+  evaluates an empty sketch, set `spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch` to
+  `true` before analyzing the query on each restart. You can also use a new checkpoint location
+  to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
+  to bypass these schema compatibility errors for the query.
+
 - Since Spark 4.5, a watermark defined on a window column, such as
   `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
   end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
@@ -79,6 +91,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     behavior, including the cases above in which the number of joins can change, and
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
     the single join for such a query, start it from a new checkpoint location.
+
+- Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
+  batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
+  padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
+  also applies to queries restarted from existing checkpoints, so a query whose earlier output
+  contained such matches returns different rows after the upgrade. Null-safe equality (`<=>`)
+  still matches NULL keys. To restore the previous behavior, set
+  `spark.sql.streaming.join.skipNullEqualityKeys.enabled` to `false`. (See
+  [SPARK-61382](https://issues.apache.org/jira/browse/SPARK-61382) for more details.)
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
