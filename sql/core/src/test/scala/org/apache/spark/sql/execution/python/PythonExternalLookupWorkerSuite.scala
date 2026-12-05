@@ -935,11 +935,14 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     assert(results("recordBatches" -> "true", "batchRows" -> "100") === expected)
   }
 
-  // The tuple form keeps the name of its test from before the RecordBatch form.
+  // The tuple form keeps the name of its test from before the RecordBatch form. Its rows come in
+  // batches of the configured maximum of 10. The RecordBatch form returns one batch of all 1000
+  // rows, more than that maximum, which is released too.
   Seq(false, true).foreach { recordBatches =>
     val form = if (recordBatches) ", in the RecordBatch form" else ""
     test(s"the Arrow memory of a reader returns to the baseline$form") {
-      withLookup("matches" -> "1000", "recordBatches" -> recordBatches.toString)(
+      withLookup("matches" -> "1000", "recordBatches" -> recordBatches.toString,
+          "batchRows" -> "1000")(
           SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") { (factory, _) =>
         val (before, during, after) = inTask() { _ =>
           val before = ArrowUtils.rootAllocator.getAllocatedMemory

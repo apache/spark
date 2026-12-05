@@ -1610,9 +1610,11 @@ class DataSourceLookupReader(ABC):
             It can also return an iterator of PyArrow's `RecordBatch`, as
             :meth:`DataSourceReader.read` can: the first column of each batch is the ordinal of
             each row, of any integer type and with no nulls, and the other columns are those of
-            the read schema, with their names and the Arrow types that a batch of
-            :meth:`DataSourceReader.read` has. The first value that the iterator yields decides
-            the form for the whole call.
+            the read schema, with their names, nullability and the Arrow types that a batch of
+            :meth:`DataSourceReader.read` has. A column that the read schema declares NOT NULL
+            needs a field with `nullable=False`, which `names=` does not give, so build such a
+            batch with `schema=`. The first value that the iterator yields decides the form for
+            the whole call.
 
         Notes
         -----
