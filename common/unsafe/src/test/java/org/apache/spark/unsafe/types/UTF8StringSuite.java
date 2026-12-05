@@ -24,6 +24,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
+import org.apache.spark.sql.catalyst.util.CollationAwareUTF8String;
 import org.apache.spark.unsafe.Platform;
 import org.apache.spark.unsafe.UTF8StringBuilder;
 
@@ -157,6 +158,29 @@ public class UTF8StringSuite {
     testUpperandLower("ABCXYZ", "abcxyz");
     testUpperandLower("ЀЁЂѺΏỀ", "ѐёђѻώề");
     testUpperandLower("大千世界 数据砖头", "大千世界 数据砖头");
+  }
+
+  @Test
+  public void upperAndLowerWithTurkishDefaultLocale() {
+    Locale original = Locale.getDefault();
+    try {
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+      String[][] cityNames = {
+        {"MIAMI", "miami"},
+        {"Z\u00DCRICH", "z\u00FCrich"},
+        {"I\u011EDIR", "i\u011Fdir"}
+      };
+      for (String[] cityName : cityNames) {
+        UTF8String upper = fromString(cityName[0]);
+        UTF8String lower = fromString(cityName[1]);
+        assertEquals(lower, upper.toLowerCase());
+        assertEquals(upper, lower.toUpperCase());
+        assertEquals(lower, CollationAwareUTF8String.toLowerCase(upper));
+        assertEquals(upper, CollationAwareUTF8String.toUpperCase(lower));
+      }
+    } finally {
+      Locale.setDefault(original);
+    }
   }
 
   @Test
