@@ -1759,6 +1759,32 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
     val WithoutRestart, WithRestart = Value
   }
 
+  test("SPARK-62622: outer and semi joins bounded only by a repeated column fail analysis") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val left = leftInput.toDF().toDF("leftKey", "time")
+      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+      .withWatermark("leftTime", "10 seconds")
+    val right = rightInput.toDF().toDF("rightKey", "time")
+      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+      .withWatermark("rightTime", "10 seconds")
+    Seq("left_outer" -> "LeftOuter", "left_semi" -> "LeftSemi").foreach { case (how, joinType) =>
+      val joined = left.join(right, expr("leftKey = rightKey AND " +
+        "CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT) > CAST(rightTime AS BIGINT)"), how)
+      checkError(
+        exception = intercept[AnalysisException] {
+          joined.writeStream.format("noop").start()
+        },
+        condition = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+        sqlState = "0A000",
+        parameters = Map(
+          "joinType" -> joinType,
+          "comparison" -> ("\"((CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT)) > " +
+            "CAST(rightTime AS BIGINT))\""),
+          "column" -> "`leftTime`"))
+    }
+  }
+
   for {
     joinType <- Seq(LeftOuter, RightOuter)
     restartMode <- RestartMode.values
