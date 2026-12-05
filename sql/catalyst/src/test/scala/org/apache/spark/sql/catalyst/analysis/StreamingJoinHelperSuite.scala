@@ -223,10 +223,6 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(column(ntzCast > rightTime) === Some(ntzCast))
     assert(column(ntzCast > rightTime && expiry > rightTime) === Some(expiry))
     assert(column(ntzCast >= rightTime && ntzCast <= rightTime) === Some(ntzCast))
-    assert(StreamingJoinHelper.getStateValueWatermarkColumn(Seq(leftTime, leftNtz),
-      AttributeSet(Seq(rightTime)), Some(ntzCast > rightTime), Some(10000L),
-      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
-      includeCasts = false) === None)
     // A cast plus an interval, as in
     // `rightTime < CAST(expirySec AS TIMESTAMP) + INTERVAL 1 SECOND`,
     // is bounded through the cast.
@@ -293,11 +289,9 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = Seq(leftTime, expiry, leftDate)
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      evictByCast = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
-      wholeInputFallback = false)
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
     // The rules that a checkpoint of an earlier version restores.
-    val withoutFix = defaultRules.copy(evictByBoundedColumn = false, evictByCast = false,
-      wholeInputFallback = true)
+    val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
     def eviction(
         condition: Expression,
         rules: JoinEvictionRules,
@@ -316,19 +310,13 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       ByValue(leftTime, conditionBoundsColumn = true))
     assert(eviction(leftTime > rightTime, JoinEvictionRules.legacy) ===
       ByValue(leftTime, conditionBoundsColumn = false))
-    // A bound only through a DATE column cast to TIMESTAMP evicts by that cast, which only
-    // `evictByCast` decides, and one only through a number gives no eviction. The earlier rules
+    // A bound only through a DATE column cast to TIMESTAMP evicts by that cast, as for another
+    // TIMESTAMP column, and one only through a number gives no eviction. The earlier rules
     // applied both to the event time.
     val leftNumber = AttributeReference("leftNumber", LongType)()
     val dateCast = Cast(leftDate, TimestampType, Some("UTC"))
     assert(eviction(dateCast >= rightTime, defaultRules) ===
       ByValue(leftDate, conditionBoundsColumn = true, cast = Some(dateCast)))
-    assert(eviction(dateCast >= rightTime,
-      defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)) ===
-      ByValue(leftDate, conditionBoundsColumn = true, cast = Some(dateCast)))
-    assert(eviction(dateCast >= rightTime,
-      defaultRules.copy(evictByCast = false, wholeInputFallback = true)) ===
-      ByValue(leftTime, conditionBoundsColumn = false))
     assert(eviction(rightTime.cast(LongType) <= leftNumber, defaultRules, left :+ leftNumber) ===
       NotEvicted)
     Seq(dateCast >= rightTime, rightTime.cast(LongType) <= leftNumber).foreach { condition =>
@@ -359,10 +347,9 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
   test("eviction rules from the confs") {
     val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      evictByCast = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
-      wholeInputFallback = false)
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
-    val legacyMode = earlier.copy(legacyMode = true, evictByCast = false)
+    val legacyMode = earlier.copy(legacyMode = true)
     // A restored checkpoint keeps the earlier eviction, unless the join may switch to eviction
     // by the bounded column. Either way, it keeps the whole-input fallback.
     Seq(
@@ -376,15 +363,6 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         withSQLConf(
             SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> allowMultiple.toString,
             SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> legacyEviction.toString) {
-          assert(JoinEvictionRules.fromConf(SQLConf.get, fixRestoredCheckpoint) === expected)
-        }
-    }
-    // The eviction by a cast follows its own conf.
-    Seq((true, false) -> fixed.copy(evictByCast = false, wholeInputFallback = true),
-        (true, true) -> fixed.copy(wholeInputFallback = true)).foreach {
-      case ((legacyCastEviction, fixRestoredCheckpoint), expected) =>
-        withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_CAST_BOUND_EVICTED_BY_EVENT_TIME.key ->
-            legacyCastEviction.toString) {
           assert(JoinEvictionRules.fromConf(SQLConf.get, fixRestoredCheckpoint) === expected)
         }
     }

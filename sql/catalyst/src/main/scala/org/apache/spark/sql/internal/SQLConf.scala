@@ -4864,28 +4864,14 @@ object SQLConf {
     buildConf("spark.sql.streaming.join.legacy.evictByEventTime")
       .internal()
       .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
-        "by its event time, with the cutoff of another TIMESTAMP column that the join condition " +
-        "bounds, as Spark 4.4 and earlier do. This can emit outer join rows too early and lose " +
-        "matches. A new checkpoint records false. A checkpoint written before this conf existed " +
-        "restores true, so that a query restarted from it keeps the state it can read. With " +
-        "state format versions 1 to 3, such a query evicts by the bounded column anyway when no " +
-        "stateful operator follows the join, but still evicts an input that the condition " +
-        "bounds only through another value, such as a number, by its event time.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .booleanConf
-      .createWithDefault(false)
-
-  val STREAMING_JOIN_LEGACY_CAST_BOUND_EVICTED_BY_EVENT_TIME =
-    buildConf("spark.sql.streaming.join.legacy.castBoundEvictedByEventTime")
-      .internal()
-      .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
-        "that the join condition bounds only through a column cast to TIMESTAMP, such as a DATE " +
-        "column, by its event time, with the cutoff of that cast, as Spark 4.4 and earlier do. " +
-        "This can emit outer join rows too early and lose matches. A new checkpoint records " +
-        "false. A checkpoint written before this conf existed restores true, so that a query " +
-        "restarted from it keeps the state it can read. With state format versions 1 to 3, such " +
-        "a query uses the new eviction anyway when no stateful operator follows the join.")
+        "by its event time, with the cutoff of another TIMESTAMP column, or of a column cast to " +
+        "TIMESTAMP, that the join condition bounds, as Spark 4.4 and earlier do. This can emit " +
+        "outer join rows too early and lose matches. A new checkpoint records false. A " +
+        "checkpoint written before this conf existed restores true, so that a query restarted " +
+        "from it keeps the state it can read. With state format versions 1 to 3, such a query " +
+        "evicts by the bounded column or cast anyway when no stateful operator follows the join, " +
+        "but still evicts an input that the condition bounds only through another value, such " +
+        "as a number, by its event time.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

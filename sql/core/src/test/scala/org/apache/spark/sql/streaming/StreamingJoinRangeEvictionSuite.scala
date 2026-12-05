@@ -353,8 +353,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               StopStream)
           }
           // As a checkpoint of an earlier version, which restores the earlier eviction.
-          removeConfs(checkpoint, legacyEvictionKey,
-            SQLConf.STREAMING_JOIN_LEGACY_CAST_BOUND_EVICTED_BY_EVENT_TIME.key)
+          removeConfs(checkpoint, legacyEvictionKey)
           testStream(joinWithCastEnd(leftInput, rightInput, $"end"))(
             StartStream(checkpointLocation = checkpoint.getCanonicalPath),
             AddData(rightInput, (9, 400L)),
@@ -560,8 +559,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   test("a checkpoint that restores the earlier eviction of a cast-bounded input orders its V4 " +
       "state by the event time") {
     withJoinConf(4) {
-      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
-          SQLConf.STREAMING_JOIN_LEGACY_CAST_BOUND_EVICTED_BY_EVENT_TIME.key -> "true") {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC", legacyEvictionKey -> "true") {
         withTempDir { checkpoint =>
           val (leftInput, rightInput, result) = joinWithCastDate("left_outer")
           testStream(result)(
