@@ -234,7 +234,7 @@ trait AggregateCodegenSupport
     val boundUpdateExprs = updateExprs.map { updateExprsForOneFunc =>
       bindReferences(updateExprsForOneFunc, inputAttrs)
     }
-    val subExprs = ctx.subexpressionEliminationForWholeStageCodegen(boundUpdateExprs.flatten)
+    val subExprs = subexpressionEliminationForUpdateExprs(ctx, boundUpdateExprs)
     val effectiveCodes = ctx.evaluateSubExprEliminationState(subExprs.states.values)
     val bufferEvals = boundUpdateExprs.map { boundUpdateExprsForOneFunc =>
       ctx.withSubExprEliminationExprs(subExprs.states) {
@@ -271,6 +271,21 @@ trait AggregateCodegenSupport
        |// evaluate aggregate functions and update aggregation buffers
        |$codeToEvalAggFuncs
      """.stripMargin
+  }
+
+  /**
+   * Finds the common subexpressions of the bound update expressions of all the aggregate
+   * functions, or none when `spark.sql.subexpressionElimination.enabled` is off, like
+   * `ProjectExec`, `FilterExec` and `ExpandExec` do.
+   */
+  protected def subexpressionEliminationForUpdateExprs(
+      ctx: CodegenContext,
+      boundUpdateExprs: Seq[Seq[Expression]]): SubExprCodes = {
+    if (conf.subexpressionEliminationEnabled) {
+      ctx.subexpressionEliminationForWholeStageCodegen(boundUpdateExprs.flatten)
+    } else {
+      SubExprCodes(Map.empty, Seq.empty)
+    }
   }
 
   /**
