@@ -4283,12 +4283,19 @@ class DatetimeConverter:
     def convert(self, obj: datetime.datetime, gateway_client: "GatewayClient") -> "JavaGateway":
         from py4j.java_gateway import JavaClass
 
-        Timestamp = JavaClass("java.sql.Timestamp", gateway_client)
         seconds = (
             calendar.timegm(obj.utctimetuple()) if obj.tzinfo else time.mktime(obj.timetuple())
         )
-        t = Timestamp(int(seconds) * 1000)
-        t.setNanos(obj.microsecond * 1000)
+        DateTimeUtils = JavaClass(
+            "org.apache.spark.sql.catalyst.util.DateTimeUtils",
+            gateway_client,
+        )
+        micros = int(seconds) * 1000000 + obj.microsecond
+        # Rebases to the hybrid Julian calendar of java.sql.Timestamp, which Spark undoes when
+        # it converts the Timestamp back to Proleptic Gregorian microseconds.
+        t = DateTimeUtils.toJavaTimestamp(micros)
+        if DateTimeUtils.fromJavaTimestamp(t) != micros:
+            return DateTimeUtils.microsToInstant(micros)
         return t
 
 
