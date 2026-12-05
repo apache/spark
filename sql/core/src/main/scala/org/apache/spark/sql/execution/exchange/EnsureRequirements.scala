@@ -442,9 +442,9 @@ case class EnsureRequirements(
    * Whether [[populateSpjParams]] can reorder every branch that feeds `plan`'s partitioning. A
    * broadcast build side does not feed it, so the walk stops there as `populateSpjParams` does.
    * Any other branch must end at a [[BatchScanExec]] without crossing a global [[SortExec]], an
-   * [[AttachDistributedSequenceExec]], a [[SampleExec]], or a shuffle (such as a one-side
-   * key-grouped shuffle): those, like a cached or checkpointed scan, keep their existing
-   * partition order.
+   * [[AttachDistributedSequenceExec]], a [[SampleExec]], a node evaluating a non-deterministic
+   * expression, or a shuffle (such as a one-side key-grouped shuffle): those, like a cached or
+   * checkpointed scan, keep their existing partition order.
    */
   private def canReorderPartitions(plan: SparkPlan): Boolean = plan match {
     case _: BatchScanExec => true
@@ -460,7 +460,8 @@ case class EnsureRequirements(
         ReusedExchangeExec(_, _: BroadcastExchangeLike) => true
     case _: ShuffleExchangeLike | _: ShuffleQueryStageExec |
         ReusedExchangeExec(_, _: ShuffleExchangeLike) => false
-    case other => other.children.nonEmpty && other.children.forall(canReorderPartitions)
+    case other => other.children.nonEmpty && other.expressions.forall(_.deterministic) &&
+      other.children.forall(canReorderPartitions)
   }
 
   /**

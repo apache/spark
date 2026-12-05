@@ -1547,6 +1547,18 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       assert(plannedGlobal.collect {
         case b: BatchScanExec => b.spjParams.commonPartitionValues
       } === Seq(None))
+
+      // A non-deterministic expression on the streamed path blocks reordering, whereas one behind
+      // a broadcast exchange on the build side does not.
+      val overNonDet = SortExec(descOrder, global = true,
+        ProjectExec(Seq(a1, Alias(Rand(Literal(7L)), "r")()), streamed))
+      val plannedNonDet = EnsureRequirements.apply(overNonDet)
+      assert(plannedNonDet.collect {
+        case s @ ShuffleExchangeExec(_: RangePartitioning, _, _, _) => s
+      }.size == 1)
+      assert(plannedNonDet.collect {
+        case b: BatchScanExec => b.spjParams.commonPartitionValues
+      } === Seq(None))
     }
 
     // `isReplicable` also stops at BroadcastExchangeExec on a broadcast build side, so a
