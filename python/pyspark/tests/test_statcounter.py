@@ -260,6 +260,65 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertTrue(math.isnan(StatCounter([5.0]).zScore(5.0)))
         self.assertTrue(math.isnan(StatCounter().zScore(1.0)))
 
+    # [Honors improvement 11] "a + b" gives the same statistics as counting all of the
+    # values together, and does not change either input (unlike mergeStats()).
+    def test_add(self):
+        left_values = [1.0, 2.0, 3.5, 8.0]
+        right_values = [10.0, -4.0, 6.25]
+        left = StatCounter(left_values)
+        right = StatCounter(right_values)
+        left_before = left.summary()
+        right_before = right.summary()
+
+        total = left + right
+        expected = self.sc.parallelize(left_values + right_values).stats()
+        self.assertIsNot(total, left)
+        self.assertIsNot(total, right)
+        self.assertEqual(total.count(), expected.count())
+        self.assertAlmostEqual(total.mean(), expected.mean())
+        self.assertAlmostEqual(total.variance(), expected.variance())
+        self.assertEqual(total.min(), expected.min())
+        self.assertEqual(total.max(), expected.max())
+
+        # The inputs are unchanged.
+        self.assertEqual(left.summary(), left_before)
+        self.assertEqual(right.summary(), right_before)
+
+        # Adding an empty StatCounter, or a StatCounter to itself, also works.
+        self.assertEqual((left + StatCounter()).summary(), left_before)
+        self.assertEqual((StatCounter() + left).summary(), left_before)
+        doubled = left + left
+        self.assertEqual(doubled.count(), 8)
+        self.assertEqual(left.count(), 4)
+
+    # [Honors improvement 11] Python's built-in sum() combines a list of StatCounters,
+    # including an empty list, and the start value 0 is not counted as a value.
+    def test_sum_builtin(self):
+        parts = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]
+        counters = [StatCounter(p) for p in parts]
+        total = sum(counters)
+        self.assertIsInstance(total, StatCounter)
+        self.assertEqual(total.count(), 6)
+        self.assertAlmostEqual(total.mean(), 3.5)
+        self.assertEqual(total.min(), 1.0)
+        # sum() did not change the first counter, even though it was added to first.
+        self.assertEqual(counters[0].count(), 2)
+
+        # sum() of no StatCounters is the int 0, as for any sum(); with an explicit
+        # start value it is an empty StatCounter.
+        self.assertEqual(sum([]), 0)
+        self.assertEqual(sum([], StatCounter()).count(), 0)
+
+    # [Honors improvement 11] Only StatCounters can be added; anything else is a TypeError.
+    def test_add_rejects_other_types(self):
+        stats = StatCounter([1.0, 2.0])
+        for other in [5.0, 1, True, "text", [1.0], None]:
+            with self.assertRaises(TypeError, msg=repr(other)):
+                stats + other
+            with self.assertRaises(TypeError, msg=repr(other)):
+                other + stats
+        self.assertEqual(stats.count(), 2)
+
     # Helper for the fromJSON() tests: the five internal numbers of a StatCounter.
     @staticmethod
     def _state(stats):

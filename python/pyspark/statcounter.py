@@ -49,6 +49,8 @@
 #        coefficientOfVariation()     is relative to its mean (a unit-free comparison).
 #   10   zScore(value)              - how many standard deviations a value is from the mean,
 #                                     for spotting outliers in new data.
+#   11   __add__(), __radd__()      - combine StatCounters with "a + b" or sum([...]) without
+#                                     changing either input (mergeStats() changes its caller).
 # ======================================================================================
 
 import copy
@@ -133,6 +135,65 @@ class StatCounter:
     # Clone this StatCounter
     def copy(self) -> "StatCounter":
         return copy.deepcopy(self)
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 11] __add__() and __radd__()
+    # Before: the only way to combine two StatCounters was a.mergeStats(b), which
+    #         CHANGES a. Code like "total = monday.mergeStats(tuesday)" silently also
+    #         rewrites monday, a common source of bugs when monday is used again later.
+    #         Combining a list of them needed a manual loop.
+    # After:  "a + b" returns a NEW StatCounter and leaves both a and b unchanged, and
+    #         Python's built-in sum() works on a list of StatCounters, e.g.
+    #             weekly = sum(daily_stats)
+    #             weekly = sum(StatCounter.fromJSON(t) for t in saved_json)  # improvement 8
+    # Design choice: only StatCounters can be added. "stats + 5.0" could mean "add the
+    #         value 5.0" or "shift every value by 5.0", so it is rejected (TypeError)
+    #         rather than guessing; use merge(5.0) to add a value.
+    # ----------------------------------------------------------------------------------
+    def __add__(self, other: object) -> "StatCounter":
+        """
+        Return a new StatCounter combining this one and ``other``.
+
+        Neither StatCounter is changed. The result is the same as computing the
+        statistics over the values of both.
+
+        .. versionadded:: 5.0.0
+
+        Examples
+        --------
+        >>> a = StatCounter([1.0, 2.0])
+        >>> b = StatCounter([3.0, 4.0])
+        >>> (a + b).mean()
+        2.5
+        >>> a.count()
+        2
+        """
+        if not isinstance(other, StatCounter):
+            # Returning NotImplemented (instead of raising) lets Python try the other
+            # operand's __radd__ first, then raise its standard TypeError.
+            return NotImplemented
+        return self.copy().mergeStats(other)
+
+    def __radd__(self, other: object) -> "StatCounter":
+        """
+        Support ``sum()`` over StatCounters.
+
+        ``sum()`` starts from the integer 0, so it first computes ``0 + stats``; that
+        is treated as adding an empty StatCounter.
+
+        .. versionadded:: 5.0.0
+
+        Examples
+        --------
+        >>> sum([StatCounter([1.0]), StatCounter([2.0]), StatCounter([6.0])]).mean()
+        3.0
+        """
+        # isinstance(other, int) alone would also accept True/False (bool is an int).
+        if type(other) is int and other == 0:
+            return self.copy()
+        # StatCounter + StatCounter is always handled by __add__, so anything else here
+        # is an unsupported type.
+        return NotImplemented
 
     def count(self) -> int:
         return int(self.n)
