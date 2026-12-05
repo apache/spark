@@ -51,12 +51,14 @@ import org.apache.spark.util.Utils
  * @param requestedAttributes Attributes to be fetched from the Hive table.
  * @param relation The Hive table be scanned.
  * @param partitionPruningPred An optional partition pruning predicate for partitioned table.
+ * @param preNormalizationFilters Residual predicates evaluated on raw rows before normalization.
  */
 private[hive]
 case class HiveTableScanExec(
     requestedAttributes: Seq[Attribute],
     relation: HiveTableRelation,
-    partitionPruningPred: Seq[Expression])(
+    partitionPruningPred: Seq[Expression],
+    preNormalizationFilters: Seq[Expression] = Nil)(
     @transient private val sparkSession: SparkSession)
   extends LeafExecNode with CastSupport with SessionStateHelper {
 
@@ -226,12 +228,18 @@ case class HiveTableScanExec(
     val outputSchema = schema
     val outputAttrs = output
     val normalizationOfValues = normalization
+    val condition = preNormalizationFilters.reduceLeftOption(And)
     rdd.mapPartitionsWithIndexInternal { (index, iter) =>
       // The projection of the output that also normalizes the values, if the scan does.
       val proj = normalizationOfValues.map(_.rowProjection(outputAttrs))
         .getOrElse(UnsafeProjection.create(outputSchema))
       proj.initialize(index)
-      iter.map { r =>
+      val rows = condition.fold(iter) { expr =>
+        val predicate = Predicate.create(expr, outputAttrs)
+        predicate.initialize(index)
+        iter.filter(predicate.eval)
+      }
+      rows.map { r =>
         numOutputRows += 1
         proj(r)
       }
@@ -265,7 +273,8 @@ case class HiveTableScanExec(
       requestedAttributes.map(QueryPlan.normalizeExpressions(_, input)),
       relation.canonicalized.asInstanceOf[HiveTableRelation],
       QueryPlan.normalizePredicates(
-        filterUnusedDynamicPruningExpressions(partitionPruningPred), input))(sparkSession)
+        filterUnusedDynamicPruningExpressions(partitionPruningPred), input),
+      QueryPlan.normalizePredicates(preNormalizationFilters, input))(sparkSession)
   }
 
   override def otherCopyArgs: Seq[AnyRef] = Seq(sparkSession)

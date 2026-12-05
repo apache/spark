@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning._
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, InsertIntoDir, InsertIntoStatement, LogicalPlan, ScriptTransformation, Statistics, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization}
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution._
@@ -317,7 +317,9 @@ case class RelationConversions(
   }
 
   private[hive] def doConvertHiveTableRelationForRead(relation: HiveTableRelation): Boolean = {
-    DDLUtils.isHiveTable(relation.tableMeta) && isConvertible(relation)
+    // A copy of an already analyzed Hive scan (e.g. in a self-join) keeps its read semantics.
+    relation.charVarcharReadMode.isEmpty &&
+      DDLUtils.isHiveTable(relation.tableMeta) && isConvertible(relation)
   }
 
   private[hive] def convertHiveTableRelationForRead(
@@ -348,27 +350,33 @@ private[hive] trait HiveStrategies {
   object HiveTableScans extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
       case PhysicalOperation(projectList, filters, relation: HiveTableRelation) =>
-        // Filter out all predicates that only deal with partition keys, these are given to the
-        // hive table scan operator to be used for partition pruning.
-        val partitionKeyIds = AttributeSet(relation.partitionCols)
-        // The scan returns the normalized value of a CHAR or VARCHAR partition column, so a
-        // partition filter, which the scan evaluates on the partition values it reads from the
-        // metastore, prunes through the normalized value, as in PruneHiveTablePartitions. The
-        // pruning applies the filter completely, so it is not kept above the scan.
-        val normalizeRefs = CharVarcharReadNormalization.refNormalizer(
-          CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
-          relation.output)
-        val normalizedFilters = DataSourceStrategy.normalizeExprs(
+        val normalization =
+          CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output)
+        val normalizeRefs =
+          CharVarcharReadNormalization.refNormalizer(normalization, relation.output)
+        // The metastore holds raw partition values. Prune on the values the query would see,
+        // and remove only predicates that pruning evaluates in full.
+        val rewritten = DataSourceStrategy.normalizeExprs(
           filters.filter(_.deterministic).map(normalizeRefs), relation.output)
-
         val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(relation.partitionCols,
-          normalizedFilters)
-
-        pruneFilterProject(
-          projectList,
-          filters.filter(f => f.references.isEmpty || !f.references.subsetOf(partitionKeyIds)),
-          identity[Seq[Expression]],
-          HiveTableScanExec(_, relation, partitionKeyFilters.toSeq)(sparkSession)) :: Nil
+          rewritten)
+        val partitionKeys = AttributeSet(relation.partitionCols)
+        val residual = filters.filterNot { f =>
+          f.deterministic && f.references.nonEmpty && f.references.subsetOf(partitionKeys)
+        }
+        // A SerDe can return an overlong string, and padding can create duplicate map keys.
+        // Apply the whole residual filter before normalization if it uses only raw columns
+        // and cannot throw. Never move individual conjuncts ahead of their guards.
+        val filterInScan = residual.nonEmpty && normalization.exists { n =>
+          val checked = AttributeSet(n.columns.map(c => relation.output(c.ordinal)))
+          (n.mode == CharVarcharReadMode.Check || !n.isTopLevel) &&
+            projectList.exists(_.references.exists(checked.contains)) &&
+            residual.forall(p => ExprUtils.canEvaluateUnconditionally(p) &&
+              !p.references.exists(checked.contains))
+        }
+        pruneFilterProject(projectList, residual, fs => if (filterInScan) Nil else fs,
+          HiveTableScanExec(_, relation, partitionKeyFilters.toSeq,
+            if (filterInScan) residual else Nil)(sparkSession)) :: Nil
       case _ =>
         Nil
     }

@@ -21,7 +21,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkArithmeticException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics, HiveTableRelation}
@@ -212,6 +212,73 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
     }
   }
 
+  test("a row rejected by a data filter is not checked for VARCHAR length") {
+    withSemantics(standard) {
+      withTempDir { dir =>
+        // Unlike the text SerDe, OpenCSVSerde returns strings without truncating them.
+        write(new File(dir, "data.csv"), "drop,toolong", "keep,abc  ")
+        withTable("csvt") {
+          sql(s"""CREATE TABLE csvt (k STRING, v VARCHAR(3))
+                 |ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.OpenCSVSerde'
+                 |WITH SERDEPROPERTIES ('respectSparkSchema' = 'true')
+                 |STORED AS TEXTFILE LOCATION '${dir.getAbsolutePath}'""".stripMargin)
+          Seq(scanOff, scanOn).foreach { flag =>
+            withSQLConf(flag) {
+              val kept = sql("SELECT v FROM csvt WHERE k = 'keep'")
+              checkAnswer(kept, Row("abc"))
+              assert(scanOf(kept).preNormalizationFilters.nonEmpty === (flag == scanOn))
+              checkAnswer(sql("SELECT * FROM csvt WHERE k LIKE 'k%'"), Row("keep", "abc"))
+              val plain = sql("SELECT v FROM csvt")
+              if (flag == scanOn) {
+                assert(scanOf(plain).normalization.isDefined)
+                assert(!hasPaddingExpression(plain))
+              }
+              val e = intercept[SparkRuntimeException](plain.collect())
+              assert(e.getCondition === "EXCEED_LIMIT_LENGTH")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a filter that can throw keeps its guard and reads normalized values") {
+    withSemantics(standard) {
+      withRawTable("1,a,x", "2,b,7") {
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag, SQLConf.ANSI_ENABLED.key -> "true") {
+            val guarded = sql("SELECT c FROM t WHERE CASE WHEN id = 2 " +
+              "THEN CAST(v AS INT) = 7 ELSE false END")
+            checkAnswer(guarded, Row("b    "))
+            assert(scanOf(guarded).preNormalizationFilters.isEmpty)
+            val err = intercept[SparkNumberFormatException] {
+              sql("SELECT c FROM t WHERE CAST(v AS INT) = 7").collect()
+            }
+            assert(err.getCondition === "CAST_INVALID_INPUT")
+          }
+        }
+      }
+    }
+  }
+
+  test("raw predicates are not moved past a division that can throw") {
+    withSemantics(standard) {
+      withRawTable("0,a,x", "1,b,y") {
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag, SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+            val prefix = "SELECT c FROM t WHERE "
+            val unguarded = sql(prefix + "10 DIV id > 1 AND id <> 0")
+            assert(scanOf(unguarded).preNormalizationFilters.isEmpty)
+            val err = intercept[SparkArithmeticException](unguarded.collect())
+            assert(err.getCondition === "DIVIDE_BY_ZERO")
+            checkAnswer(sql(prefix + "id <> 0 AND 10 DIV id > 1"), Row("b    "))
+          }
+        }
+      }
+    }
+  }
+
   // The directories of the partitions: unpadded, padded and exact.
   private val partitionDirs = Seq(
     "a" -> Seq("1,x"),
@@ -231,6 +298,7 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
             checkAnswer(df, expected)
             assert(readMode(df).isDefined)
             assert(!hasPaddingExpression(df))
+            assert(scanOf(df).normalization.isDefined)
           }
         }
       }
@@ -383,6 +451,21 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
     }
   }
 
+  test("a nondeterministic predicate on a pruned partition column is still evaluated per row") {
+    withSemantics(padding) {
+      withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+        withRawPartitionedTable(partitionDirs: _*) {
+          Seq(scanOff, scanOn).foreach { flag =>
+            withSQLConf(flag) {
+              val df = sql("SELECT DISTINCT p FROM pt WHERE p <> 'zzz' AND length(p) < rand(7)")
+              checkAnswer(df, Seq.empty)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("the metadata-only optimization answers a partition column next to a normalized one") {
     withSemantics(padding) {
       withTempDir { dir =>
@@ -514,13 +597,42 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
     }
   }
 
+  test("enabling metastore conversion does not change an already analyzed Hive scan") {
+    withSemantics(padding) {
+      withSQLConf(scanOn, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+        withTempDir { dir =>
+          spark.range(1).selectExpr("CAST(id AS INT) AS id").write
+            .parquet(new File(dir, "p=a").getAbsolutePath)
+          withTable("pt") {
+            sql(s"CREATE TABLE pt (id INT) PARTITIONED BY (p CHAR(3)) STORED AS PARQUET " +
+              s"LOCATION '${dir.getAbsolutePath}'")
+            sql("ALTER TABLE pt RECOVER PARTITIONS")
+            val df = withSQLConf("spark.sql.hive.convertMetastoreParquet" -> "false") {
+              val t = spark.table("pt")
+              assert(readModesOf(t) === Seq(Some(CharVarcharReadMode.Padding)))
+              t
+            }
+            withSQLConf("spark.sql.hive.convertMetastoreParquet" -> "true",
+                SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+              assert(readModesOf(spark.table("pt")).isEmpty)
+              val joined = df.alias("l").join(df.alias("r"), col("l.id") === col("r.id"))
+                .selectExpr("length(l.p)", "length(r.p)")
+              checkAnswer(joined, Row(3, 3))
+              assert(readModesOf(joined) === Seq.fill(2)(Some(CharVarcharReadMode.Padding)))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("REFRESH, DROP and UNCACHE TABLE reach a cache entry built under the other flag value") {
     val cacheManager = spark.sharedState.cacheManager
-    withSemantics(padding) {
+    Seq(padding, standard).foreach { semantics =>
       for {
         cacheFlag <- Seq(scanOn, scanOff)
         commandFlag <- Seq(scanOff, scanOn)
-      } {
+      } withSemantics(semantics) {
         val desc = s"cached with ${cacheFlag._2}, command with ${commandFlag._2}"
         spark.catalog.clearCache()
         withTempDir { dir =>
