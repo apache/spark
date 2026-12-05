@@ -239,10 +239,11 @@ class SparkSessionExtensions {
    * other hint resolution rules.
    *
    * The single-pass resolver runs these rules too, before it resolves relation metadata, so rules
-   * that rewrite unresolved relations behave the same under both analyzers. Rules matching an
-   * `UnresolvedHint` are an exception: the single-pass resolver does not support that operator, so
-   * a plan carrying one is analyzed by the fixed-point analyzer unless the single-pass resolver is
-   * forced on.
+   * that rewrite unresolved relations behave the same under both analyzers. The single-pass
+   * resolver resolves built-in hint names (e.g. `BROADCAST`, `REPARTITION`) itself, after the
+   * injected rules have run, while the fixed-point analyzer resolves them before the injected
+   * rules. A plan with any other hint name is analyzed by the fixed-point analyzer unless the
+   * single-pass resolver is forced on.
    */
   def injectHintResolutionRule(builder: RuleBuilder): Unit = {
     hintResolutionRuleBuilders += builder
