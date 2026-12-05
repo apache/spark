@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import java.sql.Timestamp
 
+import org.apache.spark.sql.catalyst.expressions.EqualTo
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.internal.SQLConf
@@ -604,5 +605,351 @@ class AsOfJoinSQLSuite extends QueryTest with SharedSparkSession {
                        |  MATCH_CONDITION (t.s >= r.s)""".stripMargin,
           start = 47,
           stop = 124)))
+  }
+
+  private def withAsOfJoinAnalyzer(singlePass: Boolean)(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLE_ASOF_JOIN_RESOLUTION.key -> "true") {
+      f
+    }
+  }
+
+  // The single-pass analyzer does not support the deserializer that checkToRDD uses.
+  private def checkRows(sqlText: String, expected: Seq[Row]): Unit =
+    QueryTest.checkAnswer(df = sql(sqlText), expectedAnswer = expected, checkToRDD = false)
+
+  // Both references to one CTE start with the same column IDs. The right one gets new IDs only
+  // on a later pass of the fixed-point analyzer.
+  private val selfJoinCte =
+    "WITH t AS (SELECT * FROM VALUES ('A', 10), ('A', 20), ('B', 15) AS v(sym, ts)) "
+
+  gridTest("ASOF JOIN USING of a CTE with itself matches an earlier row of the same key")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        selfJoinCte + """SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 20, 10)))
+      checkRows(
+        selfJoinCte + """SELECT *
+          |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself compares every USING column")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      // ('A', 'Y', 12) has an earlier row of its sym, but not of its venue.
+      checkRows(
+        """WITH t AS (SELECT * FROM VALUES ('A', 'X', 10), ('A', 'Y', 12), ('A', 'X', 20),
+          |  ('B', 'X', 15) AS v(sym, venue, ts))
+          |SELECT cur.sym, cur.venue, cur.ts, prev.ts
+          |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym, venue)
+          |""".stripMargin,
+        Seq(Row("A", "X", 10, null), Row("A", "Y", 12, null), Row("A", "X", 20, 10),
+          Row("B", "X", 15, null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself works for each MATCH_CONDITION direction")(
+    Seq(false, true)) { singlePass =>
+    // A gap of 5 keeps a row from matching itself when exact matches are allowed.
+    Seq(
+      "cur.ts < prev.ts" -> Seq(Row("A", 10, 20), Row("A", 20, null), Row("B", 15, null)),
+      "prev.ts < cur.ts" -> Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)),
+      "cur.ts >= prev.ts + 5" -> Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)),
+      "cur.ts <= prev.ts - 5" -> Seq(Row("A", 10, 20), Row("A", 20, null), Row("B", 15, null))
+    ).foreach { case (matchCondition, expected) =>
+      withClue(s"MATCH_CONDITION ($matchCondition): ") {
+        withAsOfJoinAnalyzer(singlePass) {
+          checkRows(
+            selfJoinCte + s"""SELECT cur.sym, cur.ts, prev.ts
+              |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION ($matchCondition) USING (sym)
+              |""".stripMargin,
+            expected)
+        }
+      }
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with a CTE that reads it matches the right rows")(
+    Seq(false, true)) { singlePass =>
+    // `u` gets its column IDs from `t`, so a side that reads `u` gets new IDs one pass later.
+    val ctes = selfJoinCte + ", u AS (SELECT * FROM t) "
+    withAsOfJoinAnalyzer(singlePass) {
+      Seq("t" -> "u", "u" -> "t", "u" -> "u").foreach { case (left, right) =>
+        withClue(s"$left ASOF JOIN $right: ") {
+          checkRows(
+            ctes + s"""SELECT cur.sym, cur.ts, prev.ts
+              |FROM $left cur LEFT ASOF JOIN $right prev
+              |  MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+              |""".stripMargin,
+            Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+        }
+      }
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with a CTE that reads it matches when the keys need a cast")(
+    Seq(false, true)) { singlePass =>
+    // The INT and BIGINT USING keys and the TIMESTAMP and DATE MATCH_CONDITION operands get a cast
+    // one pass after USING is expanded.
+    val ctes =
+      """WITH t AS (SELECT * FROM VALUES ('A', 1, TIMESTAMP '2024-01-01 10:00:00'),
+        |  ('A', 1, TIMESTAMP '2024-01-03 10:00:00'), ('B', 2, TIMESTAMP '2024-01-02 10:00:00')
+        |  AS v(sym, k, ts)),
+        |u AS (SELECT sym, CAST(k AS BIGINT) AS k, ts, CAST(ts AS DATE) AS d FROM t)
+        |""".stripMargin
+    def ts(day: Int): Timestamp = Timestamp.valueOf(s"2024-01-0$day 10:00:00")
+    def date(day: Int): java.sql.Date = java.sql.Date.valueOf(s"2024-01-0$day")
+    withAsOfJoinAnalyzer(singlePass) {
+      Seq(
+        "SELECT cur.k, cur.ts, prev.ts FROM t cur LEFT ASOF JOIN u prev " +
+          "MATCH_CONDITION (cur.ts > prev.ts) USING (k)" ->
+          Seq(Row(1, ts(1), null), Row(1, ts(3), ts(1)), Row(2, ts(2), null)),
+        "SELECT cur.k, cur.ts, prev.ts FROM u cur LEFT ASOF JOIN t prev " +
+          "MATCH_CONDITION (cur.ts > prev.ts) USING (k)" ->
+          Seq(Row(1L, ts(1), null), Row(1L, ts(3), ts(1)), Row(2L, ts(2), null)),
+        "SELECT cur.sym, cur.ts, prev.d FROM t cur LEFT ASOF JOIN u prev " +
+          "MATCH_CONDITION (cur.ts >= prev.d + 1) USING (sym)" ->
+          Seq(Row("A", ts(1), null), Row("A", ts(3), date(1)), Row("B", ts(2), null)),
+        "SELECT cur.sym, cur.d, prev.ts FROM u cur LEFT ASOF JOIN t prev " +
+          "MATCH_CONDITION (cur.d > prev.ts) USING (sym)" ->
+          Seq(Row("A", date(1), null), Row("A", date(3), ts(1)), Row("B", date(2), null))
+      ).foreach { case (query, expected) =>
+        withClue(s"$query: ") {
+          checkRows(ctes + query, expected)
+        }
+      }
+    }
+  }
+
+  gridTest("ASOF JOIN USING chained over three references to one CTE matches an earlier row")(
+    Seq(false, true)) { singlePass =>
+    // Each of the two joins has sides that start with the same column IDs.
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        """WITH t AS (SELECT * FROM VALUES ('A', 10), ('A', 20), ('A', 30), ('B', 15) AS v(sym, ts))
+          |SELECT a.sym, a.ts, b.ts, c.ts
+          |FROM t a LEFT ASOF JOIN t b MATCH_CONDITION (a.ts > b.ts) USING (sym)
+          |  LEFT ASOF JOIN t c MATCH_CONDITION (b.ts > c.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 10, null, null), Row("A", 20, 10, null), Row("A", 30, 20, 10),
+          Row("B", 15, null, null)))
+    }
+  }
+
+  test("ASOF JOIN USING of a CTE with itself matches an earlier row in a LATERAL body") {
+    // The single-pass analyzer does not support LATERAL yet.
+    withAsOfJoinAnalyzer(singlePass = false) {
+      checkRows(
+        selfJoinCte + """SELECT o.x, s.sym, s.ts, s.pts
+          |FROM VALUES (1) AS o(x), LATERAL (
+          |  SELECT cur.sym, cur.ts, prev.ts AS pts
+          |  FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)) s
+          |""".stripMargin,
+        Seq(Row(1, "A", 10, null), Row(1, "A", 20, 10), Row(1, "B", 15, null)))
+      checkRows(
+        selfJoinCte + """SELECT o.x, s.sym, s.ts, s.pts
+          |FROM VALUES (12), (17) AS o(x), LATERAL (
+          |  SELECT cur.sym, cur.ts, prev.ts AS pts
+          |  FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |  WHERE cur.ts > o.x) s
+          |""".stripMargin,
+        Seq(Row(12, "A", 20, 10), Row(12, "B", 15, null), Row(17, "A", 20, 10)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself matches an earlier row in a correlated subquery")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        selfJoinCte + """SELECT o.s, (
+          |  SELECT max(prev.ts)
+          |  FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |  WHERE cur.sym = o.s) AS m
+          |FROM VALUES ('A'), ('B') AS o(s)
+          |""".stripMargin,
+        Seq(Row("A", 10), Row("B", null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself fails on an unknown USING column")(
+    Seq(false, true)) { singlePass =>
+    // The wait must still end in the user error, not in an internal error.
+    val sqlText = selfJoinCte + """SELECT *
+      |FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (nosuch)
+      |""".stripMargin
+    withAsOfJoinAnalyzer(singlePass) {
+      checkError(
+        exception = intercept[AnalysisException](sql(sqlText)),
+        condition = "UNRESOLVED_USING_COLUMN_FOR_JOIN",
+        sqlState = Some("42703"),
+        parameters = Map(
+          "colName" -> "`nosuch`",
+          "side" -> "left",
+          "suggestion" -> "`sym`, `ts`"))
+    }
+  }
+
+  gridTest("ASOF JOIN of a CTE with itself on ON, and of two CTEs on USING, gives the same rows")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      checkRows(
+        selfJoinCte + """SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur LEFT ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts)
+          |  ON cur.sym = prev.sym
+          |""".stripMargin,
+        Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+      checkRows(
+        selfJoinCte + """, u AS (SELECT * FROM VALUES ('A', 10), ('A', 20), ('B', 15) AS v(sym, ts))
+          |SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur LEFT ASOF JOIN u prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin,
+        Seq(Row("A", 10, null), Row("A", 20, 10), Row("B", 15, null)))
+    }
+  }
+
+  gridTest("ASOF JOIN USING of a CTE with itself binds the key and columns of each side")(
+    Seq(false, true)) { singlePass =>
+    withAsOfJoinAnalyzer(singlePass) {
+      val analyzed = sql(
+        selfJoinCte + """SELECT cur.sym, cur.ts, prev.ts
+          |FROM t cur ASOF JOIN t prev MATCH_CONDITION (cur.ts > prev.ts) USING (sym)
+          |""".stripMargin).queryExecution.analyzed
+      val join = analyzed.collectFirst { case j: AsOfJoin => j }.get
+      val Seq(leftSym, leftTs) = join.left.output
+      val Seq(rightSym, rightTs) = join.right.output
+      assert(join.condition.exists(_.semanticEquals(EqualTo(leftSym, rightSym))),
+        s"Expected the condition $leftSym = $rightSym in:\n$analyzed")
+      assert(analyzed.output.map(_.exprId) === Seq(leftSym, leftTs, rightTs).map(_.exprId),
+        s"Expected prev.ts to read the right side in:\n$analyzed")
+    }
+  }
+
+  // Both INSERTs of a multi-insert read one parsed FROM, so one copy gets new column IDs a pass
+  // later. Checks that each target table gets the rows of the plain query.
+  private def checkMultiInsertRows(
+      from: String,
+      select: String,
+      targetSchema: String,
+      expected: Seq[Row]): Unit = {
+    withTable("o1", "o2") {
+      sql(s"CREATE TABLE o1 ($targetSchema) USING parquet")
+      sql(s"CREATE TABLE o2 ($targetSchema) USING parquet")
+      checkRows(s"SELECT $select FROM $from", expected)
+      sql(s"FROM $from INSERT INTO o1 SELECT $select INSERT INTO o2 SELECT $select")
+      checkAnswer(spark.table("o1"), expected)
+      checkAnswer(spark.table("o2"), expected)
+    }
+  }
+
+  private def timestampAt(day: Int, hour: Int): Timestamp =
+    Timestamp.valueOf(s"2024-01-0$day $hour:00:00")
+
+  private def createMultiInsertSource(): Unit = {
+    sql("CREATE TABLE src (k INT, ts TIMESTAMP) USING parquet")
+    sql(
+      """INSERT INTO src VALUES (1, TIMESTAMP '2024-01-01 10:00:00'),
+        |  (1, TIMESTAMP '2024-01-03 10:00:00'), (2, TIMESTAMP '2024-01-02 10:00:00'),
+        |  (NULL, TIMESTAMP '2024-01-03 10:00:00')
+        |""".stripMargin)
+  }
+
+  test("ASOF JOIN USING in a multi-insert writes the query rows when the USING keys need a cast") {
+    // The single-pass analyzer does not support INSERT INTO yet.
+    withAsOfJoinAnalyzer(singlePass = false) {
+      withTable("src", "s_big") {
+        createMultiInsertSource()
+        sql("CREATE TABLE s_big (k BIGINT, ts TIMESTAMP) USING parquet")
+        sql(
+          """INSERT INTO s_big VALUES (1, TIMESTAMP '2024-01-02 09:00:00'),
+            |  (2, TIMESTAMP '2024-01-03 09:00:00')
+            |""".stripMargin)
+        val expected = Seq(Row(1, timestampAt(1, 10), null),
+          Row(1, timestampAt(3, 10), timestampAt(2, 9)), Row(2, timestampAt(2, 10), null),
+          Row(null, timestampAt(3, 10), null))
+        checkMultiInsertRows(
+          from = "src a LEFT ASOF JOIN (SELECT k, ts AS ts2 FROM s_big) b " +
+            "MATCH_CONDITION (a.ts > b.ts2) USING (k)",
+          select = "k, a.ts, b.ts2",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 TIMESTAMP",
+          expected = expected)
+        // An aliased key gets new IDs a pass later, so the kept USING condition must follow it.
+        checkMultiInsertRows(
+          from = "src a LEFT ASOF JOIN (SELECT CAST(k AS BIGINT) AS k, ts AS ts2 FROM s_big) b " +
+            "MATCH_CONDITION (a.ts > b.ts2) USING (k)",
+          select = "k, a.ts, b.ts2",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 TIMESTAMP",
+          expected = expected)
+        checkMultiInsertRows(
+          from = "(SELECT k + 0 AS k, ts FROM src) a LEFT ASOF JOIN s_big b " +
+            "MATCH_CONDITION (a.ts > b.ts) USING (k)",
+          select = "k, a.ts, b.ts",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 TIMESTAMP",
+          expected = expected)
+      }
+    }
+  }
+
+  test("ASOF JOIN USING in a multi-insert writes the query rows when an operand needs a cast") {
+    // The single-pass analyzer does not support INSERT INTO yet.
+    withAsOfJoinAnalyzer(singlePass = false) {
+      withTable("src", "s_date") {
+        createMultiInsertSource()
+        sql("CREATE TABLE s_date (k INT, ts DATE) USING parquet")
+        sql("INSERT INTO s_date VALUES (1, DATE '2024-01-02'), (2, DATE '2024-01-03')")
+        checkMultiInsertRows(
+          from = "src a LEFT ASOF JOIN (SELECT k, ts AS ts2 FROM s_date) b " +
+            "MATCH_CONDITION (a.ts > b.ts2) USING (k)",
+          select = "k, a.ts, b.ts2",
+          targetSchema = "k INT, ts TIMESTAMP, ts2 DATE",
+          expected = Seq(Row(1, timestampAt(1, 10), null),
+            Row(1, timestampAt(3, 10), java.sql.Date.valueOf("2024-01-02")),
+            Row(2, timestampAt(2, 10), null), Row(null, timestampAt(3, 10), null)))
+        // The aliased column is on the left side, so the left side gets new IDs a pass later.
+        checkMultiInsertRows(
+          from = "(SELECT k, CAST(ts AS DATE) AS d FROM src) a LEFT ASOF JOIN src b " +
+            "MATCH_CONDITION (a.d > b.ts) USING (k)",
+          select = "k, a.d, b.ts",
+          targetSchema = "k INT, d DATE, ts TIMESTAMP",
+          expected = Seq(Row(1, java.sql.Date.valueOf("2024-01-01"), null),
+            Row(1, java.sql.Date.valueOf("2024-01-03"), timestampAt(1, 10)),
+            Row(2, java.sql.Date.valueOf("2024-01-02"), null),
+            Row(null, java.sql.Date.valueOf("2024-01-03"), null)))
+      }
+    }
+  }
+
+  gridTest("ASOF JOIN USING fails with a type mismatch when the USING keys cannot be cast")(
+    Seq(false, true)) { singlePass =>
+    // The rule keeps the USING list on a join that cannot resolve. The error must stay the same.
+    Seq("ASOF JOIN", "LEFT ASOF JOIN").foreach { joinType =>
+      val join = s"$joinType VALUES (array(1), TIMESTAMP '2024-01-01 09:00:00') AS r(k, ts) " +
+        "MATCH_CONDITION (l.ts > r.ts) USING (k)"
+      val sqlText = s"SELECT * FROM VALUES (1, TIMESTAMP '2024-01-01 10:00:00') AS l(k, ts) $join"
+      withClue(s"$joinType: ") {
+        withAsOfJoinAnalyzer(singlePass) {
+          checkError(
+            exception = intercept[AnalysisException](sql(sqlText)),
+            condition = "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+            sqlState = Some("42K09"),
+            parameters = Map(
+              "left" -> "\"INT\"",
+              "right" -> "\"ARRAY<INT>\"",
+              "sqlExpr" -> "\"(k = k)\""),
+            queryContext = Array(ExpectedContext(
+              fragment = join,
+              start = sqlText.indexOf(join),
+              stop = sqlText.indexOf(join) + join.length - 1)))
+        }
+      }
+    }
   }
 }
