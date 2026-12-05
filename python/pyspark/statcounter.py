@@ -51,6 +51,9 @@
 #                                     for spotting outliers in new data.
 #   11   __add__(), __radd__()      - combine StatCounters with "a + b" or sum([...]) without
 #                                     changing either input (mergeStats() changes its caller).
+#   12   skewness(), kurtosis()     - the shape of the data (lopsided? heavy tails?), kept
+#                                     exact through merge() and mergeStats() by tracking two
+#                                     more running sums, m3 and m4.
 # ======================================================================================
 
 import copy
@@ -84,6 +87,10 @@ class StatCounter:
         self.n = 0  # Running count of our values
         self.mu = 0.0  # Running mean of our values
         self.m2 = 0.0  # Running variance numerator (sum of (x - mean)^2)
+        # [Honors improvement 12] the same idea one and two powers higher, for skewness()
+        # and kurtosis().
+        self.m3 = 0.0  # Running sum of (x - mean)^3
+        self.m4 = 0.0  # Running sum of (x - mean)^4
         self.maxValue = float("-inf")
         self.minValue = float("inf")
 
@@ -95,6 +102,19 @@ class StatCounter:
         delta = value - self.mu
         self.n += 1
         self.mu += delta / self.n
+
+        # [Honors improvement 12] Update m4 and m3 (Terriberry's one-pass formulas). They
+        # must be updated before m2 and m4 before m3, because each one uses the OLD
+        # value of the lower moments.
+        n = self.n
+        delta_n = delta / n
+        delta_n2 = delta_n * delta_n
+        term1 = delta * delta_n * (n - 1)  # the amount m2 grows by, below
+        self.m4 += (
+            term1 * delta_n2 * (n * n - 3 * n + 3) + 6 * delta_n2 * self.m2 - 4 * delta_n * self.m3
+        )
+        self.m3 += term1 * delta_n * (n - 2) - 3 * delta_n * self.m2
+
         self.m2 += delta * (value - self.mu)
         self.maxValue = self.maximum(self.maxValue, value)
         self.minValue = self.minimum(self.minValue, value)
@@ -112,6 +132,8 @@ class StatCounter:
             if self.n == 0:
                 self.mu = other.mu
                 self.m2 = other.m2
+                self.m3 = other.m3
+                self.m4 = other.m4
                 self.n = other.n
                 self.maxValue = other.maxValue
                 self.minValue = other.minValue
@@ -127,6 +149,24 @@ class StatCounter:
 
                 self.maxValue = self.maximum(self.maxValue, other.maxValue)
                 self.minValue = self.minimum(self.minValue, other.minValue)
+
+                # [Honors improvement 12] Combine m4 and m3 (Pebay's pairwise formulas, the
+                # higher-moment versions of the m2 line below). Like in merge(), m4 goes
+                # first, then m3, then m2, so each uses the OLD values of the lower moments.
+                n_a, n_b = self.n, other.n
+                n_ab = n_a + n_b
+                delta2 = delta * delta
+                self.m4 += (
+                    other.m4
+                    + delta2 * delta2 * n_a * n_b * (n_a * n_a - n_a * n_b + n_b * n_b) / n_ab**3
+                    + 6 * delta2 * (n_a * n_a * other.m2 + n_b * n_b * self.m2) / n_ab**2
+                    + 4 * delta * (n_a * other.m3 - n_b * self.m3) / n_ab
+                )
+                self.m3 += (
+                    other.m3
+                    + delta2 * delta * n_a * n_b * (n_a - n_b) / n_ab**2
+                    + 3 * delta * (n_a * other.m2 - n_b * self.m2) / n_ab
+                )
 
                 self.m2 += other.m2 + (delta * delta * self.n * other.n) / (self.n + other.n)
                 self.n += other.n
@@ -497,6 +537,86 @@ class StatCounter:
         return float((value - self.mu) / stdev)
 
     # ----------------------------------------------------------------------------------
+    # [Honors improvement 12] skewness() and kurtosis()
+    # Before: mean and stdev describe where the data is and how spread out it is, but not
+    #         its SHAPE. Two datasets with the same mean and stdev can look completely
+    #         different. Computing the shape needed a second pass over all of the data,
+    #         and could not be combined across partitions or with saved stats.
+    # After:  StatCounter also keeps m3 and m4 (sums of cubed and fourth-power distances
+    #         from the mean). They are updated in the same single pass as m2 and merged
+    #         exactly by mergeStats(), so rdd.stats().skewness() costs no extra pass, and
+    #         saved stats (toJSON/fromJSON, improvements 6 and 8) keep them too.
+    # How to read them:
+    #   - skewness: 0 means symmetric; > 0 means a long tail of large values (e.g.
+    #     incomes, response times); < 0 means a long tail of small values.
+    #   - kurtosis: "excess" kurtosis, so a normal distribution is 0; > 0 means more
+    #     extreme outliers than a normal distribution, < 0 means fewer.
+    # Design choice: these are the population (biased) versions, g1 and g2, matching
+    #         variance()/stdev() dividing by N and scipy.stats.skew/kurtosis' defaults.
+    # ----------------------------------------------------------------------------------
+    def skewness(self) -> float:
+        """
+        Return the skewness of the values: how lopsided their distribution is.
+
+        This is the population skewness ``g1 = sqrt(n) * m3 / m2 ** 1.5``, where ``m2``
+        and ``m3`` are the sums of squared and cubed distances from the mean. It is 0
+        for symmetric data, positive when there is a long tail of large values, and
+        negative when there is a long tail of small values.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        float
+            the skewness, or NaN if there are no values or they are all equal
+
+        See Also
+        --------
+        StatCounter.kurtosis
+
+        Examples
+        --------
+        >>> StatCounter([1.0, 2.0, 3.0, 4.0]).skewness()
+        0.0
+        >>> StatCounter([1.0, 1.0, 1.0, 5.0]).skewness()
+        1.1547005383792515
+        """
+        # m2 is 0 when every value is equal (and when there are none): there is no
+        # spread, so there is no shape to describe. "not > 0" also catches NaN.
+        if not self.m2 > 0:
+            return float("nan")
+        return float(math.sqrt(self.n) * self.m3 / self.m2**1.5)
+
+    def kurtosis(self) -> float:
+        """
+        Return the excess kurtosis of the values: how heavy the tails are.
+
+        This is the population excess kurtosis ``g2 = n * m4 / m2 ** 2 - 3``, where
+        ``m2`` and ``m4`` are the sums of squared and fourth-power distances from the
+        mean. Subtracting 3 makes a normal distribution score 0; positive values mean
+        more extreme outliers than a normal distribution, negative values mean fewer.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        float
+            the excess kurtosis, or NaN if there are no values or they are all equal
+
+        See Also
+        --------
+        StatCounter.skewness
+
+        Examples
+        --------
+        >>> StatCounter([1.0, 2.0, 3.0, 4.0]).kurtosis()
+        -1.36
+        """
+        if not self.m2 > 0:
+            return float("nan")
+        return float(self.n * self.m4 / (self.m2 * self.m2) - 3)
+
+    # ----------------------------------------------------------------------------------
     # [Honors improvement 3] _summaryRows() and _formatStat()
     # Before: there was no shared description of "all the statistics", so each output
     #         format would have to list them again (and could drift apart).
@@ -600,7 +720,7 @@ class StatCounter:
     #         or single-value data), and those are not valid JSON, so strict parsers
     #         (JavaScript's JSON.parse, many web APIs) reject the output.
     # After:  one call that always produces valid JSON: NaN and +/-inf become null.
-    #         The output also has a "state" section with the five numbers StatCounter
+    #         The output also has a "state" section with the seven numbers StatCounter
     #         keeps internally (see improvement 8), so the JSON can be loaded back.
     # ----------------------------------------------------------------------------------
     def toJSON(self) -> str:
@@ -640,12 +760,14 @@ class StatCounter:
 
         # [Honors improvement 8] Save the internal state as well. The statistics above
         # are rounded results (e.g. stdev is a square root), and you cannot get the
-        # running sums back from them exactly. These five numbers are everything
+        # running sums back from them exactly. These seven numbers are everything
         # StatCounter stores, so fromJSON() can rebuild it with nothing lost.
         result["state"] = {
             "n": self.n,
             "mu": StatCounter._encodeFloat(self.mu),
             "m2": StatCounter._encodeFloat(self.m2),
+            "m3": StatCounter._encodeFloat(self.m3),  # [Honors improvement 12]
+            "m4": StatCounter._encodeFloat(self.m4),  # [Honors improvement 12]
             "minValue": StatCounter._encodeFloat(self.minValue),
             "maxValue": StatCounter._encodeFloat(self.maxValue),
         }
@@ -668,9 +790,9 @@ class StatCounter:
     #         reads those strings directly, so loading is exact and the JSON stays valid.
     # ----------------------------------------------------------------------------------
 
-    # The five numbers StatCounter keeps internally (see __init__), in the order they
+    # The seven numbers StatCounter keeps internally (see __init__), in the order they
     # appear in the "state" section of toJSON().
-    _STATE_FIELDS = ("n", "mu", "m2", "minValue", "maxValue")
+    _STATE_FIELDS = ("n", "mu", "m2", "m3", "m4", "minValue", "maxValue")
 
     @staticmethod
     def _encodeFloat(value: float) -> Union[float, str]:
@@ -742,6 +864,8 @@ class StatCounter:
         stats.n = int(state["n"])
         stats.mu = float(state["mu"])
         stats.m2 = float(state["m2"])
+        stats.m3 = float(state["m3"])
+        stats.m4 = float(state["m4"])
         stats.minValue = float(state["minValue"])
         stats.maxValue = float(state["maxValue"])
         return stats

@@ -194,7 +194,16 @@ class StatCounterTests(ReusedPySparkTestCase):
         # 10 statistics plus the "state" section used by fromJSON() (improvement 8).
         self.assertEqual(len(result), 11)
         self.assertEqual(
-            result["state"], {"n": 4, "mu": 2.5, "m2": 5.0, "minValue": 1.0, "maxValue": 4.0}
+            result["state"],
+            {
+                "n": 4,
+                "mu": 2.5,
+                "m2": 5.0,
+                "m3": 0.0,  # [Honors improvement 12] symmetric data: no skew
+                "m4": 10.25,  # [Honors improvement 12] 2 * (1.5**4 + 0.5**4)
+                "minValue": 1.0,
+                "maxValue": 4.0,
+            },
         )
 
     # [Honors improvement 6] NaN and infinity become null, so the output is strict JSON.
@@ -319,10 +328,82 @@ class StatCounterTests(ReusedPySparkTestCase):
                 other + stats
         self.assertEqual(stats.count(), 2)
 
-    # Helper for the fromJSON() tests: the five internal numbers of a StatCounter.
+    # [Honors improvement 12] Reference skewness and kurtosis, computed the slow, obvious
+    # way (two passes, straight from the definition), to check StatCounter against.
+    @staticmethod
+    def _shape(values):
+        n = len(values)
+        mean = sum(values) / n
+        m2 = sum((x - mean) ** 2 for x in values)
+        m3 = sum((x - mean) ** 3 for x in values)
+        m4 = sum((x - mean) ** 4 for x in values)
+        return math.sqrt(n) * m3 / m2**1.5, n * m4 / (m2 * m2) - 3
+
+    # [Honors improvement 12] merge() one value at a time matches the definition, for
+    # symmetric, right-skewed and left-skewed data.
+    def test_skewness_and_kurtosis(self):
+        datasets = [
+            [1.0, 2.0, 3.0, 4.0],  # symmetric: skewness 0
+            [1.0, 1.0, 1.0, 5.0],  # one large value: positive skew
+            [-5.0, 1.0, 1.0, 1.0],  # one small value: negative skew
+            [2.5, -1.0, 7.0, 3.25, 100.0, 0.5, 4.0, 4.0, -20.0],
+            [1e6 + x for x in [1.0, 2.0, 4.0, 8.0, 16.0]],  # large offset, small spread
+        ]
+        for data in datasets:
+            stats = self.sc.parallelize(data).stats()
+            skewness, kurtosis = self._shape(data)
+            self.assertAlmostEqual(stats.skewness(), skewness, places=6, msg=data)
+            self.assertAlmostEqual(stats.kurtosis(), kurtosis, places=6, msg=data)
+
+        self.assertAlmostEqual(StatCounter([1.0, 2.0, 3.0, 4.0]).skewness(), 0.0)
+        self.assertAlmostEqual(StatCounter([1.0, 2.0, 3.0, 4.0]).kurtosis(), -1.36)
+        self.assertGreater(StatCounter([1.0, 1.0, 1.0, 5.0]).skewness(), 0)
+        self.assertLess(StatCounter([-5.0, 1.0, 1.0, 1.0]).skewness(), 0)
+
+    # [Honors improvement 12] No spread means no shape: NaN, never a division error.
+    def test_skewness_and_kurtosis_undefined(self):
+        for data in [[], [3.0], [3.0, 3.0, 3.0]]:
+            stats = StatCounter(data)
+            self.assertTrue(math.isnan(stats.skewness()), data)
+            self.assertTrue(math.isnan(stats.kurtosis()), data)
+
+    # [Honors improvement 12] mergeStats() combines m3 and m4 exactly, however the data
+    # is split. The splits include the uneven cases (one side over 10x the other), which
+    # take different branches when mergeStats() updates the mean.
+    def test_skewness_and_kurtosis_merge_stats(self):
+        data = [2.5, -1.0, 7.0, 3.25, 100.0, 0.5, 4.0, 4.0, -20.0, 13.0, 6.0, 1.5]
+        data = data * 2  # 24 values, so a split of 1 vs 23 is uneven
+        skewness, kurtosis = self._shape(data)
+        for split in [0, 1, 2, 5, 12, 19, 22, 23, 24]:
+            left = StatCounter(data[:split])
+            right = StatCounter(data[split:])
+            merged = left.mergeStats(right)
+            self.assertAlmostEqual(merged.skewness(), skewness, places=6, msg=split)
+            self.assertAlmostEqual(merged.kurtosis(), kurtosis, places=6, msg=split)
+
+        # Many small pieces, as with an RDD of many partitions.
+        pieces = [StatCounter(data[i : i + 3]) for i in range(0, len(data), 3)]
+        total = sum(pieces)
+        self.assertAlmostEqual(total.skewness(), skewness, places=6)
+        self.assertAlmostEqual(total.kurtosis(), kurtosis, places=6)
+
+        # Merging with itself counts every value twice, which does not change the shape.
+        once = StatCounter(data)
+        once.mergeStats(once)
+        self.assertAlmostEqual(once.skewness(), skewness, places=6)
+        self.assertAlmostEqual(once.kurtosis(), kurtosis, places=6)
+
+    # [Honors improvement 12] fromJSON() rejects saved state without m3 and m4, since
+    # skewness() and kurtosis() could not be computed from it.
+    def test_from_json_requires_higher_moments(self):
+        state = '{"state": {"n": 4, "mu": 2.5, "m2": 5.0, "minValue": 1.0, "maxValue": 4.0}}'
+        with self.assertRaisesRegex(ValueError, "missing m3, m4"):
+            StatCounter.fromJSON(state)
+
+    # Helper for the fromJSON() tests: the seven internal numbers of a StatCounter.
     @staticmethod
     def _state(stats):
-        return (stats.n, stats.mu, stats.m2, stats.minValue, stats.maxValue)
+        return (stats.n, stats.mu, stats.m2, stats.m3, stats.m4, stats.minValue, stats.maxValue)
 
     # [Honors improvement 8] toJSON() -> fromJSON() gives back exactly the same
     # StatCounter: every internal number and every statistic match, with nothing rounded.
@@ -352,6 +433,9 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertAlmostEqual(combined.sampleStdev(), everything.sampleStdev())
         self.assertEqual(combined.min(), everything.min())
         self.assertEqual(combined.max(), everything.max())
+        # [Honors improvement 12] The shape statistics survive saving and merging too.
+        self.assertAlmostEqual(combined.skewness(), everything.skewness())
+        self.assertAlmostEqual(combined.kurtosis(), everything.kurtosis())
 
     # [Honors improvement 8] An empty StatCounter (min = +inf, max = -inf) survives the
     # round trip, keeps strict JSON, and still works when values are added afterwards.
