@@ -1232,6 +1232,29 @@ class PlanParserSuite extends AnalysisTest {
     }
   }
 
+  test("asof join - row value match condition stays a struct comparison") {
+    withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
+      // Only the match condition orders row values as structs, also in redundant parentheses.
+      // A row value comparison in the ON clause is compared field by field.
+      Seq(
+        "select * from t asof join u match_condition ((t.a, t.b) >= (u.a, u.b)) " +
+          "on (t.c, t.d) = (u.c, u.d)",
+        "select * from t asof join u match_condition ((((t.a, t.b) >= (u.a, u.b)))) " +
+          "on (t.c, t.d) = (u.c, u.d)").foreach { sql =>
+        assertEqual(
+          sql,
+          AsOfJoin.fromMatchCondition(
+            table("t"),
+            table("u"),
+            CreateStruct(Seq($"t.a", $"t.b")),
+            GreaterThanOrEqualOp,
+            CreateStruct(Seq($"u.a", $"u.b")),
+            Some($"t.c" === $"u.c" && $"t.d" === $"u.d"),
+            Inner).select(star()))
+      }
+    }
+  }
+
   test("asof join - using with a single join column") {
     withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
       assertEqual(
