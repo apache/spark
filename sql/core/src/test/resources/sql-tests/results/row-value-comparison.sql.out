@@ -258,6 +258,14 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT))
+-- !query schema
+struct<(((rand(0) * 0), 1) < (0, CAST(NULL AS INT))):boolean>
+-- !query output
+false
+
+
+-- !query
 SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
 -- !query schema
 struct<id:int,(named_struct(id, id, w, w, b, b, col2, 0) IS NOT NULL):boolean>

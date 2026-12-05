@@ -3901,8 +3901,8 @@ class AstBuilder extends DataTypeAstBuilder
 
   /**
    * Compares row values field by field (ISO/IEC 9075-2 8.2), so that a NULL field makes the
-   * result unknown unless an earlier field decides it: `(a, b) = (x, y)` is `a = x AND b = y`,
-   * and `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueOrdering]]).
+   * result unknown unless another field decides it: `(a, b) = (x, y)` is `a = x AND b = y`, and
+   * `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueOrdering]]).
    *
    * TODO: the inner fields of nested row values, row value IN lists (SPARK-24395),
    * BETWEEN and `CASE (a, b) WHEN` still compare row values as structs.

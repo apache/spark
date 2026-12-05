@@ -1,6 +1,6 @@
 -- Comparisons and IS [NOT] NULL over row value constructors such as (a, b) follow ISO/IEC 9075-2
--- 8.2 and 8.8: rows compare field by field, so a NULL field makes the result NULL unless an
--- earlier field decides it.
+-- 8.2 and 8.8: rows compare field by field, so a NULL field makes the result NULL unless another
+-- field decides it.
 
 CREATE TABLE row_values (id INT, w INT, b INT) USING parquet;
 INSERT INTO row_values VALUES (1, 1, NULL), (2, 1, 2), (3, NULL, 1), (4, 2, 0);
@@ -48,6 +48,7 @@ SELECT ((1, NULL), 2) = ((1, NULL), 2), ((1, NULL), NULL) = ((1, NULL), 2);
 SELECT id FROM row_values WHERE (w, b) IN ((1, 2), (1, CAST(NULL AS INT))) ORDER BY id;
 SELECT id FROM row_values WHERE (w, b) NOT IN ((1, 2)) ORDER BY id;
 SELECT (1, 2) = (1, 2, 3);
+SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT));
 SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id;
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id;
 

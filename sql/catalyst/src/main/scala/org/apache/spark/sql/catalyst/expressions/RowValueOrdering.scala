@@ -19,7 +19,6 @@ package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.internal.SQLConf
 
 /**
  * An ordering comparison (`<`, `<=`, `>` or `>=`) between two row value constructors of the same
@@ -30,9 +29,8 @@ import org.apache.spark.sql.internal.SQLConf
  * It is built as `IF(a = x, b < y, a < x)`, which gives the same result, NULL included. Only the
  * predicate of IF is always evaluated, so subexpression elimination does not evaluate a field
  * early that an enclosing AND or OR operand guards, such as `10 / x` in
- * `x = 0 OR (10 / x, b) < (5, 1)`. Every field but the last is read twice. The parser builds this
- * expression through the internal function registry, so it is created over resolved fields and
- * can bind each nondeterministic one of them once with [[With]], so that both reads see one value.
+ * `x = 0 OR (10 / x, b) < (5, 1)`. The parser builds this expression through the internal
+ * function registry, so that it is created over resolved fields.
  */
 case class RowValueOrdering private (
     symbol: String,
@@ -78,20 +76,21 @@ object RowValueOrdering {
       case other => throw SparkException.internalError(s"Unknown row value ordering: $other")
     }
     val pairs = left.zip(right)
-    def lexicographic(leading: Seq[(Expression, Expression)]): Expression = {
-      leading.foldRight(last(pairs.last._1, pairs.last._2)) { case ((l, r), rest) =>
-        If(EqualTo(l, r), rest, strict(l, r))
-      }
+    val leadingNondeterministic = pairs.init.exists { case (l, r) =>
+      !l.deterministic || !r.deterministic
     }
-    val leading = pairs.init.flatMap { case (l, r) => Seq(l, r) }
-    val bound = leading.indices.filterNot(leading(_).deterministic)
-    val replacement = if (bound.isEmpty || SQLConf.get.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
-      lexicographic(pairs.init)
+    val replacement = if (leadingNondeterministic) {
+      // TODO: the IF form reads every field but the last twice, and two reads of a
+      // nondeterministic field can disagree. A `With` would read it once, but
+      // `RewriteWithExpression` computes it in a project below the operator: out of any lambda
+      // or short-circuiting parent. Such rows are still compared as structs until a comparison
+      // that reads each field once exists.
+      last(CreateStruct(left), CreateStruct(right))
     } else {
-      With(bound.map(leading): _*) { refs =>
-        val refAt = bound.zip(refs).toMap
-        val fields = leading.indices.map(i => refAt.getOrElse(i, leading(i)))
-        lexicographic(fields.grouped(2).map { case Seq(l, r) => (l, r) }.toSeq)
+      // TODO: a leading field is evaluated again when its pair is not equal; a comparison that
+      // reads each field once would remove that cost.
+      pairs.init.foldRight(last(pairs.last._1, pairs.last._2)) { case ((l, r), rest) =>
+        If(EqualTo(l, r), rest, strict(l, r))
       }
     }
     new RowValueOrdering(symbol, left, right, replacement)

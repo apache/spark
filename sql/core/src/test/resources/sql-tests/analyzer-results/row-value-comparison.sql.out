@@ -272,6 +272,12 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT))
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
 SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true

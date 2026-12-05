@@ -8837,8 +8837,9 @@ object SQLConf {
         "between row value constructors of the same degree compare field by field and are " +
         "NULL when a NULL field decides them, (a, b) IS NULL is true when every field is NULL " +
         "and (a, b) IS NOT NULL is true when no field is NULL, as in the SQL standard. Row " +
-        "values with a star field, the inner fields of nested row values, <=>, IN, BETWEEN " +
-        "and ASOF JOIN match conditions compare structs either way.")
+        "values with a star field, <, <=, > and >= with a nondeterministic field before the " +
+        "last, the inner fields of nested row values, <=>, IN, BETWEEN and ASOF JOIN match " +
+        "conditions compare structs either way.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

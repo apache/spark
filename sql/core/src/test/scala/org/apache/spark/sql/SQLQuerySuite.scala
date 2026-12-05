@@ -5485,19 +5485,34 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
-  test("SPARK-62678: a row value ordering comparison evaluates each field once") {
-    def randCount(query: String): Int = sql(query).queryExecution.optimizedPlan
-      .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length
-    val query = "SELECT id FROM range(10) WHERE (rand(), id) < (0.5D, 3L)"
-    assert(randCount(query) == 1)
-    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "true") {
-      assert(randCount(query) == 2)
-    }
-    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
-      assert(randCount(query) == 1)
+  test("SPARK-62678: row value ordering comparisons keep fields lazy and read each once") {
+    // A field stays under the AND or OR operand that guards it.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("row_value_t") {
+        sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
+        Seq("10 / x", "10 / x + rand()").foreach { field =>
+          checkAnswer(
+            sql(s"SELECT x = 0 OR ($field, 1) < (100, 2) FROM row_value_t"),
+            Seq(Row(true), Row(true)))
+          checkAnswer(
+            sql(s"SELECT x FROM row_value_t WHERE x <> 0 AND ($field, 1) >= (10, 1)"),
+            Seq(Row(1)))
+        }
+      }
     }
 
-    // Leading fields that are aggregates, window functions or subqueries are bound once too.
+    // A nondeterministic leading field is read once, also in a lambda, so the comparison holds
+    // for every element: (v, 0) < (true, 1) is true for any boolean v.
+    assert(sql("SELECT (rand(), id) < (0.5D, 3L) FROM range(1)").queryExecution.optimizedPlan
+      .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length == 1)
+    checkAnswer(
+      sql("SELECT size(filter(sequence(1, 1000), x -> (rand() + x * 0 > 0.5, 0) < (true, 1)))"),
+      Row(1000))
+    checkAnswer(
+      sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
+      Row(1000))
+
+    // Aggregates, window functions and scalar subqueries as leading fields.
     checkAnswer(
       sql("SELECT (max(id), 1) < (2, 1), (rank() OVER (ORDER BY max(id)), 0) >= (1, 0) " +
         "FROM range(3) GROUP BY id % 2"),
@@ -5505,20 +5520,6 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(
       sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
       Seq(Row(0), Row(1), Row(2)))
-
-    // A field stays under the AND or OR operand that guards it.
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      withTable("row_value_t") {
-        sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
-        checkAnswer(
-          sql("SELECT x = 0 OR (10 / x, 1) < (5, 2) FROM row_value_t"),
-          Seq(Row(true), Row(false)))
-        checkAnswer(
-          sql("SELECT x FROM row_value_t WHERE x <> 0 AND (10 / x, 1) >= (10, 1)"),
-          Seq(Row(1)))
-      }
-    }
-
   }
 }
 
