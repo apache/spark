@@ -1,0 +1,790 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql
+
+import org.apache.spark.SparkArithmeticException
+import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
+import org.apache.spark.sql.catalyst.expressions.aggregate.MergeBuffer
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, PartialAggregate}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.joins.BaseJoinExec
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+
+class PushPartialAggregationThroughJoinSuite extends QueryTest
+  with SharedSparkSession
+  with AdaptiveSparkPlanHelper {
+  import testImplicits._
+
+  private def countPartialAggregates(plan: LogicalPlan): Int =
+    plan.collect { case p: PartialAggregate => p }.size
+
+  private def countMergeAggregates(plan: LogicalPlan): Int =
+    plan.collect {
+      case a: Aggregate if a.aggregateExpressions.exists(_.exists(_.isInstanceOf[MergeBuffer])) => a
+    }.size
+
+  private def withPushConf[T](
+      ratio: Double = 1.0,
+      ansi: Boolean = true,
+      broadcastThreshold: Long = -1L,
+      extra: Seq[(String, String)] = Nil)(f: => T): T = {
+    withSQLConf(
+      (Seq(
+        SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.PLAN_CHANGE_VALIDATION_NULLABILITY.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> s"$broadcastThreshold",
+        SQLConf.PARTIAL_AGGREGATION_OPTIMIZATION_BENEFIT_RATIO.key -> s"$ratio",
+        SQLConf.ANSI_ENABLED.key -> s"$ansi") ++ extra): _*)(f)
+  }
+
+  private def runBaseline(
+      query: String,
+      ansi: Boolean = true,
+      extra: Seq[(String, String)] = Nil): Array[Row] =
+    withPushConf(ratio = -1.0, ansi = ansi, extra = extra) { sql(query).collect() }
+
+  override protected def beforeAll(): Unit = {
+    super.beforeAll()
+
+    // Multi-partition Parquet tables with M:N duplicate join keys in `item` so PartialAggregate
+    // runs across tasks and MergeBuffer merges partial buffers with/without multiplicity.
+    sql("CREATE TABLE store_sales(ss_item_sk INT, ss_sales_price DECIMAL(38,4), " +
+      "ss_net_paid DECIMAL(7,2), ss_quantity INT) USING parquet")
+    sql("CREATE TABLE item(i_item_sk INT, i_brand_id INT) USING parquet")
+    sql(
+      """
+        |INSERT INTO store_sales VALUES
+        |  (1, 9999999999999999999999999999999999.6012, 10.50, 2),
+        |  (1, 9999999999999999999999999999999999.9234, 20.25, 3),
+        |  (1, 9999999999999999999999999999999999.2856, 30.00, 1),
+        |  (2, 6874.6012, 12.10, 4), (2, 2828.9223, 15.20, 5),
+        |  (2, 6067.6034, 18.30, 6), (2, 6067.6034, 18.30, 6), (2, null, null, null),
+        |  (3, 999999999999999999999999999999999.2812, 100.00, 7),
+        |  (3, 999999999999999999999999999999999.2823, 200.00, 8)
+      """.stripMargin)
+    sql(
+      """
+        |INSERT INTO item VALUES
+        |  (1, 7003002), (1, 7003002),
+        |  (2, 10002003), (2, 10002003), (2, 10002003),
+        |  (3, 10002004), (3, 10002004), (3, 10002004), (3, 10002004)
+      """.stripMargin)
+    sql("ANALYZE TABLE store_sales COMPUTE STATISTICS FOR ALL COLUMNS")
+    sql("ANALYZE TABLE item COMPUTE STATISTICS FOR ALL COLUMNS")
+  }
+
+  override protected def afterAll(): Unit = {
+    try {
+      sql("DROP TABLE IF EXISTS store_sales")
+      sql("DROP TABLE IF EXISTS item")
+    } finally {
+      super.afterAll()
+    }
+  }
+
+  test("SUM(DECIMAL(38, 4)) overflow and exact results in both ANSI and non-ANSI") {
+    val q =
+      """
+        |SELECT item.i_brand_id, SUM(ss_sales_price)
+        |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
+        |GROUP BY item.i_brand_id
+      """.stripMargin
+    for (broadcastThreshold <- Seq(-1L, 1000000000L);
+         ratio <- Seq(-1.0, 0.5, 1.0);
+         ansi <- Seq(true, false)) {
+      withPushConf(ratio = ratio, ansi = ansi, broadcastThreshold = broadcastThreshold) {
+        val df = sql(q)
+        val expectedPartial = if (ratio <= 0) 0 else if (ratio == 0.5) 1 else 2
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === expectedPartial)
+        assert(countMergeAggregates(df.queryExecution.optimizedPlan) === (if (ratio > 0) 1 else 0))
+
+        if (ansi) {
+          val error = intercept[SparkArithmeticException] { df.collect() }
+          assert(error.getCondition === "ARITHMETIC_OVERFLOW")
+        } else {
+          checkAnswer(df, Seq(
+            Row(10002004, BigDecimal("7999999999999999999999999999999994.2540")),
+            Row(10002003, BigDecimal("65516.1909")),
+            Row(7003002, null)))
+        }
+      }
+    }
+  }
+
+  test("SUM/AVG DECIMAL(7, 2) via DecimalAggregates and global aggregates (non-empty and empty)") {
+    val groupedQ =
+      """
+        |SELECT item.i_brand_id, SUM(ss_net_paid), AVG(ss_net_paid),
+        |       SUM(ss_quantity), AVG(ss_quantity), COUNT(ss_quantity), COUNT(*),
+        |       MIN(ss_net_paid), MAX(ss_net_paid)
+        |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
+        |GROUP BY item.i_brand_id
+      """.stripMargin
+    val globalQ =
+      """
+        |SELECT COUNT(*), COUNT(ss_quantity), SUM(ss_quantity), AVG(ss_quantity),
+        |       SUM(ss_net_paid), SUM(2.5BD), MIN(ss_quantity), MAX(ss_quantity)
+        |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
+      """.stripMargin
+
+    Seq(true, false).foreach { ansi =>
+      val groupedBase = runBaseline(groupedQ, ansi = ansi)
+      val globalBase = runBaseline(globalQ, ansi = ansi)
+      withPushConf(ansi = ansi) {
+        val df = sql(groupedQ)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+        assert(countMergeAggregates(df.queryExecution.optimizedPlan) === 1)
+        // COUNT output attributes preserve nullable = false.
+        assert(!df.queryExecution.optimizedPlan.schema(5).nullable)
+        assert(!df.queryExecution.optimizedPlan.schema(6).nullable)
+        checkAnswer(df, groupedBase)
+
+        val dfGlobal = sql(globalQ)
+        assert(countPartialAggregates(dfGlobal.queryExecution.optimizedPlan) === 2)
+        assert(countMergeAggregates(dfGlobal.queryExecution.optimizedPlan) === 1)
+        checkAnswer(dfGlobal, globalBase)
+
+        // Empty global aggregate: COUNT must be 0, SUM/AVG/MIN/MAX must be NULL.
+        val dfEmpty = sql(
+          """
+            |SELECT COUNT(*), COUNT(ss_quantity), SUM(ss_quantity), AVG(ss_quantity),
+            |       SUM(ss_net_paid), MIN(ss_quantity), MAX(ss_quantity)
+            |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
+            |WHERE store_sales.ss_item_sk < 0
+          """.stripMargin)
+        checkAnswer(dfEmpty, Row(0L, 0L, null, null, null, null, null) :: Nil)
+      }
+    }
+  }
+
+  test("ANSI/non-ANSI overflow, scale > 6, AVG/TRY_SUM, and NO_CODEGEN parity") {
+    withTempView("t_ovf", "t_dim", "t_dim_match") {
+      // k = 999 overflows BIGINT and DECIMAL(38, 4); k = 1 stays safe and tests DECIMAL(10, 8).
+      sql(
+        s"""
+           |SELECT 999 AS k, 1 AS g, ${Long.MaxValue}L AS v,
+           |       CAST(9999999999999999999999999999999999.0000 AS DECIMAL(38, 4)) AS d38,
+           |       CAST(0.00000001 AS DECIMAL(10, 8)) AS d10
+           |UNION ALL SELECT 999, 1, 1L,
+           |       CAST(9999999999999999999999999999999999.0000 AS DECIMAL(38, 4)),
+           |       CAST(0.00000002 AS DECIMAL(10, 8))
+           |UNION ALL SELECT 1, 1, 10L, CAST(12.3400 AS DECIMAL(38, 4)),
+           |       CAST(0.00000001 AS DECIMAL(10, 8))
+           |UNION ALL SELECT 1, 1, 20L, CAST(56.7800 AS DECIMAL(38, 4)),
+           |       CAST(0.00000002 AS DECIMAL(10, 8))
+         """.stripMargin).repartition(2).createOrReplaceTempView("t_ovf")
+      Seq(1, 1, 1).toDF("k").repartition(2).createOrReplaceTempView("t_dim")
+      Seq(1, 999).toDF("k").repartition(2).createOrReplaceTempView("t_dim_match")
+
+      val safeQ =
+        """
+          |SELECT g, SUM(v), SUM(d38), AVG(v), AVG(d38), SUM(d10), AVG(d10)
+          |FROM t_ovf JOIN t_dim ON t_ovf.k = t_dim.k
+          |GROUP BY g
+        """.stripMargin
+      val expectedSafe = Row(1, 90L, BigDecimal("207.3600"), 15.0,
+        BigDecimal("34.56000000"), BigDecimal("0.00000009"), BigDecimal("0.000000015000"))
+
+      // 1. Unmatched overflowing key (k = 999) never throws in codegen or NO_CODEGEN, and
+      //    scale > 6 (DECIMAL(10, 8)) is never truncated in ANSI or non-ANSI.
+      Seq(true, false).foreach { ansi =>
+        withPushConf(ansi = ansi) {
+          val df = sql(safeQ)
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+          checkAnswer(df, expectedSafe :: Nil)
+        }
+      }
+      val noCodegen = Seq(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")
+      withPushConf(extra = noCodegen) {
+        val df = sql(safeQ)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+        checkAnswer(df, expectedSafe :: Nil)
+      }
+
+      // 2. Matched overflowing key (k = 999) throws identical ANSI ARITHMETIC_OVERFLOW as
+      //    baseline (verified under both codegen and NO_CODEGEN).
+      val ovfLongQ = "SELECT g, SUM(v) FROM t_ovf JOIN t_dim_match ON t_ovf.k = t_dim_match.k " +
+        "GROUP BY g"
+      val ovfDecQ = "SELECT g, SUM(d38) FROM t_ovf JOIN t_dim_match ON t_ovf.k = t_dim_match.k " +
+        "GROUP BY g"
+      Seq(Nil, noCodegen).foreach { extraConf =>
+        val eBase = withPushConf(ratio = -1.0, extra = extraConf) {
+          intercept[SparkArithmeticException] { sql(ovfLongQ).collect() }
+        }
+        withPushConf(extra = extraConf) {
+          val dfLong = sql(ovfLongQ)
+          assert(countPartialAggregates(dfLong.queryExecution.optimizedPlan) === 2)
+          val eLong = intercept[SparkArithmeticException] { dfLong.collect() }
+          assert(eLong.getCondition === "ARITHMETIC_OVERFLOW")
+          assert(eLong.getCondition === eBase.getCondition)
+          assert(eLong.getSqlState === eBase.getSqlState)
+          assert(eLong.getMessageParameters === eBase.getMessageParameters)
+
+          val dfDec = sql(ovfDecQ)
+          assert(countPartialAggregates(dfDec.queryExecution.optimizedPlan) === 2)
+          assert(intercept[SparkArithmeticException](dfDec.collect()).getCondition ===
+            "ARITHMETIC_OVERFLOW")
+        }
+      }
+
+      // 3. TRY_SUM(bigint) returns NULL and AVG(bigint) stays exact across ANSI and non-ANSI.
+      val expectedAvg = (Long.MaxValue.toDouble + 1.0 + 10.0 + 20.0) / 4.0
+      Seq(true, false).foreach { ansi =>
+        withPushConf(ansi = ansi) {
+          val df = sql("SELECT g, TRY_SUM(v), AVG(v) FROM t_ovf JOIN t_dim_match " +
+            "ON t_ovf.k = t_dim_match.k GROUP BY g")
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+          checkAnswer(df, Row(1, null, expectedAvg) :: Nil)
+        }
+      }
+    }
+  }
+
+  test("Empty cross/semi/anti joins and non-binary collation / float -0.0 partial dedup") {
+    withTempView("t_l", "t_r", "t_col1", "t_col2") {
+      Seq(1, 2, 3).toDF("a").repartition(2).createOrReplaceTempView("t_l")
+      Seq(10, 20).toDF("x").repartition(2).createOrReplaceTempView("t_r")
+      sql("SELECT 1 AS k, 'a' COLLATE UTF8_LCASE AS s, -0.0D AS d " +
+        "UNION ALL SELECT 1, 'A' COLLATE UTF8_LCASE, 0.0D")
+        .repartition(2).createOrReplaceTempView("t_col1")
+      Seq(1).toDF("k").repartition(2).createOrReplaceTempView("t_col2")
+
+      withPushConf() {
+        // Runtime-empty pruned right side must NOT fabricate rows via 0-key PartialAggregate.
+        checkAnswer(sql("SELECT DISTINCT t_l.a FROM t_l CROSS JOIN " +
+          "(SELECT * FROM t_r WHERE x = 999)"), Nil)
+        checkAnswer(sql("SELECT t_l.a FROM t_l LEFT SEMI JOIN " +
+          "(SELECT * FROM t_r WHERE x = 999) ON true"), Nil)
+        checkAnswer(sql("SELECT t_l.a FROM t_l LEFT ANTI JOIN " +
+          "(SELECT * FROM t_r WHERE x = 999) ON true"), Row(1) :: Row(2) :: Row(3) :: Nil)
+
+        // Non-binary collation and float -0.0 must not be wrapped by partial dedup.
+        val collationDf = sql("SELECT COUNT(DISTINCT ascii(t_col1.s)) FROM t_col1 JOIN t_col2 " +
+          "ON t_col1.k = t_col2.k")
+        assert(collationDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
+          .exists(j => !j.left.isInstanceOf[PartialAggregate]))
+        checkAnswer(collationDf, Row(2L) :: Nil)
+
+        val floatDf = sql("SELECT DISTINCT CAST(t_col1.d AS STRING) FROM t_col1 JOIN t_col2 " +
+          "ON t_col1.k = t_col2.k")
+        assert(floatDf.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
+          .exists(j => !j.left.isInstanceOf[PartialAggregate]))
+        checkAnswer(floatDf, Row("-0.0") :: Row("0.0") :: Nil)
+      }
+    }
+  }
+
+  test("Works with AQE, CombineAdjacentAggregation, MergeSubplans, and Runtime Bloom Filter") {
+    val groupByKeyQ =
+      """
+        |SELECT store_sales.ss_item_sk, SUM(ss_net_paid), COUNT(*)
+        |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
+        |GROUP BY store_sales.ss_item_sk
+      """.stripMargin
+    val scalarQ =
+      """
+        |SELECT
+        |  (SELECT SUM(ss_net_paid) FROM store_sales JOIN item
+        |     ON store_sales.ss_item_sk = item.i_item_sk),
+        |  (SELECT AVG(ss_quantity) FROM store_sales JOIN item
+        |     ON store_sales.ss_item_sk = item.i_item_sk)
+      """.stripMargin
+
+    val groupByKeyBase = runBaseline(groupByKeyQ,
+      extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true"))
+    val scalarBase = runBaseline(scalarQ,
+      extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true"))
+    withPushConf(extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")) {
+      val dfGroupByKey = sql(groupByKeyQ)
+      assert(countPartialAggregates(dfGroupByKey.queryExecution.optimizedPlan) === 2)
+      checkAnswer(dfGroupByKey, groupByKeyBase)
+      checkAnswer(sql(scalarQ), scalarBase)
+    }
+
+    // Runtime Bloom Filter sits below PartialAggregate so rows are filtered before hashing.
+    withPushConf(extra = Seq(
+      SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+      SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1")) {
+      val dfBf = sql(
+        """
+          |SELECT item.i_brand_id, SUM(ss_net_paid)
+          |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
+          |WHERE item.i_brand_id = 10002003
+          |GROUP BY item.i_brand_id
+        """.stripMargin)
+      val pas = dfBf.queryExecution.optimizedPlan.collect { case pa: PartialAggregate => pa }
+      assert(pas.nonEmpty && pas.exists(_.child.exists(
+        _.expressions.exists(_.exists(_.isInstanceOf[BloomFilterMightContain])))))
+      assert(collect(dfBf.queryExecution.executedPlan) {
+        case s: SortAggregateExec => s
+      }.isEmpty)
+      assert(collect(dfBf.queryExecution.executedPlan) {
+        case h: HashAggregateExec if h.requiredChildDistributionExpressions.isEmpty => h
+      }.nonEmpty)
+      checkAnswer(dfBf, Row(10002003, BigDecimal("191.70")) :: Nil)
+    }
+  }
+
+  test("Edge cases: float -0.0/0.0/NaN, collated keys, null-safe join, First/Last, dup group") {
+    withTempView("fp_fact", "fp_dim", "col_fact", "col_dim", "ns_fact", "ns_dim") {
+      Seq((-0.0d, -0.0d, 10L), (0.0d, 0.0d, 20L), (Double.NaN, 1.0d, 30L), (1.0d, -0.0d, 40L))
+        .toDF("k", "g", "v").repartition(3).createOrReplaceTempView("fp_fact")
+      Seq((0.0d, "z"), (Double.NaN, "n"), (1.0d, "o"))
+        .toDF("k", "label").repartition(2).createOrReplaceTempView("fp_dim")
+      sql("SELECT 'a' COLLATE UTF8_LCASE AS k, 10L AS v " +
+        "UNION ALL SELECT 'A' COLLATE UTF8_LCASE AS k, 20L AS v " +
+        "UNION ALL SELECT 'b' COLLATE UTF8_LCASE AS k, 5L AS v")
+        .repartition(2).createOrReplaceTempView("col_fact")
+      sql("SELECT 'A' COLLATE UTF8_LCASE AS k, 1 AS d " +
+        "UNION ALL SELECT 'B' COLLATE UTF8_LCASE AS k, 2 AS d")
+        .repartition(2).createOrReplaceTempView("col_dim")
+      Seq((None: Option[Int], None: Option[Int]), (None, Some(5)), (Some(1), Some(7)),
+        (Some(1), Some(7))).toDF("k", "v").repartition(2).createOrReplaceTempView("ns_fact")
+      Seq((None: Option[Int], "null_key"), (Some(1), "one"))
+        .toDF("k", "label").repartition(2).createOrReplaceTempView("ns_dim")
+
+      val fpQ =
+        """
+          |SELECT fp_fact.g, CAST(fp_fact.g AS STRING), fp_dim.label, SUM(fp_fact.v)
+          |FROM fp_fact JOIN fp_dim ON fp_fact.k = fp_dim.k
+          |GROUP BY fp_fact.g, fp_fact.g, fp_dim.label
+        """.stripMargin
+      val fpBase = runBaseline(fpQ)
+      withPushConf() {
+        val dfFp = sql(fpQ)
+        assert(countPartialAggregates(dfFp.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfFp, fpBase)
+
+        val dfCol = sql("SELECT col_dim.d, SUM(col_fact.v), COUNT(*) FROM col_fact JOIN col_dim " +
+          "ON col_fact.k = col_dim.k GROUP BY col_dim.d")
+        assert(countPartialAggregates(dfCol.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfCol, Seq(Row(1, 30L, 2L), Row(2, 5L, 1L)))
+
+        val dfNs = sql(
+          """
+            |SELECT ns_dim.label,
+            |       FIRST(ns_fact.v, true), LAST(ns_fact.v, true),
+            |       FIRST(ns_fact.v, false), LAST(ns_fact.v, false), COUNT(*)
+            |FROM ns_fact JOIN ns_dim ON ns_fact.k <=> ns_dim.k
+            |GROUP BY ns_dim.label
+          """.stripMargin)
+        assert(countPartialAggregates(dfNs.queryExecution.optimizedPlan) === 2)
+        val rows = dfNs.collect().map(r => r.getString(0) -> r).toMap
+        assert(rows("null_key").getInt(1) === 5 && rows("null_key").getInt(2) === 5)
+        assert(rows("null_key").isNullAt(3) || rows("null_key").getInt(3) === 5)
+        assert(rows("null_key").isNullAt(4) || rows("null_key").getInt(4) === 5)
+        assert(rows("null_key").getLong(5) === 2L)
+        assert(rows("one") === Row("one", 7, 7, 7, 7, 2L))
+      }
+    }
+  }
+
+  test("Opposite non-agg side pushdown (Q24a/b pattern) with multiplicity scaling and overflow") {
+    withTable("q24_fact", "q24_addr") {
+      sql("CREATE TABLE q24_fact(id INT, zip STRING, country STRING, net_paid DECIMAL(7, 2), " +
+        "big_dec DECIMAL(38, 4), fine_dec DECIMAL(10, 8), qty BIGINT) USING parquet")
+      sql("CREATE TABLE q24_addr(ca_zip STRING, ca_country STRING, ca_state STRING) USING parquet")
+      sql(
+        """
+          |INSERT INTO q24_fact VALUES
+          |  (1, '10001', 'US', 10.25, 100.1234, 0.00000003, 5),
+          |  (2, '10001', 'US', null,  null,     null,       null),
+          |  (3, '20002', 'CA', 20.50, 200.5000, 0.00000007, 10),
+          |  (4, '99999', 'ZZ', 1.00,  9999999999999999999999999999999999.0000, 1.00000000,
+          |    9223372036854775807)
+        """.stripMargin)
+      val addrRows = Seq.fill(10)("('10001', 'us', 'NY')") ++ Seq.fill(6)("('20002', 'ca', 'ON')")
+      sql(s"INSERT INTO q24_addr VALUES ${addrRows.mkString(", ")}")
+      sql("ANALYZE TABLE q24_fact COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE q24_addr COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val query =
+        """
+          |SELECT f.id, a.ca_state,
+          |       SUM(f.net_paid), AVG(f.net_paid), SUM(f.big_dec), SUM(f.fine_dec),
+          |       SUM(f.qty), TRY_SUM(f.qty), AVG(f.qty), COUNT(f.qty), COUNT(*),
+          |       MIN(f.qty), MAX(f.qty), FIRST(f.qty, true), LAST(f.qty, true)
+          |FROM q24_fact f
+          |JOIN q24_addr a ON f.zip = a.ca_zip AND f.country = UPPER(a.ca_country)
+          |GROUP BY f.id, a.ca_state
+        """.stripMargin
+
+      Seq(true, false).foreach { ansi =>
+        val base = runBaseline(query, ansi = ansi)
+        Seq(true, false).foreach { wholeStage =>
+          withPushConf(ratio = 0.5, ansi = ansi,
+            extra = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$wholeStage")) {
+            val df = sql(query)
+            val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+            assert(!joinNode.left.isInstanceOf[PartialAggregate])
+            assert(joinNode.right.isInstanceOf[PartialAggregate])
+            checkAnswer(df, base)
+          }
+        }
+      }
+
+      // Match overflowing row (zip = '99999') with 4 duplicates: sum * 4 throws ANSI overflow.
+      sql("INSERT INTO q24_addr VALUES " + Seq.fill(4)("('99999', 'zz', 'XX')").mkString(", "))
+      sql("ANALYZE TABLE q24_addr COMPUTE STATISTICS FOR ALL COLUMNS")
+      withPushConf(ratio = 0.5) {
+        Seq("SUM(f.qty)", "SUM(f.big_dec)").foreach { agg =>
+          val df = sql(s"SELECT f.id, a.ca_state, $agg FROM q24_fact f JOIN q24_addr a " +
+            "ON f.zip = a.ca_zip AND f.country = UPPER(a.ca_country) GROUP BY f.id, a.ca_state")
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 1)
+          assert(intercept[SparkArithmeticException](df.collect()).getCondition ===
+            "ARITHMETIC_OVERFLOW")
+        }
+        val dfTry = sql("SELECT f.id, a.ca_state, TRY_SUM(f.qty) FROM q24_fact f JOIN q24_addr a " +
+          "ON f.zip = a.ca_zip AND f.country = UPPER(a.ca_country) GROUP BY f.id, a.ca_state")
+        checkAnswer(dfTry, Seq(
+          Row(1, "NY", 50L), Row(2, "NY", null), Row(3, "ON", 60L), Row(4, "XX", null)))
+      }
+    }
+  }
+
+  test("Dual-sided pushdown with two-sided aggregates and ReuseExchange canonicalization") {
+    withTempView("ds_left", "ds_right") {
+      spark.range(0, 300, 1, 6).selectExpr("(id % 10) as k", "(id % 4) as gl",
+        "CASE WHEN id % 9 = 0 THEN NULL ELSE cast(id as bigint) END as vl",
+        "cast((id % 50) / 100.0 as decimal(7, 2)) as dl").createOrReplaceTempView("ds_left")
+      spark.range(0, 200, 1, 4).selectExpr("(id % 10) as k", "(id % 3) as gr",
+        "CASE WHEN id % 7 = 0 THEN NULL ELSE cast(id as bigint) END as vr",
+        "cast((id % 40) / 100.0 as decimal(10, 8)) as dr").createOrReplaceTempView("ds_right")
+
+      val dualQ =
+        """
+          |SELECT l.gl, r.gr, SUM(l.vl), SUM(r.vr), AVG(l.vl), AVG(r.vr),
+          |       SUM(l.dl), SUM(r.dr), COUNT(l.vl), COUNT(r.vr), COUNT(*),
+          |       MIN(l.vl), MAX(r.vr)
+          |FROM ds_left l JOIN ds_right r ON l.k = r.k
+          |GROUP BY l.gl, r.gr
+        """.stripMargin
+      val base = runBaseline(dualQ)
+
+      for (aqe <- Seq(true, false); bypass <- Seq(true, false); ansi <- Seq(true, false)) {
+        withPushConf(ansi = ansi, extra = Seq(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> s"$aqe",
+          SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> s"$bypass")) {
+          val df = sql(dualQ)
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+          assert(countMergeAggregates(df.queryExecution.optimizedPlan) === 1)
+          checkAnswer(df, base)
+        }
+      }
+
+      // Identical pushed joins in UNION ALL reuse the PartialAggregate shuffle exchange.
+      val reuseQ =
+        """
+          |SELECT r.gr, SUM(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY r.gr
+          |UNION ALL
+          |SELECT r.gr, SUM(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY r.gr
+        """.stripMargin
+      val reuseBase = runBaseline(reuseQ,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+      withPushConf(extra = Seq(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+        val reuseDf = sql(reuseQ)
+        assert(countPartialAggregates(reuseDf.queryExecution.optimizedPlan) === 4)
+        assert(collect(reuseDf.queryExecution.executedPlan) {
+          case r: ReusedExchangeExec => r
+        }.nonEmpty)
+        checkAnswer(reuseDf, reuseBase)
+      }
+    }
+  }
+
+  test("128-bit DeferredIntegralSum prevents false intermediate overflow on cancelling sums") {
+    withTempView("c128_fact", "c128_dim") {
+      Seq(
+        (1, 1, Long.MaxValue), (1, 1, 1L), (2, 1, -1L),
+        (3, 2, Long.MinValue), (3, 2, -1L), (4, 2, 1L),
+        (5, 3, Long.MaxValue), (6, 3, Long.MinValue)
+      ).toDF("k", "g", "v").repartition(2).createOrReplaceTempView("c128_fact")
+      Seq((1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 1), (6, 1), (6, 1))
+        .toDF("k", "d").repartition(2).createOrReplaceTempView("c128_dim")
+
+      Seq(true, false).foreach { wholeStage =>
+        withPushConf(extra = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$wholeStage")) {
+          val df = sql("SELECT f.g, SUM(f.v), TRY_SUM(f.v) FROM c128_fact f JOIN c128_dim d " +
+            "ON f.k = d.k GROUP BY f.g")
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+          assert(collect(df.queryExecution.executedPlan) {
+            case s: SortAggregateExec => s
+          }.isEmpty)
+          checkAnswer(df, Seq(
+            Row(1, Long.MaxValue, Long.MaxValue),
+            Row(2, Long.MinValue, Long.MinValue),
+            Row(3, -2L, -2L)))
+        }
+      }
+
+      // Opposite-side-only pushdown (m = 4): (+6e18) * 4 + (-6e18) * 4 cancels cleanly to 0L.
+      withTable("opp_c128_fact", "opp_c128_dim") {
+        sql("CREATE TABLE opp_c128_fact(k INT, g INT, v BIGINT) USING parquet")
+        sql("CREATE TABLE opp_c128_dim(k INT, label STRING) USING parquet")
+        sql("INSERT INTO opp_c128_fact VALUES (1, 1, 6000000000000000000), " +
+          "(2, 1, -6000000000000000000)")
+        sql("INSERT INTO opp_c128_dim VALUES " +
+          (Seq.fill(4)("(1, 'a')") ++ Seq.fill(4)("(2, 'a')")).mkString(", "))
+        sql("ANALYZE TABLE opp_c128_fact COMPUTE STATISTICS FOR ALL COLUMNS")
+        sql("ANALYZE TABLE opp_c128_dim COMPUTE STATISTICS FOR ALL COLUMNS")
+
+        Seq(true, false).foreach { wholeStage =>
+          withPushConf(ratio = 0.5,
+            extra = Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> s"$wholeStage")) {
+            val df = sql("SELECT f.g, d.label, SUM(f.v), TRY_SUM(f.v) FROM opp_c128_fact f " +
+              "JOIN opp_c128_dim d ON f.k = d.k GROUP BY f.g, d.label")
+            val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+            assert(!joinNode.left.isInstanceOf[PartialAggregate])
+            assert(joinNode.right.isInstanceOf[PartialAggregate])
+            checkAnswer(df, Row(1, "a", 0L, 0L) :: Nil)
+          }
+        }
+      }
+
+      // Genuine negative overflow (Long.MinValue - 1) still overflows in ANSI & TRY_SUM.
+      withPushConf() {
+        val dfNegOvf = sql(s"SELECT d.k, SUM(f.v) FROM VALUES (1, ${Long.MinValue}), (1, -1L) " +
+          "AS f(k, v) JOIN VALUES (1), (1) AS d(k) ON f.k = d.k GROUP BY d.k")
+        assert(countPartialAggregates(dfNegOvf.queryExecution.optimizedPlan) === 2)
+        assert(intercept[SparkArithmeticException](dfNegOvf.collect()).getCondition ===
+          "ARITHMETIC_OVERFLOW")
+
+        val dfNegTry = sql(s"SELECT d.k, TRY_SUM(f.v) FROM VALUES (1, ${Long.MinValue}), " +
+          "(1, -1L) AS f(k, v) JOIN VALUES (1), (1) AS d(k) ON f.k = d.k GROUP BY d.k")
+        checkAnswer(dfNegTry, Row(1, null) :: Nil)
+      }
+    }
+  }
+
+  test("Correlated scalar subquery COUNT and CTE self-join") {
+    withTempView("sq_outer", "sq_a", "sq_b") {
+      Seq(1, 999).toDF("k").repartition(2).createOrReplaceTempView("sq_outer")
+      Seq((1, 1, 10L), (1, 1, 20L)).toDF("k", "g", "v").repartition(2)
+        .createOrReplaceTempView("sq_a")
+      Seq((1, 100), (1, 100)).toDF("k", "d").repartition(2).createOrReplaceTempView("sq_b")
+
+      // 1. Correlated scalar subquery COUNT bug: unmatched outer row (999) must yield 0, not NULL.
+      // Disable nullability validation here because pre-existing RewriteCorrelatedScalarSubquery
+      // does not widen aggValRef nullability across its LeftOuter join.
+      Seq("false", "true").foreach { preventFolding =>
+        withPushConf(extra = Seq(
+          SQLConf.PLAN_CHANGE_VALIDATION_NULLABILITY.key -> "false",
+          SQLConf.DECORRELATE_SUBQUERY_PREVENT_CONSTANT_FOLDING_FOR_COUNT_BUG.key ->
+            preventFolding)) {
+          val df = sql("SELECT o.k, (SELECT COUNT(*) FROM sq_a JOIN sq_b ON sq_a.k = sq_b.k " +
+            "WHERE sq_a.g = o.k) AS cnt FROM sq_outer o")
+          checkAnswer(df, Seq(Row(1, 4L), Row(999, 0L)))
+        }
+      }
+
+      // 2. CTE self-join exercises DeduplicateRelations renewing PartialAggregate.bufferAttributes.
+      withPushConf() {
+        val dfCte = sql(
+          """
+            |WITH c AS (
+            |  SELECT sq_a.g, SUM(sq_a.v) AS s, COUNT(*) AS cnt
+            |  FROM sq_a JOIN sq_b ON sq_a.k = sq_b.k GROUP BY sq_a.g
+            |)
+            |SELECT c1.g, c1.s, c2.s, c1.cnt + c2.cnt FROM c c1 JOIN c c2 ON c1.g = c2.g
+          """.stripMargin)
+        assert(countPartialAggregates(dfCte.queryExecution.optimizedPlan) >= 2)
+        checkAnswer(dfCte, Row(1, 60L, 60L, 8L) :: Nil)
+      }
+    }
+  }
+
+  test("AVG(DECIMAL) overflow, non-ANSI BIGINT wrap, COUNT(a,b), SortAgg, wide 25 SUMs, semi") {
+    withTempView("ex_fact", "ex_dim") {
+      sql(
+        s"""
+           |SELECT 1 AS k, 1 AS g, 'z' AS s, 1 AS a, CAST(NULL AS INT) AS b,
+           |       ${Long.MaxValue}L AS v,
+           |       CAST(6000000000000000000000000000000000.0000 AS DECIMAL(38, 4)) AS d38
+           |UNION ALL SELECT 1, 1, 'a', 2, 3, 5L,
+           |       CAST(6000000000000000000000000000000000.0000 AS DECIMAL(38, 4))
+           |UNION ALL SELECT 2, 2, 'm', 4, 5, 10L, CAST(100.2500 AS DECIMAL(38, 4))
+         """.stripMargin).repartition(2).createOrReplaceTempView("ex_fact")
+      Seq((1, 10), (1, 10), (2, 20), (2, 20))
+        .toDF("k", "d").repartition(2).createOrReplaceTempView("ex_dim")
+
+      // 1. AVG(DECIMAL(38, 4)) overflow with multiplicity m = 2: ANSI throws, non-ANSI & TRY null.
+      val avgDecQ = "SELECT d.d, AVG(f.d38), TRY_AVG(f.d38) FROM ex_fact f JOIN ex_dim d " +
+        "ON f.k = d.k GROUP BY d.d"
+      withPushConf() {
+        val dfAnsi = sql(avgDecQ)
+        assert(countPartialAggregates(dfAnsi.queryExecution.optimizedPlan) === 2)
+        assert(intercept[SparkArithmeticException](dfAnsi.collect()).getCondition ===
+          "ARITHMETIC_OVERFLOW")
+
+        val dfTryAnsi = sql("SELECT d.d, TRY_AVG(f.d38) FROM ex_fact f JOIN ex_dim d " +
+          "ON f.k = d.k GROUP BY d.d")
+        assert(countPartialAggregates(dfTryAnsi.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfTryAnsi, Seq(Row(10, null), Row(20, BigDecimal("100.25000000"))))
+      }
+      withPushConf(ansi = false) {
+        checkAnswer(sql(avgDecQ), Seq(
+          Row(10, null, null), Row(20, BigDecimal("100.25000000"), BigDecimal("100.25000000"))))
+      }
+
+      // 2. Non-ANSI BIGINT wrap + multi-col COUNT(a, b) + MIN(string) forcing SortAgg on merge
+      //    while avoiding SortAggregateExec fallback below the join on the left side.
+      val mixedQ = "SELECT d.d, SUM(f.v), COUNT(f.a, f.b), MIN(f.s) FROM ex_fact f JOIN ex_dim d " +
+        "ON f.k = d.k GROUP BY d.d"
+      val mixedBase = runBaseline(mixedQ, ansi = false)
+      withPushConf(ansi = false) {
+        val dfMixed = sql(mixedQ)
+        val joinNode = dfMixed.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!joinNode.left.isInstanceOf[PartialAggregate])
+        assert(joinNode.right.isInstanceOf[PartialAggregate])
+        checkAnswer(dfMixed, mixedBase)
+        assert(collect(dfMixed.queryExecution.executedPlan) {
+          case s: SortAggregateExec => s
+        }.nonEmpty)
+        assert(collect(dfMixed.queryExecution.executedPlan) {
+          case j: BaseJoinExec => collect(j) { case s: SortAggregateExec => s }
+        }.flatten.isEmpty)
+      }
+
+      // 3. Wide 25-SUM WSCG stress test with multiplicity (UnsignedMultiplyHigh + add128).
+      val sumCols = (1 to 25).map(i => s"SUM(CASE WHEN f.a >= $i THEN f.v ELSE 0L END) AS s$i")
+      val wideQ = s"SELECT d.d, ${sumCols.mkString(", ")} FROM ex_fact f JOIN ex_dim d " +
+        "ON f.k = d.k WHERE f.k = 2 GROUP BY d.d"
+      val wideBase = runBaseline(wideQ)
+      withPushConf(extra = Seq(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY")) {
+        val dfWide = sql(wideQ)
+        assert(countPartialAggregates(dfWide.queryExecution.optimizedPlan) === 2)
+        checkAnswer(dfWide, wideBase)
+      }
+
+      // 4. End-to-end DeduplicateRightSideOfLeftSemiAntiJoin (with NULLs and CBO gating).
+      withTable("semi_l", "semi_r") {
+        sql("CREATE TABLE semi_l(k INT, v INT) USING parquet")
+        sql("CREATE TABLE semi_r(k INT) USING parquet")
+        sql("INSERT INTO semi_l VALUES (1, 10), (2, 20), (3, 30), (null, 40)")
+        sql("INSERT INTO semi_r VALUES (1), (1), (1), (1), (2), (2), (2), (2), (null), (null)")
+        sql("ANALYZE TABLE semi_l COMPUTE STATISTICS FOR ALL COLUMNS")
+        sql("ANALYZE TABLE semi_r COMPUTE STATISTICS FOR ALL COLUMNS")
+        withPushConf(ratio = 0.5) {
+          val semiDf = sql("SELECT l.k, l.v FROM semi_l l LEFT SEMI JOIN semi_r r ON l.k = r.k")
+          assert(countPartialAggregates(semiDf.queryExecution.optimizedPlan) === 1)
+          checkAnswer(semiDf, Seq(Row(1, 10), Row(2, 20)))
+
+          val antiDf = sql("SELECT l.k, l.v FROM semi_l l LEFT ANTI JOIN semi_r r ON l.k = r.k")
+          assert(countPartialAggregates(antiDf.queryExecution.optimizedPlan) === 1)
+          checkAnswer(antiDf, Seq(Row(3, 30), Row(null, 40)))
+        }
+      }
+    }
+  }
+
+  test("ANSI overflow-free arithmetic pushdown (Q23/Q11/Q4) and unsafe expression rejection") {
+    withTable("arith_fact", "arith_dim") {
+      sql("CREATE TABLE arith_fact(k INT, qty INT, price DECIMAL(7, 2), cost DECIMAL(7, 2), " +
+        "disc DECIMAL(7, 2), dbl DOUBLE, big38 DECIMAL(38, 0), big20 DECIMAL(20, 0), " +
+        "s STRING) USING parquet")
+      sql("CREATE TABLE arith_dim(k INT) USING parquet")
+      sql(
+        s"""
+           |INSERT INTO arith_fact VALUES
+           |  (1, 3, 10.50, 4.00, 1.25, 8.0, 100, 100, 'b'),
+           |  (1, 5, 20.00, 7.50, 2.50, 4.0, 200, 200, 'a'),
+           |  (1, NULL, 15.00, 5.00, 1.00, NULL, 50, 50, NULL),
+           |  -- Unmatched key k = 999 has values that overflow ANSI +, *, / and INT * INT.
+           |  (999, ${Int.MaxValue}, 99999.99, 99999.99, 99999.99, 1.0,
+           |   99999999999999999999999999999999999999, 99999999999999999999, 'z')
+         """.stripMargin)
+      sql("INSERT INTO arith_dim VALUES (1), (2), (3), (4)")
+      sql("ANALYZE TABLE arith_fact COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE arith_dim COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val safeQ =
+        """
+          |SELECT d.k, SUM(f.qty * f.price), SUM(f.price - f.disc),
+          |       SUM(f.price + f.cost + f.disc),
+          |       SUM((((f.price - f.cost) - f.disc) + f.price) / 2), SUM(f.dbl / 2.0)
+          |FROM arith_fact f JOIN arith_dim d ON f.k = d.k
+          |GROUP BY d.k
+        """.stripMargin
+      Seq(true, false).foreach { ansi =>
+        val base = runBaseline(safeQ, ansi = ansi)
+        withPushConf(ratio = 0.5, ansi = ansi) {
+          val df = sql(safeQ)
+          val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+          assert(joinNode.left.isInstanceOf[PartialAggregate])
+          assert(!joinNode.right.isInstanceOf[PartialAggregate])
+          checkAnswer(df, base)
+        }
+      }
+
+      // Standalone MIN(string) on Parquet tables with CBO stats must not push down: its buffer
+      // (StringType) is not hash-aggregatable, so supportsHashForSide rejects the push to avoid
+      // a SortAggregateExec fallback below the join (arith_fact shrinks at ratio = 0.5 as above).
+      withPushConf(ratio = 0.5) {
+        val dfMinStr = sql("SELECT d.k, MIN(f.s) FROM arith_fact f JOIN arith_dim d " +
+          "ON f.k = d.k GROUP BY d.k")
+        assert(countPartialAggregates(dfMinStr.queryExecution.optimizedPlan) === 0)
+        checkAnswer(dfMinStr, Row(1, "a") :: Nil)
+      }
+
+      // Unsafe expressions on unmatched key (k = 999) must NOT push left side under ANSI mode.
+      val unsafeExprs = Seq(
+        "SUM(f.big38 + f.big38)",
+        "SUM(f.big20 * f.big20)",
+        "SUM(CASE WHEN f.k = 999 THEN 1 / 0 ELSE f.dbl END)",
+        "SUM(CASE WHEN f.k = 999 THEN f.dbl / -0.0 ELSE f.dbl END)",
+        "SUM(CASE WHEN f.k = 999 THEN raise_error('boom') ELSE f.dbl END)")
+      withPushConf(ratio = 0.5) {
+        unsafeExprs.foreach { aggExpr =>
+          val q = s"SELECT d.k, $aggExpr FROM arith_fact f JOIN arith_dim d ON f.k = d.k " +
+            "GROUP BY d.k"
+          val base = runBaseline(q)
+          val df = sql(q)
+          val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+          assert(!joinNode.left.isInstanceOf[PartialAggregate], s"Unexpected push for $aggExpr")
+          checkAnswer(df, base)
+        }
+      }
+
+      // Unconditional throwing / zero-ref throwing expressions on empty inner join must not push
+      // even at ratio = 1.0 (both sides non-empty before join so a wrong push would throw).
+      withPushConf(ratio = 1.0) {
+        val dfDiv0 = sql("SELECT d.k, SUM(f.price / 0) FROM arith_fact f " +
+          "JOIN VALUES (2), (3) AS d(k) ON f.k = d.k GROUP BY d.k")
+        assert(dfDiv0.queryExecution.optimizedPlan.collectFirst { case j: Join => j }
+          .exists(j => !j.left.isInstanceOf[PartialAggregate]))
+        checkAnswer(dfDiv0, Nil)
+
+        Seq("COUNT(raise_error('boom'))", "COUNT(assert_true(false))").foreach { aggExpr =>
+          val df = sql(s"SELECT d.k, $aggExpr FROM arith_fact f " +
+            "JOIN VALUES (2), (3) AS d(k) ON f.k = d.k GROUP BY d.k")
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+          checkAnswer(df, Nil)
+        }
+      }
+    }
+  }
+}

@@ -618,6 +618,19 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    */
   object Aggregation extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+      case pa: PartialAggregate =>
+        val normalizedGroupingExpressions = pa.groupingExpressions.map { e =>
+          NormalizeFloatingNumbers.normalize(e) match {
+            case n: NamedExpression => n
+            case other => Alias(other, e.name)(exprId = e.exprId)
+          }
+        }
+        AggUtils.planPartialAggregate(
+          normalizedGroupingExpressions,
+          pa.aggregateExpressions,
+          pa.bufferAttributes,
+          planLater(pa.child))
+
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
         if !aggExpressions.exists(ae => ae.aggregateFunction.isInstanceOf[PythonUDAF] ||
           ae.aggregateFunction.isInstanceOf[PythonAggregate]) =>

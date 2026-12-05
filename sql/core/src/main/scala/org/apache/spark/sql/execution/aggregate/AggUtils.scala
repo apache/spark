@@ -207,6 +207,36 @@ object AggUtils {
     finalAggregate :: Nil
   }
 
+  /**
+   * Plans a map-side-only [[org.apache.spark.sql.catalyst.plans.logical.PartialAggregate]] with
+   * no required child distribution. Runs in native `Partial` mode (or group-only when
+   * `aggregateExpressions` is empty), automatically inheriting `HashAggregateExec`'s adaptive
+   * partial aggregation pass-through and two-level fast hash map.
+   *
+   * Note for downstream columnar/native execution plugins: unlike a paired Partial+Final
+   * aggregation, this standalone `Partial` operator feeds a `Join` and a post-join `MergeBuffer`,
+   * so its output rows must preserve Spark's exact `DeclarativeAggregate.aggBufferAttributes`
+   * schema layout.
+   */
+  def planPartialAggregate(
+      groupingExpressions: Seq[NamedExpression],
+      aggregateExpressions: Seq[AggregateExpression],
+      bufferAttributes: Seq[Attribute],
+      child: SparkPlan): Seq[SparkPlan] = {
+    val groupingAttributes = groupingExpressions.map(_.toAttribute)
+    val partialAggregateAttributes =
+      aggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes)
+    val partialResultExpressions = groupingAttributes ++ bufferAttributes
+    createAggregate(
+      requiredChildDistributionExpressions = None,
+      groupingExpressions = groupingExpressions,
+      aggregateExpressions = aggregateExpressions,
+      aggregateAttributes = partialAggregateAttributes,
+      initialInputBufferOffset = 0,
+      resultExpressions = partialResultExpressions,
+      child = child) :: Nil
+  }
+
   def planAggregateWithOneDistinct(
       groupingExpressions: Seq[NamedExpression],
       functionsWithDistinct: Seq[AggregateExpression],
