@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.analysis.CastSupport
 import org.apache.spark.sql.catalyst.catalog.{ExternalCatalogUtils, HiveTableRelation}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.hive._
@@ -50,12 +51,14 @@ import org.apache.spark.util.Utils
  * @param requestedAttributes Attributes to be fetched from the Hive table.
  * @param relation The Hive table be scanned.
  * @param partitionPruningPred An optional partition pruning predicate for partitioned table.
+ * @param preNormalizationFilters Residual predicates evaluated on raw rows before normalization.
  */
 private[hive]
 case class HiveTableScanExec(
     requestedAttributes: Seq[Attribute],
     relation: HiveTableRelation,
-    partitionPruningPred: Seq[Expression])(
+    partitionPruningPred: Seq[Expression],
+    preNormalizationFilters: Seq[Expression] = Nil)(
     @transient private val sparkSession: SparkSession)
   extends LeafExecNode with CastSupport with SessionStateHelper {
 
@@ -78,6 +81,14 @@ case class HiveTableScanExec(
     // Retrieve the original attributes based on expression ID so that capitalization matches.
     requestedAttributes.map(originalAttributes)
   }
+
+  // The normalization of the CHAR/VARCHAR values that the scan returns, the values of partition
+  // columns included. It covers the columns of the output, which are the columns that the query
+  // reads, so the scan does not pay for a column that the query does not use, or fail on its
+  // check. The partition pruning predicates refer to the normalized values as well, see
+  // HiveTableScans.
+  private[hive] val normalization: Option[CharVarcharReadNormalization] =
+    relation.charVarcharReadMode.flatMap(CharVarcharReadNormalization.fromOutput(_, output))
 
   // Bind all partition key attribute references in the partition pruning predicate for later
   // evaluation.
@@ -215,10 +226,20 @@ case class HiveTableScanExec(
     val numOutputRows = longMetric("numOutputRows")
     // Avoid to serialize MetastoreRelation because schema is lazy. (see SPARK-15649)
     val outputSchema = schema
+    val outputAttrs = output
+    val normalizationOfValues = normalization
+    val condition = preNormalizationFilters.reduceLeftOption(And)
     rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-      val proj = UnsafeProjection.create(outputSchema)
+      // The projection of the output that also normalizes the values, if the scan does.
+      val proj = normalizationOfValues.map(_.rowProjection(outputAttrs))
+        .getOrElse(UnsafeProjection.create(outputSchema))
       proj.initialize(index)
-      iter.map { r =>
+      val rows = condition.fold(iter) { expr =>
+        val predicate = Predicate.create(expr, outputAttrs)
+        predicate.initialize(index)
+        iter.filter(predicate.eval)
+      }
+      rows.map { r =>
         numOutputRows += 1
         proj(r)
       }
@@ -252,7 +273,8 @@ case class HiveTableScanExec(
       requestedAttributes.map(QueryPlan.normalizeExpressions(_, input)),
       relation.canonicalized.asInstanceOf[HiveTableRelation],
       QueryPlan.normalizePredicates(
-        filterUnusedDynamicPruningExpressions(partitionPruningPred), input))(sparkSession)
+        filterUnusedDynamicPruningExpressions(partitionPruningPred), input),
+      QueryPlan.normalizePredicates(preNormalizationFilters, input))(sparkSession)
   }
 
   override def otherCopyArgs: Seq[AnyRef] = Seq(sparkSession)

@@ -8975,18 +8975,18 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a V1 file source scan normalizes the CHAR and VARCHAR values it returns, " +
-        "instead of a projection above the scan. Other relations keep the projection. The " +
-        "read-side CHAR padding or checks apply as they do with the projection. The filters on " +
-        "the columns that the scan does not normalize run before the padding or checks, as " +
-        "with the projection, so a row that they discard is not checked. A filter that reads a " +
-        "normalized column, a non-deterministic filter, a filter with a subquery, and a filter " +
-        "that can fail written after one of those run after the padding or checks, so under " +
-        "standard CHAR/VARCHAR semantics an overlong value fails the query even if only such a " +
-        "filter would have discarded its row. A scan that normalizes a column returns rows " +
-        "instead of columnar batches, and is offered no storage filters, not even for a column " +
-        "it does not normalize. The metadata-only optimization does not answer from a " +
-        "normalized partition column.")
+      .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
+        "a projection above the scan. A scan is a V1 file source scan, the scan of a legacy " +
+        "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan), or a Hive table " +
+        "scan, which also normalizes the values of its partition columns. A Hive scan can " +
+        "apply a filter before normalization if the whole filter uses only raw columns and " +
+        "cannot throw. Otherwise it checks the values it reads, even if a later operator " +
+        "discards the row. Other relations keep the projection. The built-in " +
+        "Parquet and ORC scans can return columnar batches when only top-level values " +
+        "need normalization. A batch scan can offer storage filters on columns it does not " +
+        "normalize. The scan returns rows when it normalizes nested values or must evaluate " +
+        "filters before standard CHAR/VARCHAR length checks. The metadata-only optimization " +
+        "does not answer from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
