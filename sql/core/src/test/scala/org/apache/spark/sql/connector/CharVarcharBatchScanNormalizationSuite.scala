@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.connector
 
-import scala.jdk.CollectionConverters._
-
 import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, QueryTest, Row, SparkSession, SQLContext}
@@ -434,11 +432,8 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
-  // The filters of the planner that a CharVarcharFilterTable source was offered for `df`.
   private def offeredFilters(df: DataFrame): Seq[String] = {
-    CharVarcharFilterData.offered.clear()
-    df.queryExecution.sparkPlan
-    CharVarcharFilterData.offered.asScala.toSeq
+    batchScanOf(df).scan.asInstanceOf[CharVarcharFilterScan].offered
   }
 
   private def filterSource(mode: String): DataFrame = {
@@ -512,6 +507,32 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
           checkAnswer(df, expected)
           assert(hasFilterExec(df))
         }
+      }
+    }
+  }
+
+  test("a partially pushed CHAR predicate is rechecked on normalized values") {
+    withSQLConf(scanOn) {
+      val df = filterSource("partial").filter("c = 'a'").select("id")
+      assert(offeredPadding(offeredFilters(df)))
+      val filter = df.queryExecution.sparkPlan.collectFirst { case f: FilterExec => f.condition }
+        .getOrElse(fail(s"missing residual in ${df.queryExecution.sparkPlan}"))
+      assert(filter.exists(_.isInstanceOf[EqualTo]) && !filter.exists(_.isInstanceOf[StaticInvoke]))
+      val scan = df.queryExecution.optimizedPlan.collectFirst {
+        case r: DataSourceV2ScanRelation => r
+      }.get
+      assert(!scan.pushedFilters.exists(_.isInstanceOf[EqualTo]), scan.pushedFilters)
+      // The source prunes NULLs but returns nonmatching, non-null rows too.
+      checkAnswer(df, Row(2))
+    }
+  }
+
+  test("a rejected CHAR predicate still guards the next conjunct on an aliased table") {
+    Seq(scanOff, scanOn).foreach { flag =>
+      withSQLConf(flag, SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = filterSource("v2reject").as("t")
+          .filter("t.c = 'a' AND 1 / (t.id - 1) > 0").select("id")
+        checkAnswer(df, Row(2))
       }
     }
   }
@@ -817,9 +838,6 @@ object CharVarcharFilterData {
     InternalRow(2, u("a"), u("abc"), InternalRow(u("a"))),
     InternalRow(3, u("abcde"), u("x"), InternalRow(u("abcde"))),
     InternalRow(4, null, null, null))
-
-  /** The filters that the planner offered the sources, recorded by the driver. */
-  val offered = new java.util.concurrent.CopyOnWriteArrayList[String]()
 }
 
 /** A condition that a source evaluates on the raw rows. */
@@ -830,8 +848,8 @@ case class CharPaddedEquals(length: Int, value: String) extends CharVarcharFilte
 /**
  * A source of raw CHAR values whose scan builder takes the filters as the option `mode` says:
  * `v2` takes V2 predicates and evaluates `CHAR_READ_SIDE_PADDING(c, n, ' ') = value` and
- * `c IS NOT NULL`, `v2reject` takes the same, but rejects the padding, and `v1` takes V1 filters,
- * which it rejects.
+ * `c IS NOT NULL`, `partial` uses the equality only to prune NULLs, `v2reject` rejects the
+ * padding, and `v1` takes V1 filters, which it rejects.
  */
 class CharVarcharFilterTableProvider extends SimpleTableProvider {
   override def getTable(options: CaseInsensitiveStringMap): Table = {
@@ -850,35 +868,41 @@ class CharVarcharFilterTable(mode: String) extends Table with SupportsRead {
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = mode match {
     case "v1" => new ScanBuilder with SupportsPushDownFilters {
+      private var offered = Seq.empty[String]
+
       override def pushFilters(filters: Array[sources.Filter]): Array[sources.Filter] = {
-        filters.foreach(f => CharVarcharFilterData.offered.add(f.toString))
+        offered = filters.toSeq.map(_.toString)
         filters
       }
 
       override def pushedFilters(): Array[sources.Filter] = Array.empty
 
-      override def build(): Scan = new CharVarcharFilterScan(Seq.empty)
+      override def build(): Scan = new CharVarcharFilterScan(offered, Seq.empty)
     }
     case _ => new ScanBuilder with SupportsPushDownV2Filters {
       private var pushed = Array.empty[Predicate]
       private var conditions = Seq.empty[CharVarcharFilterCondition]
+      private var offered = Seq.empty[String]
 
       override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
-        predicates.foreach(p => CharVarcharFilterData.offered.add(p.toString))
+        offered = predicates.toSeq.map(_.toString)
         val (accepted, rejected) = predicates.partition(toCondition(_).isDefined)
         pushed = accepted
-        conditions = accepted.toSeq.flatMap(toCondition)
-        rejected
+        conditions = accepted.toSeq.flatMap(toCondition).map {
+          case _: CharPaddedEquals if mode == "partial" => CharIsNotNull
+          case other => other
+        }
+        if (mode == "partial") rejected ++ accepted.filter(_.name() == "=") else rejected
       }
 
       override def pushedPredicates(): Array[Predicate] = pushed
 
-      override def build(): Scan = new CharVarcharFilterScan(conditions)
+      override def build(): Scan = new CharVarcharFilterScan(offered, conditions)
 
       private def toCondition(p: Predicate): Option[CharVarcharFilterCondition] = {
         (p.name(), p.children().toSeq) match {
           case ("=", Seq(g: GeneralScalarExpression, v: LiteralValue[_]))
-              if mode == "v2" && g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING =>
+              if mode != "v2reject" && g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING =>
             g.children().toSeq match {
               case Seq(r: NamedReference, LiteralValue(n: Int, _), _)
                   if r.fieldNames().toSeq == Seq("c") =>
@@ -894,7 +918,7 @@ class CharVarcharFilterTable(mode: String) extends Table with SupportsRead {
   }
 }
 
-class CharVarcharFilterScan(conditions: Seq[CharVarcharFilterCondition])
+class CharVarcharFilterScan(val offered: Seq[String], conditions: Seq[CharVarcharFilterCondition])
   extends Scan with Batch {
   // The scan reports STRING with the declared type in the metadata, as the V1 source above does.
   override def readSchema(): StructType = {

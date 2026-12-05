@@ -110,6 +110,51 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
     }
   }
 
+  test("SPARK-62531: merged scans reapply padding to strict CHAR partition predicates") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (p CHAR(5), x INT, y INT) USING $v2Source PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tbl VALUES ('a', 1, 10), ('b', 9, 90)")
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        // LIKE cannot be translated to a padded V2 comparison. The iterative pass evaluates
+        // the expression on the raw partition key, including the spaces added by padding.
+        Seq("p = 'a'", "p LIKE 'a  %'").foreach { condition =>
+          val df = sql(s"SELECT (SELECT max(x) FROM $tbl WHERE $condition), " +
+            s"(SELECT max(y) FROM $tbl WHERE $condition)")
+          checkAnswer(df, Row(1, 10))
+          val scans = v2Scans(df)
+          assert(scans.map(_.canonicalized).distinct.size == 1, df.queryExecution.optimizedPlan)
+          assert(scans.head.output.map(_.name).toSet == Set("x", "y"))
+          assert(scans.head.pushedFilters.exists(_.references.exists(_.name == "p")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: a checked cast of a CHAR partition key stays behind its guard") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (p CHAR(5), id INT) USING $v2Source PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tbl VALUES ('1', 1), ('bad', 2)")
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // The data-column filter cannot prune a partition. Casting the key while pruning
+        // would therefore cast 'bad', even though its row cannot pass the guard.
+        checkAnswer(sql(s"SELECT id FROM $tbl WHERE id = 1 AND CAST(p AS INT) > 0"), Row(1))
+      }
+    }
+  }
+
   test("SPARK-40259: do not merge DSv2 scans with different strict partition filters") {
     withTable(tbl) {
       sql(s"CREATE TABLE $tbl (part_col string, c1 int, c2 int) USING $v2Source " +

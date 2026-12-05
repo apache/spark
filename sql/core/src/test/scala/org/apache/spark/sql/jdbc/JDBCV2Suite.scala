@@ -2337,6 +2337,25 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
+  test("SPARK-62531: JDBC pushes a padded CHAR predicate with scan normalization") {
+    val table = "h2.test.char_scan_pad"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+      sql(s"INSERT INTO $table VALUES (1, 'Y'), (2, 'N'), (3, NULL)")
+      for (scanOwnsPadding <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> scanOwnsPadding.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          val df = sql(s"SELECT id, c FROM $table WHERE c IN ('Y', 'Z')")
+          checkFiltersRemoved(df)
+          checkPushedInfo(df, "CHAR_READ_SIDE_PADDING(c, 5, ' ') IN ('Y    ', 'Z    ')")
+          checkAnswer(df, Seq(Row(1, "Y    ")))
+        }
+      }
+    }
+  }
+
   test("scan with aggregate push-down: MAX AVG with filter and group by") {
     val df = sql("SELECT MAX(SaLaRY), AVG(BONUS) FROM h2.test.employee WHERE dept > 0" +
       " GROUP BY DePt")
