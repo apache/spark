@@ -206,6 +206,14 @@ object ExtractValue {
       Left(ordinal)
     }
   }
+
+  // The schema spelling of the field at `ordinal` of the struct in `t` (Array*[Struct]).
+  private[expressions] def schemaFieldName(t: DataType, ordinal: Int, default: String): String =
+    t match {
+      case arrayType: ArrayType => schemaFieldName(arrayType.elementType, ordinal, default)
+      case structType: StructType if ordinal < structType.length => structType(ordinal).name
+      case _ => default
+    }
 }
 
 trait ExtractValue extends Expression with QueryErrorsBase {
@@ -300,6 +308,17 @@ case class GetArrayStructFields(
     // This should never happen, unless we hit a bug.
     case other => TypeCheckResult.TypeCheckFailure(
       "GetArrayStructFields.child must be array of struct type, but got " + other)
+  }
+
+  // `field` carries the user's spelling of the name (e.g. `arr.F` for schema field `f`). The
+  // canonical form uses the schema spelling, as GetStructField drops `name`.
+  override lazy val canonicalized: Expression = {
+    lazy val schemaName = ExtractValue.schemaFieldName(child.dataType, ordinal, field.name)
+    if (child.resolved && schemaName != field.name) {
+      copy(child = child.canonicalized, field = field.copy(name = schemaName))
+    } else {
+      withCanonicalizedChildren
+    }
   }
 
   override def dataType: DataType = ArrayType(field.dataType, containsNull)
