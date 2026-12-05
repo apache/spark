@@ -444,7 +444,7 @@ private[this] final class ScalarReader(
   override def readFromTyped(row: InternalRow, topLevelMetadata: Array[Byte]): Any = {
     if (castProject == null) {
       return if (targetType.isInstanceOf[StringType]) {
-        UTF8String.fromString(rebuildVariant(row, topLevelMetadata).toJson(castArgs.zoneId))
+        VariantGet.toJsonUTF8String(rebuildVariant(row, topLevelMetadata), castArgs)
       } else {
         invalidCast(row, topLevelMetadata)
       }
@@ -769,7 +769,8 @@ case object SparkShreddingUtils {
             val reader = ParquetVariantReader(schema, f.dataType, VariantCastArgs(
               metadata.failOnError,
               Some(metadata.timeZoneId),
-              DateTimeUtils.getZoneId(metadata.timeZoneId)),
+              DateTimeUtils.getZoneId(metadata.timeZoneId),
+              incrementalJson = VariantGet.incrementalJsonEnabled(f.dataType)),
               isTopLevelUnshredded = schemaPath.isEmpty && inputSchema.isUnshredded)
             val castErrorOrdinal = companionIdxByDataName.getOrElse(f.name, -1)
             if (castErrorOrdinal >= 0) {

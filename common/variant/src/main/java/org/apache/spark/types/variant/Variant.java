@@ -264,18 +264,19 @@ public final class Variant {
     sb.append('"');
   }
 
-  private static final DateTimeFormatter TIMESTAMP_NTZ_FORMATTER = new DateTimeFormatterBuilder()
+  // The formatters and `microsToInstant` are package-private for `VariantJsonWriter`.
+  static final DateTimeFormatter TIMESTAMP_NTZ_FORMATTER = new DateTimeFormatterBuilder()
       .append(DateTimeFormatter.ISO_LOCAL_DATE)
       .appendLiteral(' ')
       .append(DateTimeFormatter.ISO_LOCAL_TIME)
       .toFormatter(Locale.US);
 
-  private static final DateTimeFormatter TIMESTAMP_FORMATTER = new DateTimeFormatterBuilder()
+  static final DateTimeFormatter TIMESTAMP_FORMATTER = new DateTimeFormatterBuilder()
       .append(TIMESTAMP_NTZ_FORMATTER)
       .appendOffset("+HH:MM", "+00:00")
       .toFormatter(Locale.US);
 
-  private static Instant microsToInstant(long timestamp) {
+  static Instant microsToInstant(long timestamp) {
     return Instant.EPOCH.plus(timestamp, ChronoUnit.MICROS);
   }
 

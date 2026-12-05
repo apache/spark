@@ -8499,6 +8499,26 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val VARIANT_INCREMENTAL_JSON_WRITER_ENABLED =
+    buildConf("spark.sql.variant.incrementalJsonWriter.enabled")
+      .internal()
+      .doc("When true, Spark writes VARIANT values as JSON text without first building each " +
+        "value's whole text as a String. JSON generators (to_json, JSON_ARRAY, JSON file " +
+        "writes, Dataset.toJSON) write variants directly into their output, and to_json and " +
+        "JSON_ARRAY of a value that contains a variant keep no buffer as large as the largest " +
+        "value. Casts of variants to strings (including variant_get, reads of shredded Parquet " +
+        "variants, casts of arrays, structs and maps that hold variants, Dataset.show and the " +
+        "spark-sql CLI output) write variant objects, arrays, strings and binary with a writer " +
+        "that each thread reuses. The JSON text is the same either way, but text past the JVM's " +
+        "array size limit fails with JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an " +
+        "OutOfMemoryError. to_json and JSON_ARRAY values of more than 4096 chars whose text " +
+        "lies mostly outside variants can take somewhat longer, because their buffer does not " +
+        "stay as large as the largest value.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL =
     buildConf("spark.sql.legacy.variantPathBackslashAsLiteral")
       .internal()
