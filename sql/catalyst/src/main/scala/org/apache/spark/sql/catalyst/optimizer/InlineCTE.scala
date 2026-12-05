@@ -21,16 +21,22 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
-import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, OuterScopeReference, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Exists, OuterReference, OuterScopeReference, ScalarSubquery, SubExprUtils, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, GlobalLimit, LocalLimit, LogicalPlan, Offset, Project, Sort, Subquery, SubqueryAlias, Tail, UnionLoop, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
 
 /**
  * Inlines CTE definitions into corresponding references if either of the conditions satisfies:
- * 1. The CTE definition does not contain any non-deterministic expressions or contains attribute
- *    references to an outer query. If this CTE definition references another CTE definition that
- *    has non-deterministic expressions, it is still OK to inline the current CTE definition.
+ * 1. The CTE definition contains attribute references to an outer query, or it is deterministic
+ *    and has no LIMIT, OFFSET or TAIL that selects rows. Each independently evaluated reference
+ *    can keep different rows at such an operator, even below a sort when rows tie at the cutoff.
+ *    These operators do not count when they sit inside or above a recursive loop, so that
+ *    `LIMIT ALL` and the limits of individual references can reach the loop, when they only cap
+ *    the rows of a subquery whose result depends only on its number of rows, such as EXISTS, or
+ *    when they belong to a nested CTE that stays shared. A deterministic definition is also
+ *    inlined when its WITH is on a correlated path, because the decorrelator cannot traverse a
+ *    correlated WithCTE.
  * 2. The CTE definition is only referenced once throughout the main query and all the subqueries.
  *
  * A user-specified `MATERIALIZED` or `NOT MATERIALIZED` option on a CTE definition overrides the
@@ -82,7 +88,10 @@ case class InlineCTE(
     }
   }
 
-  private def shouldInline(cteDef: CTERelationDef, refCount: Int): Boolean = {
+  private def shouldInline(
+      cteDef: CTERelationDef,
+      refCount: Int,
+      isCorrelated: => Boolean): Boolean = {
     val kept = InlineCTE.keepsDefinition(cteDef, alwaysInline)
     !kept && (alwaysInline || (cteDef.materialized match {
       // The user-specified MATERIALIZED / NOT MATERIALIZED option overrides the default decision.
@@ -93,9 +102,62 @@ case class InlineCTE(
         // 1) It is fine to inline a CTE if it references another CTE that is non-deterministic;
         // 2) Any `CTERelationRef` that contains `OuterReference` would have been inlined first.
         refCount == 1 ||
-          cteDef.deterministic ||
+          (cteDef.deterministic && canInlineWithLimit(cteDef.child, isCorrelated)) ||
           cteDef.child.exists(_.expressions.exists(_.isInstanceOf[OuterReference]))
     }))
+  }
+
+  private def canInlineWithLimit(plan: LogicalPlan, isCorrelated: => Boolean): Boolean = {
+    // The decorrelator cannot traverse a correlated WithCTE.
+    !hasRowSelectingLimit(plan) || isCorrelated
+  }
+
+  /**
+   * Whether `plan` has a LIMIT, OFFSET or TAIL that can keep different rows in each independently
+   * evaluated copy of `plan`. Not counted are one inside or above a recursive loop, because only
+   * an inlined reference lets `LIMIT ALL` (SPARK-62604) and the limits of individual references
+   * reach the loop, one that only caps the rows of a subquery whose result depends only on its
+   * number of rows, such as EXISTS, and one in a nested CTE definition that stays shared, whose
+   * copies are planned to one reused shuffle.
+   */
+  private def hasRowSelectingLimit(plan: LogicalPlan): Boolean = plan match {
+    case _: UnionLoop => false
+    case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail
+        if !plan.exists(_.isInstanceOf[UnionLoop]) => true
+    case w: WithCTE => hasRowSelectingLimit(w.plan)
+    case _ =>
+      plan.children.exists(hasRowSelectingLimit) ||
+        plan.expressions.exists(_.exists {
+          case e: Exists => hasRowSelectingLimit(stripRowCount(e.plan))
+          // `RewriteNonCorrelatedExists` turns an uncorrelated EXISTS into a scalar subquery that
+          // returns a literal.
+          case s: ScalarSubquery if returnsConstantRows(s.plan) =>
+            hasRowSelectingLimit(stripRowCount(s.plan))
+          case s: SubqueryExpression => hasRowSelectingLimit(s.plan)
+          case _ => false
+        })
+  }
+
+  /**
+   * Strips the operators at the root of `plan` that change at most its number of rows. Which rows
+   * a limit among them keeps does not change how many rows the stripped operators return.
+   */
+  private def stripRowCount(plan: LogicalPlan): LogicalPlan = plan match {
+    case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail | _: Project | _: Sort |
+         _: SubqueryAlias =>
+      stripRowCount(plan.children.head)
+    case _ => plan
+  }
+
+  /** Whether every row of `plan` has the same constant values, so only their number matters. */
+  private def returnsConstantRows(plan: LogicalPlan): Boolean = plan match {
+    case _: GlobalLimit | _: LocalLimit | _: Offset | _: Tail | _: Sort | _: SubqueryAlias =>
+      returnsConstantRows(plan.children.head)
+    case p: Project => p.projectList.forall {
+      case Alias(child, _) => child.foldable
+      case e => e.foldable
+    }
+    case _ => false
   }
 
   private def validateNoOuterReferencesAcrossCTEBoundary(cteDef: CTERelationDef): Unit = {
@@ -238,12 +300,13 @@ case class InlineCTE(
       plan: LogicalPlan,
       cteMap: mutable.Map[Long, CTEReferenceInfo]): LogicalPlan = {
     plan match {
-      case WithCTE(child, cteDefs) =>
-        val notInlined = cteDefs.flatMap {cteDef =>
+      case withCTE @ WithCTE(child, cteDefs) =>
+        lazy val isCorrelated = SubExprUtils.hasOuterReferences(withCTE)
+        val notInlined = cteDefs.flatMap { cteDef =>
           val refInfo = cteMap(cteDef.id)
           if (refInfo.refCount > 0) {
             val newDef = refInfo.cteDef.copy(child = inlineCTE(refInfo.cteDef.child, cteMap))
-            val inlineDecision = shouldInline(newDef, refInfo.refCount)
+            val inlineDecision = shouldInline(newDef, refInfo.refCount, isCorrelated)
             cteMap(cteDef.id) = cteMap(cteDef.id).copy(
               cteDef = newDef, shouldInline = inlineDecision
             )
