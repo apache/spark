@@ -4997,8 +4997,14 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
               rows.groupBy(_.getInt(0)).values.forall(_.map(_.getDouble(1)).distinct.size == 1),
               s"expected one rand value per id for $joinType ($orderClause), got $rows")
             val plan = df.queryExecution.executedPlan
-            assert(collectAllShuffles(plan).isEmpty)
-            assert(plan.execute().getNumPartitions == 3)
+            if (orderClause.endsWith("DESC")) {
+              // Ordering descending cannot reorder `xs` below `rand(7)`, so it falls back to 1
+              // range shuffle.
+              assert(collectAllShuffles(plan).size == 1)
+            } else {
+              assert(collectAllShuffles(plan).isEmpty)
+              assert(plan.execute().getNumPartitions == 3)
+            }
           }
         }
 
@@ -5008,10 +5014,10 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             |SELECT /*+ MERGE(l, xl) */ xl.id, l.r, xl.data
             |FROM (SELECT id, rand(7) AS r FROM testcat.ns.xs) l
             |RIGHT JOIN testcat.ns.xl ON l.id = xl.id
-            |ORDER BY xl.id DESC
+            |ORDER BY xl.id
             |""".stripMargin)
         val rightRows = rightJoinDf.collect().toSeq
-        assert(rightRows.map(_.getInt(0)) == Seq(3, 2, 2, 1, 1, 1, 1))
+        assert(rightRows.map(_.getInt(0)) == Seq(1, 1, 1, 1, 2, 2, 3))
         assert(
           rightRows.groupBy(_.getInt(0)).values.forall(_.map(_.getDouble(1)).distinct.size == 1))
         assert(collectAllShuffles(rightJoinDf.queryExecution.executedPlan).isEmpty)
@@ -5024,10 +5030,10 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             |SELECT /*+ MERGE(l, xs) */ l.id, l.r, xs.data
             |FROM (SELECT id, rand(7) AS r, data FROM testcat.ns.xl) l
             |JOIN testcat.ns.xs ON l.id = xs.id
-            |ORDER BY l.id DESC
+            |ORDER BY l.id
             |""".stripMargin)
         val splitRows = splitNonDetDf.collect().toSeq
-        assert(splitRows.map(_.getInt(0)) == Seq(3, 2, 2, 1, 1, 1, 1))
+        assert(splitRows.map(_.getInt(0)) == Seq(1, 1, 1, 1, 2, 2, 3))
         val splitPlan = splitNonDetDf.queryExecution.executedPlan
         assert(collectAllShuffles(splitPlan).isEmpty)
         assert(splitPlan.execute().getNumPartitions == 7)
@@ -5402,6 +5408,68 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         assert(joinDescRows.toSet == j0Set)
         assert(joinDescRows.toSet.intersect(j1Set).isEmpty)
         assert(collectAllShuffles(joinDescDf.queryExecution.executedPlan).size == 1)
+      }
+    }
+  }
+
+  test("SPARK-60579: ORDER BY does not reorder scans below a non-deterministic expression") {
+    val cols = Array(Column.create("id", IntegerType))
+    createTable("xr", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.xr VALUES (1), (2), (3), (4), (5), (6)")
+    createTable("xr2", cols, Array(identity("id")))
+    sql("INSERT INTO testcat.ns.xr2 VALUES (1), (2), (3), (4), (5), (6)")
+
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+        val lowAscDf = sql(
+          "SELECT id FROM (SELECT id, rand(7) AS r FROM testcat.ns.xr) WHERE r < 0.5 ORDER BY id")
+        val highAscDf = sql(
+          "SELECT id FROM (SELECT id, rand(7) AS r FROM testcat.ns.xr) WHERE r >= 0.5 ORDER BY id")
+        val lowAscIds = lowAscDf.collect().map(_.getInt(0)).toSeq
+        val highAscIds = highAscDf.collect().map(_.getInt(0)).toSeq
+        assert(lowAscIds.intersect(highAscIds).isEmpty)
+        assert((lowAscIds ++ highAscIds).sorted == (1 to 6))
+        assert(collectAllShuffles(lowAscDf.queryExecution.executedPlan).isEmpty)
+        assert(collectAllShuffles(highAscDf.queryExecution.executedPlan).isEmpty)
+
+        val lowDescDf = sql(
+          "SELECT id FROM (SELECT id, rand(7) AS r FROM testcat.ns.xr) " +
+            "WHERE r < 0.5 ORDER BY id DESC")
+        assert(lowDescDf.collect().map(_.getInt(0)).toSeq == lowAscIds.reverse)
+        assert(collectAllShuffles(lowDescDf.queryExecution.executedPlan).size == 1)
+
+        // PartitioningCollection layout from an inner SPJ below a non-deterministic filter.
+        val joinLowAscDf = sql(
+          """
+            |SELECT a, b FROM (
+            |  SELECT /*+ MERGE(xr, xr2) */ xr.id AS a, xr2.id AS b, rand(7) AS r
+            |  FROM testcat.ns.xr JOIN testcat.ns.xr2 ON xr.id = xr2.id
+            |) WHERE r < 0.5 ORDER BY a
+            |""".stripMargin)
+        val joinHighAscDf = sql(
+          """
+            |SELECT a, b FROM (
+            |  SELECT /*+ MERGE(xr, xr2) */ xr.id AS a, xr2.id AS b, rand(7) AS r
+            |  FROM testcat.ns.xr JOIN testcat.ns.xr2 ON xr.id = xr2.id
+            |) WHERE r >= 0.5 ORDER BY a
+            |""".stripMargin)
+        val joinLowIds = joinLowAscDf.collect().map(_.getInt(0)).toSeq
+        val joinHighIds = joinHighAscDf.collect().map(_.getInt(0)).toSeq
+        assert(joinLowIds.intersect(joinHighIds).isEmpty)
+        assert((joinLowIds ++ joinHighIds).sorted == (1 to 6))
+
+        val joinLowDescDf = sql(
+          """
+            |SELECT a, b FROM (
+            |  SELECT /*+ MERGE(xr, xr2) */ xr.id AS a, xr2.id AS b, rand(7) AS r
+            |  FROM testcat.ns.xr JOIN testcat.ns.xr2 ON xr.id = xr2.id
+            |) WHERE r < 0.5 ORDER BY a DESC
+            |""".stripMargin)
+        assert(joinLowDescDf.collect().map(_.getInt(0)).toSeq == joinLowIds.reverse)
+        assert(collectAllShuffles(joinLowDescDf.queryExecution.executedPlan).size == 1)
       }
     }
   }
