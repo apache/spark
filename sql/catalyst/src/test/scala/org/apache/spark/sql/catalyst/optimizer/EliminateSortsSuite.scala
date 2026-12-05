@@ -453,6 +453,20 @@ class EliminateSortsSuite extends AnalysisTest {
     comparePlans(Optimize.execute(plan), plan)
   }
 
+  test("OFFSET output ordering: keep a local sort above OFFSET") {
+    withSQLConf(CASE_SENSITIVE.key -> "true", ORDER_BY_ORDINAL.key -> "false") {
+      val plan = testRelation.sortBy($"a".asc).offset(1).sortBy($"a".asc).analyze
+      comparePlans(Optimize.execute(plan), plan)
+    }
+  }
+
+  test("OFFSET output ordering: do not advertise the child's ordering") {
+    withSQLConf(CASE_SENSITIVE.key -> "true", ORDER_BY_ORDINAL.key -> "false") {
+      val offset = testRelation.sortBy($"a".asc).offset(1).analyze
+      assert(offset.outputOrdering.isEmpty, s"Unexpected ordering: ${offset.outputOrdering}")
+    }
+  }
+
   test("SPARK-40050: Remove Sort if there is a LocalLimit between Join and Sort") {
     val localLimitPlanA = LocalLimit(Literal(2), testRelation.orderBy($"a".asc))
     val localLimitPlanB = LocalLimit(Literal(2), testRelationB.orderBy($"d".asc))
