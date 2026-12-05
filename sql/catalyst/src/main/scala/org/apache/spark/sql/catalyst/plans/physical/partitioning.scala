@@ -1056,9 +1056,11 @@ case class KeyedPartitioning(
    *  - the expression *itself* is a cluster key, as a `years(ts)` under a clustering that names
    *    `years(ts)` rather than `ts`.
    *
-   * `EnsureRequirements.resolveKeyedPartitioning`, `PartitioningCollection.reportedSpecOf`,
-   * `keysSatisfy` and `projectablePositions` all read this, so the predicate deciding whether a
-   * projection is needed and the ones choosing the positions to project onto cannot drift apart.
+   * `EnsureRequirements.resolveKeyedPartitioning`, `EnsureRequirements.createKeyedShuffleSpecs`,
+   * `PartitioningCollection.reportedSpecOf`, `keysSatisfy` and `projectablePositions` all read
+   * this, so the predicate deciding whether a projection is needed and the ones choosing the
+   * positions to project onto, or refusing a spec that pairs on a position outside them, cannot
+   * drift apart.
    *
    * Not the same question as `KeyedShuffleSpec.keyPositions`, and the two must not be merged. That
    * one answers, per expression, which cluster key the expression is a function *of*. That is
@@ -1107,9 +1109,9 @@ case class KeyedPartitioning(
    * `EnsureRequirements.createKeyedShuffleSpecs` and `KeyedShuffleSpec.canCreatePartitioning` ask
    * it, so the config and the rule stay one rule rather than two spellings.
    *
-   * Only an expression over a single column covers that column. One over several, e.g. `b + c`,
-   * maps to no position (`KeyedShuffleSpec.keyPositions`), so its columns are not covered, also
-   * where the spec pairs the expression as its own cluster key. Unlike
+   * Only an expression over a single column counts for that column. One over several, e.g.
+   * `b + c`, maps to no position (`KeyedShuffleSpec.keyPositions`), so its columns do not count,
+   * also where the spec pairs the expression as its own cluster key. Unlike
    * `positionsCoveringClusterKeys`, this reads the references only, as `keyPositions` does. So it
    * counts a function of a cluster key that does not cover it (`KeyedPartitioning.coversKey`),
    * e.g. a bucket of a collated column, which `createShuffleSpec` projects away;
@@ -1261,7 +1263,16 @@ case class KeyedPartitioning(
       // order this one reports them. With the V2 co-partition key requirement on (see
       // `meetsCoPartitionKeyRequirement`), `canCreatePartitioning` also asks the keys to cover
       // every clustering key. Where `keyPositions` maps an expression to nothing,
-      // `canCreatePartitioning` turns the spec away. For an expression that is no cluster key and
+      // `canCreatePartitioning` turns the spec away. A layout narrows too where a position maps to
+      // a cluster key it does not cover (`KeyedPartitioning.coversKey`) and is not itself a
+      // cluster key, e.g. a bucket of a collated column. A marked claim with such a position is
+      // refused by `keysSatisfy`. An unmarked one is refused, or has the position projected away
+      // below (`projectablePositions`), or, where no position can be projected onto, e.g. beside an
+      // own-key position whose reference is no cluster key, such as a join key `x + 1`, is returned
+      // unprojected with the position in it. `canCreatePartitioning` turns such a spec away as a
+      // template, since `keyPositions` maps the own-key position to nothing, and
+      // `EnsureRequirements.createKeyedShuffleSpecs` does not offer it for pairing either, since
+      // the sides would meet through the position. For an expression that is no cluster key and
       // no function of one, nothing is lost: `keysSatisfy` does not call such a child grouped
       // either. An expression that *is* a cluster key is the identity form, which cannot serve as
       // a template but does pair as it stands through `areKeysCompatible`'s identity clause,
@@ -1281,7 +1292,10 @@ case class KeyedPartitioning(
       // `keyPositions` maps an expression's single *reference* onto the clustering, so this is
       // reachable for a clustering that names the partition expression itself, where `keysSatisfy`
       // says yes and this finds nothing. It is reachable for an expression over several columns
-      // too, e.g. `bucket(4, b + c)`. Return the unprojected spec, as above.
+      // too, e.g. `bucket(4, b + c)`. A layout whose positions each read a column but none of
+      // which covers a cluster key (`KeyedPartitioning.coversKey`), e.g. `[bucket(n, s)]` over a
+      // collated `s`, would find nothing either, but `keysSatisfy` refuses it before a spec is
+      // made. Return the unprojected spec, as above.
       if (joinKeyPositions.isEmpty && expressions.nonEmpty) {
         return result
       }
@@ -1418,10 +1432,11 @@ object KeyedPartitioning {
     }
 
   /**
-   * Whether values that `dataType` deems equal have the same bytes, see `coversKey`. A map's keys
-   * are not asked about, as `NormalizeFloatingNumbers.needNormalize` does not: a map is never
-   * compared as a cluster key, since an aggregate groups it under a new exprId
-   * (`InsertMapSortInAggregate`), and a join or a window cannot key on it.
+   * Whether values that `dataType` deems equal have the same bytes, see `coversKey`. The floating
+   * point check does not ask about a map's keys, as `NormalizeFloatingNumbers.needNormalize` does
+   * not, while the collation check does: a map is never compared as a cluster key, since an
+   * aggregate groups it under a new exprId (`InsertMapSortInAggregate`), and a join or a window
+   * cannot key on it.
    */
   private def equalValuesStoredAlike(dataType: DataType): Boolean =
     UnsafeRowUtils.isBinaryStable(dataType) && !NormalizeFloatingNumbers.needNormalize(dataType)
@@ -1446,12 +1461,13 @@ object KeyedPartitioning {
    * `extraction` is whether `e` is a column, or a part of one: a field of a struct, the field of
    * each struct in an array, or an array element (`arr[i]`, `element_at`, `try_element_at`), in
    * any nesting. Each maps equal values of its input to equal values. Wider than `isReference`,
-   * which is what a scan may report. An element counts only at a stable index: one that is
-   * deterministic, and whose own paths store equal values alike. An index computed from a collated
-   * string or a floating point value can pick different elements for 'A' and 'a', or for `0.0` and
-   * `-0.0`, just as a transform of them can map them to different keys. A stable index may read
-   * other columns: it is then a second reference, so the part covers a clustering only where that
-   * names the index's columns too. Conservatively, not an `element_at` with a default value.
+   * which is what `supportsExpressions` admits. An element counts only at a stable index: one
+   * that is deterministic, and whose own paths store equal values alike. An index computed from a
+   * collated string or a floating point value can pick different elements for 'A' and 'a', or for
+   * `0.0` and `-0.0`, just as a transform of them can map them to different keys. A stable index
+   * may read other columns: it is then a second reference, so the part covers a clustering only
+   * where that names the index's columns too. Conservatively, not an `element_at` with a default
+   * value.
    *
    * `paths` are the parts of columns `e` reads: `e` itself if it is one, or else each outermost
    * one in it, those of an index included. One pass, since an index's paths are both what decides
@@ -2390,9 +2406,11 @@ case class IdentityReducer(transform: TransformExpression) extends Reducer[Any, 
  *                         consumer can be laid out on, and so does the second where every
  *                         partition expression covers a clustering key. A marked claim that
  *                         narrows does not: one `keyPositions` entry is empty there, which
- *                         `canCreatePartitioning` turns away. Pairing is a separate question:
- *                         `areKeysCompatible` reads the identity form as well. With the V2
- *                         co-partition key requirement on (see
+ *                         `canCreatePartitioning` turns away, or a position maps to a cluster key
+ *                         it does not cover (`KeyedPartitioning.coversKey`) and is not itself a
+ *                         cluster key, which `keysSatisfy` refuses before a spec is made.
+ *                         Pairing is a separate question: `areKeysCompatible` reads the identity
+ *                         form as well. With the V2 co-partition key requirement on (see
  *                         `KeyedPartitioning.meetsCoPartitionKeyRequirement`), a spec that can be
  *                         laid out on also needs the keys to cover every clustering key. See
  *                         `KeyedPartitioning.createShuffleSpec`.
@@ -2416,14 +2434,14 @@ case class KeyedShuffleSpec(
    *
    * `createPartitioning` rebuilds the expression over another clustering from this, and
    * `areKeysCompatible` reads it as the reference form, one of the two forms a pair can meet
-   * through. Both readings need the cluster key the expression consumes, which is why this looks
-   * at the expression's reference and not at the expression itself. An expression that *is* a
-   * cluster key therefore maps to nothing here, while
-   * `KeyedPartitioning.positionsCoveringClusterKeys` counts it and `identityPositions` maps it for
-   * the pairing. And a function of a key whose equal values are stored differently, e.g. a bucket
-   * of a collated column, maps to that key here, while that method does not count it, since such a
-   * function can split rows that share the key (`KeyedPartitioning.coversKey`). See
-   * `positionsCoveringClusterKeys` for why the two stay apart.
+   * through. Both readings need the cluster key the expression consumes, which is why this looks at
+   * the expression's reference and not at the expression itself. An expression that *is* a cluster
+   * key therefore maps to nothing here, while `KeyedPartitioning.positionsCoveringClusterKeys`
+   * counts it and `identityPositions` maps it for the pairing. And a function of a key whose equal
+   * values are stored differently, e.g. a bucket of a collated column, maps to that key here, while
+   * `positionsCoveringClusterKeys` does not count it, since such a function can split rows that
+   * share the key (`KeyedPartitioning.coversKey`). See `positionsCoveringClusterKeys` for why the
+   * two stay apart.
    *
    * Only an expression with a single reference maps to a position. With one reference, "some
    * reference is a cluster key" and "every reference is" are the same statement, which is what

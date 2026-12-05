@@ -1063,8 +1063,9 @@ case class EnsureRequirements(
    * Close to what `ValidateRequirements` asks of a finished plan, but not the same question, and
    * the difference is deliberate. This goes through `createKeyedShuffleSpecs`, so it also applies
    * `V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION`, admits a member on `keysMaySatisfy`,
-   * and looks at keyed members only. The per-side half is the validator's: `satisfies`, which is
-   * strict, so a child that still needs a node answers no.
+   * refuses a spec that pairs on a position not covering its cluster key, and looks at keyed
+   * members only. The per-side half is the validator's: `satisfies`, which is strict, so a child
+   * that still needs a node answers no.
    *
    * Both sides also have to answer with an unprojected spec. A projected one describes the layout a
    * [[GroupPartitionsExec]] would emit rather than the one the child has, so two sides can agree
@@ -1198,10 +1199,11 @@ case class EnsureRequirements(
    * Every spec a co-partitioned child can offer for the given distribution, one per
    * [[KeyedPartitioning]] in its partitioning that can serve it and passes the co-partition key
    * requirement below. That requirement is on by default and is what usually leaves a collection
-   * with a single candidate. A [[PartitioningCollection]] yields them in member order, nested
-   * collections included, and the caller picks. Returning only the first would decide by
-   * enumeration order which member the join is planned on, and only the caller comparing the two
-   * sides knows which member pairs with the other side's.
+   * with a single candidate. A spec that pairs on a position mapping to a cluster key it does not
+   * cover (`KeyedPartitioning.coversKey`) is not offered either. A [[PartitioningCollection]]
+   * yields them in member order, nested collections included, and the caller picks. Returning only
+   * the first would decide by enumeration order which member the join is planned on, and only the
+   * caller comparing the two sides knows which member pairs with the other side's.
    *
    * A spec describes what the child's [[KeyedPartitioning]] reports once this rule has grouped it.
    * The question is `keysMaySatisfy` rather than `satisfies`, because the caller plans from the
@@ -1240,8 +1242,18 @@ case class EnsureRequirements(
         // cover the key (`KeyedPartitioning.coversKey`), e.g. a bucket of a collated column, whose
         // reference the requirement still counted. So ask the requirement of that layout too, as
         // `KeyedShuffleSpec.canCreatePartitioning` does.
-        Option.when(spec.joinKeyPositions.isEmpty ||
-          spec.partitioning.meetsCoPartitionKeyRequirement(distribution))(spec)
+        //
+        // A spec left unprojected, because no position could be projected onto, can still hold a
+        // position that maps to a cluster key it does not cover, e.g. a bucket of a collated column
+        // beside a join key expression `x + 1` that is itself a cluster key. Paired as it stands,
+        // the sides would meet through that position, which keeps equal values such as 'A' and 'a'
+        // apart. So such a spec is not offered.
+        val covering = spec.partitioning.positionsCoveringClusterKeys(distribution)
+        val pairsOnUncovered = spec.keyPositions.indices.exists { i =>
+          spec.keyPositions(i).nonEmpty && !covering.contains(i)
+        }
+        Option.when(!pairsOnUncovered && (spec.joinKeyPositions.isEmpty ||
+          spec.partitioning.meetsCoPartitionKeyRequirement(distribution)))(spec)
       } else {
         None
       }

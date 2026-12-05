@@ -23,7 +23,7 @@ import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, AttributeReference, Cast, CollationAwareMurmur3Hash, ElementAt, Expression, GetArrayItem, GetArrayStructFields, GetStructField, Literal, Pmod, Rand, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast, CollationAwareMurmur3Hash, ElementAt, Expression, GetArrayItem, GetArrayStructFields, GetStructField, Length, Literal, Pmod, Rand, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
@@ -515,6 +515,13 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     // A function of a binary string built over a collated column, as a broadcast join builds over
     // a build side's key `s COLLATE UTF8_BINARY`, is a function of the collated column.
     checkSatisfied(transformedBy(Cast(s, StringType)), ClusteredDistribution(Seq(s)), false)
+    // But that expression as a cluster key of its own is covered as it stands, as the layout a
+    // one-side shuffle lays out over a join key `s COLLATE UTF8_BINARY` is: its reference `s` is
+    // not a cluster key there, so only the expression itself counts.
+    val binaryOfS = Cast(s, StringType)
+    assert(KeyedPartitioning(Seq(binaryOfS),
+      Seq(InternalRow(UTF8String.fromString("a")), InternalRow(UTF8String.fromString("b"))))
+      .positionsCoveringClusterKeys(ClusteredDistribution(Seq(binaryOfS))) == Set(0))
 
     // In a layout of several positions, only a covering one is kept to project onto.
     val id = AttributeReference("id", IntegerType)()
@@ -579,18 +586,25 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     val byColumn = transformedBy(GetStructField(GetArrayItem(array, i), 0))
     checkSatisfied(byColumn, ClusteredDistribution(Seq(array, i)), true)
     checkSatisfied(byColumn, onArray, false)
-    // Not an index computed from a collated or floating point column, which can pick different
-    // elements for equal values, as a key of its own or under a transform.
-    Seq(AttributeReference("c", lcase)(), AttributeReference("f", DoubleType)()).foreach { col =>
-      val index = Cast(col, IntegerType)
-      val onBoth = ClusteredDistribution(Seq(array, col))
-      checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, index), 0)),
-        Seq(InternalRow(1), InternalRow(2))), onBoth, false)
-      checkSatisfied(transformedBy(GetStructField(ElementAt(array, index), 0)), onBoth, false)
-      // Nor one that reads such a column along with a stable one.
-      val mixedIndex = Add(i, Cast(col, IntegerType))
-      checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, mixedIndex), 0)),
-        Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, i, col)), false)
+    // Not an index computed from a collated or floating point column, as a key of its own or
+    // under a transform. Such an index can pick different elements for equal values, as
+    // `ascii(c)` does for 'A' and 'a', and `length(CAST(f AS STRING))` for 0.0 and -0.0. Spark
+    // cannot tell one that does not, e.g. `CAST(f AS INT)`, from one that does, so it refuses
+    // that one too, conservatively.
+    val lc = AttributeReference("c", lcase)()
+    val dbl = AttributeReference("f", DoubleType)()
+    Seq(lc -> Ascii(lc), dbl -> Length(Cast(dbl, StringType)), lc -> Cast(lc, IntegerType),
+        dbl -> Cast(dbl, IntegerType)).foreach { case (col, index) =>
+      withClue(s"index ${index.sql}: ") {
+        val onBoth = ClusteredDistribution(Seq(array, col))
+        checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, index), 0)),
+          Seq(InternalRow(1), InternalRow(2))), onBoth, false)
+        checkSatisfied(transformedBy(GetStructField(ElementAt(array, index), 0)), onBoth, false)
+        // Nor one that reads such a column along with a stable one.
+        val mixedIndex = Add(i, index)
+        checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, mixedIndex), 0)),
+          Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, i, col)), false)
+      }
     }
     // Nor an element of a map, which `element_at` also reads, nor one with a default value.
     val map = AttributeReference("m", MapType(IntegerType, DoubleType))()

@@ -3653,6 +3653,40 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62150: a semi-join does not pair a bucket of a collated column beside a join key " +
+      "expression") {
+    // A broadcast hash join reports the streamed side's `(identity(id), bucket(n, s))` over its
+    // build key `d.x + 1`, which is itself the semi-join's cluster key, so the bucket of `s` sits
+    // beside it unprojected. Pairing two such layouts would meet the sides through the bucket,
+    // which keeps 'A' and 'a' apart.
+    withFunction(UnboundStringBucketFunction) {
+      val cols =
+        Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
+      Seq("t1" -> "(1, 'A'), (2, 'b')", "t2" -> "(1, 'a'), (2, 'B')").foreach { case (t, rows) =>
+        createTable(t, cols, Array(identity("id"), bucket(separatingBucketCount, "s")))
+        sql(s"INSERT INTO testcat.ns.$t VALUES $rows")
+      }
+      Seq("d1", "d2").foreach { t =>
+        createTable(t, Array(Column.create("x", IntegerType)), Array.empty)
+        sql(s"INSERT INTO testcat.ns.$t VALUES (0), (1)")
+      }
+      val exists = "SELECT /*+ BROADCAST(d1) */ t1.id FROM testcat.ns.t1 JOIN testcat.ns.d1 " +
+        "ON t1.id = d1.x + 1 WHERE EXISTS (SELECT /*+ BROADCAST(d2) */ 1 FROM testcat.ns.t2 " +
+        "JOIN testcat.ns.d2 ON t2.id = d2.x + 1 WHERE d2.x + 1 = d1.x + 1 AND t2.s = t1.s)"
+      for (allowSubset <- Seq("true", "false"); requireAll <- Seq("true", "false")) {
+        withSQLConf(
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> allowSubset,
+            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> requireAll) {
+          withClue(s"allowKeysSubsetOfPartitionKeys=$allowSubset, " +
+              s"requireAllClusterKeysForCoPartition=$requireAll: ") {
+            checkAnswer(sql(exists), Seq(Row(1), Row(2)))
+            checkAnswer(sql(exists.replace("WHERE EXISTS", "WHERE NOT EXISTS")), Nil)
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-62150: a layout over a part of a column as a key of its own still clusters it") {
     // A broadcast hash join reports the streamed side's layout over the build side's key, here a
     // field of a struct or of an array's element. Such a part keeps rows that share the struct or
