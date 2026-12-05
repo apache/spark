@@ -734,6 +734,92 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     )
   }
 
+  test("Outer aggregates in a HAVING subquery with lateral column aliases") {
+    // The lateral alias resolution rewrites the Aggregate under a resolved HAVING Filter into
+    // Projects over the Aggregate. An aggregate of the outer query in a correlated subquery of the
+    // HAVING condition must still be resolved, so that every query returns the result of the same
+    // query with its lateral aliases written out.
+    val t = "VALUES (1100), (1250) AS t(th)"
+    Seq(
+      // (SELECT list, the SELECT list with its lateral aliases written out, HAVING, result)
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 2, true) :: Row(6, 1, false) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"NOT EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(2, 2, true) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"(SELECT count(*) FROM $t WHERE t.th >= min($testTable.bonus)) = 1",
+        Row(2, 2, true) :: Row(6, 1, false) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"max(bonus) + 50 IN (SELECT th FROM $t WHERE t.th > min($testTable.bonus))",
+        Row(1, 2, true) :: Row(6, 1, false) :: Nil),
+      ("dept, count(*) AS cnt, cnt > 1 AS multi",
+        "dept, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM $t " +
+          s"WHERE t.th BETWEEN min($testTable.bonus) AND max($testTable.bonus))",
+        Row(1, 2, true) :: Row(2, 2, true) :: Nil),
+      // The aggregate of the subquery is also aliased and referenced in the SELECT list.
+      ("dept, max(bonus) AS mb, mb + 100 AS mb100",
+        "dept, max(bonus) AS mb, max(bonus) + 100 AS mb100",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 1200, 1300) :: Row(6, 1200, 1300) :: Nil),
+      // Chained lateral aliases.
+      ("dept, count(*) AS cnt, cnt + 1 AS c1, c1 > 2 AS big",
+        "dept, count(*) AS cnt, count(*) + 1 AS c1, count(*) + 1 > 2 AS big",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 2, 3, true) :: Row(6, 1, 2, false) :: Nil),
+      // A lateral alias that renames a lateral alias computed by the Project below it.
+      ("dept, count(*) AS cnt, cnt + 1 AS c1, c1 AS c2",
+        "dept, count(*) AS cnt, count(*) + 1 AS c1, count(*) + 1 AS c2",
+        s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
+        Row(1, 2, 3, 3) :: Row(6, 1, 2, 2) :: Nil),
+      // The subquery also references a grouping column, which the SELECT list renames.
+      ("dept AS d, count(*) AS cnt, cnt > 1 AS multi",
+        "dept AS d, count(*) AS cnt, count(*) > 1 AS multi",
+        s"EXISTS (SELECT 1 FROM $t " +
+          s"WHERE t.th > max($testTable.bonus) AND $testTable.dept < 6)",
+        Row(1, 2, true) :: Nil)
+    ).foreach { case (selectList, inlineSelectList, having, expected) =>
+      def query(list: String): String =
+        s"SELECT $list FROM $testTable GROUP BY dept HAVING $having"
+      checkAnswer(sql(query(inlineSelectList)), expected)
+      // The single-pass analyzer does not resolve the queries with lateral column aliases yet.
+      withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        checkAnswer(sql(query(selectList)), expected)
+      }
+    }
+  }
+
+  test("Outer aggregates in a HAVING subquery with lateral column aliases - unaffected queries") {
+    // A HAVING subquery that references a grouping column, not an aggregate, of the outer query.
+    checkAnswer(
+      sql(s"SELECT dept, count(*) AS cnt, cnt > 1 AS multi FROM $testTable GROUP BY dept " +
+        s"HAVING EXISTS (SELECT 1 FROM VALUES (1), (6) AS s(d) WHERE s.d = $testTable.dept)"),
+      Row(1, 2, true) :: Row(6, 1, false) :: Nil)
+    // A HAVING subquery without outer references, under a lateral alias that renames a lateral
+    // alias computed by the Project below it.
+    checkAnswer(
+      sql(s"SELECT dept, count(*) AS cnt, cnt + 1 AS c1, c1 AS c2 FROM $testTable GROUP BY dept " +
+        "HAVING c2 > (SELECT 2)"),
+      Row(1, 2, 3, 3) :: Row(2, 2, 3, 3) :: Nil)
+    // A WHERE subquery over the result of an aggregation with lateral column aliases.
+    checkAnswer(
+      sql(s"SELECT * FROM (SELECT dept, count(*) AS cnt, cnt > 1 AS multi FROM $testTable " +
+        "GROUP BY dept) agg WHERE EXISTS (SELECT 1 FROM VALUES (2) AS s(c) WHERE s.c = agg.cnt)"),
+      Row(1, 2, true) :: Row(2, 2, true) :: Nil)
+    // An outer aggregate in a WHERE subquery of a query without aggregation is still invalid.
+    val e = intercept[AnalysisException] {
+      sql(s"SELECT dept, bonus AS b, b + 1 FROM $testTable " +
+        s"WHERE EXISTS (SELECT 1 FROM VALUES (1100) AS t(th) WHERE t.th > max($testTable.bonus))")
+    }
+    assert(e.getCondition == "INVALID_WHERE_CONDITION")
+  }
+
   test("Lateral alias chaining") {
     // Project
     checkAnswer(
