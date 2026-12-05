@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import unittest
 
-import agent_docs_lint as lint
+from agent_docs import agent_docs_lint as lint
 
 
 class AgentDocsLintTestBase(unittest.TestCase):
@@ -206,7 +206,3 @@ class MainTests(AgentDocsLintTestBase):
         code, out = self.run_main("--strict", "--exceptions", "missing.txt")
         self.assertEqual(code, 1)
         self.assertIn("missing.txt: exceptions file not found", out)
-
-
-if __name__ == "__main__":
-    unittest.main()

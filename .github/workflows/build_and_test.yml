@@ -115,6 +115,7 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
+          lint_agent_docs=`./dev/is-changed.py -m lint-agent-docs`
           lint_python=true
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
@@ -197,6 +198,7 @@ jobs:
               \"tpcds-1g\": \"$tpcds\",
               \"docker-integration-tests\": \"$docker\",
               \"lint\" : \"true\",
+              \"lint-agent-docs\" : \"$lint_agent_docs\",
               \"lint-python\" : \"$lint_python\",
               \"java25\" : \"$java25\",
               \"docs\" : \"$docs\",
@@ -813,9 +815,13 @@ jobs:
       with:
         java-version: ${{ inputs.java }}
         free-disk-space: container
+    # The callers that pass `jobs` without `lint-agent-docs`, e.g. scheduled builds, run this step.
     - name: Agent instruction files check
-      if: hashFiles('dev/agent_docs_lint.py') != ''
-      run: python3.12 ./dev/agent_docs_lint.py --strict
+      if: fromJson(needs.precondition.outputs.required).lint-agent-docs != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-agent-docs
     - name: License test
       run: ./dev/check-license
     - name: Dependencies test
