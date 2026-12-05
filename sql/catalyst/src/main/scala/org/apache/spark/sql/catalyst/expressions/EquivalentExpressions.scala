@@ -158,7 +158,9 @@ class EquivalentExpressions(
   //   3. HigherOrderFunction: lambda functions operate in the context of local lambdas and can't
   //        be called outside of that scope, only always-evaluated arguments can be evaluated
   //        ahead of time.
-  //   4. Any other expression: use its children up to and including the first nullable one.
+  //   4. `And`/`Or`/`In`: their short-circuit is on a value or a match, not on NULL, so the
+  //        nullable-guard rule does not apply; use all children.
+  //   5. Any other expression: use its children up to and including the first nullable one.
   //        A child after a nullable child is evaluated only when the earlier child is not
   //        NULL, so it is conditional like a branch of `If` / `CaseWhen` (SPARK-62644).
   //        See `conditionalChildren`.
@@ -177,6 +179,12 @@ class EquivalentExpressions(
     // `updateExprTree` the input itself rather than the operand its peel lands on.
     case c: ConditionalExpression => c.alwaysEvaluatedInputs.map(skipForShortcut)
     case h: HigherOrderFunction => h.alwaysEvaluatedArguments
+    // `And`/`Or`/`In` override the default `BinaryExpression.eval` and short-circuit on a
+    // value or a match, not on NULL: `And.eval` and `Or.eval` still evaluate the right
+    // child when the left is NULL, and `In.eval` still evaluates later list elements when
+    // an earlier one is NULL. The nullable-guard rule would be wrong for them, and their
+    // short-circuit is already handled by `skipForShortcut`.
+    case _: And | _: Or | _: In => expr.children
     case other => conditionalChildren(other)
   }
 

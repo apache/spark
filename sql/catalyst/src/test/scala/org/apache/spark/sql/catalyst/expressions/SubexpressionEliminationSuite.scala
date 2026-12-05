@@ -749,7 +749,9 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
   }
 
   test("With exposes independent subexpressions but not unbound references") {
-    val input = AttributeReference("input", IntegerType)()
+    // Non-nullable on purpose: this test is about what `With` exposes, and a nullable
+    // input would let the SPARK-62644 rule hide `shared` behind the nullable `ref`.
+    val input = AttributeReference("input", IntegerType, nullable = false)()
     val shared = Add(input, Literal(1))
     val expression = With(input) { case Seq(ref) =>
       Add(ref, Multiply(shared, shared))
@@ -763,7 +765,9 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
   }
 
   test("With candidates must bind references in their lexical scope") {
-    val input = AttributeReference("input", IntegerType)()
+    // Non-nullable on purpose: this test is about where `With` binds references, and a
+    // nullable input would let the SPARK-62644 rule hide `shared` behind the nullable refs.
+    val input = AttributeReference("input", IntegerType, nullable = false)()
     val shared = Add(input, Literal(1))
     var inner: Expression = null
     val outer = With(input) { case Seq(outerRef) =>
