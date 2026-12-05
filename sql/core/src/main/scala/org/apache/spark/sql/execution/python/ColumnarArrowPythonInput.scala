@@ -27,7 +27,9 @@ import org.apache.arrow.vector.ipc.WriteChannel
 import org.apache.arrow.vector.ipc.message.MessageSerializer
 
 import org.apache.spark.api.python.BasePythonRunner
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
 
@@ -57,29 +59,37 @@ private[python] trait ColumnarArrowPythonInput
   private lazy val arrowWriter: ArrowWriter = ArrowWriter.create(root)
   private lazy val unloader: VectorUnloader =
     ArrowCompressionUtils.createVectorUnloader(root, codec)
+  private val maxRecordsPerBatch = {
+    val limit = SQLConf.get.arrowMaxRecordsPerBatch
+    if (limit > 0) limit else Int.MaxValue
+  }
+  private val maxBytesPerBatch = SQLConf.get.arrowMaxBytesPerBatch
+  private var pendingRows: Iterator[InternalRow] = Iterator.empty
 
   protected def writeNextBatchToArrowStream(
       root: VectorSchemaRoot,
       writer: ArrowStreamWriter,
       dataOut: DataOutputStream,
       inputIterator: Iterator[ColumnarBatch]): Boolean = {
-    if (inputIterator.hasNext) {
+    val startData = dataOut.size()
+    // Even hasNext on the input iterator can release the previous scan batch.
+    // Drain all its rows before requesting another one.
+    if (pendingRows.hasNext) {
+      writeRowBatch(writer, dataOut)
+    } else if (inputIterator.hasNext) {
       val batch = inputIterator.next()
-      val startData = dataOut.size()
-
       if (isArrowBacked(batch)) {
         writeArrowDirect(batch, dataOut)
       } else {
-        writeRowByRow(batch, dataOut)
+        pendingRows = selectColumns(batch).rowIterator().asScala
+        writeRowBatch(writer, dataOut)
       }
-
-      val deltaData = dataOut.size() - startData
-      pythonMetrics("pythonDataSent") += deltaData
-      true
     } else {
       super[PythonArrowInput].close()
-      false
+      return false
     }
+    pythonMetrics("pythonDataSent") += dataOut.size() - startData
+    true
   }
 
   /**
@@ -91,7 +101,7 @@ private[python] trait ColumnarArrowPythonInput
    * struct encodings from an Arrow-cache scan, a var-width offset width disagreeing with the
    * declared one, a tagged struct carrying extra children the declared canonical field lacks,
    * dictionary-encoded data, ...) would make the header and body disagree, which the worker
-   * decodes as silently shifted buffers or rejects. Such batches take writeRowByRow instead,
+   * decodes as silently shifted buffers or rejects. Such batches take writeRowBatch instead,
    * which re-encodes through ArrowWriter under the declared schema -- including its
    * DATETIME_OVERFLOW guards for values the interchange encoding cannot represent at all.
    */
@@ -132,26 +142,15 @@ private[python] trait ColumnarArrowPythonInput
   }
 
   /**
-   * Fallback path: iterate rows from the ColumnarBatch and write via ArrowWriter,
-   * same as the existing row-based path. No performance regression compared to
-   * ColumnarToRow + ArrowWriter.
+   * Convert one record batch at a time: its values (e.g. padded CHARs) can take much more
+   * space in the Arrow vectors than in the source batch.
    */
-  private def writeRowByRow(batch: ColumnarBatch, dataOut: DataOutputStream): Unit = {
-    val selectedBatch = selectColumns(batch)
-    val rowIter = selectedBatch.rowIterator().asScala
-    while (rowIter.hasNext) {
-      arrowWriter.write(rowIter.next())
+  private def writeRowBatch(writer: ArrowStreamWriter, dataOut: DataOutputStream): Unit = {
+    BatchedPythonArrowInput.writeSizedBatch(
+      arrowWriter, writer, pendingRows, maxBytesPerBatch, maxRecordsPerBatch, unloader, dataOut)
+    if (!pendingRows.hasNext) {
+      pendingRows = Iterator.empty
     }
-    arrowWriter.finish()
-
-    val recordBatch = unloader.getRecordBatch()
-    try {
-      val writeChannel = new WriteChannel(Channels.newChannel(dataOut))
-      MessageSerializer.serialize(writeChannel, recordBatch)
-    } finally {
-      recordBatch.close()
-    }
-    arrowWriter.reset()
   }
 
   /**

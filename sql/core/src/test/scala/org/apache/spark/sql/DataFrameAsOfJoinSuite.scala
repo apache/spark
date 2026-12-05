@@ -813,6 +813,7 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
           renamed()
         },
         condition = "ASSIGNMENT_ARITY_MISMATCH",
+        sqlState = "42802",
         parameters = Map("numTarget" -> "5", "numExpr" -> "6"))
       val legacy = withSQLConf(
           SQLConf.LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true") {

@@ -197,6 +197,16 @@ case class ExternalLookupRelation(relation: DataSourceV2Relation)
 
 /** Finds the table that an external lookup join would read. */
 object ExternalLookupRelations {
+  /**
+   * Whether external lookup joins are enabled. When they are not, Spark behaves as it did before
+   * external lookup joins: it ignores the `EXTERNAL_LOOKUP` hint, plans every join as an ordinary
+   * join, and fails a lookup-only table as a table without batch reads. A plan analyzed while
+   * they were enabled, such as a DataFrame, can keep its hint markers and lookup-only relations,
+   * so the rules that read them ask this too. They ask only after the pattern bits of a plan show
+   * the hint or a lookup-only relation, so an ordinary query does not read the configuration.
+   */
+  def lookupJoinsEnabled: Boolean = SQLConf.get.getConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED)
+
   /** The table of a DSv2 relation, including the placeholder of a lookup-only table. */
   def table(plan: LogicalPlan): Option[Table] = plan match {
     case relation: DataSourceV2Relation => Some(relation.table)
