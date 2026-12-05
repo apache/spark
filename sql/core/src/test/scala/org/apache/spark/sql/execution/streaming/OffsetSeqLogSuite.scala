@@ -85,6 +85,20 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-61381: old checkpoints count inexact join cutoff terms as exact") {
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT
+    val (_, offsets) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsets.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    val restored = new SQLConf
+    restored.setConf(entry, false)
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    assert(restored.getConf(entry))
+
+    assert(!spark.sessionState.conf.getConf(entry))
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+  }
+
   test("streaming EXCEPT compatibility defaults to legacy behavior for old checkpoints") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

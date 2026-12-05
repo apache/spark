@@ -17,8 +17,11 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import java.time.{Instant, ZoneOffset}
+import java.time.zone.ZoneRules
 import java.util.Locale
 
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
@@ -27,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_SECOND}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -84,8 +87,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // to `probing`: truncated toward zero, and 1 ms lower for a non-strict comparison.
     def loosestOffsetMs(bounded: Attribute, probing: Attribute): Option[Long] =
       exactComparisons.flatMap { comparison =>
+        // The kept comparisons cast no event time to a number, add no months, and add whole days
+        // only in a zone with a fixed offset, where a day is 24 hours, so the earlier counting is
+        // exact for them.
         def solve(watermark: Long): Option[Long] = getStateValueWatermark(
-          AttributeSet(Seq(bounded)), AttributeSet(Seq(probing)), Some(comparison), Some(watermark))
+          AttributeSet(Seq(bounded)), AttributeSet(Seq(probing)), Some(comparison), Some(watermark),
+          inexactTermsAsExact = true)
         for {
           atZero <- solve(0L)
           atShift <- solve(rangeScanOffsetCheckMs)
@@ -123,10 +130,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * offset, such as UTC, a day is always 24 hours.
    */
   def hasCalendarInterval(expr: Expression): Boolean = {
-    // A zone that is missing or cannot be resolved counts as one whose offset changes.
-    def hasFixedOffset(timeZoneId: Option[String]): Boolean = timeZoneId.exists { zone =>
-      try DateTimeUtils.getZoneId(zone).getRules.isFixedOffset catch { case NonFatal(_) => false }
-    }
+    def hasFixedOffset(timeZoneId: Option[String]): Boolean =
+      zoneRules(timeZoneId).exists(_.isFixedOffset)
     def isCalendarInterval(interval: Expression, timeZoneId: Option[String]): Boolean = {
       // An interval that cannot be evaluated here counts as one with months.
       val value = if (interval.foldable) {
@@ -167,13 +172,16 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * @param attributesWithEventWatermark  attributes of the other side which has a watermark column
    * @param joinCondition                 join condition
    * @param eventWatermark                watermark defined on the input event data
+   * @param inexactTermsAsExact           whether to count whole days and casts to numbers as
+   *                                      exact, as before SPARK-61381; see [[collectTerms]]
    * @return state value watermark in milliseconds, is possible.
    */
   def getStateValueWatermark(
       attributesToFindStateWatermarkFor: AttributeSet,
       attributesWithEventWatermark: AttributeSet,
       joinCondition: Option[Expression],
-      eventWatermark: Option[Long]): Option[Long] = {
+      eventWatermark: Option[Long],
+      inexactTermsAsExact: Boolean): Option[Long] = {
 
     // If condition or event time watermark is not provided, then cannot calculate state watermark
     if (joinCondition.isEmpty || eventWatermark.isEmpty) return None
@@ -183,8 +191,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
 
     def getStateWatermarkSafely(l: Expression, r: Expression): Option[Long] = {
       try {
-        getStateWatermarkFromLessThenPredicate(
-          l, r, attributesToFindStateWatermarkFor, attributesWithEventWatermark, eventWatermark)
+        getStateWatermarkFromLessThenPredicate(l, r, attributesToFindStateWatermarkFor,
+          attributesWithEventWatermark, eventWatermark, inexactTermsAsExact)
       } catch {
         case NonFatal(e) =>
           logWarning(log"Error trying to extract state constraint from condition " +
@@ -227,13 +235,17 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * Canonical form:        rightTime-with-watermark + c1 + (-c2) + (-leftTime) < 0
    * Solving for rightTime: rightTime-with-watermark + c1 + (-c2) < leftTime
    * With watermark value:  watermark-value + c1 + (-c2) < leftTime
+   *
+   * Unless `inexactTermsAsExact`, the result is lowered by the most that the inexact terms of the
+   * condition can be off; see [[collectTerms]].
    */
   private def getStateWatermarkFromLessThenPredicate(
       leftExpr: Expression,
       rightExpr: Expression,
       attributesToFindStateWatermarkFor: AttributeSet,
       attributesWithEventWatermark: AttributeSet,
-      eventWatermark: Option[Long]): Option[Long] = {
+      eventWatermark: Option[Long],
+      inexactTermsAsExact: Boolean): Option[Long] = {
 
     val attributesInCondition =
       leftExpr.collect { case a: AttributeReference => a } ++
@@ -258,7 +270,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Canonicalization step 2: extract commutative terms
     //    rightTime-with-watermark, c1, -leftTime, -c2
     // Equal terms still contribute separately to the arithmetic sum.
-    val terms = collectTerms(allOnLeftExpr)
+    val (terms, inexactMicros, floatRoundings) = collectTerms(allOnLeftExpr, inexactTermsAsExact)
     logDebug("Terms extracted from join condition:\n\t" + terms.mkString("\n\t"))
 
     // Find the term that has leftTime (i.e. the one present in attributesToFindConstraintFor
@@ -291,28 +303,143 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // from the other terms. That is,
     // rightTime-with-watermark, c1, -c2  =>  watermark, c1, -c2  =>  watermark + c1 + (-c2)
     logDebug(s"Constraint term from join condition:\t$constraintTerm")
-    val exprWithWatermarkSubstituted = terms.filterNot(_ eq constraintTerm).map { term =>
+    val substitutedTerms = terms.filterNot(_ eq constraintTerm).map { term =>
       term.transform {
         case a @ AttributeReference(_, _, _, metadata)
           if attributesWithEventWatermark.contains(a) && metadata.contains(delayKey) =>
           Multiply(Literal(eventWatermark.get.toDouble), Literal(1000.0))
       }
-    }.reduceLeft(Add(_, _))
+    }
+    val exprWithWatermarkSubstituted = substitutedTerms.reduceLeft(Add(_, _))
 
     // Calculate the constraint value
     logInfo(log"Final expression to evaluate " +
       log"constraint:\t${MDC(WATERMARK_CONSTRAINT, exprWithWatermarkSubstituted)}")
-    val constraintValue = exprWithWatermarkSubstituted.eval().asInstanceOf[java.lang.Double]
-    Some((Double2double(constraintValue) / 1000.0).toLong)
+    def evalMicros(e: Expression): Double = Double2double(e.eval().asInstanceOf[java.lang.Double])
+    val constraintValue = evalMicros(exprWithWatermarkSubstituted)
+    val floatMicros = if (floatRoundings == 0) {
+      0.0
+    } else {
+      // Rounding to FLOAT is monotone, so the worst cases are a row on the cutoff and a row of
+      // the other input at the watermark. Every value rounded then is at most this large.
+      val boundMicros =
+        substitutedTerms.map(t => math.abs(evalMicros(t))).sum + math.abs(constraintValue) +
+          inexactMicros
+      floatRoundings * floatRoundingMaxErrorMicros(boundMicros)
+    }
+    Some(((constraintValue - inexactMicros - floatMicros) / 1000.0).toLong)
+  }
+
+  /**
+   * The margin, in microseconds, for one rounding to FLOAT of a number whose magnitude is at most
+   * the bound: 2^-23 of the bound, at least twice the most that the rounding can move such a
+   * number. A fixed fraction of the bound grows continuously with the watermark, so
+   * the cutoff does not fall as the watermark rises.
+   */
+  private def floatRoundingMaxErrorMicros(boundMicros: Double): Double =
+    boundMicros / (1L << 23).toDouble
+
+  /** The rules of the time zone, or None when it is missing or cannot be resolved. */
+  private def zoneRules(timeZoneId: Option[String]): Option[ZoneRules] = timeZoneId.flatMap { id =>
+    try Some(DateTimeUtils.getZoneId(id).getRules) catch { case NonFatal(_) => None }
+  }
+
+  /**
+   * The most, in microseconds, by which adding whole days in the time zone can differ from adding
+   * 24 hours per day. Adding n days differs from adding n * 24 hours by the difference between
+   * the zone's UTC offsets at the start and at the result, whatever n is, so the range of the
+   * offsets the zone has ever had or will have bounds it: none for a fixed offset such as UTC, an
+   * hour for America/Los_Angeles. A zone that is missing or cannot be resolved counts as having
+   * every offset from -18 to +18 hours, so 36 hours. The margin uses the zone that the condition
+   * is evaluated in.
+   *
+   * The checkpoint does not record the session time zone. After a restart in another zone, the
+   * cutoffs use the new zone's margin, so a row that the earlier zone's margin evicted can still
+   * match under the new zone's longer day; the change of zone also changes what the condition
+   * means for the rows already in the state. The V4 range-scan window and the left semi exact
+   * cutoffs, which count a day in a zone with a fixed offset as 24 hours, depend on the zone in
+   * the same way.
+   */
+  private def wholeDaysMaxErrorMicros(timeZoneId: Option[String]): Double = {
+    val offsetRangeSeconds = zoneRules(timeZoneId) match {
+      case Some(rules) if rules.isFixedOffset => 0
+      case Some(rules) =>
+        val offsets = rules.getTransitions.asScala.flatMap { t =>
+          Seq(t.getOffsetBefore, t.getOffsetAfter)
+        } ++ rules.getTransitionRules.asScala.flatMap { r =>
+          Seq(r.getOffsetBefore, r.getOffsetAfter, r.getStandardOffset)
+        } :+ rules.getOffset(Instant.EPOCH)
+        val seconds = offsets.map(_.getTotalSeconds)
+        seconds.max - seconds.min
+      case None => ZoneOffset.MAX.getTotalSeconds - ZoneOffset.MIN.getTotalSeconds
+    }
+    offsetRangeSeconds * MICROS_PER_SECOND.toDouble
+  }
+
+  /**
+   * Whether adding the interval adds whole days, which Spark adds in the session time zone, where
+   * a day can be 23 or 25 hours long. An interval whose value is not known here counts as one.
+   */
+  private def addsWholeDays(interval: Expression): Boolean = {
+    val value = if (interval.foldable) {
+      try Option(interval.eval()) catch { case NonFatal(_) => None }
+    } else {
+      None
+    }
+    value.forall {
+      case micros: Long => micros <= -MICROS_PER_DAY || micros >= MICROS_PER_DAY
+      case i: CalendarInterval => i.days != 0
+      case _ => true
+    }
+  }
+
+  /**
+   * The most, in microseconds, by which a cast to a number can move its input, where the solver
+   * reads 1 as a second: one unit of the target type when the cast can drop or round a fraction
+   * of that unit, else 0. A cast to DOUBLE counts as exact, and FLOAT is counted separately.
+   */
+  private def castMaxErrorMicros(from: DataType, to: DataType): Double = {
+    def scale(dataType: DataType): Int = dataType match {
+      case _: IntegralType => 0
+      case d: DecimalType => d.scale
+      case _: TimestampType => 6
+      case _ => Int.MaxValue
+    }
+    to match {
+      case _: IntegralType if scale(from) > 0 => MICROS_PER_SECOND.toDouble
+      case d: DecimalType if scale(from) > d.scale => math.pow(10, 6 - d.scale)
+      case _ => 0.0
+    }
   }
 
   /**
    * Collect all the terms present in an expression after converting it into the form
    * a + b + c + d where each term be either an attribute or a literal casted to long,
    * optionally wrapped in a unary minus.
+   *
+   * Unless `inexactTermsAsExact`, also returns how far the sum of the terms can be from the value
+   * Spark computes:
+   * - The most in microseconds, other than for FLOAT. Each addition of whole days to a time adds
+   *   the range of UTC offsets of its time zone, since Spark adds them in that zone but the terms
+   *   count each day as 24 hours; see [[wholeDaysMaxErrorMicros]]. Each cast of a value with a
+   *   fractional part, such as a time, to an integral type, or to a DECIMAL with fewer fractional
+   *   digits than its input, adds one unit of that type, since the terms read the cast as its
+   *   input. A cast from an integral type, or from a DECIMAL without fractional digits, adds
+   *   none.
+   * - The number of operations that round to FLOAT: casts to FLOAT and FLOAT additions and
+   *   subtractions. The terms read each as exact, but FLOAT can round a current time by a
+   *   minute.
    */
-  private def collectTerms(exprToCollectFrom: Expression): Seq[Expression] = {
+  private def collectTerms(
+      exprToCollectFrom: Expression,
+      inexactTermsAsExact: Boolean): (Seq[Expression], Double, Int) = {
     var invalid = false
+    var inexactMicros = 0.0
+    var floatRoundings = 0
+
+    def countFloatRounding(dataType: DataType): Unit = {
+      if (!inexactTermsAsExact && dataType == FloatType) floatRoundings += 1
+    }
 
     /** Wrap a term with UnaryMinus if its needs to be negated. */
     def negateIfNeeded(expr: Expression, minus: Boolean): Expression = {
@@ -335,11 +462,16 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
      */
     def collect(expr: Expression, negate: Boolean): Seq[Expression] = {
       expr match {
-        case Add(left, right, _) =>
+        case a @ Add(left, right, _) =>
+          countFloatRounding(a.dataType)
           collect(left, negate) ++ collect(right, negate)
-        case Subtract(left, right, _) =>
+        case s @ Subtract(left, right, _) =>
+          countFloatRounding(s.dataType)
           collect(left, negate) ++ collect(right, !negate)
-        case TimestampAddInterval(left, right, _) =>
+        case TimestampAddInterval(left, right, timeZoneId) =>
+          if (!inexactTermsAsExact && addsWholeDays(right)) {
+            inexactMicros += wholeDaysMaxErrorMicros(timeZoneId)
+          }
           collect(left, negate) ++ collect(right, negate)
         case DatetimeSub(_, _, child) => collect(child, negate)
         case UnaryMinus(child, _) =>
@@ -348,7 +480,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           collect(child, negate)
         case Cast(child, dataType, _, _) =>
           dataType match {
-            case _: NumericType | _: TimestampType => collect(child, negate)
+            case _: NumericType | _: TimestampType =>
+              countFloatRounding(dataType)
+              if (!inexactTermsAsExact) {
+                inexactMicros += castMaxErrorMicros(child.dataType, dataType)
+              }
+              collect(child, negate)
             case _ =>
               invalid = true
               Seq.empty
@@ -395,7 +532,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       }
     }
 
-    val terms = collect(exprToCollectFrom, negate = false)
-    if (!invalid) terms else Seq.empty
+    val terms = exprToCollectFrom match {
+      // The subtraction of one side of the comparison from the other is the solver's, not Spark's.
+      case Subtract(left, right, _) =>
+        collect(left, negate = false) ++ collect(right, negate = true)
+      case other => collect(other, negate = false)
+    }
+    if (!invalid) (terms, inexactMicros, floatRoundings) else (Seq.empty, 0.0, 0)
   }
 }
