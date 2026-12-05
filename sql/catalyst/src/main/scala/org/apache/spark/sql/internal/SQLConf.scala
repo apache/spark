@@ -5329,6 +5329,62 @@ object SQLConf {
       // percentile_approx).
       .createWithDefault(128)
 
+  val OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD =
+    buildConf("spark.sql.objectHashAggregate.sortBased.fallbackSizeThreshold")
+      .internal()
+      .doc("Threshold, in bytes, for the accounted size of the ObjectHashAggregateExec hash map, " +
+        "whose aggregation buffers are JVM objects that the memory manager does not track. " +
+        s"Complements the entry-count threshold ${OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key}: " +
+        "the operator falls back to the same sort-based aggregation when the entry-count " +
+        "threshold is reached or, once the map holds at least two groups, when its accounted " +
+        "size reaches this threshold. The threshold applies to the map's total accounted size, " +
+        "however it splits between groups, so a task whose map one group dominates still falls " +
+        "back on the first row of a second group, although sorting then frees little memory. " +
+        "The accounted size is a lower bound, counted as rows are " +
+        "aggregated: the grouping keys plus the values kept by collect_list and collect_set " +
+        "buffers (in any aggregation mode) and the buffers' slots. Other aggregates' buffers " +
+        "count 0, so an operator without collect_list or collect_set keeps only the entry-count " +
+        "threshold. Values of every type count, apart from these, which count 0: booleans, " +
+        "bytes and other boxed integral values (short, int, long and the types stored as them) " +
+        "in the range the JVM caches and shares (-128 to 127, which -XX:AutoBoxCacheMax can " +
+        "raise for ints), nulls, structs, arrays and maps built by expressions that are nested " +
+        "16 or more levels deep, with everything they hold (a map takes two levels, and " +
+        "collect_set's wrapper of a collated value one), and the unused capacity of the " +
+        "buffers; a struct, array or map in the unsafe row format, such as one read from an " +
+        "input column or merged from a partial buffer, counts in full at any depth. In Partial " +
+        "or Complete mode, the binary, " +
+        "numeric, decimal, date, timestamp, time, interval, variant and nanosecond timestamp " +
+        "values that collect_list or collect_set keeps also count 0 unless every part of the " +
+        "input expression that can produce them reads them from the input, which makes them new " +
+        "for each row: an input column, a field of one, a cast of one between numeric, string, " +
+        "binary, boolean, date and timestamp types, or struct(...), array(...) or map(...) of " +
+        "those. With any other part (a literal, a user-defined function, array_repeat, " +
+        "arithmetic or any other function), which can return one object for many rows or array " +
+        "slots, they count 0. A value the accounting fails to size counts 0, as does every " +
+        "later value of its aggregate in the task; the query is unaffected. Strings, " +
+        "geometry and geography values (other than those such deeply nested structs, arrays " +
+        "and maps hold), the binary, double and float values that collect_set " +
+        "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +
+        "or PartialMerge mode, the values merged from partial buffers always count. The " +
+        "accounted size uses no clock and no sampling: it follows the rows in the order the " +
+        "task reads them, the running JVM's object layout (pointer and header sizes) and, for a " +
+        "Final or PartialMerge collect_set, the order its partial buffers arrive in, which " +
+        "after a shuffle can differ between attempts of a task. While accounting, collect_set " +
+        "merges a partial buffer into a group's non-empty buffer value by value, so that it " +
+        "counts only the values it adds, computing each value's hash again: this can slow " +
+        "Final or PartialMerge merges of a few large partial buffers per group, while merges of " +
+        "many small ones can get faster. The accounted size excludes transient copies, so " +
+        "leave headroom: a merged partial buffer while it is deserialized, the serialized " +
+        "copy of the largest buffer when the fallback writes the map out, and the unused part " +
+        "of the last JVM heap region of a very large array. Query results don't depend on the " +
+        "threshold, apart from what order-sensitive aggregates already leave unspecified (the " +
+        "element order of collect_list and collect_set, first and last, floating-point " +
+        "rounding). A non-positive value (the default -1) disables the size threshold.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(-1)
+
   val USE_OBJECT_HASH_AGG = buildConf("spark.sql.execution.useObjectHashAggregateExec")
     .internal()
     .doc("Decides if we use ObjectHashAggregateExec when possible.")
@@ -11272,6 +11328,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION_TO_SPILL)
 
   def objectAggSortBasedFallbackThreshold: Int = getConf(OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD)
+
+  def objectAggSortBasedFallbackSizeThreshold: Long =
+    getConf(OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD)
 
   def variableSubstituteEnabled: Boolean = getConf(VARIABLE_SUBSTITUTE_ENABLED)
 
