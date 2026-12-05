@@ -11603,7 +11603,7 @@ object functions {
     Column.fn("kll_sketch_get_n_double", e)
 
   /**
-   * Merges two KLL bigint sketch buffers together into one.
+   * Merges two KLL bigint sketch buffers together into one. The result has the k of `left`.
    *
    * @param left
    *   The first KLL bigint sketch. A column that evaluates to a binary.
@@ -11618,7 +11618,7 @@ object functions {
     Column.fn("kll_sketch_merge_bigint", left, right)
 
   /**
-   * Merges two KLL float sketch buffers together into one.
+   * Merges two KLL float sketch buffers together into one. The result has the k of `left`.
    *
    * @param left
    *   The first KLL float sketch. A column that evaluates to a binary.
@@ -11633,7 +11633,7 @@ object functions {
     Column.fn("kll_sketch_merge_float", left, right)
 
   /**
-   * Merges two KLL double sketch buffers together into one.
+   * Merges two KLL double sketch buffers together into one. The result has the k of `left`.
    *
    * @param left
    *   The first KLL double sketch. A column that evaluates to a binary.
