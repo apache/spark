@@ -233,6 +233,68 @@ class MapStateSuite extends StateVariableSuiteBase {
     }
   }
 
+  test("TTL cleanup of a stale index entry does not delete a rewritten value") {
+    tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
+      val store = provider.getStore(0)
+      val ttlConfig = TTLConfig(ttlDuration = Duration.ofMinutes(1))
+
+      // The batch timestamp is fixed per handle in 4.2, so each batch gets its own handle
+      // over the same store.
+      def stateAt(batchTimestampMs: Long): MapStateImplWithTTL[String, String] = {
+        val handle = new StatefulProcessorHandleImpl(store, UUID.randomUUID(),
+          stringEncoder, TimeMode.ProcessingTime(),
+          batchTimestampMs = Some(batchTimestampMs))
+        handle.getMapState[String, String]("testState", Encoders.STRING,
+          Encoders.STRING, ttlConfig).asInstanceOf[MapStateImplWithTTL[String, String]]
+      }
+
+      ImplicitGroupingKeyTracker.setImplicitKey("test_key")
+
+      val firstBatchMs = 1000L
+      val firstExpirationMs = firstBatchMs + 60000
+      val firstBatch = stateAt(firstBatchMs)
+      firstBatch.updateValue("k1", "v1")
+      firstBatch.updateValue("k2", "v2")
+      assert(firstBatch.getTTLValue("k1").get._2 === firstExpirationMs)
+      assert(firstBatch.getTTLValue("k2").get._2 === firstExpirationMs)
+
+      // Seed the state left by older Spark: remove only the primary rows, so both TTL index
+      // entries stay behind. k2 is never written again, so its leftover entry has no primary row.
+      val stalePrimaryKeys = store.iterator("testState").map(_.key.copy()).toSeq
+      assert(stalePrimaryKeys.size === 2)
+      stalePrimaryKeys.foreach(store.remove(_, "testState"))
+      assert(firstBatch.getTTLValue("k1").isEmpty)
+      assert(firstBatch.getTTLValue("k2").isEmpty)
+      assert(firstBatch.getKeyValuesInTTLState().map(_._2).toSeq.sorted ===
+        Seq(firstExpirationMs, firstExpirationMs))
+
+      // Rewrite only k1 in a later batch with a later expiration.
+      val secondBatchMs = 4000L
+      val secondExpirationMs = secondBatchMs + 60000
+      val secondBatch = stateAt(secondBatchMs)
+      secondBatch.updateValue("k1", "v2")
+      assert(secondBatch.getTTLValue("k1").get._2 === secondExpirationMs)
+      assert(secondBatch.getKeyValuesInTTLState().map(_._2).toSeq.sorted ===
+        Seq(firstExpirationMs, firstExpirationMs, secondExpirationMs))
+
+      // At the old expiry, both leftover index entries are dropped and nothing is counted.
+      // k1 was rewritten with a later expiry, so its row stays. k2 has no row, so there is
+      // nothing to delete and nothing to count.
+      val atOldExpiry = stateAt(firstExpirationMs)
+      assert(atOldExpiry.clearExpiredStateForAllKeys() === 0L)
+      assert(atOldExpiry.getWithoutEnforcingTTL("k1").contains("v2"))
+      assert(atOldExpiry.getTTLValue("k1").contains(("v2", secondExpirationMs)))
+      assert(atOldExpiry.getWithoutEnforcingTTL("k2").isEmpty)
+      assert(atOldExpiry.getKeyValuesInTTLState().toSeq === Seq(("k1", secondExpirationMs)))
+
+      // At the new expiry, remove the rewritten row as well.
+      val atNewExpiry = stateAt(secondExpirationMs)
+      assert(atNewExpiry.clearExpiredStateForAllKeys() === 1L)
+      assert(atNewExpiry.getWithoutEnforcingTTL("k1").isEmpty)
+      assert(atNewExpiry.getKeyValuesInTTLState().isEmpty)
+    }
+  }
+
   test("test null or negative TTL duration throws error") {
     tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
       val store = provider.getStore(0)
