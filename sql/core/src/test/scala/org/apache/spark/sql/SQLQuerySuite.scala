@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex}
+import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex, Rand}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -5481,6 +5481,76 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           val rows = sql(query).collect().map(_.getLong(0))
           assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
         }
+      }
+    }
+  }
+
+  test("SPARK-62678: row value ordering comparisons keep fields lazy and read each once") {
+    // A field stays under the AND or OR operand that guards it.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("row_value_t") {
+        sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
+        Seq("10 / x", "10 / x + rand()").foreach { field =>
+          checkAnswer(
+            sql(s"SELECT x = 0 OR ($field, 1) < (100, 2) FROM row_value_t"),
+            Seq(Row(true), Row(true)))
+          checkAnswer(
+            sql(s"SELECT x FROM row_value_t WHERE x <> 0 AND ($field, 1) >= (10, 1)"),
+            Seq(Row(1)))
+        }
+      }
+    }
+
+    // A nondeterministic leading field is read once, also in a lambda, so the comparison holds
+    // for every element: (v, 0) < (true, 1) is true for any boolean v.
+    assert(sql("SELECT (rand(), id) < (0.5D, 3L) FROM range(1)").queryExecution.optimizedPlan
+      .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length == 1)
+    checkAnswer(
+      sql("SELECT size(filter(sequence(1, 1000), x -> (rand() + x * 0 > 0.5, 0) < (true, 1)))"),
+      Row(1000))
+    checkAnswer(
+      sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
+      Row(1000))
+    // It is still compared field by field: the equal first fields leave a NULL field to decide.
+    checkAnswer(
+      sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
+      Row(null, true))
+
+    // Aggregates, window functions and scalar subqueries as leading fields.
+    checkAnswer(
+      sql("SELECT (max(id), 1) < (2, 1), (rank() OVER (ORDER BY max(id)), 0) >= (1, 0) " +
+        "FROM range(3) GROUP BY id % 2"),
+      Seq(Row(false, true), Row(true, true)))
+    checkAnswer(
+      sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
+      Seq(Row(0), Row(1), Row(2)))
+  }
+
+  test("SPARK-62678: STRUCT values and the Column API keep struct comparisons") {
+    import org.apache.spark.sql.functions.{lit, struct}
+    val df = Seq[(Int, Integer, Integer)]((1, 1, null), (2, 1, 2), (3, null, 1), (4, 2, 0))
+      .toDF("id", "w", "b")
+    val s = struct($"w", $"b")
+    val nullField = lit(null).cast("int")
+    val columns = df.select($"id",
+      s === struct(lit(1), lit(2)), s =!= struct(lit(1), lit(2)),
+      s < struct(lit(1), lit(3)), s >= struct(lit(1), lit(3)),
+      s === struct(lit(1), nullField), s.isNull, s.isNotNull)
+    val structColumn = df.select($"id", s.as("s"))
+    val expected = Seq(
+      Row(1, false, true, true, false, true, false, true),
+      Row(2, true, false, true, false, false, false, true),
+      Row(3, false, true, true, false, false, false, true),
+      Row(4, false, true, false, true, false, false, true))
+    Seq("false", "true").foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> legacy) {
+        checkAnswer(columns, expected)
+        checkAnswer(
+          structColumn.selectExpr("id",
+            "s = named_struct('w', 1, 'b', 2)", "s <> named_struct('w', 1, 'b', 2)",
+            "s < named_struct('w', 1, 'b', 3)", "s >= named_struct('w', 1, 'b', 3)",
+            "s = named_struct('w', 1, 'b', CAST(NULL AS INT))", "s IS NULL", "s IS NOT NULL"),
+          expected)
       }
     }
   }
