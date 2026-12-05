@@ -1811,8 +1811,10 @@ class TypesTestsMixin:
                 pass
 
         # Subclass holding objects that are not StructField fails to construct
-        with self.assertRaises(AttributeError):
+        with self.assertRaisesRegex(AssertionError, "fields should be a list of StructField"):
             BadStruct()
+        with self.assertRaisesRegex(AssertionError, "fields should be a list of StructField"):
+            BadStruct([StructField("arg", IntegerType())])
 
     def test_parse_datatype_json_string(self):
         from pyspark.sql.types import _parse_datatype_json_string
