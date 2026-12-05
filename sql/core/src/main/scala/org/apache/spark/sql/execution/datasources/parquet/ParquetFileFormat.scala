@@ -32,10 +32,12 @@ import org.apache.hadoop.mapred.FileSplit
 import org.apache.hadoop.mapreduce._
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
 import org.apache.parquet.filter2.compat.FilterCompat
-import org.apache.parquet.filter2.predicate.{FilterApi, FilterPredicate}
+import org.apache.parquet.filter2.predicate.{FilterApi, FilterPredicate, Operators}
 import org.apache.parquet.format.converter.ParquetMetadataConverter.SKIP_ROW_GROUPS
 import org.apache.parquet.hadoop._
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.schema.MessageType
+import org.apache.parquet.schema.ColumnOrder.ColumnOrderName.IEEE_754_TOTAL_ORDER
 
 import org.apache.spark.{SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
@@ -327,8 +329,10 @@ class ParquetFileFormat
       // 1. opening the file twice by transfering the SeekableInputStream
       // 2. reading the footer twice by reading all row groups in advance and filter row groups
       //    according to filters that require push down
-      val openedFooter =
-        ParquetFooterReader.openFileAndReadFooter(sharedConf, file, enableVectorizedReader)
+      val preserveColumnOrders = !enableVectorizedReader && enableRecordFilter &&
+        enableParquetFilterPushDown && filters.nonEmpty
+      val openedFooter = ParquetFooterReader.openFileAndReadFooter(
+        sharedConf, file, enableVectorizedReader, preserveColumnOrders)
       assert(openedFooter.inputStreamOpt.isPresent == enableVectorizedReader)
 
       // Before transferring the ownership of inputStream to the vectorizedReader,
@@ -398,9 +402,12 @@ class ParquetFileFormat
             capacity, openedFooter, shouldCloseInputStream, storageFilterOpt)
         } else {
           logDebug(s"Falling back to parquet-mr")
+          val useRecordFilter = enableRecordFilter && pushed.forall { predicate =>
+            ParquetFileFormat.canUseRecordFilter(footerFileMetaData.getSchema, predicate)
+          }
           buildRowBasedIterator(
             hadoopAttemptContext, split, file.partitionValues, partitionSchema, convertTz,
-            datetimeRebaseSpec, int96RebaseSpec, requiredSchema, pushed, enableRecordFilter)
+            datetimeRebaseSpec, int96RebaseSpec, requiredSchema, pushed, useRecordFilter)
         }
       } finally {
         if (shouldCloseInputStream.get) {
@@ -577,6 +584,34 @@ class ParquetFileFormat
 }
 
 object ParquetFileFormat extends Logging {
+  private[sql] def canUseRecordFilter(schema: MessageType, predicate: FilterPredicate): Boolean = {
+    def columnCompatible(column: Operators.Column[_]): Boolean = {
+      val primitive = schema.getType(column.getColumnPath.toArray: _*).asPrimitiveType()
+      primitive.columnOrder().getColumnOrderName != IEEE_754_TOTAL_ORDER
+    }
+
+    // Parquet's record filter distinguishes different NaN encodings and orders negative NaNs
+    // before finite numbers under IEEE 754 total order. Spark treats all NaNs as equal and last.
+    def compatible(filter: FilterPredicate): Boolean = filter match {
+      case p: Operators.Eq[_] => p.getValue == null || columnCompatible(p.getColumn)
+      case p: Operators.NotEq[_] => p.getValue == null || columnCompatible(p.getColumn)
+      case p: Operators.Lt[_] => columnCompatible(p.getColumn)
+      case p: Operators.LtEq[_] => columnCompatible(p.getColumn)
+      case p: Operators.Gt[_] => columnCompatible(p.getColumn)
+      case p: Operators.GtEq[_] => columnCompatible(p.getColumn)
+      case p: Operators.SetColumnFilterPredicate[_] => columnCompatible(p.getColumn)
+      case p: Operators.Contains[_] => columnCompatible(p.getColumn)
+      case p: Operators.UserDefined[_, _] => columnCompatible(p.getColumn)
+      case p: Operators.LogicalNotUserDefined[_, _] => compatible(p.getUserDefined)
+      case p: Operators.And => compatible(p.getLeft) && compatible(p.getRight)
+      case p: Operators.Or => compatible(p.getLeft) && compatible(p.getRight)
+      case p: Operators.Not => compatible(p.getPredicate)
+      case _ => false
+    }
+
+    compatible(predicate)
+  }
+
   val ROW_INDEX = "row_index"
 
   // A name for a temporary column that holds row indexes computed by the file format reader
