@@ -296,12 +296,12 @@ class DataSource(ABC):
         right, and is an inner, left outer, left semi or left anti join. A join of another
         shape over a lookup side fails rather than falling back to a batch read.
 
-        Spark calls this method on the driver each time it plans a lookup, and plans the new
-        reader with :meth:`DataSourceLookupReader.pushFilters`,
+        Spark calls this method on the driver when it plans a lookup in Python, and plans the
+        new reader with :meth:`DataSourceLookupReader.pushFilters`,
         :meth:`DataSourceLookupReader.selectLookupPredicates` and
-        :meth:`DataSourceLookupReader.maxParameterRowsPerRequest`. Spark may also plan a lookup
-        when a streaming query starts, to check that the join can be planned, and discard the
-        result.
+        :meth:`DataSourceLookupReader.maxParameterRowsPerRequest`. The plan made when a
+        streaming query starts, with its reader, can serve its later micro-batches; see
+        :class:`DataSourceLookupReader` for when Spark reuses a plan.
 
         Spark pushes the filters into the scan of a lookup before it tells the scan that it serves
         a lookup. So for a data source that also implements :meth:`reader`, while
@@ -1301,16 +1301,25 @@ class DataSourceLookupReader(ABC):
     A base class for data source lookup readers. A lookup reader serves lookup joins: for each
     batch of stream rows, Spark sends the join keys to it and joins the rows that it returns.
 
-    Each time Spark plans a lookup, on the driver, it creates a reader with
+    When Spark plans a lookup in Python, on the driver, it creates a reader with
     :meth:`DataSource.lookupReader` and calls these methods on it, each at most once, in this
     order: :meth:`pushFilters`, only while Python filter pushdown is on and there is a filter to
     push; :meth:`selectLookupPredicates`; and :meth:`maxParameterRowsPerRequest`, only after a
-    selection that Spark accepts. Spark may plan a lookup more than once for one query, for
-    example when a streaming query starts, each time with a new reader. Spark then pickles the
-    planned reader and, on the executors, calls :meth:`lookup` and :meth:`close` on a copy of it
-    per input partition. So the reader must stay picklable, and changes that the planning
-    methods make to `self` are visible to :meth:`lookup`. Create connections and other resources
-    lazily, in the first :meth:`lookup` call, not in `__init__` or in a planning method.
+    selection that Spark accepts. A plan, with its reader, can serve several plannings, also of
+    several queries; see below for when Spark reuses it. Spark then pickles the planned reader
+    and, on the executors, calls :meth:`lookup` and :meth:`close` on a copy of it per input
+    partition. So the reader must stay picklable, and changes that the planning methods make to
+    `self` are visible to :meth:`lookup`. Create connections and other resources lazily, in the
+    first :meth:`lookup` call, not in `__init__` or in a planning method.
+
+    A streaming query plans its lookups when it starts and in every micro-batch. Spark keeps a
+    plan, with its reader, on the data source of the loaded DataFrame, and reuses it for every
+    planning with the same inputs: the start and the later micro-batches of a query, and also
+    another query over the same DataFrame, such as one started again after a stop. The inputs
+    are the schema, the filters that Spark pushes into the reader, the offered candidates and
+    whether `spark.sql.python.filterPushdown.enabled` is true. Spark may still plan again at any
+    time, for example once it keeps many plans. So do not rely on how often the planning
+    methods run, and get resources that expire, such as a credential, in :meth:`lookup`.
 
     For each parameter row, :meth:`lookup` must return every stored row that matches the
     selected predicates and passes the filters that :meth:`pushFilters` reports as pushed,
