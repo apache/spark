@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AggregateWindowFunction,
   CurrentRow,
   FrameLessOffsetWindowFunction,
+  GapFillNeighbors,
   RangeFrame,
   RankLike,
   RowFrame,
@@ -116,6 +117,7 @@ object WindowResolution {
    *   - [[AggregateExpression]] (non-distinct)
    *   - [[FrameLessOffsetWindowFunction]]
    *   - [[AggregateWindowFunction]]
+   *   - [[GapFillNeighbors]], which only GAP FILL makes
    */
   def validateResolvedWindowExpression(windowExpression: WindowExpression): Unit = {
     checkWindowFunctionAndFrameMismatch(windowExpression)
@@ -163,7 +165,8 @@ object WindowResolution {
           errorClass = "INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC",
           messageParameters = Map("aggFunc" -> toSQLExpr(agg.aggregateFunction))
         )
-      case _: AggregateExpression | _: FrameLessOffsetWindowFunction | _: AggregateWindowFunction =>
+      case _: AggregateExpression | _: FrameLessOffsetWindowFunction | _: AggregateWindowFunction |
+           _: GapFillNeighbors =>
       case other =>
         other.failAnalysis(
           errorClass = "UNSUPPORTED_EXPR_FOR_WINDOW",
