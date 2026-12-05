@@ -845,8 +845,7 @@ object PushDownUtils extends Logging {
       val keepTypes = CharVarcharUtils.hasCharVarchar(orig.dataType)
       val readField = CharVarcharUtils.charVarcharField(field, keepTypes)
       val dataType = if (keepTypes) {
-        CharVarcharUtils.restoreCharVarcharType(
-          readField.dataType, orig.dataType, relation.readPolicy.mode)
+        CharVarcharUtils.restoreCharVarcharType(readField.dataType, orig.dataType)
       } else {
         readField.dataType
       }

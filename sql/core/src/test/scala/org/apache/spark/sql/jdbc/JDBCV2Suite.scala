@@ -2351,10 +2351,25 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       checkAggregateRemoved(cnt, removed = false)
       checkAnswer(cnt, Seq(Row(4)))
 
-      val caseSum = sql(
-        s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
-      checkAggregateRemoved(caseSum)
-      checkAnswer(caseSum, Seq(Row(1)))
+      for (scanOwnsPadding <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> scanOwnsPadding.toString) {
+          val caseSum = sql(
+            s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
+          // Padded predicates can be pushed in either mode, but a normalizing scan cannot
+          // delegate an aggregate over its normalized values.
+          checkAggregateRemoved(caseSum, removed = !scanOwnsPadding)
+          checkAnswer(caseSum, Seq(Row(1)))
+
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+            val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
+            checkFiltersRemoved(std, removed = false)
+            val pushed = if (scanOwnsPadding) "[]" else "[flag IS NOT NULL]"
+            checkPushedInfo(std, s"PushedFilters: $pushed")
+            checkAnswer(std, Seq(Row(1)))
+          }
+        }
+      }
 
       val grp = sql(s"SELECT flag, COUNT(*) FROM $table GROUP BY flag")
       checkAggregateRemoved(grp, removed = false)
@@ -2372,13 +2387,6 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         checkPushedInfo(padFalse,
           "PushedFilters: [flag IS NOT NULL, (RPAD(flag, 5, ' ')) = 'Y    ']")
         checkAnswer(padFalse, Seq(Row(1)))
-      }
-
-      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
-        val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
-        checkFiltersRemoved(std, removed = false)
-        checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
-        checkAnswer(std, Seq(Row(1)))
       }
     }
   }

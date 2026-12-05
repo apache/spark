@@ -230,7 +230,8 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     for (flag <- Seq(scanOff, scanOn); reportChar <- Seq(false, true)) {
       withSQLConf(flag, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
         val query = withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
-          val df = spark.read.format(format).option("reportChar", reportChar).load()
+          val df = spark.read.format(format)
+            .option("readType", if (reportChar) "CHAR(3)" else "STRING").load()
           assert(df.schema("c").dataType === CharType(3))
           val projected = df.selectExpr("hex(c)")
           projected.queryExecution.assertAnalyzed()
@@ -264,8 +265,9 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
           SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
           SQLConf.READ_SIDE_CHAR_PADDING.key -> padding.toString,
           preserve -> firstClass.toString) {
-        val df = spark.read.format(format).option("declareChar", declareChar)
-          .option("prune", prune).option("reportChar", reportChar).load()
+        val df = spark.read.format(format).option("prune", prune)
+          .option("declaredType", if (declareChar) "CHAR(3)" else "STRING")
+          .option("readType", if (reportChar) "CHAR(3)" else "STRING").load()
         val expectedType = if (firstClass && declareChar) CharType(3) else StringType
         assert(df.schema("c").dataType == expectedType)
         val query = df.selectExpr("octet_length(c)")
@@ -278,6 +280,42 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
           checkAnswer(query, Seq(Row(if (charEncoder) 3 else 4),
             Row(if (charEncoder || (declareChar && padding)) 3 else 1)))
         }
+      }
+    }
+  }
+
+  test("a pruned scan returns the declared CHAR width when its reader reports another bound") {
+    val format = classOf[CharVarcharExternalRowTableProvider].getName
+    for (flag <- Seq(scanOff, scanOn); readType <- Seq(CharType(3), VarcharType(3))) {
+      withSQLConf(flag, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
+        val df = spark.read.format(format).option("prune", true)
+          .option("declaredType", "CHAR(5)").option("readType", readType.sql).load().select("c")
+        assert(df.queryExecution.optimizedPlan.output.head.dataType == CharType(5))
+        val scan = df.queryExecution.sparkPlan.collectFirst {
+          case s: RowDataSourceScanExec => s
+        }.get
+        assert(scan.relation.schema("c").dataType == readType)
+        checkAnswer(df, Seq(Row("abc  "), Row("x    ")))
+      }
+    }
+  }
+
+  test("padding preserves the declared types of unaffected fields in a pruned scan") {
+    val format = classOf[MixedCharVarcharExternalRowTableProvider].getName
+    for (flag <- Seq(scanOff, scanOn); padding <- Seq(false, true)) {
+      withSQLConf(flag, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> padding.toString,
+          SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
+        val df = spark.read.format(format).load().select("s", "n")
+        val outputTypes = df.queryExecution.optimizedPlan.output.map(_.dataType)
+        assert(outputTypes == df.schema.fields.toSeq.map(_.dataType))
+        // Measure the scan values before collecting: the external Row deserializer itself pads
+        // CHAR(4), even when read-side padding is off.
+        val lengths = df.selectExpr("octet_length(s)", "octet_length(n.onlyRead)",
+          "octet_length(n.otherKind)", "octet_length(n.otherLength)",
+          "octet_length(n.onlyDeclared)")
+        checkAnswer(lengths, Row(3, 2, 3, 2, if (padding) 4 else 1))
       }
     }
   }
@@ -943,19 +981,17 @@ class CharVarcharV1Relation(context: SQLContext, requiredSchema: StructType)
   }
 }
 
-/** A V1 fallback returning external Rows, with the read schema either STRING or CHAR(3). */
+/** A V1 fallback returning external Rows whose read and declared string types can differ. */
 class CharVarcharExternalRowTableProvider extends SimpleTableProvider {
   override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharV1ScanTable {
-    override def schema(): StructType = {
-      val dt = if (options.getBoolean("declareChar", true)) CharType(3) else StringType
-      new StructType().add("c", dt)
-    }
+    override def schema(): StructType =
+      new StructType().add("c", options.getOrDefault("declaredType", "CHAR(3)"))
 
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
-      val dt = if (options.getBoolean("reportChar", false)) CharType(3) else StringType
+      val readType = options.getOrDefault("readType", "STRING")
       def scan(readColumn: Boolean): V1Scan = new V1Scan {
         override def readSchema(): StructType =
-          if (readColumn) new StructType().add("c", dt) else new StructType()
+          if (readColumn) new StructType().add("c", readType) else new StructType()
 
         override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
           new BaseRelation with TableScan {

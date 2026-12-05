@@ -1689,13 +1689,16 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
           None, classOf[ParquetFileFormat]) {
         override lazy val schema: StructType = StructType.fromDDL("v VARIANT, c CHAR(5) NOT NULL")
       }
-      for (standard <- Seq(false, true); inScan <- Seq(false, true)) {
+      for {
+        (standard, preserve) <- Seq((false, false), (false, true), (true, false))
+        inScan <- Seq(false, true)
+      } {
         withSQLConf(
             SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
             SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
             SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
             SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
-            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString,
             SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
           val relation = DataSourceV2Relation.create(table, None, None)
           val df = Dataset.ofRows(spark, relation)
@@ -1706,7 +1709,7 @@ abstract class PushVariantIntoScanV2SuiteBase extends QueryTest with PushVariant
           assertShreddedStruct(scan.scan.readSchema()("v").dataType)
           val c = scan.output.find(_.name == "c").get
           val declared = scan.relation.output.find(_.name == "c").get
-          val expectedType = if (standard) CharType(5) else StringType
+          val expectedType = if (standard || preserve) CharType(5) else StringType
           assert(declared.dataType == expectedType && !declared.nullable)
           assert(plan.output.head.dataType == expectedType)
           if (inScan) {

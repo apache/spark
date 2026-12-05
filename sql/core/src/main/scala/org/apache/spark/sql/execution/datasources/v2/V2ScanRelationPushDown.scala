@@ -1049,8 +1049,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val scanOutput = realOutput.zip(holder.output).map { case (read, expected) =>
         if (holder.normalizedAttributes.contains(expected)) {
           val dataType = if (CharVarcharUtils.hasCharVarchar(expected.dataType)) {
-            CharVarcharUtils.restoreCharVarcharType(
-              read.dataType, expected.dataType, holder.relation.charVarcharReadMode)
+            CharVarcharUtils.restoreCharVarcharType(read.dataType, expected.dataType)
           } else {
             CharVarcharUtils.replaceCharVarcharWithStringAlways(read.dataType)
           }
