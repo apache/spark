@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 object FilterEstimation {
   def apply(plan: Filter): FilterEstimation = {
@@ -164,8 +165,10 @@ case class FilterEstimation(
    * Currently we only support binary predicates where one side is a column,
    * and the other is a literal. A side may also be a column under the read-side padding or check
    * that a scan wraps a CHAR or VARCHAR column in, which a predicate pushed below the read-side
-   * Project compares, or under a cast to STRING (see `unwrapCharVarcharRead`). It is estimated as
-   * the column itself, as `EstimationUtils.getAliasStats` does above the read-side Project.
+   * Project compares, under a cast to a STRING of the same collation, or under an rpad or a cast
+   * that pads or widens it, such as one a comparison adds (see `unwrapCharVarcharRead`). It is
+   * estimated as the column itself, as `EstimationUtils.getAliasStats` does above the read-side
+   * Project.
    *
    * @param condition a single logical expression
    * @param update a boolean flag to specify if we need to update ColumnStat of a column
@@ -256,18 +259,36 @@ case class FilterEstimation(
   }
 
   /**
-   * Returns the column under the read-side padding or check that a scan wraps a CHAR or VARCHAR
-   * column in, and under the cast to STRING that a comparison adds when CHAR and VARCHAR are
-   * first-class types (see `CharVarcharUtils.stripCastToPlainString`). The column's distinct
-   * count is used as it is, as `EstimationUtils.getAliasStats` keeps it.
+   * Returns the column that a scan of a CHAR or VARCHAR column and the casts and padding above it
+   * read (see `EstimationUtils.readColumn`). The column's distinct count is used as it is, as
+   * `EstimationUtils.getAliasStats` keeps it.
    */
-  private def unwrapCharVarcharRead(e: Expression): Expression = {
-    CharVarcharUtils.stripCastToPlainString(e) match {
-      case CharVarcharUtils.ReadSidePaddingOrCheck(attr: Attribute, _, _) => attr
-      case attr: Attribute => attr
-      case _ => e
-    }
+  private def unwrapCharVarcharRead(e: Expression): Expression =
+    readColumn(e, childStats.attributeStats).map(_.attr).getOrElse(e)
+
+  /**
+   * The declared length of the CHAR column that an attribute of a binary collation reads, if any.
+   */
+  private def declaredCharLength(attr: Attribute): Option[Int] = attr.dataType match {
+    case c: CharType if c.supportsBinaryEquality => Some(c.length)
+    case s: StringType if s.supportsBinaryEquality =>
+      CharVarcharUtils.getRawType(attr.metadata).collect { case c: CharType => c.length }
+    case _ => None
   }
+
+  /**
+   * Whether a literal compared for equality with a CHAR column of a binary collation can match no
+   * value: the statistics show values of at most the declared length M, and the literal is longer
+   * than M without its trailing spaces. A comparison pads a value at most with spaces, so it then
+   * never equals the literal. The distinct count of the column would count it as a value.
+   */
+  private def impossibleCharLiteral(attr: Attribute, value: Any): Boolean =
+    declaredCharLength(attr).exists { m =>
+      colStatsMap(attr).maxLen.exists(_ <= m) && (value match {
+        case v: UTF8String => v.trimRight.numChars > m
+        case _ => false
+      })
+    }
 
   /**
    * Returns a percentage of rows meeting "IS NULL" or "IS NOT NULL" condition.
@@ -385,6 +406,10 @@ case class FilterEstimation(
 
     if (!valueInRange) return Some(0.0)
 
+    // A CHAR literal longer than the declared length of the column, without its trailing spaces,
+    // matches no value: a comparison pads a value only with spaces (see `impossibleCharLiteral`).
+    if (impossibleCharLiteral(attr, literal.value)) return Some(0.0)
+
     val useHistogram = colStat.histogram.isDefined && canEstimateWithHistogram(attr.dataType)
     val percent = if (useHistogram) {
       if (colStat.hasMinMaxStats) {
@@ -495,7 +520,11 @@ case class FilterEstimation(
           return Some(0.0)
         }
 
-        newNdv = ndv.min(BigInt(hSet.size))
+        // Drop CHAR literals that cannot match any stored value from the set before counting.
+        val effectiveSet = hSet.filterNot(impossibleCharLiteral(attr, _))
+        if (effectiveSet.isEmpty) return Some(0.0)
+
+        newNdv = ndv.min(BigInt(effectiveSet.size))
         if (update) {
           val newStats = colStat.copy(distinctCount = Some(newNdv), nullCount = Some(0))
           colStatsMap.update(attr, newStats)
