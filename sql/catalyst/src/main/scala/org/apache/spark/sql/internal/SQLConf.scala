@@ -8249,7 +8249,7 @@ object SQLConf {
     .version("4.5.0")
     .withBindingPolicy(ConfigBindingPolicy.SESSION)
     .booleanConf
-    .createWithDefault(false)
+    .createWithDefault(true)
 
   val NATIVE_DATA_SOURCE_PATHS = buildConf("spark.sql.dataSource.native.paths")
     .doc("Comma-separated list of native data source packages (.sparkpkg files), and of " +

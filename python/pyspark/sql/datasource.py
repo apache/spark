@@ -1619,8 +1619,11 @@ class DataSourceLookupReader(ABC):
 
         Spark fails the task when this method raises an exception, and when its result breaks
         this contract, for example with an item that is neither an `(ordinal, row)` pair nor a
-        `RecordBatch` of the ordinal and the read schema, an ordinal out of range, or a row that
-        does not fit the read schema.
+        `RecordBatch` of the ordinal and the read schema (`DATA_SOURCE_INVALID_RETURN_TYPE` or
+        `DATA_SOURCE_RETURN_SCHEMA_MISMATCH`), an ordinal out of range
+        (`DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_INPUT_ORDINAL`), or a NULL in a field that
+        the read schema declares NOT NULL
+        (`DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.NULL_IN_NOT_NULL_FIELD`).
 
         Spark may stop reading the result early, for example when a semi join has decided every
         stream row or a limit has its rows. It then closes the generator, so `try`/`finally` and
