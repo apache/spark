@@ -412,11 +412,16 @@ class SessionCatalog(
     tableRelationCache.invalidate(key)
   }
 
+  /** The relation cache always keys session tables by catalog, even for legacy identifiers. */
+  private[sql] def getTableCacheKey(name: TableIdentifier): QualifiedTableName = {
+    val qualified = qualifyIdentifier(name)
+    QualifiedTableName(
+      qualified.catalog.getOrElse(SESSION_CATALOG_NAME), qualified.database.get, qualified.table)
+  }
+
   /** This method discards any cached table relation plans for the given table identifier. */
   def invalidateCachedTable(name: TableIdentifier): Unit = {
-    val qualified = qualifyIdentifier(name)
-    invalidateCachedTable(QualifiedTableName(
-      qualified.catalog.get, qualified.database.get, qualified.table))
+    invalidateCachedTable(getTableCacheKey(name))
   }
 
   /** This method provides a way to invalidate all the cached plans. */
@@ -1455,10 +1460,7 @@ class SessionCatalog(
    */
   def refreshTable(name: TableIdentifier): Unit = synchronized {
     getLocalOrGlobalTempView(name).map(_.refresh()).getOrElse {
-      val qualifiedIdent = qualifyIdentifier(name)
-      val qualifiedTableName = QualifiedTableName(
-        qualifiedIdent.catalog.get, qualifiedIdent.database.get, qualifiedIdent.table)
-      tableRelationCache.invalidate(qualifiedTableName)
+      invalidateCachedTable(name)
     }
   }
 
