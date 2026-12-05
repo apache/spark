@@ -1184,7 +1184,11 @@ case class HiveTableRelation(
     dataCols: Seq[AttributeReference],
     partitionCols: Seq[AttributeReference],
     tableStats: Option[Statistics] = None,
-    @transient prunedPartitions: Option[Seq[CatalogTablePartition]] = None)
+    @transient prunedPartitions: Option[Seq[CatalogTablePartition]] = None,
+    // The read-side CHAR/VARCHAR mode of a scan that normalizes the values it returns, partition
+    // values included. It is part of the plan, so plans that normalize differently are not the
+    // same plan, and it is shown in the plan as there is no projection above the scan.
+    charVarcharReadMode: Option[CharVarcharReadMode] = None)
   extends LeafNode with MultiInstanceRelation with NormalizeableRelation {
   assert(tableMeta.identifier.database.isDefined,
     "Table identifier " + tableMeta.identifier.quotedString + " is missing database name. " +
@@ -1209,11 +1213,14 @@ case class HiveTableRelation(
   )
 
   override def computeStats(): Statistics = {
-    tableMeta.stats.map(_.toPlanStats(output, conf.cboEnabled || conf.planStatsEnabled))
+    val stats = tableMeta.stats
+      .map(_.toPlanStats(output, conf.cboEnabled || conf.planStatsEnabled))
       .orElse(tableStats)
       .getOrElse {
       throw SparkException.internalError("Table stats must be specified.")
     }
+    // The scan returns padded values, as the projection above the relation did.
+    if (charVarcharReadMode.isEmpty) stats else EstimationUtils.padCharColumnStats(stats, output)
   }
 
   override def newInstance(): HiveTableRelation = copy(
@@ -1250,7 +1257,7 @@ case class HiveTableRelation(
       case (key, value) if key == "CatalogTable" => value
       case (key, value) =>
         key + ": " + Utils.abbreviate(value, SQLConf.get.maxMetadataStringLength)
-    }
+    } ++ charVarcharReadMode.map(mode => s"Read Mode: $mode")
 
     val metadataStr = truncatedString(metadataEntries, "[", ", ", "]", maxFields)
     s"$nodeName $metadataStr"

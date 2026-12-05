@@ -93,7 +93,7 @@ object CleanupDynamicPruningFilters extends Rule[LogicalPlan] with PredicateHelp
         removeUnnecessaryDynamicPruningSubquery(p)
       // pass through anything that is pushed down into PhysicalOperation
       case p @ NodeWithOnlyDeterministicProjectAndFilter(
-          HiveTableRelation(_, _, _, _, _)) =>
+          HiveTableRelation(_, _, _, _, _, _)) =>
         removeUnnecessaryDynamicPruningSubquery(p)
       // Only a built-in file scan is known to prune what it plans with a partition filter it fully
       // took. Another DSv2 source may apply such a filter row by row and leave the pruning to DPP,

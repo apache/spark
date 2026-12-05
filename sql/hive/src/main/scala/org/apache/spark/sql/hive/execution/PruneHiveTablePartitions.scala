@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.FilterEstimation
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.execution.datasources.DataSourceStrategy
 import org.apache.spark.sql.internal.SQLConf
 
@@ -52,13 +53,18 @@ private[sql] class PruneHiveTablePartitions(session: SparkSession)
   private def getPartitionKeyFilters(
       filters: Seq[Expression],
       relation: HiveTableRelation): ExpressionSet = {
+    // The metastore holds the partition values as stored, but a scan that normalizes a CHAR or
+    // VARCHAR partition column returns the normalized value, so a filter prunes through it.
+    val normalizeRefs = CharVarcharReadNormalization.refNormalizer(
+      CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+      relation.output)
     val normalizedFilters = DataSourceStrategy.normalizeExprs(
       filters.filter { f =>
         f.deterministic &&
           !SubqueryExpression.hasSubquery(f) &&
           // Python UDFs might exist because this rule is applied before ``ExtractPythonUDFs``.
           !f.exists(_.isInstanceOf[PythonUDF])
-      }, relation.output)
+      }.map(normalizeRefs), relation.output)
     val partitionColumnSet = AttributeSet(relation.partitionCols)
     ExpressionSet(
       normalizedFilters.flatMap(extractPredicatesWithinOutputSet(_, partitionColumnSet)))
