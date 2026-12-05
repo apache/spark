@@ -17,10 +17,14 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Expression, ExpressionSet, GetStructField, If, Literal}
+import org.apache.spark.SparkContext
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Expression, ExpressionSet, GetStructField, If, Literal}
+import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.execution.{ScalarSubquery => ExecScalarSubquery, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.BooleanType
+import org.apache.spark.util.MetricUtils
 
 /**
  * The rules file-source and DSv2 scans share for storage filters, see
@@ -101,4 +105,37 @@ object StorageFilterPlanning {
       Literal(g.eval(), g.dataType)
     case s: ExecScalarSubquery => s.toLiteral
   }
+
+  /** The key of [[expectedFppMetric]] in the metrics of a scan. */
+  val EXPECTED_FPP_METRIC = "storageFilterExpectedFpp"
+
+  /**
+   * The metric of the expected false positive rate of the bloom filters a scan applies as storage
+   * filters, in parts per million. An average metric, so where each task reports its own, the UI
+   * shows their minimum, median and maximum.
+   */
+  def expectedFppMetric(sc: SparkContext): (String, SQLMetric) = EXPECTED_FPP_METRIC ->
+    SQLMetrics.createAverageMetric(sc, "storage filter expected false positive rate (ppm)")
+
+  /**
+   * The largest `BloomFilter.expectedFpp` of the bloom filters in `filters`, after
+   * [[withSubqueryResults]]. None when they hold none, or only null ones.
+   */
+  def maxExpectedFpp(filters: Seq[Expression]): Option[Double] =
+    filters.flatMap(_.collect {
+      case BloomFilterMightContain(Literal(bytes: Array[Byte], _), _) =>
+        BloomFilterAggregate.deserialize(bytes).expectedFpp()
+    }).maxOption
+
+  /**
+   * The value of [[expectedFppMetric]] for `fpp`, in parts per million with the one decimal place
+   * an average metric keeps. It is 0.1 ppm at least, the smallest value the metric shows, since an
+   * average metric leaves out zeros.
+   */
+  def expectedFppValue(fpp: Double): Long =
+    (math.max(fpp * 1e6, 0.1) * MetricUtils.baseForAvgMetric).toLong
+
+  /** Sets `metric`, from [[expectedFppMetric]], to `fpp` when that is larger than what it holds. */
+  def setExpectedFpp(metric: SQLMetric, fpp: Double): Unit =
+    metric.set(math.max(metric.value, expectedFppValue(fpp)))
 }

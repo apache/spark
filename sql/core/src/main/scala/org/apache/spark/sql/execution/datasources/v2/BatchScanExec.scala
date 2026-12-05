@@ -31,7 +31,7 @@ import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.DELETE
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
-import org.apache.spark.sql.execution.{EmptyRDDWithPartitions, SparkPlan}
+import org.apache.spark.sql.execution.{EmptyRDDWithPartitions, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.StorageFilterPlanning
 import org.apache.spark.sql.execution.metric.{SQLLastAttemptMetrics, SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.connector.{StorageFilterImpl, StorageFilterRequestImpl}
@@ -119,6 +119,8 @@ case class BatchScanExec(
     Map("numOutputRows" -> metric) ++ perPartitionBloomFilter.map { _ =>
       "numSkippedSplits" -> SQLMetrics.createMetric(sparkContext,
         "number of splits skipped by runtime filters")
+    } ++ Option.when(storageFilters.nonEmpty || perPartitionBloomFilter.isDefined) {
+      StorageFilterPlanning.expectedFppMetric(sparkContext)
     }
   }
 
@@ -170,6 +172,10 @@ case class BatchScanExec(
   @transient private lazy val storageFilterCondition: Option[Expression] =
     storageFilters.map(StorageFilterPlanning.withSubqueryResults).reduceOption(And)
 
+  // The largest expected false positive rate of the bloom filters in `storageFilterCondition`.
+  @transient private lazy val storageFilterFpp: Option[Double] =
+    StorageFilterPlanning.maxExpectedFpp(storageFilterCondition.toSeq)
+
   // What the readers of every task get when the scan reads without per-partition bloom filters.
   @transient private lazy val storageFilterRequest: Option[StorageFilterRequest] =
     storageFilterCondition.map(c =>
@@ -180,9 +186,19 @@ case class BatchScanExec(
       // return an empty RDD with 1 partition if dynamic filtering removed the only split
       new EmptyRDDWithPartitions(sparkContext, 1)
     } else {
-      perPartitionBloomFilterRDD.getOrElse(new DataSourceRDD(
-        sparkContext, filteredPartitions, readerFactory, supportsColumnar, customMetrics,
-        storageFilterRequest, checkedOutputWidth))
+      perPartitionBloomFilterRDD.getOrElse {
+        // The tasks of a per-partition bloom filter report the rate of the filters they get.
+        // Every other task gets `storageFilterCondition`, so the driver reports its rate.
+        storageFilterFpp.foreach { fpp =>
+          val metric = longMetric(StorageFilterPlanning.EXPECTED_FPP_METRIC)
+          StorageFilterPlanning.setExpectedFpp(metric, fpp)
+          SQLMetrics.postDriverMetricUpdates(sparkContext,
+            sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY), Seq(metric))
+        }
+        new DataSourceRDD(
+          sparkContext, filteredPartitions, readerFactory, supportsColumnar, customMetrics,
+          storageFilterRequest, checkedOutputWidth)
+      }
     }
     postDriverMetrics(scan.reportDriverMetrics())
     rdd
@@ -210,7 +226,8 @@ case class BatchScanExec(
             checkedOutputWidth, aggregate.execute(), bloomPartitions,
             aggregate.output.indexWhere(_.exprId == filter.bloomFilter.exprId),
             (storageFilterCondition.toSeq :+ filter.check).reduce(And),
-            filter.bloomFilter, scanOutput, longMetric("numSkippedSplits")))
+            filter.bloomFilter, scanOutput, longMetric("numSkippedSplits"),
+            longMetric(StorageFilterPlanning.EXPECTED_FPP_METRIC), storageFilterFpp))
         case _ if filteredPartitions.isEmpty => None
         case _ =>
           logWarning("Reading a scan without its per-partition bloom filters, since the " +
