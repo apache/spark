@@ -16,6 +16,7 @@
 #
 import difflib
 import unittest
+from decimal import Decimal
 from itertools import zip_longest
 
 import pyspark.sql.functions as F
@@ -1886,44 +1887,93 @@ class UtilsTestsMixin:
 
 class NonFiniteComparisonTests(unittest.TestCase):
     def test_unequal_special_values(self):
-        nan, inf = float("nan"), float("inf")
-        for left, right in [
-            (nan, 1.0),
-            (nan, inf),
-            (nan, -inf),
-            (1.0, inf),
-            (1.0, -inf),
-            (inf, -inf),
-        ]:
-            for actual, expected in [(left, right), (right, left)]:
-                for ordered in [False, True]:
-                    for rtol, atol in [(1e-5, 1e-8), (0.0, 0.0)]:
+        for numeric_type in [float, Decimal]:
+            nan, inf, one = numeric_type("nan"), numeric_type("inf"), numeric_type(1)
+            for left, right in [
+                (nan, one),
+                (nan, inf),
+                (nan, -inf),
+                (one, inf),
+                (one, -inf),
+                (inf, -inf),
+            ]:
+                for actual, expected in [(left, right), (right, left)]:
+                    for ordered in [False, True]:
+                        for rtol, atol in [(1e-5, 1e-8), (0.0, 0.0)]:
+                            with self.subTest(actual=actual, expected=expected, ordered=ordered):
+                                with self.assertRaises(PySparkAssertionError) as error:
+                                    assertDataFrameEqual(
+                                        [Row(value=actual)],
+                                        [Row(value=expected)],
+                                        checkRowOrder=ordered,
+                                        rtol=rtol,
+                                        atol=atol,
+                                    )
+                                self.assertEqual(error.exception.getCondition(), "DIFFERENT_ROWS")
+
+    def test_equal_special_values_and_finite_tolerance(self):
+        for numeric_type in [float, Decimal]:
+            with self.subTest(numeric_type=numeric_type):
+                for value in [numeric_type("nan"), numeric_type("inf"), numeric_type("-inf")]:
+                    assertDataFrameEqual([Row(value=value)], [Row(value=value)])
+                assertDataFrameEqual(
+                    [Row(value=numeric_type("1.001"))],
+                    [Row(value=numeric_type("1.0"))],
+                    rtol=0.01,
+                )
+                with self.assertRaises(PySparkAssertionError):
+                    assertDataFrameEqual(
+                        [Row(value=numeric_type("1.1"))],
+                        [Row(value=numeric_type("1.0"))],
+                        rtol=0.01,
+                    )
+
+    def test_nested_special_values(self):
+        for numeric_type in [float, Decimal]:
+            for wrap in [
+                lambda value: Row(nested=Row(value=value)),
+                lambda value: Row(items=[value]),
+                lambda value: Row(mapping={"key": value}),
+            ]:
+                with self.subTest(numeric_type=numeric_type, wrap=wrap):
+                    assertDataFrameEqual([wrap(numeric_type("nan"))], [wrap(numeric_type("nan"))])
+                    with self.assertRaises(PySparkAssertionError):
+                        assertDataFrameEqual([wrap(numeric_type("nan"))], [wrap(numeric_type(1))])
+
+    @unittest.skipIf(
+        not have_pandas or not have_numpy or not have_pyarrow,
+        "no pandas or numpy or pyarrow dependency",
+    )
+    def test_pandas_special_values(self):
+        import pandas as pd
+
+        for numeric_type in [float, Decimal]:
+            nan, inf, one = numeric_type("nan"), numeric_type("inf"), numeric_type(1)
+            for value in [nan, inf, -inf]:
+                with self.subTest(value=value):
+                    assertDataFrameEqual(
+                        pd.DataFrame({"value": [value]}), pd.DataFrame({"value": [value]})
+                    )
+            for left, right in [
+                (nan, one),
+                (nan, inf),
+                (nan, -inf),
+                (one, inf),
+                (one, -inf),
+                (inf, -inf),
+            ]:
+                for actual, expected in [(left, right), (right, left)]:
+                    for ordered in [False, True]:
                         with self.subTest(actual=actual, expected=expected, ordered=ordered):
                             with self.assertRaises(PySparkAssertionError) as error:
                                 assertDataFrameEqual(
-                                    [Row(value=actual)],
-                                    [Row(value=expected)],
+                                    pd.DataFrame({"value": [actual]}),
+                                    pd.DataFrame({"value": [expected]}),
                                     checkRowOrder=ordered,
-                                    rtol=rtol,
-                                    atol=atol,
                                 )
-                            self.assertEqual(error.exception.getCondition(), "DIFFERENT_ROWS")
-
-    def test_equal_special_values_and_finite_tolerance(self):
-        for value in [float("nan"), float("inf"), float("-inf")]:
-            assertDataFrameEqual([Row(value=value)], [Row(value=value)])
-        assertDataFrameEqual([Row(value=1.001)], [Row(value=1.0)], rtol=0.01)
-        with self.assertRaises(PySparkAssertionError):
-            assertDataFrameEqual([Row(value=1.1)], [Row(value=1.0)], rtol=0.01)
-
-    def test_nested_special_values(self):
-        for wrap in [
-            lambda value: Row(nested=Row(value=value)),
-            lambda value: Row(items=[value]),
-            lambda value: Row(mapping={"key": value}),
-        ]:
-            with self.assertRaises(PySparkAssertionError):
-                assertDataFrameEqual([wrap(float("nan"))], [wrap(1.0)])
+                            self.assertEqual(
+                                error.exception.getCondition(), "DIFFERENT_PANDAS_DATAFRAME"
+                            )
 
 
 class UtilsTests(UtilsTestsMixin, ReusedSQLTestCase):
