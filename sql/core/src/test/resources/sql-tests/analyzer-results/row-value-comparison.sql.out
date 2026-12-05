@@ -144,6 +144,13 @@ Project [((1, 2, null) < (1, 2, 3)) AS ((1, 2, NULL) < (1, 2, 3))#x, ((1, 2, nul
 
 
 -- !query
+SELECT round(1.234D, IF((1, 2) < (1, 3), 2, 1)), round(1.234D, IF((1, NULL) >= (1, 3), 2, 1))
+-- !query analysis
+Project [round(1.234, if (((1, 2) < (1, 3))) 2 else 1) AS round(1.234, (IF(((1, 2) < (1, 3)), 2, 1)))#x, round(1.234, if (((1, null) >= (1, 3))) 2 else 1) AS round(1.234, (IF(((1, NULL) >= (1, 3)), 2, 1)))#x]
++- OneRowRelation
+
+
+-- !query
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT)), (rand(0) * 0, 1) < (1, CAST(NULL AS INT))
 -- !query analysis
 [Analyzer test output redacted due to nondeterminism]

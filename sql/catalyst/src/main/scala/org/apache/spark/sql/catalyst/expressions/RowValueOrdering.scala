@@ -55,6 +55,8 @@ case class RowValueOrdering private (
   override def child: Expression = comparison
   override def dataType: DataType = BooleanType
   override def nullable: Boolean = comparison.nullable
+  // A comparison of constant rows, such as `(1, 2) < (1, 3)`, is a constant, as its IF form is.
+  override def foldable: Boolean = comparison.foldable
 
   override lazy val replacement: Expression = {
     if (left.init.forall(_.deterministic) && right.init.forall(_.deterministic)) {

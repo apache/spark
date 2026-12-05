@@ -132,6 +132,14 @@ NULL	true	NULL	false	true
 
 
 -- !query
+SELECT round(1.234D, IF((1, 2) < (1, 3), 2, 1)), round(1.234D, IF((1, NULL) >= (1, 3), 2, 1))
+-- !query schema
+struct<round(1.234, (IF(((1, 2) < (1, 3)), 2, 1))):double,round(1.234, (IF(((1, NULL) >= (1, 3)), 2, 1))):double>
+-- !query output
+1.23	1.2
+
+
+-- !query
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT)), (rand(0) * 0, 1) < (1, CAST(NULL AS INT))
 -- !query schema
 struct<(((rand(0) * CAST(0 AS DOUBLE)), 1) < (0, CAST(NULL AS INT))):boolean,(((rand(0) * CAST(0 AS DOUBLE)), 1) < (1, CAST(NULL AS INT))):boolean>

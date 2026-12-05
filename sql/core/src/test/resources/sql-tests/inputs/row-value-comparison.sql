@@ -26,6 +26,9 @@ FROM row_values ORDER BY id;
 SELECT (1, 2, NULL) < (1, 2, 3), (1, 2, NULL) < (1, 3, 0), (1, NULL, 3) = (1, 2, 3),
   (1, NULL, 3) = (1, 2, 4), (w + 1, b) = (2, 2) FROM row_values WHERE id = 2;
 
+-- A comparison of constant rows is a constant.
+SELECT round(1.234D, IF((1, 2) < (1, 3), 2, 1)), round(1.234D, IF((1, NULL) >= (1, 3), 2, 1));
+
 -- A nondeterministic leading field is compared field by field too.
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT)), (rand(0) * 0, 1) < (1, CAST(NULL AS INT));
 
