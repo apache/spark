@@ -1377,6 +1377,15 @@ watermark + event-time constraints must be specified for generating correct resu
 a query with outer-join will look quite like the ad-monetization example earlier, except that
 there will be an additional parameter specifying it to be an outer-join.
 
+The watermark that bounds the state of an input whose unmatched rows the join outputs must be the
+other input's. With a watermarked equality key, the join evicts state by that key only, so the
+other input's side of the equality must be its event-time column or the end of its window,
+optionally shifted forward by a constant, or another condition must bound this input's side of
+the equality from below by such a column, as in `leftTime >= rightTime`. Without one, a time range
+condition must bound the input by the other input's event-time column. A full outer join needs
+this for both inputs, so it needs watermarks on both. A query that does not meet this fails in its
+first micro-batch.
+
 <div class="codetabs">
 
 <div data-lang="python"  markdown="1">
@@ -1553,8 +1562,8 @@ regarding watermark delays and whether data will be dropped or not.
   <tr>
     <td style="vertical-align: middle;">Full Outer</td>
     <td style="vertical-align: middle;">
-      Conditionally supported, must specify watermark on one side + time constraints for correct
-      results, optionally specify watermark on the other side for all state cleanup
+      Conditionally supported, must specify watermark on both sides + time constraints for
+      correct results
     </td>
   </tr>
   <tr>

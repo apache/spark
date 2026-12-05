@@ -25,10 +25,11 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EventTimeWatermark, Expand, Filter, LogicalPlan, Project, UnaryNode, Union}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
 
@@ -149,6 +150,274 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         !Set("MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR")
           .contains(unit.toUpperCase(Locale.ROOT))
       case _ => false
+    }
+  }
+
+  /**
+   * Find the ordinal of the equality key whose watermark evicts the state of both inputs.
+   *
+   * Join keys of both sides generate rows of the same fields, that is, same sequence of data
+   * types. If one side (say left side) has a column (say timestamp) that has a watermark on it,
+   * then it will never consider joining keys that are < state key watermark (i.e. event time
+   * watermark). On the other side (i.e. right side), even if there is no watermark defined,
+   * there has to be an equivalent column (i.e., timestamp). And any right side data that has the
+   * timestamp < watermark will not match with left side data, as the left side get
+   * filtered with the explicitly defined watermark. So, the watermark in timestamp column in
+   * left side keys effectively causes the timestamp on the right side to have a watermark.
+   * We will use the ordinal of the left timestamp in the left keys to find the corresponding
+   * right timestamp in the right keys.
+   */
+  def findJoinKeyOrdinalForWatermark(
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression]): Option[Int] = {
+    leftKeys.zipWithIndex.collectFirst {
+      case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
+    } orElse {
+      rightKeys.zipWithIndex.collectFirst {
+        case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
+      }
+    }
+  }
+
+  /**
+   * Whether an equality key of one input bounds, by that input's watermark, the equal key of the
+   * other input's state rows. Later rows of this input pass late-row filtering only with the
+   * watermarked column, or the end of a watermarked window, above the watermark. Their keys are
+   * above it too if the key is that column, or that column shifted forward by constants. With a
+   * backward shift, or a key in another form, they can still match state keys at or below the
+   * watermark, which eviction removes.
+   *
+   * The watermark comes from the input's output, not from the key's reference, which keeps the
+   * metadata of the plan it was taken from. A column that the join condition names reaches the
+   * join, so any watermarked column of the output counts for it: it is the one late-row filtering
+   * compares, or the join fails with MULTIPLE_EVENT_TIME_COLUMNS. With
+   * spark.sql.streaming.statefulOperator.allowMultiple false, late-row filtering compares the
+   * first one without that failure, so only the first one counts. A key, or the start of a shift,
+   * can also be a column that the input computes before the join, in a Project or an Aggregate
+   * below it. Its base must be the first watermarked column of the output, or a column that it
+   * renames. The lookup passes through any other unary node whose child outputs the column, since
+   * a node that changes a column's values gives it a new expression ID. It stops at an Expand,
+   * whose projections can change a column per row under the same ID, except for the windows of a
+   * sliding window, and at any other node except a Union, whose children must each compute the
+   * key from the column at the position that late-row filtering compares.
+   *
+   * The input is a child of a join in an optimized plan, whose keys eviction uses. So the key has
+   * no cast to the type that its input already has, and no interval subtraction, which the
+   * optimizer replaces by an addition of the negated interval. A base column that column pruning
+   * drops before the join is not in the input's output, so a key computed from it is not
+   * bounded. For a key that reads only the end of a window, the optimizer inlines the expression
+   * that TimeWindowResolution builds for that end, which the lookup recognizes, see [[WindowEnd]].
+   */
+  def isKeyBoundedByWatermark(key: Expression, input: LogicalPlan): Boolean = {
+    def aliasChild(a: Attribute, namedExpressions: Seq[NamedExpression]): Option[Expression] =
+      namedExpressions.collectFirst { case al: Alias if al.exprId == a.exprId => al.child }
+    // The node at or below `plan` that produces `a`, with the conditions of the Filters above it:
+    // a Project or an Aggregate that computes it, or an Expand or a Union that outputs it.
+    def producer(a: Attribute, plan: LogicalPlan, filters: Seq[Expression] = Nil)
+        : Option[(LogicalPlan, Seq[Expression])] = plan match {
+      case Project(projectList, _) if aliasChild(a, projectList).isDefined => Some(plan -> filters)
+      case aggregate: Aggregate if aliasChild(a, aggregate.aggregateExpressions).isDefined =>
+        Some(plan -> filters)
+      case _: Expand | _: Union => Some(plan -> filters).filter(_ => plan.outputSet.contains(a))
+      case Filter(condition, child) if child.outputSet.contains(a) =>
+        producer(a, child, filters :+ condition)
+      case node: UnaryNode if node.child.outputSet.contains(a) => producer(a, node.child, filters)
+      case _ => None
+    }
+    // The expression that defines `a` in a Project or an Aggregate, and the plan it reads.
+    def definition(a: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] =
+      producer(a, plan).collect {
+        case (Project(projectList, child), _) => aliasChild(a, projectList).get -> child
+        case (aggregate: Aggregate, _) =>
+          aliasChild(a, aggregate.aggregateExpressions).get -> aggregate.child
+      }
+    // `a` and the columns that it renames.
+    def renames(a: Attribute, plan: LogicalPlan): Set[ExprId] =
+      Iterator.iterate(Option[(Expression, LogicalPlan)]((a, plan))) {
+        case Some((attribute: Attribute, below)) => definition(attribute, below)
+        case _ => None
+      }.takeWhile(_.isDefined).flatten.collect { case (b: Attribute, _) => b.exprId }.toSet
+    val watermarkedColumns = input.output.filter(_.metadata.contains(delayKey))
+    val watermarked = (if (SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)) {
+      watermarkedColumns
+    } else {
+      watermarkedColumns.take(1)
+    }).map(_.exprId).toSet
+    // The first watermarked column of the output, which late-row filtering compares, and the
+    // columns it renames.
+    val firstAndRenamed =
+      input.output.find(_.metadata.contains(delayKey)).map(renames(_, input)).getOrElse(Set.empty)
+    // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
+    def isNotBackward(shift: Expression): Boolean = shift.foldable &&
+      (shift.freshCopyIfContainsStatefulExpression().eval() match {
+        case i: CalendarInterval => i.months >= 0 && i.days >= 0 && i.microseconds >= 0
+        case n: java.lang.Number => n.longValue >= 0
+        case _ => false
+      })
+
+    // `bases` are the columns that count as the one late-row filtering compares for `key`, and
+    // `computed` the ones for an expression that defines a column of `key` below `plan`.
+    def isBounded(
+        key: Expression,
+        plan: LogicalPlan,
+        bases: Set[ExprId],
+        computed: Set[ExprId]): Boolean = {
+      def bounded(expression: Expression): Boolean = isBounded(expression, plan, bases, computed)
+      key match {
+        case a: AttributeReference => bases.contains(a.exprId) || producer(a, plan).exists {
+          case (Project(projectList, child), _) =>
+            isBounded(aliasChild(a, projectList).get, child, computed, computed)
+          case (aggregate: Aggregate, _) => isBounded(
+            aliasChild(a, aggregate.aggregateExpressions).get, aggregate.child, computed, computed)
+          case (union: Union, _) => isBoundedInEveryChild(a, union, computed)
+          case _ => false
+        }
+        // The field of a watermarked struct that late-row filtering compares, its end.
+        case GetStructField(a: AttributeReference, ordinal, _) if isWindowEnd(a, ordinal) =>
+          bases.contains(a.exprId) || isSlidingWindowEndBounded(a, ordinal, plan, computed)
+        // A session window's end is `t + gap` in two conversions that cancel out, see
+        // TimeWindowResolution.buildSessionWindowRewrite.
+        case KnownNullable(child) => bounded(child)
+        case PreciseTimestampConversion(
+            PreciseTimestampConversion(child, fromType, LongType), LongType, toType)
+            if fromType == toType =>
+          bounded(child)
+        case WindowEnd(time, size, slide, offset) if size - offset >= slide => bounded(time)
+        case TimestampAddInterval(start, interval, _) => isNotBackward(interval) && bounded(start)
+        case TimestampAddYMInterval(start, interval, _) =>
+          isNotBackward(interval) && bounded(start)
+        case TimestampAdd(_, quantity, start, _) => isNotBackward(quantity) && bounded(start)
+        case _ => false
+      }
+    }
+
+    // A Union outputs the columns of its first child, with that child's watermark, so late-row
+    // filtering compares the column at one position for the rows of every child. Each child
+    // must compute the key at its position from its own column at that position.
+    def isBoundedInEveryChild(a: Attribute, union: Union, computed: Set[ExprId]): Boolean = {
+      val keyIndex = union.output.indexWhere(_.exprId == a.exprId)
+      union.output.indices.filter(i => computed.contains(union.output(i).exprId)) match {
+        case Seq(baseIndex) => union.children.forall { child =>
+          val childBases = renames(child.output(baseIndex), child)
+          isBounded(child.output(keyIndex), child, childBases, childBases)
+        }
+        case _ => false
+      }
+    }
+
+    // The windows of a sliding window come from an Expand, one projection per window, see
+    // TimeWindowResolution.buildTimeWindowRewrite. Each window's end is above its time column
+    // when its length minus its offset is at least the slide, or when a Filter above the Expand
+    // drops the windows that end at or before that column.
+    def isSlidingWindowEndBounded(
+        window: Attribute,
+        endOrdinal: Int,
+        plan: LogicalPlan,
+        computed: Set[ExprId]): Boolean = producer(window, plan).exists {
+      case (expand: Expand, filters) =>
+        val windowIndex = expand.output.indexWhere(_.exprId == window.exprId)
+        val ends = expand.projections.map(_(windowIndex) match {
+          case struct: CreateNamedStruct if struct.valExprs.length == 2 =>
+            WindowEnd.unapply(struct.valExprs(endOrdinal))
+          case _ => None
+        })
+        def isEnd(e: Expression): Boolean = e match {
+          case GetStructField(w: Attribute, `endOrdinal`, _) => w.exprId == window.exprId
+          case _ => false
+        }
+        lazy val endsAfterTime = filters.flatMap(splitConjunctivePredicates).collect {
+          case LessThan(time, end) if isEnd(end) => time
+          case GreaterThan(end, time) if isEnd(end) => time
+        }
+        ends.nonEmpty && ends.forall(_.isDefined) && (ends.flatten.head._1 match {
+          // The Expand passes the time column through unchanged, so the column that late-row
+          // filtering compares has its value in every window's row.
+          case time: Attribute =>
+            val timeIndices = expand.output.indices.filter(expand.output(_).exprId == time.exprId)
+            computed.contains(time.exprId) && timeIndices.nonEmpty &&
+              timeIndices.forall(i => expand.projections.forall(_(i).semanticEquals(time))) &&
+              ends.flatten.forall { case (t, size, slide, offset) =>
+                t.semanticEquals(time) &&
+                  (size - offset >= slide || endsAfterTime.exists(_.semanticEquals(time)))
+              }
+          case _ => false
+        })
+      case _ => false
+    }
+
+    isBounded(key, input, watermarked, firstAndRenamed)
+  }
+
+  /**
+   * Whether a conjunct of `condition` bounds `key` from below by an expression of the other input
+   * that [[isKeyBoundedByWatermark]] accepts, such as `key >= otherTime`, `key > otherTime +
+   * INTERVAL 1 SECOND`, or the lower end of `key BETWEEN otherTime AND otherTime + INTERVAL 1
+   * HOUR`. A later row of the other input passes late-row filtering only with such an expression
+   * above the watermark, so it matches only state rows whose key is above the watermark too,
+   * which key eviction keeps. Only a timestamp key counts, since eviction compares a struct key by
+   * its end field.
+   */
+  def isKeyBoundedFromBelowByWatermark(
+      key: Expression,
+      condition: Option[Expression],
+      other: LogicalPlan): Boolean = {
+    def isBound(bounded: Expression, bound: Expression): Boolean =
+      bounded.semanticEquals(key) && isKeyBoundedByWatermark(bound, other)
+    key.dataType == TimestampType && condition.toSeq.flatMap(splitConjunctivePredicates).exists {
+      case GreaterThanOrEqual(bounded, bound) => isBound(bounded, bound)
+      case GreaterThan(bounded, bound) => isBound(bounded, bound)
+      case LessThanOrEqual(bound, bounded) => isBound(bounded, bound)
+      case LessThan(bound, bounded) => isBound(bounded, bound)
+      case _ => false
+    }
+  }
+
+  /**
+   * Whether `ordinal` is the field of the struct `window` that late-row filtering and state
+   * eviction read as its event time, see [[EventTimeWatermark.windowEndOrdinalByName]].
+   */
+  private def isWindowEnd(window: Attribute, ordinal: Int): Boolean = window.dataType match {
+    case struct: StructType =>
+      ordinal == EventTimeWatermark.windowEndOrdinalByName(struct).getOrElse(1)
+    case _ => false
+  }
+
+  /**
+   * Extracts the time column `t`, the length, the slide and the offset from the end of a window,
+   * in the form that [[TimeWindowResolution.buildTimeWindowRewrite]] builds:
+   * `t - (r < 0 ? r + slide : r) - offset + length`, where `r = (t - startTime) % slide` and the
+   * offset is a multiple of the slide, 0 for the first window. The subtracted remainder term is
+   * in `[0, slide)`, so the end is above `t` when `length - offset >= slide`. Any other
+   * expression, including one from a changed rewrite, does not match, so the key is rejected.
+   */
+  private object WindowEnd {
+    private def isZero(e: Expression): Boolean = e match {
+      case Literal(n: java.lang.Number, _) => n.longValue == 0
+      case _ => false
+    }
+
+    def unapply(end: Expression): Option[(Expression, Long, Long, Long)] = end match {
+      case KnownNullable(child) => unapply(child)
+      case PreciseTimestampConversion(Add(start, Literal(size: Long, LongType), _), LongType, _) =>
+        val (lastStart, offset) = start match {
+          case Subtract(s, Literal(offset: Long, LongType), _) => (s, offset)
+          case _ => (start, 0L)
+        }
+        lastStart match {
+          case Subtract(time @ PreciseTimestampConversion(t, _, LongType), CaseWhen(
+              Seq((LessThan(r1, zero), Add(r2, Literal(slide: Long, LongType), _))), Some(r3)), _)
+              if isZero(zero) && r1.semanticEquals(r2) && r1.semanticEquals(r3) =>
+            r1 match {
+              case Remainder(Subtract(time2, Literal(_: Long, LongType), _),
+                  Literal(remainderSlide: Long, LongType), _)
+                  if time2.semanticEquals(time) && remainderSlide == slide && slide > 0 &&
+                    offset >= 0 =>
+                Some((t, size, slide, offset))
+              case _ => None
+            }
+          case _ => None
+        }
+      case _ => None
     }
   }
 

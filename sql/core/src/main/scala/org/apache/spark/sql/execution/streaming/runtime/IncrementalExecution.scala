@@ -21,13 +21,14 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable.{Map => MutableMap}
+import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{BATCH_TIMESTAMP, ERROR}
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
-import org.apache.spark.sql.catalyst.analysis.WidenStatefulOperatorAttributeNullability
+import org.apache.spark.sql.catalyst.analysis.{UnsupportedOperationChecker, WidenStatefulOperatorAttributeNullability}
 import org.apache.spark.sql.catalyst.expressions.{CurrentBatchTimestamp, ExpressionWithRandomSeed}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -64,6 +65,8 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *                             StatefulOperatorStateInfo on every subsequent batch
  * @param pushedFilterRewrites the rewrites of the pushed filters of the query, which its
  *                             micro-batches share, see StreamingV2ScanPushDown.checkPushedFilters
+ * @param streamingPlanForChecks the query's streaming plan, in which every source is still its
+ *                               relation, for the checks of the first micro-batch of a run
  */
 class IncrementalExecution(
     sparkSession: SparkSession,
@@ -88,7 +91,8 @@ class IncrementalExecution(
     val isTerminatingTrigger: Boolean = false,
     val isRealTimeMode: Boolean = false,
     pushedFilterRewrites: StreamingV2ScanPushDown.PushedFilterRewrites =
-      new StreamingV2ScanPushDown.PushedFilterRewrites)
+      new StreamingV2ScanPushDown.PushedFilterRewrites,
+    streamingPlanForChecks: Option[LogicalPlan] = None)
   extends QueryExecution(sparkSession, logicalPlan, mode = mode,
     shuffleCleanupModeOpt =
       Some(QueryExecution.determineShuffleCleanupMode(sparkSession.sessionState.conf)),
@@ -141,11 +145,7 @@ class IncrementalExecution(
   override
   lazy val optimizedPlan: LogicalPlan = executePhase(QueryPlanningTracker.OPTIMIZATION) {
     // Performing streaming specific pre-optimization.
-    val preOptimized = withCachedData.transform {
-      // We eliminate the "marker" node for writer on DSv1 as it's only used as representation
-      // of sink information.
-      case w: WriteToMicroBatchDataSourceV1 => w.child
-    }
+    val preOptimized = withoutSinkMarker(withCachedData)
     val optimized = sparkSession.sessionState.optimizer.executeAndTrack(preOptimized,
       tracker).transformAllExpressionsWithPruning(
       _.containsAnyPattern(CURRENT_LIKE, EXPRESSION_WITH_RANDOM_SEED)) {
@@ -158,7 +158,44 @@ class IncrementalExecution(
     // query started, which the plan must still apply to all the rows that it reads, see
     // StreamingV2ScanPushDown.
     StreamingV2ScanPushDown.checkPushedFilters(sparkSession, optimized, pushedFilterRewrites)
+    // Unlike the other unsupported operation checks, which run when the query starts, this one
+    // runs once the confs of the checkpoint are restored, on the join keys that eviction uses.
+    // It reads the optimized streaming plan, not this micro-batch's: a source without data in
+    // this micro-batch is an empty relation, into which the optimizer folds the columns that the
+    // input computes above it, so the verdict would depend on which sources have data.
+    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled &&
+        UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck(
+          streamingPlanForChecks.getOrElse(optimized))) {
+      val checkedPlan = streamingPlanForChecks.flatMap(optimizeForStartupCheck).getOrElse(optimized)
+      UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(checkedPlan)
+    }
     WidenStatefulOperatorAttributeNullability(optimized)
+  }
+
+  private def withoutSinkMarker(plan: LogicalPlan): LogicalPlan = plan.transform {
+    // We eliminate the "marker" node for writer on DSv1 as it's only used as representation
+    // of sink information.
+    case w: WriteToMicroBatchDataSourceV1 => w.child
+  }
+
+  /**
+   * Optimizes the query's streaming plan for the checks of the first micro-batch of a run, as
+   * ExternalLookupJoinStartupCheck does: every subtree without a streaming relation becomes a
+   * placeholder of its output, so its scans are neither built nor planned, and the checks, which
+   * read only the streaming paths of a join's inputs, give the same verdicts. The plan that runs
+   * does not depend on this one, so an error here leaves the checks to this micro-batch's plan.
+   */
+  private def optimizeForStartupCheck(plan: LogicalPlan): Option[LogicalPlan] = {
+    try {
+      val normalized = QueryExecution.normalize(sparkSession, withoutSinkMarker(plan))
+      Some(sparkSession.sessionState.optimizer.execute(
+        StreamingV2ScanPushDown.forStartup(normalized, withStartupValues = false)))
+    } catch {
+      case NonFatal(e) =>
+        logWarning("Could not optimize the streaming plan of the query for the checks of its " +
+          "first micro-batch. They read the plan of the micro-batch instead.", e)
+        None
+    }
   }
 
   // Use `this` for explain so the already-open transaction and executedPlan are reused.
