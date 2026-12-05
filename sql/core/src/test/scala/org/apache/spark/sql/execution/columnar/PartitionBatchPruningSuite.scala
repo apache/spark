@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.columnar
 
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.test.SQLTestData._
@@ -106,6 +107,7 @@ class PartitionBatchPruningSuite extends SharedSparkSession with AdaptiveSparkPl
   checkBatchPruning("SELECT key FROM pruningData WHERE 11 >= key", 1, 2)(1 to 11)
   checkBatchPruning("SELECT key FROM pruningData WHERE 88 < key", 1, 2)(89 to 100)
   checkBatchPruning("SELECT key FROM pruningData WHERE 89 <= key", 1, 2)(89 to 100)
+
   // Do not filter on array type
   checkBatchPruning("SELECT _1 FROM pruningArrayData WHERE _1 = array(1)", 5, 10)(Seq(Array(1)))
   checkBatchPruning("SELECT _1 FROM pruningArrayData WHERE _1 <= array(1)", 5, 10)(Seq(Array(1)))
@@ -175,17 +177,17 @@ class PartitionBatchPruningSuite extends SharedSparkSession with AdaptiveSparkPl
 
   // With disable IN_MEMORY_PARTITION_PRUNING option
   test("disable IN_MEMORY_PARTITION_PRUNING") {
-    spark.conf.set(SQLConf.IN_MEMORY_PARTITION_PRUNING.key, false)
+    withSQLConf(SQLConf.IN_MEMORY_PARTITION_PRUNING.key -> "false") {
+      val df = sql("SELECT key FROM pruningData WHERE key = 1")
+      val result = df.collect().map(_(0)).toArray
+      assert(result.length === 1)
 
-    val df = sql("SELECT key FROM pruningData WHERE key = 1")
-    val result = df.collect().map(_(0)).toArray
-    assert(result.length === 1)
-
-    val (readPartitions, readBatches) = collect(df.queryExecution.executedPlan) {
-        case in: InMemoryTableScanExec => (in.readPartitions.value, in.readBatches.value)
-      }.head
-    assert(readPartitions === 5)
-    assert(readBatches === 10)
+      val (readPartitions, readBatches) = collect(df.queryExecution.executedPlan) {
+          case in: InMemoryTableScanExec => (in.readPartitions.value, in.readBatches.value)
+        }.head
+      assert(readPartitions === 5)
+      assert(readBatches === 10)
+    }
   }
 
   def checkBatchPruning(
@@ -268,6 +270,46 @@ class PartitionBatchPruningSuite extends SharedSparkSession with AdaptiveSparkPl
           spark.catalog.uncacheTable("nanosPruning")
         }
       }
+    }
+  }
+
+  test("SPARK-58482: floating-point NaN bounds preserve batch pruning") {
+    // The first batch is finite-only; the second mixes one finite row with NaNs.
+    val data = sparkContext.parallelize((1 to 20).map { id =>
+      if (id <= 11) {
+        (id, 0.0f, 0.0d)
+      } else {
+        (id, Float.NaN, Double.NaN)
+      }
+    }, 1).toDF("id", "floatValue", "doubleValue").cache()
+
+    def checkPruning(filtered: org.apache.spark.sql.DataFrame): Unit = {
+      val selected = filtered.select("id")
+      // Run the query once so the scan metrics reflect a single execution.
+      assert(selected.collect().map(_.getInt(0)).sorted.toSeq === (12 to 20))
+
+      val scan = collect(selected.queryExecution.executedPlan) {
+        case in: InMemoryTableScanExec => in
+      }.head
+      assert(scan.readPartitions.value === 1)
+      assert(scan.readBatches.value === 1, selected.queryExecution.toString)
+    }
+
+    try {
+      data.count()
+      checkPruning(data.filter($"floatValue" > 5.0f))
+      checkPruning(data.filter($"floatValue" >= 2.0f))
+      checkPruning(data.filter(lit(5.0f) < $"floatValue"))
+      checkPruning(data.filter($"doubleValue" > 5.0d))
+      checkPruning(data.filter($"doubleValue" >= 2.0d))
+      checkPruning(data.filter(lit(5.0d) < $"doubleValue"))
+      checkPruning(data.filter($"floatValue" === Float.NaN))
+      checkPruning(data.filter($"doubleValue" === Double.NaN))
+      // A second nonmatching literal prevents the optimizer from rewriting IN to equality.
+      checkPruning(data.filter($"floatValue".isin(Float.NaN, -1.0f)))
+      checkPruning(data.filter($"doubleValue".isin(Double.NaN, -1.0d)))
+    } finally {
+      data.unpersist(blocking = true)
     }
   }
 }

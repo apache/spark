@@ -221,8 +221,17 @@ private[columnar] final class FloatColumnStats extends ColumnStats {
   }
 
   def gatherValueStats(value: Float): Unit = {
-    if (value > upper) upper = value
-    if (value < lower) lower = value
+    // Catalyst orders NaN after all non-NaN values, including +Infinity.
+    if (count == nullCount) {
+      upper = value
+      lower = value
+    } else if (value.isNaN) {
+      upper = value
+    } else {
+      if (value > upper) upper = value
+      // Also replace a NaN lower bound when the batch starts with NaN.
+      if (!(value >= lower)) lower = value
+    }
     sizeInBytes += FLOAT.defaultSize
     count += 1
   }
@@ -245,8 +254,17 @@ private[columnar] final class DoubleColumnStats extends ColumnStats {
   }
 
   def gatherValueStats(value: Double): Unit = {
-    if (value > upper) upper = value
-    if (value < lower) lower = value
+    // Catalyst orders NaN after all non-NaN values, including +Infinity.
+    if (count == nullCount) {
+      upper = value
+      lower = value
+    } else if (value.isNaN) {
+      upper = value
+    } else {
+      if (value > upper) upper = value
+      // Also replace a NaN lower bound when the batch starts with NaN.
+      if (!(value >= lower)) lower = value
+    }
     sizeInBytes += DOUBLE.defaultSize
     count += 1
   }
