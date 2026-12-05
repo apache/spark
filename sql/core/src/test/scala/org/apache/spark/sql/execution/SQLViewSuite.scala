@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{ArrayType, LongType}
 
 class SimpleSQLViewSuite extends SQLViewSuite with SharedSparkSession
 
@@ -958,6 +958,37 @@ abstract class SQLViewSuite extends QueryTest {
                 "choose a higher precision type of the field in the target object")
             )
           )
+        }
+      }
+    }
+  }
+
+  test("legacy KLL quantile nullability restores a persisted view") {
+    withView("v") {
+      val legacyKey = LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key
+      withSQLConf(USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false") {
+        withSQLConf(legacyKey -> "true") {
+          sql("""
+            |CREATE VIEW v WITH SCHEMA BINDING AS
+            |SELECT array(kll_sketch_get_quantile_bigint(kll_sketch_agg_bigint(id), 0.5D))
+            |  AS quantiles
+            |FROM range(1)
+            |""".stripMargin)
+        }
+
+        val catalog = spark.sessionState.catalog
+        val metadata = catalog.getTableMetadata(TableIdentifier("v"))
+        assert(metadata.schema("quantiles").dataType == ArrayType(LongType, containsNull = false))
+        // Views created before the flag existed have no saved value for it.
+        catalog.alterTable(metadata.copy(
+          properties = metadata.properties - (CatalogTable.VIEW_SQL_CONFIG_PREFIX + legacyKey)))
+
+        withSQLConf(legacyKey -> "false") {
+          val error = intercept[AnalysisException](sql("SELECT quantiles FROM v"))
+          assert(error.getCondition == "CANNOT_UP_CAST_DATATYPE")
+        }
+        withSQLConf(legacyKey -> "true") {
+          checkAnswer(sql("SELECT quantiles FROM v"), Row(Seq(0L)))
         }
       }
     }
