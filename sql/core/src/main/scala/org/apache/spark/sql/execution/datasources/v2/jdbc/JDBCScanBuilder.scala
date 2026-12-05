@@ -24,7 +24,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.V2ExpressionUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, GeneralScalarExpression, SortOrder}
-import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
+import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Aggregation, Avg, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.join.JoinType
 import org.apache.spark.sql.connector.read.{SampleMethod, ScanBuilder, SupportsPushDownAggregates, SupportsPushDownJoin, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters}
@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JD
 import org.apache.spark.sql.execution.datasources.v2.TableSampleInfo
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.jdbc.{JdbcDialects, JdbcSQLQueryBuilder, JoinPushdownAliasGenerator}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{ByteType, DataType, IntegerType, LongType, ShortType, StructType}
 
 case class JDBCScanBuilder(
     session: SparkSession,
@@ -145,17 +145,35 @@ case class JDBCScanBuilder(
       s"SELECT ${selectList.mkString(",")} FROM ${jdbcOptions.tableOrQuery} " +
       s"WHERE 1=0 $groupByClause"
     try {
-      finalSchema = JDBCRDD.getQueryOutputSchema(aggQuery, jdbcOptions, dialect)
-      pushedAggregateList = selectList
-      pushedGroupBys = Some(compiledGroupBys)
-      pushedAggregation = Some(aggregation)
-      true
+      val outputSchema = JDBCRDD.getQueryOutputSchema(aggQuery, jdbcOptions, dialect)
+      val aggResultTypes = outputSchema.fields.drop(compiledGroupBys.length).map(_.dataType)
+      val hasNarrowerResult = aggregation.aggregateExpressions.zip(aggResultTypes).exists {
+        case (agg, dataType) => isNarrowerThanSparkResult(agg, dataType)
+      }
+      if (hasNarrowerResult) {
+        false
+      } else {
+        finalSchema = outputSchema
+        pushedAggregateList = selectList
+        pushedGroupBys = Some(compiledGroupBys)
+        pushedAggregation = Some(aggregation)
+        true
+      }
     } catch {
       case NonFatal(e) =>
         logError("Failed to push down aggregation to JDBC", e)
         false
     }
   }
+
+  // Some databases (e.g. SQL Server, Db2) compute AVG over integers as an integer and SUM over
+  // INT as INT, so the result is truncated or overflows where Spark returns DOUBLE and BIGINT.
+  private def isNarrowerThanSparkResult(agg: AggregateFunc, remoteType: DataType): Boolean =
+    (agg, remoteType) match {
+      case (_: Avg, ByteType | ShortType | IntegerType | LongType) => true
+      case (_: Sum, ByteType | ShortType | IntegerType) => true
+      case _ => false
+    }
 
   // TODO: currently we check that all the options are same (besides dbtable and query options).
   // That is too strict, so in the future we should relax this check by asserting only specific
