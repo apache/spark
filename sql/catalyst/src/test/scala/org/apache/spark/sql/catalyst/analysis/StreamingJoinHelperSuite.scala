@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, TimestampLTZNanosType, TimestampNTZType, TimestampType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.CalendarInterval
 
@@ -45,7 +46,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       withClue(condition.sql) {
         assert(StreamingJoinHelper.getStateValueWatermark(
           AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
-          Some(condition), Some(10000L)) === expected)
+          Some(condition), Some(10000L), inexactTermsAsExact = true) === expected)
       }
     }
   }
@@ -192,7 +193,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
     def watermarkFrom(
         conditionStr: String,
-        rightWatermark: Option[Long] = Some(10000)): Option[Long] = {
+        rightWatermark: Option[Long] = Some(10000),
+        inexactTermsAsExact: Boolean = true): Option[Long] = {
       val conditionExpr = Some(conditionStr).map { str =>
         val plan =
           Filter(
@@ -203,7 +205,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       }
       StreamingJoinHelper.getStateValueWatermark(
         AttributeSet(attributesToFindConstraintFor), AttributeSet(attributesWithWatermark),
-        conditionExpr, rightWatermark)
+        conditionExpr, rightWatermark, inexactTermsAsExact)
     }
 
     // Test comparison directionality. E.g. if leftTime < rightTime and rightTime > watermark,
@@ -297,5 +299,157 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     // Test non-positive results
     assert(watermarkFrom("CAST(leftTime AS LONG) > CAST(rightTime AS LONG) - 10") === Some(0))
     assert(watermarkFrom("CAST(leftTime AS LONG) > CAST(rightTime AS LONG) - 100") === Some(-90000))
+
+    // SPARK-61381: unless the terms are read as exact, each inexact term lowers the cutoff by the
+    // most it can be off. The first value is the earlier rule's.
+    val day = 86400000L
+    // The rows for whole days run in America/Los_Angeles, whose UTC offsets span an hour, and in
+    // UTC, where a day is always 24 hours.
+    def cases(margin: Long): Seq[(String, (Option[Long], Option[Long]))] = Seq(
+      // A cast to an integral type drops the fraction of a second: 1 s per cast.
+      "CAST(leftTime AS LONG) > CAST(rightTime AS LONG) + 1" -> (Some(11000L), Some(9000L)),
+      "CAST(leftTime AS INT) > CAST(rightTime AS INT) + 1" -> (Some(11000L), Some(9000L)),
+      "CAST(leftTime AS SHORT) > CAST(rightTime AS LONG) + 1" -> (Some(11000L), Some(9000L)),
+      // Rounding to fewer fractional digits than a time has: one unit of the scale per cast.
+      "CAST(leftTime AS DECIMAL(20, 0)) > CAST(rightTime AS DECIMAL(20, 0)) + 1" ->
+        (Some(11000L), Some(9000L)),
+      "CAST(leftTime AS DECIMAL(20, 1)) > CAST(rightTime AS DECIMAL(20, 1)) + 1" ->
+        (Some(11000L), Some(10800L)),
+      "CAST(leftTime AS DECIMAL(20, 3)) > CAST(rightTime AS DECIMAL(20, 3)) + 1" ->
+        (Some(11000L), Some(10998L)),
+      // A cast that keeps every fractional digit of its input is exact.
+      "CAST(leftTime AS DECIMAL(20, 6)) > CAST(rightTime AS DECIMAL(20, 6)) + 1" ->
+        (Some(11000L), Some(11000L)),
+      "CAST(leftTime AS DOUBLE) > CAST(rightTime AS DOUBLE) + 1" -> (Some(11000L), Some(11000L)),
+      "CAST(CAST(leftTime AS LONG) AS INT) > CAST(rightTime AS LONG)" ->
+        (Some(10000L), Some(8000L)),
+      // A cast of a DOUBLE to an integral type drops a fraction too.
+      "CAST(CAST(leftTime AS DOUBLE) AS LONG) > CAST(rightTime AS LONG)" ->
+        (Some(10000L), Some(8000L)),
+      // Each rounding to FLOAT: 2^-23 of a bound on the values rounded, here a few us.
+      "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT)" -> (Some(10000L), Some(9999L)),
+      "CAST(leftTime AS DOUBLE) > CAST(rightTime AS FLOAT)" -> (Some(10000L), Some(9999L)),
+      "leftOther > rightOther AND CAST(leftTime AS DOUBLE) > CAST(rightTime AS FLOAT) AND " +
+        "leftTime > rightTime" -> (Some(10000L), Some(9999L)),
+      // Whole days are added in the session time zone: the range of its UTC offsets per
+      // addition.
+      "leftTime > rightTime + interval 1 day" -> (Some(10000L + day), Some(10000L + day - margin)),
+      "leftTime > rightTime + interval 24 hours" ->
+        (Some(10000L + day), Some(10000L + day - margin)),
+      "leftTime > rightTime + interval 1440 minutes" ->
+        (Some(10000L + day), Some(10000L + day - margin)),
+      "leftTime > rightTime - interval 1 day" -> (Some(10000L - day), Some(10000L - day - margin)),
+      "leftTime > rightTime + interval 7 days" ->
+        (Some(10000L + 7 * day), Some(10000L + 7 * day - margin)),
+      "rightTime < leftTime - interval '1 20:30:40' day to second" ->
+        (Some(160250000L), Some(160250000L - margin)),
+      "leftTime > rightTime + interval 1 day + interval 1 day" ->
+        (Some(10000L + 2 * day), Some(10000L + 2 * day - 2 * margin)),
+      "CAST(leftTime AS LONG) > CAST(rightTime + interval 1 day AS LONG)" ->
+        (Some(10000L + day), Some(10000L + day - margin - 2000L)),
+      // An interval shorter than a day is added as a fixed duration.
+      "leftTime > rightTime + interval 23 hours" ->
+        (Some(10000L + 82800000L), Some(10000L + 82800000L)),
+      "leftTime > rightTime + interval '23:59:59.999999' hour to second" ->
+        (Some(10000L + day - 1), Some(10000L + day - 1)),
+      // Months give no cutoff either way.
+      "leftTime > rightTime + interval 1 month" -> (None, None))
+    Seq("America/Los_Angeles" -> 3600000L, "UTC" -> 0L).foreach { case (zone, margin) =>
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+        cases(margin).foreach { case (condition, (exact, conservative)) =>
+          assert(watermarkFrom(condition) === exact, s"$condition in $zone")
+          assert(watermarkFrom(condition, inexactTermsAsExact = false) === conservative,
+            s"$condition in $zone")
+        }
+      }
+    }
+    // Near 2023, the bound on the values rounded to FLOAT is about 3.4e9 s, twice the largest of
+    // them, so each rounding lowers the cutoff by about 405 s.
+    val now = Some(1700000000000L)
+    Seq(
+      "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT)" ->
+        (Some(1700000000000L), Some(1699999189376L)),
+      // The FLOAT addition rounds too.
+      "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT) + CAST(3600 AS FLOAT)" ->
+        (Some(1700003600000L), Some(1700002384062L)),
+      // So does the FLOAT subtraction: three roundings. Two would give 1699998589376 and four
+      // 1699997778753.
+      "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT) - CAST(600 AS FLOAT)" ->
+        (Some(1699999400000L), Some(1699998184065L)),
+      "CAST(leftTime AS LONG) > CAST(rightTime AS LONG)" ->
+        (Some(1700000000000L), Some(1700000000000L - 2000L))
+    ).foreach { case (condition, (exact, conservative)) =>
+      assert(watermarkFrom(condition, now) === exact, condition)
+      assert(watermarkFrom(condition, now, inexactTermsAsExact = false) === conservative,
+        condition)
+    }
+  }
+
+  test("SPARK-61381: the FLOAT cutoff never falls as the watermark rises") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    // Three roundings to FLOAT. Their bound crosses 2^32 s near a watermark of 2^31 s.
+    val condition =
+      leftTime.cast(FloatType) >= rightTime.cast(FloatType) - Literal(600.0f)
+    val cutoffs = (2147483448L to 2147483698L by 10L).map { seconds =>
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(seconds * 1000), false).get
+    }
+    cutoffs.sliding(2).foreach { case Seq(earlier, later) =>
+      assert(earlier <= later, cutoffs)
+    }
+  }
+
+  test("SPARK-61381: whole days lower the cutoff by the range of their zone's offsets") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    def plus(t: Expression, interval: Literal, zone: Option[String]): Expression =
+      TimestampAddInterval(t, interval, zone)
+    def cutoff(condition: Expression, inexactTermsAsExact: Boolean = false): Option[Long] =
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(10000L), inexactTermsAsExact)
+    val day = 86400000L
+    val hour = 3600000L
+    val oneDay = Literal(MICROS_PER_DAY, DayTimeIntervalType())
+    def calendar(days: Int, micros: Long): Literal =
+      Literal(new CalendarInterval(0, days, micros), CalendarIntervalType)
+
+    Seq[(Option[String], Long)](
+      // A zone with a fixed offset: a day is always 24 hours.
+      Some("UTC") -> 0L,
+      Some("Etc/GMT+5") -> 0L,
+      Some("+05:00") -> 0L,
+      // The UTC offsets of America/Los_Angeles span one hour.
+      Some("America/Los_Angeles") -> hour,
+      // Over its whole history: Lord Howe has had standard offsets of +10:00 and +10:30, and DST
+      // of +11:00 and +11:30; Samoa skipped a day in 2011.
+      Some("Australia/Lord_Howe") -> 90 * 60 * 1000L,
+      Some("Pacific/Apia") -> 91800000L,
+      // A zone that is missing or cannot be resolved can have any offset from -18 to +18 hours.
+      None -> 36 * hour,
+      Some("Not/A_Zone") -> 36 * hour
+    ).foreach { case (zone, margin) =>
+      withClue(zone) {
+        assert(cutoff(leftTime > plus(rightTime, oneDay, zone), inexactTermsAsExact = true) ===
+          Some(10000L + day))
+        assert(cutoff(leftTime > plus(rightTime, oneDay, zone)) === Some(10000L + day - margin))
+        assert(cutoff(leftTime > plus(rightTime, calendar(1, 0L), zone)) ===
+          Some(10000L + day - margin))
+        assert(cutoff(leftTime > plus(rightTime, calendar(-2, 5000000L), zone)) ===
+          Some(10000L - 2 * day + 5000L - margin))
+        // Each addition counts once.
+        assert(cutoff(leftTime > plus(plus(rightTime, oneDay, zone), oneDay, zone)) ===
+          Some(10000L + 2 * day - 2 * margin))
+        // Microseconds are added as a fixed duration, however many days they add up to.
+        assert(cutoff(leftTime > plus(rightTime, calendar(0, 2 * MICROS_PER_DAY), zone)) ===
+          Some(10000L + 2 * day))
+      }
+    }
+    // Each addition counts the range of its own zone.
+    assert(cutoff(leftTime >
+      plus(plus(rightTime, oneDay, Some("UTC")), oneDay, Some("America/Los_Angeles"))) ===
+      Some(10000L + 2 * day - hour))
   }
 }
