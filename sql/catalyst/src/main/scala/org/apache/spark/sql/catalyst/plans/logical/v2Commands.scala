@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AssignmentUtils, EliminateSubqueryAliases, FieldName, NamedRelation, PartitionSpec, ResolvedIdentifier, ResolvedProcedure, ResolveSchemaEvolution, TypeCheckResult, UnresolvedAttribute, UnresolvedException, UnresolvedProcedure, ViewSchemaMode}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AssignmentUtils, EliminateSubqueryAliases, FieldName, NamedRelation, PartitionSpec, ProcedureReference, ResolvedBoundProcedure, ResolvedIdentifier, ResolveSchemaEvolution, TypeCheckResult, UnresolvedAttribute, UnresolvedException, UnresolvedProcedure, ViewSchemaMode}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.catalog.{FunctionResource, RoutineLanguage}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
@@ -31,9 +31,8 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.{ordinalNumber, toSQLExpr}
 import org.apache.spark.sql.connector.catalog._
-import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{IdentifierHelper, MultipartIdentifierHelper}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
-import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.write.{DeltaWrite, RowLevelOperation, RowLevelOperationTable, SupportsDelta, Write}
@@ -53,7 +52,9 @@ import org.apache.spark.util.collection.BitSet
 // that DataFrame, instead of the optimized query plan, as building DataFrame optimizes the
 // query plan again. This trait defines a `storeAnalyzedQuery` function which will be called at
 // the end of analysis, and implementations should copy the input query plan into a non-child
-// field so that it won't be transformed by the optimizer.
+// field so that it won't be transformed by the optimizer. `storeAnalyzedQuery` may also take
+// from the analyzed plan what the command needs later, as `AddCheckConstraint` decides there
+// whether to store a predicate. `NormalizePlan` calls it too, on plans in any phase.
 trait KeepAnalyzedQuery extends Command {
   def storeAnalyzedQuery(): Command
 }
@@ -355,6 +356,55 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
   def operation: RowLevelOperation
   def condition: Expression
   def originalTable: NamedRelation
+  def projections: RowLevelWriteProjections
+
+  /**
+   * The write reads the operation column at ordinal 0 and other query columns only through
+   * projections, by ordinal. Any other query column can be pruned with [[withPrunedQuery]]. An
+   * ordinal the query does not have is skipped, so that the plan can still be printed;
+   * [[checkProjectionOrdinals]] rejects it.
+   */
+  override lazy val references: AttributeSet = {
+    val queryOutput = query.output.toIndexedSeq
+    AttributeSet(readOrdinals.filter(queryOutput.isDefinedAt).map(queryOutput))
+  }
+
+  private def readOrdinals: Seq[Int] = 0 +: projections.all.flatMap(_.colOrdinals)
+
+  /** Fails if a projection reads an ordinal that the query does not have. */
+  def checkProjectionOrdinals(): Unit = {
+    val numColumns = query.output.length
+    readOrdinals.find(ordinal => ordinal < 0 || ordinal >= numColumns).foreach { ordinal =>
+      throw SparkException.internalError(
+        s"A projection of $nodeName reads ordinal $ordinal of a query with $numColumns columns.")
+    }
+  }
+
+  /**
+   * Replaces the query with a pruned one and moves the projections to the new ordinals. Each
+   * column a projection reads is found in the new query by exprId, so the new query may order its
+   * columns differently, but it must keep every column the write reads and the operation column
+   * first.
+   */
+  final def withPrunedQuery(newQuery: LogicalPlan): RowLevelWrite = {
+    checkProjectionOrdinals()
+    val queryOutput = query.output.toIndexedSeq
+    val newQueryOutput = newQuery.output
+    if (newQueryOutput.headOption.map(_.exprId) != queryOutput.headOption.map(_.exprId)) {
+      throw SparkException.internalError(
+        s"The pruned query of $nodeName must start with the operation column.")
+    }
+    val newOrdinals = newQueryOutput.map(_.exprId).zipWithIndex.toMap
+    val ordinalMap = readOrdinals.distinct.map { ordinal =>
+      val attr = queryOutput(ordinal)
+      ordinal -> newOrdinals.getOrElse(attr.exprId, throw SparkException.internalError(
+        s"The pruned query of $nodeName drops $attr, which a projection reads."))
+    }.toMap
+    withRemappedQuery(newQuery, ordinalMap)
+  }
+
+  /** Replaces the query and remaps the projections with the given ordinal map. */
+  protected def withRemappedQuery(newQuery: LogicalPlan, ordinalMap: Int => Int): RowLevelWrite
 
   protected def operationResolved: Boolean = {
     val attr = query.output.head
@@ -365,6 +415,17 @@ trait RowLevelWrite extends V2WriteCommand with SupportsSubquery {
     V2ExpressionUtils.resolveRefs[AttributeReference](
       operation.requiredMetadataAttributes.toImmutableArraySeq,
       originalTable)
+  }
+}
+
+object RowLevelWrite {
+  /**
+   * The names of the data columns of a write relation or table, in order. The output of a table
+   * that accepts any schema may include its metadata columns, which a row-level write does not
+   * write.
+   */
+  def dataColumnNames(relation: LogicalPlan): Seq[String] = {
+    relation.output.filterNot(attr => MetadataAttribute.isValid(attr.metadata)).map(_.name)
   }
 }
 
@@ -396,8 +457,6 @@ case class ReplaceData(
     throw SparkException.internalError("ReplaceData.writePrivileges should not be called.")
 
   override def stringArgs: Iterator[Any] = Iterator(table, query, write)
-
-  override lazy val references: AttributeSet = query.outputSet
 
   lazy val operation: RowLevelOperation = {
     EliminateSubqueryAliases(table) match {
@@ -440,6 +499,12 @@ case class ReplaceData(
   }
 
   override def withNewQuery(newQuery: LogicalPlan): ReplaceData = copy(query = newQuery)
+
+  override protected def withRemappedQuery(
+      newQuery: LogicalPlan,
+      ordinalMap: Int => Int): ReplaceData = {
+    copy(query = newQuery, projections = projections.remapOrdinals(ordinalMap))
+  }
 
   override def withNewTable(newTable: NamedRelation): ReplaceData = copy(table = newTable)
 
@@ -486,8 +551,6 @@ case class WriteDelta(
     throw SparkException.internalError("WriteDelta.writePrivileges should not be called.")
 
   override def stringArgs: Iterator[Any] = Iterator(table, query, write)
-
-  override lazy val references: AttributeSet = query.outputSet
 
   lazy val operation: SupportsDelta = {
     EliminateSubqueryAliases(table) match {
@@ -552,6 +615,12 @@ case class WriteDelta(
   }
 
   override def withNewQuery(newQuery: LogicalPlan): V2WriteCommand = copy(query = newQuery)
+
+  override protected def withRemappedQuery(
+      newQuery: LogicalPlan,
+      ordinalMap: Int => Int): WriteDelta = {
+    copy(query = newQuery, projections = projections.remapOrdinals(ordinalMap))
+  }
 
   override def withNewTable(newTable: NamedRelation): V2WriteCommand = copy(table = newTable)
 
@@ -1944,7 +2013,7 @@ case class AlterViewAs(
     isAnalyzed: Boolean = false,
     referredTempFunctions: Seq[String] = Seq.empty,
     referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
-  extends Command with AnalysisOnlyCommand with CTEInChildren {
+  extends Command with AnalysisOnlyCommand with CTEInChildren with DefinesView {
 
   override def childrenToAnalyze: Seq[LogicalPlan] = Seq(child, query)
 
@@ -2005,7 +2074,7 @@ case class CreateView(
     isAnalyzed: Boolean = false,
     referredTempFunctions: Seq[String] = Seq.empty,
     referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
-  extends Command with AnalysisOnlyCommand with CTEInChildren {
+  extends Command with AnalysisOnlyCommand with CTEInChildren with DefinesView {
 
   override def childrenToAnalyze: Seq[LogicalPlan] = Seq(child, query)
 
@@ -2105,7 +2174,7 @@ case class CacheTableAsSelect(
     isAnalyzed: Boolean = false,
     referredTempFunctions: Seq[String] = Seq.empty,
     referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
-  extends AnalysisOnlyCommand with CTEInChildren {
+  extends AnalysisOnlyCommand with CTEInChildren with DefinesView {
 
   /**
    * Returns the temp view name string. Must only be called after analysis, when `tempViewName`
@@ -2371,22 +2440,27 @@ case class Call(
     procedure: LogicalPlan,
     args: Seq[Expression],
     execute: Boolean = true)
-  extends UnaryNode with ExecutableDuringAnalysis {
+  extends UnaryNode with ExecutableDuringAnalysis with SupportsNonDeterministicExpression {
 
   override def output: Seq[Attribute] = Nil
 
   override def child: LogicalPlan = procedure
 
-  def bound: Boolean = procedure match {
-    case ResolvedProcedure(_, _, _: BoundProcedure) => true
-    case _ => false
-  }
+  /**
+   * Whether `BindProcedures` has bound the procedure and rearranged the arguments to match its
+   * parameters.
+   */
+  def bound: Boolean = procedure.isInstanceOf[ResolvedBoundProcedure]
+
+  // Lets a CALL that is not invoked, such as under EXPLAIN, pass analysis with a nondeterministic
+  // argument.
+  override def allowNonDeterministicExpression: Boolean = true
 
   def checkArgTypes(): TypeCheckResult = {
     require(resolved && bound, "can check arg types only after resolution and binding")
 
     val params = procedure match {
-      case ResolvedProcedure(_, _, bound: BoundProcedure) => bound.parameters
+      case ResolvedBoundProcedure(_, _, boundProcedure) => boundProcedure.parameters
     }
     require(args.length == params.length, "number of args and params must match after binding")
 
@@ -2405,9 +2479,8 @@ case class Call(
 
   override def simpleString(maxFields: Int): String = {
     procedure match {
-      case ResolvedProcedure(catalog, ident, _) =>
-        val name = s"${quoteIfNeeded(catalog.name)}.${ident.quoted}"
-        simpleString(name, maxFields)
+      case p: ProcedureReference =>
+        simpleString(V2TableUtil.toQualifiedName(p.catalog, p.ident), maxFields)
       case UnresolvedProcedure(nameParts) =>
         val name = nameParts.quoted
         simpleString(name, maxFields)

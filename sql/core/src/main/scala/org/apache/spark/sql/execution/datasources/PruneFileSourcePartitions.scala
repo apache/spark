@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.FilterEstimation
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 
 /**
  * Prune the partitions of file source based table using partition filters. Currently, this rule
@@ -61,12 +62,27 @@ private[sql] object PruneFileSourcePartitions extends Rule[LogicalPlan] {
           _)
         )
         if filters.nonEmpty && fsRelation.partitionSchema.nonEmpty =>
+      // Like FileSourceStrategy, a filter on a normalized column prunes through its normalized
+      // value.
+      val relationNormalization = CharVarcharReadNormalization.ofRelation(
+        logicalRelation.charVarcharReadMode, logicalRelation.output)
+      val normalizedOutput = AttributeSet(
+        CharVarcharReadNormalization.normalizedAttributes(
+          relationNormalization, logicalRelation.output))
+      val normalizeRefs = CharVarcharReadNormalization.refNormalizer(
+        relationNormalization, logicalRelation.output)
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
         filters.filter { f =>
           f.deterministic &&
             !SubqueryExpression.hasSubquery(f) &&
             // Python UDFs might exist because this rule is applied before ``ExtractPythonUDFs``.
             !f.exists(_.isInstanceOf[PythonUDF])
+        }.map { f =>
+          if (f.references.exists(normalizedOutput.contains)) {
+            normalizeRefs(f)
+          } else {
+            f
+          }
         },
         logicalRelation.output)
       val (partitionKeyFilters, _) = DataSourceUtils

@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Spark Configuration
 title: Configuration
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -707,10 +706,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
   </td>
   <td>3.0.0</td>
 </tr>
@@ -725,10 +724,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
 
     <code>spark.executor.defaultJavaOptions</code> will be prepended to this configuration.
   </td>
@@ -843,10 +842,7 @@ Apart from these, the following properties are also available, and may be useful
     cogrouped-map, grouped-aggregate and window functions; Python UDTFs, both row and Arrow;
     <code>applyInPandasWithState</code> and <code>transformWithState</code>;
     <code>writeStream.foreach</code>; and Python data sources, including the workers that plan them
-    and read a streaming source. In-process Python UDFs share the executor process and reject
-    this configuration; set their environment before executor startup instead, using
-    <code>spark.executorEnv.[EnvironmentVariableName]</code>. In local mode, set these variables
-    in the launching environment instead, because the interpreter runs inside the driver JVM.
+    and read a streaming source.
     <br /><br />
     A running streaming query holds a configuration snapshot, because its batches run on a cloned
     session whose configurations are copied when the query starts. A change made while a query is
@@ -976,21 +972,6 @@ Apart from these, the following properties are also available, and may be useful
   <td>1.2.0</td>
 </tr>
 <tr>
-  <td><code>spark.python.inProcess.sitePackages</code></td>
-  <td>(none)</td>
-  <td>
-    Comma-separated executor directories for packages used by opt-in in-process Python UDFs.
-    JEP must be directly importable from these directories. Spark distribution paths and
-    process <code>PYTHONPATH</code> take precedence; <code>.pth</code> files are processed.
-    Paths cannot contain single quotes, newlines, NUL, surrogate characters (including
-    supplementary Unicode characters) or the platform path separator. Restart the executor
-    process before changing these directories, including after a failed Python bootstrap.
-    See the <a href="sql-pyspark-inprocess-udf.html">in-process Python UDF guide</a>
-    for plugin setup, native dependencies and limitations.
-  </td>
-  <td>4.4.0</td>
-</tr>
-<tr>
   <td><code>spark.python.factory.idleWorkerMaxPoolSize</code></td>
   <td>(none)</td>
   <td>
@@ -1094,6 +1075,8 @@ Apart from these, the following properties are also available, and may be useful
     Path to specify the Ivy user directory, used for the local Ivy cache and package files from
     <code>spark.jars.packages</code>. This will override the Ivy property <code>ivy.default.ivy.user.dir</code>
     which defaults to ~/.ivy2.
+    <code>SparkSession.addArtifact</code> reads the local repository search path from the session
+    configuration. Its runtime cache and downloaded jars remain session-local.
   </td>
   <td>1.3.0</td>
 </tr>
@@ -1104,6 +1087,8 @@ Apart from these, the following properties are also available, and may be useful
     Path to an Ivy settings file to customize resolution of jars specified using
     <code>spark.jars.packages</code> or <code>ivy://</code> URIs passed to
     <code>SparkSession.addArtifact</code> instead of the built-in defaults, such as maven central.
+    <code>SparkSession.addArtifact</code> reads this setting from its session, including values
+    inherited from SparkConf. Updates through <code>spark.conf.set</code> are blocked by default.
     For <code>spark.jars.packages</code>, additional repositories from
     <code>spark.jars.repositories</code> will also be included.
     The <code>spark-submit --repositories</code> option applies to submission-time resolution.
@@ -1129,7 +1114,7 @@ Apart from these, the following properties are also available, and may be useful
     Connection timeout for Ivy repository requests made by
     <code>SparkSession.addArtifact</code>.
     Client-resolved Spark Connect Ivy URIs do not use this setting.
-    This must be set before the SparkContext starts.
+    The session configuration value is captured on first use of the artifact APIs.
   </td>
   <td>4.4.0</td>
 </tr>
@@ -1139,7 +1124,7 @@ Apart from these, the following properties are also available, and may be useful
   <td>
     Read timeout for Ivy repository requests made by <code>SparkSession.addArtifact</code>.
     Client-resolved Spark Connect Ivy URIs do not use this setting.
-    This must be set before the SparkContext starts.
+    The session configuration value is captured on first use of the artifact APIs.
   </td>
   <td>4.4.0</td>
 </tr>
@@ -1581,7 +1566,7 @@ Apart from these, the following properties are also available, and may be useful
     Whether the ExternalShuffleService re-resolves the path of a shuffle or RDD block file when
     serving it, and refuses the file if the resolved path is no longer under the executor's
     registered local directories. Disabling it skips the path canonicalization done on each
-    block fetch.
+    block fetch. Removing a block always checks its path, whatever this setting says.
   </td>
   <td>4.1.4</td>
 </tr>
@@ -1894,7 +1879,7 @@ Apart from these, the following properties are also available, and may be useful
     If the Spark UI should be served through another front-end reverse proxy, this is the URL
     for accessing the Spark master UI through that reverse proxy.
     This is useful when running proxy for authentication e.g. an OAuth proxy. The URL may contain
-    a path prefix, like <code>http://mydomain.com/path/to/spark/</code>, allowing you to serve the
+    a path prefix, like <code>http://example.com/path/to/spark/</code>, allowing you to serve the
     UI for multiple Spark clusters and other web applications through the same virtual host and
     port.
     Normally, this should be an absolute URL including scheme (http/https), host and port.
@@ -1906,8 +1891,8 @@ Apart from these, the following properties are also available, and may be useful
     <ul>
       <li>stripping a path prefix before forwarding the request,</li>
       <li>rewriting redirects which point directly to the Spark master,</li>
-      <li>redirecting access from <code>http://mydomain.com/path/to/spark</code> to
-      <code>http://mydomain.com/path/to/spark/</code> (trailing slash after path prefix); otherwise
+      <li>redirecting access from <code>http://example.com/path/to/spark</code> to
+      <code>http://example.com/path/to/spark/</code> (trailing slash after path prefix); otherwise
       relative links on the master page do not work correctly.</li>
     </ul>
     This setting affects all the workers and application UIs running in the cluster and must be set
@@ -1963,7 +1948,7 @@ Apart from these, the following properties are also available, and may be useful
     which will be also effective when accessing the application on history server. The new log urls must be
     permanent, otherwise you might have dead link for executor log urls.
     <p/>
-    For now, only YARN and K8s cluster manager supports this configuration
+    For now, only the YARN and K8s cluster managers support this configuration
   </td>
   <td>3.0.0</td>
 </tr>
@@ -4069,62 +4054,6 @@ External users can query the static sql config values via `SparkSession.conf` or
 </tr>
 </table>
 
-### SparkR (deprecated)
-
-<table class="spark-config">
-<thead><tr><th>Property Name</th><th>Default</th><th>Meaning</th><th>Since Version</th></tr></thead>
-<tr>
-  <td><code>spark.r.numRBackendThreads</code></td>
-  <td>2</td>
-  <td>
-    Number of threads used by RBackend to handle RPC calls from SparkR package.
-  </td>
-  <td>1.4.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.command</code></td>
-  <td>Rscript</td>
-  <td>
-    Executable for executing R scripts in cluster modes for both driver and workers.
-  </td>
-  <td>1.5.3</td>
-</tr>
-<tr>
-  <td><code>spark.r.driver.command</code></td>
-  <td>spark.r.command</td>
-  <td>
-    Executable for executing R scripts in client modes for driver. Ignored in cluster modes.
-  </td>
-  <td>1.5.3</td>
-</tr>
-<tr>
-  <td><code>spark.r.shell.command</code></td>
-  <td>R</td>
-  <td>
-    Executable for executing sparkR shell in client modes for driver. Ignored in cluster modes. It is the same as environment variable <code>SPARKR_DRIVER_R</code>, but take precedence over it.
-    <code>spark.r.shell.command</code> is used for sparkR shell while <code>spark.r.driver.command</code> is used for running R script.
-  </td>
-  <td>2.1.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.backendConnectionTimeout</code></td>
-  <td>6000</td>
-  <td>
-    Connection timeout set by R process on its connection to RBackend in seconds.
-  </td>
-  <td>2.1.0</td>
-</tr>
-<tr>
-  <td><code>spark.r.heartBeatInterval</code></td>
-  <td>100</td>
-  <td>
-    Interval for heartbeats sent from SparkR backend to R process to prevent connection timeout.
-  </td>
-  <td>2.1.0</td>
-</tr>
-
-</table>
-
 ### GraphX
 
 <table class="spark-config">
@@ -4179,11 +4108,6 @@ The following variables can be set in `spark-env.sh`:
     <td><code>PYSPARK_DRIVER_PYTHON</code></td>
     <td>Python binary executable to use for PySpark in driver only (default is <code>PYSPARK_PYTHON</code>).
     Property <code>spark.pyspark.driver.python</code> take precedence if it is set</td>
-  </tr>
-  <tr>
-    <td><code>SPARKR_DRIVER_R</code></td>
-    <td>R binary executable to use for SparkR shell (default is <code>R</code>).
-    Property <code>spark.r.shell.command</code> take precedence if it is set</td>
   </tr>
   <tr>
     <td><code>SPARK_LOCAL_IP</code></td>
