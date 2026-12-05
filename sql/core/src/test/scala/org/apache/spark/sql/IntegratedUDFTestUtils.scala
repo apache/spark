@@ -1466,6 +1466,11 @@ object IntegratedUDFTestUtils extends SQLHelper {
     val prettyName: String = "Scalar Pandas UDF"
   }
 
+  /** The identity on string columns, without the input and output casts of TestScalarPandasUDF. */
+  def stringIdentityPandasUDF(name: String): UserDefinedPythonFunction =
+    UserDefinedPythonFunction(name, TestScalarPandasUDF(name).udf.func, StringType,
+      PythonEvalType.SQL_SCALAR_PANDAS_UDF, udfDeterministic = true)
+
   /**
    * A Grouped Aggregate Pandas UDF that takes one column, executes the
    * Python native function calculating the count of the column using pandas.
