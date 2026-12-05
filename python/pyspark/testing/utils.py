@@ -304,6 +304,7 @@ class PySparkBaseTestCase(unittest.TestCase):
         "pyspark.worker_util": None,
         "pyspark.daemon": None,
         "pyspark.sql.worker.analyze_udtf": "pyspark.sql.udtf",
+        "pyspark.sql.worker.check_arrow_optimization": "pyspark.sql.udf",
         "pyspark.sql.worker.commit_data_source_write": "pyspark.sql.datasource",
         "pyspark.sql.worker.create_data_source": "pyspark.sql.datasource",
         "pyspark.sql.worker.data_source_lookup": "pyspark.sql.datasource",
