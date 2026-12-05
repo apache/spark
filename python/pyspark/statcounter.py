@@ -47,6 +47,8 @@
 #                                     without re-reading the original data.
 #   9    standardError(),           - how precise the mean is, and how spread out the data
 #        coefficientOfVariation()     is relative to its mean (a unit-free comparison).
+#   10   zScore(value)              - how many standard deviations a value is from the mean,
+#                                     for spotting outliers in new data.
 # ======================================================================================
 
 import copy
@@ -377,6 +379,61 @@ class StatCounter:
             # or NaN when the stdev is also zero), so report "no answer" consistently.
             return float("nan")
         return float(self.stdev() / self.mu)
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 10] zScore(value)
+    # Before: to ask "is this new value unusual?" against rdd.stats(), users wrote
+    #         (x - s.mean()) / s.stdev() themselves. On a StatCounter whose values are all
+    #         equal that divides by zero and gives inf or NaN depending on x, and on an
+    #         empty one it silently uses the default mean of 0.0.
+    # After:  one call, returning NaN whenever there is no spread to measure against.
+    # Why it helps: a common pattern is to compute stats once over historical data, then
+    #         flag new values with abs(stats.zScore(x)) > 3 as outliers. Combined with
+    #         fromJSON() (improvement 8) the historical stats can be saved and reused.
+    # Design choice: uses the population stdev (divide by N), the same as stdev(), so
+    #         stats.zScore(x) == (x - stats.mean()) / stats.stdev() whenever it is defined.
+    # ----------------------------------------------------------------------------------
+    def zScore(self, value: float) -> float:
+        """
+        Return how many standard deviations ``value`` is above (or below) the mean.
+
+        The result is ``(value - mean()) / stdev()``, using the population standard
+        deviation. Negative results mean the value is below the mean.
+
+        .. versionadded:: 5.0.0
+
+        Parameters
+        ----------
+        value : float
+            the value to score; it does not need to be one of the values counted
+
+        Returns
+        -------
+        float
+            the z-score of ``value``, or NaN if there are no values or they are all equal
+            (the standard deviation is zero)
+
+        See Also
+        --------
+        StatCounter.stdev
+
+        Examples
+        --------
+        >>> stats = StatCounter([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0])
+        >>> stats.zScore(9.0)
+        2.0
+        >>> stats.zScore(3.0)
+        -1.0
+        >>> StatCounter([5.0, 5.0]).zScore(6.0)
+        nan
+        """
+        stdev = self.stdev()
+        # stdev is NaN for no values and 0 when every value is the same; in both cases
+        # there is no scale to measure the distance in. "not stdev > 0" covers both,
+        # because every comparison with NaN is False.
+        if not stdev > 0:
+            return float("nan")
+        return float((value - self.mu) / stdev)
 
     # ----------------------------------------------------------------------------------
     # [Honors improvement 3] _summaryRows() and _formatStat()

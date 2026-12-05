@@ -242,6 +242,24 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertTrue(math.isnan(StatCounter([-1.0, 1.0]).coefficientOfVariation()))
         self.assertTrue(math.isnan(StatCounter().coefficientOfVariation()))
 
+    # [Honors improvement 10] zScore() measures distance from the mean in population
+    # standard deviations, and is NaN when there is nothing to measure against.
+    def test_z_score(self):
+        data = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]  # mean 5, population stdev 2
+        stats = self.sc.parallelize(data).stats()
+        self.assertEqual(stats.zScore(5.0), 0.0)
+        self.assertAlmostEqual(stats.zScore(9.0), 2.0)
+        self.assertAlmostEqual(stats.zScore(3.0), -1.0)
+        # Values that were never counted can be scored too.
+        self.assertAlmostEqual(stats.zScore(12.0), 3.5)
+        for x in [-3.0, 0.5, 100.0]:
+            self.assertAlmostEqual(stats.zScore(x), (x - stats.mean()) / stats.stdev())
+
+        # All values equal: stdev is 0, so there is no scale. Must not be +/-inf.
+        self.assertTrue(math.isnan(StatCounter([5.0, 5.0, 5.0]).zScore(6.0)))
+        self.assertTrue(math.isnan(StatCounter([5.0]).zScore(5.0)))
+        self.assertTrue(math.isnan(StatCounter().zScore(1.0)))
+
     # Helper for the fromJSON() tests: the five internal numbers of a StatCounter.
     @staticmethod
     def _state(stats):
