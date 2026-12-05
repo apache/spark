@@ -1400,6 +1400,14 @@ class SparkConnectPlanTests(PlanOnlyTestFixture):
         inf_lit = lit(float("-inf"))
         self.assertIsNotNone(inf_lit.to_plan(None))
 
+    def test_decimal_nan_inf(self):
+        # Non-finite decimals have no integer exponent, so they keep DecimalType().
+        for value in ["NaN", "sNaN", "Infinity", "-Infinity"]:
+            with self.subTest(value=value):
+                p = lit(decimal.Decimal(value)).to_plan(None)
+                self.assertEqual(p.literal.decimal.precision, 10)
+                self.assertEqual(p.literal.decimal.scale, 0)
+
     def test_datetime_literal_types(self):
         """Test the different timestamp, date, time, and timedelta types."""
         datetime_lit = lit(datetime.datetime.now())
@@ -1521,6 +1529,32 @@ class SparkConnectPlanTests(PlanOnlyTestFixture):
         self.assertEqual(len(l4.array.elements[0].array.elements), 2)
         self.assertEqual(len(l4.array.elements[1].array.elements), 2)
         self.assertEqual(len(l4.array.elements[2].array.elements), 0)
+
+    def test_literal_expression_with_decimal_arrays(self):
+        # A list of decimals keeps decimal(10,0) elements, whatever the first element's
+        # own precision and scale, so later elements are not narrowed to it.
+        l0 = (
+            LiteralExpression._from_value([decimal.Decimal("1"), decimal.Decimal("100")])
+            .to_plan(None)
+            .literal
+        )
+        self.assertEqual(l0.array.element_type.decimal.precision, 10)
+        self.assertEqual(l0.array.element_type.decimal.scale, 0)
+        self.assertEqual(len(l0.array.elements), 2)
+
+        l1 = (
+            LiteralExpression._from_value([[decimal.Decimal("1.5")], [decimal.Decimal("100")]])
+            .to_plan(None)
+            .literal
+        )
+        inner = l1.array.element_type.array.element_type
+        self.assertEqual(inner.decimal.precision, 10)
+        self.assertEqual(inner.decimal.scale, 0)
+
+        # Scalar decimal literals still use the value's own precision and scale.
+        p = LiteralExpression._from_value(decimal.Decimal("1.230")).to_plan(None).literal
+        self.assertEqual(p.decimal.precision, 4)
+        self.assertEqual(p.decimal.scale, 3)
 
     def test_literal_to_any_conversion(self):
         for value in [
