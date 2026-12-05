@@ -46,7 +46,7 @@ import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.connector.catalog.TruncatableTable
-import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, ExtendedMode, FormattedMode, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar._
 import org.apache.spark.sql.execution.command.CommandUtils
@@ -1859,6 +1859,64 @@ class CachedTableSuite extends SharedSparkSession
             assert(spark.table("t3").rdd.partitions.length == 2)
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-59204: plan strings show a cached plan read more than once in full once") {
+    // Each cache reads the previous one twice, so without sharing the cached plans the plan
+    // string of the last one would repeat the first cached plan exponentially often. The
+    // repartition makes every cached plan adaptive, so that each one prints both its final and
+    // its initial plan, which both read the previous cache.
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.CAN_CHANGE_CACHED_PLAN_OUTPUT_PARTITIONING.key -> "true") {
+      val numCaches = 5
+      var df = spark.range(10).toDF("id").repartition(2).cache()
+      df.count()
+      (2 to numCaches).foreach { _ =>
+        df = df.union(df.select($"id" + 1)).repartition(2).cache()
+        df.count()
+      }
+
+      // Returns each line repeating a cached plan, with the line it repeats and the index of
+      // the line where that cached plan is shown in full, after checking that it is one.
+      val repeatedLine = """.*?[+:]- (.*) \(already shown (\d+) lines? above\)""".r
+      def checkRepeatedReads(lines: Seq[String]): Seq[(Int, String, Int)] = {
+        val repeatedReads = lines.zipWithIndex.collect {
+          case (repeatedLine(firstLine, linesAbove), i) => (i, firstLine, i - linesAbove.toInt)
+        }
+        repeatedReads.foreach { case (i, firstLine, shownAt) =>
+          // A cached plan that is not shown in full is replaced by one line under its relation.
+          assert(lines(i - 1).contains("InMemoryRelation"), lines(i))
+          assert(shownAt > 0 && lines(shownAt).endsWith(s"- $firstLine"), lines(i))
+          assert(lines(shownAt - 1).contains("InMemoryRelation"), lines(i))
+        }
+        repeatedReads
+      }
+
+      val lines = df.queryExecution.executedPlan.treeString.split("\n").toSeq
+      assert(lines.exists(_.contains("== Initial Plan ==")))
+      val repeatedReads = checkRepeatedReads(lines)
+      assert(repeatedReads.nonEmpty)
+      assert(lines.count(_.contains("InMemoryRelation")) - repeatedReads.size === numCaches)
+      // Every adaptive cached plan starts with the same line, which the count tells apart.
+      val adaptiveReads = repeatedReads.filter(_._2.startsWith("AdaptiveSparkPlan"))
+      assert(adaptiveReads.map(_._3).distinct.size === numCaches - 1)
+
+      // The count stays correct after the headers and the other plans of an explain.
+      val extended = df.queryExecution.explainString(ExtendedMode).split("\n").toSeq
+      assert(checkRepeatedReads(extended).size >= repeatedReads.size)
+
+      val formatted = df.queryExecution.explainString(FormattedMode).split("\n").toSeq
+      val formattedRepeatedLine = """.* \((\d+)\) \(already shown above\)""".r
+      val formattedRepeatedReads = formatted.collect {
+        case formattedRepeatedLine(operatorId) => operatorId
+      }
+      assert(formattedRepeatedReads.size === repeatedReads.size)
+      // The operator id in that line refers to an operator in the details section.
+      formattedRepeatedReads.foreach { operatorId =>
+        assert(formatted.exists(_.startsWith(s"($operatorId) ")), operatorId)
       }
     }
   }
