@@ -158,6 +158,54 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
+   * The first comparison of the join condition that gives no cutoff only because it uses a
+   * column more than once, with that column. That is a comparison of exactly one column of each
+   * input whose terms the solver can read, where the other input's column is its watermark, every
+   * term of the column to bound is on the greater side and every term of the watermark on the
+   * smaller side, as for a comparison that gives a cutoff, and one of the two columns repeats.
+   * Writing each column once then makes it give a cutoff. Each half of a BETWEEN is checked on its
+   * own, as by [[getStateValueWatermark]], so a returned BETWEEN can still give a cutoff from its
+   * other half. Returns None when the other input has no watermark.
+   */
+  def findComparisonWithRepeatedColumn(
+      attributesToFindStateWatermarkFor: AttributeSet,
+      attributesWithEventWatermark: AttributeSet,
+      joinCondition: Option[Expression]): Option[(Expression, Attribute)] = {
+    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return None
+    def isNegative(term: Expression): Boolean = term.exists(_.isInstanceOf[UnaryMinus])
+    joinCondition.toSeq.flatMap(splitConjunctivePredicates).iterator.flatMap { comparison =>
+      // Each pair is `smaller < greater`, oriented as in getStateValueWatermark.
+      val pairs = comparison match {
+        case LessThan(l, r) => Seq((l, r))
+        case LessThanOrEqual(l, r) => Seq((l, r))
+        case GreaterThan(l, r) => Seq((r, l))
+        case GreaterThanOrEqual(l, r) => Seq((r, l))
+        case Between(input, lower, upper, _) => Seq((lower, input), (input, upper))
+        case _ => Nil
+      }
+      pairs.iterator.flatMap { case (smaller, greater) =>
+        val columns = (smaller.references ++ greater.references).toSeq
+        val occurrences = Seq(smaller, greater).flatMap(_.collect {
+          case a: AttributeReference => a
+        })
+        (columns.filter(attributesToFindStateWatermarkFor.contains),
+            columns.filter(attributesWithEventWatermark.contains)) match {
+          case (Seq(bounded), Seq(watermark))
+              if columns.size == 2 && watermark.metadata.contains(delayKey) =>
+            occurrences.find(a => occurrences.count(_.exprId == a.exprId) > 1).filter { _ =>
+              val terms = collectTerms(Subtract(smaller, greater))
+              val (boundedTerms, others) = terms.partition(_.references.contains(bounded))
+              val watermarkTerms = others.filter(_.references.contains(watermark))
+              terms.nonEmpty && boundedTerms.forall(isNegative) &&
+                !watermarkTerms.exists(isNegative)
+            }.map(column => (comparison, column))
+          case _ => None
+        }
+      }
+    }.nextOption()
+  }
+
+  /**
    * Get state value watermark (see [[StreamingSymmetricHashJoinExec]] for context about it)
    * given the join condition and the event time watermark. This is how it works.
    * - The condition is split into conjunctive predicates, and we find the predicates of the
@@ -252,7 +300,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       rightExpr.collect { case a: AttributeReference => a }
     if (attributesInCondition.count(attributesToFindStateWatermarkFor.contains) > 1 ||
         attributesInCondition.count(attributesWithEventWatermark.contains) > 1) {
-      // Multiple attribute occurrences on either side require coefficient handling.
+      // A repeated column is not solved by its coefficient. With event times cast to epoch
+      // seconds, n terms of leftTime against m of rightTime give a cutoff that moves at m / n of
+      // the watermark's rate: for n > m it lags by decades, so no state is evicted and the
+      // output watermark stalls; for n < m it evicts every row at once; and n == m reduces to
+      // the form with each column once. See SPARK-62622.
       return None
     }
 

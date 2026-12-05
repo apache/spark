@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Attribute, AttributeReference, AttributeSet, Between, Cast, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
@@ -49,6 +49,74 @@ class StreamingJoinHelperSuite extends AnalysisTest {
           Some(condition), Some(10000L), inexactTermsAsExact = true) === expected)
       }
     }
+  }
+
+  test("SPARK-62622: no state cutoff from a comparison that repeats a column") {
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = leftTime.cast(LongType)
+    val right = rightTime.cast(LongType)
+    // A watermark in late November 2026, in milliseconds.
+    val watermark = 1796000000000L
+
+    val cases = Seq(
+      // Solved by the coefficient, these would give cutoffs in 1998, 2083 and 2026.
+      (left + left > right, None),
+      (left > right + right, None),
+      (left + left > right + right + 10, None),
+      // The same bound as the last one, with each column once.
+      (left > right + 5, Some(1796000005000L)))
+    cases.foreach { case (condition, expected) =>
+      withClue(condition.sql) {
+        assert(StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(leftTime)), AttributeSet(Seq(rightTime)),
+          Some(condition), Some(watermark)) === expected)
+      }
+    }
+  }
+
+  test("SPARK-62622: find a comparison that repeats a column") {
+    val leftKey = AttributeReference("leftKey", IntegerType)()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightKey = AttributeReference("rightKey", IntegerType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val left = leftTime.cast(LongType)
+    val right = rightTime.cast(LongType)
+    def find(
+        condition: Expression,
+        other: AttributeSet = AttributeSet(Seq(rightKey, rightTime)))
+        : Option[(Expression, Attribute)] =
+      StreamingJoinHelper.findComparisonWithRepeatedColumn(
+        AttributeSet(Seq(leftKey, leftTime)), other, Some(condition))
+
+    val repeatedLeft = left + left > right
+    val repeatedRight = left > right + right
+    assert(find(leftKey === rightKey && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    assert(find(repeatedRight && leftKey === rightKey) === Some((repeatedRight, rightTime)))
+    assert(find(left > right + 5 && repeatedLeft) === Some((repeatedLeft, leftTime)))
+    // Each half of BETWEEN uses each column once.
+    assert(find(Between(left, right, right + 10)) === None)
+    assert(find(Between(left + left, right, right + 10)).map(_._2) === Some(leftTime))
+    // Each column once, only one input, or no watermark on the other input.
+    assert(find(left > right + 5) === None)
+    assert(find(left + left > 100) === None)
+    assert(find(repeatedLeft, AttributeSet(Seq(rightKey, rightTime.withMetadata(
+      new MetadataBuilder().build())))) === None)
+    // Written with each column once, these still give no cutoff: they bound leftTime only from
+    // above, have terms of one column with both signs or a negative watermark term, compare
+    // with a column other than the watermark, or have a term that the solver cannot read.
+    assert(find(left + left < right + 10) === None)
+    assert(find(Between(right, left + left - 10, left + 10)) === None)
+    assert(find(left + left - left > right) === None)
+    assert(find(left + left + right > 100) === None)
+    assert(find(left + left > rightKey + 10) === None)
+    assert(find(Abs(left - right) < left + left) === None)
+    // The first comparison that writing each column once makes give a cutoff.
+    val boundedFromBelow = left + left > right + 10
+    assert(find(left + left < right + 100 && boundedFromBelow) ===
+      Some((boundedFromBelow, leftTime)))
   }
 
   test("find casts of event times to types other than TIMESTAMP") {
