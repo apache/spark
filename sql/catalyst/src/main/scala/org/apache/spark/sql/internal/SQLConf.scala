@@ -1593,6 +1593,19 @@ object SQLConf {
     .booleanConf
     .createWithDefault(true)
 
+  val DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED =
+    buildConf("spark.sql.shuffle.distributedPipelined.enabled")
+      .internal()
+      .doc("When enabled at planning time, a read-only single-source batch query can pipeline " +
+        "single-reader hash shuffles across executors. Readers must drain their input. If the " +
+        "group exceeds the available slots, Spark uses ordinary shuffle. Task failures abort " +
+        "the group. Spark also uses ordinary shuffle if AQE or spark.dynamicAllocation.enabled " +
+        "is on. Spark warns once per JVM when AQE is on. Experimental.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val LOCAL_PIPELINED_SHUFFLE_ENABLED = buildConf("spark.sql.shuffle.localPipelined.enabled")
     .internal()
     .doc("When true in local mode, eligible shuffle exchanges use the in-process channel " +

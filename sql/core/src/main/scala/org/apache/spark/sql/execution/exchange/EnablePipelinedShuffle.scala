@@ -17,8 +17,25 @@
 
 package org.apache.spark.sql.execution.exchange
 
+import java.util.concurrent.atomic.AtomicBoolean
+
+import scala.annotation.tailrec
+
+import org.apache.spark.SparkEnv
+import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2}
+import org.apache.spark.internal.config
+import org.apache.spark.shuffle.streaming.StreamingShuffleManager
+import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.plans.logical.Command
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution._
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.window.WindowExec
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.util.Utils
 
 /**
  * Opt-in (SPARK-57399). Rewrites EVERY [[ShuffleExchangeExec]] in a
@@ -37,7 +54,7 @@ import org.apache.spark.sql.execution.SparkPlan
  * an opaque `AdaptiveSparkPlanExec` leaf and this rule sees no exchanges).
  *
  * Rewriting ALL shuffles (not just hash-partitioning ones) keeps the job all-pipelined, which
- * the DAGScheduler requires: a mix of pipelined and regular shuffles in one job is rejected.
+ * avoids a pipelined producer below a regular boundary, a shape the scheduler rejects.
  * SinglePartition and RangePartitioning exchanges pipeline fine -- the channel transport only
  * routes by `partitioner.getPartition(key)` and does not care which partitioning produced the
  * id (SinglePartition is the numPartitions == 1 degenerate case).
@@ -118,9 +135,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       return plan
     }
 
-    plan.transformUp {
-      case s: ShuffleExchangeExec if !s.pipelined => s.copy(pipelined = true)
-    }
+    PipelinedShuffleEligibility.markExchanges(plan)(_ => true)
   }
 
   /**
@@ -145,6 +160,118 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       case p if PipelinedShuffleEligibility.isUnsupportedConsumer(p) =>
         p.children.exists(reachesShuffle)
       case _ => false
+    }
+  }
+}
+
+/** Plan a single-source, full-input pipelined group after exchange reuse. */
+private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
+  val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
+
+  private val aqeWarned = new AtomicBoolean(false)
+
+  override def apply(plan: SparkPlan): SparkPlan = {
+    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) return plan
+    if (plan.exists(p => p.isInstanceOf[DataWritingCommandExec] ||
+        p.logicalLink.exists(l => l.isStreaming || l.isInstanceOf[Command]))) {
+      return plan
+    }
+
+    if (conf.adaptiveExecutionEnabled) {
+      if (aqeWarned.compareAndSet(false, true)) {
+        logWarning(log"Skipping distributed pipelined shuffle for this batch query. " +
+          log"${MDC(CONFIG, SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key)} is enabled, " +
+          log"but it requires ${MDC(CONFIG2, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key)}=false.")
+      }
+      return plan
+    }
+    if (conf.localPipelinedShuffleEnabled && plan.session.sparkContext.isLocal) {
+      logDebug("Skipping distributed pipelined shuffle: local pipelined shuffle takes precedence.")
+      return plan
+    }
+
+    // Subqueries and reused exchanges can introduce another reader outside the unary chain.
+    if (plan.exists(p => p.subqueries.nonEmpty || p.isInstanceOf[ReusedExchangeExec])) return plan
+
+    val consumer = consumerInput(plan)
+    val group = singleSourceGroup(consumer)
+    if (group.isEmpty) return plan
+    val sc = plan.session.sparkContext
+    val reason = if (sc.isLocal) {
+      Some("local SparkContext")
+    } else if (sc.cleaner.isEmpty) {
+      Some("context cleaner disabled")
+    } else if (sc.conf.get(config.SPECULATION_ENABLED)) {
+      Some("speculation enabled")
+    } else if (sc.conf.get(config.DYN_ALLOCATION_ENABLED)) {
+      Some("dynamic allocation enabled")
+    } else if (!sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)) {
+      Some("pipelined group slot check disabled")
+    } else if (!SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager]) {
+      Some("incremental shuffle manager does not support distributed pipelining")
+    } else {
+      None
+    }
+    if (reason.isDefined) {
+      logDebug(s"Skipping distributed pipelined shuffle: ${reason.get}")
+      return plan
+    }
+    val readers = group.map(_.outputPartitioning.numPartitions)
+    val fits = stageWidth(group.head.child).exists { source =>
+      PipelinedShuffleEligibility.fitsCapacity(plan, source +: readers)
+    }
+    if (!fits) return plan
+    group.foreach(s => s.setTagValue(candidate, s.id))
+    PipelinedShuffleResultExec(plan, group.iterator.map(_.id).toSet)
+  }
+
+  // These unary operators preserve the task-to-partition mapping and consuming all output drains
+  // their inputs. In particular a local sort reads its entire input before yielding a row.
+  private def boundary(plan: SparkPlan): SparkPlan = plan match {
+    case _: ProjectExec | _: FilterExec | _: WholeStageCodegenExec | _: HashAggregateExec |
+        _: WindowExec | _: SortExec | _: ExpandExec | _: InputAdapter | _: ColumnarToRowExec =>
+      boundary(plan.children.head)
+    case other => other
+  }
+
+  private def stageWidth(plan: SparkPlan): Option[Int] = boundary(plan) match {
+    case r: RangeExec => Some(r.outputPartitioning.numPartitions)
+    case f: FileSourceScanExec => Some(f.inputRDD.getNumPartitions)
+    case _ => None
+  }
+
+  // Walk from the final reader to the scan. One unsupported edge disqualifies the whole chain.
+  @tailrec
+  private def singleSourceGroup(
+      plan: SparkPlan,
+      downstream: List[ShuffleExchangeExec] = Nil): List[ShuffleExchangeExec] = {
+    boundary(plan) match {
+      case s: ShuffleExchangeExec if !s.pipelined &&
+          s.outputPartitioning.isInstanceOf[HashPartitioning] =>
+        singleSourceGroup(s.child, s :: downstream)
+      case _: RangeExec | _: FileSourceScanExec => downstream
+      case _ => Nil
+    }
+  }
+
+  private def consumerInput(plan: SparkPlan): SparkPlan = plan match {
+    // Only the root uses TakeOrderedAndProjectExec.executeCollect. With ordered input it
+    // takes at most K rows per partition, and nested Top-K can introduce another shuffle.
+    case k: TakeOrderedAndProjectExec if k.limit > 0 &&
+        !SortOrder.orderingSatisfies(k.child.outputOrdering, k.sortOrder) => k.child
+    case other => other
+  }
+
+  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan =
+    PipelinedShuffleEligibility.markExchanges(plan)(_.getTagValue(candidate).exists(ids.contains))
+
+  def cleanup(plan: SparkPlan): Unit = {
+    plan.session.sparkContext.cleaner.foreach { cleaner =>
+      plan.foreach {
+        case s: ShuffleExchangeExec =>
+          s.initializedShuffleId.foreach(cleaner.doCleanupShuffle(_, blocking = Utils.isTesting))
+        case _ =>
+      }
     }
   }
 }
