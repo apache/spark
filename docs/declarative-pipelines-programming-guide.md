@@ -84,7 +84,7 @@ A YAML-formatted pipeline spec file contains the top-level configuration for the
 - **storage** (Required) – A directory where checkpoints can be stored for streaming tables within the pipeline.
 - **database** (Optional) - The default target database for pipeline outputs. **schema** can alternatively be used as an alias.
 - **catalog** (Optional) - The default target catalog for pipeline outputs.
-- **configuration** (Optional) - Map of Spark configuration properties.
+- **configuration** (Optional) - Map of Spark configuration properties. Static SQL configurations and, by default, Spark core configurations are skipped with a warning in the driver log; set them when the session or application starts.
 
 An example pipeline spec file:
 
@@ -623,7 +623,7 @@ dp.create_auto_cdc_flow(
 | `name` | No | The name of the flow. Defaults to the target table name. |
 | `track_history_column_list` | No | SCD Type 2 only. The columns whose changes open a new version. Keyword-only. Mutually exclusive with `track_history_except_column_list`. |
 | `track_history_except_column_list` | No | SCD Type 2 only. The columns whose changes do not open a new version; changes to any other non-key column in the target do. Keyword-only. Mutually exclusive with `track_history_column_list`. |
-| `spark_conf` | No | Spark configuration to apply while the flow runs. Keyword-only. Overrides configuration set on the destination, the pipeline, or the cluster. |
+| `spark_conf` | No | Spark configuration to apply while the flow runs. Keyword-only. Overrides configuration set on the destination, the pipeline, or the cluster. A static SQL configuration or, by default, a Spark core configuration fails the flow with `CANNOT_MODIFY_STATIC_CONFIG` or `CANNOT_MODIFY_CONFIG`; set it when the session or application starts, for example with `--conf key=value` when starting the application or the Spark Connect server. |
 
 With neither `column_list` nor `except_column_list`, every source column is written to the target - including the operation column and any other change-feed bookkeeping. That is rarely right for a CDC feed, so the examples here drop `op` with `except_column_list=["op"]`. See [Selecting Which Columns Land in the Target](#selecting-which-columns-land-in-the-target).
 
