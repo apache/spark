@@ -33,7 +33,7 @@ import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.deploy.history.{EventLogFileReader, SingleEventLogFileWriter}
 import org.apache.spark.deploy.history.EventLogTestHelper._
 import org.apache.spark.executor.{ExecutorMetrics, TaskMetrics}
-import org.apache.spark.internal.config.{EVENT_LOG_COMPRESS, EVENT_LOG_DIR, EVENT_LOG_ENABLE_ROLLING, EVENT_LOG_ENABLED}
+import org.apache.spark.internal.config.{EVENT_LOG_COMPRESS, EVENT_LOG_DIR, EVENT_LOG_ENABLE_ROLLING, EVENT_LOG_ENABLED, SECRET_REDACTION_PATTERN}
 import org.apache.spark.io._
 import org.apache.spark.metrics.{ExecutorMetricType, MetricsSystem}
 import org.apache.spark.resource.ResourceProfile
@@ -106,62 +106,42 @@ class EventLoggingListenerSuite extends SparkFunSuite with LocalSparkContext wit
   test("Spark-33504 sensitive attributes redaction in properties") {
     val (secretKey, secretPassword) = ("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD",
       "secret_password")
-    val (customKey, customValue) = ("parse_token", "secret_password")
+    val (customKey, customValue) = ("spark.job.description", "secret_password")
+    // A property that is not in SparkConf, such as a SQL conf set in a session.
+    val (localSecretKey, localSecretValue) = ("spark.sql.test.token", "abc123")
 
     val conf = getLoggingConf(testDirPath, None).set(secretKey, secretPassword)
 
     val properties = new Properties()
     properties.setProperty(secretKey, secretPassword)
     properties.setProperty(customKey, customValue)
+    properties.setProperty(localSecretKey, localSecretValue)
 
-    val logName = "properties-reaction-test"
-    val eventLogger = new EventLoggingListener(logName, None, testDirPath.toUri(), conf)
-    val listenerBus = new LiveListenerBus(conf)
+    logPropertiesAndReadBack(conf, properties, "properties-reaction-test").foreach { props =>
+      assert(props.getProperty(secretKey) == "*********(redacted)")
+      assert(props.getProperty(customKey) == customValue)
+      assert(props.getProperty(localSecretKey) == "*********(redacted)")
+    }
+  }
 
-    val stageId = 1
-    val jobId = 1
-    val stageInfo = new StageInfo(stageId, 0, stageId.toString, 0,
-      Seq.empty, Seq.empty, "details",
-      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+  test("local properties that the listeners parse on replay are not redacted by key") {
+    val conf = getLoggingConf(testDirPath, None).set(SECRET_REDACTION_PATTERN.key, ".*")
 
-    val events = Array(SparkListenerStageSubmitted(stageInfo, properties),
-      SparkListenerJobStart(jobId, 0, Seq(stageInfo), properties))
+    val kept = Seq(
+      SparkContext.SPARK_JOB_DESCRIPTION -> "description",
+      SparkContext.SPARK_JOB_GROUP_ID -> "group",
+      SparkContext.SPARK_JOB_TAGS -> "tag1,tag2",
+      SparkContext.SPARK_SCHEDULER_POOL -> "pool",
+      SparkContext.SQL_EXECUTION_ID_KEY -> "7")
+    val (otherKey, otherValue) = ("spark.sql.test.conf", "abc123")
 
-    eventLogger.start()
-    listenerBus.start(Mockito.mock(classOf[SparkContext]), Mockito.mock(classOf[MetricsSystem]))
-    listenerBus.addToEventLogQueue(eventLogger)
-    events.foreach(event => listenerBus.post(event))
-    listenerBus.stop()
-    eventLogger.stop()
+    val properties = new Properties()
+    kept.foreach { case (key, value) => properties.setProperty(key, value) }
+    properties.setProperty(otherKey, otherValue)
 
-    val logData = EventLogFileReader.openEventLog(new Path(eventLogger.logWriter.logPath),
-      fileSystem)
-    try {
-      val lines = readLines(logData)
-      val logStart = SparkListenerLogStart(SPARK_VERSION)
-      assert(lines.size === 3)
-      assert(lines(0).contains("SparkListenerLogStart"))
-      assert(lines(1).contains("SparkListenerStageSubmitted"))
-      assert(lines(2).contains("SparkListenerJobStart"))
-
-      lines.foreach{
-        line => JsonProtocol.sparkEventFromJson(line) match {
-          case logStartEvent: SparkListenerLogStart =>
-            assert(logStartEvent == logStart)
-
-          case stageSubmittedEvent: SparkListenerStageSubmitted =>
-            assert(stageSubmittedEvent.properties.getProperty(secretKey) == "*********(redacted)")
-            assert(stageSubmittedEvent.properties.getProperty(customKey) ==  customValue)
-
-          case jobStartEvent : SparkListenerJobStart =>
-            assert(jobStartEvent.properties.getProperty(secretKey) == "*********(redacted)")
-            assert(jobStartEvent.properties.getProperty(customKey) ==  customValue)
-
-          case _ => assert(false)
-        }
-      }
-    } finally {
-      logData.close()
+    logPropertiesAndReadBack(conf, properties, "properties-replay-test").foreach { props =>
+      kept.foreach { case (key, value) => assert(props.getProperty(key) == value, key) }
+      assert(props.getProperty(otherKey) == "*********(redacted)")
     }
   }
 
@@ -217,6 +197,60 @@ class EventLoggingListenerSuite extends SparkFunSuite with LocalSparkContext wit
   /* ----------------- *
    * Actual test logic *
    * ----------------- */
+
+  /**
+   * Posts a stage submitted and a job start event with the given properties to an event log,
+   * and returns the properties of both events as read back from the log.
+   */
+  private def logPropertiesAndReadBack(
+      conf: SparkConf,
+      properties: Properties,
+      logName: String): Seq[Properties] = {
+    val eventLogger = new EventLoggingListener(logName, None, testDirPath.toUri(), conf)
+    val listenerBus = new LiveListenerBus(conf)
+
+    val stageId = 1
+    val jobId = 1
+    val stageInfo = new StageInfo(stageId, 0, stageId.toString, 0,
+      Seq.empty, Seq.empty, "details",
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+
+    val events = Array(SparkListenerStageSubmitted(stageInfo, properties),
+      SparkListenerJobStart(jobId, 0, Seq(stageInfo), properties))
+
+    eventLogger.start()
+    listenerBus.start(Mockito.mock(classOf[SparkContext]), Mockito.mock(classOf[MetricsSystem]))
+    listenerBus.addToEventLogQueue(eventLogger)
+    events.foreach(event => listenerBus.post(event))
+    listenerBus.stop()
+    eventLogger.stop()
+
+    val logData = EventLogFileReader.openEventLog(new Path(eventLogger.logWriter.logPath),
+      fileSystem)
+    try {
+      val lines = readLines(logData)
+      val logStart = SparkListenerLogStart(SPARK_VERSION)
+      assert(lines.size === 3)
+      assert(lines(0).contains("SparkListenerLogStart"))
+      assert(lines(1).contains("SparkListenerStageSubmitted"))
+      assert(lines(2).contains("SparkListenerJobStart"))
+
+      lines.flatMap { line =>
+        JsonProtocol.sparkEventFromJson(line) match {
+          case logStartEvent: SparkListenerLogStart =>
+            assert(logStartEvent == logStart)
+            None
+          case stageSubmittedEvent: SparkListenerStageSubmitted =>
+            Some(stageSubmittedEvent.properties)
+          case jobStartEvent: SparkListenerJobStart =>
+            Some(jobStartEvent.properties)
+          case _ => fail(s"Unexpected event: $line")
+        }
+      }
+    } finally {
+      logData.close()
+    }
+  }
 
   /**
    * Test basic event logging functionality.
