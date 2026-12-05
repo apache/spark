@@ -15,15 +15,28 @@
 # limitations under the License.
 #
 
+import datetime
+
+import numpy as np
 import pandas as pd
 
 from pyspark.pandas.internal import (
     SPARK_DEFAULT_INDEX_NAME,
     SPARK_INDEX_NAME_FORMAT,
+    InternalField,
     InternalFrame,
 )
 from pyspark.pandas.utils import spark_column_equals
-from pyspark.sql.types import LongType, StructField, StructType
+from pyspark.sql.types import (
+    BooleanType,
+    DayTimeIntervalType,
+    DoubleType,
+    LongType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -131,6 +144,108 @@ class InternalFrameTestsMixin:
             InternalFrame.attach_distributed_sequence_column(sdf3, "index").schema,
             StructType([StructField("index", LongType(), False)]),
         )
+
+    def test_restore_index_object_dtype(self):
+        def restore_index(pdf, dtypes, spark_types):
+            names = list(pdf.columns)
+            return InternalFrame.restore_index(
+                pdf,
+                index_columns=names,
+                index_names=[(name,) for name in names],
+                data_columns=[],
+                column_labels=[],
+                column_label_names=[None],
+                fields=[
+                    InternalField(dtype=dtype, struct_field=StructField(name, spark_type))
+                    for name, dtype, spark_type in zip(names, dtypes, spark_types)
+                ],
+            ).index
+
+        obj = np.dtype("O")
+        timestamps = pd.to_datetime(["2020-01-01", None, "2020-01-03"])
+        timedeltas = pd.to_timedelta(["1 day", None, "3 days"])
+
+        # A single index with the object dtype stays an object Index, instead of being inferred
+        # as a DatetimeIndex or TimedeltaIndex by pandas.
+        for values, spark_type in [
+            (timestamps, TimestampType()),
+            (timedeltas, DayTimeIntervalType()),
+        ]:
+            index = restore_index(pd.DataFrame({"x": values}), [obj], [spark_type])
+            self.assertEqual(type(index), pd.Index)
+            self.assertEqual(index.dtype, obj)
+            self.assertEqual(index.name, "x")
+            self.assertEqual(index.isnull().tolist(), [False, True, False])
+
+        index = restore_index(pd.DataFrame({"x": timestamps[:0]}), [obj], [TimestampType()])
+        self.assertEqual(index.dtype, obj)
+        self.assertEqual(len(index), 0)
+
+        # Other single indexes are unaffected.
+        index = restore_index(
+            pd.DataFrame({"x": timestamps}), [np.dtype("datetime64[ns]")], [TimestampType()]
+        )
+        self.assertIsInstance(index, pd.DatetimeIndex)
+        index = restore_index(
+            pd.DataFrame({"x": timedeltas}), [np.dtype("timedelta64[ns]")], [DayTimeIntervalType()]
+        )
+        self.assertIsInstance(index, pd.TimedeltaIndex)
+        index = restore_index(pd.DataFrame({"x": ["a", "b"]}), [obj], [StringType()])
+        self.assertEqual(index.dtype, obj)
+        # An object dtype over other Spark types keeps the dtype pandas infers, as before.
+        for values, spark_type, expected in [
+            ([1, 2], LongType(), np.dtype("int64")),
+            ([1.5, 2.5], DoubleType(), np.dtype("float64")),
+            ([True, False], BooleanType(), np.dtype("bool")),
+        ]:
+            index = restore_index(pd.DataFrame({"x": values}), [obj], [spark_type])
+            self.assertEqual(index.dtype, expected)
+        index = restore_index(
+            pd.DataFrame({"x": np.array([1, 2], dtype="int32")}), [np.dtype("int32")], [LongType()]
+        )
+        self.assertEqual(index.dtype, np.dtype("int32"))
+
+        # Multiple index columns make a MultiIndex, whose levels keep their own dtypes.
+        index = restore_index(
+            pd.DataFrame({"x": timestamps, "y": [1, 2, 3]}),
+            [obj, np.dtype("int64")],
+            [TimestampType(), LongType()],
+        )
+        self.assertIsInstance(index, pd.MultiIndex)
+        self.assertIsInstance(index.levels[0], pd.DatetimeIndex)
+
+    def test_from_pandas_object_datetime_like(self):
+        # An object column of timestamps or timedeltas is stored as datetime64 or timedelta64,
+        # so that the object dtype only comes from an explicit `astype(object)`.
+        obj = np.dtype("O")
+        timestamps = [pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-02")]
+        timedeltas = [pd.Timedelta("1 day"), pd.Timedelta("2 days")]
+        pdf = pd.DataFrame(
+            {
+                "ts": pd.Series(timestamps, dtype=obj),
+                "td": pd.Series(timedeltas, dtype=obj),
+                "date": pd.Series([datetime.date(2020, 1, 1)] * 2, dtype=obj),
+                "int": pd.Series([1, 2], dtype=obj),
+                "str": ["a", "b"],
+            }
+        )
+        internal = InternalFrame.from_pandas(pdf)
+        self.assertEqual(
+            [field.dtype for field in internal.data_fields],
+            [
+                np.dtype("datetime64[ns]"),
+                np.dtype("timedelta64[ns]"),
+                obj,
+                obj,
+                obj,
+            ],
+        )
+        self.assert_eq(internal.to_pandas_frame["ts"], pd.Series(timestamps, name="ts"))
+        self.assert_eq(internal.to_pandas_frame["td"], pd.Series(timedeltas, name="td"))
+
+        # The same holds for the index.
+        internal = InternalFrame.from_pandas(pdf.set_index(pd.Index(timestamps, dtype=obj)))
+        self.assertEqual(internal.index_fields[0].dtype, np.dtype("datetime64[ns]"))
 
 
 class InternalFrameTests(InternalFrameTestsMixin, PandasOnSparkTestCase):
