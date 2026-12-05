@@ -1040,6 +1040,7 @@ object FunctionRegistry {
     expression[AssertTrue]("assert_true"),
     expressionBuilder("raise_error", RaiseErrorExpressionBuilder),
     expression[Uuid]("uuid"),
+    expression[UuidV7]("uuidv7"),
     expression[AesEncrypt]("aes_encrypt"),
     expression[AesDecrypt]("aes_decrypt"),
     expression[Hmac]("hmac"),
@@ -1268,6 +1269,19 @@ object FunctionRegistry {
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
     registerInternalExpression[VectorToArray]("vector_to_array")
+    registerInternalUuidV7WithSeed()
+  }
+
+  private def registerInternalUuidV7WithSeed(): Unit = {
+    val name = "seeded_uuidv7"
+    val info = FunctionRegistryBase.expressionInfo[UuidV7](name, None)
+    val builder: FunctionBuilder = {
+      case Seq(seed) =>
+        UuidV7(ExpressionWithRandomSeed.expressionToSeed(seed, "UUIDV7"))
+      case expressions =>
+        throw QueryCompilationErrors.wrongNumArgsError(name, Seq(1), expressions.size)
+    }
+    internal.registerFunction(FunctionIdentifier(name), info, builder)
   }
 
   registerInternalExpressions()

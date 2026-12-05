@@ -15305,6 +15305,47 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
 
 
 @_try_remote_functions
+def uuidv7() -> Column:
+    """Returns a version 7 universally unique identifier (UUID) string.
+    The value is returned as a canonical UUID 36-character string.
+
+    .. versionadded:: 4.5.0
+
+    Notes
+    -----
+    The function is non-deterministic. Generated UUIDs are time-ordered and monotonically
+    increasing within each partition, with no global ordering guarantee across partitions.
+    Because each value embeds the wall-clock timestamp at generation time, re-evaluating the
+    expression may produce different values; materialize results before reusing them. Call
+    ``uuidv7()`` separately for each column or DataFrame that needs independent IDs.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        Returns a column that evaluates to a 36-character canonical UUIDv7 string.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.uuid`
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(1).select(sf.length(sf.uuidv7()).alias("len")).collect()
+    [Row(len=36)]
+    >>> spark.range(0, 3, 1, 1).select(sf.uuidv7()).show(truncate=False) # doctest: +SKIP
+    +------------------------------------+
+    |uuidv7()                            |
+    +------------------------------------+
+    |019535d9-3df7-72b2-b68a-040d375a4171|
+    |019535d9-3df7-72b2-b68a-040e8652cb36|
+    |019535d9-3df7-72b2-b68a-040fd1c49e08|
+    +------------------------------------+
+    """
+    return _invoke_function("uuidv7")
+
+
+@_try_remote_functions
 def crc32(col: "ColumnOrName") -> Column:
     """
     Calculates the cyclic redundancy check value (CRC32) of a binary column and
