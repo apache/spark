@@ -1134,6 +1134,33 @@ class FileMetadataStructSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-59999: metadata columns of the join inputs are accessible after USING join") {
+    withTable("t") {
+      sql("CREATE TABLE t (k INT, v INT) USING parquet")
+      sql("INSERT INTO t VALUES (1, 10)")
+      val lhs = "(VALUES (1)) AS l(k)"
+
+      Seq("JOIN", "LEFT JOIN").foreach { join =>
+        val usingDf = sql(
+          s"SELECT r._metadata.file_name, k FROM $lhs $join t AS r USING (k)")
+        val onDf = sql(
+          s"SELECT r._metadata.file_name, l.k FROM $lhs $join t AS r ON l.k = r.k")
+        checkAnswer(usingDf, onDf)
+        assert(usingDf.count() === 1)
+      }
+
+      // `SELECT *` must not expose the hidden metadata column.
+      assert(sql(s"SELECT * FROM $lhs JOIN t AS r USING (k)").columns.toSeq === Seq("k", "v"))
+
+      // Both inputs have a `_metadata` column, so the unqualified name is ambiguous.
+      val e = intercept[AnalysisException] {
+        sql(s"SELECT _metadata FROM (SELECT * FROM t) AS l JOIN t AS r USING (k)").collect()
+      }
+      assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION" ||
+        e.getCondition == "AMBIGUOUS_REFERENCE")
+    }
+  }
+
   Seq("true", "false").foreach { sideCharPadding =>
     test(s"SPARK-53625: file metadata in streaming with char type, " +
       s"sideCharPadding=$sideCharPadding") {
