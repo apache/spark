@@ -91,8 +91,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     `INTERVAL 1 DAY`, `INTERVAL 24 HOURS` or `INTERVAL 36 HOURS`, or of a calendar interval
     with days, by the range of UTC offsets of the session time zone: not at all in a zone with
     a fixed offset, such as UTC, one hour in `America/Los_Angeles`, and at most 36 hours;
-  - one unit of the target type longer for each cast to an integral type, or to a DECIMAL with
-    fewer fractional digits, such as one second for `CAST(ts AS BIGINT)`;
+  - one unit of the target type longer for each cast of a value with a fractional part, such as
+    a time, to an integral type, or to a DECIMAL with fewer fractional digits, such as one second
+    for `CAST(ts AS BIGINT)`; a cast from an integral type adds nothing;
   - between 256 and 512 seconds longer for each cast to FLOAT, and each FLOAT addition or
     subtraction, in a comparison of two times between 2004 and 2038, about 425 seconds for a
     time in 2026, since FLOAT rounds such a time to a multiple of 128 seconds.
@@ -101,8 +102,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   later stateful operators use, can fall further behind, by up to the same amount. A condition
   that adds the times of both inputs through casts, as in
   `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, still gets a cutoff that a later row far above
-  the watermark can undercut, so such a join can still lose matches. Queries restarted from
-  checkpoints written by earlier Spark versions keep their previous behavior.
+  the watermark can undercut, so such a join can still lose matches. The checkpoint does not
+  record the session time zone, so a query restarted in another zone uses that zone's margin.
+  Queries restarted from checkpoints written by earlier Spark versions keep their previous
+  behavior.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

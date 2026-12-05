@@ -86,7 +86,7 @@ class OffsetSeqLogSuite extends SharedSparkSession {
   }
 
   test("SPARK-61381: old checkpoints count inexact join cutoff terms as exact") {
-    val entry = SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT
     val (_, offsets) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsets.metadataOpt.get
     assert(!metadata.conf.contains(entry.key))

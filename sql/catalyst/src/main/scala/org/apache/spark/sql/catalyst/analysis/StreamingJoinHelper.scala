@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
-import org.apache.spark.sql.catalyst.util.DateTimeConstants._
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, MICROS_PER_SECOND}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -327,8 +327,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           inexactMicros
       floatRoundings * floatRoundingMaxErrorMicros(boundMicros)
     }
-    val solvedMicros = constraintValue - inexactMicros - floatMicros
-    Some((solvedMicros / 1000.0).toLong)
+    Some(((constraintValue - inexactMicros - floatMicros) / 1000.0).toLong)
   }
 
   /**
@@ -352,8 +351,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * offsets the zone has ever had or will have bounds it: none for a fixed offset such as UTC, an
    * hour for America/Los_Angeles. A zone that is missing or cannot be resolved counts as having
    * every offset from -18 to +18 hours, so 36 hours. The margin uses the zone that the condition
-   * is evaluated in. A session time zone changed across a restart changes what the condition
-   * means for the rows already in the state, which no margin can cover.
+   * is evaluated in.
+   *
+   * The checkpoint does not record the session time zone. After a restart in another zone, the
+   * cutoffs use the new zone's margin, so a row that the earlier zone's margin evicted can still
+   * match under the new zone's longer day; the change of zone also changes what the condition
+   * means for the rows already in the state. The V4 range-scan window and the left semi exact
+   * cutoffs, which count a day in a zone with a fixed offset as 24 hours, depend on the zone in
+   * the same way.
    */
   private def wholeDaysMaxErrorMicros(timeZoneId: Option[String]): Double = {
     val offsetRangeSeconds = zoneRules(timeZoneId) match {
@@ -389,12 +394,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
-   * The most, in microseconds, by which a cast to a number can move its input, where a number is
-   * in seconds: one unit of the target type when the cast can drop or round a fraction of that
-   * unit, else 0. A cast to DOUBLE counts as exact, and FLOAT is counted separately.
+   * The most, in microseconds, by which a cast to a number can move its input, where the solver
+   * reads 1 as a second: one unit of the target type when the cast can drop or round a fraction
+   * of that unit, else 0. A cast to DOUBLE counts as exact, and FLOAT is counted separately.
    */
   private def castMaxErrorMicros(from: DataType, to: DataType): Double = {
-    val unitMicros = MICROS_PER_SECOND.toDouble
     def scale(dataType: DataType): Int = dataType match {
       case _: IntegralType => 0
       case d: DecimalType => d.scale
@@ -402,8 +406,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       case _ => Int.MaxValue
     }
     to match {
-      case _: IntegralType if scale(from) > 0 => unitMicros
-      case d: DecimalType if scale(from) > d.scale => unitMicros * math.pow(10, -d.scale)
+      case _: IntegralType if scale(from) > 0 => MICROS_PER_SECOND.toDouble
+      case d: DecimalType if scale(from) > d.scale => math.pow(10, 6 - d.scale)
       case _ => 0.0
     }
   }
@@ -417,9 +421,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * Spark computes:
    * - The most in microseconds, other than for FLOAT. Each addition of whole days to a time adds
    *   the range of UTC offsets of its time zone, since Spark adds them in that zone but the terms
-   *   count each day as 24 hours; see [[wholeDaysMaxErrorMicros]]. Each cast to an integral type,
-   *   or to a DECIMAL with fewer fractional digits than its input, adds one unit of that type,
-   *   since the terms read the cast as its input.
+   *   count each day as 24 hours; see [[wholeDaysMaxErrorMicros]]. Each cast of a value with a
+   *   fractional part, such as a time, to an integral type, or to a DECIMAL with fewer fractional
+   *   digits than its input, adds one unit of that type, since the terms read the cast as its
+   *   input. A cast from an integral type, or from a DECIMAL without fractional digits, adds
+   *   none.
    * - The number of operations that round to FLOAT: casts to FLOAT and FLOAT additions and
    *   subtractions. The terms read each as exact, but FLOAT can round a current time by a
    *   minute.

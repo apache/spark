@@ -34,14 +34,14 @@ import org.apache.spark.tags.SlowSQLTest
  * Stream-stream joins whose range condition adds whole days to an event time or casts it to a
  * number. The earlier rules count a whole day or a cast as exact, which can put the cutoff above a
  * row that a later row of the other input still matches. A checkpoint written without
- * spark.sql.streaming.join.legacy.inexactCutoffTermsAsExact keeps the earlier rules after a
+ * spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact keeps the earlier rules after a
  * restart, and a new checkpoint keeps the new ones.
  */
 @SlowSQLTest
 class StreamingJoinInexactCutoffSuite extends StreamTest {
   import testImplicits._
 
-  private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key
+  private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key
 
   private def millis(instant: String): Long = Instant.parse(instant).toEpochMilli
 

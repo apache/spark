@@ -316,11 +316,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    * value cutoff is on the right event time, solved only from conjuncts that compare it with the
    * left input's late-filtered column, each shifted only by literal intervals without a month
    * part, and with no cast other than one from timestamp to timestamp. A day part counts only in
-   * a time zone with a fixed offset, such as UTC, where Spark adds a day as 24 hours, as the
-   * solver counts it. Any other conjunct can give a cutoff that is too high, so it gives none
-   * here: for example a bound on another right column, an interval with whole days in a time
-   * zone with daylight saving time, or a truncating cast.
-   * TODO(SPARK-61344, SPARK-61381): derive exact cutoffs for those conditions too.
+   * a time zone with a fixed offset, such as UTC, where Spark adds a day as 24 hours. These
+   * cutoffs use the earlier counting, which counts every day as 24 hours and reads a truncating
+   * cast as exact, so an interval with whole days in a time zone with daylight saving time, or a
+   * truncating cast, gives none here. Under either counting, a bound on another right column
+   * gives none either, since the join applies it to the right event time.
+   * TODO(SPARK-61344): derive an exact cutoff from a bound on another right column. Using the
+   * lower cutoffs of new checkpoints for whole days and casts here is separate open work.
    */
   def getLeftSemiExactRightCutoffs(
       leftAttributes: Seq[Attribute],

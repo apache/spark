@@ -702,8 +702,8 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
   // and that regression then gives 6 s, which these rows do not tell apart.
   Seq(true, false).foreach { inexactTermsAsExact =>
     test("stream stream inner join preserves repeated subtraction terms, " +
-        s"inexactCutoffTermsAsExact = $inexactTermsAsExact") {
-      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key ->
+        s"countInexactCutoffTermsAsExact = $inexactTermsAsExact") {
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key ->
           inexactTermsAsExact.toString) {
         val leftInput = MemoryStream[(Int, Int)]
         val rightInput = MemoryStream[(Int, Int)]
@@ -3221,7 +3221,8 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
         s"bound ${index + 1}") {
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone,
-          SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> (!exact).toString) {
+          SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key ->
+            (!exact).toString) {
         val (leftInput, rightInput, joined) = leftSemiJoin(condition)
         val day = 86400
         testStream(joined)(

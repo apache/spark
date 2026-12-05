@@ -229,7 +229,7 @@ case class StreamingSymmetricHashJoinExec(
   private val allowMultipleStatefulOperators =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
   private val inexactCutoffTermsAsExact =
-    conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT)
+    conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT)
 
   private val useVirtualColumnFamilies = stateFormatVersion >= 3
 
@@ -945,11 +945,14 @@ case class StreamingSymmetricHashJoinExec(
         //   the left input of this batch has not probed it yet: an input this batch evicts is
         //   added, and the eviction at the end of the batch removes it, unless a cutoff at the
         //   late-events watermark that is exact today shows no left row passing late filtering
-        //   can match it (see getLeftSemiExactRightCutoffs). The cutoff derivation gives no exact
-        //   cutoff otherwise: it can apply a bound on another right column to the right event
-        //   time, it counts a day as 24 hours, which is wrong in a time zone with daylight saving
-        //   time, and it reads truncating casts as exact.
-        //   TODO(SPARK-61344, SPARK-61381): skip such inputs too once the cutoff is exact.
+        //   can match it (see getLeftSemiExactRightCutoffs). Those cutoffs use the earlier
+        //   counting, which counts a day as 24 hours and reads truncating casts as exact, so they
+        //   leave out whole days in a time zone with daylight saving time and truncating casts.
+        //   Under either counting, a bound on another right column gives no exact cutoff, since
+        //   the join applies it to the right event time.
+        //   TODO(SPARK-61344): skip such inputs for a bound on another right column too once its
+        //   cutoff is exact. Skipping them for whole days and casts with the lower cutoffs of new
+        //   checkpoints is separate open work.
         val isLeftSemiWithMatch = joinType == LeftSemi && joinSide == LeftSide && iteratorNotEmpty
         val shouldAddToState = if (isLeftSemiWithMatch) {
           false

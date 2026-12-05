@@ -619,7 +619,7 @@ class IncrementalExecution(
               j.left.output, j.right.output, j.leftKeys, j.rightKeys, j.condition.full,
               iwEviction, prevBatchLateEventsWm, !allowMultipleStatefulOperators,
               sparkSession.sessionState.conf.getConf(
-                SQLConf.STREAMING_JOIN_LEGACY_INEXACT_CUTOFF_TERMS_AS_EXACT))
+                SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT))
         )
     }
   }

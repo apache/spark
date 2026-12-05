@@ -303,9 +303,9 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     // SPARK-61381: unless the terms are read as exact, each inexact term lowers the cutoff by the
     // most it can be off. The first value is the earlier rule's.
     val day = 86400000L
-    // The UTC offsets of America/Los_Angeles span one hour.
-    val margin = 60L * 60 * 1000
-    val cases = Seq(
+    // The rows for whole days run in America/Los_Angeles, whose UTC offsets span an hour, and in
+    // UTC, where a day is always 24 hours.
+    def cases(margin: Long): Seq[(String, (Option[Long], Option[Long]))] = Seq(
       // A cast to an integral type drops the fraction of a second: 1 s per cast.
       "CAST(leftTime AS LONG) > CAST(rightTime AS LONG) + 1" -> (Some(11000L), Some(9000L)),
       "CAST(leftTime AS INT) > CAST(rightTime AS INT) + 1" -> (Some(11000L), Some(9000L)),
@@ -354,18 +354,15 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         (Some(10000L + day - 1), Some(10000L + day - 1)),
       // Months give no cutoff either way.
       "leftTime > rightTime + interval 1 month" -> (None, None))
-    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
-      cases.foreach { case (condition, (exact, conservative)) =>
-        assert(watermarkFrom(condition) === exact, condition)
-        assert(watermarkFrom(condition, inexactTermsAsExact = false) === conservative, condition)
+    Seq("America/Los_Angeles" -> 3600000L, "UTC" -> 0L).foreach { case (zone, margin) =>
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+        cases(margin).foreach { case (condition, (exact, conservative)) =>
+          assert(watermarkFrom(condition) === exact, s"$condition in $zone")
+          assert(watermarkFrom(condition, inexactTermsAsExact = false) === conservative,
+            s"$condition in $zone")
+        }
       }
     }
-    // A day is always 24 hours in a zone with a fixed offset.
-    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      assert(watermarkFrom("leftTime > rightTime + interval 1 day", inexactTermsAsExact = false)
-        === Some(10000L + day))
-    }
-
     // Near 2023, the bound on the values rounded to FLOAT is about 3.4e9 s, twice the largest of
     // them, so each rounding lowers the cutoff by about 405 s.
     val now = Some(1700000000000L)
@@ -375,6 +372,10 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       // The FLOAT addition rounds too.
       "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT) + CAST(3600 AS FLOAT)" ->
         (Some(1700003600000L), Some(1700002384062L)),
+      // So does the FLOAT subtraction: three roundings. Two would give 1699998589376 and four
+      // 1699997778753.
+      "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT) - CAST(600 AS FLOAT)" ->
+        (Some(1699999400000L), Some(1699998184065L)),
       "CAST(leftTime AS LONG) > CAST(rightTime AS LONG)" ->
         (Some(1700000000000L), Some(1700000000000L - 2000L))
     ).foreach { case (condition, (exact, conservative)) =>
@@ -422,6 +423,10 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       Some("+05:00") -> 0L,
       // The UTC offsets of America/Los_Angeles span one hour.
       Some("America/Los_Angeles") -> hour,
+      // Over its whole history: Lord Howe has had standard offsets of +10:00 and +10:30, and DST
+      // of +11:00 and +11:30; Samoa skipped a day in 2011.
+      Some("Australia/Lord_Howe") -> 90 * 60 * 1000L,
+      Some("Pacific/Apia") -> 91800000L,
       // A zone that is missing or cannot be resolved can have any offset from -18 to +18 hours.
       None -> 36 * hour,
       Some("Not/A_Zone") -> 36 * hour
