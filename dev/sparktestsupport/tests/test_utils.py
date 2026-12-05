@@ -79,6 +79,17 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
 
+    def test_rust_sdk_module_selection(self):
+        self.assertIn(
+            modules.ShellScriptTestGoal("dev/test-rust-sdk"),
+            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
+        )
+        self.assertEqual(
+            (modules.ShellScriptTestGoal("dev/test-rust-sdk"),),
+            determine_shell_script_test_goals([modules.rust_sdk], modules.TestStage.PRE_BUILD),
+        )
+        self.assertEqual(determine_modules_for_files(["dev/test-rust-sdk"]), {modules.rust_sdk})
+
 
 class IdentifyChangedFilesFromGitHistoryTests(unittest.TestCase):
     def changed_modules(self, patch_sha, target_ref):

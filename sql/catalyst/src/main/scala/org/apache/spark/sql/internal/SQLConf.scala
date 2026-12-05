@@ -4720,6 +4720,20 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS =
+    buildConf("spark.sql.streaming.join.skipNullEqualityKeys.enabled")
+      .internal()
+      .doc("When true, a stream-stream join does not match a row whose equality key has a " +
+        "NULL, as in batch joins: the row is not stored, and an outer join outputs it at once, " +
+        "padded with NULLs, when it comes from a side the join preserves. Null-safe equality " +
+        "still matches NULLs. When false, only a NULL in the watermarked key is skipped, and " +
+        "NULLs in the other equality keys match each other, as before Spark 4.5. The value is " +
+        "not recorded in the checkpoint, as the state layout does not depend on it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val STREAMING_JOIN_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.join.stateFormatVersion")
       .internal()
@@ -8887,6 +8901,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH =
+    buildConf("spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch")
+      .internal()
+      .doc("When true, the KLL sketch quantile getters fail on an empty sketch and their " +
+        "result nullability follows their arguments, as in Spark 4.4 and earlier. When false, " +
+        "they return NULL for a valid empty sketch with valid ranks and are always nullable.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_CREATE_HIVE_TABLE_BY_DEFAULT =
     buildConf("spark.sql.legacy.createHiveTableByDefault")
       .internal()
@@ -11741,6 +11766,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def legacyNegativeIndexInArrayInsert: Boolean = {
     getConf(SQLConf.LEGACY_NEGATIVE_INDEX_IN_ARRAY_INSERT)
   }
+
+  def legacyKllSketchGetQuantileFailOnEmptySketch: Boolean =
+    getConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH)
 
   def legacyRaiseErrorWithoutErrorClass: Boolean =
     getConf(SQLConf.LEGACY_RAISE_ERROR_WITHOUT_ERROR_CLASS)
