@@ -25,11 +25,11 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan}
-import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, SupportsRealTimeMode, SupportsRealTimeRead}
+import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, PartitionOffset, SupportsRealTimeMode, SupportsRealTimeRead}
 import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
 import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
-import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock}
+import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock, TaskCompletionListener}
 import org.apache.spark.util.ArrayImplicits._
 
 /* The singleton object to control the time in testing */
@@ -48,6 +48,79 @@ object LowLatencyClock {
 
   def setClock(inputClock: Clock): Unit = {
     clock = inputClock
+  }
+}
+
+/** A finite source response has one resume position after all of its rows are consumed. */
+private[sql] trait SupportsRealTimeBatchRead extends PartitionReader[InternalRow] {
+  def partitionIndex: Int
+  def readNext(deadlineMs: Long): Boolean
+  def hasPendingRecords: Boolean
+  def stopPolling(): Unit
+  def completedOffset: Option[PartitionOffset]
+}
+
+private[sql] class RealTimeBatchReaderWrap(
+    reader: SupportsRealTimeBatchRead,
+    deadlineMs: Long,
+    offsets: CollectionAccumulator[PartitionOffsetWithIndex]) extends PartitionReader[InternalRow] {
+  private var finished = false
+  private var readAttempted = false
+  private var closeFailure: Option[Throwable] = None
+
+  TaskContext.get().addTaskPreCompletionListener(new TaskCompletionListener {
+    override def onTaskCompletion(context: TaskContext): Unit = {
+      if (!context.isInterrupted() && !context.isFailed()) {
+        closeFailure.foreach(throw _)
+        finish()
+      }
+    }
+  })
+
+  private def finish(): Unit = {
+    if (!finished) {
+      reader.stopPolling()
+      val context = TaskContext.get()
+      while (!context.isInterrupted() && !context.isFailed() && reader.hasPendingRecords) {
+        reader.readNext(0L)
+      }
+      if (!context.isInterrupted() && !context.isFailed()) {
+        reader.completedOffset.foreach { offset =>
+          offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, offset))
+        }
+        finished = true
+      }
+    }
+  }
+
+  override def next(): Boolean = {
+    if (finished) return false
+    while (reader.hasPendingRecords || LowLatencyClock.getTimeMillis() < deadlineMs ||
+        (!readAttempted && reader.completedOffset.isEmpty)) {
+      readAttempted = true
+      if (reader.readNext(deadlineMs)) {
+        return true
+      }
+    }
+    finish()
+    false
+  }
+
+  override def get(): InternalRow = reader.get()
+
+  override def close(): Unit = {
+    try {
+      val context = TaskContext.get()
+      if (!context.isInterrupted() && !context.isFailed()) finish()
+    } finally {
+      try {
+        reader.close()
+      } catch {
+        case error: Throwable =>
+          if (closeFailure.isEmpty) closeFailure = Some(error)
+          throw error
+      }
+    }
   }
 }
 
@@ -100,6 +173,11 @@ case class LowLatencyReaderFactoryWrap(
     with Logging {
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val rowReader = partitionReaderFactory.createReader(partition)
+    rowReader match {
+      case batch: SupportsRealTimeBatchRead =>
+        return new RealTimeBatchReaderWrap(batch, lowLatencyEndTime, endOffsets)
+      case _ =>
+    }
     assert(rowReader.isInstanceOf[SupportsRealTimeRead[InternalRow]])
     logInfo(
       log"Creating low latency PartitionReader, stopping at " +
@@ -169,5 +247,16 @@ case class RealTimeStreamScanExec(
     )
     postDriverMetrics(scan.reportDriverMetrics())
     inputRDD
+  }
+}
+
+object RealTimeStreamScanExec {
+  private[sql] def validateBatchReports(
+      plannedCount: Int,
+      reports: Seq[PartitionOffsetWithIndex]): Unit = {
+    val indices = reports.map(_.index)
+    require(indices.distinct.size == indices.size &&
+      indices.forall(i => i >= 0 && i < plannedCount),
+      "Python real-time source received duplicate or out-of-range partition reports")
   }
 }

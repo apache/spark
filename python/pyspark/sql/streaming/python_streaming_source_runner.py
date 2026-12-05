@@ -16,23 +16,34 @@
 #
 
 import dataclasses
+import io
 import json
 import os
 import sys
-from typing import IO, Iterator, Tuple
+from itertools import chain, groupby
+from typing import IO, TYPE_CHECKING, Iterator, Optional, Tuple, Union
+
+import pyarrow as pa
 
 from pyspark.accumulators import _accumulatorRegistry
-from pyspark.errors import IllegalArgumentException, PySparkAssertionError
+from pyspark.errors import (
+    IllegalArgumentException,
+    PySparkAssertionError,
+    PySparkTypeError,
+    PySparkValueError,
+)
 from pyspark.errors.exceptions.base import PySparkException
 from pyspark.serializers import (
     SpecialLengths,
     read_int,
+    read_long,
     write_int,
     write_with_length,
 )
 from pyspark.sql.datasource import (
     DataSource,
     DataSourceStreamReader,
+    InputPartition,
 )
 from pyspark.sql.datasource_internal import (
     ReadLimitRegistry,
@@ -41,13 +52,18 @@ from pyspark.sql.datasource_internal import (
 )
 from pyspark.sql.pandas.serializers import ArrowStreamSerializer
 from pyspark.sql.streaming.datasource import (
+    SupportsRealTimeMode,
     SupportsTriggerAvailableNow,
+)
+from pyspark.sql.streaming.real_time_source import (
+    _RealTimePartitionReader,
 )
 from pyspark.sql.types import (
     StructType,
     _parse_datatype_json_string,
 )
 from pyspark.sql.worker.plan_data_source_read import records_to_arrow_batches
+from pyspark.taskcontext import TaskContext
 from pyspark.util import handle_worker_exception
 from pyspark.worker_util import (
     check_python_version,
@@ -55,10 +71,16 @@ from pyspark.worker_util import (
     pickleSer,
     read_command,
     send_accumulator_updates,
+    setup_broadcasts,
     setup_memory_limits,
     setup_spark_files,
     utf8_deserializer,
 )
+
+if TYPE_CHECKING:
+    from typing_extensions import Buffer
+
+_WORKER_ROLE = os.environ.get("SPARK_PYTHON_STREAMING_SOURCE_ROLE", "driver")
 
 INITIAL_OFFSET_FUNC_ID = 884
 LATEST_OFFSET_FUNC_ID = 885
@@ -69,6 +91,16 @@ PREPARE_FOR_TRIGGER_AVAILABLE_NOW_FUNC_ID = 889
 LATEST_OFFSET_ADMISSION_CONTROL_FUNC_ID = 890
 GET_DEFAULT_READ_LIMIT_FUNC_ID = 891
 REPORT_LATEST_OFFSET_FUNC_ID = 892
+MERGE_OFFSETS_FUNC_ID = 893
+PREPARE_FOR_REAL_TIME_MODE_FUNC_ID = 894
+POLL_RESULT = 0
+REQUEST_POLL_PERMISSION = 1
+POLL_DATA = 2
+POLL_DATA_END = 3
+POLL_FUNC_ID = 895
+STOP_FUNC_ID = 897
+PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 898
+INITIALIZE_REAL_TIME_PARTITION_FUNC_ID = 899
 
 PREFETCHED_RECORDS_NOT_FOUND = 0
 NON_EMPTY_PYARROW_RECORD_BATCHES = 1
@@ -76,6 +108,7 @@ EMPTY_PYARROW_RECORD_BATCHES = 2
 
 SUPPORTS_ADMISSION_CONTROL = 1 << 0
 SUPPORTS_TRIGGER_AVAILABLE_NOW = 1 << 1
+SUPPORTS_REAL_TIME_MODE = 1 << 2
 
 READ_LIMIT_REGISTRY = ReadLimitRegistry()
 
@@ -123,7 +156,7 @@ def commit_func(reader: DataSourceStreamReader, infile: IO, outfile: IO) -> None
 
 
 def send_batch_func(
-    rows: Iterator[Tuple],
+    rows: Union[Iterator[Tuple], Iterator[pa.RecordBatch]],
     outfile: IO,
     schema: StructType,
     max_arrow_batch_size: int,
@@ -160,6 +193,8 @@ def check_support_func(reader: DataSourceStreamReader, outfile: IO) -> None:
             support_flags |= SUPPORTS_ADMISSION_CONTROL
         if isinstance(reader, SupportsTriggerAvailableNow):
             support_flags |= SUPPORTS_TRIGGER_AVAILABLE_NOW
+        if isinstance(reader, SupportsRealTimeMode):
+            support_flags |= SUPPORTS_REAL_TIME_MODE
     write_int(support_flags, outfile)
 
 
@@ -182,7 +217,9 @@ def prepare_for_trigger_available_now_func(reader: DataSourceStreamReader, outfi
 
 
 def latest_offset_admission_control_func(
-    reader: DataSourceStreamReader, infile: IO, outfile: IO
+    reader: DataSourceStreamReader,
+    infile: IO,
+    outfile: IO,
 ) -> None:
     start_offset_dict = json.loads(utf8_deserializer.loads(infile))
 
@@ -213,12 +250,120 @@ def report_latest_offset_func(reader: DataSourceStreamReader, outfile: IO) -> No
             write_with_length(json.dumps(offset).encode("utf-8"), outfile)
 
 
+class _RealTimeArrowOutput(io.RawIOBase):
+    def __init__(self, output: IO) -> None:
+        self.output = output
+
+    def flush(self) -> None:
+        self.output.flush()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: "Buffer") -> int:
+        view = memoryview(data).cast("B")
+        if view:
+            write_int(POLL_DATA, self.output)
+            write_with_length(view, self.output)
+        return len(view)
+
+
+def poll_func(
+    partition_reader: _RealTimePartitionReader,
+    data_source: DataSource,
+    schema: StructType,
+    max_arrow_batch_size: int,
+    infile: IO,
+    outfile: IO,
+) -> None:
+    def authorize_next_poll() -> int:
+        write_int(REQUEST_POLL_PERMISSION, outfile)
+        outfile.flush()
+        return read_long(infile)
+
+    records = partition_reader.pollBatch(read_long(infile), authorize_next_poll)
+    write_int(POLL_RESULT, outfile)
+    arrow_output = _RealTimeArrowOutput(outfile)
+    records: Union[Iterator[Tuple], Iterator[pa.RecordBatch]]
+
+    if len(schema) == 0:
+        original_records = records
+
+        def empty_batch(count: int) -> pa.RecordBatch:
+            return pa.RecordBatch.from_arrays([pa.nulls(count)], names=["__rtm_row"]).select([])
+
+        def normalize_empty_rows() -> Iterator[Union[Tuple, pa.RecordBatch]]:
+            pending = 0
+            for record in original_records:
+                if record == ():
+                    pending += 1
+                    if pending == max_arrow_batch_size:
+                        yield empty_batch(pending)
+                        pending = 0
+                else:
+                    if pending:
+                        yield empty_batch(pending)
+                        pending = 0
+                    yield record
+            if pending:
+                yield empty_batch(pending)
+
+        records = normalize_empty_rows()
+    batches = (
+        batch
+        for _, run in groupby(records, lambda record: isinstance(record, pa.RecordBatch))
+        for batch in records_to_arrow_batches(run, max_arrow_batch_size, schema, data_source)
+    )
+    first_batch = next(batches, None)
+    if first_batch is None:
+        write_int(EMPTY_PYARROW_RECORD_BATCHES, arrow_output)
+    else:
+        write_int(NON_EMPTY_PYARROW_RECORD_BATCHES, arrow_output)
+        write_int(SpecialLengths.START_ARROW_STREAM, arrow_output)
+        ArrowStreamSerializer(flush_per_batch=True).dump_stream(
+            chain([first_batch], batches), arrow_output
+        )
+    position = json.dumps(partition_reader.offset, allow_nan=False).encode("utf-8")
+    write_int(POLL_DATA_END, outfile)
+    write_int(0, outfile)
+    write_with_length(position, outfile)
+
+
+def _encode_real_time_offset(offset: dict) -> bytes:
+    if not isinstance(offset, dict):
+        raise PySparkTypeError(
+            errorClass="DATA_SOURCE_TYPE_MISMATCH",
+            messageParameters={
+                "expected": "a dict for the real-time stream offset",
+                "actual": type(offset).__name__,
+            },
+        )
+    return json.dumps(offset, allow_nan=False).encode("utf-8")
+
+
 def main(infile: IO, outfile: IO) -> None:
     try:
+        if _WORKER_ROLE not in ("driver", "executor"):
+            raise PySparkValueError(
+                errorClass="VALUE_NOT_ALLOWED",
+                messageParameters={
+                    "arg_name": "Python streaming source role",
+                    "allowed_values": "'driver', 'executor'",
+                },
+            )
+        is_real_time_executor = _WORKER_ROLE == "executor"
         check_python_version(infile)
+        if is_real_time_executor:
+            context = TaskContext.from_json(json.loads(utf8_deserializer.loads(infile)))
+            TaskContext._setTaskContext(context)
         setup_spark_files(infile)
+        if is_real_time_executor:
+            setup_broadcasts(infile)
 
-        memory_limit_mb = int(os.environ.get("PYSPARK_PLANNER_MEMORY_MB", "-1"))
+        memory_variable = (
+            "PYSPARK_EXECUTOR_MEMORY_MB" if is_real_time_executor else "PYSPARK_PLANNER_MEMORY_MB"
+        )
+        memory_limit_mb = int(os.environ.get(memory_variable, "-1"))
         setup_memory_limits(memory_limit_mb)
 
         _accumulatorRegistry.clear()
@@ -253,7 +398,12 @@ def main(infile: IO, outfile: IO) -> None:
             f"'{max_arrow_batch_size}'"
         )
 
+        batch_delay_ns = read_long(infile) if is_real_time_executor else 10_000_000
+
         # Instantiate data source reader.
+        real_time_prepared = False
+        latest_offset: dict = {}
+        partition_reader: Optional[_RealTimePartitionReader] = None
         try:
             reader = _streamReader(data_source, schema)
             # Initialization succeed.
@@ -262,11 +412,25 @@ def main(infile: IO, outfile: IO) -> None:
 
             # handle method call from socket
             while True:
-                func_id = read_int(infile)
+                try:
+                    func_id = read_int(infile)
+                except EOFError:
+                    if is_real_time_executor:
+                        return
+                    raise
                 if func_id == INITIAL_OFFSET_FUNC_ID:
-                    initial_offset_func(reader, outfile)
+                    if real_time_prepared:
+                        initial = reader.initialOffset()
+                        encoded = _encode_real_time_offset(initial)
+                        latest_offset = dict(initial)
+                        write_with_length(encoded, outfile)
+                    else:
+                        initial_offset_func(reader, outfile)
                 elif func_id == LATEST_OFFSET_FUNC_ID:
-                    latest_offset_func(reader, outfile)
+                    if real_time_prepared:
+                        write_with_length(_encode_real_time_offset(latest_offset), outfile)
+                    else:
+                        latest_offset_func(reader, outfile)
                 elif func_id == PARTITIONS_FUNC_ID:
                     partitions_func(
                         reader, data_source, schema, max_arrow_batch_size, infile, outfile
@@ -278,11 +442,78 @@ def main(infile: IO, outfile: IO) -> None:
                 elif func_id == PREPARE_FOR_TRIGGER_AVAILABLE_NOW_FUNC_ID:
                     prepare_for_trigger_available_now_func(reader, outfile)
                 elif func_id == LATEST_OFFSET_ADMISSION_CONTROL_FUNC_ID:
-                    latest_offset_admission_control_func(reader, infile, outfile)
+                    if real_time_prepared:
+                        json.loads(utf8_deserializer.loads(infile))
+                        READ_LIMIT_REGISTRY.get(json.loads(utf8_deserializer.loads(infile)))
+                        write_with_length(_encode_real_time_offset(latest_offset), outfile)
+                    else:
+                        latest_offset_admission_control_func(reader, infile, outfile)
                 elif func_id == GET_DEFAULT_READ_LIMIT_FUNC_ID:
                     get_default_read_limit_func(reader, outfile)
                 elif func_id == REPORT_LATEST_OFFSET_FUNC_ID:
                     report_latest_offset_func(reader, outfile)
+                elif func_id == STOP_FUNC_ID:
+                    break
+                elif func_id in (
+                    MERGE_OFFSETS_FUNC_ID,
+                    PREPARE_FOR_REAL_TIME_MODE_FUNC_ID,
+                    POLL_FUNC_ID,
+                    PLAN_REAL_TIME_PARTITIONS_FUNC_ID,
+                    INITIALIZE_REAL_TIME_PARTITION_FUNC_ID,
+                ):
+                    if not isinstance(reader, SupportsRealTimeMode):
+                        raise PySparkException(
+                            errorClass="UNSUPPORTED_OPERATION",
+                            messageParameters={
+                                "operation": "Real-time mode for this stream reader"
+                            },
+                        )
+                    if func_id == PREPARE_FOR_REAL_TIME_MODE_FUNC_ID:
+                        real_time_prepared = True
+                        write_int(0, outfile)
+                    elif func_id == MERGE_OFFSETS_FUNC_ID:
+                        offsets = json.loads(utf8_deserializer.loads(infile))
+                        merged = reader.mergeOffsets(offsets) if offsets else latest_offset
+                        encoded = _encode_real_time_offset(merged)
+                        latest_offset = merged
+                        write_with_length(encoded, outfile)
+                    elif func_id == PLAN_REAL_TIME_PARTITIONS_FUNC_ID:
+                        start = json.loads(utf8_deserializer.loads(infile))
+                        _encode_real_time_offset(start)
+                        latest_offset = dict(start)
+                        partitions = reader.planInputPartitions(start)
+                        serialized = []
+                        for partition in partitions:
+                            if not isinstance(partition, InputPartition):
+                                raise PySparkTypeError(
+                                    errorClass="DATA_SOURCE_TYPE_MISMATCH",
+                                    messageParameters={
+                                        "expected": "an InputPartition",
+                                        "actual": type(partition).__name__,
+                                    },
+                                )
+                            serialized.append(partition)
+                        write_int(len(serialized), outfile)
+                        for partition in serialized:
+                            pickleSer._write_with_length(partition, outfile)
+                    elif func_id == INITIALIZE_REAL_TIME_PARTITION_FUNC_ID:
+                        partition = read_command(pickleSer, infile)
+                        partition_reader = _RealTimePartitionReader(
+                            reader, partition, batch_delay_ns
+                        )
+                        write_int(0, outfile)
+                    elif func_id == POLL_FUNC_ID:
+                        assert partition_reader is not None, (
+                            "Real-time partition has not been initialized"
+                        )
+                        poll_func(
+                            partition_reader,
+                            data_source,
+                            schema,
+                            max_arrow_batch_size,
+                            infile,
+                            outfile,
+                        )
                 else:
                     raise IllegalArgumentException(
                         errorClass="UNSUPPORTED_OPERATION",
@@ -292,7 +523,11 @@ def main(infile: IO, outfile: IO) -> None:
                     )
                 outfile.flush()
         finally:
-            reader.stop()
+            if is_real_time_executor:
+                if partition_reader is not None:
+                    partition_reader.close()
+            else:
+                reader.stop()
     except BaseException as e:
         handle_worker_exception(e, outfile)
         # ensure that the updates to the socket are flushed

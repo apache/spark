@@ -4955,6 +4955,20 @@ object SQLConf {
     .timeConf(TimeUnit.MILLISECONDS)
     .createWithDefault(5000)
 
+  val PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY =
+    buildConf("spark.sql.streaming.pythonSource.realTimeMode.maxBatchDelay")
+      .internal()
+      .doc("Maximum extra wait combining finite Python real-time source polls in one response. " +
+        "Also caps each connector poll's timeout, including the first poll. An admitted poll " +
+        "completes even after this delay or the trigger deadline. Zero disables extra " +
+        "coalescing and polls without waiting, which can busy-poll idle partitions. Captured " +
+        "at query startup; restart the query to change it. A compute restart is not required.")
+      .version("4.5.0")
+      .timeConf(TimeUnit.NANOSECONDS)
+      .checkValue(delay => delay >= 0 && delay < Long.MaxValue,
+        "The batch delay must be nonnegative and representable in nanoseconds")
+      .createWithDefaultString("10ms")
+
   val STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK = buildConf(
     "spark.sql.streaming.realTimeMode.allowlistCheck")
     .doc("Whether to check all operators, sinks used in real-time mode are in the allowlist.")

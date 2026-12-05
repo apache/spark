@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.execution.streaming.runtime
 
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import scala.collection.mutable.{Map => MutableMap}
 import scala.collection.mutable
@@ -44,6 +45,7 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, RealTimeStreamScanExec, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation, StreamWriterCommitProgress, WriteToDataSourceV2Exec}
+import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStreamWithRealTimeMode
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, Offset, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, Sink, Source, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CheckpointVersionManager, CommitLog, CommitLogType, CommitMetadataV3, OffsetLogType, OffsetSeqBase, OffsetSeqLog, OffsetSeqMetadata, OffsetSeqMetadataBase, OffsetSeqMetadataV2, SinkMetadataInfo}
@@ -403,6 +405,7 @@ class MicroBatchExecution(
       case r: StreamingDataSourceV2ScanRelation => (r.stream, r.relation.sourceIdentifyingName)
     }
     sources = sourcesWithNames.map(_._1)
+    if (pythonRealTimeStopRequested.get()) beginPythonRealTimeSourceStop()
 
     if (enforceNamed) {
       // When enforcement is enabled, all sources should be named after validation in analysis.
@@ -567,6 +570,39 @@ class MicroBatchExecution(
     }
   }
 
+  private val pythonRealTimeStopRequested = new AtomicBoolean(false)
+
+  protected def beginPythonRealTimeSourceStop(): Unit = {
+    pythonRealTimeStopRequested.set(true)
+    if (trigger.isInstanceOf[RealTimeTrigger]) {
+      sources.distinct.foreach {
+        case source: PythonMicroBatchStreamWithRealTimeMode => source.beginDriverStop()
+        case _ =>
+      }
+    }
+  }
+
+  override protected def stopSources(): Unit = {
+    beginPythonRealTimeSourceStop()
+    try {
+      super.stopSources()
+    } finally {
+      if (trigger.isInstanceOf[RealTimeTrigger]) {
+        sources.distinct.filterNot(uniqueSources.contains).foreach {
+          case source if source.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode] =>
+            try {
+              source.stop()
+            } catch {
+              case NonFatal(error) =>
+                logWarning(log"Failed to stop initializing Python real-time source " +
+                  log"${MDC(LogKeys.SPARK_DATA_STREAM, source)}", error)
+            }
+          case _ =>
+        }
+      }
+    }
+  }
+
   /**
    * Signals to the thread executing micro-batches that it should stop running after the next
    * batch. This method blocks until the thread stops running.
@@ -575,10 +611,23 @@ class MicroBatchExecution(
     // Set the state to TERMINATED so that the batching thread knows that it was interrupted
     // intentionally
     state.set(TERMINATED)
+    beginPythonRealTimeSourceStop()
     if (queryExecutionThread.isAlive) {
       sparkSession.sparkContext.cancelJobGroup(runId.toString,
         s"Query $prettyIdString was stopped")
-      interruptAndAwaitExecutionThreadTermination()
+      try {
+        interruptAndAwaitExecutionThreadTermination()
+      } catch {
+        case timeout: TimeoutException =>
+          if (trigger.isInstanceOf[RealTimeTrigger]) {
+            sources.distinct.foreach {
+              case source: PythonMicroBatchStreamWithRealTimeMode =>
+                source.abortActiveDriverExchange()
+              case _ =>
+            }
+          }
+          throw timeout
+      }
       // microBatchThread may spawn new jobs, so we need to cancel again to prevent a leak
       sparkSession.sparkContext.cancelJobGroup(runId.toString,
         s"Query $prettyIdString was stopped")
@@ -1279,6 +1328,9 @@ class MicroBatchExecution(
             off => stream.deserializeOffset(off.json)
           }
           val startOffset = current.getOrElse(stream.initialOffset)
+          if (stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]) {
+            execCtx.endOffsets ++= Seq(stream -> startOffset)
+          }
           Some(stream -> OffsetHolder(startOffset, None))
 
         case (stream: MicroBatchStream, available)
@@ -1713,6 +1765,9 @@ class MicroBatchExecution(
       val lowLatencyExec = e.asInstanceOf[RealTimeStreamScanExec]
       val accus: Seq[PartitionOffsetWithIndex] =
         lowLatencyExec.endOffsetsAccumulator.value.asScala.toSeq
+      if (e.stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]) {
+        RealTimeStreamScanExec.validateBatchReports(lowLatencyExec.inputPartitions.size, accus)
+      }
       val sortedPartitionOffsets = accus.sortBy(_.index).map(_.partitionOffset).toArray
       val source = e.stream
       val endOffset = source

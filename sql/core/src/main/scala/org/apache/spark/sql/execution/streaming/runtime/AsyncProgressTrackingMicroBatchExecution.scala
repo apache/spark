@@ -25,14 +25,16 @@ import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException, SparkThrowable}
-import org.apache.spark.internal.LogKeys.{BATCH_ID, PRETTY_ID_STRING}
+import org.apache.spark.internal.LogKeys.{BATCH_ID, COUNT, PRETTY_ID_STRING}
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStreamWithRealTimeMode
+import org.apache.spark.sql.execution.python.streaming.PythonRealTimeDriverExchangeAbortedException
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, StreamingErrors}
 import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog, CommitMetadataBase, OffsetSeqBase, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
-import org.apache.spark.sql.streaming.Trigger
+import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
 import org.apache.spark.util.{Clock, ErrorNotifier, ThreadUtils}
 
 /**
@@ -93,6 +95,9 @@ class AsyncProgressTrackingMicroBatchExecution(
         } catch {
           case e: InterruptedException =>
             Thread.currentThread.interrupt()
+            if (hasPythonRealTimeSource) {
+              throw e
+            }
             throw new RejectedExecutionException("Producer interrupted", e)
           case e: Throwable =>
             logError("Encountered error in async write executor service", e)
@@ -165,6 +170,7 @@ class AsyncProgressTrackingMicroBatchExecution(
       errorNotifier.markError(th)
     }
 
+    beginPythonRealTimeSourceStop()
     // Immediately stop further processing.
     sparkSession.sparkContext.cancelJobGroup(runId.toString)
     // Cannot use stop() because of deadlock:
@@ -363,7 +369,9 @@ class AsyncProgressTrackingMicroBatchExecution(
         throw getAsyncOperationFailure(
           thrownError = e,
           isInterruption = StreamExecution.isInterruptionException(
-            e, sparkSession.sparkContext),
+            e, sparkSession.sparkContext) ||
+            (hasPythonRealTimeSource &&
+              e.isInstanceOf[PythonRealTimeDriverExchangeAbortedException]),
           interruptingError = Option(interruptingAsyncError.get()),
           notifierError = errorNotifier.getError()).getOrElse(e)
     }
@@ -382,7 +390,73 @@ class AsyncProgressTrackingMicroBatchExecution(
     commitLog.purge(commitLog.writtenToDurableStorage.peek())
   }
 
-  override def cleanup(): Unit = {
+  private var asyncProgressStopped = false
+
+  private def hasPythonRealTimeSource: Boolean = {
+    trigger.isInstanceOf[RealTimeTrigger] && uniqueSources.keys.exists {
+      _.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]
+    }
+  }
+
+  override protected def stopSources(): Unit = {
+    if (hasPythonRealTimeSource) {
+      beginPythonRealTimeSourceStop()
+      try {
+        finishAsyncProgressTracking()
+      } catch {
+        case NonFatal(error) =>
+          if (streamDeathCause == null) {
+            cleanupFailureErrorClass = error match {
+              case typed: SparkThrowable => Option(typed.getCondition)
+              case _ => None
+            }
+            getLatestExecutionContext().updateStatusMessage(
+              s"Terminated with exception: ${error.getMessage}")
+            streamDeathCause = new StreamingQueryException(
+              queryDebugString = "",
+              cause = error,
+              startOffset = "",
+              endOffset = "",
+              errorClass = "STREAM_FAILED",
+              messageParameters = Map("id" -> id.toString, "runId" -> runId.toString,
+                "message" -> Option(error.getMessage).getOrElse(error.toString)))
+          }
+          logError(log"Failed to finish Python real-time source commits", error)
+      } finally {
+        super.stopSources()
+      }
+    } else {
+      super.stopSources()
+    }
+  }
+
+  private def finishAsyncProgressTracking(): Unit = {
+    var directFailure: Option[Throwable] = None
+    val failures = try {
+      stopAsyncProgressTracking()
+    } catch {
+      case NonFatal(error) =>
+        directFailure = Some(error)
+        Seq(error)
+    }
+    val existingPrimary = Option(streamDeathCause).map(_.cause)
+    val primary = getCleanupFailure(existingPrimary, failures, error => {
+      if (directFailure.isEmpty) {
+        logWarning(log"Additional failure finishing Python real-time source commits", error)
+      }
+    })
+    if (existingPrimary.isEmpty) {
+      primary.foreach(throw _)
+    } else {
+      directFailure.foreach { error =>
+        logError(log"Failed to finish Python real-time source commits", error)
+      }
+    }
+  }
+
+  private def stopAsyncProgressTracking(): Seq[Throwable] = {
+    if (asyncProgressStopped) return Seq.empty
+    asyncProgressStopped = true
     if (trigger.isInstanceOf[RealTimeTrigger] && errorNotifier.getError().isDefined) {
       // No pending tasks in the queue should be executed if there was an error.
       asyncWritesExecutorService.shutdownNow()
@@ -401,7 +475,36 @@ class AsyncProgressTrackingMicroBatchExecution(
       logWarning(log"Async progress tracking executor for query " +
         log"${MDC(PRETTY_ID_STRING, prettyIdString)} did not terminate in 30 seconds")
     }
-    commitAllSources()
+    if (hasPythonRealTimeSource && !asyncWritesExecutorService.isTerminated) {
+      logWarning(log"Not starting Python source commits; " +
+        log"${MDC(COUNT, sourceCommitQueue.size())} entries are currently queued")
+      throw new TimeoutException("Async progress writes did not stop before Python source close")
+    }
+    if (hasPythonRealTimeSource) {
+      val interruptingError = Option(interruptingAsyncError.get())
+      val notifierError = errorNotifier.getError()
+      val asyncFailure = notifierError.orElse(interruptingError).map { error =>
+        getAsyncOperationFailure(error, isInterruption = true, interruptingError, notifierError)
+          .getOrElse(error)
+      }
+      val commitFailure = try {
+        commitAllSources()
+        None
+      } catch {
+        case NonFatal(error) =>
+          logWarning(log"Python source commit failed; " +
+            log"${MDC(COUNT, sourceCommitQueue.size())} entries remain queued", error)
+          Some(error)
+      }
+      asyncFailure.toSeq ++ commitFailure.toSeq
+    } else {
+      commitAllSources()
+      Seq.empty
+    }
+  }
+
+  override def cleanup(): Unit = {
+    if (hasPythonRealTimeSource) finishAsyncProgressTracking() else stopAsyncProgressTracking()
     super.cleanup()
   }
 
@@ -489,6 +592,24 @@ object AsyncProgressTrackingMicroBatchExecution {
   // for testing purposes
   val ASYNC_PROGRESS_TRACKING_OVERRIDE_SINK_SUPPORT_CHECK =
     "_asyncProgressTrackingOverrideSinkSupportCheck"
+
+  private[streaming] def getCleanupFailure(
+      existingPrimary: Option[Throwable],
+      failures: Seq[Throwable],
+      onAdditionalFailure: Throwable => Unit = _ => ()): Option[Throwable] = {
+    val primary = existingPrimary.orElse(failures.headOption)
+    primary.foreach { error =>
+      failures.filterNot(_ eq error).foreach { failure =>
+        if (ErrorNotifier.haveDisjointThrowableGraphs(error, failure)) {
+          error.addSuppressed(failure)
+          if (existingPrimary.isDefined) {
+            onAdditionalFailure(failure)
+          }
+        }
+      }
+    }
+    primary
+  }
 
   /**
    * @return an async-operation wrapper with the interrupting error as its cause and any

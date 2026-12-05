@@ -211,6 +211,7 @@ abstract class StreamExecution(
 
   @volatile
   protected var streamDeathCause: StreamingQueryException = null
+  protected var cleanupFailureErrorClass: Option[String] = None
 
   /* Get the call site in the caller thread; will pass this into the micro batch thread */
   private val callSite = Utils.getCallSite()
@@ -440,7 +441,7 @@ abstract class StreamExecution(
         sparkSession.streams.notifyQueryTermination(StreamExecution.this)
         postEvent(
           new QueryTerminatedEvent(id, runId, exception.map(_.cause).map(Utils.exceptionString),
-            errorClassOpt))
+            errorClassOpt.orElse(cleanupFailureErrorClass)))
 
         if (loggingThreadContext != null) {
           loggingThreadContext.close()

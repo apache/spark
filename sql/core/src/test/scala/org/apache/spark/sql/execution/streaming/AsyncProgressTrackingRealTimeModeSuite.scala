@@ -500,6 +500,31 @@ class AsyncProgressTrackingRealTimeModeSuite
     assert(failure.isEmpty)
   }
 
+  test("cleanup preserves an independent commit failure after a shared async error") {
+    val shared = new java.io.IOException("shared async cause")
+    val primary = new RuntimeException("existing query failure", shared)
+    val async = new RuntimeException("async failure", shared)
+    val commit = new java.io.IOException("independent commit failure")
+    val failure = AsyncProgressTrackingMicroBatchExecution.getCleanupFailure(
+      Some(primary), Seq(async, commit, commit)).get
+
+    assert(failure eq primary)
+    assert(primary.getSuppressed.toSeq === Seq(commit))
+    assert(async.getSuppressed.isEmpty)
+    assert(!SparkErrorUtils.stackTraceToString(primary).contains("CIRCULAR REFERENCE"))
+  }
+
+  test("cleanup chooses the first new failure only when no query failure exists") {
+    val async = new java.io.IOException("async failure")
+    val commit = new java.io.IOException("commit failure")
+    val failure = AsyncProgressTrackingMicroBatchExecution.getCleanupFailure(
+      None, Seq(async, commit)).get
+
+    assert(failure eq async)
+    assert(async.getSuppressed.toSeq === Seq(commit))
+    assert(AsyncProgressTrackingMicroBatchExecution.getCleanupFailure(None, Seq.empty).isEmpty)
+  }
+
   test("do not suppress a retained error already in the interrupting error graph") {
     val retainedError = new java.io.IOException("earlier async failure")
     testRetainedAndInterruptingErrors(
