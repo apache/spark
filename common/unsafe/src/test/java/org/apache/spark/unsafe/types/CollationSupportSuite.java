@@ -2741,6 +2741,12 @@ public class CollationSupportSuite {
     assertSubstringIndex("a.b.c", ".", Integer.MIN_VALUE, UTF8_LCASE, "a.b.c");
     assertSubstringIndex("a.b.c", ".", Integer.MIN_VALUE, UNICODE, "a.b.c");
     assertSubstringIndex("a.b.c", ".", Integer.MIN_VALUE, UNICODE_CI, "a.b.c");
+    assertSubstringIndex("ééa", "é", -2, UNICODE, "éa");
+    assertSubstringIndex("😀a😀b", "😀", 2, UNICODE, "😀a");
+    assertSubstringIndex("😀😀😀", "😀😀", 2, UNICODE, "😀");
+    assertSubstringIndex("chch", "ch", -1, "cs", "");
+    assertSubstringIndex("e\u0301".repeat(100) + "x", "e\u0301", -32, UNICODE,
+      "e\u0301".repeat(31) + "x");
   }
 
   /**
@@ -4442,6 +4448,9 @@ public class CollationSupportSuite {
     assertStringInstrWithOccurrence("aaaa", "aa", -2, 1, UNICODE, 3);
     assertStringInstrWithOccurrence("aaaa", "aa", -1, 3, UNICODE, 1);
     assertStringInstrWithOccurrence("aaaa", "aa", -2, 3, UNICODE, 1);
+    assertStringInstrWithOccurrence("bbébébé", "bé", -3, 1, UNICODE, 4);
+    assertStringInstrWithOccurrence("é", "é", -2, 1, UNICODE, 0);
+    assertStringInstrWithOccurrence("achch", "ch", 3, 1, "cs", 4);
   }
 
 }
