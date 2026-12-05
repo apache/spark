@@ -29,7 +29,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
 
   test("ParameterHandler - basic named parameter substitution") {
     val context = NamedParameterContext(Map("param1" -> Literal(42)))
-    val ParameterSubstitution(result, _, _, _) =
+    val ParameterSubstitution(result, _, _) =
       ParameterHandler.substituteParameters("SELECT :param1", context)
     assert(result === "SELECT 42")
   }
@@ -47,7 +47,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
       "SELECT :first:second:third" -> "SELECT 'first' 'second' 'third'")
 
     cases.foreach { case (sql, expected) =>
-      val ParameterSubstitution(result, _, mapper, _) =
+      val ParameterSubstitution(result, _, mapper) =
         ParameterHandler.substituteParameters(sql, context)
       assert(result === expected)
       assert(mapper.mapToOriginal(result.indexOf("'second'")) === sql.indexOf(":second"))
@@ -71,20 +71,20 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
       "json" -> Literal("{\"a\":{\"b\":1}}"),
       "array" -> Literal("[1]"),
       "value" -> Literal("{\"field\":1}")))
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(
       "SELECT :json:a.b, :array:[0], parse_json(:value):field, v:field FROM t", context)
     assert(result ===
       "SELECT '{\"a\":{\"b\":1}}':a.b, '[1]':[0], " +
         "parse_json('{\"field\":1}'):field, v:field FROM t")
 
-    val ParameterSubstitution(variantResult, _, _, _) = new SubstituteParamsParser().substitute(
+    val ParameterSubstitution(variantResult, _, _) = new SubstituteParamsParser().substitute(
       "SELECT :variant:a", Map("variant" -> "PARSE_JSON('{\"a\":1}')"))
     assert(variantResult === "SELECT PARSE_JSON('{\"a\":1}'):a")
   }
 
   test("ParameterHandler - basic positional parameter substitution") {
     val context = PositionalParameterContext(Seq(Literal(42)))
-    val ParameterSubstitution(result, _, _, _) =
+    val ParameterSubstitution(result, _, _) =
       ParameterHandler.substituteParameters("SELECT ?", context)
     assert(result === "SELECT 42")
   }
@@ -93,12 +93,12 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     val context = NamedParameterContext(Map("param1" -> Literal(42)))
 
     // Regular statement
-    val ParameterSubstitution(result1, _, _, _) =
+    val ParameterSubstitution(result1, _, _) =
       ParameterHandler.substituteParameters("SELECT :param1", context)
     assert(result1 === "SELECT 42")
 
     // SQL scripting block
-    val ParameterSubstitution(result2, _, _, _) =
+    val ParameterSubstitution(result2, _, _) =
       ParameterHandler.substituteParameters("BEGIN SELECT :param1; END", context)
     assert(result2.contains("SELECT 42"))
   }
@@ -106,25 +106,25 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
   test("ParameterHandler - mixed parameter detection during substitution") {
 
     // Test that named parameters work
-    val ParameterSubstitution(result1, _, _, _) =
+    val ParameterSubstitution(result1, _, _) =
       ParameterHandler.substituteParameters("SELECT :param1",
       NamedParameterContext(Map("param1" -> Literal("value"))))
     assert(result1.contains("'value'"))
 
     // Test that positional parameters work
-    val ParameterSubstitution(result2, _, _, _) = ParameterHandler.substituteParameters("SELECT ?",
+    val ParameterSubstitution(result2, _, _) = ParameterHandler.substituteParameters("SELECT ?",
       PositionalParameterContext(List(Literal(42))))
     assert(result2.contains("42"))
 
     // Test that no parameters works
-    val ParameterSubstitution(result3, _, _, _) = ParameterHandler.substituteParameters("SELECT 1",
+    val ParameterSubstitution(result3, _, _) = ParameterHandler.substituteParameters("SELECT 1",
       NamedParameterContext(Map.empty))
     assert(result3 == "SELECT 1")
   }
 
   test("ParameterHandler - named parameters direct") {
 
-    val ParameterSubstitution(result, _, _, _) =
+    val ParameterSubstitution(result, _, _) =
       ParameterHandler.substituteNamedParameters("SELECT :param1",
       Map("param1" -> Literal(42)))
     assert(result === "SELECT 42")
@@ -132,18 +132,18 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
 
   test("ParameterHandler - positional parameters direct") {
 
-    val ParameterSubstitution(result, _, _, _) =
+    val ParameterSubstitution(result, _, _) =
       ParameterHandler.substitutePositionalParameters("SELECT ?", Seq(Literal(42)))
     assert(result === "SELECT 42")
   }
 
   test("ParameterHandler - empty parameters") {
 
-    val ParameterSubstitution(result1, _, _, _) =
+    val ParameterSubstitution(result1, _, _) =
       ParameterHandler.substituteNamedParameters("SELECT 1", Map.empty)
     assert(result1 === "SELECT 1")
 
-    val ParameterSubstitution(result2, _, _, _) =
+    val ParameterSubstitution(result2, _, _) =
       ParameterHandler.substitutePositionalParameters("SELECT 1", Seq.empty)
     assert(result2 === "SELECT 1")
   }
@@ -162,7 +162,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     ))
 
     val sql = "SELECT :id, :name WHERE id IN (SELECT explode(:ids)) AND meta = :metadata"
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(sql, context)
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(sql, context)
 
     assert(result.contains("42"))
     assert(result.contains("'John'"))
@@ -184,7 +184,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     val emoji = new String(Character.toChars(0x1F4AA)) // supplementary char (2 UTF-16 code units)
     val context = NamedParameterContext(Map("team" -> Literal("abc")))
     val sql = s"SELECT '${emoji}' AS a FROM T WHERE :team IS NULL"
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(sql, context)
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(sql, context)
     assert(result === s"SELECT '${emoji}' AS a FROM T WHERE 'abc' IS NULL")
   }
 
@@ -192,7 +192,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     val emoji = new String(Character.toChars(0x1F4AA))
     val context = PositionalParameterContext(Seq(Literal("abc")))
     val sql = s"SELECT '${emoji}' AS a FROM T WHERE ? IS NULL"
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(sql, context)
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(sql, context)
     assert(result === s"SELECT '${emoji}' AS a FROM T WHERE 'abc' IS NULL")
   }
 
@@ -204,7 +204,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
       "p2" -> Literal(42)
     ))
     val sql = s"SELECT '${flexed}', :p1, '${flexed}', :p2"
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(sql, context)
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(sql, context)
     assert(result === s"SELECT '${flexed}', '${tada}', '${flexed}', 42")
   }
 
@@ -213,14 +213,14 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     val tada = new String(Character.toChars(0x1F389))
     val context = PositionalParameterContext(Seq(Literal(tada), Literal(99)))
     val sql = s"SELECT '${flexed}', ?, '${flexed}${flexed}', ?"
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(sql, context)
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(sql, context)
     assert(result === s"SELECT '${flexed}', '${tada}', '${flexed}${flexed}', 99")
   }
 
   test("whole-text origin stopIndex after substitution is a code-point offset") {
     val emoji = new String(Character.toChars(0x1F600))
     val original = s"SELECT '$emoji' AS a, :p AS b"
-    val ParameterSubstitution(substituted, _, mapper, _) = ParameterHandler.substituteParameters(
+    val ParameterSubstitution(substituted, _, mapper) = ParameterHandler.substituteParameters(
       original, NamedParameterContext(Map("p" -> Literal(1))))
     val origin = Origin(
       sqlText = Some(substituted),
@@ -237,7 +237,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
   test("PositionMapper maps past a supplementary replacement in code points") {
     val emoji = new String(Character.toChars(0x1F600))
     val original = "SELECT :p AS a, DATE 'bad'"
-    val ParameterSubstitution(substituted, _, mapper, _) = ParameterHandler.substituteParameters(
+    val ParameterSubstitution(substituted, _, mapper) = ParameterHandler.substituteParameters(
       original, NamedParameterContext(Map("p" -> Literal(emoji))))
     val dateInSubstituted = substituted.codePointCount(0, substituted.indexOf("DATE"))
     assert(mapper.mapToOriginal(dateInSubstituted) === original.indexOf("DATE"))
@@ -250,7 +250,7 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     val paramRefs = (1 to 100).map(i => s":param$i").mkString(", ")
     val sql = s"SELECT $paramRefs"
 
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(sql, context)
+    val ParameterSubstitution(result, _, _) = ParameterHandler.substituteParameters(sql, context)
 
     assert(result.contains("1, 2, 3"))
     assert(result.contains("98, 99, 100"))
