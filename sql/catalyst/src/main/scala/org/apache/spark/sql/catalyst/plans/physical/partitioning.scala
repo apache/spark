@@ -532,10 +532,13 @@ case object ROUTING_LOST extends UnknownKeysOrigin
  *                           (2) state agreement comes free with the layout, since the members of a
  *                           [[PartitioningCollection]] share it by reference and
  *                           `fromPartitionings` merges one canonical layout, so consumers may read
- *                           any member. `ShuffledJoin`'s `InnerLike` arm clears the marker when
- *                           marked and unmarked inputs meet. That is precision, not the guarantee:
- *                           without it the merge would spread the spurious state onto the accurate
- *                           side.
+ *                           any member. `ShuffledJoin` clears the marker where a join filters the
+ *                           marked side's undeclared rows: its `InnerLike` arm when marked and
+ *                           unmarked inputs meet, and its `LeftSemi` arm on the left, with the
+ *                           unmarked right as the witness. That is precision, not the guarantee:
+ *                           without the `InnerLike` half the merge would spread the spurious
+ *                           state onto the accurate side; the `LeftSemi` half only drops a
+ *                           marker the filtered output cannot back.
  * @param ungroupingOrigin Why the keys repeat on purpose, when a producer built them that way
  *                         rather than leaving them for the grouping node that would settle them.
  *                         A clustering refuses an ungrouped layout whatever this says: on its
