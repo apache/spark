@@ -746,6 +746,7 @@ case class RLike(left: Expression, right: Expression) extends StringRegexExpress
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val patternClass = classOf[Pattern].getName
+    val utils = classOf[ExpressionImplUtils].getName
 
     val foldablePattern = ExprUtils.tryEvalFoldable(right)
     if (foldablePattern.isDefined) {
@@ -753,8 +754,9 @@ case class RLike(left: Expression, right: Expression) extends StringRegexExpress
       if (rVal != null) {
         val regexStr =
           StringEscapeUtils.escapeJava(rVal.asInstanceOf[UTF8String].toString())
-        val pattern = ctx.addMutableState(patternClass, "patternRLike",
-          v => s"""$v = $patternClass.compile("$regexStr", $collationRegexFlags);""".stripMargin)
+        // Compile on the first non-null input, like the interpreted path, so that an invalid
+        // pattern raises the same error and only when a row is evaluated.
+        val pattern = ctx.addMutableState(patternClass, "patternRLike")
 
         // We don't use nullSafeCodeGen here because we don't want to re-evaluate right again.
         val eval = left.genCode(ctx)
@@ -763,6 +765,10 @@ case class RLike(left: Expression, right: Expression) extends StringRegexExpress
           boolean ${ev.isNull} = ${eval.isNull};
           ${CodeGenerator.javaType(dataType)} ${ev.value} = ${CodeGenerator.defaultValue(dataType)};
           if (!${ev.isNull}) {
+            if ($pattern == null) {
+              $pattern = $utils.compileRegexPattern(
+                "$regexStr", $collationRegexFlags, "$prettyName");
+            }
             ${ev.value} = $pattern.matcher(${eval.value}.toString()).find(0);
           }
         """)
@@ -778,7 +784,8 @@ case class RLike(left: Expression, right: Expression) extends StringRegexExpress
       nullSafeCodeGen(ctx, ev, (eval1, eval2) => {
         s"""
           String $rightStr = $eval2.toString();
-          $patternClass $pattern = $patternClass.compile($rightStr, $collationRegexFlags);
+          $patternClass $pattern =
+            $utils.compileRegexPattern($rightStr, $collationRegexFlags, "$prettyName");
           ${ev.value} = $pattern.matcher($eval1.toString()).find(0);
         """
       })
