@@ -101,6 +101,45 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   `spark.sql.streaming.join.skipNullEqualityKeys.enabled` to `false`. (See
   [SPARK-61382](https://issues.apache.org/jira/browse/SPARK-61382) for more details.)
 
+- Since Spark 4.5, a stream-stream join keeps each buffered row until no later row of the other
+  input can match it, also when its range condition adds whole days to a time or casts a time to
+  a number. Earlier versions counted a day as 24 hours, although Spark adds days in the session
+  time zone, where a day can last 23 or 25 hours, and counted a cast such as
+  `CAST(ts AS BIGINT)` as exact, although it drops the fraction of a second. Such a join could
+  remove a row too early, so it lost a match, and an outer join emitted the row with nulls
+  before the match arrived. Now the join keeps these rows longer:
+  - for each addition or subtraction of a day-time interval of 24 hours or more, such as
+    `INTERVAL 1 DAY`, `INTERVAL 24 HOURS` or `INTERVAL 36 HOURS`, or of a calendar interval
+    with days, by the range of UTC offsets of the session time zone: not at all in a zone with
+    a fixed offset, such as UTC, one hour in `America/Los_Angeles`, and at most 36 hours;
+  - one unit of the target type longer for each cast of a value with a fractional part, such as
+    a time, to an integral type, or to a DECIMAL with fewer fractional digits, such as one second
+    for `CAST(ts AS BIGINT)`; a cast from an integral type adds nothing;
+  - between 256 and 512 seconds longer for each cast to FLOAT, and each FLOAT addition or
+    subtraction, in a comparison of two times between 2004 and 2038, about 425 seconds for a
+    time in 2026, since FLOAT rounds such a time to a multiple of 128 seconds.
+
+  The join keeps more state, emits unmatched outer rows later, and its output watermark, which
+  later stateful operators use, can fall further behind, by up to the same amount. A condition
+  that adds the times of both inputs through casts, as in
+  `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, still gets a cutoff that a later row far above
+  the watermark can undercut, so such a join can still lose matches. The checkpoint does not
+  record the session time zone, so a query restarted in another zone uses that zone's margin.
+  Queries restarted from checkpoints written by earlier Spark versions keep their previous
+  behavior.
+
+- Since Spark 4.5, a stream-stream join derives a state cutoff from a range condition through
+  `unix_seconds`, `unix_millis`, `unix_micros`, `unix_timestamp` and `to_unix_timestamp` of a
+  timestamp, as it does through a cast to a number. Earlier versions derived none, so an inner
+  join with such a condition kept its state without bound, and an outer or left semi join that
+  only such a condition bounds failed to start. Now the inner join evicts its state, and its output
+  watermark follows those cutoffs, so a stateful operator after it can emit later; the outer or
+  left semi join starts. A row stays one second or one millisecond longer for each call of the
+  functions other than `unix_micros`, since they round to their unit. A condition that adds the
+  times of both inputs, as in `unix_seconds(lt) + unix_seconds(rt) > c`, still gives no cutoff.
+  Queries restarted from checkpoints written by earlier Spark versions keep their previous
+  behavior.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
