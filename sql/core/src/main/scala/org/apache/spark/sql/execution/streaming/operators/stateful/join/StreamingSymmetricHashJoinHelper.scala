@@ -169,7 +169,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
-      allowMultipleEventTimeColumns: Boolean): (Option[Long], Option[Long]) = {
+      allowMultipleEventTimeColumns: Boolean,
+      inexactTermsAsExact: Boolean): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -196,7 +197,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
-          eventTimeWatermarkForEviction)
+          eventTimeWatermarkForEviction,
+          inexactTermsAsExact)
       } else {
         None
       }
@@ -217,7 +219,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
-      useFirstEventTimeColumn: Boolean): JoinStateWatermarkPredicates = {
+      useFirstEventTimeColumn: Boolean,
+      inexactTermsAsExact: Boolean): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -270,7 +273,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
-          eventTimeWatermarkForEviction)
+          eventTimeWatermarkForEviction,
+          inexactTermsAsExact)
         // A row can pass late-input filtering but already be eligible for eviction in this batch.
         // When the previous join-derived state cutoff is ahead of the late-input watermark, a new
         // row can fall at or below that cutoff. V4 must scan from the beginning to find such rows.
@@ -279,7 +283,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
             attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
             condition,
-            eventTimeWatermarkForLateEvents).filter(_ <= lateWatermark)
+            eventTimeWatermarkForLateEvents,
+            inexactTermsAsExact).filter(_ <= lateWatermark)
         }
         val inputAttributeWithWatermark = oneSideInputAttributes.find(_.metadata.contains(delayKey))
         val expr = watermarkExpression(inputAttributeWithWatermark, stateValueWatermark)
@@ -311,11 +316,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    * value cutoff is on the right event time, solved only from conjuncts that compare it with the
    * left input's late-filtered column, each shifted only by literal intervals without a month
    * part, and with no cast other than one from timestamp to timestamp. A day part counts only in
-   * a time zone with a fixed offset, such as UTC, where Spark adds a day as 24 hours, as the
-   * solver counts it. Any other conjunct can give a cutoff that is too high, so it gives none
-   * here: for example a bound on another right column, an interval with whole days in a time
-   * zone with daylight saving time, or a truncating cast.
-   * TODO(SPARK-61344, SPARK-61381): derive exact cutoffs for those conditions too.
+   * a time zone with a fixed offset, such as UTC, where Spark adds a day as 24 hours. These
+   * cutoffs use the earlier counting, which counts every day as 24 hours and reads a truncating
+   * cast as exact, so an interval with whole days in a time zone with daylight saving time, or a
+   * truncating cast, gives none here. Under either counting, a bound on another right column
+   * gives none either, since the join applies it to the right event time.
+   * TODO(SPARK-61344): derive an exact cutoff from a bound on another right column. Using the
+   * lower cutoffs of new checkpoints for whole days and casts here is separate open work.
    */
   def getLeftSemiExactRightCutoffs(
       leftAttributes: Seq[Attribute],
@@ -373,8 +380,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             isExactShiftOf(c.left, left) && isExactShiftOf(c.right, right)
         case _ => false
       }.flatMap { conjunct =>
+        // These conjuncts shift a column only by literal intervals without months, add whole
+        // days only in a zone with a fixed offset, where a day is 24 hours, and cast only from
+        // TIMESTAMP to TIMESTAMP, so the earlier counting is exact for them.
         StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(right)),
-          AttributeSet(Seq(left)), Some(conjunct), Some(watermark))
+          AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true)
       }.maxOption
       expr <- watermarkExpression(Some(right), Some(cutoff))
     } yield expr
