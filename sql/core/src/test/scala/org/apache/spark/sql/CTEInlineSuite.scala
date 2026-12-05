@@ -17,10 +17,12 @@
 
 package org.apache.spark.sql
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{CurrentNamespace, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, GreaterThan, LessThan, Literal, Or, Rand}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.execution.{CollectLimitExec, GlobalLimitExec, SparkPlan, TakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.adaptive._
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.internal.SQLConf
@@ -88,6 +90,164 @@ abstract class CTEInlineSuiteBase
       assert(
         !df.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]),
         "With-CTE with one reference should be inlined in optimized plan.")
+    }
+  }
+
+  /**
+   * Runs `df` and returns the physical operators of its final plan that keep a number of rows. A
+   * reused shuffle or subquery is a leaf, so the operators below it are counted once.
+   */
+  private def limitOperators(df: DataFrame): Seq[SparkPlan] = {
+    df.collect()
+    collectWithSubqueries(df.queryExecution.executedPlan) {
+      case p @ (_: GlobalLimitExec | _: CollectLimitExec | _: TakeOrderedAndProjectExec) => p
+    }
+  }
+
+  // The expected counts hold whenever both references see the same distinct rows.
+  Seq(
+    ("LIMIT", "select id from range(100) limit 10", 45L),
+    ("OFFSET", "select id from range(100) offset 10", 4005L),
+    ("LIMIT below an aggregate",
+      "select max(id) as id from (select id from range(100) limit 10)", 0L),
+    ("LIMIT in a scalar subquery", "select (select id from range(100) limit 1) as id", 0L),
+    ("LIMIT in an IN subquery",
+      "select id from range(100) where id in (select id from range(100) limit 5)", 10L),
+    ("LIMIT after SORT BY", "select id from range(100) sort by id limit 10", 45L),
+    ("LIMIT after ORDER BY with ties", "select id from range(100) order by id % 5 limit 10", 45L)
+  ).foreach { case (label, definition, count) =>
+    test(s"SPARK-49030: CTE with $label referenced more than once is evaluated once") {
+      val df = sql(
+        s"""with v as ($definition)
+           |select count(*) from v a join v b on a.id > b.id
+           |""".stripMargin)
+      checkAnswer(df, Row(count))
+      assert(df.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]),
+        s"CTE with $label and multiple references should not be inlined.")
+      assert(limitOperators(df).size == 1,
+        s"CTE with $label and multiple references should be evaluated once.")
+    }
+  }
+
+  test("SPARK-49030: CTE with a limit under a coalesce is evaluated once") {
+    val df = sql(
+      """with v as (
+        |  select /*+ coalesce(1) */ id from (select id from range(0, 100, 1, 4) limit 10)
+        |)
+        |select count(*) from v a join v b on a.id > b.id
+        |""".stripMargin)
+    checkAnswer(df, Row(45L))
+    assert(df.queryExecution.optimizedPlan.exists {
+      case r: RepartitionByExpression => r.optNumPartitions.contains(1)
+      case _ => false
+    }, "The shared shuffle should keep the partition count of the coalesce.")
+    assert(limitOperators(df).size == 1)
+  }
+
+  test("SPARK-49030: a limit that only caps an EXISTS subquery does not prevent inlining") {
+    val capped = sql(
+      """with v as (
+        |  select id from range(10) where exists (select 1 from range(100) limit 1)
+        |)
+        |select count(*) from v a join v b on a.id = b.id
+        |""".stripMargin)
+    checkAnswer(capped, Row(10L))
+    assert(!capped.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+
+    val selected = sql(
+      """with v as (
+        |  select id from range(10)
+        |  where exists (select 1 from (select id from range(100) limit 5) s where s.id > 2)
+        |)
+        |select count(*) from v a join v b on a.id = b.id
+        |""".stripMargin)
+    checkAnswer(selected, Row(10L))
+    assert(selected.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+  }
+
+  test("SPARK-49030: CTE with a limit is inlined for a single reference or NOT MATERIALIZED") {
+    val single = sql("with v as (select id from range(100) limit 10) select * from v")
+    assert(!single.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+
+    val notMaterialized = sql(
+      """with v as not materialized (select id from range(100) limit 10)
+        |select a.id from v a join v b on a.id = b.id
+        |""".stripMargin)
+    assert(!notMaterialized.queryExecution.optimizedPlan.exists(
+      _.isInstanceOf[RepartitionOperation]))
+  }
+
+  test("SPARK-49030: LIMIT ALL preserves both references to a recursive CTE with an anchor limit") {
+    withSQLConf(SQLConf.CTE_RECURSION_ROW_LIMIT.key -> "2") {
+      val df = sql(
+        """with recursive v(n) as (
+          |  (select cast(id as int) from range(1, 10, 1, 1) limit 1)
+          |  union all
+          |  select n + 1 from v where n < 5
+          |)
+          |(select n from v limit all) union all (select n from v limit all)
+          |""".stripMargin)
+      checkAnswer(df, (1 to 5).flatMap(n => Seq(Row(n), Row(n))))
+    }
+  }
+
+  test("SPARK-49030: CTE with a limit is inlined on a correlated path") {
+    val df = sql(
+      """select o.id, (
+        |  with v as (select id from range(10) order by id limit 3)
+        |  select count(*) from v a join v b on a.id = b.id where a.id = o.id
+        |) from range(4) o
+        |""".stripMargin)
+    checkAnswer(df, Seq(Row(0L, 1L), Row(1L, 1L), Row(2L, 1L), Row(3L, 0L)))
+  }
+
+  test("SPARK-49030: CTE with a limit stays shared below a correlated filter") {
+    val df = sql(
+      """select o.id, (
+        |  select count(*) from (
+        |    with v as (select id from range(10) order by id limit 3)
+        |    select a.id from v a join v b on a.id = b.id
+        |  ) q where q.id = o.id
+        |) from range(4) o
+        |""".stripMargin)
+    checkAnswer(df, Seq(Row(0L, 1L), Row(1L, 1L), Row(2L, 1L), Row(3L, 0L)))
+    assert(df.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+  }
+
+  test("SPARK-49030: CTE with a recursive loop and an unrelated limit is evaluated once") {
+    val df = sql(
+      """with recursive r(n) as (
+        |  select 1 union all select n + 1 from r where n < 3
+        |), v as (
+        |  select n, id from r cross join (select id from range(100) limit 10)
+        |)
+        |select count(*) from v a join v b on a.n = b.n and a.id = b.id
+        |""".stripMargin)
+    checkAnswer(df, Row(30L))
+    assert(df.queryExecution.optimizedPlan.exists(_.isInstanceOf[RepartitionOperation]))
+    assert(limitOperators(df).size == 1)
+  }
+
+  test("SPARK-49030: NOT MATERIALIZED lets per-reference limits reach a recursive loop") {
+    withSQLConf(SQLConf.CTE_RECURSION_ROW_LIMIT.key -> "2") {
+      def query(materialization: String): DataFrame = sql(
+        s"""with recursive r(n) as (
+           |  select 1 union all select n + 1 from r where n < 5
+           |), v as $materialization (
+           |  select n, id from r cross join (select id from range(10, 20, 1, 1) limit 1)
+           |)
+           |(select n, id from v limit 1) union all (select n, id from v limit 1)
+           |""".stripMargin)
+      // The shared CTE runs its loop once, without the limits of its references.
+      val e = intercept[SparkException](query("").collect())
+      // AQE reports the failures of all the stages that read the CTE, the first one as the cause.
+      val error =
+        if (e.getCondition == "STAGE_MATERIALIZATION_MULTIPLE_FAILURES") e.getCause else e
+      checkError(
+        exception = error.asInstanceOf[SparkException],
+        condition = "RECURSION_ROW_LIMIT_EXCEEDED",
+        parameters = Map("rowLimit" -> "2"))
+      checkAnswer(query("not materialized"), Seq(Row(1, 10L), Row(1, 10L)))
     }
   }
 
