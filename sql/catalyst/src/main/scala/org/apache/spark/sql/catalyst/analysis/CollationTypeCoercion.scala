@@ -87,7 +87,7 @@ object CollationTypeCoercion extends SQLConfHelper {
           getMap
       }
 
-    // As for `GetMapValue` above, only a string literal key takes the collation of the map key.
+    // Like `GetMapValue` above, only a string literal key takes the collation of the map key.
     case elementAt: ElementAt =>
       castKeyLiteralToMapKeyType(elementAt.left, elementAt.right)
         .map(newKey => elementAt.copy(right = newKey))
@@ -131,8 +131,8 @@ object CollationTypeCoercion extends SQLConfHelper {
       map: Expression,
       key: Expression): Option[Expression] = {
     (map.dataType, key) match {
-      case (MapType(keyType: StringType, _, _), Literal(_, _: StringType))
-          if keyType != key.dataType =>
+      case (MapType(keyType: StringType, _, _), Literal(_, literalType: StringType))
+          if keyType.collationId != literalType.collationId =>
         Some(Cast(key, keyType, timeZoneId = Some(conf.sessionLocalTimeZone)))
       case _ =>
         None

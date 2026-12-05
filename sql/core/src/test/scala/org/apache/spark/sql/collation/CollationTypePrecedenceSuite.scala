@@ -997,7 +997,7 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
         sql("SELECT map_contains_key(m, 'K'), element_at(m, 'K'), try_element_at(m, 'K') " +
           "FROM lcase_tbl"),
         Row(true, "v", "v"))
-      // As for `m['K' COLLATE UNICODE]`, a key of an explicit other collation does not match.
+      // Like `m['K' COLLATE UNICODE]`, a key of another explicit collation still fails.
       assertThrowsError(
         sql("SELECT element_at(m, 'K' COLLATE UNICODE) FROM lcase_tbl"),
         "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES")
