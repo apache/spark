@@ -951,6 +951,8 @@ object LimitPushDown extends Rule[LogicalPlan] {
     case p: OrderPreservingUnaryNode => outputsGlobalSortOrder(p.child)
     // A Python UDF evaluation returns each row in the order it read it.
     case p: BaseEvalPython => outputsGlobalSortOrder(p.child)
+    // So does the evaluation of columnar UDFs.
+    case p: EvalColumnarUDFs => outputsGlobalSortOrder(p.child)
     case _ => false
   }
 
@@ -1067,6 +1069,10 @@ object LimitPushDown extends Rule[LogicalPlan] {
       LocalLimit(le, udf.copy(child = maybePushLocalLimit(le, udf.child)))
     case LocalLimit(le, p @ Project(_, udf: ExecuteExternalUDF)) =>
       LocalLimit(le, p.copy(child = udf.copy(child = maybePushLocalLimit(le, udf.child))))
+    // A limit is not pushed through `EvalColumnarUDFs`. A local limit is a row-based operator,
+    // so below a columnar child it would add transitions to rows and back for every batch that
+    // it lets through, while the limit above already stops the node after at most one batch
+    // more than needed.
   }
 }
 
@@ -1686,6 +1692,13 @@ object ColumnPruning extends Rule[LogicalPlan] {
       val newEval = e.withRequiredChildOutput(e.requiredChildOutput.filter(p.references.contains))
       p.copy(child = newEval.withNewChildren(Seq(prunedChild(e.child, newEval.references))))
 
+    // Pass through only the columns of the child of a columnar UDF evaluation that the parent
+    // uses. A Project between the evaluation and its child is a row-based operator between two
+    // columnar ones, so the child is pruned with one only when it is not such an evaluation.
+    case p @ Project(_, e: EvalColumnarUDFs) =>
+      val newEval = pruneEvalColumnarUDFs(e, p.references)
+      if (newEval.fastEquals(e)) p else p.copy(child = newEval)
+
     // Eliminate unneeded attributes from right side of a Left Existence Join.
     case j @ Join(_, right, LeftExistence(_), _, _) =>
       j.copy(right = prunedChild(right, requiredInputReferences(j, retainJoinEventTime)))
@@ -1790,6 +1803,27 @@ object ColumnPruning extends Rule[LogicalPlan] {
       references
     } else {
       references ++ AttributeSet(addedEventTimeAttributes)
+    }
+  }
+
+  /**
+   * Narrows the columns that a columnar UDF evaluation passes on to `required`, and prunes its
+   * child to those and the arguments of the calls. The evaluation of the arguments that are
+   * calls is narrowed in the same way, without a projection between the two.
+   */
+  private def pruneEvalColumnarUDFs(
+      e: EvalColumnarUDFs,
+      required: AttributeSet): EvalColumnarUDFs = {
+    val passedOn = e.requiredChildOutput.filter(required.contains)
+    val childRequired = AttributeSet(passedOn) ++ AttributeSet(e.udfs.flatMap(_.references))
+    val newChild = e.child match {
+      case below: EvalColumnarUDFs => pruneEvalColumnarUDFs(below, childRequired)
+      case other => prunedChild(other, childRequired)
+    }
+    if (passedOn.length == e.requiredChildOutput.length && newChild.fastEquals(e.child)) {
+      e
+    } else {
+      e.copy(requiredChildOutput = passedOn, child = newChild)
     }
   }
 
@@ -3125,6 +3159,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     case _: ExecuteExternalUDF => true
     case _: BatchEvalPython => true
     case _: ArrowEvalPython => true
+    case _: EvalColumnarUDFs => true
     case _: Expand => true
     case _: BinBy => true
     case _ => false

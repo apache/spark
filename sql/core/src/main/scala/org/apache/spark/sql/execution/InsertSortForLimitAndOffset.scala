@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.plans.logical.{Project, Sort}
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.columnar.udf.EvalColumnarUDFsExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.python.EvalPythonExec
 import org.apache.spark.sql.internal.SQLConf
@@ -78,6 +79,24 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
           p.isInstanceOf[FilterExec] =>
       extractOrderingAndPropagateOrderingColumns(p.child) match {
         case Some((ordering, newChild)) => Some((ordering, p.withNewChildren(Seq(newChild))))
+        case _ => None
+      }
+    case p: EvalColumnarUDFsExec =>
+      extractOrderingAndPropagateOrderingColumns(p.child) match {
+        case Some((ordering, newChild)) =>
+          // As the evaluation of Python UDFs below, it passes on only the columns of its child
+          // that its parent uses, so the ordering columns that it does not are added.
+          val newEval = p.withNewChildren(Seq(newChild)).asInstanceOf[EvalColumnarUDFsExec]
+          val missingCols = ordering.flatMap(_.references).distinct
+            .filterNot(newEval.outputSet.contains)
+          if (missingCols.isEmpty) {
+            Some((ordering, newEval))
+          } else {
+            val newEvalWithCols =
+              newEval.copy(requiredChildOutput = newEval.requiredChildOutput ++ missingCols)
+            newEvalWithCols.copyTagsFrom(p)
+            Some((ordering, newEvalWithCols))
+          }
         case _ => None
       }
     case p: EvalPythonExec =>
