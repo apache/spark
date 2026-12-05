@@ -28,7 +28,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.tags.ExtendedSQLTest
-import org.apache.spark.util.sketch.BloomFilter
+import org.apache.spark.util.sketch.{BloomFilter, BloomFilterFolding}
 
 /**
  * Query tests for the Bloom filter aggregate and filter function.
@@ -356,6 +356,24 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
     withSQLConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
       check(BloomFilter.Version.V2)
     }
+  }
+
+  test("SPARK-62688: a bloom filter aggregate for folding gets the bits its items need, within " +
+      "what serialize takes") {
+    val id = AttributeReference("id", LongType)()
+    def aggregateOf(numItems: Long, maxNumBits: Long): BloomFilterAggregate =
+      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> maxNumBits.toString) {
+        BloomFilterAggregate.forFolding(id, numItems, 0.01)
+      }
+    // 9585 bits for 1000 items, rounded up to 256 words.
+    val aggregate = aggregateOf(1000, 1L << 26)
+    assert(aggregate.numBitsExpression == Literal(16384L))
+    assert(aggregate.estimatedNumItemsExpression ==
+      Literal(BloomFilterFolding.numItemsAtFpp(16384, 0.01)))
+    // The max number of items would raise the number of hash functions of a large filter.
+    assert(!aggregate.capped)
+    // 2^33 bits at most, the largest power of 2 that `serialize` takes.
+    assert(aggregateOf(Long.MaxValue, Long.MaxValue).numBitsExpression == Literal(1L << 33))
   }
 
   test("Test that bloom_filter_agg produces a NULL with empty input") {

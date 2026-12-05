@@ -29,7 +29,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{RUNTIME_BLOOM_FILTER_MAX_NUM_BITS, RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.util.sketch.BloomFilter
+import org.apache.spark.util.sketch.{BloomFilter, BloomFilterFolding}
 
 /**
  * An internal aggregate function that creates a Bloom filter from input values.
@@ -256,6 +256,21 @@ object BloomFilterAggregate {
       .fold(new BloomFilterAggregate(child, numItems)) { bits =>
         new BloomFilterAggregate(child, Literal(numItems), Literal(bits))
       }
+
+  /**
+   * A bloom filter aggregate of `child` for at most `numItems` items, whose result is to fold to
+   * `fpp`, see `BloomFilterFolding.foldToFpp`. It gets the bits those items need for `fpp`, as
+   * `BloomFilterFolding.foldableNumBits` rounds them within the max number of bits. It gets about
+   * the number of hash functions that `fpp` needs, which a fold keeps.
+   */
+  def forFolding(child: Expression, numItems: Long, fpp: Double): BloomFilterAggregate = {
+    // 2^33 bits at most, the largest power of 2 that `serialize` takes.
+    val maxNumBits = Math.min(SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS), 1L << 33)
+    val numBits = BloomFilterFolding.foldableNumBits(
+      BloomFilter.optimalNumOfBits(numItems, fpp), maxNumBits)
+    new BloomFilterAggregate(child, Literal(BloomFilterFolding.numItemsAtFpp(numBits, fpp)),
+      Literal(numBits), 0, 0, capped = false)
+  }
 }
 
 private trait BloomFilterUpdater {

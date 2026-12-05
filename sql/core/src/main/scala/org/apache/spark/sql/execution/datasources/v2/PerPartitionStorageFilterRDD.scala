@@ -31,6 +31,7 @@ import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.connector.{StorageFilterImpl, StorageFilterRequestImpl}
 import org.apache.spark.sql.types.BinaryType
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.sketch.BloomFilterFolding
 
 /** A split of a [[PerPartitionStorageFilterRDD]], with the partitions of its bloom filters. */
 private class PerPartitionStorageFilterPartition(
@@ -47,6 +48,8 @@ private class PerPartitionStorageFilterPartition(
  *
  * @param bloomPartitions for each split, the partitions of `blooms` that report its key
  * @param bloomOrdinal the position of the bloom filter column in the rows of `blooms`
+ * @param foldToFpp the expected false positive probability the bloom filter of a key folds to,
+ *                  once those of its partitions of `blooms` are ORed into it
  */
 private class PerPartitionStorageFilterRDD(
     sc: SparkContext,
@@ -61,7 +64,8 @@ private class PerPartitionStorageFilterRDD(
     condition: Expression,
     bloomFilter: Attribute,
     scanOutput: Seq[Attribute],
-    numSkippedSplits: SQLMetric)
+    numSkippedSplits: SQLMetric,
+    foldToFpp: Option[Double])
   extends DataSourceRDD(sc, inputPartitions, partitionReaderFactory, columnarReads, customMetrics,
     None, checkedOutputWidth) {
 
@@ -112,6 +116,9 @@ private class PerPartitionStorageFilterRDD(
     val bloomKey = partition.bloomPartitions.map(_.index).toImmutableArraySeq
     if (!requests.contains(bloomKey)) requests.clear()
     requests.getOrElseUpdate(bloomKey, {
+      // A key has one partition of `blooms`, since the aggregate's distribution groups its keys.
+      // That partition has more than one bloom filter of the key only when a row's partition
+      // transform differs from the key the partition reports.
       val bytes = partition.bloomPartitions.toSeq.flatMap { p =>
         firstParent[InternalRow].iterator(p, context)
           .filterNot(_.isNullAt(bloomOrdinal))
@@ -128,15 +135,17 @@ private class PerPartitionStorageFilterRDD(
     })
   }
 
-  // The bloom filters in `bytes` ORed into one. They have the same size, since the aggregate
-  // builds each with the same expected items and bits.
+  // The bloom filters in `bytes` ORed into one, then folded to `foldToFpp`. They have the same
+  // size, since the aggregate builds each with the same expected items and bits and folds none.
   private def merged(bytes: Seq[Array[Byte]]): Option[Array[Byte]] = bytes match {
     case Seq() => None
-    case Seq(only) => Some(only)
+    case Seq(only) if foldToFpp.isEmpty => Some(only)
     case first +: rest =>
       val bloom = BloomFilterAggregate.deserialize(first)
       rest.foreach(b => bloom.mergeInPlace(BloomFilterAggregate.deserialize(b)))
-      Some(BloomFilterAggregate.serialize(bloom))
+      val folded = foldToFpp.fold(bloom)(BloomFilterFolding.foldToFpp(bloom, _))
+      // A lone bloom filter that does not fold is `first` already.
+      Some(if (rest.isEmpty && (folded eq bloom)) first else BloomFilterAggregate.serialize(folded))
   }
 }
 

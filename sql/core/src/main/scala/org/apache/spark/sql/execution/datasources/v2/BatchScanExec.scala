@@ -210,7 +210,8 @@ case class BatchScanExec(
             checkedOutputWidth, aggregate.execute(), bloomPartitions,
             aggregate.output.indexWhere(_.exprId == filter.bloomFilter.exprId),
             (storageFilterCondition.toSeq :+ filter.check).reduce(And),
-            filter.bloomFilter, scanOutput, longMetric("numSkippedSplits")))
+            filter.bloomFilter, scanOutput, longMetric("numSkippedSplits"),
+            filter.sizing.foldToFpp))
         case _ if filteredPartitions.isEmpty => None
         case _ =>
           logWarning("Reading a scan without its per-partition bloom filters, since the " +

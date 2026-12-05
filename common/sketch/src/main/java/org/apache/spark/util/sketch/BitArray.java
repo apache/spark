@@ -97,6 +97,29 @@ final class BitArray {
     this.bitCount = bitCount;
   }
 
+  /**
+   * This array folded into half its size by ORing each pair of adjacent bits, where bit `i` goes
+   * to bit `i / 2`. It needs an even number of words.
+   */
+  BitArray foldPairs() {
+    assert data.length % 2 == 0 : "The number of words must be even";
+    long[] folded = new long[data.length / 2];
+    for (int i = 0; i < folded.length; i++) {
+      folded[i] = orOfPairs(data[2 * i]) | (orOfPairs(data[2 * i + 1]) << 32);
+    }
+    return new BitArray(folded);
+  }
+
+  // The OR of each pair of adjacent bits of `word`, in its low 32 bits.
+  private static long orOfPairs(long word) {
+    long x = (word | (word >>> 1)) & 0x5555555555555555L;
+    x = (x | (x >>> 1)) & 0x3333333333333333L;
+    x = (x | (x >>> 2)) & 0x0f0f0f0f0f0f0f0fL;
+    x = (x | (x >>> 4)) & 0x00ff00ff00ff00ffL;
+    x = (x | (x >>> 8)) & 0x0000ffff0000ffffL;
+    return (x | (x >>> 16)) & 0x00000000ffffffffL;
+  }
+
   void writeTo(DataOutputStream out) throws IOException {
     out.writeInt(data.length);
     for (long datum : data) {
