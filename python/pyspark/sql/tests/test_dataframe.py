@@ -1364,6 +1364,21 @@ class DataFrameTestsMixin:
         self.assertEqual(df.schema, schema)
         self.assertEqual(df.collect(), data)
 
+    def test_set_operations_all_with_different_array_element_nullability(self):
+        from decimal import Decimal
+
+        left = (
+            self.spark.createDataFrame([(Decimal(1),)], "v decimal(5,0)")
+            .groupBy("v")
+            .agg(functions.collect_list("v").alias("a"))
+            .select("a")
+        )
+        right = self.spark.createDataFrame([([Decimal(1), None],)], "a array<decimal(5,0)>")
+        self.assertFalse(left.schema["a"].dataType.containsNull)
+        self.assertTrue(right.schema["a"].dataType.containsNull)
+        self.assertEqual(left.exceptAll(right).collect(), [Row(a=[Decimal(1)])])
+        self.assertEqual(left.intersectAll(right).collect(), [])
+
     def test_union_classmethod_usage(self):
         df = self.spark.range(1)
         self.assertEqual(DataFrame.union(df, df).collect(), [Row(id=0), Row(id=0)])

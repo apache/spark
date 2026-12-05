@@ -3999,15 +3999,17 @@ object RewriteExceptAll extends Rule[LogicalPlan] {
       val unionPlan = Union(modifiedLeftPlan, modifiedRightPlan)
       val aggSumCol =
         Alias(Sum(unionPlan.output.head.toAttribute).toAggregateExpression(), "sum")()
-      val aggOutputColumns = left.output ++ Seq(aggSumCol)
-      val aggregatePlan = Aggregate(left.output, aggOutputColumns, unionPlan)
+      // Group the rows of both inputs with the Union's merged nullability.
+      val valueColumns = unionPlan.output.tail
+      val aggOutputColumns = valueColumns :+ aggSumCol
+      val aggregatePlan = Aggregate(valueColumns, aggOutputColumns, unionPlan)
       val filteredAggPlan = Filter(GreaterThan(aggSumCol.toAttribute, Literal(0L)), aggregatePlan)
       val genRowPlan = Generate(
-        ReplicateRows(Seq(aggSumCol.toAttribute) ++ left.output),
+        ReplicateRows(Seq(aggSumCol.toAttribute) ++ valueColumns),
         unrequiredChildIndex = Nil,
         outer = false,
         qualifier = None,
-        left.output,
+        valueColumns,
         filteredAggPlan
       )
       Project(left.output, genRowPlan)
@@ -4074,19 +4076,20 @@ object RewriteIntersectAll extends Rule[LogicalPlan] {
         vCol1AggrExpr.toAttribute
       ), "min_count")()
 
-      val aggregatePlan = Aggregate(left.output,
-        Seq(vCol1AggrExpr, vCol2AggrExpr) ++ left.output, unionPlan)
+      val valueColumns = unionPlan.output.drop(2)
+      val aggregatePlan = Aggregate(valueColumns,
+        Seq(vCol1AggrExpr, vCol2AggrExpr) ++ valueColumns, unionPlan)
       val filterPlan = Filter(And(GreaterThanOrEqual(vCol1AggrExpr.toAttribute, Literal(1L)),
         GreaterThanOrEqual(vCol2AggrExpr.toAttribute, Literal(1L))), aggregatePlan)
-      val projectMinPlan = Project(left.output ++ Seq(ifExpression), filterPlan)
+      val projectMinPlan = Project(valueColumns :+ ifExpression, filterPlan)
 
       // Apply the replicator to replicate rows based on min_count
       val genRowPlan = Generate(
-        ReplicateRows(Seq(ifExpression.toAttribute) ++ left.output),
+        ReplicateRows(Seq(ifExpression.toAttribute) ++ valueColumns),
         unrequiredChildIndex = Nil,
         outer = false,
         qualifier = None,
-        left.output,
+        valueColumns,
         projectMinPlan
       )
       Project(left.output, genRowPlan)
