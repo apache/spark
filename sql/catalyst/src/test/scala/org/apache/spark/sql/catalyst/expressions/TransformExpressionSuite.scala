@@ -220,6 +220,12 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       override def deserialize(datum: Any): Integer = datum.asInstanceOf[Integer]
       override def userClass: Class[Integer] = classOf[Integer]
     }
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
     def function(declared: DataType)(read: InternalRow => Int): ScalarFunction[Int] =
       new ScalarFunction[Int] {
         override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
@@ -261,6 +267,22 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       ("a decimal with less precision, stored as a long against bytes",
         DecimalType(18, 2), DecimalType(20, 2), Decimal(BigDecimal("123.45"), 18, 2),
         unscaled(_.getDecimal(1, 20, 2)), true),
+      // Two instances of one user-defined type are equal whatever their `sqlType`, so they are
+      // compared by their stored types, at the top level and nested.
+      ("a user-defined type over a decimal with more precision than it declares",
+        new DecimalUDT(DecimalType(12, 2)), new DecimalUDT(DecimalType(10, 2)),
+        Decimal(BigDecimal("123.45"), 12, 2), structField, false),
+      ("a user-defined type over a decimal with less precision than it declares",
+        new DecimalUDT(DecimalType(10, 2)), new DecimalUDT(DecimalType(12, 2)),
+        Decimal(BigDecimal("123.45"), 10, 2), unscaled(_.getDecimal(1, 12, 2)), true),
+      ("a nested user-defined type over a decimal with more precision than it declares",
+        struct("d", new DecimalUDT(DecimalType(12, 2))),
+        struct("d", new DecimalUDT(DecimalType(10, 2))),
+        InternalRow(Decimal(BigDecimal("0.05"), 12, 2)), structField, false),
+      ("a nested user-defined type over a decimal with less precision than it declares",
+        struct("d", new DecimalUDT(DecimalType(10, 2))),
+        struct("d", new DecimalUDT(DecimalType(12, 2))), InternalRow(fiveCents),
+        unscaled(_.getStruct(1, 1).getDecimal(0, 12, 2)), true),
       // Nested in an unsafe row, a decimal of up to 18 digits is a `long`, and a wider one bytes,
       // and it is read at the declared precision. So it is taken only with no more precision than
       // declared, and on the same side of 18 digits.
@@ -409,10 +431,11 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-61812: a cogroup's key takes a decimal of more precision as it is") {
-    // A transform rebuilt over a cogroup's key of another type than the layout's column
+    // A transform rebuilt over a key of another stored type than the layout's column
     // (`storedKey`) takes a decimal of the declared scale whatever its precision: the keyed side's
     // column holds no value of more digits than declared, so a key that has more pairs with
-    // nothing wherever it lands, and one that fits is placed by the digits the keyed side's are.
+    // nothing wherever it lands, or, for a marked template, was placed by its digits too, and one
+    // that fits is placed by the digits the keyed side's are.
     // A user-defined type goes by its `sqlType`. Not one of another scale, nor a nested one of more
     // precision.
     class DecimalUDT(underlying: DataType) extends UserDefinedType[Decimal] {
@@ -441,6 +464,10 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         new DecimalUDT(DecimalType(10, 2)), true),
       ("a user-defined type over one over a decimal with more precision",
         new DecimalUDT(new DecimalUDT(DecimalType(12, 2))), DecimalType(10, 2), true),
+      // Two instances of one user-defined type are equal whatever their `sqlType`, so they are
+      // compared by it.
+      ("a user-defined type over a decimal with more precision than it declares",
+        new DecimalUDT(DecimalType(12, 2)), new DecimalUDT(DecimalType(10, 2)), true),
       ("a decimal of another scale", DecimalType(12, 3), DecimalType(10, 2), false),
       ("a nested decimal with more precision", struct(DecimalType(12, 2)),
         struct(DecimalType(10, 2)), false)
@@ -540,8 +567,16 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       override def deserialize(datum: Any): Integer = datum.asInstanceOf[Integer]
       override def userClass: Class[Integer] = classOf[Integer]
     }
+    // Two instances of one user-defined type compare as equal types, as in a join's condition.
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
     Seq[(DataType, DataType, Boolean)](
       (IntegerType, IntegerType, true),
+      (new DecimalUDT(DecimalType(10, 2)), new DecimalUDT(DecimalType(20, 2)), true),
       (DateType, IntegerType, true),
       (TimestampNTZType, TimestampType, true),
       (ArrayType(TimestampNTZType), ArrayType(TimestampType), true),

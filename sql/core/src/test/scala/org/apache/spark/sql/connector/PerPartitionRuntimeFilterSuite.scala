@@ -1716,19 +1716,32 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
   }
 
   test("SPARK-61812: no per-partition bloom filter for a function declaring a narrower decimal") {
-    // Both sides of the semi join evaluate the transform, which Spark does not do for a function
-    // declaring a narrower decimal than the column. One declaring the column's own gets the filter.
-    Seq(DecimalType(12, 2) -> 1, DecimalType(10, 2) -> 0).foreach { case (declared, semiJoins) =>
+    // Each partition's bloom filter is built by evaluating the transform on the creation side's
+    // keys, which Spark does not do for a function declaring a narrower decimal than the column.
+    // One declaring the column's own gets the filter, in the application side's scan.
+    // The ids are `expectedRows`' over 100, so their unscaled digits, which the test catalog and
+    // the function bucket, spread across the buckets as the `BIGINT` ids of `createTables` do.
+    def id(i: Int): String = f"0.$i%02d"
+    val idColumn = Column.create("id", DecimalType(12, 2))
+    val expected = expectedRows.map(r => Row(new java.math.BigDecimal(id(r.getInt(0))), r.get(1)))
+    Seq(DecimalType(12, 2) -> 1, DecimalType(10, 2) -> 0).foreach { case (declared, filtered) =>
       catalog.clearFunctions()
       catalog.createFunction(Identifier.of(Array.empty, "bucket"),
         UnboundDecimalBucketFunction(declared))
-      createTables(idType = DecimalType(12, 2))
+      createTableWith("fact", Array(idColumn, Column.create("v", IntegerType)),
+        Array(bucket(4, "id")))
+      sql("INSERT INTO testcat.ns.fact VALUES " +
+        (0 until 16).map(i => s"(${id(i)}, ${i * 10})").mkString(", "))
+      createTableWith("dim", Array(idColumn, Column.create("flag", IntegerType)),
+        Array(bucket(4, "id")))
+      sql("INSERT INTO testcat.ns.dim VALUES " +
+        Seq(1 -> 1, 2 -> 0, 3 -> 1, 5 -> 1, 6 -> 0, 9 -> 1).map { case (i, flag) =>
+          s"(${id(i)}, $flag)" }.mkString(", "))
       withoutGlobalBloomFilter("dim") {
         val df = join()
-        assert(perPartitionFilters(df).size == semiJoins, s"$declared: " +
-          df.queryExecution.optimizedPlan)
-        checkAnswer(df, expectedRows.map(r =>
-          Row(new java.math.BigDecimal(s"${r.getInt(0)}.00"), r.getInt(1))))
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        assert(storageFilterScans(plan).size == filtered, s"$declared: $plan")
       }
       catalog.clearTables()
     }

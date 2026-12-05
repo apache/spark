@@ -3255,6 +3255,7 @@ class KeyGroupedPartitioningSuite
       oneSideShuffles: Int): Unit = {
     withSQLConf(
         SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
         SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
       withClue(s"identity reduce, $clue: ") {
         val df = sql(
@@ -3263,7 +3264,8 @@ class KeyGroupedPartitioningSuite
         assert(collectAllShuffles(df.queryExecution.executedPlan).size == reduceShuffles)
       }
     }
-    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
       withClue(s"one-side shuffle, $clue: ") {
         val df = sql(
           s"SELECT k.$key FROM testcat.ns.$keyed k JOIN testcat.ns.plain p ON k.$key = p.$plainKey")
