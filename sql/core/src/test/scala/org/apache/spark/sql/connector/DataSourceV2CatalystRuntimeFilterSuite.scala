@@ -19,7 +19,7 @@ package org.apache.spark.sql.connector
 
 import test.org.apache.spark.sql.connector.{JavaDeprecatedFilterScan, JavaLinkageFilterScan}
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException}
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, DynamicPruning, DynamicPruningExpression, EqualTo, Expression, GetStructField, GreaterThan, Literal, RLike}
@@ -115,6 +115,49 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
       val part = AttributeReference("part", IntegerType, nullable = false)()
       assertPushedCatalystPredicatesEqual(df, EqualTo(part, Literal(3)))
       assertScalarSubqueryEvaluatedAfterScan(df, expected = false)
+    }
+  }
+
+  test("scalar partition pruning preserves filter evaluation order with an unused CHAR column") {
+    val tbl = s"$catalogName.orders"
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withTable(tbl) {
+        sql(s"CREATE TABLE $tbl (units INT, code CHAR(4), part INT) USING $v2Source " +
+          "PARTITIONED BY (part) TBLPROPERTIES('fully-pushed-filter-attributes' = 'part')")
+        sql(s"INSERT INTO $tbl VALUES (0, 'old', 0), (2, 'new', 1)")
+        val latest = s"part = (SELECT max(part) FROM $tbl)"
+        val missing = s"part = (SELECT max(part) FROM $tbl WHERE units < 0)"
+        val unitPrice = "CASE WHEN units < 0 THEN 0 ELSE 100 DIV units END > 0"
+        def ordersWhere(condition: String): DataFrame =
+          sql(s"SELECT units FROM $tbl WHERE $condition")
+
+        // The latest partition has no zero divisor. Pruning to it would hide the earlier error.
+        // A NULL comparison first does not short-circuit AND either.
+        Seq(s"$unitPrice AND $latest", s"$missing AND $unitPrice").foreach { condition =>
+          val df = ordersWhere(condition)
+          assertScalarSubqueryRuntimeFilters(df, expectedCount = 0)
+          assertScalarSubqueryEvaluatedAfterScan(df, expected = true)
+          val e = intercept[SparkArithmeticException](df.collect())
+          assert(e.getCondition === "DIVIDE_BY_ZERO")
+        }
+        val stateful = ordersWhere(s"rand(42) > 0.5 AND $latest")
+        assertScalarSubqueryRuntimeFilters(stateful, expectedCount = 0)
+
+        // With only total row expressions the same scan can still enforce the scalar filter.
+        val safe = ordersWhere(s"units > 0 AND $latest")
+        checkAnswer(safe, Row(2))
+        assert(collectBatchScan(safe).charVarcharReadNormalization.isEmpty)
+        assertScalarSubqueryRuntimeFilters(safe)
+        assertScalarSubqueryEvaluatedAfterScan(safe, expected = false)
+      }
     }
   }
 

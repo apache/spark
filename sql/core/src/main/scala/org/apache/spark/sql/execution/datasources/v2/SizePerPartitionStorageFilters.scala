@@ -70,7 +70,7 @@ case class SizePerPartitionStorageFilters(
       plan
     } else {
       readOnce(plan.transformUp {
-        case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate)) =>
+        case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate), _, _) =>
           sizeOf(aggregate, filter.sizing) match {
             case Some((numItems, numBits)) =>
               scan.withNewChildren(Seq(withSize(aggregate, numItems, numBits, filter.sizing.fpp)))

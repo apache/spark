@@ -116,7 +116,9 @@ case class RowDataSourceScanExec(
     rdd: RDD[InternalRow],
     @transient relation: BaseRelation,
     @transient stream: Option[SparkDataStream],
-    tableIdentifier: Option[TableIdentifier])
+    tableIdentifier: Option[TableIdentifier],
+    normalization: Option[CharVarcharReadNormalization] = None,
+    preNormalizationFilters: Seq[Expression] = Nil)
   extends DataSourceScanExec with InputRDDCodegen {
 
   override lazy val metrics: Map[String, SQLMetric] = {
@@ -144,7 +146,7 @@ case class RowDataSourceScanExec(
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
 
-    rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+    inputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
       val proj = UnsafeProjection.create(schema)
       proj.initialize(index)
       iter.map( r => {
@@ -157,7 +159,23 @@ case class RowDataSourceScanExec(
   // Input can be InternalRow, has to be turned into UnsafeRows.
   override protected val createUnsafeProjection: Boolean = true
 
-  override def inputRDD: RDD[InternalRow] = rdd
+  // The rows of `rdd` with their CHAR/VARCHAR values normalized, if the scan normalizes some. The
+  // conjuncts of `preNormalizationFilters` drop rows first, so a dropped row is not checked. `rdd`
+  // stays the source's own, which the metrics and the description of the scan read.
+  override def inputRDD: RDD[InternalRow] = normalization.fold(rdd) { norm =>
+    val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
+    rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+      // The projection and the predicate are not thread-safe, so each partition creates its own.
+      val projection = norm.rowProjection(output)
+      projection.initialize(index)
+      val rows = preNormalizationCondition.fold(iter) { condition =>
+        val predicate = Predicate.create(condition, output)
+        predicate.initialize(index)
+        iter.filter(predicate.eval)
+      }
+      rows.map(row => projection(row): InternalRow)
+    }
+  }
 
   private def seqToString(seq: Seq[Any]): String = seq.mkString("[", ", ", "]")
 
@@ -292,7 +310,8 @@ case class RowDataSourceScanExec(
       output.map(QueryPlan.normalizeExpressions(_, output)),
       rdd = null,
       tableIdentifier = None,
-      stream = None)
+      stream = None,
+      preNormalizationFilters = QueryPlan.normalizePredicates(preNormalizationFilters, output))
 
   override def getStream: Option[SparkDataStream] = stream
 }
@@ -312,9 +331,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
   def normalization: Option[CharVarcharReadNormalization] = None
 
-  // The conjuncts of the filter above a scan that normalizes, on columns that it does not
-  // normalize, which the scan evaluates on the rows it reads before it normalizes them, so that
-  // it normalizes only the rows they keep. They stay in the filter above too.
+  // Post-scan guards evaluated on raw columns before normalization can fail, e.g. on an
+  // overlength string or a duplicate map key. Top-level padding does not need these guards.
   def preNormalizationFilters: Seq[Expression] = Nil
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
@@ -788,6 +806,14 @@ case class FileSourceScanExec(
   override def normalizedAttributeIds: Set[ExprId] =
     normalization.toSeq.flatMap(_.columns.map(column => output(column.ordinal).exprId)).toSet
 
+  override def vectorTypes: Option[Seq[String]] = super.vectorTypes.map { types =>
+    normalization.fold(types) { norm =>
+      norm.columns.foldLeft(types) { (result, column) =>
+        result.updated(column.ordinal, classOf[CharVarcharColumnVector].getName)
+      }
+    }
+  }
+
   // Note that some vals referring the file-based relation are lazy intentionally
   // so that this plan can be canonicalized on executor side too. See SPARK-23731.
   //
@@ -801,9 +827,9 @@ case class FileSourceScanExec(
       // Only output columnar if there is WSCG to read it.
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
-      // The normalization works on rows, so a scan that normalizes returns rows.
-      // TODO: normalize the columnar batches of the scan, which also lets it offer storage filters.
-      val decision = requiredWholeStageCodegenSettings && normalization.isEmpty &&
+      val decision = requiredWholeStageCodegenSettings &&
+        normalization.forall(CharVarcharColumnVector.canWrap(
+          relation.fileFormat, _, preNormalizationFilters.nonEmpty)) &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
       decision
@@ -859,11 +885,15 @@ case class FileSourceScanExec(
     readRDD
   }
 
-  // The normalization is applied per partition, as its projection is not thread-safe. Like the
-  // rows of a reader, the projected rows are reused, and a consumer that keeps them copies them.
-  // The rows that `preNormalizationFilters` reject are dropped before the projection, which reads
-  // their raw values, so that they are not normalized, nor checked.
+  // The batch view normalizes strings on access, without buffering their padded bytes. The row
+  // projection is not thread-safe, so each partition creates its own and applies it only after
+  // the pre-normalization filters have discarded rows on their raw values.
   lazy val inputRDD: RDD[InternalRow] = normalization match {
+    case Some(norm) if supportsColumnar =>
+      fileRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
+        val columns = norm.columnarFunctions
+        batches.map(batch => CharVarcharColumnVector.wrapBatch(batch, columns))
+      }.asInstanceOf[RDD[InternalRow]]
     case Some(norm) =>
       val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
       fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
