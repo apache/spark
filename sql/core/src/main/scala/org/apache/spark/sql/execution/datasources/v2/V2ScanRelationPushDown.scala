@@ -1523,13 +1523,16 @@ case class ScanBuilderHolder(
    * Top-level CHAR columns whose padding the builder can receive as a V2 predicate. V1 filters
    * cannot express it and take precedence on a builder that supports both APIs. Under standard
    * semantics a CHAR value can also have excess trailing blanks trimmed, which padding alone
-   * would not reproduce.
+   * would not reproduce. Even in padding mode, a V1 fallback's external Row encoder may trim
+   * first-class CHAR before scan padding. The builder does not tell us whether the scan will
+   * use that encoder, so only rewrite for reads analyzed with first-class types disabled.
    */
   lazy val charPaddings: AttributeMap[Expression] = {
     val takesV2Predicates = builder.isInstanceOf[SupportsPushDownV2Filters] &&
       !builder.isInstanceOf[SupportsPushDownFilters]
     normalization match {
-      case Some(norm) if takesV2Predicates && norm.mode == CharVarcharReadMode.Padding =>
+      case Some(norm) if takesV2Predicates && norm.mode == CharVarcharReadMode.Padding &&
+          !relation.readPolicy.firstClassTypes =>
         AttributeMap(norm.columns.collect { case NormalizedColumn(ordinal, rawType: CharType) =>
           val attr = relation.output(ordinal)
           attr -> CharVarcharUtils.addPaddingForScan(

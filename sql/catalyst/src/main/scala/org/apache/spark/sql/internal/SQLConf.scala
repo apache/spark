@@ -8983,10 +8983,11 @@ object SQLConf {
         "rows even if the source supplies columnar batches. With residual filters and nested " +
         "values to normalize, if normalization can fail, Spark instead reads raw values and " +
         "normalizes them in the filter and projection. A normalizing DSv2 scan does not push " +
-        "joins, aggregates or top-N. In padding mode it can offer V2 sources filters " +
-        "on top-level CHAR columns with explicit read-side padding. It keeps a potentially " +
-        "failing conjunction in Spark rather than pushing individual filters. A V1 file scan " +
-        "returns rows when it normalizes nested values or must evaluate " +
+        "joins, aggregates or top-N. In padding mode, if the read was analyzed with first-class " +
+        "CHAR/VARCHAR types disabled, it can offer V2 sources filters on top-level CHAR columns " +
+        "with explicit read-side padding. It keeps a potentially failing conjunction in Spark " +
+        "rather than pushing individual filters. A V1 file scan returns rows when it " +
+        "normalizes nested values or must evaluate " +
         "filters before standard CHAR/VARCHAR length checks. The metadata-only optimization " +
         "does not answer from a normalized partition column.")
       .version("4.5.0")

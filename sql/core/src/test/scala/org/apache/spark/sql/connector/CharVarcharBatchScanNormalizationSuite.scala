@@ -25,8 +25,8 @@ import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Equal
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.util.{CharVarcharCodegenUtils, CharVarcharUtils, GenericArrayData}
 import org.apache.spark.sql.connector.catalog.{InMemoryBaseTable, InMemoryTableCatalog, SupportsRead, Table, TableCapability}
-import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, LiteralValue, NamedReference}
-import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.sql.connector.expressions.{Expressions, GeneralScalarExpression, LiteralValue, NamedReference, Transform}
+import org.apache.spark.sql.connector.expressions.filter.{PartitionPredicate, Predicate}
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, V1Scan}
 import org.apache.spark.sql.execution.{ExtendedMode, FilterExec, LocalTableScanExec, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -280,6 +280,33 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
           checkAnswer(query, Seq(Row(if (charEncoder) 3 else 4),
             Row(if (charEncoder || (declareChar && padding)) 3 else 1)))
         }
+      }
+    }
+  }
+
+  test("partition pruning respects the analyzed CHAR encoder of a V1 fallback") {
+    val preserve = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key
+    // Use the unpruned projection as the reference for the two scan-owned reads.
+    for {
+      firstClass <- Seq(true, false)
+      (flag, prune) <- Seq((scanOff, false), (scanOn, false), (scanOn, true))
+    } {
+      val query = withSQLConf(flag, preserve -> firstClass.toString) {
+        val df = spark.read.format(classOf[CharVarcharPartitionedRowTableProvider].getName)
+          .option("prunePartitions", prune).load()
+          .filter("id > 0 AND octet_length(c) = 3").select("id")
+        df.queryExecution.assertAnalyzed()
+        df
+      }
+      withSQLConf(preserve -> (!firstClass).toString) {
+        // The CHAR(3) encoder trims "abc " before the scan pads it. A STRING encoder does not.
+        checkAnswer(query, if (firstClass) Seq(Row(1), Row(2)) else Seq(Row(2)))
+        val scan = query.queryExecution.optimizedPlan.collectFirst {
+          case r: DataSourceV2ScanRelation => r
+        }.get
+        val strict = scan.pushedFilters.flatMap(_.references.map(_.name)).toSet
+        val expected = if (!prune) Set.empty else if (firstClass) Set("id") else Set("id", "c")
+        assert(strict == expected)
       }
     }
   }
@@ -1015,6 +1042,43 @@ class CharVarcharExternalRowTableProvider extends SimpleTableProvider {
         () => scan(readColumn = true)
       }
     }
+  }
+}
+
+/** A V1 fallback that can fully evaluate partition predicates before encoding external Rows. */
+class CharVarcharPartitionedRowTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharV1ScanTable {
+    override def schema(): StructType = StructType.fromDDL("id INT, c CHAR(3)")
+    override def partitioning(): Array[Transform] =
+      Array(Expressions.identity("id"), Expressions.identity("c"))
+
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+      new SupportsPushDownV2Filters {
+        private var pushed = Array.empty[PartitionPredicate]
+        override def supportsIterativePushdown(): Boolean =
+          options.getBoolean("prunePartitions", false)
+        override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+          pushed ++= predicates.collect { case p: PartitionPredicate => p }
+          predicates.filterNot(_.isInstanceOf[PartitionPredicate])
+        }
+        override def pushedPredicates(): Array[Predicate] = pushed.toArray[Predicate]
+        override def build(): Scan = new V1Scan {
+          override def readSchema(): StructType = schema()
+          override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
+            new BaseRelation with TableScan {
+              override def sqlContext: SQLContext = context
+              override def schema: StructType = readSchema()
+              override def buildScan(): RDD[Row] = {
+                val rows = Seq((0, "x"), (1, "abc "), (2, "x")).filter { case (id, c) =>
+                  val key = InternalRow(id, UTF8String.fromString(c))
+                  pushed.forall(_.eval(key))
+                }
+                context.sparkContext.parallelize(rows.map { case (id, c) => Row(id, c) })
+              }
+            }.asInstanceOf[T]
+          }
+        }
+      }
   }
 }
 
