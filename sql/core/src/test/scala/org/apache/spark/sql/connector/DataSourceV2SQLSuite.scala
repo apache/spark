@@ -1109,6 +1109,22 @@ class DataSourceV2SQLSuiteV1Filter
       spark.table("source"))
   }
 
+  test("CreateTableAsSelect: if not exists on an existing table returns zero counts") {
+    // testcat_atomic is a staging catalog
+    Seq("testcat", "testcat_atomic").foreach { catalogName =>
+      val t = s"$catalogName.table_name"
+      withTable(t) {
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source"),
+          Row(3L, 3L))
+        checkAnswer(
+          sql(s"CREATE TABLE IF NOT EXISTS $t USING foo AS SELECT id, data FROM source2"),
+          Row(0L, 0L))
+        checkAnswer(spark.table(t), spark.table("source"))
+      }
+    }
+  }
+
   test("CreateTableAsSelect: use default catalog for v2 sources when default catalog is set") {
     spark.conf.set(SQLConf.DEFAULT_CATALOG.key, "testcat")
 

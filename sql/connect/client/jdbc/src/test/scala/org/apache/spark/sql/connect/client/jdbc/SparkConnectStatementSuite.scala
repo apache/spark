@@ -78,6 +78,75 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
     }
   }
 
+  test("executeUpdate returns the affected row count of DSv2 writes") {
+    withConnection { conn =>
+      val spark = conn.asInstanceOf[SparkConnectConnection].spark
+      // the catalyst test jar is not on this classpath, but the testing connect server has it
+      spark.conf.set(
+        "spark.sql.catalog.testcat",
+        "org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog")
+      Using.resource(conn.createStatement()) { stmt =>
+        assert(stmt.executeUpdate(
+          "CREATE TABLE testcat.t (pk INT NOT NULL, dep STRING) PARTITIONED BY (dep)") === 0)
+
+        assert(!stmt.execute("INSERT INTO testcat.t VALUES (1, 'hr'), (2, 'hr'), (3, 'it')"))
+        assert(stmt.getUpdateCount === 3)
+        assert(stmt.getResultSet === null)
+
+        val se = intercept[SQLException] {
+          stmt.executeQuery("INSERT INTO testcat.t VALUES (4, 'it')")
+        }
+        assert(se.getMessage === "The query does not produce a ResultSet.")
+
+        assert(stmt.executeUpdate("UPDATE testcat.t SET dep = 'it' WHERE pk <= 2") === 2)
+        assert(stmt.getUpdateCount === 2)
+
+        // a range condition makes this a row-level DELETE, which reports its count
+        assert(stmt.executeUpdate("DELETE FROM testcat.t WHERE pk < 2") === 1)
+        assert(stmt.getUpdateCount === 1)
+
+        // pk 2 is updated and pk 5 is inserted
+        assert(stmt.executeUpdate(
+          """MERGE INTO testcat.t AS target
+            |USING (SELECT * FROM VALUES (2, 'hr'), (5, 'hr') AS s(pk, dep)) AS source
+            |ON target.pk = source.pk
+            |WHEN MATCHED THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT *""".stripMargin) === 2)
+        assert(stmt.getUpdateCount === 2)
+
+        assert(stmt.executeUpdate("INSERT OVERWRITE testcat.t VALUES (6, 'hr')") === 1)
+        assert(stmt.executeUpdate("CREATE TABLE testcat.t2 AS SELECT * FROM testcat.t") === 1)
+
+        // a DELETE without a condition runs as a truncate and returns -1, which JDBC reports as 0
+        assert(spark.sql("DELETE FROM testcat.t2").collect().map(_.getLong(0)).toSeq === Seq(-1L))
+        assert(stmt.executeUpdate("DELETE FROM testcat.t") === 0)
+        assert(stmt.getUpdateCount === 0)
+      }
+    }
+  }
+
+  test("queries return result sets even if their columns are named like command counts") {
+    withStatement { stmt =>
+      Seq(
+        "SELECT 3L AS num_affected_rows",
+        "SELECT 3L AS num_affected_rows, 1L AS num_inserted_rows",
+        "SELECT 3L AS num_affected_rows, 1L AS num_updated_rows, 1L AS num_deleted_rows, " +
+          "1L AS num_inserted_rows",
+        "SELECT 3 AS num_affected_rows",
+        "SELECT 3L AS num_affected_rows, 1L AS other").foreach { query =>
+        assert(stmt.execute(query), query)
+        assert(stmt.getUpdateCount === -1, query)
+        Using.resource(stmt.getResultSet) { rs =>
+          assert(rs.next(), query)
+          assert(rs.getString(1) === "3", query)
+        }
+        Using.resource(stmt.executeQuery(query)) { rs =>
+          assert(rs.next(), query)
+        }
+      }
+    }
+  }
+
   test("max rows from SparkConnectStatement") {
     def verifyMaxRows(
         expectedRows: Int, query: String)(stmt: Statement): Unit = {
