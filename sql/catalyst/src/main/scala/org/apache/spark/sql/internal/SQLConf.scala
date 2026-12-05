@@ -4734,6 +4734,41 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT =
+    buildConf("spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
+        "join solving a state cutoff from its range condition counts each whole day added to " +
+        "a time as 24 hours and reads each cast to a number as its input. When false, the " +
+        "cutoff is lowered, for each addition of whole days, by the range of UTC offsets of " +
+        "the time zone it is added in: none for a fixed offset such as UTC, and 36 hours for a " +
+        "zone that cannot be resolved; by one unit of the target type for each cast of a value " +
+        "with a fractional part, such as a time, to an integral type, or to a DECIMAL with " +
+        "fewer fractional digits than its input; and by 2^-23 of a bound on the values " +
+        "rounded, about twice the largest of them, for each cast to FLOAT and each FLOAT " +
+        "addition or subtraction. The checkpoint pins the value across restarts. Checkpoints " +
+        "written without this setting restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS =
+    buildConf("spark.sql.streaming.join.legacy.deriveNoCutoffThroughUnixTimeFunctions")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
+        "join derives no state cutoff from a range condition through unix_seconds, " +
+        "unix_millis, unix_micros, unix_timestamp or to_unix_timestamp of a timestamp. When " +
+        "false, it reads a comparison through them in their unit, lowers the cutoff by one " +
+        "unit for each call of the functions other than unix_micros, which round to their " +
+        "unit, and derives no cutoff when the comparison adds the times of both inputs. The " +
+        "checkpoint pins the value across restarts. Checkpoints written without this setting " +
+        "restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_JOIN_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.join.stateFormatVersion")
       .internal()
@@ -4803,6 +4838,22 @@ object SQLConf {
       .version("3.1.0")
       .booleanConf
       .createWithDefault(true)
+
+  val STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN =
+    buildConf("spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin")
+      .internal()
+      .doc("When true, a streaming query in which an operator that drops late rows follows a " +
+        "stream-stream join, and the operator's event time can come from an input of the join " +
+        "that has a watermark but is not evicted by that event time, only logs a warning " +
+        "instead of failing. Such an input is never evicted, or is evicted only by another " +
+        "column, a cast or a join key. Such a query can drop joined rows as late. The checkpoint " +
+        "records the session value, false by default, and pins it across restarts. A checkpoint " +
+        "written before this conf existed restores true, so that a query restarted from it " +
+        "keeps running.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
