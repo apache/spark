@@ -17,33 +17,18 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.execution.command.SetCatalogCommand
 
 /**
  * Replaces unresolved catalog name attributes in SetCatalogCommand
- * with a string literal.
+ * with a string literal. See [[SetCatalogHelper]].
  */
 object ResolveSetCatalogCommand extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
     case cmd @ SetCatalogCommand(expr) =>
-      val resolvedExpr = expr match {
-        case UnresolvedAttribute(nameParts) =>
-          // Convert `SET CATALOG foo` into Literal("`foo`").
-          // Wrap each identifier part with backticks to handle
-          // special characters.
-          Literal(QuotingUtils.quoteNameParts(nameParts))
-
-        case other =>
-          // Other expressions (identifier(), CAST, CONCAT, etc.) are resolved
-          // by earlier analysis rules and will be evaluated at runtime.
-          other
-      }
-
-      cmd.copy(catalogNameExpr = resolvedExpr)
+      cmd.copy(catalogNameExpr = SetCatalogHelper.resolveCatalogNameExpression(expr))
   }
 }
