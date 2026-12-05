@@ -2076,8 +2076,11 @@ object SQLConf {
         "planning time, Spark will pick the side with less data size based on table " +
         "statistics, group and replicate them to match the other side. This is an optimization " +
         "on skew join and can help to reduce data skewness when certain partitions are assigned " +
-        s"large amount of data. This config requires both ${V2_BUCKETING_ENABLED.key} and " +
-        s"${V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key} to be enabled")
+        "large amount of data. The optimization is not applied when the side to replicate " +
+        "evaluates a non-deterministic expression, samples rows, collects observed metrics, " +
+        "or attaches a distributed-sequence index. This config requires both " +
+        s"${V2_BUCKETING_ENABLED.key} and ${V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key} to be " +
+        "enabled")
       .version("3.4.0")
       .booleanConf
       .createWithDefault(false)
