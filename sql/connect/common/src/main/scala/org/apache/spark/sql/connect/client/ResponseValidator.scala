@@ -18,8 +18,12 @@ package org.apache.spark.sql.connect.client
 
 import java.util.concurrent.atomic.AtomicBoolean
 
+import scala.jdk.CollectionConverters._
+
 import com.google.protobuf.GeneratedMessage
+import com.google.rpc.ErrorInfo
 import io.grpc.{Status, StatusRuntimeException}
+import io.grpc.protobuf.StatusProto
 import io.grpc.stub.StreamObserver
 
 import org.apache.spark.internal.Logging
@@ -32,12 +36,10 @@ class ResponseValidator extends Logging {
   // Server side session ID, used to detect if the server side session changed. This is set upon
   // receiving the first response from the server. This value is used only for executions that
   // do not use server-side streaming.
-  private var serverSideSessionId: Option[String] = None
+  @volatile private var serverSideSessionId: Option[String] = None
 
-  // Indicates whether the client and the client information on the server correspond to each other
-  // This flag being false means that the server has restarted and lost the client information, or
-  // there is a logic error in the code; both cases, the user should establish a new connection to
-  // the server. Access to the value has to be synchronized since it can be shared.
+  // A session becomes inactive if it changes, is closed by the server, or is no longer found
+  // after the client has observed its server-side ID.
   private val isSessionActive: AtomicBoolean = new AtomicBoolean(true)
 
   // Returns the server side session ID, used to send it back to the server in the follow-up
@@ -62,13 +64,19 @@ class ResponseValidator extends Logging {
   }
 
   private[client] def invalidateSessionOnError(error: Throwable): Unit = error match {
-    case e: StatusRuntimeException
-        if e.getStatus.getCode == Status.Code.INTERNAL &&
-          (e.getMessage.contains("[INVALID_HANDLE.SESSION_CHANGED]") ||
-            e.getMessage.contains("[INVALID_HANDLE.SESSION_CLOSED]") ||
-            (serverSideSessionId.isDefined &&
-              e.getMessage.contains("[INVALID_HANDLE.SESSION_NOT_FOUND]"))) =>
-      isSessionActive.setRelease(false)
+    case e: StatusRuntimeException if e.getStatus.getCode == Status.Code.INTERNAL =>
+      val errorClass = Option(StatusProto.fromThrowable(e)).flatMap { status =>
+        status.getDetailsList.asScala
+          .find(_.is(classOf[ErrorInfo]))
+          .map(_.unpack(classOf[ErrorInfo]).getMetadataOrDefault("errorClass", ""))
+      }
+      errorClass match {
+        case Some("INVALID_HANDLE.SESSION_CHANGED" | "INVALID_HANDLE.SESSION_CLOSED") =>
+          isSessionActive.setRelease(false)
+        case Some("INVALID_HANDLE.SESSION_NOT_FOUND") if serverSideSessionId.isDefined =>
+          isSessionActive.setRelease(false)
+        case _ =>
+      }
     case _ =>
   }
 

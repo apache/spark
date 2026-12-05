@@ -182,9 +182,9 @@ private[sql] class SparkConnectClient(
 
   /**
    * Returns the locally tracked session validity without contacting the server. Response
-   * validation marks this state invalid when it detects a session mismatch. A true result does
-   * not guarantee that the server-side session is still available; use [[validateSession]] to
-   * actively validate the session.
+   * validation marks the session invalid if it changes, is closed by the server, or cannot be
+   * found after its server-side ID has been observed. Use [[validateSession]] to check whether
+   * the session is still available on the server.
    */
   private[sql] def isSessionValid: Boolean = {
     stubState.responseValidator.isSessionValid

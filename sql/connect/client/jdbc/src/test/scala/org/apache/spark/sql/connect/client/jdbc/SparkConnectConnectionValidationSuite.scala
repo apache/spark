@@ -34,7 +34,7 @@ class SparkConnectConnectionValidationSuite extends ConnectFunSuite with TimeLim
     test(
       s"isValid honors a positive timeout when the server is silent (initialized=$initialized)") {
       // Accept TCP connections without replying, independently of gRPC shading.
-      val server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress)
+      val server = new ServerSocket(0, 1, InetAddress.getByName("localhost"))
       server.setSoTimeout(10000)
       try {
         val connection =

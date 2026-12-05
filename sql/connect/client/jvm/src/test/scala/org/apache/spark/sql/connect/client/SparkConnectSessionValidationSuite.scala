@@ -23,8 +23,10 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
 
+import com.google.rpc.ErrorInfo
 import io.grpc.{Status, StatusRuntimeException}
 import io.grpc.netty.NettyServerBuilder
+import io.grpc.protobuf.StatusProto
 import io.grpc.stub.StreamObserver
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 
@@ -33,6 +35,8 @@ import org.apache.spark.sql.connect.test.ConnectFunSuite
 
 class SparkConnectSessionValidationSuite extends ConnectFunSuite with TimeLimits {
 
+  import SparkConnectSessionValidationSuite.rpcError
+
   private implicit val signaler: Signaler = ThreadSignaler
 
   private class ValidationService
@@ -40,7 +44,7 @@ class SparkConnectSessionValidationSuite extends ConnectFunSuite with TimeLimits
     val calls = new AtomicInteger()
     val configCalls = new AtomicInteger()
     val sessionsCreated = new AtomicInteger()
-    @volatile var failure: Option[Status] = None
+    @volatile var failure: Option[StatusRuntimeException] = None
     @volatile var respond = true
     @volatile var lastRequest: proto.ConfigRequest = _
     @volatile var lastStatusRequest: proto.GetStatusRequest = _
@@ -72,9 +76,7 @@ class SparkConnectSessionValidationSuite extends ConnectFunSuite with TimeLimits
       lastStatusRequest = request
       respondWith(observer) {
         if (!sessionExists) {
-          throw Status.INTERNAL
-            .withDescription("[INVALID_HANDLE.SESSION_NOT_FOUND] Session not found.")
-            .asRuntimeException()
+          throw rpcError("INVALID_HANDLE.SESSION_NOT_FOUND", "Session not found.")
         }
         proto.GetStatusResponse
           .newBuilder()
@@ -88,10 +90,10 @@ class SparkConnectSessionValidationSuite extends ConnectFunSuite with TimeLimits
       calls.incrementAndGet()
       if (respond) {
         failure match {
-          case Some(status) =>
+          case Some(error) =>
             // Fail only once so unexpected retries would succeed.
             failure = None
-            observer.onError(status.asRuntimeException())
+            observer.onError(error)
           case None =>
             try {
               observer.onNext(response)
@@ -109,17 +111,20 @@ class SparkConnectSessionValidationSuite extends ConnectFunSuite with TimeLimits
       rpcDeadlines: RpcDeadlines = RpcDeadlines()): Unit = {
     val service = new ValidationService
     val server = NettyServerBuilder.forPort(0).addService(service).build().start()
-    val client = SparkConnectClient
-      .builder()
-      .port(server.getPort)
-      .rpcDeadlines(rpcDeadlines)
-      .build()
     try {
-      f(client, service)
+      val client = SparkConnectClient
+        .builder()
+        .port(server.getPort)
+        .rpcDeadlines(rpcDeadlines)
+        .build()
+      try {
+        f(client, service)
+      } finally {
+        client.shutdown()
+      }
     } finally {
-      client.shutdown()
       server.shutdownNow()
-      assert(server.awaitTermination(5, TimeUnit.SECONDS))
+      server.awaitTermination(5, TimeUnit.SECONDS)
     }
   }
 
@@ -168,15 +173,33 @@ class SparkConnectSessionValidationSuite extends ConnectFunSuite with TimeLimits
   test("validateSession returns false when the server closes the session") {
     withClient { (client, service) =>
       assert(client.validateSession(5))
-      service.failure = Some(
-        Status.INTERNAL.withDescription(
-          "[INVALID_HANDLE.SESSION_CLOSED] Session was closed. SQLSTATE: 08003"))
+      service.failure = Some(rpcError("INVALID_HANDLE.SESSION_CLOSED", "Session was closed."))
       assert(!client.validateSession(5))
       assert(!client.isSessionValid)
 
       val callsAfterFailure = service.calls.get()
       assert(!client.validateSession(5))
       assert(service.calls.get() == callsAfterFailure)
+    }
+  }
+
+  test("a session error quoted in an unrelated failure does not invalidate the session") {
+    withClient { (client, service) =>
+      assert(client.validateSession(5))
+      service.failure =
+        Some(rpcError("INVALID_CONF_VALUE", "Invalid value: [INVALID_HANDLE.SESSION_CLOSED]"))
+      assert(!client.validateSession(5))
+      assert(client.isSessionValid)
+    }
+  }
+
+  test("a failure without error metadata does not invalidate the session") {
+    withClient { (client, service) =>
+      assert(client.validateSession(5))
+      service.failure = Some(
+        Status.INTERNAL.withDescription("[INVALID_HANDLE.SESSION_CLOSED]").asRuntimeException())
+      assert(!client.validateSession(5))
+      assert(client.isSessionValid)
     }
   }
 
@@ -233,12 +256,29 @@ class SparkConnectSessionValidationSuite extends ConnectFunSuite with TimeLimits
   Seq(Status.UNAVAILABLE, Status.DEADLINE_EXCEEDED).foreach { status =>
     test(s"validateSession returns false without retrying on ${status.getCode}") {
       withClient { (client, service) =>
-        service.failure = Some(status)
+        service.failure = Some(status.asRuntimeException())
         failAfter(60.seconds) {
           assert(!client.validateSession(0))
         }
         assert(service.calls.get() == 1)
       }
     }
+  }
+}
+
+private[client] object SparkConnectSessionValidationSuite {
+  def rpcError(condition: String, message: String): StatusRuntimeException = {
+    val info = ErrorInfo
+      .newBuilder()
+      .putMetadata("classes", """["org.apache.spark.SparkException"]""")
+      .putMetadata("errorClass", condition)
+      .build()
+    StatusProto.toStatusRuntimeException(
+      com.google.rpc.Status
+        .newBuilder()
+        .setCode(Status.Code.INTERNAL.value())
+        .setMessage(message)
+        .addDetails(com.google.protobuf.Any.pack(info))
+        .build())
   }
 }

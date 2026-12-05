@@ -588,9 +588,9 @@ class SparkConnectClientSuite extends ConnectFunSuite {
       if (reattachable) builder.enableReattachableExecute()
       else builder.disableReattachableExecute()
       client = builder.build()
-      val description = "[INVALID_HANDLE.SESSION_CLOSED] Session was closed."
-      service.errorToThrowOnExecute =
-        Some(Status.INTERNAL.withDescription(description).asRuntimeException())
+      val description = "Session was closed."
+      service.errorToThrowOnExecute = Some(
+        SparkConnectSessionValidationSuite.rpcError("INVALID_HANDLE.SESSION_CLOSED", description))
 
       val iter = client.execute(buildPlan("select 1"))
       val error = intercept[SparkException](iter.hasNext)

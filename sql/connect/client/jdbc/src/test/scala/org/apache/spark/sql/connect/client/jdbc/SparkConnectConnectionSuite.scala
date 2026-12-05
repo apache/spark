@@ -29,6 +29,14 @@ class SparkConnectConnectionSuite
 
   override def jdbcUrl: String = s"jdbc:sc://localhost:$serverPort"
 
+  test("isValid succeeds on a fresh connection before getSchema") {
+    withConnection { connection =>
+      assert(connection.isValid(0))
+      assert(connection.isValid(5))
+      assert(connection.getSchema() == "default")
+    }
+  }
+
   Seq(0, 5).foreach { timeout =>
     test(s"isValid detects a server-closed session with timeout $timeout") {
       withConnection { connection =>
