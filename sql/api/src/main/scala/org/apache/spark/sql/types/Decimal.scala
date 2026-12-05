@@ -246,7 +246,11 @@ final class Decimal extends Ordered[Decimal] with Serializable {
 
   def toFloat: Float = toBigDecimal.floatValue
 
-  private def actualLongVal: Long = longVal / POW_10(_scale)
+  // POW_10 stops at MAX_LONG_DIGITS. Every long is below 10^19 in magnitude, so at a larger scale
+  // the value truncates to 0. changePrecision keeps a small value long-backed when it raises its
+  // scale above MAX_LONG_DIGITS, so such scales occur.
+  private def actualLongVal: Long =
+    if (_scale > MAX_LONG_DIGITS) 0L else longVal / POW_10(_scale)
 
   def toLong: Long = {
     if (decimalVal.eq(null)) {
@@ -527,8 +531,35 @@ final class Decimal extends Ordered[Decimal] with Serializable {
   }
 
   // TypeCoercion will take care of the precision, scale of result
-  def *(that: Decimal): Decimal =
-    Decimal(toJavaBigDecimal.multiply(that.toJavaBigDecimal, MATH_CONTEXT))
+  def *(that: Decimal): Decimal = {
+    val a = longVal
+    val b = that.longVal
+    val product = a * b
+    // Multiply compactly when both operands are compact and the exact product fits the compact
+    // long range (<= 18 digits): there it is identical to the BigDecimal path, since the product
+    // has far fewer than MATH_CONTEXT's 39 significant digits so no rounding occurs. The scale is
+    // summed as a long so it cannot wrap. A result scale below 0 or above MAX_LONG_DIGITS takes
+    // the BigDecimal path, which handles (or rejects) it as before: a negative scale depends on
+    // spark.sql.legacy.allowNegativeScaleOfDecimal, and the bound keeps the product's precision
+    // at most MAX_LONG_DIGITS, so the long branches of + and - cannot overflow it.
+    val resultScale = scale.toLong + that.scale
+    if (decimalVal.eq(null) && that.decimalVal.eq(null) &&
+      Math.multiplyHigh(a, b) == (product >> 63) &&
+      product > -POW_10(MAX_LONG_DIGITS) && product < POW_10(MAX_LONG_DIGITS) &&
+      resultScale >= 0 && resultScale <= MAX_LONG_DIGITS) {
+      // Same precision as `set(BigDecimal)` gives the BigDecimal product: its number of digits,
+      // and at least the scale.
+      val abs = Math.abs(product)
+      var digits = 1
+      while (digits < MAX_LONG_DIGITS && abs >= POW_10(digits)) {
+        digits += 1
+      }
+      val s = resultScale.toInt
+      Decimal(product, Math.max(digits, s), s)
+    } else {
+      Decimal(toJavaBigDecimal.multiply(that.toJavaBigDecimal, MATH_CONTEXT))
+    }
+  }
 
   def /(that: Decimal): Decimal =
     if (that.isZero) {
