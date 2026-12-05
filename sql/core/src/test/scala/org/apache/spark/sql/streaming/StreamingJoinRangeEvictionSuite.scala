@@ -731,14 +731,21 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         rightInput.addData((9, 100L))
         leftInput.addData((8, 400L, 1000L))
         rightInput.addData((9, 400L))
-        testStream(result)(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          // The watermark is 340 s, which the cutoff from expiry applies to leftTime.
-          AddData(rightInput, (9, 400L)),
-          CheckNewAnswer(Row(1, null, 100L), Row(2, null, 100L)),
-          AddData(rightInput, (1, 460L)),
-          CheckNewAnswer(),
-          StopStream)
+        val logAppender = new LogAppender("earlier eviction by expiry")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(result)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            // The watermark is 340 s, which the cutoff from expiry applies to leftTime.
+            AddData(rightInput, (9, 400L)),
+            CheckNewAnswer(Row(1, null, 100L), Row(2, null, 100L)),
+            AddData(rightInput, (1, 460L)),
+            CheckNewAnswer(),
+            StopStream)
+        }
+        // A new checkpoint would evict the left input by expiry, so no other bound is needed.
+        val earlierEviction = warnings(logAppender, earlierEvictionWarning)
+        assert(earlierEviction.nonEmpty &&
+          !earlierEviction.exists(_.contains(unevaluableBoundRemedy)))
         assert(stateOrders(checkpoint) ===
           (byLeftTime, Some(JoinStateOrder.ByEventTime(1)("rightTime"))))
       }
@@ -1025,6 +1032,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 
   private val neverEvictedWarning = "is never evicted, so its state grows without limit"
   private val earlierEvictionWarning = "The checkpoint keeps the earlier eviction of the left input"
+  private val unevaluableBoundRemedy = "so also bound the event time of that input, or a " +
+    "TIMESTAMP column of it, by the other input's watermark"
 
   private def warnings(logAppender: LogAppender, text: String): Seq[String] =
     logAppender.loggingEvents.map(_.getMessage.getFormattedMessage).filter(_.contains(text)).toSeq
@@ -1106,7 +1115,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               StartStream(checkpointLocation = checkpoint.getCanonicalPath) +:
                 actions.drop(2): _*)
           }
-          assert(warnings(logAppender, earlierEvictionWarning).nonEmpty)
+          // A new checkpoint would not evict the left input, so the warning names the remedy.
+          val earlierEviction = warnings(logAppender, earlierEvictionWarning)
+          assert(earlierEviction.nonEmpty &&
+            earlierEviction.forall(_.contains(unevaluableBoundRemedy)))
           assert(warnings(logAppender, neverEvictedWarning).isEmpty)
         }
       }

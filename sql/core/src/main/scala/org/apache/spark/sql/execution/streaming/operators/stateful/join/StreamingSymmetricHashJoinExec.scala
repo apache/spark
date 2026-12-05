@@ -450,12 +450,24 @@ case class StreamingSymmetricHashJoinExec(
               log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
               log"for example a column that `timestamp_seconds` computes before the join.")
           case JoinStateEviction.ByValue(_, false) if !evictionRules.legacyMode =>
+            // With a new checkpoint, an input that the condition bounds only through what
+            // eviction can't evaluate is not evicted, so the query needs another bound too.
+            val newEviction = stateEviction(side,
+              evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
+            val remedy = if (newEviction == JoinStateEviction.NotEvicted) {
+              log" Its join condition bounds that input only through a column or expression " +
+                log"that state eviction cannot evaluate exactly, so also bound the event time " +
+                log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
+                log"for example a column that `timestamp_seconds` computes before the join."
+            } else {
+              log""
+            }
             logWarning(log"The checkpoint keeps the earlier eviction of the " +
               log"${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
               log"${MDC(JOIN_TYPE, joinType.sql)} join: its state is evicted by its event " +
               log"time with a cutoff that the join condition gives only through another " +
               log"column, so the join can miss matches of that input. Start the query from a " +
-              log"new checkpoint to use the new eviction.")
+              log"new checkpoint to use the new eviction." + remedy)
           case _ =>
         }
       }
