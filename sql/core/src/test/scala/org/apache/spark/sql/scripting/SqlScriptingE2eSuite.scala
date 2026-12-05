@@ -111,6 +111,23 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62470: SQLEXCEPTION handles a scalar subquery error without a condition") {
+    withTempView("scripting_error_input") {
+      sql("CREATE TEMPORARY VIEW scripting_error_input AS SELECT * FROM " +
+        "VALUES (1, 'x'), (2, '3') AS input(k, s)")
+      val script = """
+        |BEGIN
+        |  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+        |  BEGIN
+        |    SELECT 'handled';
+        |  END;
+        |  SELECT k FROM scripting_error_input WHERE k >
+        |    (SELECT max(CAST(s AS INT)) FROM scripting_error_input);
+        |END""".stripMargin
+      verifySqlScriptResult(script, Seq(Row("handled")))
+    }
+  }
+
   test("Scripting with exit exception handlers") {
     val sqlScript =
       """
