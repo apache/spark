@@ -457,6 +457,38 @@ object AutoCdcAuxiliaryTable {
   }
 
   /**
+   * Reject an incremental update to an existing AutoCDC target table that holds rows but has no
+   * reserved CDC metadata column, for example a table first fed by an append flow or created
+   * outside the pipeline. Those rows have no recorded sequence to order an incoming change
+   * against: schema evolution would add the column as null, the target merge clauses would
+   * compare with null and match nothing, and changes to those keys would be dropped without an
+   * error.
+   *
+   * @param existingTargetSchema the schema of the already-materialized target table.
+   * @param targetTableIdentifier the target table, named in the error.
+   * @param isTargetEmpty whether the target holds no rows; evaluated only when the metadata column
+   *                      is missing, since it reads the table.
+   * @param resolver the effective resolver, used to match the reserved column name.
+   */
+  private[graph] def validateTargetRowsHaveCdcMetadata(
+      existingTargetSchema: StructType,
+      targetTableIdentifier: TableIdentifier,
+      isTargetEmpty: => Boolean,
+      resolver: Resolver): Unit = {
+    val metadataColName = AutoCdcReservedNames.cdcMetadataColName
+    val hasMetadataCol = existingTargetSchema.fieldNames.exists(resolver(_, metadataColName))
+    if (!hasMetadataCol && !isTargetEmpty) {
+      throw new AnalysisException(
+        errorClass = "AUTOCDC_INVALID_STATE.TARGET_HAS_ROWS_WITHOUT_METADATA",
+        messageParameters = Map(
+          "tableName" -> targetTableIdentifier.unquotedString,
+          "metadataColumnName" -> metadataColName
+        )
+      )
+    }
+  }
+
+  /**
    * Reject an existing SCD2 auxiliary table whose recorded track-history column set differs from
    * `expected` (order-insensitive, resolver-aware). These columns define an SCD2 run - a change in
    * any of them opens a new historical record - so changing the set would reinterpret already

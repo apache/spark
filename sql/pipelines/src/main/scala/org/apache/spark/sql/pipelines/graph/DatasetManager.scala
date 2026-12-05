@@ -142,7 +142,9 @@ object DatasetManager extends Logging {
                     // accompanied by an AutoCDC auxiliary table, additionally validate that the
                     // target table supports row level mutations. This is a relevant validation for
                     // the auxiliary table itself too, whose format for AutoCDC is fully derived
-                    // from the target table.
+                    // from the target table. For an existing target on an incremental run this
+                    // check already ran in `materializeTable`, before the target was evolved; it
+                    // runs again here for a target this run created or fully refreshed.
                     auxiliaryTableSpec match {
                       case _: AutoCdcAuxiliaryTableSpec =>
                         requireAutoCdcTargetSupportsRowLevelOps(
@@ -394,11 +396,28 @@ object DatasetManager extends Logging {
         // that. Running first means a rejected run leaves the target untouched, and surfaces the
         // change as an actionable SEQUENCING_TYPE_DRIFT rather than a generic
         // CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE from the schema merge.
+        // The metadata check also runs before `evolveTable`, because `evolveTable` would add the
+        // missing metadata column and a retry of the rejected run would then pass. The row-level
+        // operations check runs before the metadata check, because the metadata check's remedy,
+        // a full refresh, would remove the user's rows without making a non-mergeable target
+        // usable.
         if (isTableIncrementallyUpdated) {
           autoCdcAuxTableSpecOpt.foreach { autoCdcSpec =>
+            requireAutoCdcTargetSupportsRowLevelOps(
+              targetTable = table,
+              targetTableCatalogEntity = existingTable
+            )
+            val existingTargetSchema =
+              CatalogV2Util.v2ColumnsToStructType(existingTable.columns())
+            AutoCdcAuxiliaryTable.validateTargetRowsHaveCdcMetadata(
+              existingTargetSchema = existingTargetSchema,
+              targetTableIdentifier = autoCdcSpec.targetTableIdentifier,
+              isTargetEmpty =
+                context.spark.table(autoCdcSpec.targetTableIdentifier.quotedString).isEmpty,
+              resolver = effectiveResolver
+            )
             AutoCdcAuxiliaryTable.validateNoTargetSequencingTypeDrift(
-              existingTargetSchema =
-                CatalogV2Util.v2ColumnsToStructType(existingTable.columns()),
+              existingTargetSchema = existingTargetSchema,
               targetTableIdentifier = autoCdcSpec.targetTableIdentifier,
               expectedScdType = autoCdcSpec.expectedScdType,
               expectedSequencingType = autoCdcSpec.expectedSequencingType,
