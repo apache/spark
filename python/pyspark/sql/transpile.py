@@ -342,10 +342,6 @@ class CatalystTranspiler(AbstractTranspiler):
         self._nonnull_params: frozenset = frozenset()
         self._null_guard_emitted: bool = False
 
-    # TODO (SPARK-55218): handle implicit-None return bodies like
-    # ``def f(x): x + x`` -- no return statement means return None;
-    # we should lower to lit(None) and optionally warn since it's
-    # likely a mistake.
     def _convert_branch(self, params: List[str], statements: List[ast.stmt], slot: str) -> Column:
         """Lower a single-statement if-body / if-else block.
 
@@ -1108,6 +1104,24 @@ class CatalystTranspiler(AbstractTranspiler):
                 "functions with more than one top-level statement are not "
                 "supported by the transpiler"
             )
+        # An implicit-None body (`pass`, or a bare expression statement such as
+        # `x + x`) returns None in Python, so lower it to a NULL literal.
+        match function_body[0]:
+            case ast.Pass():
+                function_body = [ast.Return(value=None)]
+            case ast.Expr(value=expr):
+                # Convert the discarded expression only to reject shapes the
+                # transpiler can't prove side-effect free (e.g. unsupported calls).
+                self._convert_chunk(params, expr)
+                if not isinstance(expr, ast.Constant):
+                    warnings.warn(
+                        "Python UDF transpiler: the function body is an expression "
+                        "statement with no `return`, so the UDF always returns NULL "
+                        "(None). Add a `return` if this is not intended.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                function_body = [ast.Return(value=None)]
         # Refuse variants whose body category does not MATCH the declared
         # return type's category. Two distinct failure modes hide here:
         #
