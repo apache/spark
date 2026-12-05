@@ -236,7 +236,11 @@ class LookupServer:
         if not readable:
             return False
         message = read_int(self.infile)
-        assert message == LOOKUP_CANCEL, f"Unexpected message from the JVM: {message}"
+        if message != LOOKUP_CANCEL:
+            raise PySparkAssertionError(
+                errorClass="DATA_SOURCE_LOOKUP_UNEXPECTED_MESSAGE",
+                messageParameters={"message": str(message)},
+            )
         return True
 
     def invalid_return_type(self, value: Any, supported_types: str) -> PySparkRuntimeError:

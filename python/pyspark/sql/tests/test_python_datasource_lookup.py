@@ -644,6 +644,24 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
             "unexpected message from Spark: 42.",
         )
 
+    def test_unexpected_message_during_a_response_fails_with_its_condition(self):
+        # While it writes a response, the worker reads a message only to check for a cancel. Any
+        # other message fails there with the same error as between requests, which is raised, not
+        # asserted, so that it also fails when Python runs with -O and skips asserts.
+        client = self.client(EndlessLookupReader(), max_arrow_batch_size=1)
+        client.send_request(client.parameters((1,)))
+        response = client.start_response()
+        self.assertEqual(response.read_next_batch().num_rows, 1)
+        client.send(42)
+        # The batches that were in flight, then the end of the stream.
+        list(response)
+        client.thread.join(30)
+        self.assertEqual(client.error.getCondition(), "DATA_SOURCE_LOOKUP_UNEXPECTED_MESSAGE")
+        self.assertEqual(client.error.getMessageParameters(), {"message": "42"})
+        # Closing the generator ran its finally block.
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0].startswith("finally "))
+
     def test_imports_without_time_zone_data(self):
         # An executor may have neither the IANA time zone database nor the tzdata package, which
         # PySpark does not require, so the worker must not need them to start.
