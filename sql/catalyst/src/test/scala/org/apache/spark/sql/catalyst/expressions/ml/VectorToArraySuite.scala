@@ -21,13 +21,30 @@ import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, FunctionIdentifier, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, EmptyRow, Expression, ExpressionEvalHelper, LeafExpression, Literal, Nondeterministic, UnsafeArrayData, UnsafeProjection, UnwrapUDT}
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, EmptyRow, Expression, ExpressionEvalHelper, GenericInternalRow, LeafExpression, Literal, Nondeterministic, UnsafeArrayData, UnsafeProjection, UnwrapUDT}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
   private val vectorSqlType = VectorScaleShift.vectorSqlType
+
+  private def sparseRow(size: Int, indices: Array[Int], values: Array[Double]): InternalRow = {
+    new GenericInternalRow(Array[Any](
+      0.toByte,
+      size,
+      UnsafeArrayData.fromPrimitiveArray(indices),
+      UnsafeArrayData.fromPrimitiveArray(values)))
+  }
+
+  private def sparseToArray(
+      size: Int,
+      indices: Array[Int],
+      values: Array[Double],
+      elementType: DataType): VectorToArray = {
+    VectorToArray(Literal(sparseRow(size, indices, values), vectorSqlType), elementType)
+  }
 
   test("vector to array evaluates dense and sparse vectors") {
     val special = Array(-0.0, Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity)
@@ -38,6 +55,7 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
         UnsafeArrayData.fromPrimitiveArray(Array.emptyDoubleArray)), Seq.empty[Double]),
       (InternalRow(0.toByte, 5, UnsafeArrayData.fromPrimitiveArray(Array(1, 4)),
         UnsafeArrayData.fromPrimitiveArray(Array(1.1, -2.5))), Seq(0.0, 1.1, 0.0, 0.0, -2.5)),
+      (sparseRow(4, Array(0, 1, 2, 3), special), special.toSeq),
       (InternalRow(0.toByte, 3, UnsafeArrayData.fromPrimitiveArray(Array.emptyIntArray),
         UnsafeArrayData.fromPrimitiveArray(Array.emptyDoubleArray)), Seq(0.0, 0.0, 0.0)),
       (InternalRow(0.toByte, 0, UnsafeArrayData.fromPrimitiveArray(Array.emptyIntArray),
@@ -53,10 +71,53 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("sparse vector to array preserves signed zero") {
+    checkEvaluation(sparseToArray(3, Array(1), Array(-0.0), DoubleType), Seq(0.0, -0.0, 0.0))
+    checkEvaluation(sparseToArray(3, Array(1), Array(-0.0), FloatType), Seq(0.0f, -0.0f, 0.0f))
+    val doubles = sparseToArray(3, Array(1), Array(-0.0), DoubleType)
+      .eval().asInstanceOf[ArrayData]
+    val floats = sparseToArray(3, Array(1), Array(-0.0), FloatType)
+      .eval().asInstanceOf[ArrayData]
+    assert(java.lang.Double.doubleToRawLongBits(doubles.getDouble(1)) === Long.MinValue)
+    assert(java.lang.Float.floatToRawIntBits(floats.getFloat(1)) === Int.MinValue)
+  }
+
+  test("sparse vector to array rejects malformed vectors in safe and unsafe rows") {
+    val unknownType = sparseRow(3, Array(1), Array(2.0))
+    unknownType.setByte(0, 2.toByte)
+    val invalid = Seq(
+      unknownType -> "Unknown sparse vector type",
+      sparseRow(-1, Array.emptyIntArray, Array.emptyDoubleArray) -> "nonnegative",
+      sparseRow(3, Array(1, 2), Array(2.0)) -> "equal lengths",
+      sparseRow(3, Array(1), Array(2.0, 3.0)) -> "equal lengths",
+      sparseRow(3, Array(-1), Array(2.0)) -> "out of bounds",
+      sparseRow(3, Array(3), Array(2.0)) -> "out of bounds",
+      sparseRow(3, Array(1, 1), Array(2.0, 3.0)) -> "repeated index")
+    val toUnsafe = UnsafeProjection.create(vectorSqlType)
+    for ((vector, message) <- invalid;
+        row <- Seq(vector, toUnsafe(vector).copy());
+        elementType <- Seq(DoubleType, FloatType)) {
+      checkExceptionInExpression[IllegalArgumentException](
+        VectorToArray(Literal(row, vectorSqlType), elementType), message)
+    }
+  }
+
+  test("sparse vector to array accepts unsorted distinct legacy indices") {
+    for (elementType <- Seq(DoubleType, FloatType)) {
+      val expression = sparseToArray(4, Array(3, 0, 2), Array(-2.5, 1.1, 4.0), elementType)
+      val expected = if (elementType == FloatType) Seq(1.1f, 0.0f, 4.0f, -2.5f)
+        else Seq(1.1, 0.0, 4.0, -2.5)
+      checkEvaluation(expression, expected)
+    }
+  }
+
   test("vector to array propagates null vectors and values") {
-    val vectors = Seq(null,
-      InternalRow(1.toByte, null, null, null),
-      InternalRow(0.toByte, 3, null, null))
+    val nullSparseFields = Seq(1, 2, 3).map { field =>
+      val row = sparseRow(3, Array(1), Array(2.5))
+      row.setNullAt(field)
+      row
+    }
+    val vectors = Seq(null, InternalRow(1.toByte, null, null, null)) ++ nullSparseFields
     for (vector <- vectors; elementType <- Seq(DoubleType, FloatType)) {
       val expression = VectorToArray(
         BoundReference(0, vectorSqlType, nullable = true), elementType)
@@ -69,12 +130,15 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
     val input = BoundReference(0, new VectorToArrayTestUDT, nullable = true)
     val vector = InternalRow(1.toByte, null, null,
       UnsafeArrayData.fromPrimitiveArray(Array(1.1, -2.5)))
-    for (elementType <- Seq(DoubleType, FloatType)) {
-      assert(VectorToArray(input, elementType).checkInputDataTypes().isSuccess)
-      val expression = VectorToArray(UnwrapUDT(input), elementType)
+    val sparse = sparseRow(3, Array(1), Array(7.0))
+    for (elementType <- Seq(DoubleType, FloatType); child <- Seq(input, UnwrapUDT(input))) {
+      val expression = VectorToArray(child, elementType)
       assert(expression.checkInputDataTypes().isSuccess)
       val expected = if (elementType == FloatType) Seq(1.1f, -2.5f) else Seq(1.1, -2.5)
       checkEvaluation(expression, expected, InternalRow(vector))
+      val sparseExpected = if (elementType == FloatType) Seq(0.0f, 7.0f, 0.0f)
+        else Seq(0.0, 7.0, 0.0)
+      checkEvaluation(expression, sparseExpected, InternalRow(sparse))
       checkEvaluation(expression, null, InternalRow(null))
     }
   }
@@ -86,11 +150,14 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
       StructType(vectorSqlType.fields.updated(index,
         field.copy(dataType = ArrayType(elementType, containsNull = true))))
     }
+    val nullableFields = vectorSqlType.fields.indices.map { index =>
+      val field = vectorSqlType(index)
+      StructType(vectorSqlType.fields.updated(index, field.copy(nullable = !field.nullable)))
+    }
     val invalidTypes = Seq(IntegerType, ArrayType(DoubleType),
       vectorSqlType.add("extra", DoubleType),
-      StructType(vectorSqlType.fields.updated(0, vectorSqlType(0).copy(nullable = true))),
       StructType(vectorSqlType.fields.updated(1, StructField("size", LongType)))) ++
-      nullableElements
+      nullableFields ++ nullableElements
     for (inputType <- invalidTypes; elementType <- Seq(DoubleType, FloatType)) {
       val udt = new VectorToArrayTestUDT {
         override def sqlType: DataType = inputType
@@ -145,7 +212,7 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
         inputType <- Seq(vectorSqlType, new VectorToArrayTestUDT); inline <- Seq(true, false)) {
       withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
         def expression: Expression =
-          VectorToArray(AlternatingVector(inputType), elementType).replacement
+          VectorToArray(AlternatingVector(inputType), elementType)
         val expected = if (elementType == FloatType) Seq(1.0f, 2.0f, 3.0f)
           else Seq(1.0, 2.0, 3.0)
         val catalystExpected = CatalystTypeConverters.convertToCatalyst(expected)
@@ -154,18 +221,6 @@ class VectorToArraySuite extends SparkFunSuite with ExpressionEvalHelper {
         val projection = UnsafeProjection.create(Seq(expression))
         projection.initialize(0)
         assert(projection(EmptyRow).getArray(0).toSeq[Any](elementType) === expected)
-      }
-    }
-  }
-
-  test("vector to array conversion does not require a common expression binding") {
-    val vector = InternalRow(1.toByte, null, null,
-      UnsafeArrayData.fromPrimitiveArray(Array(1.0, 2.0)))
-    for (inline <- Seq(true, false)) {
-      withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> inline.toString) {
-        val expression = VectorToArray(Literal(vector, vectorSqlType), DoubleType)
-        assert(expression.replacement.isInstanceOf[VectorToArrayData])
-        checkEvaluation(expression, Seq(1.0, 2.0))
       }
     }
   }
