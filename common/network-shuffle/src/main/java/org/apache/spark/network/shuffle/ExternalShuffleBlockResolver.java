@@ -94,11 +94,26 @@ public class ExternalShuffleBlockResolver {
 
   private final boolean verifyBlockPathsAtRead;
 
+  // Validates the local dirs of reloaded executors.
+  private final LocalDirValidator localDirValidator;
+
   // Canonical forms of registered executor local dirs, cached because they are checked on
-  // every block open. Keyed by the raw registered path string. Entries are evicted when the
-  // last registered executor referencing the dir is removed in applicationRemoved().
+  // every block open and before every block removal. Keyed by the raw registered path string.
+  // Only registration and reload add entries, so a block check never pins a dir again after
+  // applicationRemoved() evicted it. Entries are evicted in applicationRemoved() once no
+  // registered executor references the dir, also the dirs of a replaced registration.
   @VisibleForTesting
   final ConcurrentMap<String, Path> canonicalLocalDirs = new ConcurrentHashMap<>();
+
+  // Local dirs of registrations that a later registration of the same executor replaced, by
+  // application. No registered executor references them any more, so applicationRemoved() evicts
+  // their pins with the application's other dirs.
+  private final ConcurrentMap<String, Set<String>> replacedLocalDirs = new ConcurrentHashMap<>();
+
+  // Reloaded executors that the validator rejected. They are not served, but their state store
+  // rows stay until their application is removed, so a restart after the local dirs are fixed
+  // brings them back.
+  private final Set<AppExecId> droppedReloadedExecutors = ConcurrentHashMap.newKeySet();
 
   @VisibleForTesting
   final File registeredExecutorFile;
@@ -107,9 +122,16 @@ public class ExternalShuffleBlockResolver {
 
   public ExternalShuffleBlockResolver(TransportConf conf, File registeredExecutorFile)
       throws IOException {
+    this(conf, registeredExecutorFile, LocalDirValidator.ACCEPT_ALL);
+  }
+
+  ExternalShuffleBlockResolver(
+      TransportConf conf,
+      File registeredExecutorFile,
+      LocalDirValidator localDirValidator) throws IOException {
     this(conf, registeredExecutorFile, Executors.newSingleThreadExecutor(
         // Add `spark` prefix because it will run in NM in Yarn mode.
-        NettyUtils.createThreadFactory("spark-shuffle-directory-cleaner")));
+        NettyUtils.createThreadFactory("spark-shuffle-directory-cleaner")), localDirValidator);
   }
 
   // Allows tests to have more control over when directories are cleaned up.
@@ -118,7 +140,17 @@ public class ExternalShuffleBlockResolver {
       TransportConf conf,
       File registeredExecutorFile,
       Executor directoryCleaner) throws IOException {
+    this(conf, registeredExecutorFile, directoryCleaner, LocalDirValidator.ACCEPT_ALL);
+  }
+
+  @VisibleForTesting
+  ExternalShuffleBlockResolver(
+      TransportConf conf,
+      File registeredExecutorFile,
+      Executor directoryCleaner,
+      LocalDirValidator localDirValidator) throws IOException {
     this.conf = conf;
+    this.localDirValidator = localDirValidator;
     this.rddFetchEnabled =
       Boolean.parseBoolean(conf.get(Constants.SHUFFLE_SERVICE_FETCH_RDD_ENABLED, "false"));
     this.verifyBlockPathsAtRead =
@@ -146,6 +178,7 @@ public class ExternalShuffleBlockResolver {
         MDC.of(LogKeys.SHUFFLE_DB_BACKEND_NAME, dbBackend),
         MDC.of(LogKeys.SHUFFLE_DB_BACKEND_KEY, Constants.SHUFFLE_SERVICE_DB_BACKEND));
       executors = reloadRegisteredExecutors(db);
+      validateReloadedExecutors();
     } else {
       executors = new ConcurrentHashMap<>();
     }
@@ -154,6 +187,30 @@ public class ExternalShuffleBlockResolver {
 
   public int getRegisteredExecutorsSize() {
     return executors.size();
+  }
+
+  /**
+   * Validates the reloaded executors like a registration. Their state store entries can predate
+   * the check at registration, or were checked against other local-dir roots. An executor whose
+   * local dirs the validator rejects, or cannot resolve when roots are configured, is dropped, so
+   * it is neither served nor cleaned up. Its state store row is kept until its application is
+   * removed. For the others, the canonical form of their local dirs is pinned, as at registration.
+   */
+  private void validateReloadedExecutors() {
+    Iterator<Map.Entry<AppExecId, ExecutorShuffleInfo>> it = executors.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<AppExecId, ExecutorShuffleInfo> entry = it.next();
+      AppExecId fullId = entry.getKey();
+      try {
+        localDirValidator.validate(entry.getValue().localDirs, fullId.appId);
+        pinCanonicalLocalDirs(entry.getValue().localDirs);
+      } catch (RuntimeException e) {
+        logger.warn("Dropping reloaded executor {} with invalid or unresolvable local dirs", e,
+          MDC.of(LogKeys.APP_EXECUTOR_ID, fullId));
+        it.remove();
+        droppedReloadedExecutors.add(fullId);
+      }
+    }
   }
 
   /** Registers a new Executor with all the configuration we need to find its shuffle files. */
@@ -174,18 +231,30 @@ public class ExternalShuffleBlockResolver {
     } catch (Exception e) {
       logger.error("Error saving registered executors", e);
     }
-    executors.put(fullId, executorInfo);
-    if (verifyBlockPathsAtRead && executorInfo.localDirs != null) {
-      // Pin the canonical form of the registered dirs while they are known to be validated,
-      // so a later change to a registered dir itself is still detected at read time. Dirs of
-      // executors reloaded from the state store are resolved lazily on first block fetch.
-      for (String localDir : executorInfo.localDirs) {
-        try {
-          canonicalLocalDirs.put(localDir, new File(localDir).getCanonicalFile().toPath());
-        } catch (IOException e) {
-          logger.warn("Failed to resolve local dir {}; will retry on first block fetch", e,
-            MDC.of(LogKeys.PATH, localDir));
-        }
+    ExecutorShuffleInfo previous = executors.put(fullId, executorInfo);
+    if (previous != null && previous.localDirs != null) {
+      replacedLocalDirs.computeIfAbsent(appId, k -> ConcurrentHashMap.newKeySet())
+        .addAll(Arrays.asList(previous.localDirs));
+    }
+    pinCanonicalLocalDirs(executorInfo.localDirs);
+  }
+
+  /**
+   * Pins the canonical form of an executor's local dirs while they are known to be validated, so
+   * a later change to a registered dir itself is still detected when a block is read or removed.
+   * It pins them whatever verifyBlockPathsAtRead says, because removing a block always checks its
+   * path.
+   */
+  private void pinCanonicalLocalDirs(String[] localDirs) {
+    if (localDirs == null) {
+      return;
+    }
+    for (String localDir : localDirs) {
+      try {
+        canonicalLocalDirs.put(localDir, new File(localDir).getCanonicalFile().toPath());
+      } catch (IOException e) {
+        logger.warn("Failed to resolve local dir {}; will resolve it at each use", e,
+          MDC.of(LogKeys.PATH, localDir));
       }
     }
   }
@@ -277,6 +346,22 @@ public class ExternalShuffleBlockResolver {
         }
       }
     }
+    droppedReloadedExecutors.removeIf(fullId -> {
+      if (!appId.equals(fullId.appId)) {
+        return false;
+      }
+      try {
+        db.delete(dbAppExecKey(fullId));
+      } catch (Exception e) {
+        logger.error("Error deleting {} from executor state db", e,
+          MDC.of(LogKeys.APP_EXECUTOR_ID, fullId));
+      }
+      return true;
+    });
+    Set<String> replaced = replacedLocalDirs.remove(appId);
+    if (replaced != null) {
+      removedLocalDirs.addAll(replaced);
+    }
     evictCanonicalLocalDirs(removedLocalDirs);
   }
 
@@ -362,38 +447,56 @@ public class ExternalShuffleBlockResolver {
   }
 
   /**
-   * Returns a File for {@code filename} under the executor's registered local dirs, verifying
-   * at open time that the fully resolved path is still contained in one of those directories.
-   * The local dirs themselves are validated when the executor registers, but their contents
-   * can change afterwards, so the resolved path is re-checked here against the canonical form
-   * of the registered dirs.
+   * Same as {@link #getContainedFile}, but skips the path check when
+   * {@code spark.shuffle.service.verifyBlockPathsAtRead} is disabled.
    */
   private File getVerifiedFile(ExecutorShuffleInfo executor, String filename) {
+    if (!verifyBlockPathsAtRead) {
+      return new File(
+        ExecutorDiskUtils.getFilePath(executor.localDirs, executor.subDirsPerLocalDir, filename));
+    }
+    return getContainedFile(executor, filename);
+  }
+
+  /**
+   * Returns a File for {@code filename} under the executor's registered local dirs, and fails if
+   * its fully resolved path is not contained in one of those directories. The local dirs
+   * themselves are validated when the executor registers, but their contents can change
+   * afterwards, so the resolved path is re-checked here against the canonical form of the
+   * registered dirs.
+   */
+  private File getContainedFile(ExecutorShuffleInfo executor, String filename) {
     String path =
       ExecutorDiskUtils.getFilePath(executor.localDirs, executor.subDirsPerLocalDir, filename);
     File file = new File(path);
-    if (!verifyBlockPathsAtRead) {
-      return file;
-    }
     try {
-      Path canonicalFile = file.getCanonicalFile().toPath();
-      for (String localDir : executor.localDirs) {
-        Path canonicalDir = canonicalLocalDirs.computeIfAbsent(localDir, dir -> {
-          try {
-            return new File(dir).getCanonicalFile().toPath();
-          } catch (IOException e) {
-            throw new UncheckedIOException(e);
-          }
-        });
-        if (canonicalFile.startsWith(canonicalDir)) {
-          return file;
-        }
+      if (isContained(executor, file)) {
+        return file;
       }
-    } catch (IOException | UncheckedIOException e) {
+    } catch (IOException e) {
       throw new RuntimeException("Failed to resolve block file: " + path, e);
     }
     throw new RuntimeException("Block file " + path
       + " resolves outside the executor's registered local directories");
+  }
+
+  /**
+   * Whether {@code file} resolves to a path under one of the executor's local dirs, compared with
+   * the canonical form pinned at registration or reload. A dir with no pin is resolved for this
+   * check only.
+   */
+  private boolean isContained(ExecutorShuffleInfo executor, File file) throws IOException {
+    Path canonicalFile = file.getCanonicalFile().toPath();
+    for (String localDir : executor.localDirs) {
+      Path canonicalDir = canonicalLocalDirs.get(localDir);
+      if (canonicalDir == null) {
+        canonicalDir = new File(localDir).getCanonicalFile().toPath();
+      }
+      if (canonicalFile.startsWith(canonicalDir)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -456,6 +559,12 @@ public class ExternalShuffleBlockResolver {
         String.format("Executor is not registered (appId=%s, execId=%s)", appId, execId));
     }
     int numRemovedBlocks = 0;
+    // The path is always checked before deleting, whatever verifyBlockPathsAtRead says. Checking
+    // the parent dir is enough, since File.delete() removes a link in the last path component, not
+    // its target. So each parent dir is checked once per batch. This is best effort: a dir an
+    // application swaps during the batch can still redirect a delete, as on master, which does not
+    // check at all.
+    Map<File, Boolean> containedParentDirs = new HashMap<>();
     for (String blockId : blockIds) {
       try {
         validateBlockId(blockId);
@@ -466,6 +575,18 @@ public class ExternalShuffleBlockResolver {
       }
       File file = new File(
         ExecutorDiskUtils.getFilePath(executor.localDirs, executor.subDirsPerLocalDir, blockId));
+      boolean contained = containedParentDirs.computeIfAbsent(file.getParentFile(), dir -> {
+        try {
+          return isContained(executor, dir);
+        } catch (IOException e) {
+          return false;
+        }
+      });
+      if (!contained) {
+        logger.warn("Skipping block whose path could not be verified: {}",
+          MDC.of(LogKeys.BLOCK_ID, blockId));
+        continue;
+      }
       if (file.delete()) {
         numRemovedBlocks++;
       } else {
