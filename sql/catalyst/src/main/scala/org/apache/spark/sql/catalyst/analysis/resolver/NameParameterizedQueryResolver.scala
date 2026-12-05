@@ -23,6 +23,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, NameParameterizedQuery}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  Cast,
   CreateArray,
   CreateMap,
   CreateNamedStruct,
@@ -139,6 +140,10 @@ class NameParameterizedQueryResolver(
   private def isNotAllowed(expression: Expression): Boolean = expression.exists {
     case _: Literal | _: CreateArray | _: CreateNamedStruct | _: CreateMap | _: MapFromArrays |
         _: MapFromEntries | _: VariableReference | _: Alias =>
+      false
+    // A cast of a literal is a typed literal. For example, PySpark's `lit` casts NumPy
+    // scalars such as `numpy.int64(1)` back to their own type.
+    case Cast(_: Literal, _, _, _) =>
       false
     case _ => true
   }

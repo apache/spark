@@ -15,9 +15,12 @@
 # limitations under the License.
 #
 
+import unittest
 
 from pyspark.sql import Row
+from pyspark.sql import functions as F
 from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.utils import have_numpy
 
 
 class SQLTestsMixin:
@@ -218,6 +221,29 @@ class SQLTestsMixin:
         self.assertEqual(df3.count(), 6)
         self.assertEqual(df3.take(1), [Row(id=4)])
         self.assertEqual(df3.tail(1), [Row(id=9)])
+
+    @unittest.skipIf(not have_numpy, "NumPy is required for this test.")
+    def test_args_numpy_scalars(self):
+        import numpy as np
+
+        values = [
+            (np.int8(1), "tinyint", 1),
+            (np.int16(2), "smallint", 2),
+            (np.int32(3), "int", 3),
+            (np.int64(4), "bigint", 4),
+            (np.float32(1.5), "float", 1.5),
+            (np.float64(2.5), "double", 2.5),
+            (np.bool_(True), "boolean", True),
+        ]
+        for value, type_name, expected in values:
+            with self.subTest(value=value):
+                row = self.spark.sql("SELECT typeof(:a) AS t, :a AS v", args={"a": value}).first()
+                self.assertEqual((row.t, row.v), (type_name, expected))
+                row = self.spark.sql("SELECT typeof(?) AS t, ? AS v", args=[value, value]).first()
+                self.assertEqual((row.t, row.v), (type_name, expected))
+
+        row = self.spark.sql("SELECT :a AS v", args={"a": F.lit(np.int64(5))}).first()
+        self.assertEqual(row.v, 5)
 
     def test_lit_time(self):
         import datetime
