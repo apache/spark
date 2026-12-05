@@ -278,8 +278,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           }
         // case 2 in the StreamingSymmetricHashJoinExec docs
         // A cast of arithmetic over a column, such as CAST(expirySec + 3600 AS TIMESTAMP), and a
-        // cast that can fail are not picked, so such an input keeps the fallback of earlier
-        // versions to its event time, see StreamingJoinHelper.stateEviction.
+        // cast that can fail outside TRY mode are not picked, so such an input is not evicted.
+        // Only the legacy mode and a restored checkpoint keep evicting it by its event time with
+        // the cutoff solved over the whole input; see StreamingJoinHelper.stateEviction.
         case eviction @ JoinStateEviction.ByValue(column, bounds, cast) =>
           val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
           def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(

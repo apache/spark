@@ -8751,7 +8751,7 @@
     "subClass" : {
       "UNEVALUABLE_BOUND" : {
         "message" : [
-          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join."
+          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP that can fail on a malformed value outside TRY mode, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join, or use `try_cast` for a cast that can fail."
         ]
       }
     },

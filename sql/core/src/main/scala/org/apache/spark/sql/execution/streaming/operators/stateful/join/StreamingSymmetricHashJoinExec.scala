@@ -463,9 +463,11 @@ case class StreamingSymmetricHashJoinExec(
               log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
               log"without limit: its join condition bounds it only through a column or " +
               log"expression that state eviction cannot evaluate exactly, such as a numeric " +
-              log"column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time " +
-              log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
-              log"for example a column that `timestamp_seconds` computes before the join.")
+              log"column, a cast to TIMESTAMP that can fail on a malformed value outside TRY " +
+              log"mode, or arithmetic inside a cast. Bound the event time of that input, or a " +
+              log"TIMESTAMP column of it, by the other input's watermark, for example a column " +
+              log"that `timestamp_seconds` computes before the join, or use `try_cast` for a " +
+              log"cast that can fail.")
           case JoinStateEviction.ByValue(_, false, _) if !evictionRules.legacyMode =>
             // With a new checkpoint, an input that the condition bounds only through what
             // eviction can't evaluate is not evicted, so the query needs another bound too.

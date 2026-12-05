@@ -332,54 +332,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A restored outer join that state formats 1 to 3 switch to the new eviction, and whose left
-  // input only a cast from STRING outside TRY mode bounds, fails at restart. The same checkpoint
-  // then runs with the condition rewritten to try_cast, which eviction evaluates exactly.
-  // TODO: run it once JoinEvictionRules.restoredOuterJoinKeepsWholeInputFallback is false.
-  ignore("a restored outer join bounded only through a cast that can fail restarts after the " +
-      "try_cast rewrite") {
-    withJoinConf(2) {
-      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-        withTempDir { checkpoint =>
-          val leftInput = MemoryStream[(Int, Long, String)]
-          val rightInput = MemoryStream[(Int, Long)]
-          withSQLConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> "false") {
-            testStream(joinWithCastEnd(leftInput, rightInput, $"end"))(
-              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-              StreamProgressLockedActions(Seq(
-                AddData(leftInput, (1, 100L, "1970-01-01 00:33:20")),
-                AddData(rightInput, (9, 100L)))),
-              CheckNewAnswer(),
-              StopStream)
-          }
-          // As a checkpoint of an earlier version, which restores the earlier eviction.
-          removeConfs(checkpoint, legacyEvictionKey)
-          testStream(joinWithCastEnd(leftInput, rightInput, $"end"))(
-            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-            AddData(rightInput, (9, 400L)),
-            ExpectFailure[AnalysisException] { e =>
-              checkError(
-                e.asInstanceOf[AnalysisException],
-                condition = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.RESTORED_CHECKPOINT",
-                parameters = Map("side" -> "left", "joinType" -> "LEFT OUTER"))
-            })
-          testStream(joinWithCastEnd(leftInput, rightInput, $"end",
-              cast = "try_cast(leftEnd AS TIMESTAMP)"))(
-            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-            StreamProgressLockedActions(Seq(
-              AddData(leftInput, (8, 400L, "1970-01-02 00:00:00")),
-              AddData(rightInput, (9, 400L)))),
-            CheckNewAnswer(),
-            // The watermark is 340 s, below the bound of the row of key 1.
-            AddData(rightInput, (9, 400L)),
-            CheckNewAnswer(),
-            AddData(rightInput, (1, 460L)),
-            CheckNewAnswer(Row(1, 460L, 100L)))
-        }
-      }
-    }
-  }
-
   // A TIMESTAMP_NTZ and a numeric source, besides the DATE of the tests above. The left rows match
   // right rows up to 2000 s.
   for {
