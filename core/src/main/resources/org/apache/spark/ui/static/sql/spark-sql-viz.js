@@ -605,17 +605,68 @@ function downloadPlanBlob(b, ext) {
   link.click();
 }
 
-document.getElementById("plan-viz-download-btn").addEventListener("click", async function () {
+/*
+ * Build the CSS for the exported SVG from the live page's already-loaded stylesheets
+ * (document.styleSheets) rather than a fresh fetch, since a reverse proxy in front of the
+ * Spark UI can mishandle an ad hoc fetch and return unrelated HTML instead of CSS. Only
+ * spark-sql-viz.css and bootstrap.min.css are read -- detailed-mode metrics tables use
+ * Bootstrap's `table`/`table-bordered` classes, while other loaded stylesheets (DataTables,
+ * vis-timeline, webui.css) are irrelevant to the plan viz and would bloat every download.
+ *
+ * When `svg` (the cloned node being exported) is given, a rule is kept only if its selector
+ * has no class (e.g. `:root`) or a class actually used in that SVG; this cuts a typical
+ * download from ~238KB to the tens of KB, since most of bootstrap.min.css doesn't apply. A
+ * `:not(.foo)` selector is always kept regardless, since it typically matches when `.foo` is
+ * ABSENT -- filtering it by class presence would invert its meaning and silently drop
+ * styling. Without `svg`, every rule from the two stylesheets is kept.
+ */
+function getPlanVizStylesheetText(svg) {
+  const relevantHrefSuffixes = ["/static/sql/spark-sql-viz.css", "/static/bootstrap.min.css"];
+  const usedClasses = svg
+    ? new Set(Array.from(svg.querySelectorAll("[class]")).flatMap((el) => Array.from(el.classList)))
+    : null;
+
+  function isRuleRelevant(rule) {
+    if (!usedClasses) return true;
+    if (typeof rule.selectorText !== "string") return false;
+    if (rule.selectorText.includes(":not(")) return true;
+    const classesInSelector = rule.selectorText.match(/\.[a-zA-Z0-9_-]+/g);
+    if (!classesInSelector) return true;
+    return classesInSelector.some((cls) => usedClasses.has(cls.slice(1)));
+  }
+
+  const matchedSuffixes = new Set();
+  let cssText = "";
+  for (const sheet of document.styleSheets) {
+    if (!sheet.href) continue;
+    const suffix = relevantHrefSuffixes.find((s) => sheet.href.endsWith(s));
+    if (!suffix) continue;
+    matchedSuffixes.add(suffix);
+    let rules;
+    try {
+      rules = sheet.cssRules;
+    } catch (e) {
+      continue; // Cross-origin stylesheets throw when their rules are accessed; skip them.
+    }
+    if (!rules) continue;
+    for (const rule of rules) {
+      if (isRuleRelevant(rule)) {
+        cssText += rule.cssText + "\n";
+      }
+    }
+  }
+  relevantHrefSuffixes.filter((suffix) => !matchedSuffixes.has(suffix)).forEach((suffix) => {
+    console.warn("Plan viz SVG download: expected stylesheet not found: " + suffix);
+  });
+  return cssText;
+}
+
+document.getElementById("plan-viz-download-btn").addEventListener("click", function () {
   const format = document.getElementById("plan-viz-format-select").value;
   let blob;
   if (format === "svg") {
     const svg = planVizContainer().select("svg").node().cloneNode(true);
-    let css = "";
-    try {
-      css = await fetch(uiRoot + "/static/sql/spark-sql-viz.css").then((resp) => resp.text());
-    } catch (e) {
-      console.error("Failed to fetch CSS for SVG download", e);
-    }
+    const css = getPlanVizStylesheetText(svg);
     d3.select(svg).insert("style", ":first-child").text(css);
     // Reset any pan/zoom transform on the cloned SVG so the exported file
     // shows the natural plan, independent of the user's current view state.
