@@ -51,11 +51,15 @@ class PushDownUtilsSuite extends SparkFunSuite with SQLHelper {
       // Pruning keeps the root metadata with the full declaration, even when only one nested
       // field is read. That declaration must not put "dropped" back into the reader schema.
       val expected = schemaOf(StructType(Seq(retained)))
-      val readField = tableSchema("a").copy(
-        dataType = CharVarcharUtils.replaceCharVarcharWithStringAlways(expected("a").dataType))
-      val output = PushDownUtils.toOutputAttrs(StructType(Seq(readField)), relation)
-      assert(output.head.dataType === expected("a").dataType)
-      assert(output.head.exprId === relation.output.head.exprId)
+      val readMaps = Seq(MapType(StringType, StringType), MapType(VarcharType(8), CharType(3)))
+      for (readMap <- readMaps) {
+        val read = retained.copy(dataType = readMap.copy(valueContainsNull = false))
+        val readField = tableSchema("a").copy(
+          dataType = schemaOf(StructType(Seq(read)))("a").dataType)
+        val output = PushDownUtils.toOutputAttrs(StructType(Seq(readField)), relation)
+        assert(output.head.dataType === expected("a").dataType)
+        assert(output.head.exprId === relation.output.head.exprId)
+      }
     }
   }
 

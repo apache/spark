@@ -127,21 +127,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   /**
-   * Restores declared bounds on unbounded strings. With read-side checks, the checked type
-   * is the declaration even if the reader reported different bounds. In either case keep
-   * the reader's layout, metadata, nullability and collation.
+   * Restores the string types that expressions were analyzed against, even when the reader
+   * reports different bounds. Keeps the reader's layout, metadata, nullability and collation.
    */
-  private[sql] def restoreCharVarcharType(
-      dt: DataType,
-      declared: DataType,
-      readMode: Option[CharVarcharReadMode] = None): DataType = {
+  private[sql] def restoreCharVarcharType(dt: DataType, declared: DataType): DataType = {
     if (dt == declared) dt else mapStringLeaves(dt, declared) { (read, target) =>
-      if (read.collationId == target.collationId &&
-          (StringHelper.isPlainString(read) || readMode.contains(CharVarcharReadMode.Check))) {
-        target
-      } else {
-        read
-      }
+      if (read.collationId == target.collationId) target else read
     }
   }
 
