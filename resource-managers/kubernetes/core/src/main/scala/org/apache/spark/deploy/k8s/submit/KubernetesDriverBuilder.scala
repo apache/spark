@@ -82,6 +82,7 @@ class KubernetesDriverBuilder {
       new BasicDriverFeatureStep(conf),
       new DriverKubernetesCredentialsFeatureStep(conf),
       new DriverServiceFeatureStep(conf),
+      new DriverUIServiceFeatureStep(conf),
       new NetworkPolicyFeatureStep(conf),
       new MountSecretsFeatureStep(conf),
       new EnvSecretsFeatureStep(conf),
