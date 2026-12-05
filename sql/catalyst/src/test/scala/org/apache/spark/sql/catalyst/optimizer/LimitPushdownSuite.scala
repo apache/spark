@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, Gener
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.IntegerType
 
 class LimitPushdownSuite extends PlanTest {
@@ -396,6 +397,33 @@ class LimitPushdownSuite extends PlanTest {
     comparePlans(
       Optimize.execute(x.join(top5.subquery("y"), RightOuter, condition).limit(3).analyze),
       Limit(3, x.join(LocalLimit(3, top5.subquery("y")), RightOuter, condition)).analyze)
+  }
+
+  test("OFFSET output ordering: keep an ordered GlobalLimit during limit pushdown") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true", SQLConf.ORDER_BY_ORDINAL.key -> "false") {
+      val top = GlobalLimit(3, Offset(1, LocalLimit(4, testRelation.orderBy($"a".asc))))
+      comparePlans(
+        Optimize.execute(Union(top, testRelation2).limit(1).analyze),
+        Limit(1, Union(LocalLimit(1, top), LocalLimit(1, testRelation2))).analyze)
+
+      val condition = Some("x.a".attr === "y.a".attr)
+      comparePlans(
+        Optimize.execute(top.subquery("x").join(y, LeftOuter, condition).limit(1).analyze),
+        Limit(1, LocalLimit(1, top.subquery("x")).join(y, LeftOuter, condition)).analyze)
+      comparePlans(
+        Optimize.execute(x.join(top.subquery("y"), RightOuter, condition).limit(1).analyze),
+        Limit(1, x.join(LocalLimit(1, top.subquery("y")), RightOuter, condition)).analyze)
+
+      val child = top.analyze
+      val udf = PythonUDF("pythonUDF", null, IntegerType, Seq(child.output.head),
+        PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true)
+      val result = AttributeReference("f", IntegerType)()
+      comparePlans(
+        Optimize.execute(Limit(1, BatchEvalPython(Seq(udf), child.output, Seq(result), child))
+          .analyze),
+        Limit(1, BatchEvalPython(
+          Seq(udf), child.output, Seq(result), LocalLimit(1, child))).analyze)
+    }
   }
 
   test("SPARK-62092: the GlobalLimit stays when a Project or Filter sits above the Sort") {

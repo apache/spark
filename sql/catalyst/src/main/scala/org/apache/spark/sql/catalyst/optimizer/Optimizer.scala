@@ -948,6 +948,7 @@ object LimitPushDown extends Rule[LogicalPlan] {
   // Whether `plan` outputs the rows of a global Sort in the sort order.
   private def outputsGlobalSortOrder(plan: LogicalPlan): Boolean = plan match {
     case s: Sort => s.global
+    case o: Offset => outputsGlobalSortOrder(o.child)
     case p: OrderPreservingUnaryNode => outputsGlobalSortOrder(p.child)
     // A Python UDF evaluation returns each row in the order it read it.
     case p: BaseEvalPython => outputsGlobalSortOrder(p.child)

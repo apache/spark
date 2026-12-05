@@ -35,7 +35,10 @@ import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NullPropagation}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, Offset, OneRowRelation, Project,
+  Sort
+}
 import org.apache.spark.sql.catalyst.util.RandomUUIDGenerator
 import org.apache.spark.sql.connector.FakeV2Provider
 import org.apache.spark.sql.execution.{FilterExec, LogicalRDD, QueryExecution, SortExec, WholeStageCodegenExec}
@@ -648,6 +651,47 @@ class DataFrameSuite extends SharedSparkSession
     checkAnswer(
       mapData.offset(99),
       mapData.collect().drop(99))
+  }
+
+  for (adaptive <- Seq(false, true); api <- Seq("SQL", "DataFrame")) {
+    test(s"OFFSET output ordering: local sort through $api with AQE=$adaptive") {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+        val query = if (api == "SQL") {
+          sql(
+            """
+              |SELECT p, v FROM (
+              |  SELECT id AS v, CAST(id % 3 AS INT) AS p
+              |  FROM range(0, 12, 1, 3) SORT BY p OFFSET 1
+              |) SORT BY p
+              |""".stripMargin)
+        } else {
+          spark.range(0, 12, 1, 3)
+            .select($"id".as("v"), ($"id" % 3).cast("int").as("p"))
+            .sortWithinPartitions($"p")
+            .offset(1)
+            .sortWithinPartitions($"p")
+            .select($"p", $"v")
+        }
+        val rows = query.collect().toSeq
+        assert(rows.size == 11)
+        assert(rows.map(_.getLong(1)).distinct.size == 11)
+        rows.foreach { row =>
+          val value = row.getLong(1)
+          assert(value >= 0 && value < 12 && row.getInt(0) == (value % 3).toInt)
+        }
+        val keys = rows.map(_.getInt(0))
+        assert(keys == keys.sorted, s"Rows are not sorted by p: $rows")
+        val plan = query.queryExecution.optimizedPlan
+        assert(plan.exists {
+          case sort: Sort if !sort.global && sort.child.exists(_.isInstanceOf[Offset]) =>
+            sort.order.exists(_.child.references.exists(_.name == "p"))
+          case _ => false
+        }, s"Expected a local sort above OFFSET: $plan")
+      }
+    }
   }
 
   test("limit with offset") {

@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, NullsFirst, SortOrder}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Offset, Sort}
 import org.apache.spark.sql.execution.{QueryExecution, SortExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -206,6 +206,70 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
             |""".stripMargin)
         executeAndCheckOrdering(hasLogicalSort = true, orderingMatched = true) {
           sql("INSERT INTO t SELECT i, k, j FROM t0 ORDER BY j")
+        }
+      }
+    }
+  }
+
+  for (adaptive <- Seq(false, true); writeType <- Seq("INSERT", "CTAS")) {
+    test(s"OFFSET output ordering: partitioned $writeType with AQE=$adaptive") {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+          SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0",
+          SQLConf.MAX_RECORDS_PER_FILE.key -> "0",
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+        withTable("t") {
+          if (writeType == "INSERT") {
+            sql("CREATE TABLE t (v BIGINT, p INT) USING parquet PARTITIONED BY (p)")
+          }
+          val source = "SELECT id AS v, CAST(id % 3 AS INT) AS p " +
+            "FROM range(0, 30, 1, 3) SORT BY p OFFSET 1"
+          val command = if (writeType == "INSERT") {
+            s"INSERT INTO t $source"
+          } else {
+            s"CREATE TABLE t USING parquet PARTITIONED BY (p) AS $source"
+          }
+
+          @volatile var plannedWrite: LogicalPlan = null
+          val listener = new QueryExecutionListener {
+            override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+              qe.optimizedPlan match {
+                case write: V1WriteCommand => plannedWrite = write.query
+                case _ =>
+              }
+            }
+            override def onFailure(
+                funcName: String, qe: QueryExecution, exception: Exception): Unit = {}
+          }
+          spark.listenerManager.register(listener)
+          try {
+            sql(command)
+            sparkContext.listenerBus.waitUntilEmpty()
+            assert(plannedWrite.isInstanceOf[WriteFiles], s"Unexpected plan: $plannedWrite")
+            val query = plannedWrite.asInstanceOf[WriteFiles].child
+            assert(query.exists {
+              case sort: Sort if !sort.global && sort.child.exists(_.isInstanceOf[Offset]) =>
+                sort.order match {
+                  case Seq(SortOrder(attr: AttributeReference, Ascending, _, _)) => attr.name == "p"
+                  case _ => false
+                }
+              case _ => false
+            }, s"Expected a partition sort above OFFSET: $query")
+            assert(FileFormatWriter.outputOrderingMatched)
+
+            val rows = spark.table("t").select("v", "p").collect()
+            assert(rows.length == 29)
+            assert(rows.map(_.getLong(0)).distinct.length == 29)
+            rows.foreach { row =>
+              val value = row.getLong(0)
+              assert(value >= 0 && value < 30 && row.getInt(1) == (value % 3).toInt)
+            }
+          } finally {
+            spark.listenerManager.unregister(listener)
+          }
         }
       }
     }
