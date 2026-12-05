@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.spark.executor
+package org.apache.spark
 
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -30,10 +30,10 @@ import org.apache.spark.internal.LogKeys
  * @param logUrlPattern the custom log url pattern, or None if none applies
  * @param logUrlConfKey the config key that sets the pattern, used in log messages
  */
-private[spark] class ExecutorLogUrlHandler(
+private[spark] class LogUrlHandler(
     logUrlPattern: Option[String],
     logUrlConfKey: String) extends Logging {
-  import ExecutorLogUrlHandler._
+  import LogUrlHandler._
 
   private val informedForMissingAttributes = new AtomicBoolean(false)
 
@@ -106,6 +106,6 @@ private[spark] class ExecutorLogUrlHandler(
   }
 }
 
-private[spark] object ExecutorLogUrlHandler {
+private[spark] object LogUrlHandler {
   val CUSTOM_URL_PATTERN_REGEX: Regex = "\\{\\{([A-Za-z0-9_\\-]+)\\}\\}".r
 }

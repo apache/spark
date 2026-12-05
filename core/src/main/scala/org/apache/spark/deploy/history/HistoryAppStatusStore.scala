@@ -17,8 +17,7 @@
 
 package org.apache.spark.deploy.history
 
-import org.apache.spark.{SparkConf, SparkContext}
-import org.apache.spark.executor.ExecutorLogUrlHandler
+import org.apache.spark.{LogUrlHandler, SparkConf, SparkContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.History._
 import org.apache.spark.status.AppStatusStore
@@ -55,10 +54,10 @@ private[spark] class HistoryAppStatusStore(
   private val hasCustomLogUrlPattern: Boolean =
     logUrlPattern.nonEmpty || driverLogUrlPattern.nonEmpty
 
-  private val logUrlHandler = new ExecutorLogUrlHandler(logUrlPattern, CUSTOM_EXECUTOR_LOG_URL.key)
+  private val logUrlHandler = new LogUrlHandler(logUrlPattern, CUSTOM_EXECUTOR_LOG_URL.key)
 
   private val driverLogUrlHandler =
-    new ExecutorLogUrlHandler(driverLogUrlPattern, CUSTOM_DRIVER_LOG_URL.key)
+    new LogUrlHandler(driverLogUrlPattern, CUSTOM_DRIVER_LOG_URL.key)
 
   override def executorList(activeOnly: Boolean): Seq[v1.ExecutorSummary] = {
     val execList = super.executorList(activeOnly)
