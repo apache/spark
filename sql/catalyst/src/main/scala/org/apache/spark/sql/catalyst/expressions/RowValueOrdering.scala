@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkException
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -26,10 +27,12 @@ import org.apache.spark.sql.internal.SQLConf
  * a NULL field makes the result unknown unless an earlier field decides it: `(a, b) < (x, y)` is
  * `a < x OR (a = x AND b < y)`.
  *
- * That form reads every field but the last twice. The parser builds this expression through the
- * internal function registry, so it is created over resolved fields and can bind each of those
- * fields once with [[With]], as [[Between]] binds its input. A nondeterministic or expensive field
- * is then evaluated once per row.
+ * It is built as `IF(a = x, b < y, a < x)`, which gives the same result, NULL included. Only the
+ * predicate of IF is always evaluated, so subexpression elimination does not evaluate a field
+ * early that an enclosing AND or OR operand guards, such as `10 / x` in
+ * `x = 0 OR (10 / x, b) < (5, 1)`. Every field but the last is read twice. The parser builds this
+ * expression through the internal function registry, so it is created over resolved fields and
+ * can bind each nondeterministic one of them once with [[With]], so that both reads see one value.
  */
 case class RowValueOrdering private (
     symbol: String,
@@ -63,8 +66,8 @@ object RowValueOrdering {
 
   def apply(symbol: String, left: Seq[Expression], right: Seq[Expression]): RowValueOrdering = {
     if (left.length < 2 || left.length != right.length) {
-      throw SparkException.internalError(
-        s"Row value ordering needs two rows of the same degree, got $left and $right.")
+      throw QueryCompilationErrors.wrongNumArgsError(
+        functionNames(symbol), Seq("an even number of at least 4"), left.length + right.length)
     }
     type Compare = (Expression, Expression) => Expression
     val (strict, last): (Compare, Compare) = symbol match {
@@ -77,14 +80,18 @@ object RowValueOrdering {
     val pairs = left.zip(right)
     def lexicographic(leading: Seq[(Expression, Expression)]): Expression = {
       leading.foldRight(last(pairs.last._1, pairs.last._2)) { case ((l, r), rest) =>
-        Or(strict(l, r), And(EqualTo(l, r), rest))
+        If(EqualTo(l, r), rest, strict(l, r))
       }
     }
-    val replacement = if (SQLConf.get.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
+    val leading = pairs.init.flatMap { case (l, r) => Seq(l, r) }
+    val bound = leading.indices.filterNot(leading(_).deterministic)
+    val replacement = if (bound.isEmpty || SQLConf.get.getConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR)) {
       lexicographic(pairs.init)
     } else {
-      With(pairs.init.flatMap { case (l, r) => Seq(l, r) }: _*) { refs =>
-        lexicographic(refs.grouped(2).map { case Seq(l, r) => (l, r) }.toSeq)
+      With(bound.map(leading): _*) { refs =>
+        val refAt = bound.zip(refs).toMap
+        val fields = leading.indices.map(i => refAt.getOrElse(i, leading(i)))
+        lexicographic(fields.grouped(2).map { case Seq(l, r) => (l, r) }.toSeq)
       }
     }
     new RowValueOrdering(symbol, left, right, replacement)

@@ -8833,10 +8833,12 @@ object SQLConf {
       .internal()
       .doc("When true, comparisons between row value constructors such as (a, b) < (1, 2), " +
         "and (a, b) IS [NOT] NULL, treat the row as a struct, so a NULL field compares as a " +
-        "value that sorts first and the row is never NULL. When false, a comparison between " +
-        "row value constructors of the same degree compares field by field and is NULL when " +
-        "a NULL field decides it, (a, b) IS NULL is true when every field is NULL and " +
-        "(a, b) IS NOT NULL is true when no field is NULL, as in the SQL standard.")
+        "value that sorts first and the row is never NULL. When false, =, <>, <, <=, > and >= " +
+        "between row value constructors of the same degree compare field by field and are " +
+        "NULL when a NULL field decides them, (a, b) IS NULL is true when every field is NULL " +
+        "and (a, b) IS NOT NULL is true when no field is NULL, as in the SQL standard. Row " +
+        "values with a star field, the inner fields of nested row values, <=>, IN, BETWEEN " +
+        "and ASOF JOIN match conditions compare structs either way.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

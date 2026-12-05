@@ -5506,14 +5506,19 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
       Seq(Row(0), Row(1), Row(2)))
 
-    // Column fields are inlined, so the field-wise predicates still reach the scan.
-    withTable("row_value_t") {
-      sql("CREATE TABLE row_value_t USING parquet AS SELECT 1 AS w, 2 AS b")
-      val df = sql("SELECT * FROM row_value_t WHERE (w, b) < (1, 3)")
-      checkAnswer(df, Row(1, 2))
-      assert(df.queryExecution.executedPlan.toString.contains(
-        "PushedFilters: [Or(LessThan(w,1),And(EqualTo(w,1),LessThan(b,3)))]"))
+    // A field stays under the AND or OR operand that guards it.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("row_value_t") {
+        sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
+        checkAnswer(
+          sql("SELECT x = 0 OR (10 / x, 1) < (5, 2) FROM row_value_t"),
+          Seq(Row(true), Row(false)))
+        checkAnswer(
+          sql("SELECT x FROM row_value_t WHERE x <> 0 AND (10 / x, 1) >= (10, 1)"),
+          Seq(Row(1)))
+      }
     }
+
   }
 }
 

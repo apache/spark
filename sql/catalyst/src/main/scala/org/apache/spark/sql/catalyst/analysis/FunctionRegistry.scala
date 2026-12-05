@@ -1275,7 +1275,7 @@ object FunctionRegistry {
         FunctionIdentifier(name),
         new ExpressionInfo(classOf[RowValueOrdering].getCanonicalName, name),
         (fields: Seq[Expression]) => {
-          val (left, right) = fields.splitAt(fields.length / 2)
+          val (left, right) = fields.splitAt((fields.length + 1) / 2)
           RowValueOrdering(symbol, left, right)
         })
     }
