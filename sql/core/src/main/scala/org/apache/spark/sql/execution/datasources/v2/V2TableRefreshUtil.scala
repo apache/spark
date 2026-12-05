@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Util
+import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.util.SchemaValidationMode
@@ -43,9 +44,10 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Tables with time travel specifications and changelogs with an explicit ending bound are
-   * skipped because they reference captured historical data.
-   * Open-ended changelogs are refreshed even when only versioned tables are refreshed.
+   * Relations from the active transaction's catalog are left unchanged: analysis has already
+   * rebound them through that catalog to pin their state. Tables with time travel specifications
+   * and changelogs with an explicit ending bound are also skipped. For other catalogs,
+   * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *
    * Schema validation mode depends on the underlying plan. Commands, for instance,
    * prohibit any schema changes while queries permit adding columns.
@@ -53,13 +55,16 @@ private[sql] object V2TableRefreshUtil extends Logging {
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
+   * @param transaction active transaction whose catalog relations must remain unchanged
    * @return plan with refreshed table metadata
    */
   def refresh(
       spark: SparkSession,
       plan: LogicalPlan,
-      versionedOnly: Boolean = false): LogicalPlan = {
-    refresh(spark, plan, versionedOnly, determineSchemaValidationMode(plan))
+      versionedOnly: Boolean = false,
+      transaction: Option[Transaction] = None): LogicalPlan = {
+    refresh(
+      spark, plan, versionedOnly, determineSchemaValidationMode(plan), transaction)
   }
 
   /**
@@ -71,24 +76,30 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Tables with time travel specifications and changelogs with an explicit ending bound are
-   * skipped because they reference captured historical data.
-   * Open-ended changelogs are refreshed even when only versioned tables are refreshed.
+   * Relations from the active transaction's catalog are left unchanged: analysis has already
+   * rebound them through that catalog to pin their state. Tables with time travel specifications
+   * and changelogs with an explicit ending bound are also skipped. For other catalogs,
+   * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
    * @param versionedOnly indicates whether to refresh only versioned tables
    * @param schemaValidationMode schema validation mode to use
+   * @param transaction active transaction whose catalog relations must remain unchanged
    * @return plan with refreshed table metadata
    */
   def refresh(
       spark: SparkSession,
       plan: LogicalPlan,
       versionedOnly: Boolean,
-      schemaValidationMode: SchemaValidationMode): LogicalPlan = {
+      schemaValidationMode: SchemaValidationMode,
+      transaction: Option[Transaction]): LogicalPlan = {
     val currentTables = mutable.HashMap.empty[CurrentTableKey, Table]
     val currentChangelogs = mutable.HashMap.empty[ChangelogCacheKey, ChangelogTable]
     plan transformWithSubqueries {
+      // Analysis has already loaded these relations through the transaction's pinning catalog.
+      case r: DataSourceV2Relation
+          if transaction.exists(txn => r.catalog.exists(_.name == txn.catalog.name)) => r
       case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
           if isRefreshEligible(r, versionedOnly) =>
         val currentTable = r.table match {
