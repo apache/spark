@@ -50,9 +50,16 @@ object SparkPipelines extends Logging {
     sparkSubmitArgs ++ Seq(pipelinesCliFile) ++ pipelinesArgs
   }
 
+  /** The pipeline commands that run a pipeline, and so need a Spark Connect server. */
+  private val commandsThatNeedServer = Set("run", "dry-run")
+
   /**
    * Split the arguments into spark-submit args (--master, --remote, etc.) and pipeline args
    * (run, --spec, etc.).
+   *
+   * `run` and `dry-run` need `--remote` because a local server's in-memory catalog forgets the
+   * tables while their storage stays. `init` and help need no server and still get
+   * `--remote local`.
    */
   private def splitArgs(args: Array[String]): (Seq[String], Seq[String]) = {
     val sparkSubmitArgs = new ArrayBuffer[String]()
@@ -103,11 +110,33 @@ object SparkPipelines extends Logging {
       }
     }
 
+    if (pipelineCommand(pipelinesArgs.toSeq).exists(commandsThatNeedServer.contains) &&
+        !pipelinesArgs.exists(Seq("-h", "--help").contains) &&
+        !remote.startsWith("sc://")) {
+      logError(
+        log"A pipeline run needs a Spark Connect server, and only --remote chooses it. Start " +
+          log"one, for example with sbin/start-connect-server.sh, and pass its address with " +
+          log"--remote sc://host:port.")
+      throw SparkUserAppException(SparkExitCode.EXIT_FAILURE)
+    }
+
     sparkSubmitArgs += "--conf"
     sparkSubmitArgs += s"$SPARK_API_MODE=connect"
     sparkSubmitArgs += "--remote"
     sparkSubmitArgs += remote
     (sparkSubmitArgs.toSeq, pipelinesArgs.toSeq)
+  }
+
+  /**
+   * Returns the first positional pipeline argument, the command, skipping options. `--name`
+   * takes a value, which is skipped.
+   */
+  @scala.annotation.tailrec
+  private def pipelineCommand(pipelinesArgs: Seq[String]): Option[String] = pipelinesArgs match {
+    case "--name" +: rest => pipelineCommand(rest.drop(1))
+    case arg +: rest if arg.startsWith("-") => pipelineCommand(rest)
+    case arg +: _ => Some(arg)
+    case _ => None
   }
 
 }
