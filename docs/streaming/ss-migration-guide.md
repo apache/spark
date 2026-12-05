@@ -92,6 +92,15 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
     the single join for such a query, start it from a new checkpoint location.
 
+- Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
+  batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
+  padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
+  also applies to queries restarted from existing checkpoints, so a query whose earlier output
+  contained such matches returns different rows after the upgrade. Null-safe equality (`<=>`)
+  still matches NULL keys. To restore the previous behavior, set
+  `spark.sql.streaming.join.skipNullEqualityKeys.enabled` to `false`. (See
+  [SPARK-61382](https://issues.apache.org/jira/browse/SPARK-61382) for more details.)
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
