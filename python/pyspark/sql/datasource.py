@@ -1600,8 +1600,25 @@ class DataSourceLookupReader(ABC):
         -----
         Every returned row must carry the stored values of the columns that the selected
         predicates read. A value may be NULL only where both the table and the read schema
-        allow one, and a DECIMAL must fit its precision and scale. The results may omit a row
+        allow one. The Python worker rounds a DECIMAL to the scale of its column, half to even,
+        and it must then fit the column's precision. The results may omit a row
         that fails a pushed filter. Do not keep `parameters` after the generator ends.
+
+        Spark fails the task when this method raises an exception, and when its result breaks
+        this contract, for example with an item that is not an `(ordinal, row)` pair, an
+        ordinal out of range, or a row that does not fit the read schema.
+
+        Spark may stop reading the result early, for example when a semi join has decided every
+        stream row or a limit has its rows. It then closes the generator, so `try`/`finally` and
+        `with` blocks run, or it may end the Python worker instead. So do not rely on those
+        blocks for correctness, as for :meth:`close`. When the task ends before Spark has read
+        the result to its end, Spark waits for the generator to stop for at most
+        `spark.python.task.killTimeout`, or 2 seconds when that is 0 or less, and otherwise ends
+        the Python worker and fails the task. As Python checks for the stop between results,
+        the generator fails the task only when it takes longer than that to stop: to reach its
+        next result and then to run its `finally` and `with` blocks.
+
+        `spark.sql.pyspark.dataSource.profiler` does not profile this method or :meth:`close`.
 
         Examples
         --------
@@ -1619,6 +1636,12 @@ class DataSourceLookupReader(ABC):
         Spark calls this method on an executor at most once on each copy of the reader, after
         its last :meth:`lookup` call, when the task ends. Spark may not call it, for example when
         the task is killed, so do not rely on it for correctness.
+
+        This method must return within `spark.python.task.killTimeout`, or within 2 seconds when
+        that is 0 or less; otherwise, Spark ends the Python worker and fails the task. An
+        exception from this method fails the task too. When the task has failed already, that
+        failure stays the task's error, and the failure of this method is added to it as
+        suppressed.
         """
         ...
 
