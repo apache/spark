@@ -367,7 +367,15 @@ private[spark] class MemoryStore(
     val valuesHolder = new SerializedValuesHolder[T](blockId, chunkSize, classTag,
       memoryMode, serializerManager, checksum)
 
-    val res = putIterator(blockId, values, classTag, memoryMode, valuesHolder) match {
+    // On a normal return, ownership of the stream and buffers passes to the memory entry or to the
+    // PartiallySerializedBlock instead.
+    val putResult = Utils.tryWithSafeFailureCallback {
+      putIterator(blockId, values, classTag, memoryMode, valuesHolder)
+    } {
+      valuesHolder.closeOnFailure()
+    }
+
+    val res = putResult match {
       case Right(storedSize) => Right(storedSize)
       case Left(unrollMemoryUsedByThisBlock) =>
         Left(new PartiallySerializedBlock(
@@ -383,7 +391,13 @@ private[spark] class MemoryStore(
           classTag))
     }
 
-    Option(TaskContext.get()).foreach(_.killTaskIfInterrupted())
+    // If the task was killed, the caller never receives a PartiallySerializedBlock, so discard it
+    // to close its still-open stream. The kill is rethrown, so the task is reported as killed.
+    Utils.tryWithSafeFailureCallback {
+      Option(TaskContext.get()).foreach(_.killTaskIfInterrupted())
+    } {
+      res.swap.foreach(_.discard())
+    }
     res
   }
 
@@ -748,7 +762,14 @@ private class SerializedValuesHolder[T](
     // Optionally fold a content checksum over the serialized+compressed plaintext (composed above
     // the sink, below compression).
     val sink = serializerManager.wrapForChecksum(checksum, redirectableStream)
-    ser.serializeStream(serializerManager.wrapForCompression(blockId, sink))
+    val compressedStream = serializerManager.wrapForCompression(blockId, sink)
+    Utils.tryWithSafeFailureCallback {
+      ser.serializeStream(compressedStream)
+    } {
+      // No holder reaches the caller to clean up, so close the compressed stream here.
+      redirectableStream.setOutputStream(OutputStream.nullOutputStream())
+      try compressedStream.close() finally bbos.dispose()
+    }
   }
 
   override def storeValue(value: T): Unit = {
@@ -759,14 +780,40 @@ private class SerializedValuesHolder[T](
     bbos.size
   }
 
+  // Whether `serializationStream` has been closed, so that `closeOnFailure()` does not close it
+  // again after `getBuilder()` did.
+  private[this] var serializationStreamClosed = false
+
   override def getBuilder(): MemoryEntryBuilder[T] = new MemoryEntryBuilder[T] {
     // We successfully unrolled the entirety of this block
     serializationStream.close()
+    serializationStreamClosed = true
 
     override def preciseSize: Long = bbos.size
 
     override def build(): MemoryEntry[T] =
       SerializedMemoryEntry[T](bbos.toChunkedByteBuffer, memoryMode, classTag)
+  }
+
+  /**
+   * Releases the resources held by this holder after unrolling failed with an exception: closes
+   * the serialization stream, which frees resources such as native compression contexts, and
+   * disposes of the buffers written so far. It is a no-op for resources already handed off by
+   * `getBuilder()` or `build()`. It must not be called once this holder's stream and buffers have
+   * been handed to a [[PartiallySerializedBlock]].
+   */
+  def closeOnFailure(): Unit = {
+    try {
+      if (!serializationStreamClosed) {
+        serializationStreamClosed = true
+        // close() might write buffered data or end-of-stream markers, so discard that output.
+        redirectableStream.setOutputStream(OutputStream.nullOutputStream())
+        serializationStream.close()
+      }
+    } finally {
+      // This does not allocate, and it is a no-op if `build()` handed the buffers to an entry.
+      bbos.dispose()
+    }
   }
 }
 
