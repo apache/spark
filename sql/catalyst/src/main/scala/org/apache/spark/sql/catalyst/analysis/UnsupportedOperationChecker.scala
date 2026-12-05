@@ -159,58 +159,6 @@ object UnsupportedOperationChecker extends Logging {
   }
 
   /**
-   * Fails a stream-stream outer join without a watermark in the join keys when an input whose
-   * unmatched rows it emits has an event time, but [[StreamingJoinHelper.stateEviction]] does not
-   * evict it, with the rules that the checkpoint restores, because no conjunct in which the other
-   * input's watermark has a positive sign bounds it: only constant-only conjuncts, or ones in which
-   * that watermark has a negative sign, do. The check at query start, in
-   * [[checkForStreamStreamJoinWatermark]], runs before the confs of the checkpoint are restored, so
-   * it takes every range conjunct, as earlier versions do. The join itself fails an emitted input
-   * that it does not evict for any other reason, see `StreamingSymmetricHashJoinExec`; this check
-   * runs first and names this cause. It takes the optimized plan, whose join conditions eviction
-   * uses.
-   */
-  def checkStreamStreamOuterJoinCutoffs(plan: LogicalPlan): Unit = {
-    val rules = JoinEvictionRules.fromConf(SQLConf.get)
-    if (rules.cutoffConjuncts == CutoffConjuncts.AnySign) {
-      return
-    }
-    plan.foreach {
-      case join @ Join(left, right, joinType @ (LeftOuter | RightOuter | FullOuter), condition, _)
-          if left.isStreaming && right.isStreaming &&
-            !StreamingJoinHelper.isWatermarkInJoinKeys(join) =>
-        def hasCutoff(input: LogicalPlan, other: LogicalPlan, conjuncts: CutoffConjuncts): Boolean =
-          StreamingJoinHelper.getStateValueWatermark(input.outputSet, other.outputSet, condition,
-            Some(1000000), rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions,
-            conjuncts).isDefined
-        val emitted = joinType match {
-          case LeftOuter => Seq(("left", left, "right", right))
-          case RightOuter => Seq(("right", right, "left", left))
-          case _ => Seq(("left", left, "right", right), ("right", right, "left", left))
-        }
-        emitted.find { case (_, input, _, other) =>
-          input.output.exists(hasEventTimeCol) &&
-            StreamingJoinHelper.stateEviction(input.output, other.output, None, condition,
-              rules) == JoinStateEviction.NotEvicted &&
-            !hasCutoff(input, other, rules.cutoffConjuncts) &&
-            hasCutoff(input, other, CutoffConjuncts.AnySign)
-        }.foreach { case (side, _, otherSide, _) =>
-          throwError(s"Stream-stream $joinType join between two streaming DataFrame/Datasets " +
-            s"is not supported when its range condition bounds the $side input only through " +
-            s"conjuncts whose bound does not rise with the $otherSide input's watermark: one " +
-            "without that watermark, such as `CAST(leftTime AS LONG) > 10`, or one in which " +
-            "it has a negative sign, such as " +
-            "`CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100`. The join would never " +
-            s"evict the state of the $side input, so it would never output its unmatched " +
-            s"rows. Add a range condition that bounds the $side input by the $otherSide " +
-            "input's watermark, such as `leftTime > rightTime - INTERVAL 5 SECONDS`, or a " +
-            "watermark in the join keys.")(join)
-        }
-      case _ =>
-    }
-  }
-
-  /**
    * Checks for an operator that drops late rows after a stream-stream join, when its event time
    * can come from an input of the join that has a watermark but no state cutoff on that event
    * time, such as an input that the join evicts by another column. It runs in every
@@ -1042,7 +990,8 @@ object UnsupportedOperationChecker extends Logging {
     // count as exact, but not for the unix time functions, so this check reads their rules as the
     // run will apply them: StreamingQueryManager restores them from the checkpoint first. It
     // takes every conjunct, as earlier versions do, whatever sign the other input's watermark has
-    // in it; checkStreamStreamOuterJoinCutoffs checks the conjuncts that the checkpoint restores.
+    // in it; StreamingSymmetricHashJoinExec.checkStateEviction checks, at the first batch, the
+    // conjuncts that the checkpoint restores.
     val seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
       SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
     def hasCutoff(stateSide: LogicalPlan, otherSide: LogicalPlan): Boolean =

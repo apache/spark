@@ -26,9 +26,9 @@ import org.apache.spark.internal.LogKeys.{JOIN_SIDE, JOIN_TYPE, NEW_VALUE, OLD_V
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
+import org.apache.spark.sql.catalyst.analysis.{CutoffConjuncts, JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
@@ -423,7 +423,8 @@ case class StreamingSymmetricHashJoinExec(
    * in the first micro-batch of a run:
    *  - it fails a join that would never emit the unmatched rows of an input, because the
    *    condition bounds that input, as the analysis requires, but only through a column or
-   *    expression that eviction does not accept;
+   *    expression that eviction does not accept, or only through conjuncts whose bound does not
+   *    rise with the other input's watermark, which earlier versions took;
    *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
    *    without limit;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
@@ -435,8 +436,13 @@ case class StreamingSymmetricHashJoinExec(
       if (input.exists(_.metadata.contains(EventTimeWatermark.delayKey))) {
         stateEviction(side, evictionRules) match {
           case JoinStateEviction.NotEvicted if emitsUnmatchedRows(side) =>
+            val cause = if (boundedOnlyWithoutRisingCutoff(side)) {
+              "NON_RISING_BOUND"
+            } else {
+              "UNEVALUABLE_BOUND"
+            }
             throw new AnalysisException(
-              errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.UNEVALUABLE_BOUND",
+              errorClass = s"STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.$cause",
               messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
           // Only the cutoff solved over the whole input can evict it, through another column.
           case JoinStateEviction.NotEvicted
@@ -472,6 +478,18 @@ case class StreamingSymmetricHashJoinExec(
         }
       }
     }
+  }
+
+  // Whether the condition bounds the input only through conjuncts whose cutoff does not rise with
+  // the other input's watermark: some conjunct gives the input a cutoff when every sign counts, as
+  // in earlier versions, but none does with the rules of this run.
+  private def boundedOnlyWithoutRisingCutoff(side: JoinSide): Boolean = {
+    val (input, other) = inputsOf(side)
+    def hasCutoff(conjuncts: CutoffConjuncts): Boolean =
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(input), AttributeSet(other),
+        condition.full, Some(0L), evictionRules.inexactTermsAsExact,
+        evictionRules.seesThroughUnixTimeFunctions, conjuncts).isDefined
+    !hasCutoff(evictionRules.cutoffConjuncts) && hasCutoff(CutoffConjuncts.AnySign)
   }
 
   private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {

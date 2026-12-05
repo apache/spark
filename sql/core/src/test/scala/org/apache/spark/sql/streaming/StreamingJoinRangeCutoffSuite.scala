@@ -79,13 +79,13 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
 
   private val negativeSign = "leftKey = rightKey AND CAST(lt AS LONG) + CAST(rt AS LONG) > 100"
 
-  private def expectNoRisingCutoff(side: String): StreamAction = ExpectFailure[AnalysisException](
-    e => {
-      assert(e.getMessage.contains(s"bounds the $side input only through conjuncts whose bound " +
-        "does not rise"))
-      assert(e.getMessage.contains("so it would never output its unmatched rows"))
-    },
-    typeIsSuperClass = true)
+  private def expectNotEvicted(cause: String, side: String, joinType: String): StreamAction =
+    ExpectFailure[AnalysisException] { e =>
+      checkError(
+        e.asInstanceOf[AnalysisException],
+        condition = s"STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.$cause",
+        parameters = Map("side" -> side, "joinType" -> joinType))
+    }
 
   for (version <- Seq(2, 4)) {
     test(s"negative watermark term does not evict state that can still match, V$version") {
@@ -264,12 +264,7 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
             } else {
               testStream(joined)(
                 firstBatch,
-                ExpectFailure[AnalysisException] { e =>
-                  checkError(
-                    e.asInstanceOf[AnalysisException],
-                    condition = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED",
-                    parameters = Map("side" -> "left", "joinType" -> "LEFT OUTER"))
-                })
+                expectNotEvicted("UNEVALUABLE_BOUND", "left", "LEFT OUTER"))
             }
           }
         }
@@ -338,19 +333,27 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
     }
   }
 
-  // The check does not depend on the state format. Both conditions bound the left input, so the
-  // query passes the check at query start, but neither gives it a cutoff that rises with the
-  // right watermark, so the first batch fails.
-  Seq(
-    "negative-sign" -> negativeSign,
-    "constant-only" -> "leftKey = rightKey AND CAST(lt AS LONG) > 10"
-  ).foreach { case (name, condition) =>
-    test(s"a new outer join whose only range condition is $name fails") {
+  // The check does not depend on the state format. Each condition bounds the emitted input, so
+  // the query passes the check at query start, but none gives it a cutoff that rises with the
+  // other input's watermark, so the first batch fails. A full outer join fails for its left input.
+  for {
+    (name, leftCondition, rightCondition) <- Seq(
+      ("negative-sign", "CAST(lt AS LONG) + CAST(rt AS LONG) > 100",
+        "CAST(rt AS LONG) + CAST(lt AS LONG) > 100"),
+      ("constant-only", "CAST(lt AS LONG) > 10", "CAST(rt AS LONG) > 10"))
+    (joinType, joinTypeSql, side, bound) <- Seq(
+      ("left_outer", "LEFT OUTER", "left", leftCondition),
+      ("right_outer", "RIGHT OUTER", "right", rightCondition),
+      ("full_outer", "FULL OUTER", "left", leftCondition))
+  } {
+    test(s"a new $joinType join whose only range condition is $name fails") {
       withJoinStateVersion(2) {
         val (leftInput, _, left, right) = inputs()
-        val joined = left.join(right, expr(condition), "left_outer")
+        val joined = left.join(right, expr(s"leftKey = rightKey AND $bound"), joinType)
           .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
-        testStream(joined)(AddData(leftInput, (1, 5L)), expectNoRisingCutoff("left"))
+        testStream(joined)(
+          AddData(leftInput, (1, 5L)),
+          expectNotEvicted("NON_RISING_BOUND", side, joinTypeSql))
       }
     }
   }
