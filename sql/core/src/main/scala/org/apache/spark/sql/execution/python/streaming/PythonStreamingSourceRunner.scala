@@ -92,7 +92,10 @@ object PythonStreamingSourceRunner {
   val EMPTY_PYARROW_RECORD_BATCHES = 2
   val READ_ALL_AVAILABLE_JSON = """{"_type": "ReadAllAvailable"}"""
 
-  case class SupportedFeatures(admissionControl: Boolean, triggerAvailableNow: Boolean)
+  case class SupportedFeatures(
+      admissionControl: Boolean,
+      triggerAvailableNow: Boolean,
+      realTimeMode: Boolean)
 }
 
 /**
@@ -191,8 +194,8 @@ class PythonStreamingSourceRunner(
     val admissionControl = (featureBits & (1 << 0)) == 1
     val availableNow = (featureBits & (1 << 1)) == (1 << 1)
 
-    realTimeModeSupported = (featureBits & (1 << 2)) != 0
-    SupportedFeatures(admissionControl, availableNow)
+    val realTimeMode = (featureBits & (1 << 2)) != 0
+    SupportedFeatures(admissionControl, availableNow, realTimeMode)
   }
 
   private class RealTimeExchange {
@@ -296,10 +299,6 @@ class PythonStreamingSourceRunner(
   }
 
   private var realTimeMode = false
-  private var realTimeModeSupported = false
-
-  def supportsRealTimeMode: Boolean = realTimeModeSupported
-
   def isRealTimeMode: Boolean = realTimeMode
 
   def prepareForRealTimeMode(): Unit = withRealTimeExchange() {

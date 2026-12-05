@@ -402,7 +402,7 @@ class AsyncProgressTrackingMicroBatchExecution(
     if (hasPythonRealTimeSource) {
       beginPythonRealTimeSourceStop()
       try {
-        stopAsyncProgressTracking()
+        finishAsyncProgressTracking()
       } catch {
         case NonFatal(error) =>
           if (streamDeathCause == null) {
@@ -420,10 +420,6 @@ class AsyncProgressTrackingMicroBatchExecution(
               errorClass = "STREAM_FAILED",
               messageParameters = Map("id" -> id.toString, "runId" -> runId.toString,
                 "message" -> Option(error.getMessage).getOrElse(error.toString)))
-          } else {
-            if (ErrorNotifier.haveDisjointThrowableGraphs(streamDeathCause.cause, error)) {
-              streamDeathCause.cause.addSuppressed(error)
-            }
           }
           logError(log"Failed to finish Python real-time source commits", error)
       } finally {
@@ -434,8 +430,32 @@ class AsyncProgressTrackingMicroBatchExecution(
     }
   }
 
-  private def stopAsyncProgressTracking(): Unit = {
-    if (asyncProgressStopped) return
+  private def finishAsyncProgressTracking(): Unit = {
+    var directFailure: Option[Throwable] = None
+    val failures = try {
+      stopAsyncProgressTracking()
+    } catch {
+      case NonFatal(error) =>
+        directFailure = Some(error)
+        Seq(error)
+    }
+    val existingPrimary = Option(streamDeathCause).map(_.cause)
+    val primary = getCleanupFailure(existingPrimary, failures, error => {
+      if (directFailure.isEmpty) {
+        logWarning(log"Additional failure finishing Python real-time source commits", error)
+      }
+    })
+    if (existingPrimary.isEmpty) {
+      primary.foreach(throw _)
+    } else {
+      directFailure.foreach { error =>
+        logError(log"Failed to finish Python real-time source commits", error)
+      }
+    }
+  }
+
+  private def stopAsyncProgressTracking(): Seq[Throwable] = {
+    if (asyncProgressStopped) return Seq.empty
     asyncProgressStopped = true
     if (trigger.isInstanceOf[RealTimeTrigger] && errorNotifier.getError().isDefined) {
       // No pending tasks in the queue should be executed if there was an error.
@@ -476,27 +496,15 @@ class AsyncProgressTrackingMicroBatchExecution(
             log"${MDC(COUNT, sourceCommitQueue.size())} entries remain queued", error)
           Some(error)
       }
-      val failures = asyncFailure.toSeq ++ commitFailure.toSeq
-      if (failures.nonEmpty) {
-        val existingPrimary = Option(streamDeathCause).map(_.cause)
-        val primary = existingPrimary.getOrElse(failures.head)
-        failures.filterNot(_ eq primary).foreach { error =>
-          if (ErrorNotifier.haveDisjointThrowableGraphs(primary, error)) {
-            primary.addSuppressed(error)
-            if (existingPrimary.isDefined) {
-              logWarning(log"Additional failure finishing Python real-time source commits", error)
-            }
-          }
-        }
-        if (existingPrimary.isEmpty) throw primary
-      }
+      asyncFailure.toSeq ++ commitFailure.toSeq
     } else {
       commitAllSources()
+      Seq.empty
     }
   }
 
   override def cleanup(): Unit = {
-    stopAsyncProgressTracking()
+    if (hasPythonRealTimeSource) finishAsyncProgressTracking() else stopAsyncProgressTracking()
     super.cleanup()
   }
 
@@ -584,6 +592,24 @@ object AsyncProgressTrackingMicroBatchExecution {
   // for testing purposes
   val ASYNC_PROGRESS_TRACKING_OVERRIDE_SINK_SUPPORT_CHECK =
     "_asyncProgressTrackingOverrideSinkSupportCheck"
+
+  private[streaming] def getCleanupFailure(
+      existingPrimary: Option[Throwable],
+      failures: Seq[Throwable],
+      onAdditionalFailure: Throwable => Unit = _ => ()): Option[Throwable] = {
+    val primary = existingPrimary.orElse(failures.headOption)
+    primary.foreach { error =>
+      failures.filterNot(_ eq error).foreach { failure =>
+        if (ErrorNotifier.haveDisjointThrowableGraphs(error, failure)) {
+          error.addSuppressed(failure)
+          if (existingPrimary.isDefined) {
+            onAdditionalFailure(failure)
+          }
+        }
+      }
+    }
+    primary
+  }
 
   /**
    * @return an async-operation wrapper with the interrupting error as its cause and any

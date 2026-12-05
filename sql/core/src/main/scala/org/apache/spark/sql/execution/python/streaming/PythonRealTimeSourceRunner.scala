@@ -78,7 +78,6 @@ class PythonRealTimeSourceRunner(
   private var pollFailure: Option[Throwable] = None
   private var pollingStopped = false
   private var pollStarted = false
-  private var gracefulStopAllowed = true
   private var currentOffset: Option[String] = None
   private var responseInput: DataInputStream = _
   private val allocator = ArrowUtils.rootAllocator.newChildAllocator(
@@ -204,7 +203,6 @@ class PythonRealTimeSourceRunner(
       }
     } catch {
       case error: Throwable =>
-        gracefulStopAllowed = false
         pollFailure = Some(error)
         throw error
     }
@@ -226,14 +224,8 @@ class PythonRealTimeSourceRunner(
   }
 
   private def startArrowResponse(): Unit = {
-    try {
-      require(readStatus(responseInput, "poll") == SpecialLengths.START_ARROW_STREAM)
-      arrowRows = Some(IncrementalArrowRows(responseInput, allocator, outputSchema))
-    } catch {
-      case error: Throwable =>
-        gracefulStopAllowed = false
-        throw error
-    }
+    require(readStatus(responseInput, "poll") == SpecialLengths.START_ARROW_STREAM)
+    arrowRows = Some(IncrementalArrowRows(responseInput, allocator, outputSchema))
   }
 
   private def readNextArrowRow(): Option[InternalRow] = {
@@ -248,7 +240,6 @@ class PythonRealTimeSourceRunner(
       }
     } catch {
       case error: Throwable =>
-        gracefulStopAllowed = false
         closeArrowResponse()
         throw error
     }
@@ -262,15 +253,9 @@ class PythonRealTimeSourceRunner(
   }
 
   private def completePoll(): Unit = {
-    try {
-      require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
-      currentOffset = Some(PythonRealTimePollCompletion.read(dataIn))
-      responseInput = null
-    } catch {
-      case error: Throwable =>
-        gracefulStopAllowed = false
-        throw error
-    }
+    require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
+    currentOffset = Some(PythonRealTimePollCompletion.read(dataIn))
+    responseInput = null
   }
 
   private def stopWorker(factory: PythonWorkerFactory): Unit = {
@@ -327,7 +312,7 @@ class PythonRealTimeSourceRunner(
       if (
         initialized &&
         arrowRows.isEmpty &&
-        gracefulStopAllowed &&
+        pollFailure.isEmpty &&
         !context.isInterrupted() &&
         !Thread.currentThread().isInterrupted
       ) {

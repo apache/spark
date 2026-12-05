@@ -46,7 +46,7 @@ class PythonScan(
 
     val supportedFeatures = runner.checkSupportedFeatures()
 
-    if (runner.supportsRealTimeMode) {
+    if (supportedFeatures.realTimeMode) {
       if (supportedFeatures.triggerAvailableNow) {
         new PythonMicroBatchStreamWithTriggerAvailableNow(
           ds, shortName, outputSchema, options, runner) with PythonMicroBatchStreamWithRealTimeMode

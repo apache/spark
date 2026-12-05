@@ -35,7 +35,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory}
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF, TestScalarPandasUDF}
-import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode}
+import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, RealTimeBatchReaderWrap, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
@@ -141,6 +141,71 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     val source = createUserDefinedPythonDataSource(sourceName, script)
     spark.dataSource.registerPython(sourceName, source)
     source
+  }
+
+  for {
+    realTime <- Seq(false, true)
+    admissionControl <- Seq(false, true)
+    availableNow <- Seq(false, true)
+  } {
+    test(s"Python source capability combinations - realTime=$realTime " +
+        s"admission=$admissionControl availableNow=$availableNow") {
+      val mixins = Seq(
+        if (realTime) ", SupportsRealTimeMode" else "",
+        if (availableNow) ", SupportsTriggerAvailableNow" else "").mkString
+      val latestParameters = if (admissionControl) "self, start, limit" else "self"
+      registerSource(s"""
+        |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+        |from pyspark.sql.streaming.datasource import (
+        |    SupportsRealTimeMode, SupportsTriggerAvailableNow,
+        |)
+        |
+        |class Reader(DataSourceStreamReader$mixins):
+        |    def initialOffset(self):
+        |        return {"0": 0}
+        |    def latestOffset($latestParameters):
+        |        return {"0": 1}
+        |    def partitions(self, start, end):
+        |        return [InputPartition(0)]
+        |    def read(self, partition):
+        |        return iter([(1,)])
+        |    def prepareForTriggerAvailableNow(self):
+        |        pass
+        |    def planInputPartitions(self, start):
+        |        return [InputPartition(start["0"])]
+        |    def poll(self, timeout):
+        |        return iter(()), None
+        |
+        |class $sourceName(DataSource):
+        |    def schema(self):
+        |        return "id INT"
+        |    def streamReader(self, schema):
+        |        return Reader()
+        |""".stripMargin)
+      val ds = new PythonDataSourceV2
+      ds.setShortName(sourceName)
+      val stream = new PythonScan(ds, sourceName, StructType.fromDDL("id INT"),
+        CaseInsensitiveStringMap.empty(), Array.empty).toMicroBatchStream("")
+      try {
+        assert(stream.isInstanceOf[SupportsRealTimeMode] == realTime)
+        assert(stream.isInstanceOf[SupportsTriggerAvailableNow] == availableNow)
+        assert(stream.isInstanceOf[SupportsAdmissionControl] == (admissionControl || availableNow))
+        val start = stream.initialOffset()
+        val end = stream.deserializeOffset("""{"0": 1}""")
+        val ordinaryPartitions = stream.planInputPartitions(start, end)
+        assert(ordinaryPartitions.length == 1)
+        assert(ordinaryPartitions.head.isInstanceOf[PythonStreamingInputPartition])
+        assert(stream.createReaderFactory().isInstanceOf[PythonStreamingPartitionReaderFactory])
+        if (realTime) {
+          val reader = stream.asInstanceOf[SupportsRealTimeMode]
+          reader.prepareForRealTimeMode()
+          val realTimePartitions = reader.planInputPartitions(start)
+          assert(realTimePartitions.length == 1)
+          assert(realTimePartitions.head.isInstanceOf[PythonRealTimeInputPartition])
+          assert(stream.createReaderFactory().isInstanceOf[PythonRealTimePartitionReaderFactory])
+        }
+      } finally stream.stop()
+    }
   }
 
   Seq(false, true).foreach { admissionControl =>
