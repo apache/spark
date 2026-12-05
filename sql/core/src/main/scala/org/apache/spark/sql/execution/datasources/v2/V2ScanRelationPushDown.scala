@@ -114,13 +114,11 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
-    // A connector may evaluate any subset of the conjuncts, in any order, including during
-    // partition pruning. Keep a potentially failing conjunction intact: a rejected guard may
-    // have been FALSE, and pushing a nullable guard alone also drops NULL, unlike AND. Reading a
-    // map whose keys the scan normalizes can also fail, even in a total expression like size(m).
-    case f @ Filter(condition, sHolder: ScanBuilderHolder) if sHolder.normalizesValues &&
+    // The connector may accept any subset. Offering just a guard or just the expression it
+    // guards can suppress or expose an ANSI error. Keep that conjunction together in Spark.
+    case f @ Filter(condition, holder: ScanBuilderHolder) if holder.normalizesValues &&
         (!ExprUtils.canEvaluateUnconditionally(condition) ||
-          sHolder.mayFailOnMapKeys(condition.references)) => f
+          holder.mayFailOnMapKeys(condition.references)) => f
 
     // update the scan builder with filter push down and return a new plan with filter pushed
     case Filter(condition, sHolder: ScanBuilderHolder) =>
@@ -1037,7 +1035,6 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     case p@PhysicalOperation(projectList, filters, holder: ScanBuilderHolder)
         if holder.pushedVariants.exists(_.mapping.nonEmpty) =>
       val variants = holder.pushedVariants.get
-      val attributeMap = holder.pushedVariantAttributeMap
 
       // Build the scan
       val scan = holder.builder.build()
@@ -1046,17 +1043,41 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         s"The data source returns ${realOutput.length} columns but the plan expected " +
         s"${holder.output.length}: scan=[${realOutput.map(_.name).mkString(",")}], " +
         s"plan=[${holder.output.map(_.name).mkString(",")}]")
+      // The reader can report a normalized CHAR sibling as plain STRING. Restore its analyzed
+      // representation and identity at the scan boundary, but keep the reader's field layout
+      // and nullability.
+      val scanOutput = realOutput.zip(holder.output).map { case (read, expected) =>
+        if (holder.normalizedAttributes.contains(expected)) {
+          val dataType = if (CharVarcharUtils.hasCharVarchar(expected.dataType)) {
+            CharVarcharUtils.restoreCharVarcharType(
+              read.dataType, expected.dataType, holder.relation.charVarcharReadMode)
+          } else {
+            CharVarcharUtils.replaceCharVarcharWithStringAlways(read.dataType)
+          }
+          expected.withDataType(dataType).withNullability(read.nullable).withName(read.name)
+        } else {
+          read
+        }
+      }
       val wrappedScan = getWrappedScan(scan, holder)
       // Note: holder.pushedFilterExpressions is not propagated here because the output schema
       // changes with variant extraction. When validConstraints is wired up, this needs revisiting.
       // Pushed variant extraction cannot be reproduced by rebuilding the scan, so this scan stays
       // not-mergeable (the default `mergeableScan = false`).
-      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, realOutput,
+      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, scanOutput,
         onlyRowWisePushdowns = !hasRowSelectingPushdown(holder))
 
       // Create projection to map real output to expected output (with transformed types)
-      val outputProjection = realOutput.zip(holder.output).map { case (realAttr, expectedAttr) =>
-        Alias(realAttr, expectedAttr.name)(expectedAttr.exprId)
+      val outputProjection = scanOutput.zip(holder.output).map { case (read, expected) =>
+        if (read.sameRef(expected)) {
+          read.withName(expected.name)
+        } else {
+          Alias(read, expected.name)(expected.exprId)
+        }
+      }
+      // Bind references above the scan to the actual shape of each normalized sibling too.
+      val attributeMap = holder.pushedVariantAttributeMap ++ outputProjection.collect {
+        case a: AttributeReference => a.exprId -> a
       }
 
       // Rewrite filter expressions using the variant transformation
@@ -1483,14 +1504,13 @@ case class ScanBuilderHolder(
     relation: DataSourceV2Relation,
     builder: ScanBuilder) extends LeafNode {
 
-  private lazy val normalization =
-    CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output)
-
   /**
    * The attributes whose values the scan normalizes, see [[CharVarcharReadNormalization]]. The
    * source returns the raw values of them, so the operators that compute on values are not pushed
    * over them.
    */
+  private def normalization: Option[CharVarcharReadNormalization] = relation.readNormalization
+
   lazy val normalizedAttributes: AttributeSet = AttributeSet(
     CharVarcharReadNormalization.normalizedAttributes(normalization, relation.output))
 

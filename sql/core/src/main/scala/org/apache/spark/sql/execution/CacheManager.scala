@@ -537,12 +537,12 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private def tryRefreshPlan(spark: SparkSession, plan: LogicalPlan): Option[LogicalPlan] = {
     try {
-      stripRootSubqueryAliases(plan) match {
+      ApplyCharTypePadding.stripV2TablePadding(stripRootSubqueryAliases(plan)) match {
         case r @ ExtractV2CatalogAndIdentifier(catalog, ident)
             if r.timeTravelSpec.isEmpty && !r.table.isInstanceOf[ChangelogTable] =>
           val table = CatalogV2Util.getTable(catalog, ident, options = r.options)
           if (r.table.id == table.id) {
-            Some(DataSourceV2Relation.create(table, Some(catalog), Some(ident), r.options))
+            Some(ApplyCharTypePadding.refreshedTableRead(r, table))
           } else {
             None
           }

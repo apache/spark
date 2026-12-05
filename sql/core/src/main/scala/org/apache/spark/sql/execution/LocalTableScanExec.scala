@@ -19,8 +19,10 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, Expression, Predicate, UnsafeProjection}
+import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, SinglePartition, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.util.ArrayImplicits._
@@ -38,7 +40,9 @@ case class LocalTableScanExec(
     @transient stream: Option[SparkDataStream],
     // When true, the relation is scanned in a single partition, so this node reports a
     // `SinglePartition` output partitioning. Set by the `MarkSingleTaskExecution` optimizer rule.
-    useSingleTask: Boolean = false)
+    useSingleTask: Boolean = false,
+    normalization: Option[CharVarcharReadNormalization] = None,
+    preNormalizationFilters: Seq[Expression] = Nil)
   extends LeafExecNode
   with StreamSourceAwareSparkPlan
   with InputRDDCodegen {
@@ -53,6 +57,22 @@ case class LocalTableScanExec(
       val proj = UnsafeProjection.create(output, output)
       rows.map(r => proj(r).copy()).toArray
     }
+  }
+
+  // Both the driver fast paths and the RDD (including whole-stage codegen) normalize only as
+  // their consumer advances. A limit may stop before a row that fails a guard or length check.
+  private def normalizeRows(
+      norm: CharVarcharReadNormalization,
+      index: Int,
+      input: Iterator[InternalRow]): Iterator[InternalRow] = {
+    val kept = preNormalizationFilters.reduceOption(And).fold(input) { condition =>
+      val predicate = Predicate.create(condition, output)
+      predicate.initialize(index)
+      input.filter(predicate.eval)
+    }
+    val projection = norm.rowProjection(output)
+    projection.initialize(index)
+    kept.map(row => projection(row).copy())
   }
 
   @transient private lazy val rdd: RDD[InternalRow] = {
@@ -72,7 +92,10 @@ case class LocalTableScanExec(
       } else {
         math.min(unsafeRows.length, session.leafNodeDefaultParallelism)
       }
-      sparkContext.parallelize(unsafeRows.toImmutableArraySeq, numSlices)
+      val raw = sparkContext.parallelize(unsafeRows.toImmutableArraySeq, numSlices)
+      normalization.fold(raw) { norm =>
+        raw.mapPartitionsWithIndexInternal((index, iter) => normalizeRows(norm, index, iter))
+      }
     }
   }
 
@@ -101,23 +124,30 @@ case class LocalTableScanExec(
   }
 
   override def executeCollect(): Array[InternalRow] = {
-    longMetric("numOutputRows").add(unsafeRows.length)
+    val result = normalization.fold(unsafeRows) { norm =>
+      normalizeRows(norm, 0, rows.iterator).toArray
+    }
+    longMetric("numOutputRows").add(result.length)
     sendDriverMetrics()
-    unsafeRows
+    result
   }
 
   override def executeTake(limit: Int): Array[InternalRow] = {
-    val taken = unsafeRows.take(limit)
+    val taken = normalization.fold(unsafeRows.take(limit)) { norm =>
+      normalizeRows(norm, 0, rows.iterator).take(limit).toArray
+    }
     longMetric("numOutputRows").add(taken.length)
     sendDriverMetrics()
     taken
   }
 
   override def executeTail(limit: Int): Array[InternalRow] = {
-    val taken: Seq[InternalRow] = unsafeRows.takeRight(limit).toImmutableArraySeq
-    longMetric("numOutputRows").add(taken.size)
+    val taken = normalization.fold(unsafeRows.takeRight(limit)) { norm =>
+      normalizeRows(norm, 0, rows.reverseIterator).take(limit).toArray.reverse
+    }
+    longMetric("numOutputRows").add(taken.length)
     sendDriverMetrics()
-    taken.toArray
+    taken
   }
 
   // Input is already UnsafeRows.
@@ -134,6 +164,10 @@ case class LocalTableScanExec(
 
   // Don't care about `stream` when canonicalizing.
   override protected def doCanonicalize(): SparkPlan = {
-    super.doCanonicalize().asInstanceOf[LocalTableScanExec].copy(stream = None)
+    copy(
+      output = output.map(QueryPlan.normalizeExpressions(_, output)),
+      stream = None,
+      preNormalizationFilters =
+        preNormalizationFilters.map(QueryPlan.normalizeExpressions(_, output)))
   }
 }

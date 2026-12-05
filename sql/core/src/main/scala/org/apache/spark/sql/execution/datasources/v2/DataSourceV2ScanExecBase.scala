@@ -207,10 +207,11 @@ trait DataSourceV2ScanExecBase
 
   override def supportsColumnar: Boolean = readsColumnarBatches(readerFactory)
 
-  // Whether the readers of `factory`, the reader factory of the scan, return columnar batches.
-  protected def readsColumnarBatches(factory: PartitionReaderFactory): Boolean = {
+  // A fixed support mode does not need to create the scan's reader factory during planning.
+  protected def readsColumnarBatches(readerFactory: => PartitionReaderFactory): Boolean = {
     scan.columnarSupportMode() match {
       case Scan.ColumnarSupportMode.PARTITION_DEFINED =>
+        lazy val factory = readerFactory
         require(
           inputPartitions.forall(factory.supportColumnarReads) ||
             !inputPartitions.exists(factory.supportColumnarReads),

@@ -8979,8 +8979,11 @@ object SQLConf {
         "values they return, instead of a projection above the scan. Other relations keep the " +
         "projection. Built-in V1 Parquet and ORC scans can return columnar batches when only " +
         "top-level values need normalization. A V1 batch scan can offer storage filters on " +
-        "columns it does not normalize. A normalizing DSv2 batch scan returns rows and does " +
-        "not push joins, aggregates or top-N. In padding mode it can offer V2 sources filters " +
+        "columns it does not normalize. A DSv2 batch scan that normalizes in its reader returns " +
+        "rows even if the source supplies columnar batches. With residual filters and nested " +
+        "values to normalize, if normalization can fail, Spark instead reads raw values and " +
+        "normalizes them in the filter and projection. A normalizing DSv2 scan does not push " +
+        "joins, aggregates or top-N. In padding mode it can offer V2 sources filters " +
         "on top-level CHAR columns with explicit read-side padding. It keeps a potentially " +
         "failing conjunction in Spark rather than pushing individual filters. A V1 file scan " +
         "returns rows when it normalizes nested values or must evaluate " +

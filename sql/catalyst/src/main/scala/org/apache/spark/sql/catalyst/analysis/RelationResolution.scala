@@ -428,9 +428,7 @@ class RelationResolution(
                 writePrivileges == null && !u.isStreaming
               cached <- lookupSharedRelationCache(catalog, ident, t, tableKey.stateOptions)
             } yield {
-              // A plain read derives its CHAR/VARCHAR read mode from the session when
-              // ApplyCharTypePadding runs, not from the read that cached the relation.
-              val updatedRelation = cached.copy(options = finalOptions, charVarcharReadMode = None)
+              val updatedRelation = cached.copy(options = finalOptions)
               updatedRelation.copyTagsFrom(cached)
               val nameParts = ident.toQualifiedNameParts(catalog)
               val aliasedRelation = SubqueryAlias(nameParts, updatedRelation)
@@ -496,12 +494,14 @@ class RelationResolution(
   private def adaptCachedRelation(cached: LogicalPlan, planId: Option[Long]): LogicalPlan = {
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
-        // The cache may hold a relation that a reference of a view resolved, with the read mode
-        // that the view recorded. A plain read derives its own from the session, when
-        // ApplyCharTypePadding runs.
-        val newRelation = multi.newInstance() match {
-          case r: DataSourceV2Relation => r.copy(charVarcharReadMode = None)
-          case other => other
+        val newRelation = multi match {
+          // Reuse the pinned table, not a previous read's output. A plain read resolves CHAR
+          // and VARCHAR as first-class types or STRING in its own session, then derives its
+          // read mode in ApplyCharTypePadding. References instead keep their captured output.
+          case r: DataSourceV2Relation =>
+            DataSourceV2Relation.create(r.table, r.catalog, r.identifier, r.options,
+              r.timeTravelSpec)
+          case _ => multi.newInstance()
         }
         newRelation.copyTagsFrom(multi)
         newRelation
@@ -687,21 +687,14 @@ class RelationResolution(
       resolvedCatalog: TableCatalog,
       table: Table): DataSourceV2Relation = {
     V2ReferenceUtils.validateLoadedTable(table, ref)
-    DataSourceV2Relation(
-      table = table,
-      output = ref.output,
-      catalog = Some(resolvedCatalog),
-      identifier = Some(ref.identifier),
-      options = ref.options,
-      charVarcharReadMode = ref.charVarcharReadMode)
+    ref.toRelation(table, resolvedCatalog)
   }
 
   private def adaptCachedRelation(cached: LogicalPlan, ref: V2TableReference): LogicalPlan = {
     cached transform {
       case r: DataSourceV2Relation if matchesReference(r, ref) =>
         V2ReferenceUtils.validateLoadedTable(r.table, ref)
-        r.copy(output = ref.output, options = ref.options,
-          charVarcharReadMode = ref.charVarcharReadMode)
+        ref.toRelation(r.table, r.catalog.get.asTableCatalog)
     }
   }
 

@@ -23,12 +23,12 @@ import org.apache.spark.sql.{DataFrame, QueryTest, Row, SparkSession, SQLContext
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, EqualTo, Expression, IsNotNull, Literal}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
-import org.apache.spark.sql.catalyst.util.{CharVarcharCodegenUtils, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharCodegenUtils, CharVarcharUtils, GenericArrayData}
 import org.apache.spark.sql.connector.catalog.{InMemoryBaseTable, InMemoryTableCatalog, SupportsRead, Table, TableCapability}
 import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, LiteralValue, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, V1Scan}
-import org.apache.spark.sql.execution.{FilterExec, RowDataSourceScanExec}
+import org.apache.spark.sql.execution.{ExtendedMode, FilterExec, LocalTableScanExec, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, FileScan, PushedDownOperators}
@@ -225,6 +225,93 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
+  test("a V1 fallback encodes external Rows after first-class CHAR is disabled") {
+    val format = classOf[CharVarcharExternalRowTableProvider].getName
+    for (flag <- Seq(scanOff, scanOn); reportChar <- Seq(false, true)) {
+      withSQLConf(flag, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+        val query = withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+          val df = spark.read.format(format).option("reportChar", reportChar).load()
+          assert(df.schema("c").dataType === CharType(3))
+          val projected = df.selectExpr("hex(c)")
+          projected.queryExecution.assertAnalyzed()
+          projected
+        }
+        withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          val scan = query.queryExecution.sparkPlan.collectFirst {
+            case s: RowDataSourceScanExec => s
+          }.get
+          assert(scan.relation.needConversion)
+          val readType = if (reportChar) CharType(3) else StringType
+          assert(scan.relation.schema("c").dataType === readType)
+          assert(scan.output.map(_.dataType) === Seq(CharType(3)))
+          checkAnswer(query, Seq(Row("616263"), Row("782020")))
+        }
+      }
+    }
+  }
+
+  test("a V1 fallback retains its analyzed external Row encoder with or without padding") {
+    val format = classOf[CharVarcharExternalRowTableProvider].getName
+    val preserve = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key
+    for {
+      flag <- Seq(scanOff, scanOn)
+      padding <- Seq(false, true)
+      (declareChar, firstClass) <- Seq((true, false), (true, true), (false, true))
+      prune <- Seq(false, true)
+      reportChar <- Seq(false, true)
+    } {
+      withSQLConf(flag,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> padding.toString,
+          preserve -> firstClass.toString) {
+        val df = spark.read.format(format).option("declareChar", declareChar)
+          .option("prune", prune).option("reportChar", reportChar).load()
+        val expectedType = if (firstClass && declareChar) CharType(3) else StringType
+        assert(df.schema("c").dataType == expectedType)
+        val query = df.selectExpr("octet_length(c)")
+        query.queryExecution.assertAnalyzed()
+        // Without pruning the encoder takes the relation's type. With pruning it takes the
+        // reported type, in the analyzed representation. Only a CHAR encoder trims "abc ";
+        // either that encoder or read-side padding pads "x".
+        val charEncoder = firstClass && (if (prune) reportChar else declareChar)
+        withSQLConf(preserve -> (!firstClass).toString) {
+          checkAnswer(query, Seq(Row(if (charEncoder) 3 else 4),
+            Row(if (charEncoder || (declareChar && padding)) 3 else 1)))
+        }
+      }
+    }
+  }
+
+  test("a V1 fallback defers only the external Row checks the scan applies") {
+    val format = classOf[MixedCharVarcharExternalRowTableProvider].getName
+    for (flag <- Seq(scanOff, scanOn)) {
+      withSQLConf(flag, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+        val (pruned, mixed) = withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+          val df = spark.read.format(format).load()
+          // The checked struct can be pruned away. The source still reports s as CHAR(3),
+          // so its external Row encoder, not a scan check, pads the declared STRING.
+          val pruned = df.selectExpr("octet_length(s)", "id")
+          val mixed = df.selectExpr("octet_length(s)", "octet_length(n.same)",
+            "octet_length(n.onlyRead)", "octet_length(n.otherKind)", "octet_length(n.otherLength)",
+            "octet_length(n.onlyDeclared)", "n.plain", "id")
+          pruned.queryExecution.assertAnalyzed()
+          mixed.queryExecution.assertAnalyzed()
+          (pruned, mixed)
+        }
+        withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          checkAnswer(pruned, Row(3, 42))
+          checkAnswer(mixed, Row(3, 3, 2, 3, 2, 4, "plain", 42))
+        }
+      }
+    }
+    withSQLConf(scanOn, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      // The connector returns an overlength VARCHAR even though only id is needed.
+      val df = spark.read.format(format).option("returnAll", true).load()
+      checkAnswer(df.select("id"), Row(42))
+      assert(failsLengthCheck(df.select("unused")))
+    }
+  }
+
   test("a scan that only reads columnar batches returns the normalized values") {
     val format = classOf[CharVarcharColumnarTableProvider].getName
     Seq(scanOff, scanOn).foreach { flag =>
@@ -337,6 +424,201 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
+  test("a later raw predicate does not suppress an earlier division error") {
+    val format = classOf[CharVarcharColumnarTableProvider].getName
+    Seq(scanOff, scanOn).foreach { flag =>
+      withSQLConf(flag, SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        val df = spark.read.format(format).load()
+        val division = "1 DIV (id - 2) > 0"
+        val fails = df.filter(s"substring(c, 1, 1) = 'a' AND $division AND id > 2")
+        val e = intercept[org.apache.spark.SparkArithmeticException](fails.collect())
+        assert(e.getCondition === "DIVIDE_BY_ZERO")
+        checkAnswer(df.filter(s"id > 2 AND $division").select("c"), Row("abcde"))
+      }
+    }
+  }
+
+  private def withNestedMap(f: => Unit): Unit = {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      withTable("testcat.nested_map") {
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+          sql("CREATE TABLE testcat.nested_map (k STRING, m MAP<CHAR(2), INT>) USING foo")
+          sql("INSERT INTO testcat.nested_map VALUES ('0', map('a', 1, 'a ', 2)), " +
+            "('1', map('z', 3))")
+        }
+        f
+      }
+    }
+  }
+
+  test("residual filters read a normalized map only when they reach its value") {
+    withNestedMap {
+      val division = "10 DIV element_at(map_values(m), 1) > 0"
+      val cast = "CAST(k AS INT) > 0"
+      // False on the colliding row, true on the other, without folding to a constant.
+      val random = "rand(1) < CAST(k AS INT)"
+      for (flag <- Seq(scanOff, scanOn); codegen <- Seq(true, false); infer <- Seq(true, false)) {
+        withSQLConf(flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> infer.toString,
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false") {
+          def query(predicate: String): DataFrame =
+            sql(s"SELECT m FROM testcat.nested_map WHERE $predicate")
+          val guards = Seq(cast, s"k <> '0' AND $cast",
+            "CAST(k AS INT) >= 0 AND 1 DIV (CAST(k AS INT) + 1) = 0",
+            s"k <> '0' AND $division", s"$cast AND $division", s"$random AND $division",
+            s"$cast AND element_at(m, 'z ') = 3")
+          guards.foreach { guard =>
+            checkAnswer(query(guard), Row(Map("z " -> 3)))
+          }
+          // Neither a later rejection nor an earlier NULL skips evaluation of the map.
+          Seq(s"$division AND $cast", s"$division AND $random", s"k IN ('1', NULL) AND $division",
+            s"m IS NOT NULL AND $cast", "true").foreach { condition =>
+            val e = intercept[org.apache.spark.SparkRuntimeException](query(condition).collect())
+            assert(e.getCondition === "DUPLICATED_MAP_KEY", condition)
+          }
+          // The map is referenced only in a skipped branch, not in the output.
+          checkAnswer(sql(s"SELECT k FROM testcat.nested_map WHERE k = '0' OR $division"),
+            Seq(Row("0"), Row("1")))
+        }
+      }
+    }
+  }
+
+  test("a residual scalar subquery filters raw rows before map key normalization") {
+    withNestedMap {
+      withTable("testcat.allowed") {
+        sql("CREATE TABLE testcat.allowed (k STRING) USING foo")
+        sql("INSERT INTO testcat.allowed VALUES ('0'), ('1')")
+        for (flag <- Seq(scanOff, scanOn); codegen <- Seq(true, false)) {
+          withSQLConf(flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+            val df = sql("SELECT m FROM testcat.nested_map " +
+              "WHERE k = (SELECT max(k) FROM testcat.allowed)")
+            checkAnswer(df, Row(Map("z " -> 3)))
+          }
+        }
+      }
+    }
+  }
+
+  test("an explicit map null check is evaluated even if a later conjunct implies it") {
+    withNestedMap {
+      for (flag <- Seq(scanOff, scanOn); codegen <- Seq(true, false)) {
+        withSQLConf(flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+          val df = sql("SELECT m FROM testcat.nested_map WHERE m IS NOT NULL AND " +
+            "CAST(k AS INT) > 0 AND 10 DIV element_at(map_values(m), 1) > 0")
+          val e = intercept[org.apache.spark.SparkRuntimeException](df.collect())
+          assert(e.getCondition === "DUPLICATED_MAP_KEY")
+        }
+      }
+    }
+  }
+
+  test("constant propagation keeps the equality guarding a normalized map") {
+    withNestedMap {
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(flag, SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+          checkAnswer(sql("SELECT k FROM testcat.nested_map " +
+            "WHERE (k < '1' OR m IS NOT NULL) AND k = '1'"), Row("1"))
+        }
+      }
+    }
+  }
+
+  test("planning a normalizing local scan does not execute a throwable raw filter") {
+    val format = classOf[CharVarcharLocalScanTableProvider].getName
+    withSQLConf(scanOn, SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key -> "1",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      Seq("true", "false").foreach { codegen =>
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+          val df = spark.read.format(format).load().filter("1 DIV (id - 2) >= -1")
+            .select("c", "a")
+          val scan = df.queryExecution.sparkPlan.collectFirst { case s: LocalTableScanExec => s }
+            .getOrElse(fail(s"no local scan in:\n${df.queryExecution.sparkPlan}"))
+          assert(scan.normalization.exists(!_.isTopLevel))
+          assert(scan.preNormalizationFilters.isEmpty)
+          assert(df.queryExecution.explainString(ExtendedMode).contains(scan.nodeName))
+          assert(df.take(1).toSeq === Seq(Row("ab   ", Seq("1 "))))
+          val e = intercept[org.apache.spark.SparkArithmeticException](df.collect())
+          assert(e.getCondition === "DIVIDE_BY_ZERO")
+        }
+      }
+    }
+  }
+
+  test("a NULL raw prefix does not suppress an ANSI cast of a normalized array element") {
+    val format = classOf[CharVarcharLocalScanTableProvider].getName
+    withSQLConf(scanOn, SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false") {
+      val df = spark.read.format(format).load()
+        .filter("id IN (1, NULL) AND CAST(a[0] AS INT) > 0")
+      val e = intercept[org.apache.spark.SparkNumberFormatException](df.collect())
+      assert(e.getCondition === "CAST_INVALID_INPUT")
+    }
+  }
+
+  test("a NULL raw conjunct before division respects the filter's short-circuit mode") {
+    val format = classOf[CharVarcharLocalScanTableProvider].getName
+    for (legacy <- Seq(true, false); flag <- Seq(scanOff, scanOn)) {
+      withSQLConf(flag, SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> legacy.toString) {
+        val df = spark.read.format(format).load()
+          .filter("id IN (1, NULL) AND 1 DIV (id - 2) >= -1").select("a")
+        if (legacy) {
+          checkAnswer(df, Row(Seq("1 ")))
+        } else {
+          val e = intercept[org.apache.spark.SparkArithmeticException](df.collect())
+          assert(e.getCondition === "DIVIDE_BY_ZERO")
+        }
+      }
+    }
+  }
+
+  test("a trailing null check stays with a division that reads its column") {
+    val format = classOf[CharVarcharLocalScanTableProvider].getName
+    for (flag <- Seq(scanOff, scanOn); codegen <- Seq(true, false)) {
+      withSQLConf(flag, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> "true", SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val df = spark.read.format(format).load()
+          .filter("10 DIV coalesce(k, 0) > 0 AND k IS NOT NULL").select("id", "a")
+        if (codegen) {
+          // FilterExec checks k for NULL before evaluating the division that reads it.
+          checkAnswer(df, Seq(Row(1, Seq("1 ")), Row(3, Seq("1 "))))
+        } else {
+          val e = intercept[org.apache.spark.SparkArithmeticException](df.collect())
+          assert(e.getCondition === "DIVIDE_BY_ZERO")
+        }
+      }
+    }
+  }
+
+  test("a local scan checks only the rows its consumer requests") {
+    val format = classOf[CharVarcharLocalScanTableProvider].getName
+    withSQLConf(scanOn, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key -> "1") {
+      val df = spark.read.format(format).load()
+      val scan = df.queryExecution.executedPlan.collectFirst { case s: LocalTableScanExec => s }
+        .getOrElse(fail(s"no local scan in:\n${df.queryExecution.executedPlan}"))
+      assert(scan.normalization.nonEmpty)
+      assert(df.queryExecution.explainString(ExtendedMode).contains(scan.nodeName))
+      assert(scan.canonicalized.isInstanceOf[LocalTableScanExec])
+      assert(scan.executeTake(1).head.getUTF8String(1).toString === "ab   ")
+      assert(scan.executeTail(1).head.getInt(0) === 3)
+      assert(scan.execute().take(1).head.getUTF8String(1).toString === "ab   ")
+      val e = intercept[org.apache.spark.SparkRuntimeException](scan.executeCollect())
+      assert(e.getCondition === "EXCEED_LIMIT_LENGTH")
+    }
+  }
+
   Seq(
     ("a V1 fallback scan", classOf[CharVarcharV1ScanTableProvider].getName),
     ("a scan that only reads columnar batches", classOf[CharVarcharColumnarTableProvider].getName),
@@ -403,8 +685,7 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
 
   // The read mode of a relation comes from the session at analysis. A relation that an earlier
   // read recorded a mode on must not hand it to a later read that analyzes under other settings,
-  // which here turns off the padding. Standard semantics would also tell, but reading a cached
-  // table under it fails on the schema refresh whichever way the scan reads.
+  // which here turns off the padding.
   private val noPadding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"
 
   test("a fresh read of a cached table follows the current settings, not the cached read mode") {
@@ -662,6 +943,83 @@ class CharVarcharV1Relation(context: SQLContext, requiredSchema: StructType)
   }
 }
 
+/** A V1 fallback returning external Rows, with the read schema either STRING or CHAR(3). */
+class CharVarcharExternalRowTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharV1ScanTable {
+    override def schema(): StructType = {
+      val dt = if (options.getBoolean("declareChar", true)) CharType(3) else StringType
+      new StructType().add("c", dt)
+    }
+
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      val dt = if (options.getBoolean("reportChar", false)) CharType(3) else StringType
+      def scan(readColumn: Boolean): V1Scan = new V1Scan {
+        override def readSchema(): StructType =
+          if (readColumn) new StructType().add("c", dt) else new StructType()
+
+        override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
+          new BaseRelation with TableScan {
+            override def sqlContext: SQLContext = context
+            override def schema: StructType = readSchema()
+            override def buildScan(): RDD[Row] = {
+              val rows = Seq("abc ", "x").map(s => if (readColumn) Row(s) else Row.empty)
+              context.sparkContext.parallelize(rows)
+            }
+          }.asInstanceOf[T]
+        }
+      }
+      if (options.getBoolean("prune", false)) {
+        new SupportsPushDownRequiredColumns {
+          private var readColumn = true
+          override def pruneColumns(requiredSchema: StructType): Unit =
+            readColumn = requiredSchema.nonEmpty
+          override def build(): Scan = scan(readColumn)
+        }
+      } else {
+        () => scan(readColumn = true)
+      }
+    }
+  }
+}
+
+/** A pruning V1 fallback whose external Row types differ from its declared types. */
+class MixedCharVarcharExternalRowTableProvider extends SimpleTableProvider {
+  override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharV1ScanTable {
+    override def schema(): StructType = StructType.fromDDL(
+      "s STRING, n STRUCT<same:CHAR(3), onlyRead:STRING, otherKind:VARCHAR(5), " +
+        "otherLength:VARCHAR(5), onlyDeclared:CHAR(4), plain:STRING>, id INT, unused VARCHAR(1)")
+
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+      new SupportsPushDownRequiredColumns {
+        private val reported = StructType.fromDDL(
+          "s CHAR(3), n STRUCT<same:CHAR(3), onlyRead:CHAR(2), otherKind:CHAR(3), " +
+            "otherLength:VARCHAR(2), onlyDeclared:STRING, plain:STRING>, id INT, unused VARCHAR(1)")
+        private var required = reported
+
+        override def pruneColumns(requiredSchema: StructType): Unit = {
+          if (!options.getBoolean("returnAll", false)) {
+            required = StructType(requiredSchema.map(f => reported(f.name)))
+          }
+        }
+
+        override def build(): Scan = new V1Scan {
+          override def readSchema(): StructType = required
+          override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
+            new BaseRelation with TableScan {
+              override def sqlContext: SQLContext = context
+              override def schema: StructType = required
+              override def buildScan(): RDD[Row] = {
+                val data = Row("x", Row("x", "x", "x", "x  ", "x", "plain"), 42, "overlength")
+                val row = Row.fromSeq(required.map(f => data.get(reported.fieldIndex(f.name))))
+                context.sparkContext.parallelize(Seq(row))
+              }
+            }.asInstanceOf[T]
+          }
+        }
+      }
+  }
+}
+
 /** A source whose readers only return columnar batches. */
 class CharVarcharColumnarTableProvider extends SimpleTableProvider {
   override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharColumnarTable
@@ -809,7 +1167,8 @@ class CharVarcharLocalScanTableProvider extends SimpleTableProvider {
 class CharVarcharLocalScanTable extends Table with SupportsRead {
   override def name(): String = "char-varchar-local-scan"
 
-  override def schema(): StructType = CharVarcharRawData.schema
+  override def schema(): StructType =
+    CharVarcharRawData.schema.add("a", "ARRAY<CHAR(2)>").add("k", IntegerType)
 
   override def capabilities(): java.util.Set[TableCapability] = {
     java.util.EnumSet.of(TableCapability.BATCH_READ)
@@ -818,11 +1177,13 @@ class CharVarcharLocalScanTable extends Table with SupportsRead {
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
     new ScanBuilder {
       override def build(): Scan = new LocalScan {
-        override def readSchema(): StructType = CharVarcharRawData.schema
+        override def readSchema(): StructType = CharVarcharLocalScanTable.this.schema()
 
         override def rows(): Array[InternalRow] = CharVarcharRawData.rows.map { row =>
+          val element = UTF8String.fromString(if (row.getInt(0) == 2) "x" else "1")
           InternalRow(row.getInt(0), UTF8String.fromString(row.getString(1)),
-            UTF8String.fromString(row.getString(2)))
+            UTF8String.fromString(row.getString(2)),
+            new GenericArrayData(Array(element)), if (row.getInt(0) == 2) null else row.get(0))
         }.toArray
       }
     }
