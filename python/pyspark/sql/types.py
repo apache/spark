@@ -1752,9 +1752,9 @@ class StructType(DataType):
             self.fields = []
         else:
             self.fields = fields
-            assert all(isinstance(f, StructField) for f in self.fields), (
-                "fields should be a list of StructField"
-            )
+        assert all(isinstance(f, StructField) for f in self.fields), (
+            "fields should be a list of StructField"
+        )
         self.names = [f.name for f in self.fields]
         # Precalculated list of fields that need conversion with fromInternal/toInternal functions
         self._needConversion = [f.needConversion() for f in self]
