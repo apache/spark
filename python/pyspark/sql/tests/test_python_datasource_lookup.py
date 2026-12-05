@@ -1101,10 +1101,6 @@ class BasePythonDataSourceLookupTestsMixin:
             noon = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
             self.assertEqual(inner[0].ts, noon.astimezone().replace(tzinfo=None))
 
-    def ship_file(self, path):
-        """Ships the file to the executors, as `SparkFiles.get` finds it there."""
-        self.spark.addArtifacts(path, file=True)
-
     def test_lookup_reads_a_file_added_as_an_artifact(self):
         with tempfile.TemporaryDirectory(prefix="lookup_artifacts") as files_dir:
             path = os.path.join(files_dir, "lookup_artifact.txt")
@@ -1207,7 +1203,7 @@ class BasePythonDataSourceLookupTestsMixin:
         example = load_lookup_join_example()
         with tempfile.TemporaryDirectory(prefix="lookup_example") as root:
             db, events_dir = example.build_demo_files(root)
-            self.ship_file(db)
+            self.spark.addArtifacts(db, file=True)
             with self.sql_conf(
                 {
                     "spark.sql.python.externalLookup.enabled": "true",
@@ -1217,38 +1213,38 @@ class BasePythonDataSourceLookupTestsMixin:
                 for select_range in (True, False):
                     for arrow in (False, True):
                         with self.subTest(select_range=select_range, arrow=arrow):
-                            rows = example.enrich_events(
-                                self.spark, events_dir, select_range=select_range, arrow=arrow
-                            ).collect()
+                            try:
+                                rows = example.enrich_events(
+                                    self.spark,
+                                    events_dir,
+                                    select_range=select_range,
+                                    arrow=arrow,
+                                    timeout=120,
+                                ).collect()
+                            finally:
+                                self.spark.catalog.dropTempView("enriched")
                             self.assertEqual([tuple(r) for r in rows], EXAMPLE_OUTPUT)
 
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class PythonDataSourceLookupTests(BasePythonDataSourceLookupTestsMixin, ReusedSQLTestCase):
-    def ship_file(self, path):
-        self.spark.sparkContext.addFile(path)
-
-    def test_lookup_sees_its_task_files_and_accumulators(self):
+    def test_lookup_sees_its_task_context_and_accumulators(self):
+        # The files of the task are covered in both modes by
+        # test_lookup_reads_a_file_added_as_an_artifact.
         accumulator = self.spark.sparkContext.accumulator(0)
-        with tempfile.TemporaryDirectory(prefix="lookup_files") as files_dir:
-            path = os.path.join(files_dir, "lookup_names.txt")
-            with open(path, "w") as f:
-                f.write("from a file")
-            self.spark.sparkContext.addFile(path)
 
-            def lookup_value(reader, key):
-                from pyspark import SparkFiles, TaskContext
+        def lookup_value(reader, key):
+            from pyspark import TaskContext
 
-                accumulator.add(1)
-                with open(SparkFiles.get("lookup_names.txt")) as f:
-                    return f"{f.read()} in partition {TaskContext.get().partitionId()}"
+            accumulator.add(1)
+            return f"partition {TaskContext.get().partitionId()}"
 
-            with self.sql_conf({"spark.sql.python.externalLookup.enabled": "true"}):
-                self.register_lookup_source(lookup_value)
-                rows = self.run_lookup_join([4, 5])
+        with self.sql_conf({"spark.sql.python.externalLookup.enabled": "true"}):
+            self.register_lookup_source(lookup_value)
+            rows = self.run_lookup_join([4, 5])
         self.assertEqual([r.sid for r in rows], [4, 5])
         for row in rows:
-            self.assertRegex(row.extra, r"^from a file in partition \d+$")
+            self.assertRegex(row.extra, r"^partition \d+$")
         # The updates of the accumulator reach the driver when the readers close.
         self.assertEqual(accumulator.value, 2)
 

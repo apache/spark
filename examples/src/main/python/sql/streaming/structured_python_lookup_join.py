@@ -211,8 +211,7 @@ class OffersLookupReader(DataSourceLookupReader):
         # ONE statement per request, not one per key: the parameter rows become a VALUES table
         # with their ordinals, joined to the table. A key with several matches returns several
         # rows. A stored row that matches several parameter rows comes back once per ordinal,
-        # as the contract asks. (Spark's current rules never put two such rows in one request:
-        # their equality keys differ, and a stream range sends one row per request.)
+        # as the contract asks.
         if self.conn is None:
             self.conn = connect(self.file_name)
         keys = [f"k{i}" for i in range(len(self.on))]
@@ -293,11 +292,17 @@ def build_demo_files(root: str) -> Tuple[str, str]:
 
 
 def enrich_events(
-    spark: SparkSession, events_dir: str, select_range: bool = True, arrow: bool = False
+    spark: SparkSession,
+    events_dir: str,
+    select_range: bool = True,
+    arrow: bool = False,
+    timeout: Optional[int] = None,
 ) -> DataFrame:
     """
     Runs the lookup join of the events in `events_dir` with the offers, and returns the result
-    as a DataFrame. The SQLite file must already be shipped to the executors.
+    as a DataFrame over the in-memory table `enriched`. The SQLite file must already be shipped
+    to the executors. With `timeout`, it waits at most that many seconds for the join to finish,
+    and otherwise stops it and raises.
     """
     spark.dataSource.register(OffersDataSource)
     offers = (
@@ -322,7 +327,10 @@ def enrich_events(
     query = (
         joined.writeStream.format("memory").queryName("enriched").trigger(availableNow=True).start()
     )
-    query.awaitTermination()
+    query.awaitTermination(timeout)
+    if query.isActive:
+        query.stop()
+        raise TimeoutError(f"The lookup join did not finish within {timeout} seconds.")
     return spark.sql("SELECT * FROM enriched ORDER BY user_id, day, offer")
 
 

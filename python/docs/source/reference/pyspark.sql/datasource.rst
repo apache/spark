@@ -57,4 +57,3 @@ Python Data Source
     DataSourceWriter.requiredNumPartitions
     DataSourceWriter.requiredOrdering
     DataSourceWriter.write
-    LookupParameter

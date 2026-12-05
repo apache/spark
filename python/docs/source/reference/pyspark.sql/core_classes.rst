@@ -46,6 +46,7 @@ Core Classes
     datasource.DataSourceReader
     datasource.DataSourceStreamReader
     datasource.DataSourceLookupReader
+    datasource.LookupParameter
     datasource.DataSourceWriter
     datasource.DataSourceRegistration
     datasource.InputPartition

@@ -211,17 +211,19 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
 
   /**
    * Runs `f` with the lookup source registered, a lookup table with the options, and a new
-   * directory for the events of its readers, with `pinnedConfs` and then `confs`.
+   * directory for the events of its readers, with `pinnedConfs` unless `pinned` is false, and
+   * then `confs`.
    */
   private def withLookupSource(
       schema: String = "id BIGINT, tier INT, name STRING",
-      confs: Seq[(String, String)] = Seq.empty)(
+      confs: Seq[(String, String)] = Seq.empty,
+      pinned: Boolean = true)(
       options: (String, String)*)(f: (DataFrame, File) => Unit): Unit = {
     assume(shouldTestPandasUDFs)
     spark.dataSource.registerPython(
       dataSourceName, createUserDefinedPythonDataSource(dataSourceName, lookupSourceScript(schema)))
     withTempDir { markerDir =>
-      withSQLConf(pinnedConfs ++ confs: _*) {
+      withSQLConf((if (pinned) pinnedConfs else Nil) ++ confs: _*) {
         val lookup = spark.read.format(dataSourceName)
           .options(options.toMap + ("markerDir" -> markerDir.getAbsolutePath)).load()
         f(lookup, markerDir)
@@ -554,6 +556,16 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
       val metrics = run.lookupJoin.metrics
       assert(metrics(ExternalLookupJoinExec.sourceMetricKey("pythonDataSent")).value > 0)
       assert(metrics(ExternalLookupJoinExec.sourceMetricKey("pythonDataReceived")).value > 0)
+    }
+  }
+
+  test("Python data sources serve lookups by default") {
+    assume(shouldTestPandasUDFs)
+    // No configuration is set: lookups are enabled by default.
+    assert(spark.conf.get(SQLConf.PYTHON_EXTERNAL_LOOKUP_ENABLED.key) === "true")
+    withLookupSource(pinned = false)() { (lookup, _) =>
+      checkStream(idStream(Some(1L)).join(lookup, col("sid") === lookup("id"))
+        .select(col("sid"), col("name")), Seq(Row(1L, "name1-0")))
     }
   }
 

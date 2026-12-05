@@ -499,10 +499,9 @@ keys to the data source and joins the rows that it returns. Spark never reads th
 Use a lookup join for the static side of a stream-static join when that side is too large or
 changes too often to read in full for each micro-batch, and the store answers queries by key
 quickly. Spark plans a lookup join only for the static side of a stream-static join, in
-micro-batch queries and, for now only when it is turned on, in real-time mode (see below). It
-supports inner, left outer, left semi and left anti joins, with the stream on the left and the
-lookup side on the right. A join of another shape over a lookup side fails rather than falling
-back to a batch read.
+micro-batch queries and in real-time mode (see below). It supports inner, left outer, left semi
+and left anti joins, with the stream on the left and the lookup side on the right. A join of
+another shape over a lookup side fails rather than falling back to a batch read.
 
 To serve lookups, a data source implements :meth:`DataSource.lookupReader`, which returns a
 :class:`DataSourceLookupReader`. Spark finds lookup support by looking at the data source class;
@@ -555,15 +554,10 @@ and the reader may keep what it learns on ``self``:
    checks every filter again on the returned rows, also the pushed ones, so a pushed filter only
    lets the reader omit rows. The example serves ``country = 'KR'`` in its SQL:
 
-   .. code-block:: python
-
-       def pushFilters(self, filters):
-           for f in filters:
-               is_country = isinstance(f, EqualTo) and f.attribute == ("country",)
-               if is_country and isinstance(f.value, str):
-                   self.country = f.value
-               else:
-                   yield f
+   .. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+       :language: python
+       :pyobject: OffersLookupReader.pushFilters
+       :dedent: 4
 
 2. :meth:`DataSourceLookupReader.selectLookupPredicates` receives the candidate predicates
    that Spark found in the join condition and the lookup-side filters. Each candidate compares a
@@ -574,29 +568,10 @@ and the reader may keep what it learns on ``self``:
    selects ``user_id = ?``, ``segment <=> ?`` and, with the option ``select_range``, the range
    ``valid_from <= ?``. It leaves ``valid_until > ?`` and the constant ``country = ?`` to Spark:
 
-   .. code-block:: python
-
-       def selectLookupPredicates(self, candidates):
-           def find(cls, column):
-               return next(
-                   (
-                       i
-                       for i, c in enumerate(candidates)
-                       if type(c) is cls and c.attribute == (column,)
-                   ),
-                   None,
-               )
-
-           chosen = [find(EqualTo, "user_id"), find(EqualNullSafe, "segment")]
-           if self.select_range:
-               chosen.append(find(LessThanOrEqual, "valid_from"))
-           chosen = [i for i in chosen if i is not None]
-           if not chosen or candidates[chosen[0]].attribute != ("user_id",):
-               return []  # no access path fits: the query fails
-           self.on = [
-               (candidates[i].attribute[0], SQL_OPS[type(candidates[i])]) for i in chosen
-           ]
-           return chosen
+   .. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+       :language: python
+       :pyobject: OffersLookupReader.selectLookupPredicates
+       :dedent: 4
 
    Selecting a range whose value reads a stream column makes every request hold one parameter
    row, and turns off Spark's lookup cache for the join. Leave such a range unselected when the
@@ -615,11 +590,10 @@ and the reader may keep what it learns on ``self``:
    parameter row takes one marker per selected predicate and one for its ordinal, and the
    pushed filter takes one more:
 
-   .. code-block:: python
-
-       def maxParameterRowsPerRequest(self):
-           fixed = 1 if self.country is not None else 0
-           return (SQLITE_MAX_MARKERS - fixed) // (len(self.on) + 1)
+   .. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+       :language: python
+       :pyobject: OffersLookupReader.maxParameterRowsPerRequest
+       :dedent: 4
 
 Spark then pickles the reader. On the executors, it calls :meth:`DataSourceLookupReader.lookup`
 once per request, on a copy of the reader per input partition, and
@@ -632,15 +606,16 @@ request, not one per key: the parameter rows become a ``VALUES`` table with thei
 joined to the stored table. It yields one ``(ordinal, row)`` pair per result row, where the
 ordinal is the position of the matched parameter row in ``parameters``:
 
-.. code-block:: python
+.. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+    :language: python
+    :pyobject: OffersLookupReader.lookup
+    :end-before: # Or yield PyArrow RecordBatches
+    :dedent: 4
 
-    def lookup(self, parameters):
-        for row in self._query(parameters):  # SELECT p.ord, o.user_id, ... FROM p JOIN offers o
-            yield row[0], row[1:]
-
-    def close(self):
-        if self.conn is not None:
-            self.conn.close()
+.. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+    :language: python
+    :pyobject: OffersLookupReader.close
+    :dedent: 4
 
 An ordinal may appear several times, once per matching stored row, and an ordinal that does not
 appear is a miss. Spark checks the selected predicates and the lookup-side filters again on each
@@ -653,11 +628,9 @@ they open would have to be pickled. The example ships the SQLite file with
 ``spark.addArtifacts(path, file=True)`` in Spark Connect. It keeps only the file name in the
 reader, and finds the executor's copy with ``SparkFiles.get(name)``:
 
-.. code-block:: python
-
-    def connect(file_name):
-        path = SparkFiles.get(file_name)
-        return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+.. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+    :language: python
+    :pyobject: connect
 
 Run the example with ``bin/spark-submit`` and it prints:
 
@@ -689,47 +662,19 @@ whole call. Parameters are always a list of tuples. In each batch:
 Spark checks every batch, not only the first. The example yields batches with the option
 ``arrow``:
 
-.. code-block:: python
-
-    import pyarrow as pa
-
-    names = ["ordinal"] + COLUMNS
-    types = [pa.int32(), pa.int64(), pa.string(), pa.int64(), pa.int64()]
-    types += [pa.string(), pa.string()]
-    while rows := cursor.fetchmany(1000):
-        columns = zip(*rows)
-        arrays = [pa.array(values, t) for values, t in zip(columns, types)]
-        yield pa.RecordBatch.from_arrays(arrays, names=names)
+.. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+    :language: python
+    :pyobject: OffersLookupReader.lookup
+    :start-at: import pyarrow as pa
+    :dedent: 8
 
 The Lookup Contract
 ~~~~~~~~~~~~~~~~~~~
-Check a lookup reader against this list:
-
-- The reader stays picklable. Create connections and other resources lazily, in the first
-  ``lookup`` call, not in ``__init__`` or in a planning method.
-- ``selectLookupPredicates`` returns distinct positions in the list of candidates, and leaves
-  that list unchanged. Do not select a predicate that the backend cannot evaluate exactly as
-  Spark does.
-- ``maxParameterRowsPerRequest`` returns a positive ``int`` that fits the limits of the backend.
-- For each parameter row, ``lookup`` returns every stored row that passes the pushed filters and
-  satisfies all selected predicates, with no cap on the number of rows. A stored row that matches
-  several parameter rows is returned once per ordinal.
-- Every returned row carries the stored values of the columns that the selected predicates read.
-- The result of a lookup depends only on its parameter row: Spark may reuse it for an equal
-  parameter row, and may send a request again when it retries a task.
-- ``lookup`` raises an exception when it cannot answer. Spark never takes a failure as a miss.
-- Spark may stop reading the result early, for example when a semi join has decided every stream
-  row. It then closes the generator, so ``try``/``finally`` and ``with`` blocks run, or it may
-  end the Python worker instead. Do not rely on those blocks for correctness.
-- ``close()`` returns within ``spark.python.task.killTimeout``. Spark may not call it, for
-  example when the task is killed, so do not rely on it for correctness either.
-- Do not rely on how often the planning methods run. Spark plans a lookup once for the same
-  inputs on a loaded DataFrame and reuses that plan, with its reader, for the start and the
-  micro-batches of a streaming query; a later query over the same DataFrame, such as one started
-  again after a stop, can reuse it too. Spark plans again at the start and in every micro-batch
-  only while ``spark.sql.python.filterPushdown.enabled`` is true and the lookup side has a filter
-  that Spark passes to Python, and changing that configuration or
-  ``spark.sql.python.limitPushdown.enabled`` makes it plan once more.
+:class:`DataSourceLookupReader` and its methods document the contract that a lookup reader must
+meet. In short, the reader stays picklable and opens its connections in ``lookup``. ``lookup``
+returns every stored row that matches each parameter row, and raises an exception when it cannot
+answer, as Spark never takes a failure as a miss. Spark may plan a lookup again, stop reading a
+result early or not call ``close()``, so do not rely on any of them for correctness.
 
 Caching and Real-Time Mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -748,33 +693,12 @@ In real-time mode, Spark sends each stream row's request as soon as it reads the
 default, so ``lookup`` usually receives one parameter row, and the cache serves keys that
 repeat. ``spark.sql.join.externalLookup.realTimeMode.maxBatchRows`` sets a larger request size.
 A real-time task runs for the whole batch, and one Python worker serves all its requests.
-For now, real-time mode runs lookup joins with Python data sources only when the internal
-configuration ``spark.sql.python.externalLookup.realTimeMode.enabled`` is true; otherwise, the
-query fails with ``EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.PYTHON_REAL_TIME_MODE``.
 
 Errors
 ~~~~~~
-- A mistake in the planning results stops a streaming query when it starts, before its first
-  micro-batch, also without data. Spark raises the subclasses of
-  ``DATA_SOURCE_INVALID_EXTERNAL_LOOKUP`` for a broken contract, such as a selected position
-  that is not one of a candidate (``INVALID_SELECTED_PREDICATE_POSITION``) or that repeats
-  (``DUPLICATE_SELECTED_PREDICATE``), a list of candidates that ``selectLookupPredicates``
-  changed (``MODIFIED_CANDIDATES``), ``None`` (``NULL_RESULT``) or a value of the wrong type
-  (``INVALID_RESULT_TYPE``) from a planning method, or a non-positive
-  ``maxParameterRowsPerRequest`` (``NON_POSITIVE_MAX_PARAMETER_ROWS``). It raises
-  ``EXTERNAL_LOOKUP_JOIN_UNSUPPORTED`` for a join that cannot be a lookup join, for example when
-  the reader selects no predicate (``NO_LOOKUP_PREDICATE``) or the join type is not supported.
-- An exception that the reader raises while Spark plans the lookup fails the first micro-batch.
-- An exception that ``lookup`` raises fails the task, and Spark retries it as any task.
-- Results that break the contract fail the task: an ordinal outside the parameter rows
-  (``DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_INPUT_ORDINAL``), a NULL in a field that the
-  schema declares ``NOT NULL`` (``...NULL_IN_NOT_NULL_FIELD``), a value that is not a pair or a
-  wrong ordinal (``DATA_SOURCE_INVALID_RETURN_TYPE``), or a batch that does not match the schema
-  (``DATA_SOURCE_RETURN_SCHEMA_MISMATCH``).
-- An exception that ``close()`` raises fails the task, and so does a ``close()`` that does not
-  return within ``spark.python.task.killTimeout`` (``PYTHON_DATA_SOURCE_ERROR``). When the task
-  has failed already, its failure stays the task's error, and the failure of ``close()`` is
-  added to it as suppressed.
+A mistake in the planning results stops a streaming query when it starts, before its first
+micro-batch, also without data, and a result that breaks the contract fails the task. The methods
+of :class:`DataSourceLookupReader` name the errors that Spark raises for each.
 
 .. currentmodule:: pyspark.sql
 
