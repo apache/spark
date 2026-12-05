@@ -19,9 +19,9 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import org.apache.spark.{SparkFunSuite, SparkNumberFormatException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, EvalMode, LessThan, Literal, Or, Rand}
+import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, EvalMode, Expression, LessThan, Literal, Or, Rand}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.connector.expressions.filter.{And => V2And, Or => V2Or, Predicate}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Scan, SupportsPushDownV2Filters}
 import org.apache.spark.sql.internal.connector.PartitionPredicateField
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField}
@@ -35,30 +35,49 @@ class PushDownUtilsSuite extends SparkFunSuite {
     val p = DataTypeUtils.toAttribute(StructField("p", IntegerType))
     val i = DataTypeUtils.toAttribute(StructField("i", IntegerType))
     val guard = EqualTo(p, Literal(7))
-    val disjunction = Or(And(guard, EqualTo(i, Literal(1))), And(guard, EqualTo(i, Literal(2))))
-    val filters = Seq(LessThan(Rand(Literal(42L)), Literal(0.5)), disjunction,
-      LessThan(Literal(0), i))
-    var pushes = 0
-    // The connector enforces the final filter and the common guard, returning the remaining OR.
-    val builder = new SupportsPushDownV2Filters {
-      private var pushed = Array.empty[Predicate]
-      override def supportsIterativePushdown(): Boolean = true
-      override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
-        pushes += 1
-        val or = predicates.head.asInstanceOf[V2Or]
-        val left = or.left().asInstanceOf[V2And]
-        val right = or.right().asInstanceOf[V2And]
-        pushed = Array(left.left(), predicates.last)
-        Array(new V2Or(left.right(), right.right()))
-      }
-      override def pushedPredicates(): Array[Predicate] = pushed
-      override def build(): Scan = throw new UnsupportedOperationException
-    }
+    val x = EqualTo(i, Literal(1))
+    val y = EqualTo(i, Literal(2))
+    val disjunction = Or(And(guard, x), And(guard, y))
+    val remainder = Or(x, y)
+    val positive = LessThan(Literal(0), i)
     val fields = Some(Seq(PartitionPredicateField(Seq("p"), Some(p))))
-    val (pushed, residuals) = PushDownUtils.pushFilters(builder, filters, fields)
-    assert(residuals == filters)
-    assert(pushed == Right(builder.pushedPredicates().toSeq))
-    assert(pushes == 1)
+
+    def v2(expr: Expression): Predicate = DataSourceV2Strategy.translateFilterV2(expr).get
+
+    def check(
+        offered: Seq[Expression],
+        pushed: Seq[Expression],
+        returned: Seq[Expression]): Unit = withClue(s"pushed=$pushed, returned=$returned: ") {
+      val filters = LessThan(Rand(Literal(42L)), Literal(0.5)) +: offered
+      var pushes = 0
+      val builder = new SupportsPushDownV2Filters {
+        override def supportsIterativePushdown(): Boolean = true
+        override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+          pushes += 1
+          assert(pushes == 1)
+          assert(predicates.toSeq == offered.map(v2))
+          returned.map(v2).toArray
+        }
+        override def pushedPredicates(): Array[Predicate] = pushed.map(v2).toArray
+        override def build(): Scan = throw new UnsupportedOperationException
+      }
+      for (partitionFields <- Seq(None, fields)) {
+        pushes = 0
+        val (reported, residuals) = PushDownUtils.pushFilters(builder, filters, partitionFields)
+        assert(residuals == filters)
+        assert(reported == Right(pushed.map(v2)))
+        assert(pushes == 1)
+      }
+    }
+
+    // A legacy connector factors out the guard and returns a rebuilt OR.
+    check(Seq(disjunction, positive), Seq(guard, positive), Seq(remainder))
+    // The rebuilt OR also matches a separate offer, whether or not the source deduplicates it.
+    val offers = Seq(disjunction, remainder)
+    check(offers, Seq(guard), Seq(remainder, remainder))
+    check(offers, Seq(guard), Seq(remainder))
+    // Even if all omitted offers are reported as pushed, a surplus residual is ambiguous.
+    check(offers, Seq(disjunction), Seq(remainder, remainder))
   }
 
   test("SPARK-59572: only a runtime partition predicate keeps a key it cannot evaluate") {

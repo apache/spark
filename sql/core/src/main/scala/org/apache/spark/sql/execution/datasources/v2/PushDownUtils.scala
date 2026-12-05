@@ -143,27 +143,31 @@ object PushDownUtils extends Logging {
         val (translated, untranslatableExprs) = deterministicFilters.partitionMap { expr =>
           toPredicate(expr).map(_ -> expr).toLeft(expr)
         }
-        val predicates = translated.map(_._1).toArray
-        val returned = r.pushPredicates(predicates).toSet
-        if (!returned.subsetOf(translated.iterator.map(_._1).toSet)) {
-          // Older connectors can return a residual built from leaves of the offered predicates.
-          // We cannot identify the original conjuncts for a second pass. Recheck all filters
-          // in their original order, including ones not offered to the source.
-          return (Right(r.pushedPredicates.toImmutableArraySeq), filters)
+        val offered = translated.map(_._1)
+        val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
+        val firstPushed = r.pushedPredicates().toImmutableArraySeq
+        // A legacy connector may rebuild a residual that equals a different offer. Match
+        // occurrences, not just distinct values: each residual needs an offer, and each
+        // remaining offer must be reported as pushed. Seq.diff uses hash-based counts.
+        if (returned.diff(offered).nonEmpty || offered.diff(returned).diff(firstPushed).nonEmpty) {
+          // Don't attempt a second push when the original conjuncts cannot be identified.
+          return (Right(firstPushed), filters)
         }
-        val postScan = translated.filter { case (predicate, _) => returned.contains(predicate) }
+        val returnedSet = returned.toSet
+        val postScan = translated.filter { case (predicate, _) => returnedSet.contains(predicate) }
 
-        val finalPostScanFilters =
+        val (finalPostScanFilters, pushed) =
           if (!partitionFields.exists(_.nonEmpty) || !r.supportsIterativePushdown) {
-            postScan.map(_._2) ++ untranslatableExprs
+            (postScan.map(_._2) ++ untranslatableExprs, firstPushed)
           } else {
             // Second pass: only filters that were not already pushed down (partially or fully)
             // in the first pass (not in pushedPredicates) are eligible to be pushed down again.
             // This avoids pushing the same filter down twice.
-            val pushed = r.pushedPredicates().toSet
-            val (partial, notPushed) = postScan.partition { case (p, _) => pushed.contains(p) }
+            val pushedSet = firstPushed.toSet
+            val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet.contains(p) }
             val candidates = notPushed.map(_._2) ++ untranslatableExprs
-            pushPartitionPredicates(r, partitionFields.get, candidates) ++ partial.map(_._2)
+            val remaining = pushPartitionPredicates(r, partitionFields.get, candidates)
+            (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
           }
 
         val orderedPostScanFilters = r match {
@@ -173,7 +177,7 @@ object PushDownUtils extends Logging {
           case _ => prioritizeFilters(finalPostScanFilters,
             ExpressionSet(untranslatableExprs)) ++ nonDeterministicFilters
         }
-        (Right(r.pushedPredicates.toImmutableArraySeq), orderedPostScanFilters)
+        (Right(pushed), orderedPostScanFilters)
       case r: SupportsPushDownCatalystFilters =>
         val (pushedFilters, otherFilters) = filters.partition(getsCatalystFilter)
         val postScanFilters = r.pushFilters(pushedFilters) ++ otherFilters
