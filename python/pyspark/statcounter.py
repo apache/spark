@@ -26,34 +26,34 @@
 # or ``asDict()``. The improvements below make the statistics easier to read, easier to
 # export, and bring the Python API in line with the Scala StatCounter it was ported from.
 #
-# Every improvement is marked in the code below with a "[Honors improvement N/8]" header
+# Every improvement is marked in the code below with a "[Honors improvement N]" header
 # comment explaining what was missing before and what the change improves:
 #
-#   1/8  popVariance(), popStdev()  - Scala has had these since Spark 2.1.0; Python never
+#   1    popVariance(), popStdev()  - Scala has had these since Spark 2.1.0; Python never
 #                                     got them. They name the "divide by N" statistics
 #                                     explicitly, instead of the ambiguous variance()/stdev().
-#   2/8  range()                    - max - min in one call; returns NaN for empty data
+#   2    range()                    - max - min in one call; returns NaN for empty data
 #                                     instead of the misleading -inf.
-#   3/8  _summaryRows()             - one private list of (name, value) pairs that every
+#   3    _summaryRows()             - one private list of (name, value) pairs that every
 #                                     output method below is built from, so they always agree.
-#   4/8  summary()                  - a readable, aligned text table for print().
-#   5/8  _repr_html_()              - Jupyter notebooks show rdd.stats() as an HTML table.
-#   6/8  toJSON()                   - export the statistics as strict, valid JSON, including
+#   4    summary()                  - a readable, aligned text table for print().
+#   5    _repr_html_()              - Jupyter notebooks show rdd.stats() as an HTML table.
+#   6    toJSON()                   - export the statistics as strict, valid JSON, including
 #                                     the exact internal state needed by fromJSON().
-#   7/8  toPandas()                 - export the statistics as a pandas Series for plotting
+#   7    toPandas()                 - export the statistics as a pandas Series for plotting
 #                                     or further analysis.
-#   8/8  fromJSON()                 - rebuild a working StatCounter from saved JSON, so saved
+#   8    fromJSON()                 - rebuild a working StatCounter from saved JSON, so saved
 #                                     stats (e.g. yesterday's) can be merged with new ones
 #                                     without re-reading the original data.
 # ======================================================================================
 
 import copy
-import json  # [Honors improvements 6/8 and 8/8] used by toJSON() and fromJSON()
+import json  # [Honors improvements 6 and 8] used by toJSON() and fromJSON()
 import math
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 if TYPE_CHECKING:
-    # [Honors improvement 7/8] only imported for type hints; pandas stays an optional
+    # [Honors improvement 7] only imported for type hints; pandas stays an optional
     # dependency because toPandas() imports it lazily at call time.
     import pandas as pd
 
@@ -207,7 +207,7 @@ class StatCounter:
         )
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 1/8] popVariance() and popStdev()
+    # [Honors improvement 1] popVariance() and popStdev()
     # Before: the Scala StatCounter (core/.../util/StatCounter.scala) gained popVariance
     #         and popStdev in Spark 2.1.0, but this Python port never got them. Code that
     #         works on rdd.stats() in Scala failed in Python with AttributeError.
@@ -268,7 +268,7 @@ class StatCounter:
         return self.stdev()
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 2/8] range()
+    # [Honors improvement 2] range()
     # Before: there was no range method. Users had to write s.max() - s.min(), and on an
     #         empty StatCounter that silently gives -inf - inf = -inf, which looks like a
     #         real (and very strange) answer.
@@ -301,7 +301,7 @@ class StatCounter:
         return self.max() - self.min()
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 3/8] _summaryRows() and _formatStat()
+    # [Honors improvement 3] _summaryRows() and _formatStat()
     # Before: there was no shared description of "all the statistics", so each output
     #         format would have to list them again (and could drift apart).
     # After:  summary(), _repr_html_(), toJSON() and toPandas() are all built from this
@@ -338,7 +338,7 @@ class StatCounter:
         return "%.4f" % value
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 4/8] summary()
+    # [Honors improvement 4] summary()
     # Before: print(rdd.stats()) gave one long line with full float precision and only
     #         five statistics; sum, range and the sample statistics were not shown.
     # After:  a readable table with one statistic per line and aligned values, similar
@@ -379,7 +379,7 @@ class StatCounter:
         return "\n".join(lines)
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 5/8] _repr_html_()
+    # [Honors improvement 5] _repr_html_()
     # Before: in a Jupyter notebook, evaluating rdd.stats() showed the plain one-line
     #         repr. SparkContext and DataFrame already define _repr_html_, but
     #         StatCounter did not.
@@ -398,14 +398,14 @@ class StatCounter:
         return "<table><tr><th>statistic</th><th>value</th></tr>%s</table>" % rows
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 6/8] toJSON()
+    # [Honors improvement 6] toJSON()
     # Before: to save or send the statistics, users called json.dumps(stats.asDict()).
     #         That silently writes NaN and Infinity (which StatCounter returns for empty
     #         or single-value data), and those are not valid JSON, so strict parsers
     #         (JavaScript's JSON.parse, many web APIs) reject the output.
     # After:  one call that always produces valid JSON: NaN and +/-inf become null.
     #         The output also has a "state" section with the five numbers StatCounter
-    #         keeps internally (see improvement 8/8), so the JSON can be loaded back.
+    #         keeps internally (see improvement 8), so the JSON can be loaded back.
     # ----------------------------------------------------------------------------------
     def toJSON(self) -> str:
         """
@@ -442,7 +442,7 @@ class StatCounter:
             # those, so null ("no value") is the honest replacement.
             result[name] = value if math.isfinite(value) else None
 
-        # [Honors improvement 8/8] Save the internal state as well. The statistics above
+        # [Honors improvement 8] Save the internal state as well. The statistics above
         # are rounded results (e.g. stdev is a square root), and you cannot get the
         # running sums back from them exactly. These five numbers are everything
         # StatCounter stores, so fromJSON() can rebuild it with nothing lost.
@@ -456,7 +456,7 @@ class StatCounter:
         return json.dumps(result)
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 8/8] fromJSON(), with _encodeFloat() and _STATE_FIELDS
+    # [Honors improvement 8] fromJSON(), with _encodeFloat() and _STATE_FIELDS
     # Before: once a StatCounter was saved anywhere (a file, a database, a message queue),
     #         it could not be turned back into a StatCounter. To combine yesterday's
     #         stats with today's you had to re-read and re-process ALL the old data.
@@ -551,7 +551,7 @@ class StatCounter:
         return stats
 
     # ----------------------------------------------------------------------------------
-    # [Honors improvement 7/8] toPandas()
+    # [Honors improvement 7] toPandas()
     # Before: there was no direct way to get the statistics into pandas, the usual
     #         Python tool for tables and plots (DataFrame already has toPandas()).
     # After:  one call returns a pandas Series indexed by statistic name, ready for

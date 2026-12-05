@@ -125,10 +125,10 @@ class StatCounterTests(ReusedPySparkTestCase):
 
     # ----------------------------------------------------------------------------------
     # Tests for the honors project improvements in pyspark/statcounter.py.
-    # Each test names the "[Honors improvement N/8]" it covers.
+    # Each test names the "[Honors improvement N]" it covers.
     # ----------------------------------------------------------------------------------
 
-    # [Honors improvement 1/8] popVariance() / popStdev() match Scala and the existing
+    # [Honors improvement 1] popVariance() / popStdev() match Scala and the existing
     # population methods, both for an RDD's stats and for an empty StatCounter.
     def test_pop_variance_and_stdev(self):
         stats = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats()
@@ -141,14 +141,14 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertTrue(math.isnan(empty.popVariance()))
         self.assertTrue(math.isnan(empty.popStdev()))
 
-    # [Honors improvement 2/8] range() is max - min, and NaN (not -inf) when empty.
+    # [Honors improvement 2] range() is max - min, and NaN (not -inf) when empty.
     def test_range(self):
         stats = self.sc.parallelize([4.0, -1.0, 2.5]).stats()
         self.assertEqual(stats.range(), 5.0)
         self.assertEqual(StatCounter([7.0]).range(), 0.0)
         self.assertTrue(math.isnan(StatCounter().range()))
 
-    # [Honors improvements 3/8 and 4/8] summary() prints every row of _summaryRows()
+    # [Honors improvements 3 and 4] summary() prints every row of _summaryRows()
     # as an aligned table.
     def test_summary(self):
         stats = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats()
@@ -168,7 +168,7 @@ class StatCounterTests(ReusedPySparkTestCase):
         )
         self.assertEqual(stats.summary(), expected)
 
-    # [Honors improvement 4/8] summary() must not crash on an empty StatCounter, and
+    # [Honors improvement 4] summary() must not crash on an empty StatCounter, and
     # shows nan/inf for the statistics that have no value yet.
     def test_summary_empty(self):
         lines = StatCounter().summary().split("\n")
@@ -176,7 +176,7 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertEqual(lines[0], "count                    0")
         self.assertTrue(lines[5].startswith("range") and lines[5].endswith("nan"))
 
-    # [Honors improvement 5/8] _repr_html_() renders one table row per statistic.
+    # [Honors improvement 5] _repr_html_() renders one table row per statistic.
     def test_repr_html(self):
         html = StatCounter([1.0, 2.0, 3.0, 4.0])._repr_html_()
         self.assertTrue(html.startswith("<table>") and html.endswith("</table>"))
@@ -184,20 +184,20 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertEqual(html.count("<tr>"), 11)
         self.assertIn("<tr><th>range</th><td>3.0000</td></tr>", html)
 
-    # [Honors improvement 6/8] toJSON() round-trips through json.loads with full precision.
+    # [Honors improvement 6] toJSON() round-trips through json.loads with full precision.
     def test_to_json(self):
         stats = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats()
         result = json.loads(stats.toJSON())
         self.assertEqual(result["count"], 4)
         self.assertEqual(result["range"], 3.0)
         self.assertAlmostEqual(result["sampleStdev"], 1.2909944487358056)
-        # 10 statistics plus the "state" section used by fromJSON() (improvement 8/8).
+        # 10 statistics plus the "state" section used by fromJSON() (improvement 8).
         self.assertEqual(len(result), 11)
         self.assertEqual(
             result["state"], {"n": 4, "mu": 2.5, "m2": 5.0, "minValue": 1.0, "maxValue": 4.0}
         )
 
-    # [Honors improvement 6/8] NaN and infinity become null, so the output is strict JSON.
+    # [Honors improvement 6] NaN and infinity become null, so the output is strict JSON.
     def test_to_json_empty_is_valid_json(self):
         text = StatCounter().toJSON()
         self.assertNotIn("NaN", text)
@@ -208,7 +208,7 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertIsNone(result["min"])
         self.assertEqual(result["count"], 0)
 
-    # [Honors improvement 7/8] toPandas() returns a float Series indexed by name.
+    # [Honors improvement 7] toPandas() returns a float Series indexed by name.
     @unittest.skipIf(not have_pandas, pandas_requirement_message)
     def test_to_pandas(self):
         series = self.sc.parallelize([1.0, 2.0, 3.0, 4.0]).stats().toPandas()
@@ -223,7 +223,7 @@ class StatCounterTests(ReusedPySparkTestCase):
     def _state(stats):
         return (stats.n, stats.mu, stats.m2, stats.minValue, stats.maxValue)
 
-    # [Honors improvement 8/8] toJSON() -> fromJSON() gives back exactly the same
+    # [Honors improvement 8] toJSON() -> fromJSON() gives back exactly the same
     # StatCounter: every internal number and every statistic match, with nothing rounded.
     def test_from_json_round_trip(self):
         original = self.sc.parallelize([1.5, -2.0, 3.25, 10.0, 0.1]).stats()
@@ -234,7 +234,7 @@ class StatCounterTests(ReusedPySparkTestCase):
         # Saving the restored copy again produces the same JSON.
         self.assertEqual(restored.toJSON(), original.toJSON())
 
-    # [Honors improvement 8/8] The main use case: merge saved stats with new stats and
+    # [Honors improvement 8] The main use case: merge saved stats with new stats and
     # get the same answer as computing stats over all of the data at once.
     def test_from_json_then_merge_matches_full_data(self):
         day1 = [1.0, 2.0, 3.5, 8.0]
@@ -252,7 +252,7 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertEqual(combined.min(), everything.min())
         self.assertEqual(combined.max(), everything.max())
 
-    # [Honors improvement 8/8] An empty StatCounter (min = +inf, max = -inf) survives the
+    # [Honors improvement 8] An empty StatCounter (min = +inf, max = -inf) survives the
     # round trip, keeps strict JSON, and still works when values are added afterwards.
     def test_from_json_empty(self):
         text = StatCounter().toJSON()
@@ -270,7 +270,7 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertEqual(restored.min(), 5.0)
         self.assertEqual(restored.max(), 5.0)
 
-    # [Honors improvement 8/8] Input that did not come from toJSON() gets a clear
+    # [Honors improvement 8] Input that did not come from toJSON() gets a clear
     # ValueError instead of a confusing KeyError or a half-built StatCounter.
     def test_from_json_rejects_bad_input(self):
         bad_inputs = [
