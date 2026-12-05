@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Expression, GenericRowWithSchema}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceData, RowLevelWrite, WriteDelta}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.METADATA_COL_ATTR_KEY
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, METADATA_COL_ATTR_KEY}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Delete, Identifier, InMemoryRowLevelOperationTable, InMemoryRowLevelOperationTableCatalog, Insert, MetadataColumn, Operation, Reinsert, RowLevelOperationWithOptions, Table, TableInfo, Txn, TxnTable, Update, Write, WriteColumnUpdate}
 import org.apache.spark.sql.connector.expressions.LogicalExpressions.{identity, reference}
 import org.apache.spark.sql.connector.expressions.Transform
@@ -224,6 +224,35 @@ abstract class RowLevelOperationSuiteBase
     qe.analyzed.collectFirst {
       case w: RowLevelWrite => w
     }.getOrElse(fail("couldn't find row-level operation in analyzed plan"))
+  }
+
+  protected def withCharReadPadding(inScan: Boolean)(f: => Unit): Unit = {
+    withSQLConf(
+      SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.READ_SIDE_CHAR_PADDING.key -> "true")(f)
+  }
+
+  protected def executeAndCheckTargetReadMode(
+      query: String,
+      expected: Option[CharVarcharReadMode],
+      executionConfs: (String, String)*): Unit = {
+    val state = spark.sessionState
+    val qe = state.executePlan(state.sqlParser.parsePlan(query))
+    val write = qe.analyzed.collectFirst { case w: RowLevelWrite => w }.getOrElse {
+      fail(s"expected a row-level write in ${qe.analyzed}")
+    }
+    // Neither the write relation nor a MERGE source is the read of the operation table.
+    val modes = write.query.collect {
+      case r: DataSourceV2Relation if r.table.isInstanceOf[RowLevelOperationTable] =>
+        r.charVarcharReadMode
+    }
+    assert(modes.nonEmpty && modes.forall(_ == expected), s"target modes: $modes\n${write.query}")
+    withSQLConf(executionConfs: _*) {
+      qe.commandExecuted
+    }
   }
 
   // checks that a column-update write narrows only the write relation to the declared columns

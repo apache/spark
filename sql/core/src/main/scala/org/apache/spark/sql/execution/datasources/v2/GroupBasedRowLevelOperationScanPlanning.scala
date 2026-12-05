@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.planning.{GroupBasedRowLevelOperation, Phys
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, ReplaceData}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.REPLACE_DATA
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => V2Filter}
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.MERGE
@@ -85,7 +86,7 @@ object GroupBasedRowLevelOperationScanPlanning extends Rule[LogicalPlan] with Pr
         case j @ Join(
             PhysicalOperation(_, _, r: DataSourceV2Relation), _, _, Some(cond), _)
             if rd.operation.command == MERGE && evaluatedFilters.nonEmpty && r.table.eq(table) =>
-          j.copy(condition = Some(optimizeMergeJoinCondition(cond, evaluatedFilters)))
+          j.copy(condition = Some(optimizeMergeJoinCondition(cond, evaluatedFilters, r)))
 
         // replace DataSourceV2Relation with DataSourceV2ScanRelation for the row operation table
         // there may be multiple read relations for UPDATEs that are rewritten as UNION.
@@ -160,10 +161,17 @@ object GroupBasedRowLevelOperationScanPlanning extends Rule[LogicalPlan] with Pr
 
   private def optimizeMergeJoinCondition(
       cond: Expression,
-      evaluatedFilters: Seq[Expression]): Expression = {
+      evaluatedFilters: Seq[Expression],
+      relation: DataSourceV2Relation): Expression = {
     val evaluatedFilterSet = ExpressionSet(evaluatedFilters)
+    // The connector evaluated the condition on stored values. The join sees the normalized
+    // scan output, so compare the two predicates in terms of stored values.
+    val onStoredValues = CharVarcharReadNormalization.refNormalizer(
+      relation.readNormalization, relation.output)
     val predicates = splitConjunctivePredicates(cond)
-    val remainingPredicates = predicates.filterNot(evaluatedFilterSet.contains)
+    val remainingPredicates = predicates.filterNot { p =>
+      evaluatedFilterSet.contains(onStoredValues(p))
+    }
     remainingPredicates.reduceLeftOption(And).getOrElse(TrueLiteral)
   }
 }

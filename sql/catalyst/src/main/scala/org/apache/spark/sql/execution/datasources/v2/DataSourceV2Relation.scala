@@ -133,7 +133,7 @@ case class DataSourceV2Relation(
 
   import DataSourceV2Implicits._
 
-  private[v2] lazy val readNormalization =
+  private[sql] lazy val readNormalization =
     CharVarcharReadNormalization.ofRelation(charVarcharReadMode, output)
 
   override def failableOutputAttributes: AttributeSet =

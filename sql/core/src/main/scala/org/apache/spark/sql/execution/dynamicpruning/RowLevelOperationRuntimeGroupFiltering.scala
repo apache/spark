@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.dynamicpruning
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, DynamicPruningExpression, Expression, InSubquery, ListQuery, NamedExpression, PredicateHelper, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, DynamicPruningExpression, Expression, InSubquery, ListQuery, NamedExpression, PredicateHelper, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.RewritePredicateSubquery
 import org.apache.spark.sql.catalyst.planning.{DeltaBasedRowLevelOperation, GroupBasedRowLevelOperation}
@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPl
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{REPLACE_DATA, WRITE_DELTA}
 import org.apache.spark.sql.connector.expressions.NamedReference
-import org.apache.spark.sql.connector.read.Scan
+import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.{DELETE, MERGE, UPDATE}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, DataSourceV2Relation, DataSourceV2ScanRelation, RuntimePartitionPruningFileScan}
 import org.apache.spark.util.ArrayImplicits._
@@ -38,8 +38,8 @@ import org.apache.spark.util.ArrayImplicits._
  * converted to data source filters. Since not all expressions can be pushed down that way, Spark
  * allows data sources to filter groups at runtime. If the primary scan in a row-level operation
  * supports runtime filtering, this rule will inject a subquery to find all rows that match the
- * condition so that data sources know exactly which groups have changes. A built-in file scan is
- * the exception, see `canInjectGroupFilters`.
+ * condition so that data sources know exactly which groups have changes. For exceptions, see
+ * `canInjectGroupFilters`.
  *
  * Note that this rule is also beneficial for operations that deal with deltas of rows. Even if
  * the data source is capable of handling specific changes, it is useful to first discard entire
@@ -72,6 +72,10 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
     conf.runtimeRowLevelOperationGroupFilterEnabled &&
       cond != TrueLiteral &&
       scanRelation.runtimeFilterAttrs.nonEmpty &&
+      // Local scans read rows() directly. The raw group keys cannot prune partitions there,
+      // and comparing them to normalized rows above the scan could drop a matching row.
+      !(scanRelation.relation.charVarcharReadMode.isDefined &&
+        scanRelation.scan.isInstanceOf[LocalScan]) &&
       // A built-in file scan gets no group filter. It does not record the groups each call
       // returned, which a group-based write relies on. The group filter's IN is never true on a
       // directory with a null partition value, so the scan's pruning would drop it, and a
@@ -87,10 +91,11 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
     // use reference equality on scan to find required scan relations
     val newQuery = write.query transformUp {
       case r: DataSourceV2ScanRelation if r.scan eq scan =>
-        // use the original table instance that was loaded for this row-level operation
-        // in order to leverage a regular batch scan in the group filter query
+        // The condition carries its target read-side normalization, but the group keys passed
+        // back to the operation scan identify stored groups. Distinct raw CHAR keys can have
+        // the same padded value, so read the original table without normalizing its output.
         val originalTable = r.relation.table.asRowLevelOperationTable.table
-        val relation = r.relation.copy(table = originalTable)
+        val relation = r.relation.copy(table = originalTable, charVarcharReadMode = None)
         val matchingRowsPlan = buildMatchingRowsPlan(write, relation, cond)
         val filterAttrsSeq = filterAttrs.toImmutableArraySeq
         val buildKeys =
@@ -125,10 +130,8 @@ class RowLevelOperationRuntimeGroupFiltering(optimizeSubqueries: Rule[LogicalPla
         // map every column the condition references, which can include metadata columns and
         // columns the write does not receive
         val attrMap = buildTableToScanAttrMap(cond.references.toSeq, relation.output)
-        val transformedCond = cond transform {
-          case attr: AttributeReference if attrMap.contains(attr) => attrMap(attr)
-        }
-        Filter(transformedCond, relation)
+        // Rewrite outer references inside correlated subqueries as well as their outerAttrs.
+        Filter(cond, relation).rewriteAttrs(attrMap)
 
       case MERGE =>
         // rewrite the group filter subquery as joins

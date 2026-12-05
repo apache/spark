@@ -24,6 +24,7 @@ import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, In, Not}
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft
 import org.apache.spark.sql.catalyst.plans.logical.{ReplaceData, WriteDelta}
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.{Aborted, Column, ColumnDefaultValue, Committed, InMemoryBaseTable, InMemoryTable, TableInfo}
 import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, LiteralValue}
 import org.apache.spark.sql.connector.write.MergeSummary
@@ -2252,34 +2253,40 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
-  test("SPARK-61462: delete-only merge comparing CHAR columns stored with and without padding") {
+  gridTest("SPARK-61462, SPARK-62532: delete-only merge comparing mixed-padding CHAR columns")(
+      Seq(false, true)) { inScan =>
     createTable("pk INT NOT NULL, c CHAR(3), dep STRING")
-    sql(s"CREATE TABLE $sourceNameAsString (c CHAR(3), dep STRING)")
-
-    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+    withCharReadPadding(inScan) {
+      sql(s"CREATE TABLE $sourceNameAsString (c CHAR(3), dep STRING)")
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, c STRING, dep STRING",
+          """{ "pk": 1, "c": "a", "dep": "hr" }
+            |{ "pk": 3, "c": "x", "dep": "hr" }
+            |""".stripMargin)
+        sql(s"INSERT INTO $sourceNameAsString VALUES ('b', 'software')")
+      }
       append("pk INT NOT NULL, c STRING, dep STRING",
-        """{ "pk": 1, "c": "a", "dep": "hr" }
-          |{ "pk": 3, "c": "x", "dep": "hr" }
+        """{ "pk": 2, "c": "b", "dep": "software" }
+          |{ "pk": 4, "c": "y", "dep": "finance" }
           |""".stripMargin)
-      sql(s"INSERT INTO $sourceNameAsString VALUES ('b', 'software')")
+      sql(s"INSERT INTO $sourceNameAsString VALUES ('a', 'hr')")
+
+      executeAndCheckTargetReadMode(
+        s"""MERGE INTO $tableNameAsString t
+           |USING $sourceNameAsString s
+           |ON t.c = s.c AND t.dep = s.dep
+           |WHEN MATCHED THEN DELETE
+           |""".stripMargin,
+        Option.when(inScan)(CharVarcharReadMode.Padding))
+
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(Row(3, "x  ", "hr"), Row(4, "y  ", "finance")))
+      // Replacing the hr group copies its surviving row; a delta delete never rewrites it.
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(sql(s"SELECT c FROM $tableNameAsString WHERE pk = 3"),
+          Row(if (deltaMerge) "x" else "x  "))
+      }
     }
-    append("pk INT NOT NULL, c STRING, dep STRING",
-      """{ "pk": 2, "c": "b", "dep": "software" }
-        |{ "pk": 4, "c": "y", "dep": "finance" }
-        |""".stripMargin)
-    sql(s"INSERT INTO $sourceNameAsString VALUES ('a', 'hr')")
-
-    sql(
-      s"""MERGE INTO $tableNameAsString t
-         |USING $sourceNameAsString s
-         |ON t.c = s.c AND t.dep = s.dep
-         |WHEN MATCHED THEN
-         | DELETE
-         |""".stripMargin)
-
-    checkAnswer(
-      sql(s"SELECT * FROM $tableNameAsString"),
-      Row(3, "x  ", "hr") :: Row(4, "y  ", "finance") :: Nil)
   }
 
   Seq("true", "false").foreach { groupFilterEnabled =>

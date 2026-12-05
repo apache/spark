@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
 import org.apache.spark.sql.catalyst.expressions
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, ExprUtils, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningExpression, DynamicPruningSubquery, Expression, ExprUtils, GetStructField, InSet, InSubquery, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, UnwrapCastInBinaryComparison}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -45,7 +45,7 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.LocalScan
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream, SupportsRealTimeMode}
-import org.apache.spark.sql.connector.write.{V1Write, Write}
+import org.apache.spark.sql.connector.write.{RowLevelOperationTable, V1Write, Write}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{FilterExec, InSubqueryExec, LocalTableScanExec, ProjectExec, RowDataSourceScanExec, ScalarSubquery => ExecScalarSubquery, SparkPlan, SparkStrategy => Strategy}
 import org.apache.spark.sql.execution.command.{CommandUtils, MetricViewHelper}
@@ -58,6 +58,7 @@ import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
 import org.apache.spark.sql.internal.connector.SupportsRuntimeCatalystFiltering
 import org.apache.spark.sql.metricview.logical.CreateMetricView
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.SparkStringUtils
@@ -226,7 +227,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         normalization,
         preNormalizationFilters)
       DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, dsScan, needsUnsafeConversion = false) :: Nil
+        project, filters, dsScan, needsUnsafeConversion = false,
+        operationRead = v2Relation.table.isInstanceOf[RowLevelOperationTable]) :: Nil
 
     case PhysicalOperation(project, filters,
         ExtractV2ScanInfo(v2Relation, scan: LocalScan, output)) =>
@@ -236,7 +238,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         normalization = normalization, preNormalizationFilters =
           DataSourceV2Strategy.preNormalizationFilters(normalization, output, filters))
       DataSourceV2Strategy.withProjectAndFilter(
-        project, filters, localScanExec, needsUnsafeConversion = false) :: Nil
+        project, filters, localScanExec, needsUnsafeConversion = false,
+        operationRead = v2Relation.table.isInstanceOf[RowLevelOperationTable]) :: Nil
 
     case PhysicalOperation(project, filters, relation: DataSourceV2ScanRelation) =>
       // projection and filters were already pushed down in the optimizer.
@@ -250,9 +253,18 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // column is planned into the scan. A filter over such a column stays above the scan, or the
       // join above the scan implies it.
       // A column that nothing above the scan reads is left as it is, as the projection leaves it.
+      // RowLevelOperationRuntimeGroupFiltering collects raw group keys for the connector. Unlike
+      // a pruning filter inferred from a join, it neither needs nor compares normalized values.
+      val operationRead = relation.relation.table.isInstanceOf[RowLevelOperationTable]
+      def rawGroupFilter(f: Expression): Boolean = f match {
+        case DynamicPruningExpression(_: InSubquery) => operationRead
+        case _ => false
+      }
       val normalization = relation.relation.charVarcharReadMode.flatMap { mode =>
+        val readColumns =
+          DataSourceV2Strategy.readColumns(project, filters.filterNot(rawGroupFilter))
         CharVarcharReadNormalization.fromScanOutput(mode, relation.output, relation.relation.output,
-          DataSourceV2Strategy.readColumns(project, filters).contains)
+          readColumns.contains)
       }
       val normalizedAttrs = AttributeSet(
         CharVarcharReadNormalization.normalizedAttributes(normalization, relation.output))
@@ -335,7 +347,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         usableDynamicFilters.filterNot(_.isInstanceOf[DynamicPruningSubquery])
       } else {
         usableDynamicFilters ++ scalarSubqueryFilters
-      }).filterNot(onNormalized)
+      }).filter(f => rawGroupFilter(f) || !onNormalized(f))
 
       // Decide storage-partitioned join here, once, so a rebuild of the planned node (for instance
       // the copy PlanAdaptiveDynamicPruningFilters makes at stage creation) does not read the
@@ -366,8 +378,11 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // 'a' sorts before 'a\t' raw but after it padded. The scan reports its order up to the first
       // column it normalizes.
       val ordering = relation.ordering.map(_.takeWhile(!onNormalized(_)))
-      val preNormalizationFilters = DataSourceV2Strategy.preNormalizationFilters(
-        normalization, relation.output, filtersAbove)
+      // A group-based DELETE counts deleted rows as scanned minus copied. Its reader must
+      // return every row in the selected groups, even those the copy filter will reject.
+      val preNormalizationFilters = if (relation.isGroupBasedDeleteRead) Nil else {
+        DataSourceV2Strategy.preNormalizationFilters(normalization, relation.output, filtersAbove)
+      }
       val scanExec = BatchScanExec(relation.output ++ checked, relation.scan, runtimeFilters,
         ordering, relation.relation.table, keyGroupedPartitioning,
         storageFilters, checked.isDefined, perPartition.map(_._1), perPartition.map(_._2),
@@ -375,7 +390,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       // With the checked column the scan's output differs from `project`, so a Project drops it.
       DataSourceV2Strategy.withProjectAndFilter(project,
         StorageFilterPlanning.skipCheckedRows(filtersAbove, storageFilters, checked),
-        scanExec, normalization.isEmpty && !scanExec.supportsColumnar) :: Nil
+        scanExec, normalization.isEmpty && !scanExec.supportsColumnar, operationRead) :: Nil
 
     // StreamingV2ScanPushDown takes what each streaming scan reads with the same match.
     case ScanOfStream(p, f, r: StreamingDataSourceV2ScanRelation)
@@ -1278,15 +1293,16 @@ private[sql] object DataSourceV2Strategy extends Logging {
   }
 
   /**
-   * Rebuilding a nested value (e.g. padding two map keys to the same value) can fail. The
-   * filter must read that value only when a conjunct needs it, and the SELECT list only on
-   * surviving rows. Use the actual FilterExec for its NULL, short-circuit and codegen rules.
+   * A read-side check (e.g. padding two map keys to the same value) can fail. The filter must
+   * read that value only when a conjunct needs it, and the SELECT list only on surviving rows.
+   * Use the actual FilterExec for its NULL, short-circuit and codegen rules.
    */
-  private def filterNestedScan(
+  private def filterAndNormalizeScan(
       project: Seq[NamedExpression],
       filters: Seq[Expression],
       norm: CharVarcharReadNormalization,
-      scan: SparkPlan): SparkPlan = {
+      scan: SparkPlan,
+      operationRead: Boolean): SparkPlan = {
     // Raw and normalized values are not interchangeable. In particular RemoveRedundantProjects
     // must not remove SELECT m just because it has the same output id as the raw child.
     val rawIds = norm.columns.map { c =>
@@ -1296,15 +1312,43 @@ private[sql] object DataSourceV2Strategy extends Logging {
       case a: Attribute if rawIds.contains(a.exprId) => a.withExprId(rawIds(a.exprId))
     }
     val rawScan = scan.mapExpressions(raw)
-    val normalize = CharVarcharReadNormalization.refNormalizer(Some(norm), rawScan.output)
-    val condition = normalize(raw(filters.reduceLeft(And)))
+    val normalize = if (operationRead && !norm.isTopLevel) {
+      operationFieldNormalizer(norm, rawScan.output)
+    } else {
+      CharVarcharReadNormalization.refNormalizer(Some(norm), rawScan.output)
+    }
+    val filtered = filters.reduceLeftOption(And).fold(rawScan) { condition =>
+      FilterExec(normalize(raw(condition)), rawScan)
+    }
     val projected = project.map { p =>
       normalize(raw(p)) match {
         case n: NamedExpression => n
         case e => Alias(e, p.name)(p.exprId, p.qualifier, Some(p.metadata))
       }
     }
-    ProjectExec(projected, FilterExec(condition, rawScan))
+    ProjectExec(projected, filtered)
+  }
+
+  // A row-level operation can read one field in its predicate and copy the whole struct for
+  // surviving rows. Normalize the field access itself: rebuilding the struct before extracting
+  // the field would also check its unused siblings. GetStructField propagates a null parent.
+  private def operationFieldNormalizer(
+      norm: CharVarcharReadNormalization,
+      output: Seq[Attribute]): Expression => Expression = {
+    val rawTypes = norm.columns.map(c => output(c.ordinal).exprId -> c.rawType).toMap
+    def rawType(e: Expression): Option[DataType] = e match {
+      case a: Attribute => rawTypes.get(a.exprId)
+      case GetStructField(child, ordinal, _) =>
+        rawType(child).collect { case s: StructType => s(ordinal).dataType }
+      case _ => None
+    }
+    def normalize(e: Expression): Expression = rawType(e) match {
+      case Some(dt) =>
+        CharVarcharUtils.addPaddingForScan(e, dt, norm.mode,
+          firstClassTypes = CharVarcharUtils.hasCharVarchar(e.dataType))
+      case None => e.mapChildren(normalize)
+    }
+    normalize
   }
 
   /**
@@ -1313,28 +1357,35 @@ private[sql] object DataSourceV2Strategy extends Logging {
    * @param filters Filter list that should be applied to scan node
    * @param scan Scan node
    * @param needsUnsafeConversion Value that indicates whether unsafe conversion is needed
+   * @param operationRead Whether this scan reads the target of a row-level operation
    * @return SparkPlan tree composed of scan node and eventually filter/project nodes
    */
   protected[sql] def withProjectAndFilter(
       project: Seq[NamedExpression],
       filters: Seq[Expression],
       scan: SparkPlan,
-      needsUnsafeConversion: Boolean): SparkPlan = {
-    if (filters.nonEmpty) {
-      def failableNested(n: Option[CharVarcharReadNormalization]): Boolean =
-        n.exists(norm => !norm.isTopLevel && norm.failableColumns.nonEmpty)
-      scan match {
-        case s: BatchScanExec if failableNested(s.charVarcharReadNormalization) =>
-          return filterNestedScan(project, filters, s.charVarcharReadNormalization.get,
-            s.copy(charVarcharReadNormalization = None))
-        case s: RowDataSourceScanExec if failableNested(s.normalization) =>
-          return filterNestedScan(project, filters, s.normalization.get,
-            s.copy(normalization = None))
-        case s: LocalTableScanExec if failableNested(s.normalization) =>
-          return filterNestedScan(project, filters, s.normalization.get,
-            s.copy(normalization = None))
-        case _ =>
-      }
+      needsUnsafeConversion: Boolean,
+      operationRead: Boolean = false): SparkPlan = {
+    // A DELETE predicate can short-circuit; an UPDATE may replace a value without reading it.
+    // Check the old value only where the residual predicate or write projection uses it.
+    def checkAtUse(n: Option[CharVarcharReadNormalization]): Boolean = n.exists { norm =>
+      norm.failableColumns.nonEmpty && (if (operationRead) {
+        filters.nonEmpty || project.exists(!_.isInstanceOf[Attribute])
+      } else {
+        filters.nonEmpty && !norm.isTopLevel
+      })
+    }
+    scan match {
+      case s: BatchScanExec if checkAtUse(s.charVarcharReadNormalization) =>
+        return filterAndNormalizeScan(project, filters, s.charVarcharReadNormalization.get,
+          s.copy(charVarcharReadNormalization = None, preNormalizationFilters = Nil), operationRead)
+      case s: RowDataSourceScanExec if checkAtUse(s.normalization) =>
+        return filterAndNormalizeScan(project, filters, s.normalization.get,
+          s.copy(normalization = None, preNormalizationFilters = Nil), operationRead)
+      case s: LocalTableScanExec if checkAtUse(s.normalization) =>
+        return filterAndNormalizeScan(project, filters, s.normalization.get,
+          s.copy(normalization = None, preNormalizationFilters = Nil), operationRead)
+      case _ =>
     }
     val withFilter = if (filters.isEmpty) scan else FilterExec(filters.reduceLeft(And), scan)
 
