@@ -37,6 +37,7 @@ import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.planner.SparkConnectPlanTest
 import org.apache.spark.sql.connect.service.{ExecuteKey, SparkConnectService}
+import org.apache.spark.sql.connect.service.SharedSparkConnectSession
 import org.apache.spark.sql.execution.{CollectLimitExec, CollectTailExec, LocalTableScanExec}
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.internal.SQLConf
@@ -54,13 +55,8 @@ import org.apache.spark.util.Utils
  */
 class SparkConnectPlanExecutionArrowLeakSuite
     extends SharedSparkSession
+    with SharedSparkConnectSession
     with SparkConnectPlanTest {
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
-  }
 
   private val schema = new StructType().add("id", LongType).add("s", StringType)
 

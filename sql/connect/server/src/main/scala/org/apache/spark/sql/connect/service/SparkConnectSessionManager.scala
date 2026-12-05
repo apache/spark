@@ -27,7 +27,7 @@ import scala.util.control.NonFatal
 
 import com.google.common.cache.CacheBuilder
 
-import org.apache.spark.{SparkEnv, SparkSQLException}
+import org.apache.spark.{SparkEnv, SparkException, SparkSQLException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{INTERVAL, SESSION_HOLD_INFO}
 import org.apache.spark.sql.classic.SparkSession
@@ -367,12 +367,18 @@ class SparkConnectSessionManager extends Logging {
   }
 
   private def newIsolatedSession(): SparkSession = {
-    val session = baseSession.get
-    if (session.sparkContext.isStopped) {
-      assert(SparkSession.getDefaultSession.nonEmpty)
-      SparkSession.getDefaultSession.get.newSession()
-    } else {
-      session.newSession()
+    baseSession match {
+      case None =>
+        throw SparkException.internalError(
+          "SparkConnectSessionManager: base session is not initialized. " +
+            "Call initializeBaseSession before creating isolated sessions.")
+      case Some(session) =>
+        if (session.sparkContext.isStopped) {
+          assert(SparkSession.getDefaultSession.nonEmpty)
+          SparkSession.getDefaultSession.get.newSession()
+        } else {
+          session.newSession()
+        }
     }
   }
 
@@ -443,13 +449,26 @@ class SparkConnectSessionManager extends Logging {
   private[connect] def invalidateAllSessions(): Unit = {
     sessionStore.forEach((key, sessionHolder) => {
       removeSessionHolder(key)
-      shutdownSessionHolder(sessionHolder)
+      try {
+        shutdownSessionHolder(sessionHolder)
+      } catch {
+        case NonFatal(ex) =>
+          logWarning(s"Unexpected exception closing session ${sessionHolder.key}", ex)
+      }
     })
     closedSessionsCache.invalidateAll()
   }
 
   /**
-   * Used for testing.
+   * Used for testing
+   */
+  private[connect] def resetBaseSessionForTesting(): Unit = {
+    baseSessionCreator = None
+    _baseSession = None
+  }
+
+  /**
+   * Used for testing
    */
   private[connect] def putSessionForTesting(sessionHolder: SessionHolder): Unit = {
     sessionStore.put(sessionHolder.key, sessionHolder)
