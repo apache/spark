@@ -39,6 +39,7 @@ import org.apache.spark.sql.internal.connector.{StorageFilterImpl, StorageFilter
 import org.apache.spark.sql.types.BooleanType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.Utils
 
 /**
  * Physical plan node for scanning a batch of data from a data source v2.
@@ -429,14 +430,25 @@ private class BatchRowsReader(
     predicate: Option[BasePredicate],
     projection: UnsafeProjection) extends PartitionReader[InternalRow] {
 
+  private var batch: ColumnarBatch = _
   private var rows: java.util.Iterator[InternalRow] = java.util.Collections.emptyIterator()
   private var current: InternalRow = _
+
+  private def releaseBatch(): Unit = {
+    val previous = batch
+    batch = null
+    rows = java.util.Collections.emptyIterator()
+    current = null
+    if (previous != null) previous.closeIfFreeable()
+  }
 
   override def next(): Boolean = {
     while (true) {
       while (!rows.hasNext) {
+        releaseBatch()
         if (!reader.next()) return false
-        rows = reader.get().rowIterator()
+        batch = reader.get()
+        rows = batch.rowIterator()
       }
       current = rows.next()
       if (predicate.forall(_.eval(current))) return true
@@ -448,5 +460,5 @@ private class BatchRowsReader(
 
   override def currentMetricsValues(): Array[CustomTaskMetric] = reader.currentMetricsValues()
 
-  override def close(): Unit = reader.close()
+  override def close(): Unit = Utils.tryWithSafeFinally(releaseBatch())(reader.close())
 }

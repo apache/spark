@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -59,6 +59,19 @@ private[sql] object CharVarcharReadMode {
       None
     }
   }
+}
+
+/** How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet. */
+private[sql] case class CharVarcharReadPolicy(
+    mode: Option[CharVarcharReadMode],
+    inScan: Boolean,
+    firstClassTypes: Boolean)
+
+private[sql] object CharVarcharReadPolicy {
+  def fromConf(conf: SQLConf): CharVarcharReadPolicy = CharVarcharReadPolicy(
+    CharVarcharReadMode.fromConf(conf),
+    conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
+    conf.charVarcharFirstClassTypes)
 }
 
 /**
@@ -149,8 +162,48 @@ private[sql] case class CharVarcharReadNormalization(
     UnsafeProjection.create(normalizedExprs(input))
   }
 
+  /**
+   * A V1 fallback encodes external Rows before the scan filters and normalizes them. Defer an
+   * encoder's CHAR/VARCHAR conversion only if the scan checks that leaf against the same type.
+   * A different encoder type can pad or trim the value before the scan checks its declared type.
+   */
+  def externalRowEncoderOutput(input: Seq[AttributeReference]): Seq[AttributeReference] = {
+    if (mode != CharVarcharReadMode.Check) return input
+
+    def defer(encoded: StringType, checked: StringType): StringType = encoded match {
+      case c: CharType if c == checked => c.toStringType
+      case v: VarcharType if v == checked => v.toStringType
+      case _ => encoded
+    }
+    input.zipWithIndex.map { case (attr, i) =>
+      rawTypeByOrdinal.get(i).fold(attr) { dt =>
+        attr.withDataType(CharVarcharUtils.mapStringLeaves(attr.dataType, dt)(defer))
+      }
+    }
+  }
+
   def isTopLevel: Boolean =
     columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
+
+  private lazy val mapKeyColumns: Seq[NormalizedColumn] = columns.filter { column =>
+    column.rawType.existsRecursively {
+      case m: MapType => CharVarcharReadNormalization.needsNormalization(m.keyType, mode)
+      case _ => false
+    }
+  }
+
+  /** Whether normalizing a referenced column can make distinct map keys equal. */
+  def normalizesMapKeys(output: Seq[Attribute], references: AttributeSet): Boolean =
+    mapKeyColumns.exists(c => references.contains(output(c.ordinal)))
+
+  /** Columns whose length check or duplicate map key check can fail on read. */
+  def failableColumns: Seq[NormalizedColumn] = mode match {
+    case CharVarcharReadMode.Check => columns
+    case CharVarcharReadMode.Padding if mapKeyColumns.nonEmpty &&
+        SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY) == SQLConf.MapKeyDedupPolicy.EXCEPTION =>
+      mapKeyColumns
+    case _ => Nil
+  }
 
   /**
    * Whether a scan can normalize its columnar batches as well as its rows. It can if each column

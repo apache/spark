@@ -26,9 +26,10 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan,
   OverwriteByExpression, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils}
-import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
@@ -46,6 +47,7 @@ import org.apache.spark.sql.internal.SQLConf
 object ApplyCharTypePadding extends Rule[LogicalPlan] {
 
   private val readSidePaddingOverrideWarned = new AtomicBoolean(false)
+  private val v2TablePadding = TreeNodeTag[Boolean]("v2TablePadding")
 
   private def warnReadSidePaddingOverride(): Unit = {
     if (readSidePaddingOverrideWarned.compareAndSet(false, true)) {
@@ -115,12 +117,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       // analyzed with, as a LogicalRelation does.
       case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
         r -> Nil
-      case r: DataSourceV2Relation if scanOwned && isScanOwnedBatchRead(r) &&
-          CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
-        r.copy(charVarcharReadMode = Some(mode)) -> Nil
       case r: DataSourceV2Relation =>
-        ApplyCharTypePaddingHelper.readSidePadding(r, () =>
-          r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+        padV2Read(r)
       // A lookup-only table is read through an external lookup join, which evaluates the
       // padding projection on the lookup results.
       case r: ExternalLookupRelation =>
@@ -154,6 +152,41 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       case _: RowLevelOperationTable => false
       case table => table.capabilities().contains(TableCapability.BATCH_READ)
     }
+  }
+
+  private def padV2Read(r: DataSourceV2Relation): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
+    r.readPolicy.mode match {
+      case None => r -> Nil
+      case Some(mode) if r.readPolicy.inScan && isScanOwnedBatchRead(r) =>
+        if (CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined) {
+          r.copy(charVarcharReadMode = Some(mode)) -> Nil
+        } else {
+          r -> Nil
+        }
+      case Some(mode) =>
+        val padded = ApplyCharTypePaddingHelper.readSidePadding(r,
+          () => r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)),
+          attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes)
+          }.getOrElse(attr))
+        if (padded._1.isInstanceOf[Project]) padded._1.setTagValue(v2TablePadding, true)
+        padded
+    }
+  }
+
+  /** Only the analyzer's table padding projection, not a cached query's own SELECT list. */
+  private[sql] def stripV2TablePadding(plan: LogicalPlan): LogicalPlan = plan match {
+    case p @ Project(_, r: DataSourceV2Relation) if p.containsTag(v2TablePadding) => r
+    case other => other
+  }
+
+  /** Rebuild a whole-table cache against its new schema with the original analysis policy. */
+  private[sql] def refreshedTableRead(r: DataSourceV2Relation, table: Table): LogicalPlan = {
+    val refreshed = r.copy(table = table, output = r.outputForRefreshedTable(table),
+      charVarcharReadMode = None)
+    val read = padV2Read(refreshed)._1
+    read.setAnalyzed()
+    read
   }
 
   /**

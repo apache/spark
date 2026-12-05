@@ -51,12 +51,7 @@ private[sql] object AnalyzedSchemaProjection extends SQLConfHelper {
     val capturedOutput = relation.output
     val resolver = conf.resolver
     val caseSensitive = conf.caseSensitiveAnalysis
-    val current = DataSourceV2Relation.create(
-      relation.table,
-      relation.catalog,
-      relation.identifier,
-      relation.options,
-      relation.timeTravelSpec)
+    val current = relation.copy(output = relation.outputForRefreshedTable(relation.table))
     val currentMetadataOutput = current.metadataOutput
     val currentMetadata = capturedOutput.filter(_.isMetadataCol).map { captured =>
       val logicalName = metadataLogicalName(captured)
@@ -349,8 +344,8 @@ private[sql] object AnalyzedSchemaProjection extends SQLConfHelper {
     sameMetadata(left.metadata, right.metadata)
   }
 
-  // ApplyCharTypePadding removes __CHAR_VARCHAR_TYPE_STRING after it pads. Refresh rebuilds
-  // the current relation through DataSourceV2Relation.create, which stamps that key again.
+  // ApplyCharTypePadding removes __CHAR_VARCHAR_TYPE_STRING after it pads. Refresh derives
+  // attributes from the current table columns, which stamps that key again.
   // Treat cleaned vs stamped as the same metadata so the rebound relation keeps the padded
   // (cleaned) attribute. Differing type strings (CHAR(5) vs CHAR(10)) still do not match.
   private def sameMetadata(left: Metadata, right: Metadata): Boolean = {
