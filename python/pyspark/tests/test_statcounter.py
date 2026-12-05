@@ -218,6 +218,30 @@ class StatCounterTests(ReusedPySparkTestCase):
         self.assertEqual(series["range"], 3.0)
         self.assertAlmostEqual(series["stdev"], 1.118033988749895)
 
+    # [Honors improvement 9] standardError() is sampleStdev / sqrt(n), and NaN when there
+    # are fewer than two values (sampleStdev is undefined there).
+    def test_standard_error(self):
+        data = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+        stats = self.sc.parallelize(data).stats()
+        self.assertAlmostEqual(stats.standardError(), stats.sampleStdev() / math.sqrt(8))
+        self.assertAlmostEqual(stats.standardError(), 0.7559289460184544)
+        self.assertTrue(math.isnan(StatCounter([3.0]).standardError()))
+        self.assertTrue(math.isnan(StatCounter().standardError()))
+
+    # [Honors improvement 9] coefficientOfVariation() is the population stdev divided by
+    # the mean, is the same for data in different units, and is NaN for a zero mean.
+    def test_coefficient_of_variation(self):
+        data = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]  # mean 5, population stdev 2
+        stats = self.sc.parallelize(data).stats()
+        self.assertAlmostEqual(stats.coefficientOfVariation(), 0.4)
+        # Scaling the data (e.g. meters -> centimeters) does not change it.
+        scaled = StatCounter([x * 100 for x in data])
+        self.assertAlmostEqual(scaled.coefficientOfVariation(), 0.4)
+        # A negative mean gives a negative coefficient of variation.
+        self.assertAlmostEqual(StatCounter([-x for x in data]).coefficientOfVariation(), -0.4)
+        self.assertTrue(math.isnan(StatCounter([-1.0, 1.0]).coefficientOfVariation()))
+        self.assertTrue(math.isnan(StatCounter().coefficientOfVariation()))
+
     # Helper for the fromJSON() tests: the five internal numbers of a StatCounter.
     @staticmethod
     def _state(stats):

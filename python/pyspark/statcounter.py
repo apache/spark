@@ -45,6 +45,8 @@
 #   8    fromJSON()                 - rebuild a working StatCounter from saved JSON, so saved
 #                                     stats (e.g. yesterday's) can be merged with new ones
 #                                     without re-reading the original data.
+#   9    standardError(),           - how precise the mean is, and how spread out the data
+#        coefficientOfVariation()     is relative to its mean (a unit-free comparison).
 # ======================================================================================
 
 import copy
@@ -299,6 +301,82 @@ class StatCounter:
             # min() is +inf and max() is -inf until a value is merged in.
             return float("nan")
         return self.max() - self.min()
+
+    # ----------------------------------------------------------------------------------
+    # [Honors improvement 9] standardError() and coefficientOfVariation()
+    # Before: both are standard follow-ups to mean and stdev, but users had to compute
+    #         them by hand, e.g. s.sampleStdev() / math.sqrt(s.count()), and remember
+    #         the edge cases (no data, a single value, a mean of zero) themselves.
+    # After:  one call each, returning NaN when the answer is undefined, the same way
+    #         variance() and range() already do.
+    # Why it helps:
+    #   - standardError() says how much the mean would move if the data were sampled
+    #     again, so it is what you need to put error bars or a confidence interval
+    #     (mean +/- 1.96 * standardError()) on rdd.stats().mean().
+    #   - coefficientOfVariation() is stdev / mean, a unit-free measure of spread: it can
+    #     compare, say, response times in ms with file sizes in bytes.
+    # Design choice: coefficientOfVariation() uses the population stdev (divide by N),
+    #         matching stdev() and scipy.stats.variation's default.
+    # ----------------------------------------------------------------------------------
+    def standardError(self) -> float:
+        """
+        Return the standard error of the mean: ``sampleStdev() / sqrt(count())``.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        float
+            the standard error of the mean, or NaN if there are fewer than two values
+
+        See Also
+        --------
+        StatCounter.sampleStdev
+
+        Examples
+        --------
+        >>> StatCounter([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).standardError()
+        0.7559289460184544
+        >>> StatCounter([3.0]).standardError()
+        nan
+        """
+        if self.n <= 1:
+            # sampleStdev() is already NaN here; return it explicitly so the intent
+            # is clear and no division happens.
+            return float("nan")
+        return float(self.sampleStdev() / math.sqrt(self.n))
+
+    def coefficientOfVariation(self) -> float:
+        """
+        Return the coefficient of variation: ``stdev() / mean()``.
+
+        This is the population standard deviation relative to the mean, so it has no
+        units and can compare the spread of data measured on different scales.
+
+        .. versionadded:: 5.0.0
+
+        Returns
+        -------
+        float
+            the coefficient of variation, or NaN if there are no values or the mean
+            is zero
+
+        See Also
+        --------
+        StatCounter.stdev
+
+        Examples
+        --------
+        >>> StatCounter([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).coefficientOfVariation()
+        0.4
+        >>> StatCounter([-1.0, 1.0]).coefficientOfVariation()
+        nan
+        """
+        if self.n == 0 or self.mu == 0:
+            # Dividing by a zero mean has no meaningful answer (it would be +/-inf,
+            # or NaN when the stdev is also zero), so report "no answer" consistently.
+            return float("nan")
+        return float(self.stdev() / self.mu)
 
     # ----------------------------------------------------------------------------------
     # [Honors improvement 3] _summaryRows() and _formatStat()
