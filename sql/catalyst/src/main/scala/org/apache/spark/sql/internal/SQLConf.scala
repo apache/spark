@@ -2787,6 +2787,21 @@ object SQLConf {
     .bytesConf(ByteUnit.BYTE)
     .createWithDefault(8L << 30)
 
+  val JOIN_EXTERNAL_LOOKUP_ENABLED =
+    buildConf("spark.sql.join.externalLookup.enabled")
+      // The hint resolves to a marker only when this is true, so it changes how the body of a
+      // view resolves, and a view follows the session of its caller, as for the cache options.
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("When true, Spark runs a stream-static join as an external lookup join when its " +
+        "right side reads a table that supports only lookups (a table with the EXTERNAL_LOOKUP " +
+        "capability and without BATCH_READ), or when its right side carries the " +
+        "EXTERNAL_LOOKUP hint. When false, Spark ignores the EXTERNAL_LOOKUP hint with a " +
+        "warning and plans such a join as an ordinary join, and a query that reads a table " +
+        "that supports only lookups fails because the table does not support batch reads.")
+      .version("4.4.0")
+      .booleanConf
+      .createWithDefault(true)
+
   val JOIN_EXTERNAL_LOOKUP_MAX_BATCH_BYTES =
     buildConf("spark.sql.join.externalLookup.maxBatchBytes")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
@@ -2972,6 +2987,22 @@ object SQLConf {
         "for DSv2 data sources in V2ScanRelationPushdown optimization rule.")
       .booleanConf
       .createWithDefault(Utils.isTesting)
+
+  val LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE =
+    buildConf("spark.sql.legacy.dataSource.pushDownDatetimeIgnoringTimeZone")
+      .internal()
+      .doc("When true (legacy behavior), the Data Source V2 push-down framework pushes " +
+        "zone-dependent casts and datetime field extractions without their time zone, so a " +
+        "source evaluates them in its own zone. When false, they are pushed only when the " +
+        "expression's time zone has the rules of the JVM default time zone. A command whose " +
+        "condition has to reach the source, a DELETE on a Data Source V2 table without " +
+        "row-level operations or an overwrite by condition (DataFrameWriterV2.overwrite, " +
+        "INSERT INTO ... REPLACE WHERE), fails to plan with the cannot-translate-expression " +
+        "error when the session time zone keeps such an expression from being pushed.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   // This is used to set the default data source
   val DEFAULT_DATA_SOURCE_NAME = buildConf("spark.sql.sources.default")
@@ -3872,6 +3903,18 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  val LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS =
+    buildConf("spark.sql.legacy.files.ignoreCorruptFilesSkipsUpgradeErrors")
+      .internal()
+      .doc("When true, restores the old behavior where the configuration " +
+        "'spark.sql.files.ignoreCorruptFiles' or the data source option 'ignoreCorruptFiles' " +
+        "also skips the rest of a file whose read raises a SparkUpgradeException. When false, " +
+        "the upgrade error is raised, since it is not file corruption.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val IGNORE_MISSING_FILES = buildConf("spark.sql.files.ignoreMissingFiles")
     .doc("Whether to ignore missing files. If true, the Spark jobs will continue to run when " +
       "encountering missing files and the contents that have been read will still be returned. " +
@@ -4674,6 +4717,20 @@ object SQLConf {
         "state schemas and pruning behavior.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
+  val STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS =
+    buildConf("spark.sql.streaming.join.skipNullEqualityKeys.enabled")
+      .internal()
+      .doc("When true, a stream-stream join does not match a row whose equality key has a " +
+        "NULL, as in batch joins: the row is not stored, and an outer join outputs it at once, " +
+        "padded with NULLs, when it comes from a side the join preserves. Null-safe equality " +
+        "still matches NULLs. When false, only a NULL in the watermarked key is skipped, and " +
+        "NULLs in the other equality keys match each other, as before Spark 4.5. The value is " +
+        "not recorded in the checkpoint, as the state layout does not depend on it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
 
@@ -8231,6 +8288,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL =
+    buildConf("spark.sql.legacy.jdbc.sessionZoneTimestampLiteral.enabled")
+      .internal()
+      .doc("When true, a TIMESTAMP literal pushed down to a JDBC source with " +
+        s"${DATETIME_JAVA8API_ENABLED.key}=true is written as wall-clock time in the session " +
+        "time zone (the legacy behavior), and the Oracle dialect leaves it unformatted. When " +
+        "false, it is written in the JVM default time zone, the same as with " +
+        s"${DATETIME_JAVA8API_ENABLED.key}=false. The SQL Server dialect writes such a " +
+        "literal in the session time zone either way. When false and the session and JVM time " +
+        "zones differ, a cast between a TIMESTAMP value and a STRING, DATE or TIMESTAMP_NTZ " +
+        "value, in either direction, is not pushed down; when true, it is pushed down as before.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PYTHON_FILTER_PUSHDOWN_ENABLED = buildConf("spark.sql.python.filterPushdown.enabled")
     .internal()
     .doc("When true, enable filter pushdown to Python datasource, at the cost of running " +
@@ -8262,6 +8335,18 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val PYTHON_EXTERNAL_LOOKUP_ENABLED = buildConf("spark.sql.python.externalLookup.enabled")
+    .internal()
+    .doc("When true, a Python data source that implements DataSource.lookupReader() reports " +
+      "the EXTERNAL_LOOKUP table capability, so that Spark can read it by lookups as the " +
+      "static side of a stream-static join. A data source that implements lookupReader() but " +
+      "not reader() is then lookup-only. When false, Python data sources report the same " +
+      "capabilities as without lookup support.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.SESSION)
+    .booleanConf
+    .createWithDefault(false)
 
   val NATIVE_DATA_SOURCE_PATHS = buildConf("spark.sql.dataSource.native.paths")
     .doc("Comma-separated list of native data source packages (.sparkpkg files), and of " +
@@ -8382,6 +8467,20 @@ object SQLConf {
         "characters, restoring the behavior before Spark 4.4. When false, quoted keys decode " +
         "recognized JSONPath escape sequences.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET =
+    buildConf("spark.sql.legacy.variant.allowCastToNonNullableTarget")
+      .internal()
+      .doc("When true, a cast from VARIANT to a type with a non-nullable nested struct field, " +
+        "or a non-nullable array element or map value of a type other than VARIANT, is " +
+        "accepted, and a missing key, a JSON null in a slot whose type is not VARIANT, or under " +
+        "TRY_CAST a value that fails to cast then puts NULL in that non-nullable slot. A FILE in " +
+        "a non-nullable slot is rejected whatever this setting. When false, such a cast fails " +
+        "analysis.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
@@ -8787,6 +8886,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH =
+    buildConf("spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch")
+      .internal()
+      .doc("When true, the KLL sketch quantile getters fail on an empty sketch and their " +
+        "result nullability follows their arguments, as in Spark 4.4 and earlier. When false, " +
+        "they return NULL for a valid empty sketch with valid ranks and are always nullable.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_CREATE_HIVE_TABLE_BY_DEFAULT =
     buildConf("spark.sql.legacy.createHiveTableByDefault")
       .internal()
@@ -8844,6 +8954,26 @@ object SQLConf {
       // created under standard semantics must keep computing CHAR/VARCHAR regardless of the
       // caller's session setting.
       .withBindingPolicy(ConfigBindingPolicy.PERSISTED)
+      .booleanConf
+      .createWithDefault(false)
+
+  val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
+    buildConf("spark.sql.charVarchar.readSideInScan.enabled")
+      .internal()
+      .doc("When true, a V1 file source scan normalizes the CHAR and VARCHAR values it returns, " +
+        "instead of a projection above the scan. Other relations keep the projection. The " +
+        "read-side CHAR padding or checks apply as they do with the projection. The filters on " +
+        "the columns that the scan does not normalize run before the padding or checks, as " +
+        "with the projection, so a row that they discard is not checked. A filter that reads a " +
+        "normalized column, a non-deterministic filter, a filter with a subquery, and a filter " +
+        "that can fail written after one of those run after the padding or checks, so under " +
+        "standard CHAR/VARCHAR semantics an overlong value fails the query even if only such a " +
+        "filter would have discarded its row. A scan that normalizes a column returns rows " +
+        "instead of columnar batches, and is offered no storage filters, not even for a column " +
+        "it does not normalize. The metadata-only optimization does not answer from a " +
+        "normalized partition column.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -10895,6 +11025,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def legacyJdbcTimeMappingEnabled: Boolean =
     getConf(LEGACY_JDBC_TIME_MAPPING_ENABLED)
 
+  def legacyJdbcSessionZoneTimestampLiteral: Boolean =
+    getConf(LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL)
+
   def legacyJdbcRoundIntegralCastPushdown: Boolean =
     getConf(LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN)
 
@@ -11501,6 +11634,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def pythonWriteDistributionAndOrdering: Boolean =
     getConf(PYTHON_WRITE_DISTRIBUTION_AND_ORDERING_ENABLED)
 
+  def pythonExternalLookupEnabled: Boolean = getConf(PYTHON_EXTERNAL_LOOKUP_ENABLED)
+
   def nativeDataSourceFilterPushdownEnabled: Boolean =
     getConf(NATIVE_DATA_SOURCE_FILTER_PUSHDOWN_ENABLED)
 
@@ -11619,6 +11754,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def legacyNegativeIndexInArrayInsert: Boolean = {
     getConf(SQLConf.LEGACY_NEGATIVE_INDEX_IN_ARRAY_INSERT)
   }
+
+  def legacyKllSketchGetQuantileFailOnEmptySketch: Boolean =
+    getConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH)
 
   def legacyRaiseErrorWithoutErrorClass: Boolean =
     getConf(SQLConf.LEGACY_RAISE_ERROR_WITHOUT_ERROR_CLASS)

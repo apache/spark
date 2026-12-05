@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: State Data Source Integration Guide
 title: State Data Source Integration Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
