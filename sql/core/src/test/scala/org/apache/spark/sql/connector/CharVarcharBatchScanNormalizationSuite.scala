@@ -31,7 +31,7 @@ import org.apache.spark.sql.connector.read.{Batch, InputPartition, LocalScan, Pa
 import org.apache.spark.sql.execution.{FilterExec, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, PushedDownOperators}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, FileScan, PushedDownOperators}
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
@@ -125,6 +125,28 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
             assert(s.pushedFilters.isEmpty, s.pushedFilters.mkString(", "))
           case other => fail(s"unexpected scan $other")
         }
+      }
+    }
+  }
+
+  test("a file scan prunes raw partitions even when it cannot push a CHAR comparison") {
+    withSQLConf(scanOn, SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      withTempPath { dir =>
+        sql("SELECT * FROM VALUES ('a', 7), ('b', 7), ('a', 8) AS t(c, p)")
+          .write.partitionBy("p").parquet(dir.getCanonicalPath)
+        // Declare the raw file column as CHAR, as a catalog table does in its field metadata.
+        val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+          StructType.fromDDL("c CHAR(5), p INT"))
+        val df = spark.read.schema(schema).parquet(dir.getCanonicalPath)
+          .filter("p = 7 AND c = 'a'")
+        checkAnswer(df.select("c", "p"), Row("a    ", 7))
+        val scan = batchScanOf(df)
+        assert(scan.charVarcharReadNormalization.isDefined)
+        val partitionFilters = scan.scan.asInstanceOf[FileScan].partitionFilters
+        assert(partitionFilters.exists {
+          case EqualTo(a: AttributeReference, Literal(7, _)) => a.name == "p"
+          case _ => false
+        }, partitionFilters)
       }
     }
   }

@@ -19,8 +19,10 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import org.apache.spark.{SparkFunSuite, SparkNumberFormatException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Cast, EqualTo, EvalMode, Literal}
+import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, EvalMode, LessThan, Literal, Or, Rand}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.connector.expressions.filter.{And => V2And, Or => V2Or, Predicate}
+import org.apache.spark.sql.connector.read.{Scan, SupportsPushDownV2Filters}
 import org.apache.spark.sql.internal.connector.PartitionPredicateField
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField}
 import org.apache.spark.tags.DataSourceV2Test
@@ -28,6 +30,36 @@ import org.apache.spark.unsafe.types.UTF8String
 
 @DataSourceV2Test
 class PushDownUtilsSuite extends SparkFunSuite {
+
+  test("a partial V2 residual retains all original filters without a second push") {
+    val p = DataTypeUtils.toAttribute(StructField("p", IntegerType))
+    val i = DataTypeUtils.toAttribute(StructField("i", IntegerType))
+    val guard = EqualTo(p, Literal(7))
+    val disjunction = Or(And(guard, EqualTo(i, Literal(1))), And(guard, EqualTo(i, Literal(2))))
+    val filters = Seq(LessThan(Rand(Literal(42L)), Literal(0.5)), disjunction,
+      LessThan(Literal(0), i))
+    var pushes = 0
+    // The connector enforces the final filter and the common guard, returning the remaining OR.
+    val builder = new SupportsPushDownV2Filters {
+      private var pushed = Array.empty[Predicate]
+      override def supportsIterativePushdown(): Boolean = true
+      override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+        pushes += 1
+        val or = predicates.head.asInstanceOf[V2Or]
+        val left = or.left().asInstanceOf[V2And]
+        val right = or.right().asInstanceOf[V2And]
+        pushed = Array(left.left(), predicates.last)
+        Array(new V2Or(left.right(), right.right()))
+      }
+      override def pushedPredicates(): Array[Predicate] = pushed
+      override def build(): Scan = throw new UnsupportedOperationException
+    }
+    val fields = Some(Seq(PartitionPredicateField(Seq("p"), Some(p))))
+    val (pushed, residuals) = PushDownUtils.pushFilters(builder, filters, fields)
+    assert(residuals == filters)
+    assert(pushed == Right(builder.pushedPredicates().toSeq))
+    assert(pushes == 1)
+  }
 
   test("SPARK-59572: only a runtime partition predicate keeps a key it cannot evaluate") {
     val ref = DataTypeUtils.toAttribute(StructField("p", StringType, nullable = true))

@@ -19,7 +19,9 @@ package org.apache.spark.sql.execution.planmerging
 
 import org.scalatest.BeforeAndAfter
 
+import org.apache.spark.{SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.optimizer.PushDownPredicates
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.connector.FakeV2ProviderWithCustomSchema
 import org.apache.spark.sql.connector.catalog.{InMemoryScanMergingPartitionFilterCatalog, InMemoryScanMergingReportingCatalog}
@@ -136,6 +138,72 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
     }
   }
 
+  test("SPARK-62531: a rejected predicate with an ambiguous V2 leaf is not recorded as strict") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (c CHAR(5), i INT, j BIGINT, q INT, p INT) USING $v2Source " +
+          "PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tbl VALUES ('a', 1, 5, 1, 0), ('b', 2, 5, 1, 0), " +
+          "('b', 3, 3, 0, 0), ('a', 4, 5, 0, 0)")
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        // The source rejects both ORs. The widening casts translate to the same V2 leaf, so
+        // rebuilding the first OR from that leaf can give it the second OR's cast mode.
+        val df = sql(s"SELECT i FROM $tbl WHERE (c = 'a' OR CAST(i AS BIGINT) = j) " +
+          "AND (q = 1 OR TRY_CAST(i AS BIGINT) = j)")
+        checkAnswer(df, Seq(Row(1), Row(3)))
+        val scan = v2Scans(df).head
+        assert(scan.pushedFilters.isEmpty, scan.pushedFilters)
+
+        // Even whole conjuncts can have identical V2 translations. The iterative pass
+        // cannot enforce either one on the unrelated partition key.
+        val same = sql(s"SELECT i, c FROM $tbl WHERE CAST(i AS BIGINT) = j " +
+          "AND TRY_CAST(i AS BIGINT) = j")
+        checkAnswer(same, Row(3, "b    "))
+        val sameScan = v2Scans(same).head
+        assert(sameScan.pushedFilters.isEmpty, sameScan.pushedFilters)
+      }
+    }
+  }
+
+  test("SPARK-62531: CHAR partition pruning does not hide duplicate padded map keys") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (k CHAR(2), m MAP<CHAR(2), INT>) USING $v2Source " +
+          "PARTITIONED BY (k)")
+        sql(s"INSERT INTO $tbl VALUES ('x', map('a', 1, 'a ', 2)), ('y', map('b', 3))")
+      }
+      for (scanOwnsPadding <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> scanOwnsPadding.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> PushDownPredicates.ruleName) {
+          val e = intercept[SparkRuntimeException] {
+            sql(s"SELECT k FROM $tbl WHERE size(m) > 0 AND k = 'y'").collect()
+          }
+          assert(e.getCondition == "DUPLICATED_MAP_KEY", scanOwnsPadding)
+
+          // An unread map does not inhibit strict partition pruning.
+          val df = sql(s"SELECT k FROM $tbl WHERE k = 'y'")
+          checkAnswer(df, Row("y "))
+          if (scanOwnsPadding) {
+            assert(v2Scans(df).head.pushedFilters.exists(_.references.exists(_.name == "k")))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-62531: a checked cast of a CHAR partition key stays behind its guard") {
     withTable(tbl) {
       withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
@@ -151,6 +219,40 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
         // The data-column filter cannot prune a partition. Casting the key while pruning
         // would therefore cast 'bad', even though its row cannot pass the guard.
         checkAnswer(sql(s"SELECT id FROM $tbl WHERE id = 1 AND CAST(p AS INT) > 0"), Row(1))
+      }
+    }
+  }
+
+  test("SPARK-62531: partition pruning preserves the order of CHAR guards and ANSI casts") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (c CHAR(5), p STRING, k CHAR(5)) USING $v2Source " +
+          "PARTITIONED BY (p, k)")
+        sql(s"INSERT INTO $tbl VALUES ('1', '1', '1'), ('bad', 'bad', NULL)")
+      }
+      for (scanOwnsPadding <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> scanOwnsPadding.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            // With the flag off, keep the reference filter above the padding projection.
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> PushDownPredicates.ruleName) {
+          def query(condition: String): DataFrame = sql(s"SELECT p FROM $tbl WHERE $condition")
+
+          // The connector rejects the data-column guard but can evaluate the raw partition cast.
+          checkAnswer(query("c = '1' AND CAST(p AS INT) > 0"), Row("1"))
+          // The connector can enforce the padded partition guard. Pushing it across the cast
+          // hides the error; even when written first, a NULL guard must not short-circuit AND.
+          val cast = "CAST(c AS INT) > 0"
+          for (condition <- Seq(s"$cast AND k = '1'", s"k = '1' AND $cast")) {
+            val e = intercept[SparkNumberFormatException](query(condition).collect())
+            assert(e.getCondition == "CAST_INVALID_INPUT", condition)
+          }
+        }
       }
     }
   }

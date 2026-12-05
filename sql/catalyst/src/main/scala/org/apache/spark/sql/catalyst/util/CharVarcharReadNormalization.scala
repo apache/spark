@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -151,6 +151,16 @@ private[sql] case class CharVarcharReadNormalization(
 
   def isTopLevel: Boolean =
     columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
+
+  /** Whether normalizing a referenced column can make distinct map keys equal. */
+  def normalizesMapKeys(output: Seq[Attribute], references: AttributeSet): Boolean = {
+    columns.exists { column =>
+      references.contains(output(column.ordinal)) && column.rawType.existsRecursively {
+        case m: MapType => CharVarcharReadNormalization.needsNormalization(m.keyType, mode)
+        case _ => false
+      }
+    }
+  }
 
   /**
    * Whether a scan can normalize its columnar batches as well as its rows. It can if each column

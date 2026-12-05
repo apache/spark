@@ -114,6 +114,14 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
+    // A connector may evaluate any subset of the conjuncts, in any order, including during
+    // partition pruning. Keep a potentially failing conjunction intact: a rejected guard may
+    // have been FALSE, and pushing a nullable guard alone also drops NULL, unlike AND. Reading a
+    // map whose keys the scan normalizes can also fail, even in a total expression like size(m).
+    case f @ Filter(condition, sHolder: ScanBuilderHolder) if sHolder.normalizesValues &&
+        (!ExprUtils.canEvaluateUnconditionally(condition) ||
+          sHolder.mayFailOnMapKeys(condition.references)) => f
+
     // update the scan builder with filter push down and return a new plan with filter pushed
     case Filter(condition, sHolder: ScanBuilderHolder) =>
       val filters = splitConjunctivePredicates(condition)
@@ -121,23 +129,22 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         DataSourceStrategy.normalizeExprs(filters, sHolder.relation.output)
       val (normalizedFiltersWithSubquery, normalizedFiltersWithoutSubquery) =
         normalizedFilters.partition(SubqueryExpression.hasSubquery)
-      // Offer raw and padded conjuncts in query order. Do not send a comparison on a
-      // normalized value unless the connector can be given its equivalent on the raw value.
-      val (keptAbove, filtersToPush) = normalizedFiltersWithoutSubquery.partitionMap { filter =>
+      lazy val filterPairs = normalizedFiltersWithoutSubquery.flatMap { filter =>
         val refs = filter.references.intersect(sHolder.normalizedAttributes)
-        if (refs.isEmpty) {
-          Right(filter)
-        } else if (refs.forall(sHolder.charPaddings.contains) &&
-            ExprUtils.canEvaluateUnconditionally(filter)) {
-          // The source may evaluate this conjunct before a guard it did not accept.
-          val padded = filter.transformUp { case a: AttributeReference =>
-            sHolder.charPaddings.getOrElse(a, a)
+        // A builder that cannot evaluate padding can still prune on raw columns.
+        Option.when(refs.forall(sHolder.charPaddings.contains)) {
+          val offered = if (refs.isEmpty) filter else {
+            filter.transformUp { case a: AttributeReference =>
+              sHolder.charPaddings.getOrElse(a, a)
+            }
           }
-          // A V2 builder may also take an untranslated expression in the partition-predicate pass.
-          Right(padded)
-        } else {
-          Left(filter)
+          filter -> offered
         }
+      }
+      val filtersToPush = if (sHolder.normalizesValues) {
+        filterPairs.map(_._2)
+      } else {
+        normalizedFiltersWithoutSubquery
       }
 
       // `pushedFilters` will be pushed down and evaluated in the underlying data sources.
@@ -156,40 +163,34 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         sHolder.pushedPredicates.mkString(", ")
       }
 
-      // Keep inferred filters off the plan until the other source pushdowns have run. Their
-      // interactions with Spark-side filters vary, but they must not block an otherwise
-      // independent pushdown.
-      // The filters on normalized columns keep their place among the others, because the scan
-      // decides from the order which filters may run before the checks.
-      val postScanFiltersWithoutSubquery = if (filtersToPush == normalizedFiltersWithoutSubquery) {
-        residuals
-      } else {
-        // pushFilters reconstructs residuals from the Catalyst leaves it translated. Remove
-        // only padding we inserted: above the scan, the attribute is already padded.
-        val restored = if (sHolder.charPaddings.isEmpty) residuals else residuals.map {
-          _.transformDown {
-            case e @ CharVarcharUtils.ReadSidePadding(a: AttributeReference, _)
-                if sHolder.charPaddings.get(a).contains(e) => a
+      // Record fully pushed originals for constraint propagation and scan merging. A merge
+      // calls rebuildScan with these expressions and pads the CHAR predicates again.
+      val residualSet = ExpressionSet(residuals)
+      sHolder.pushedFilterExpressions = if (sHolder.normalizesValues) {
+        // V2 negotiation returns the original expressions. For APIs that rebuild or derive
+        // residuals, only record strict filters if each residual can be matched to an offer.
+        val exactV2 = pushedFilters.isRight &&
+          sHolder.builder.isInstanceOf[SupportsPushDownV2Filters]
+        lazy val unmatched = residuals.map(_.canonicalized).diff(filtersToPush.map(_.canonicalized))
+        if (exactV2 || unmatched.isEmpty) {
+          filterPairs.collect {
+            case (original, offered) if !residualSet.contains(offered) => original
           }
+        } else {
+          Nil
         }
-        (restored ++ keptAbove).sortBy { filter =>
-          val position = normalizedFilters.indexWhere(f => f == filter || f.semanticEquals(filter))
-          if (position < 0) Int.MaxValue else position
-        }
+      } else {
+        normalizedFiltersWithoutSubquery.filterNot(residualSet.contains).filter(_.deterministic)
       }
-      val postScanFilters = postScanFiltersWithoutSubquery ++ normalizedFiltersWithSubquery
-
-      // Compute the pushed filter expressions: the normalized filters that were fully pushed
-      // down (i.e., not in postScanFilters). These are stored on the scan relation for potential
-      // future use in constraint propagation, and are read by a Spark-side scan merge (see
-      // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters.
-      // Store the original (post-normalization) expressions. A merge calls rebuildScan with
-      // the same relation and runs this rule again, including padding its CHAR predicates.
-      val postScanFilterSet = ExpressionSet(postScanFiltersWithoutSubquery)
-      sHolder.pushedFilterExpressions = normalizedFiltersWithoutSubquery
-        .filterNot(postScanFilterSet.contains)
-        .filter(_.deterministic)
       val fullyPushedFilterSet = ExpressionSet(sHolder.pushedFilterExpressions)
+      val postScanFilters = if (sHolder.normalizesValues) {
+        normalizedFilters.filterNot(fullyPushedFilterSet.contains)
+      } else {
+        residuals ++ normalizedFiltersWithSubquery
+      }
+
+      // Keep inferred filters off the plan until the other source pushdowns have run. Their
+      // interactions with Spark-side filters vary, but they must not block an independent pushdown.
       // Collect inferred filters only after an eligible Catalyst callback; V1/V2 interfaces take
       // precedence when a builder implements multiple filter APIs.
       val catalystFiltersPushed = filtersToPush.exists(_.deterministic) &&
@@ -1494,6 +1495,10 @@ case class ScanBuilderHolder(
     CharVarcharReadNormalization.normalizedAttributes(normalization, relation.output))
 
   def normalizesValues: Boolean = normalizedAttributes.nonEmpty
+
+  def mayFailOnMapKeys(references: AttributeSet): Boolean =
+    normalization.exists(_.normalizesMapKeys(relation.output, references)) &&
+      conf.getConf(SQLConf.MAP_KEY_DEDUP_POLICY) == SQLConf.MapKeyDedupPolicy.EXCEPTION
 
   /**
    * Top-level CHAR columns whose padding the builder can receive as a V2 predicate. V1 filters
