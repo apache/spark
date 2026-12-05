@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, LeafNode
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
-import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
+import org.apache.spark.sql.catalyst.util.TypeUtils.{toSQLId, toSQLType}
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types.{DataType, FileType, Metadata, StructType}
@@ -748,7 +748,7 @@ case class UnresolvedStarExceptOrReplace(
         throw new AnalysisException(
           errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
           messageParameters = Map(
-            "columnName" -> fileExpr.sql, "dataType" -> fileExpr.dataType.toString))
+            "columnName" -> fileExpr.sql, "dataType" -> toSQLType(fileExpr.dataType)))
       case GetStructField(fieldExpr, _, Some(fieldName)) =>
         getRootColumn(fieldExpr, fieldName +: nestedColumn)
       case e: NamedExpression => e -> nestedColumn
