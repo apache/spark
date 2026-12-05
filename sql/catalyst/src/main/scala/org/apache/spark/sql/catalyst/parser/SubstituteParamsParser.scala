@@ -84,6 +84,22 @@ class SubstituteParamsParser extends Logging {
         parsedWithOptionalReferences = false)
     }
 
+    // The parse errors of `sqlText` must not be mapped through the position mapper of another
+    // statement, whose origin this call may run under.
+    AbstractParser.withOriginOfText(sqlText) {
+      substituteMarkers(sqlText, namedParams, positionalParams, expectationType,
+        allParametersAreNamed, originalArgs, originalParamNames)
+    }
+  }
+
+  private def substituteMarkers(
+      sqlText: String,
+      namedParams: Map[String, String],
+      positionalParams: List[String],
+      expectationType: ParameterExpectation.Value,
+      allParametersAreNamed: Boolean,
+      originalArgs: Seq[Any],
+      originalParamNames: Seq[String]): ParameterSubstitution = {
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
     lexer.removeErrorListeners()
     lexer.addErrorListener(ParseErrorListener)
@@ -314,6 +330,9 @@ class SubstituteParamsParser extends Logging {
    * ANTLR's CodePointCharStream reports token positions in Unicode code points, but
    * Java/Scala String indices are in UTF-16 code units. Supplementary characters
    * (e.g. emojis) occupy 1 code point but 2 code units, so we must convert.
+   *
+   * When a separator space is inserted, the returned [[Substitution]] list records the emitted
+   * replacement (including that space) so [[PositionMapper]] offsets match the substituted text.
    */
   private def applySubstitutions(
       sqlText: String,

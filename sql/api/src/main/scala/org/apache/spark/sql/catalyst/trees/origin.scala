@@ -49,7 +49,7 @@ case class Origin(
         case Some(mapper) =>
           // Map substituted positions back to original SQL positions
           val mappedStart = startIndex.map(mapper.mapToOriginal)
-          val mappedStop = stopIndex.map(mapper.mapToOriginal)
+          val mappedStop = stopIndex.map(mapper.mapStopToOriginal)
           (mappedStart, mappedStop, Some(mapper.originalText))
         case None =>
           (startIndex, stopIndex, sqlText)
@@ -73,12 +73,19 @@ case class Origin(
   }
 
   /**
-   * The SQL text covered by this origin. Indexes are Unicode code points, matching parser
-   * origins.
+   * The SQL text covered by this origin, as the user wrote it. Indexes are Unicode code points,
+   * matching parser origins.
+   *
+   * For SQL parsed after parameter substitution, `sqlText`, `startIndex` and `stopIndex` refer to
+   * the substituted text, so the range is mapped through the position mapper to the original SQL.
+   * A range that starts or ends inside a substituted value covers the whole parameter marker.
    */
   def sqlTextSlice: Option[String] = (sqlText, startIndex, stopIndex) match {
     case (Some(text), Some(from), Some(to)) =>
-      Some(SQLQueryContext.sliceByCodePoints(text, from, to))
+      positionMapper match {
+        case Some(mapper) => Some(mapper.originalFragment(from, to))
+        case None => Some(SQLQueryContext.sliceByCodePoints(text, from, to))
+      }
     case _ => None
   }
 }

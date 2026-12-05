@@ -16,10 +16,13 @@
  */
 package org.apache.spark.sql.catalyst.parser
 
+import org.antlr.v4.runtime.CommonToken
+
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.trees.{Origin, SQLQueryContext}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
+import org.apache.spark.util.Utils
 
 /**
  * Test suite for the new parameter substitution architecture.
@@ -184,8 +187,12 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     val emoji = new String(Character.toChars(0x1F4AA)) // supplementary char (2 UTF-16 code units)
     val context = NamedParameterContext(Map("team" -> Literal("abc")))
     val sql = s"SELECT '${emoji}' AS a FROM T WHERE :team IS NULL"
-    val ParameterSubstitution(result, _, _, _) = ParameterHandler.substituteParameters(sql, context)
+    val ParameterSubstitution(result, _, mapper, _) =
+      ParameterHandler.substituteParameters(sql, context)
     assert(result === s"SELECT '${emoji}' AS a FROM T WHERE 'abc' IS NULL")
+    val whereStart = result.codePointCount(0, result.indexOf("WHERE"))
+    val whereStop = result.codePointCount(0, result.length) - 1
+    assert(mapper.originalFragment(whereStart, whereStop) === "WHERE :team IS NULL")
   }
 
   test("ParameterHandler - positional parameter with emoji in SQL") {
@@ -234,6 +241,247 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
     assert(ctx.stopIndex === original.codePointCount(0, original.length) - 1)
   }
 
+  test("origin range inside a shorter or longer replacement maps to the parameter marker") {
+    Seq("longParameter" -> "x", "p" -> "a much longer value").foreach { case (name, value) =>
+      val marker = s":$name"
+      val original = s"SELECT $marker"
+      val ParameterSubstitution(substituted, _, mapper, _) =
+        ParameterHandler.substituteParameters(
+          original,
+          NamedParameterContext(Map(name -> Literal(value))))
+      val replacementStart = "SELECT ".length
+      val origin = Origin(
+        sqlText = Some(substituted),
+        startIndex = Some(replacementStart),
+        stopIndex = Some(substituted.length - 1),
+        positionMapper = Some(mapper))
+      val context = origin.context.asInstanceOf[SQLQueryContext]
+      assert(context.fragment === marker)
+      assert(context.startIndex === original.indexOf(marker))
+      assert(context.stopIndex === original.length - 1)
+    }
+  }
+
+  test("PositionMapper maps line and column in Unicode and multiline SQL") {
+    val emoji = new String(Character.toChars(0x1F600))
+    val marker = ":longParameter"
+    val replacement = "'first\nsecond'"
+    val original = s"SELECT '$emoji'\nFROM $marker, missing"
+    val substituted = s"SELECT '$emoji'\nFROM $replacement, missing"
+    val markerStart = original.codePointCount(0, original.indexOf(marker))
+    val mapper = PositionMapper(
+      original,
+      substituted,
+      List(
+        Substitution(ParameterLocation(markerStart, markerStart + marker.length), replacement)))
+    val missingCharIndex = substituted.indexOf("missing")
+    val missingStart = substituted.codePointCount(0, missingCharIndex)
+    val substitutedLineStart = substituted.lastIndexOf('\n', missingCharIndex - 1) + 1
+    val substitutedLine = substituted.substring(0, substitutedLineStart).count(_ == '\n') + 1
+    val substitutedPosition = substituted.codePointCount(substitutedLineStart, missingCharIndex)
+    val linePrefix = original.substring(original.indexOf("FROM"), original.indexOf("missing"))
+    val expectedPosition = linePrefix.codePointCount(0, linePrefix.length)
+    assert(mapper.mapToOriginalLineAndPosition(missingStart) === (2, expectedPosition))
+    assert(
+      mapper.mapLineAndPositionToOriginal(substitutedLine, substitutedPosition) ===
+        (2, expectedPosition))
+  }
+
+  test("ParseErrorListener maps positions through the parameter mapper") {
+    val original = "SELECT 'prefix':longParameter, missing"
+    Seq[Any](1, "a much longer value").foreach { value =>
+      val ParameterSubstitution(substituted, _, mapper, _) =
+        ParameterHandler.substituteParameters(
+          original,
+          NamedParameterContext(Map("longParameter" -> Literal(value))))
+      val substitutedStart = substituted.indexOf("missing")
+      val token = new CommonToken(0)
+      token.setStartIndex(substitutedStart)
+      token.setStopIndex(substitutedStart + "missing".length - 1)
+      token.setLine(1)
+      token.setCharPositionInLine(substitutedStart)
+
+      val exception = CurrentOrigin.withOrigin(Origin(positionMapper = Some(mapper))) {
+        intercept[ParseException] {
+          ParseErrorListener.syntaxError(
+            null,
+            token,
+            1,
+            substitutedStart,
+            "test syntax error",
+            null)
+        }
+      }
+      assert(mapper.mapToOriginal(substitutedStart) === original.indexOf("missing"))
+      assert(exception.line === Some(1))
+      assert(exception.startPosition === Some(original.indexOf("missing")))
+      val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+      assert(context.fragment === "missing")
+    }
+  }
+
+  test("ParseErrorListener keeps the origin context when no value was substituted") {
+    val sql = "SELECT 1 FRUM t"
+    val origin = Origin(
+      sqlText = Some(sql),
+      startIndex = Some(0),
+      stopIndex = Some(sql.length - 1),
+      positionMapper = Some(PositionMapper.identity(sql)))
+    val token = new CommonToken(0)
+    token.setStartIndex(sql.indexOf("FRUM"))
+    token.setStopIndex(sql.indexOf("FRUM") + "FRUM".length - 1)
+    token.setLine(1)
+    token.setCharPositionInLine(sql.indexOf("FRUM"))
+
+    val exception = CurrentOrigin.withOrigin(origin) {
+      intercept[ParseException] {
+        ParseErrorListener.syntaxError(null, token, 1, sql.indexOf("FRUM"), "test error", null)
+      }
+    }
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.fragment === sql)
+  }
+
+  test("a nested parse maps its origin to the original SQL and drops the outer mapper") {
+    val original = "SELECT :p, * FROM IDENTIFIER(:t)"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map(
+          "p" -> Literal("a much longer value"),
+          "t" -> Literal("a b"))))
+    // The IDENTIFIER clause starts after a value that is longer than its marker, so its indexes
+    // in the substituted text are not the indexes of the clause in the original SQL.
+    assert(substituted.indexOf("IDENTIFIER") != original.indexOf("IDENTIFIER"))
+    val origin = Origin(
+      line = Some(1),
+      startPosition = Some(original.indexOf("IDENTIFIER")),
+      sqlText = Some(substituted),
+      startIndex = Some(substituted.indexOf("IDENTIFIER")),
+      stopIndex = Some(substituted.length - 1),
+      positionMapper = Some(mapper))
+
+    val exception = CurrentOrigin.withOrigin(origin) {
+      intercept[ParseException] {
+        CatalystSqlParser.parseMultipartIdentifier("a b")
+      }
+    }
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.sqlText === Some(original))
+    assert(context.fragment === "IDENTIFIER(:t)")
+  }
+
+  test("parameter substitution parse errors are not mapped through another statement's mapper") {
+    val callSql = "CALL cat.p(:a)"
+    val callSubstituted = "CALL cat.p(12345)"
+    val callMapper = PositionMapper(
+      callSql,
+      callSubstituted,
+      List(Substitution(ParameterLocation(11, 13), "12345")))
+    val callOrigin = Origin(
+      line = Some(1),
+      startPosition = Some(0),
+      sqlText = Some(callSubstituted),
+      startIndex = Some(0),
+      stopIndex = Some(callSubstituted.length - 1),
+      positionMapper = Some(callMapper))
+    val inner = "SELECT :x FRM t"
+
+    val exception = CurrentOrigin.withOrigin(callOrigin) {
+      intercept[ParseException] {
+        new SubstituteParamsParser().substitute(inner, Map("x" -> "1"))
+      }
+    }
+    // The error is at `t` of the inner statement. It must not move through the CALL mapper.
+    assert(exception.line === Some(1))
+    assert(exception.startPosition === Some(inner.length - 1))
+    // The context is the enclosing CALL statement as written, not the marker `:a`.
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.sqlText === Some(callSql))
+    assert(context.fragment === callSql)
+  }
+
+  test("Origin.sqlTextSlice returns the SQL as written for a parameterized statement") {
+    val marker = ":longParameter"
+    val original = s"SELECT $marker, 1"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map("longParameter" -> Literal("a much longer value"))))
+    val origin = Origin(
+      sqlText = Some(substituted),
+      startIndex = Some(0),
+      stopIndex = Some(substituted.length - 1),
+      positionMapper = Some(mapper))
+    assert(origin.sqlTextSlice === Some(original))
+
+    // A range that lies inside the replacement covers the whole marker.
+    val insideStart = substituted.indexOf("longer")
+    val inside = origin.copy(startIndex = Some(insideStart), stopIndex = Some(insideStart + 5))
+    assert(inside.sqlTextSlice === Some(marker))
+
+    // Without a mapper, the slice is the code-point range of the origin's own text.
+    val plain = origin.copy(positionMapper = None)
+    assert(plain.sqlTextSlice === Some(substituted))
+  }
+
+  test("PositionMapper keeps its lookup state out of the serialized form") {
+    val original = "SELECT :a,\n  :b,\n  missing"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map("a" -> Literal("x\ny"), "b" -> Literal(12345678))))
+    val beforeLookups = Utils.serialize(mapper)
+    val missingStart = substituted.indexOf("missing")
+    val missingStop = missingStart + "missing".length - 1
+    val substitutedLine = substituted.substring(0, missingStart).count(_ == '\n') + 1
+    val substitutedPosition = missingStart - (substituted.lastIndexOf('\n', missingStart) + 1)
+
+    def lookups(m: PositionMapper): Seq[Any] = Seq(
+      m.mapToOriginal(missingStart),
+      m.mapStopToOriginal(missingStop),
+      m.mapToOriginalLineAndPosition(missingStart),
+      m.mapLineAndPositionToOriginal(substitutedLine, substitutedPosition),
+      m.originalFragment(0, substituted.length - 1))
+    val expected = lookups(mapper)
+    assert(expected.last === original)
+    assert(expected(2) === ((3, 2)))
+
+    // The line index exists now, and must not travel with the mapper.
+    val afterLookups = Utils.serialize(mapper)
+    assert(afterLookups.length === beforeLookups.length)
+    val copy = Utils.deserialize[PositionMapper](afterLookups)
+    assert(lookups(copy) === expected)
+  }
+
+  test("parse error inside a replacement underlines the marker in the original SQL") {
+    val original = "SELECT :a, CAST(1 AS DECIMAL(:second))"
+    val marker = ":second"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map("a" -> Literal("abc\ndef"), "second" -> Literal("not_int"))))
+    val withoutOuterContext = Origin(positionMapper = Some(mapper))
+    val withOuterContext = withoutOuterContext.copy(
+      sqlText = Some(substituted),
+      startIndex = Some(0),
+      stopIndex = Some(substituted.codePointCount(0, substituted.length) - 1))
+    Seq(withoutOuterContext, withOuterContext).foreach { origin =>
+      val exception = CurrentOrigin.withOrigin(origin) {
+        intercept[ParseException] {
+          CatalystSqlParser.parsePlan(substituted)
+        }
+      }
+      assert(exception.line === Some(1))
+      assert(exception.startPosition === Some(original.indexOf(marker)))
+      val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+      assert(context.sqlText === Some(original))
+      assert(context.fragment === marker)
+      assert(exception.getMessage.contains(
+        s"$original\n${" " * original.indexOf(marker)}${"^" * marker.length}\n"))
+    }
+  }
+
   test("PositionMapper maps past a supplementary replacement in code points") {
     val emoji = new String(Character.toChars(0x1F600))
     val original = "SELECT :p AS a, DATE 'bad'"
@@ -241,6 +489,18 @@ class ParameterSubstitutionSuite extends SparkFunSuite {
       original, NamedParameterContext(Map("p" -> Literal(emoji))))
     val dateInSubstituted = substituted.codePointCount(0, substituted.indexOf("DATE"))
     assert(mapper.mapToOriginal(dateInSubstituted) === original.indexOf("DATE"))
+  }
+
+  test("PositionMapper accounts for quote-adjacent separator spaces") {
+    val original = "SELECT 'prefix':hello, missing"
+    val ParameterSubstitution(substituted, _, mapper, _) =
+      ParameterHandler.substituteParameters(
+        original,
+        NamedParameterContext(Map("hello" -> Literal("value"))))
+    assert(substituted === "SELECT 'prefix' 'value', missing")
+    val missingStart = substituted.indexOf("missing")
+    assert(mapper.mapToOriginal(missingStart) === original.indexOf("missing"))
+    assert(mapper.originalFragment(0, substituted.length - 1) === original)
   }
 
   test("Large parameter set") {
