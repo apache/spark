@@ -62,6 +62,7 @@ select substring_index(utf8_binary, utf8_lcase collate utf8_binary, 2) from t1;
 select substring_index(utf8_binary collate utf8_lcase, utf8_lcase collate utf8_lcase, 2) from t1;
 select substring_index(utf8_binary collate unicode_ai, utf8_lcase collate unicode_ai, 2) from t1;
 select substring_index(utf8_binary, 'a', 2), substring_index(utf8_lcase, 'a', 2) from t1;
+select substring_index('AİİB' collate unicode_ci, 'İ', -2), substring_index('AééB' collate unicode, 'é', -2), substring_index('résumé' collate en, 'é', -2);
 select substring_index(utf8_binary, 'AaAA' collate utf8_lcase, 2), substring_index(utf8_lcase, 'AAa' collate utf8_binary, 2) from t1;
 select substring_index(utf8_binary, 'AaAA ' collate utf8_lcase_rtrim, 2), substring_index(utf8_lcase, 'AAa' collate utf8_binary, 2) from t1;
 
@@ -79,6 +80,7 @@ select instr(utf8_lcase, 'a', 1) from t1;
 select instr(utf8_binary collate utf8_lcase, utf8_lcase collate utf8_lcase, -1) from t1;
 select instr(s, utf8_binary, 1, 2) from t1;
 select instr(utf8_binary, utf8_lcase collate utf8_binary, -1, 2) from t1;
+select instr('café' collate unicode, 'é', -2, 1), instr('crème brûlée' collate unicode_ci, 'lé', -3, 1), instr('résumé' collate en, 'é', -2, 2), instr('ñ' collate unicode, 'ñ', -2, 1);
 select instr(utf8_binary collate unicode_ai, utf8_lcase collate unicode_ai, 2, 1) from t1;
 select instr(utf8_binary, 'a', 0, 1) from t1;
 
