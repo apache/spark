@@ -90,14 +90,14 @@ class PythonDataSourceV2 extends NamedTableProvider {
 
   // The lookups planned in Python, by the inputs of their planning call. A streaming query plans
   // its lookup joins again in every micro-batch, and once more when it starts, each time on a new
-  // scan builder of the same table. As the read info of a batch read is reused while its scan
-  // pushes nothing, a plan is reused unless its planning call pushes filters into the lookup
-  // reader: Spark pushes no limit into a lookup. The plans live on this object, which the loaded
-  // DataFrame keeps, so every planning with the same inputs shares one, also in another query
-  // over the DataFrame. The key holds the pushdown configurations, so a change of them plans
-  // again, and the schema and the candidates, so that lookups with different inputs never share
-  // a plan. A planning call that fails is not cached, so it fails again. The cache is built at
-  // the first lookup planning, so a data source that plans no lookup does not pay for it.
+  // scan builder of the same table. The key holds every input of the planning call: the schema,
+  // the filters that it pushes into the lookup reader, the candidates and the filter pushdown
+  // configuration. So a call with the same inputs reuses the plan, also when it pushes filters,
+  // and lookups with different inputs never share a plan. The plans live on this object, which
+  // the loaded DataFrame keeps, so every planning with the same inputs shares one, also in
+  // another query over the DataFrame. A planning call that fails is not cached, so it fails
+  // again. The cache is built at the first lookup planning, so a data source that plans no lookup
+  // does not pay for it.
   private lazy val lookupPlans: Cache[PythonLookupPlanKey, PythonDataSourceLookupPlan] =
     CacheBuilder.newBuilder().maximumSize(PythonDataSourceV2.MAX_CACHED_PLANS).build()
 
@@ -110,15 +110,11 @@ class PythonDataSourceV2 extends NamedTableProvider {
       candidates: Array[Predicate]): PythonDataSourceLookupPlan = {
     val dataSource = getOrCreateDataSourceInPython(shortName, options, Some(schema))
     val planner = source.lookupPlanner(shortName, dataSource, schema, filters, candidates)
-    if (planner.pushesFilters) {
-      planner.runInPython()
-    } else {
-      val key = planner.cacheKey
-      Option(lookupPlans.getIfPresent(key)).getOrElse {
-        val plan = planner.runInPython()
-        lookupPlans.put(key, plan)
-        plan
-      }
+    val key = planner.cacheKey
+    Option(lookupPlans.getIfPresent(key)).getOrElse {
+      val plan = planner.runInPython()
+      lookupPlans.put(key, plan)
+      plan
     }
   }
 

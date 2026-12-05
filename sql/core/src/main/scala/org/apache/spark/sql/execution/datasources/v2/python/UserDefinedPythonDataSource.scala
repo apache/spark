@@ -503,14 +503,13 @@ case class PythonFilterPushdownResult(
 /**
  * The inputs of a lookup planning call in Python, which decide its result: the schema, the
  * filters and the candidate lookup predicates, serialized as the worker receives them, and the
- * pushdown configurations.
+ * filter pushdown configuration, the only pushdown configuration that the worker receives.
  */
 private[python] case class PythonLookupPlanKey(
     schema: String,
     filters: SerializedFilters,
     candidates: String,
-    filterPushdown: Boolean,
-    limitPushdown: Boolean)
+    filterPushdown: Boolean)
 
 /**
  * Filters as a planning worker receives them: the JSON of the ones that Python supports, their
@@ -797,17 +796,12 @@ private[python] class UserDefinedPythonDataSourceLookupPlanRunner(
   // See the logic in `pyspark.sql.worker.plan_data_source_lookup.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_lookup"
 
-  /** Whether the planning call pushes filters into the lookup reader. */
-  def pushesFilters: Boolean =
-    SQLConf.get.pythonFilterPushDown && serializedFilters.key.positions.nonEmpty
-
   /** The inputs of the planning call, which decide its result. */
   def cacheKey: PythonLookupPlanKey = PythonLookupPlanKey(
     schema.json,
     serializedFilters.key,
     mapper.writeValueAsString(serializedCandidates),
-    filterPushdown = SQLConf.get.pythonFilterPushDown,
-    limitPushdown = SQLConf.get.pythonLimitPushDown)
+    filterPushdown = SQLConf.get.pythonFilterPushDown)
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>

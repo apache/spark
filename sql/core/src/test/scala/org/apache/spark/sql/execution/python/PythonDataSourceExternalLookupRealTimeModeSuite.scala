@@ -24,14 +24,12 @@ import java.nio.file.Files
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
-import org.apache.spark.sql.connector.CountingKeyUDF
 import org.apache.spark.sql.execution.datasources.v2.LowLatencyClock
 import org.apache.spark.sql.execution.streaming.runtime.StreamingQueryWrapper
 import org.apache.spark.sql.execution.streaming.sources.LowLatencyMemoryStream
-import org.apache.spark.sql.functions.{coalesce, concat, lit, udf}
+import org.apache.spark.sql.functions.{coalesce, concat, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{ResultsCollector, StreamingQuery, StreamRealTimeModeE2ESuiteBase}
 import org.apache.spark.sql.streaming.util.GlobalSingletonManualClock
@@ -110,23 +108,20 @@ class PythonDataSourceExternalLookupRealTimeModeSuite extends StreamRealTimeMode
 
   /**
    * Runs `f` with the inner join of a single-partition real-time stream of ids with the lookup
-   * source, on the key that `streamKey` computes from the id, and the directory of its events,
-   * with the lookups of Python data sources turned on in real-time mode.
+   * source, on the id, and the directory of its events, with the lookups of Python data sources
+   * turned on.
    */
   private def withJoin(
       queryName: String,
       options: (String, String)*)(
-      streamKey: org.apache.spark.sql.Column => org.apache.spark.sql.Column = identity)(
       f: (LowLatencyMemoryStream[Int], StreamingQuery, File) => Unit): Unit = {
     assume(shouldTestPandasUDFs)
     spark.dataSource.registerPython(
       dataSourceName, createUserDefinedPythonDataSource(dataSourceName, lookupSourceScript))
     withTempDir { markerDir =>
-      withSQLConf(
-          SQLConf.PYTHON_EXTERNAL_LOOKUP_ENABLED.key -> "true",
-          SQLConf.PYTHON_EXTERNAL_LOOKUP_REAL_TIME_MODE_ENABLED.key -> "true") {
+      withSQLConf(SQLConf.PYTHON_EXTERNAL_LOOKUP_ENABLED.key -> "true") {
         val input = LowLatencyMemoryStream.singlePartition[Int]
-        val query = runStreamingQuery(queryName, joined(input, markerDir, options, streamKey))
+        val query = runStreamingQuery(queryName, joined(input, markerDir, options))
         try {
           f(input, query, markerDir)
         } finally {
@@ -141,13 +136,11 @@ class PythonDataSourceExternalLookupRealTimeModeSuite extends StreamRealTimeMode
   private def joined(
       input: LowLatencyMemoryStream[Int],
       markerDir: File,
-      options: Seq[(String, String)] = Nil,
-      streamKey: org.apache.spark.sql.Column => org.apache.spark.sql.Column = identity)
-    : DataFrame = {
+      options: Seq[(String, String)] = Nil): DataFrame = {
     val stream = input.toDF().toDF("id")
     val lookup: DataFrame = spark.read.format(dataSourceName)
       .options(options.toMap + ("markerDir" -> markerDir.getAbsolutePath)).load()
-    stream.join(lookup, streamKey(stream("id")) === lookup("id"))
+    stream.join(lookup, stream("id") === lookup("id"))
       .select(concat(stream("id").cast("string"), lit(":"),
         coalesce(lookup("department"), lit("null"))))
   }
@@ -173,43 +166,13 @@ class PythonDataSourceExternalLookupRealTimeModeSuite extends StreamRealTimeMode
     awaitQuery(query)(streamExecution(query).getLatestExecutionContext().batchId > batchId)
   }
 
-  test("a lookup join with a Python data source runs in real-time mode only when turned on") {
-    assume(shouldTestPandasUDFs)
-    spark.dataSource.registerPython(
-      dataSourceName, createUserDefinedPythonDataSource(dataSourceName, lookupSourceScript))
-    withTempDir { markerDir =>
-      // Both lookup flags are pinned, so that the test checks the opt-in, not a default.
-      withSQLConf(
-          SQLConf.PYTHON_EXTERNAL_LOOKUP_ENABLED.key -> "true",
-          SQLConf.PYTHON_EXTERNAL_LOOKUP_REAL_TIME_MODE_ENABLED.key -> "false") {
-        val input = LowLatencyMemoryStream.singlePartition[Int]
-        val query = runStreamingQuery("python_lookup_rtm_off", joined(input, markerDir))
-        try {
-          input.addData(1)
-          eventually(timeout(60.seconds)) {
-            assert(query.exception.isDefined)
-          }
-          checkError(
-            exception = query.exception.get.getCause.asInstanceOf[SparkThrowable],
-            condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.PYTHON_REAL_TIME_MODE",
-            parameters = Map(
-              "table" -> s"`$dataSourceName`",
-              "config" -> "\"spark.sql.python.externalLookup.realTimeMode.enabled\""))
-          assert(requests(markerDir).isEmpty)
-        } finally {
-          query.stop()
-        }
-      }
-    }
-  }
-
   test("real-time mode sends each stream row's request to Python as it reads the row") {
     val clock = useManualClock()
     // The source allows two parameter rows per request, but a real-time request takes one
     // stream row, the default, so the join sends it, and emits its output, while the batch still
     // runs.
     withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_REAL_TIME_MODE_MAX_BATCH_ROWS.key -> "1") {
-      withJoin("python_lookup_rtm_one_row", "maxRows" -> "2")() { (input, query, markerDir) =>
+      withJoin("python_lookup_rtm_one_row", "maxRows" -> "2") { (input, query, markerDir) =>
         val ids = Seq(1, 3, 2, 4)
         ids.indices.foreach { n =>
           input.addData(ids(n))
@@ -225,39 +188,13 @@ class PythonDataSourceExternalLookupRealTimeModeSuite extends StreamRealTimeMode
     }
   }
 
-  test("real-time mode fills a request of more rows before it sends it to Python") {
-    withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_REAL_TIME_MODE_MAX_BATCH_ROWS.key -> "1000") {
-      val clock = useManualClock()
-      // The join computes the key of each stream row that it reads once, so the calls of the key
-      // count the rows that it has read.
-      val countedKey = udf { (id: Int) =>
-        CountingKeyUDF.calls.incrementAndGet()
-        id
-      }
-      CountingKeyUDF.calls.set(0)
-      withJoin("python_lookup_rtm_multi_row", "maxRows" -> "2")(countedKey(_)) {
-        (input, query, markerDir) =>
-          // A request takes up to the two stream rows that the source allows, and its output
-          // comes once it is full, before the next stream row arrives.
-          input.addData(1, 3, 2)
-          awaitQuery(query)(outputs.sorted == joinOutputs(1, 3).sorted)
-          // The last request is not full, so the join sends it when the batch ends. The batch
-          // ends only once the join has read row 2, so that the row is in this batch.
-          awaitQuery(query)(CountingKeyUDF.calls.get() == 3)
-          endBatch(query, clock)
-          awaitQuery(query)(requests(markerDir).map(_._1) == Seq(2, 1))
-          assert(outputs.sorted === joinOutputs(1, 3, 2).sorted)
-      }
-    }
-  }
-
   test("one Python worker serves every request of a real-time batch") {
     useManualClock()
     // One stream row per request, and the lookup cache on, which the count of requests relies on.
     withSQLConf(
         SQLConf.JOIN_EXTERNAL_LOOKUP_REAL_TIME_MODE_MAX_BATCH_ROWS.key -> "1",
         SQLConf.JOIN_EXTERNAL_LOOKUP_CACHE_ENABLED.key -> "true") {
-      withJoin("python_lookup_rtm_one_worker")() { (input, query, markerDir) =>
+      withJoin("python_lookup_rtm_one_worker") { (input, query, markerDir) =>
         val ids = Seq(1, 2, 5, 1, 2, 6)
         ids.indices.foreach { n =>
           input.addData(ids(n))

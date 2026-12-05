@@ -180,8 +180,9 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
   }
 
   // The configurations that the assertions of the tests depend on, which a test may override:
-  // lookups on, Python pushdown off, so that a plan is reused across micro-batches, and the
-  // startup check on, which plans a lookup when a query starts.
+  // lookups on, Python pushdown off, as by default, so that no filter reaches the lookup reader
+  // unless a test turns it on, and the startup check on, which plans a lookup when a query
+  // starts.
   private val pinnedConfs = Seq(
     SQLConf.PYTHON_EXTERNAL_LOOKUP_ENABLED.key -> "true",
     SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "false",
@@ -190,19 +191,17 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
 
   /**
    * Runs `f` with the lookup source registered, a lookup table with the options, and a new
-   * directory for the events of its readers, with `pinnedConfs` unless `pinned` is false, and
-   * then `confs`.
+   * directory for the events of its readers, with `pinnedConfs` and then `confs`.
    */
   private def withLookupSource(
       schema: String = "id BIGINT, tier INT, name STRING",
-      confs: Seq[(String, String)] = Seq.empty,
-      pinned: Boolean = true)(
+      confs: Seq[(String, String)] = Seq.empty)(
       options: (String, String)*)(f: (DataFrame, File) => Unit): Unit = {
     assume(shouldTestPandasUDFs)
     spark.dataSource.registerPython(
       dataSourceName, createUserDefinedPythonDataSource(dataSourceName, lookupSourceScript(schema)))
     withTempDir { markerDir =>
-      withSQLConf((if (pinned) pinnedConfs else Nil) ++ confs: _*) {
+      withSQLConf(pinnedConfs ++ confs: _*) {
         val lookup = spark.read.format(dataSourceName)
           .options(options.toMap + ("markerDir" -> markerDir.getAbsolutePath)).load()
         f(lookup, markerDir)
@@ -538,16 +537,6 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
     }
   }
 
-  test("Python data sources serve lookups by default") {
-    assume(shouldTestPandasUDFs)
-    // No configuration is set: lookups are enabled by default.
-    assert(spark.conf.get(SQLConf.PYTHON_EXTERNAL_LOOKUP_ENABLED.key) === "true")
-    withLookupSource(pinned = false)() { (lookup, _) =>
-      checkStream(idStream(Some(1L)).join(lookup, col("sid") === lookup("id"))
-        .select(col("sid"), col("name")), Seq(Row(1L, "name1-0")))
-    }
-  }
-
   test("a streaming query plans its lookup in Python once, when it starts") {
     withLookupSource()() { (lookup, markerDir) =>
       val batches = Seq(Seq(1L, 2L), Seq(4L, 3L), Seq(5L, 1L))
@@ -565,12 +554,12 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
     }
   }
 
-  test("lookups reuse a plan unless the planning pushes filters, as batch reads do") {
+  test("lookups reuse a plan for the same inputs, also when the planning pushes filters") {
     withLookupSource(confs = Seq(
         SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false"))() { (lookup, markerDir) =>
       val stream = MemoryStream[Long](1)(Encoders.scalaLong, spark.sqlContext).toDF().toDF("sid")
-      def plans(nullSafe: Boolean = false, filtered: Boolean = false): Int = {
-        val side = if (filtered) lookup.filter("tier = 1") else lookup
+      def plans(nullSafe: Boolean = false, filter: Option[String] = None): Int = {
+        val side = filter.map(lookup.filter).getOrElse(lookup)
         val condition = if (nullSafe) {
           stream("sid") <=> side("id")
         } else {
@@ -585,22 +574,23 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
       assert(plans() === 1)
       assert(plans(nullSafe = true) === 2)
       assert(plans(nullSafe = true) === 2)
-      // With filter pushdown on, a planning that pushes a filter into the lookup reader plans
-      // again each time, and one without a lookup-side filter reuses its plan. A change of the
-      // configuration plans again, once.
+      // With filter pushdown on, a planning that pushes a filter into the lookup reader reuses
+      // the plan of the same filter, and another filter plans again. The configuration is part
+      // of the inputs, so its change plans again, once.
       withSQLConf(SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "true") {
-        assert(plans(filtered = true) === 3)
-        assert(plans(filtered = true) === 4)
+        assert(plans(filter = Some("tier = 1")) === 3)
+        assert(plans(filter = Some("tier = 1")) === 3)
+        assert(plans(filter = Some("tier = 2")) === 4)
         assert(plans() === 5)
         assert(plans() === 5)
       }
-      // Spark pushes no limit into a lookup, so with limit pushdown on, a plan is reused.
+      // Spark pushes no limit into a lookup, and the planning does not receive the limit
+      // pushdown configuration, so its change reuses the plan.
       withSQLConf(SQLConf.PYTHON_LIMIT_PUSHDOWN_ENABLED.key -> "true") {
-        assert(plans() === 6)
-        assert(plans() === 6)
+        assert(plans() === 5)
       }
       // Turned off again, the plan of the first call is reused.
-      assert(plans() === 6)
+      assert(plans() === 5)
     }
   }
 

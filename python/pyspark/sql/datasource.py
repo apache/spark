@@ -1322,14 +1322,11 @@ class DataSourceLookupReader(ABC):
     A streaming query plans its lookups when it starts and in every micro-batch. Spark keeps a
     plan, with its reader, on the data source of the loaded DataFrame, and reuses it for every
     planning with the same inputs: the start and the later micro-batches of a query, and also
-    another query over the same DataFrame, such as one started again after a stop. It plans in
-    Python again each time only when the planning pushes filters into the reader: while
-    `spark.sql.python.filterPushdown.enabled` is true and the lookup side has a filter that Spark
-    passes to Python. Spark may still plan again at any time, for example after a change of a
-    pushdown configuration. So do not rely on how often the planning methods run, and get
-    resources that expire, such as a credential, in :meth:`lookup`. In real-time mode, a query
-    runs lookup joins with Python data sources only when
-    `spark.sql.python.externalLookup.realTimeMode.enabled` is true.
+    another query over the same DataFrame, such as one started again after a stop. The inputs
+    are the schema, the filters that Spark pushes into the reader, the offered candidates and
+    whether `spark.sql.python.filterPushdown.enabled` is true. Spark may still plan again at any
+    time, for example once it keeps many plans. So do not rely on how often the planning
+    methods run, and get resources that expire, such as a credential, in :meth:`lookup`.
 
     For each parameter row, :meth:`lookup` must return every stored row that matches the
     selected predicates and passes the filters that :meth:`pushFilters` reports as pushed,
