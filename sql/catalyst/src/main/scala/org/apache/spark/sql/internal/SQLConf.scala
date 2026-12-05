@@ -4789,21 +4789,6 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED =
-    buildConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled")
-      .internal()
-      .doc("When true, the stateful operators for streaming query will be checked for possible " +
-        "correctness issue due to global watermark. The correctness issue comes from queries " +
-        "containing stateful operation which can emit rows older than the current watermark " +
-        "plus allowed late record delay, which are \"late rows\" in downstream stateful " +
-        "operations and these rows can be discarded. Please refer the programming guide doc for " +
-        "more details. Once the issue is detected, Spark will throw analysis exception. " +
-        "When this config is disabled, Spark will just print warning message for users. " +
-        "Prior to Spark 3.1.0, the behavior is disabling this config.")
-      .version("3.1.0")
-      .booleanConf
-      .createWithDefault(true)
-
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
       .internal()
@@ -10409,7 +10394,13 @@ object SQLConf {
       DeprecatedConfig(ALLOW_ZERO_INDEX_IN_FORMAT_STRING.key, "4.0", "Increase indexes by 1 " +
         "in `strfmt` of the `format_string` function. Refer to the first argument by \"1$\"."),
       DeprecatedConfig(SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key, "4.1",
-        s"Use '${CONNECT_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key}' instead.")
+        s"Use '${CONNECT_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key}' instead."),
+      DeprecatedConfig("spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "4.5",
+        "It is retired (SPARK-62617) and is ignored: setting it to false no longer skips the " +
+          "correctness check for chained stateful operators. Spark always fails a streaming " +
+          "query that the check rejects, because such a query can return wrong results, " +
+          "unless all streaming unsupported-operation checks are turned off with " +
+          s"${UNSUPPORTED_OPERATION_CHECK_ENABLED.key}.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
@@ -10662,9 +10653,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def isUnsupportedOperationCheckEnabled: Boolean = getConf(UNSUPPORTED_OPERATION_CHECK_ENABLED)
 
   def useDeprecatedKafkaOffsetFetching: Boolean = getConf(USE_DEPRECATED_KAFKA_OFFSET_FETCHING)
-
-  def statefulOperatorCorrectnessCheckEnabled: Boolean =
-    getConf(STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED)
 
   def fileStreamSinkMetadataIgnored: Boolean = getConf(FILESTREAM_SINK_METADATA_IGNORED)
 

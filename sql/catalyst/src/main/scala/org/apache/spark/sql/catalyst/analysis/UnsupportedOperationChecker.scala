@@ -19,8 +19,6 @@ package org.apache.spark.sql.catalyst.analysis
 
 import java.util.Locale
 
-import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, CurrentDate, CurrentTimestampLike, Expression, GroupingSets, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
@@ -35,7 +33,7 @@ import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
 /**
  * Analyzes the presence of unsupported operations in a logical plan.
  */
-object UnsupportedOperationChecker extends Logging {
+object UnsupportedOperationChecker {
 
   // Pipeline definition commands are always root plans and must reach SparkStrategies.Pipelines
   // for their dedicated errors. Materialized views are intentionally excluded because their
@@ -74,29 +72,70 @@ object UnsupportedOperationChecker extends Logging {
   }
 
   /**
+   * An operator that cannot be followed by any streaming stateful operator as defined in
+   * isStatefulOperation, with what goes wrong downstream of it and the primary fix. The
+   * SPARK-62617 entry of the Structured Streaming migration guide gives the other fixes and
+   * their caveats.
+   */
+  private case class UnsafeUpstreamOperator(description: String, cause: String, fix: String)
+
+  /**
    * This method, combined with isStatefulOperation, determines all disallowed
    * behaviors in multiple stateful operators.
-   * Concretely, All conditions defined below cannot be followed by any streaming stateful
-   * operator as defined in isStatefulOperation.
    * @param p logical plan to be checked
    * @param outputMode query output mode
-   * @return true if it is not allowed when followed by any streaming stateful
-   * operator as defined in isStatefulOperation.
+   * @return the problem if `p` cannot be followed by any streaming stateful operator as
+   * defined in isStatefulOperation, or None.
    */
-  private def ifCannotBeFollowedByStatefulOperation(
-      p: LogicalPlan, outputMode: OutputMode): Boolean = p match {
-    // FlatMapGroupsWithState configured with event time
-    case f @ FlatMapGroupsWithState(_, _, _, _, _, _, _, _, _, timeout, _, _, _, _, _, _)
-      if f.isStreaming && timeout == GroupStateTimeout.EventTimeTimeout => true
-    case p @ FlatMapGroupsInPandasWithState(_, _, _, _, _, timeout, _)
-      if p.isStreaming && timeout == GroupStateTimeout.EventTimeTimeout => true
-    case a: Aggregate if a.isStreaming && outputMode != InternalOutputModes.Append => true
+  private def unsafeUpstreamOperator(
+      p: LogicalPlan, outputMode: OutputMode): Option[UnsafeUpstreamOperator] = p match {
+    case f: FlatMapGroupsWithState
+        if f.isStreaming && f.timeout == GroupStateTimeout.EventTimeTimeout =>
+      // mapGroupsWithState always runs in Update mode.
+      val api = if (f.isMapGroupsWithState) "mapGroupsWithState" else "flatMapGroupsWithState"
+      Some(withEventTimeTimeout(api, f.outputMode))
+    case f: FlatMapGroupsInPandasWithState
+        if f.isStreaming && f.timeout == GroupStateTimeout.EventTimeTimeout =>
+      Some(withEventTimeTimeout("applyInPandasWithState", f.outputMode))
+    case a: Aggregate if a.isStreaming && outputMode != InternalOutputModes.Append =>
+      Some(emittingUpdates(isDistinct = false, outputMode))
     // Since the Distinct node will be replaced to Aggregate in the optimizer rule
     // [[ReplaceDistinctWithAggregate]], here we also need to check all Distinct node by
     // assuming it as Aggregate.
-    case d @ Distinct(_: LogicalPlan) if d.isStreaming
-      && outputMode != InternalOutputModes.Append => true
-    case _ => false
+    case d @ Distinct(_: LogicalPlan)
+        if d.isStreaming && outputMode != InternalOutputModes.Append =>
+      Some(emittingUpdates(isDistinct = true, outputMode))
+    case _ => None
+  }
+
+  /**
+   * @param api the operator with an event time timeout
+   * @param operatorOutputMode the output mode of the operator, not of the query
+   */
+  private def withEventTimeTimeout(
+      api: String, operatorOutputMode: OutputMode): UnsafeUpstreamOperator = {
+    if (operatorOutputMode == InternalOutputModes.Update) {
+      UnsafeUpstreamOperator(
+        s"$api in Update mode with an event time timeout",
+        "It can emit a row for a key again in every trigger, and rows older than the " +
+          "watermark, which the downstream operator can take as new rows or drop as late.",
+        "use transformWithState in Append mode with an event time column instead")
+    } else {
+      UnsafeUpstreamOperator(
+        s"$api with an event time timeout",
+        "It can emit rows older than the watermark, which the downstream operator can drop " +
+          "as late.",
+        "use transformWithState with an event time column instead")
+    }
+  }
+
+  private def emittingUpdates(
+      isDistinct: Boolean, outputMode: OutputMode): UnsafeUpstreamOperator = {
+    val op = if (isDistinct) "distinct" else "aggregation"
+    UnsafeUpstreamOperator(
+      s"a streaming $op in $outputMode output mode",
+      "It emits rows again in later triggers, which the downstream operator takes as new rows.",
+      "run the query in Append output mode")
   }
 
   /**
@@ -124,35 +163,30 @@ object UnsupportedOperationChecker extends Logging {
   }
 
   /**
-   * Checks for possible correctness issue in chained stateful operators. The behavior is
-   * controlled by SQL config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled`.
-   * Once it is enabled, an analysis exception will be thrown. Otherwise, Spark will just
-   * print a warning message.
+   * Checks for chained stateful operators that can return wrong results: a stateful operator
+   * after an aggregation or distinct in Update or Complete output mode, whose re-emitted rows
+   * it takes as new rows, or after an operator with an event time timeout, which can emit rows
+   * older than the watermark that it can drop as late and, in Update mode, can also re-emit
+   * rows for a key. Such a query always fails, unless all streaming unsupported-operation
+   * checks are turned off with `spark.sql.streaming.unsupportedOperationCheck`.
+   *
+   * The retired config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` used to
+   * turn this check into a warning. Do not reintroduce a way to skip this check.
    */
   def checkStreamingQueryGlobalWatermarkLimit(plan: LogicalPlan, outputMode: OutputMode): Unit = {
-    val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled
-    try {
-      plan.foreach { subPlan =>
-        if (isStatefulOperation(subPlan)) {
-          subPlan.find { p =>
-            (p ne subPlan) && ifCannotBeFollowedByStatefulOperation(p, outputMode)
-          }.foreach { _ =>
-            val errorMsg = "Detected pattern of possible 'correctness' issue " +
-              "due to global watermark. " +
-              "The query contains stateful operation which can emit rows older than " +
-              "the current watermark plus allowed late record delay, which are \"late rows\"" +
-              " in downstream stateful operations and these rows can be discarded. " +
-              "Please refer the programming guide doc for more details. If you understand " +
-              "the possible risk of correctness issue and still need to run the query, " +
-              "you can disable this check by setting the config " +
-              "`spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false."
-            throwError(errorMsg)(plan)
-          }
+    plan.foreach { subPlan =>
+      if (isStatefulOperation(subPlan)) {
+        subPlan.find { p =>
+          (p ne subPlan) && unsafeUpstreamOperator(p, outputMode).isDefined
+        }.flatMap(unsafeUpstreamOperator(_, outputMode)).foreach { upstream =>
+          val errorMsg = "Detected chained stateful operators that can return wrong results. " +
+            s"The query has a stateful operator after ${upstream.description}. " +
+            s"${upstream.cause} To fix the query, ${upstream.fix}. For the other fixes and " +
+            "their requirements, see the entry for SPARK-62617 in the Structured Streaming " +
+            "migration guide."
+          throwError(errorMsg)(plan)
         }
       }
-    } catch {
-      case e: AnalysisException if !failWhenDetected =>
-        logWarning(log"${MDC(ANALYSIS_ERROR, e.message)};\n${MDC(QUERY_PLAN, plan)}", e)
     }
   }
 
