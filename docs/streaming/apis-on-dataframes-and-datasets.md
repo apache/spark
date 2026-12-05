@@ -1891,9 +1891,12 @@ Some of them are as follows.
   - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
     after a stream-stream join when its event time can come from an input of the join that has a
     watermark but whose join state is never evicted by that event time: no watermark in the join
-    keys and no time range that bounds the input by the other input's watermark, or a watermark
-    in the join keys while that input's key is not its event time. The join can emit old rows of
-    that input, which the operator would drop as late. Spark follows the operator's event time
+    keys and no time range that bounds the input by the other input's watermark, a time range
+    that bounds the input only through another TIMESTAMP column, by which the join then evicts
+    it, or a watermark in the join keys while that input's key is not its event time. To run such
+    a query, bound the event time of that input by the other input's watermark, or join it on its
+    event time with a watermark in the join keys. The join can emit old rows of that input,
+    which the operator would drop as late. Spark follows the operator's event time
     down to the join through projections, generators, unions and the operators that pass their
     input's columns through, and through an operator that computes new columns, such as a typed
     map or mapInPandas, into all the columns of its inputs. The path ends at the event-time

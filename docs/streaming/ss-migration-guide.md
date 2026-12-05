@@ -164,19 +164,33 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     at its first micro-batch when it follows such a join and its event time can come from that
     input, as described above for an input whose state is never evicted. Bound the event time of
     that input by the other input's watermark too.
+  - Inputs bounded only through other values: a join no longer evicts an input with its own
+    watermark that the condition bounds only through a column or expression that eviction
+    cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP or arithmetic inside
+    a cast. Earlier versions applied that cutoff to the event time, which could evict rows that
+    still match. An inner or left semi join keeps such an input's state, and an outer join that
+    emits its unmatched rows fails at its first micro-batch with
+    `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. Bound the event time of that input, or a TIMESTAMP
+    column of it, by the other input's watermark.
   - NULL eviction columns: in such a join, and in a time-interval join such as
     `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
     is NULL can never match. An outer join now emits it when it arrives, and no join keeps it in
     state. With state format versions 1 to 3, such rows that a checkpoint of an earlier version
     holds are evicted, and emitted by an outer join, after the upgrade.
   - Restarted queries: a query restarted from a checkpoint of an earlier version uses the new
-    eviction with state format versions 1 to 3 when no stateful operator follows the join.
-    Otherwise it keeps evicting such an input by its event time, with the earlier handling of NULL
-    values; start it from a new checkpoint to use the new eviction.
+    eviction with state format versions 1 to 3 when no stateful operator follows the join; an
+    inner or left semi join then stops evicting an input bounded only through other values, and an
+    outer join keeps evicting such an input as before. Otherwise it keeps evicting such inputs by
+    their event time, with the earlier handling of NULL values; start it from a new checkpoint to
+    use the new eviction.
   - State format version 4 orders the state of each input by the column that evicts it, and
     records that order in the checkpoint. A restart that would order it differently, for example
     after a change of the join condition, fails with
     `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE`; start the query from a new checkpoint.
+    The exception is an input whose state is not indexed after the restart, because it no longer
+    has an event time or a watermark in the join keys: when the join emits no unmatched rows of
+    that input, the restart only logs a warning, and the rows stored before it are never
+    evicted.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

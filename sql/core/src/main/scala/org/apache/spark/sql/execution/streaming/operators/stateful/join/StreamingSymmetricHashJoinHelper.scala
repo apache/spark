@@ -25,8 +25,8 @@ import org.json4s.jackson.JsonMethods.{compact, render}
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
-import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, PredicateHelper, TimestampAddInterval}
+import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, NamedExpression, PredicateHelper, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -169,6 +169,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     }
   }
 
+  /**
+   * The state watermark of each input: a time at or below which no row of the input that the
+   * join can still emit has its event time, as [[StreamingJoinHelper.stateEviction]] evicts it.
+   * An input evicted by a watermarked join key has the key's watermark, and one evicted by its
+   * event time has that cutoff. An input that is not evicted, or is evicted by another column,
+   * can keep rows of any event time, so it has none.
+   */
   def getStateWatermark(
       leftAttributes: Seq[Attribute],
       rightAttributes: Seq[Attribute],
@@ -176,18 +183,16 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
-      allowMultipleEventTimeColumns: Boolean,
-      inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): (Option[Long], Option[Long]) = {
+      rules: JoinEvictionRules): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
     // clear to reason about the correctness if there are multiple event time columns. Disallow to
     // be conservative.
     WatermarkSupport.findEventTimeColumn(leftAttributes,
-      allowMultipleEventTimeColumns = allowMultipleEventTimeColumns)
+      allowMultipleEventTimeColumns = rules.legacyMode)
     WatermarkSupport.findEventTimeColumn(rightAttributes,
-      allowMultipleEventTimeColumns = allowMultipleEventTimeColumns)
+      allowMultipleEventTimeColumns = rules.legacyMode)
 
     val joinKeyOrdinalForWatermark: Option[Int] = findJoinKeyOrdinalForWatermark(
       leftKeys, rightKeys)
@@ -195,21 +200,16 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     def getOneSideStateWatermark(
         oneSideInputAttributes: Seq[Attribute],
         otherSideInputAttributes: Seq[Attribute]): Option[Long] = {
-      val isWatermarkDefinedOnInput = oneSideInputAttributes.exists(_.metadata.contains(delayKey))
-      val isWatermarkDefinedOnJoinKey = joinKeyOrdinalForWatermark.isDefined
-
-      if (isWatermarkDefinedOnJoinKey) { // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
-        eventTimeWatermarkForEviction
-      } else if (isWatermarkDefinedOnInput) { // case 2 in the StreamingSymmetricHashJoinExec docs
-        StreamingJoinHelper.getStateValueWatermark(
-          attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
-          attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
-          condition,
-          eventTimeWatermarkForEviction,
-          inexactTermsAsExact,
-          seesThroughUnixTimeFunctions)
-      } else {
-        None
+      StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
+          joinKeyOrdinalForWatermark, condition, rules) match {
+        // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
+        case JoinStateEviction.ByKey(_) => eventTimeWatermarkForEviction
+        // case 2 in the StreamingSymmetricHashJoinExec docs
+        case eviction @ JoinStateEviction.ByValue(column, _)
+            if column.metadata.contains(delayKey) =>
+          StreamingJoinHelper.stateValueCutoff(eviction, oneSideInputAttributes,
+            otherSideInputAttributes, condition, eventTimeWatermarkForEviction, rules)
+        case _ => None
       }
     }
 
@@ -228,9 +228,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
-      useFirstEventTimeColumn: Boolean,
-      inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): JoinStateWatermarkPredicates = {
+      rules: JoinEvictionRules): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -283,65 +281,31 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
           def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(
             eviction, oneSideInputAttributes, otherSideInputAttributes, condition, watermark, rules)
-          def wholeInput(watermark: Option[Long]): Option[Long] =
-            StreamingJoinHelper.getStateValueWatermark(
-              attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
-              attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
-              condition,
-              watermark,
-              rules.inexactTermsAsExact)
-          // TODO: [SPARK-62044] An input bounded only through a column cast to TIMESTAMP is still
-          //  evicted by its event time with the cast column's cutoff, which can be too early.
           cutoff(eventTimeWatermarkForEviction).flatMap { stateValueWatermark =>
             // A row can pass late-input filtering but already be eligible for eviction in this
             // batch: when the previous join-derived cutoff is ahead of the late-input watermark, a
             // new row can fall at or below that cutoff. So the V4 scan must start at or below the
             // late-input watermark. Late-input filtering bounds only the event time, so a cutoff
-            // on another column always scans from the beginning. The state can come from an
-            // earlier version or the legacy mode, which evicted only up to the cutoff solved over
-            // the whole input, so the scan starts there, or from the beginning when that cutoff is
-            // ahead of the late-input watermark.
+            // on another column always scans from the beginning. The caller gives a late-input
+            // watermark only after the first micro-batch of a run, whose scan starts at the
+            // beginning (SPARK-62038), and that watermark is the previous micro-batch's eviction
+            // watermark in this run. That micro-batch evicted the event time up to its cutoff at
+            // it, so the scan starts there, capped at the late-input watermark.
+            // TODO: An input evicted by a column other than its event time scans its index from
+            //  the beginning in every micro-batch. A start just below the lower of the previous
+            //  cutoff and the smallest value of that column appended since the previous eviction
+            //  needs bookkeeping of that value in each micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
               eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
-              wholeInput(Some(lateWatermark)).filter(_ <= lateWatermark)
+              cutoff(Some(lateWatermark)).map(math.min(_, lateWatermark))
             }
-          // watermarkExpression only provides the expression when eventTimeWatermarkForEviction
-          // is defined.
-          JoinStateKeyWatermarkPredicate(
-            e,
-            eventTimeWatermarkForEviction.get,
-            prevStateKeyWatermark)
-        }
-      } else if (isWatermarkDefinedOnInput) { // case 2 in the StreamingSymmetricHashJoinExec docs
-        val stateValueWatermark = StreamingJoinHelper.getStateValueWatermark(
-          attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
-          attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
-          condition,
-          eventTimeWatermarkForEviction,
-          inexactTermsAsExact,
-          seesThroughUnixTimeFunctions)
-        // A row can pass late-input filtering but already be eligible for eviction in this batch.
-        // When the previous join-derived state cutoff is ahead of the late-input watermark, a new
-        // row can fall at or below that cutoff. V4 must scan from the beginning to find such rows.
-        val prevStateValueWatermark = eventTimeWatermarkForLateEvents.flatMap { lateWatermark =>
-          StreamingJoinHelper.getStateValueWatermark(
-            attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
-            attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
-            condition,
-            eventTimeWatermarkForLateEvents,
-            inexactTermsAsExact,
-            seesThroughUnixTimeFunctions).filter(_ <= lateWatermark)
-        }
-        val inputAttributeWithWatermark = oneSideInputAttributes.find(_.metadata.contains(delayKey))
-        val expr = watermarkExpression(inputAttributeWithWatermark, stateValueWatermark)
-        expr.map { e =>
-          // watermarkExpression only provides the expression when eventTimeWatermarkForEviction
-          // is defined
-          JoinStateValueWatermarkPredicate(e, stateValueWatermark.get, prevStateValueWatermark)
-        }
-      } else {
-        None
+            watermarkExpression(Some(column), Some(stateValueWatermark)).map { e =>
+              JoinStateValueWatermarkPredicate(
+                e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
+            }
+          }
+        case JoinStateEviction.NotEvicted => None
       }
     }
 
@@ -445,8 +409,17 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    * What state format version 4 orders the state of an input by. It follows from how the input is
    * evicted, see [[JoinStateOrder.apply]], so it depends on the plan only. The operator metadata
    * records it for each input, and a restart whose query orders the state otherwise fails, see
-   * [[StreamingSymmetricHashJoinExec.validateNewMetadata]]. Two orders are equal when they order
-   * the state the same way: `name` only appears in error messages.
+   * [[StreamingSymmetricHashJoinExec.validateNewMetadata]]. The one exception is a change to random
+   * buckets, which index nothing, on an input whose unmatched rows the join does not emit: the
+   * restarted query still reads every stored row of a key, so it only logs a warning, since those
+   * rows only stay in state. The order does not depend on the session time zone: the zone changes
+   * the value of a cutoff, never whether a column has one. Two orders are equal when they order the
+   * state the same way: `name` only appears in error messages.
+   *
+   * A checkpoint's state is stored in this order, so any change to how the order or the eviction
+   * column is picked must ship with a legacy conf that the offset log records, so that restored
+   * checkpoints keep their order. The test "state order of state format version 4 for each query
+   * shape" in `StreamingSymmetricHashJoinHelperSuite` pins the order of each shape.
    */
   sealed trait JoinStateOrder {
     /** The ordinal of the input column whose value orders the state, if a column does. */
