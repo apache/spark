@@ -601,10 +601,16 @@ once per request, on a copy of the reader per input partition, and
 tuples, one per distinct parameter row and one value per selected predicate. A ``TIMESTAMP``
 value arrives as a ``datetime`` in UTC, with ``tzinfo`` set, as in the filters that
 ``pushFilters`` receives. Only the fields of ``<=>`` predicates can be ``None``, and a ``None``
-there matches a stored NULL. The example sends one SQL statement per
-request, not one per key: the parameter rows become a ``VALUES`` table with their ordinals,
-joined to the stored table. It yields one ``(ordinal, row)`` pair per result row, where the
-ordinal is the position of the matched parameter row in ``parameters``:
+there matches a stored NULL. The example sends one SQL statement per request, not one per key:
+the parameter rows become a ``VALUES`` table with their ordinals, joined to the stored table:
+
+.. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
+    :language: python
+    :pyobject: OffersLookupReader._query
+    :dedent: 4
+
+``lookup`` yields one ``(ordinal, row)`` pair per result row, where the ordinal is the position
+of the matched parameter row in ``parameters``:
 
 .. literalinclude:: ../../../../../examples/src/main/python/sql/streaming/structured_python_lookup_join.py
     :language: python
