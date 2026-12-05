@@ -163,9 +163,10 @@ object UnsupportedOperationChecker extends Logging {
    * can come from an input of the join that has a watermark but no state cutoff. It runs in every
    * output mode: aggregations drop late rows in update mode too, and a stream-stream join fails
    * analysis in complete mode. It takes the optimized plan, whose join conditions eviction uses,
-   * and in which the optimizer has replaced every CTE reference, MATERIALIZED ones included. With
-   * `STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN`, which a checkpoint written before it
-   * existed restores, it only logs a warning.
+   * and in which the optimizer has replaced every CTE reference, MATERIALIZED ones included. It
+   * only logs a warning with `STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN`, which a
+   * checkpoint written before it existed restores, or, as for the check of chained stateful
+   * operators, with `STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED` false.
    */
   def checkStreamStreamJoinOutputWatermark(plan: LogicalPlan): Unit = {
     // A stream-stream join without an equality predicate fails in planning with its own error.
@@ -177,7 +178,7 @@ object UnsupportedOperationChecker extends Logging {
     if (hasJoinWithoutEquality) {
       return
     }
-    val failWhenDetected =
+    val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled &&
       !SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN)
     try {
       plan.foreach { subPlan =>

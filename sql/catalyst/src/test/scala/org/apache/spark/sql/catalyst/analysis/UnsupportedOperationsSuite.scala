@@ -19,6 +19,8 @@ package org.apache.spark.sql.catalyst.analysis
 
 import java.util.Locale
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
@@ -1206,20 +1208,32 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       Seq(rightTime), joinOf(Seq(leftTime), Seq(rightTime), leftTime > rightTime)))
   }
 
-  // Unlike the check of chained stateful operators, this check does not read
-  // `checkCorrectness.enabled`; only the conf that a checkpoint from an earlier version restores
-  // makes it log a warning instead.
-  test("join output watermark: the correctness check conf does not turn the check off") {
-    val plan = Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin)
-    withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
-      val e = intercept[AnalysisException](
-        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan))
-      assert(e.getMessage.contains(
-        "the state of the left input of a stream-stream join has no cutoff"))
-      assert(!e.getMessage.contains("checkCorrectness"))
-    }
-    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key -> "true") {
-      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(plan)
+  // By default the check fails the query, and its message names no conf to turn it off.
+  test("join output watermark: a key-only join before an aggregation fails by default") {
+    val e = intercept[AnalysisException](UnsupportedOperationChecker
+      .checkStreamStreamJoinOutputWatermark(Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin)))
+    assert(e.getMessage.contains(
+      "the state of the left input of a stream-stream join has no cutoff"))
+    assert(!e.getMessage.contains("checkCorrectness"))
+    assert(!e.getMessage.contains("allowLateRowDropAfterJoin"))
+  }
+
+  // As the check of chained stateful operators does, the check only logs its rejection as a
+  // warning with `checkCorrectness.enabled` false, and so it does with the conf that a
+  // checkpoint written before this check existed restores.
+  Seq(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false",
+    SQLConf.STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key -> "true"
+  ).foreach { case (key, value) =>
+    test(s"join output watermark: only a warning with $key set to $value") {
+      val logAppender = new LogAppender("join output watermark")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        withSQLConf(key -> value) {
+          UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+            Aggregate(Seq(leftTime), Seq(leftTime), keyOnlyJoin))
+        }
+      }
+      assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+        "the state of the left input of a stream-stream join has no cutoff")))
     }
   }
 
