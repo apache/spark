@@ -7563,15 +7563,24 @@ object SQLConf {
         "does not use after an UNNEST are not carried through it. Unlike for explode, a field " +
         "read from the struct elements that UNNEST returns is never pushed into its input, so " +
         "those elements keep all of their fields. A struct is still carried whole when the " +
-        "UNNEST and the rest of the query together read all of its fields, or when the query " +
-        "reads a field of it through an accessor that can fail or is nondeterministic. When " +
-        "UNNEST runs without whole-stage codegen, pruning through it writes the extracted " +
-        "fields into a new row for every input row, including rows whose array is empty or " +
-        "NULL, and the interpreted Generate can copy the columns kept after the UNNEST into " +
-        "another. On sources that do not prune nested fields, such as cached relations, a " +
-        "query can therefore run slower than with this setting off, for example when the " +
-        "fields read after the UNNEST make up most of the struct or when only the UNNEST reads " +
-        "the struct. A streaming query keeps the value recorded in its checkpoint, and a query " +
+        "UNNEST and the rest of the query together read all of its fields, or when the UNNEST or " +
+        "the query after it reads a field of it through an array index or map lookup whose " +
+        "index or key uses no other column, such as doc.a[1].x or doc.m['k'].x. Other reads do " +
+        "not keep it whole, such as struct field reads, also over arrays of structs, map_keys, " +
+        "map_values, element_at, or an index that uses another column as in doc.a[id].x: only " +
+        "their field reads, such as doc.a, are extracted below the UNNEST, together with a " +
+        "map_keys or map_values that a field read is applied to, as in map_values(doc.m).x, " +
+        "while the index or element_at runs where it did. No struct is pruned through an UNNEST " +
+        "when the plan below it contains any array index or map lookup, so such reads run on " +
+        "the same rows as with this setting off. Pruning through UNNEST writes the extracted " +
+        "fields into a new row for every input row, including rows whose array is empty or NULL, " +
+        "and when UNNEST runs without whole-stage codegen, the interpreted Generate can also " +
+        "copy the columns kept after the UNNEST into another. A " +
+        "query can therefore run slower than with this setting off: on sources that do not prune " +
+        "nested fields, such as cached relations, for example when the fields read after the " +
+        "UNNEST make up most of the struct or when only the UNNEST reads the struct, and on " +
+        "sources that do, such as Parquet, when the pruned fields are small and arrays are " +
+        "short. A streaming query keeps the value recorded in its checkpoint, and a query " +
         "restarted from a checkpoint without it uses false.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)

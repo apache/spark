@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.analysis.{SimpleAnalyzer, UnresolvedExtract
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.Cross
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
@@ -523,110 +523,118 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
   }
 
   test("SPARK-62411: Nested field pruning for Project and Generate with UNNEST") {
-    val query = contact
-      .generate(Unnest(Seq($"friends".getField("first")), withOrdinality = false),
-        outputNames = Seq("unnest"))
-      .select($"unnest", $"friends".getField("middle"))
-      .analyze
-    val optimized = Optimize.execute(query)
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      val query = contact
+        .generate(Unnest(Seq($"friends".getField("first")), withOrdinality = false),
+          outputNames = Seq("unnest"))
+        .select($"unnest", $"friends".getField("middle"))
+        .analyze
+      val optimized = Optimize.execute(query)
 
-    val aliases = collectGeneratedAliases(optimized)
+      val aliases = collectGeneratedAliases(optimized)
 
-    val expected = contact
-      .select(
-        $"friends".getField("middle").as(aliases(0)),
-        $"friends".getField("first").as(aliases(1)))
-      .generate(Unnest(Seq($"${aliases(1)}"), withOrdinality = false),
-        unrequiredChildIndex = Seq(1),
-        outputNames = Seq("unnest"))
-      .select($"unnest", $"${aliases(0)}".as("friends.middle"))
-      .analyze
-    comparePlans(optimized, expected)
+      val expected = contact
+        .select(
+          $"friends".getField("middle").as(aliases(0)),
+          $"friends".getField("first").as(aliases(1)))
+        .generate(Unnest(Seq($"${aliases(1)}"), withOrdinality = false),
+          unrequiredChildIndex = Seq(1),
+          outputNames = Seq("unnest"))
+        .select($"unnest", $"${aliases(0)}".as("friends.middle"))
+        .analyze
+      comparePlans(optimized, expected)
+    }
   }
 
   test("SPARK-62411: Nested field pruning of a struct read by UNNEST and above it") {
-    val document = LocalRelation(
-      $"id".int,
-      $"doc".struct(StructType.fromDDL("ts string, extra string, items array<int>")))
-    val query = document
-      .generate(Unnest(Seq($"doc".getField("items")), withOrdinality = false),
-        outputNames = Seq("item"))
-      .select($"id", $"doc".getField("ts"), $"item")
-      .analyze
-    val optimized = Optimize.execute(query)
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      val document = LocalRelation(
+        $"id".int,
+        $"doc".struct(StructType.fromDDL("ts string, extra string, items array<int>")))
+      val query = document
+        .generate(Unnest(Seq($"doc".getField("items")), withOrdinality = false),
+          outputNames = Seq("item"))
+        .select($"id", $"doc".getField("ts"), $"item")
+        .analyze
+      val optimized = Optimize.execute(query)
 
-    val aliases = collectGeneratedAliases(optimized)
+      val aliases = collectGeneratedAliases(optimized)
 
-    val expected = document
-      .select(
-        $"id",
-        $"doc".getField("ts").as(aliases(0)),
-        $"doc".getField("items").as(aliases(1)))
-      .generate(Unnest(Seq($"${aliases(1)}"), withOrdinality = false),
-        unrequiredChildIndex = Seq(2),
-        outputNames = Seq("item"))
-      .select($"id", $"${aliases(0)}".as("doc.ts"), $"item")
-      .analyze
-    comparePlans(optimized, expected)
+      val expected = document
+        .select(
+          $"id",
+          $"doc".getField("ts").as(aliases(0)),
+          $"doc".getField("items").as(aliases(1)))
+        .generate(Unnest(Seq($"${aliases(1)}"), withOrdinality = false),
+          unrequiredChildIndex = Seq(2),
+          outputNames = Seq("item"))
+        .select($"id", $"${aliases(0)}".as("doc.ts"), $"item")
+        .analyze
+      comparePlans(optimized, expected)
+    }
   }
 
   test("SPARK-62411: aliasing a struct keeps the unrequired child output of Generate") {
-    val relation = LocalRelation(
-      $"doc".struct(StructType.fromDDL("a int, b int, c int, items array<int>")),
-      $"arr".array(IntegerType))
-    // `arr` is only read by the generator. Aliasing `doc` moves it from index 1 to 3.
-    val query = relation
-      .generate(Unnest(Seq($"doc".getField("items"), $"arr"), withOrdinality = false),
-        unrequiredChildIndex = Seq(1),
-        outputNames = Seq("x", "y"))
-      .select($"doc".getField("a"), $"doc".getField("b"), $"x", $"y")
-      .analyze
-    // A single rewrite, since a later `ColumnPruning` run recomputes the index anyway.
-    val rewritten = GeneratorNestedColumnAliasing.unapply(query).get
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      val relation = LocalRelation(
+        $"doc".struct(StructType.fromDDL("a int, b int, c int, items array<int>")),
+        $"arr".array(IntegerType))
+      // `arr` is only read by the generator. Aliasing `doc` moves it from index 1 to 3.
+      val query = relation
+        .generate(Unnest(Seq($"doc".getField("items"), $"arr"), withOrdinality = false),
+          unrequiredChildIndex = Seq(1),
+          outputNames = Seq("x", "y"))
+        .select($"doc".getField("a"), $"doc".getField("b"), $"x", $"y")
+        .analyze
+      // A single rewrite, since a later `ColumnPruning` run recomputes the index anyway.
+      val rewritten = GeneratorNestedColumnAliasing.unapply(query).get
 
-    val aliases = collectGeneratedAliases(rewritten)
+      val aliases = collectGeneratedAliases(rewritten)
 
-    val expected = relation
-      .select(
-        $"doc".getField("a").as(aliases(0)),
-        $"doc".getField("b").as(aliases(1)),
-        $"doc".getField("items").as(aliases(2)),
-        $"arr")
-      .generate(Unnest(Seq($"${aliases(2)}", $"arr"), withOrdinality = false),
-        unrequiredChildIndex = Seq(3),
-        outputNames = Seq("x", "y"))
-      .select($"${aliases(0)}".as("doc.a"), $"${aliases(1)}".as("doc.b"), $"x", $"y")
-      .analyze
-    comparePlans(rewritten, expected)
+      val expected = relation
+        .select(
+          $"doc".getField("a").as(aliases(0)),
+          $"doc".getField("b").as(aliases(1)),
+          $"doc".getField("items").as(aliases(2)),
+          $"arr")
+        .generate(Unnest(Seq($"${aliases(2)}", $"arr"), withOrdinality = false),
+          unrequiredChildIndex = Seq(3),
+          outputNames = Seq("x", "y"))
+        .select($"${aliases(0)}".as("doc.a"), $"${aliases(1)}".as("doc.b"), $"x", $"y")
+        .analyze
+      comparePlans(rewritten, expected)
+    }
   }
 
   test("SPARK-62411: aliasing an unrequired struct keeps all of its aliases unrequired") {
-    val relation = LocalRelation(
-      $"doc".struct(StructType.fromDDL("a int, items array<int>, arr array<int>")),
-      $"id".int)
-    // `doc` is only read by the generator, so both of its aliases are unrequired.
-    val query = relation
-      .generate(
-        Unnest(Seq($"doc".getField("items"), $"doc".getField("arr")), withOrdinality = false),
-        unrequiredChildIndex = Seq(0),
-        outputNames = Seq("x", "y"))
-      .select($"id", $"x", $"y")
-      .analyze
-    val rewritten = GeneratorNestedColumnAliasing.unapply(query).get
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      val relation = LocalRelation(
+        $"doc".struct(StructType.fromDDL("a int, items array<int>, arr array<int>")),
+        $"id".int)
+      // `doc` is only read by the generator, so both of its aliases are unrequired.
+      val query = relation
+        .generate(
+          Unnest(Seq($"doc".getField("items"), $"doc".getField("arr")), withOrdinality = false),
+          unrequiredChildIndex = Seq(0),
+          outputNames = Seq("x", "y"))
+        .select($"id", $"x", $"y")
+        .analyze
+      val rewritten = GeneratorNestedColumnAliasing.unapply(query).get
 
-    val aliases = collectGeneratedAliases(rewritten)
+      val aliases = collectGeneratedAliases(rewritten)
 
-    val expected = relation
-      .select(
-        $"doc".getField("items").as(aliases(0)),
-        $"doc".getField("arr").as(aliases(1)),
-        $"id")
-      .generate(Unnest(Seq($"${aliases(0)}", $"${aliases(1)}"), withOrdinality = false),
-        unrequiredChildIndex = Seq(0, 1),
-        outputNames = Seq("x", "y"))
-      .select($"id", $"x", $"y")
-      .analyze
-    comparePlans(rewritten, expected)
+      val expected = relation
+        .select(
+          $"doc".getField("items").as(aliases(0)),
+          $"doc".getField("arr").as(aliases(1)),
+          $"id")
+        .generate(Unnest(Seq($"${aliases(0)}", $"${aliases(1)}"), withOrdinality = false),
+          unrequiredChildIndex = Seq(0, 1),
+          outputNames = Seq("x", "y"))
+        .select($"id", $"x", $"y")
+        .analyze
+      comparePlans(rewritten, expected)
+    }
   }
 
   test("SPARK-62411: UNNEST keeps a struct whose extraction can fail or is nondeterministic") {
@@ -647,6 +655,158 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
           Optimize.execute(query)
         }
         comparePlans(Optimize.execute(query), unpruned)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST keeps a struct whose extraction in its argument can fail") {
+    val document = LocalRelation($"id".int, $"doc".struct(
+      StructType.fromDDL("a array<struct<items: array<int>, z: int>>, b string")))
+    // Aliased below the Generate, the extraction could be pushed below a join.
+    def generate(unrequiredChildIndex: Seq[Int]): LogicalPlan = document.generate(
+      Unnest(Seq($"doc".getField("a").getItem(1).getField("items")), withOrdinality = false),
+      unrequiredChildIndex = unrequiredChildIndex,
+      outputNames = Seq("item"))
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      assert(GeneratorNestedColumnAliasing.unapply(generate(Seq(1)).analyze).isEmpty)
+      val query = generate(Nil).select($"id", $"doc".getField("b"), $"item").analyze
+      assert(GeneratorNestedColumnAliasing.unapply(query).isEmpty)
+    }
+  }
+
+  test("SPARK-62411: UNNEST keeps only the struct whose extraction can fail") {
+    val relation = LocalRelation(
+      $"doc".struct(StructType.fromDDL("a array<struct<x: string, y: string>>, b string")),
+      $"other".struct(StructType.fromDDL("ts string, extra string, items array<int>")))
+    val x = $"doc".getField("a").getItem(1).getField("x")
+    val ts = $"other".getField("ts")
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      // Once in separate expressions and once in one.
+      Seq(Seq(x.as("x"), ts.as("ts")), Seq(Concat(Seq(x, ts)).as("xts"))).foreach { reads =>
+        val query = relation
+          .generate(Unnest(Seq($"other".getField("items")), withOrdinality = false),
+            outputNames = Seq("item"))
+          .select(reads :+ $"item": _*)
+          .analyze
+        val generate = Optimize.execute(query).collectFirst { case g: Generate => g }.get
+        // `doc` is kept whole, while only `other.ts` is carried through the Generate.
+        assert(generate.requiredChildOutput.map(_.name).toSet == Set("doc", "_extract_ts"),
+          generate)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST is not pruned when the plan below reads beyond fields") {
+    val a = LocalRelation($"k".int,
+      $"arr".array(StructType.fromDDL("items array<int>, x int, y int")))
+    val b = LocalRelation($"bk".int, $"bx".int)
+    // The top generator reads the explode output `s`, whose array the join condition indexes.
+    def query(condition: Expression, top: Expression => Generator): LogicalPlan = a
+      .join(b, Inner, Some($"k" === $"bk" && condition))
+      .generate(Explode($"arr"), outputNames = Seq("s"))
+      .generate(top($"s".getField("items")), outputNames = Seq("item"))
+      .select($"k", $"item")
+      .analyze
+    val unnest = (items: Expression) => Unnest(Seq(items), withOrdinality = false)
+    val indexed = $"arr".getItem(1).getField("x") > $"bx"
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      assert(GeneratorNestedColumnAliasing.unapply(query($"bx" > 0, unnest)).nonEmpty)
+      // A field read over an array of structs, like a struct field read, does not block it.
+      val arrayField = Size($"arr".getField("x")) > $"bx"
+      assert(GeneratorNestedColumnAliasing.unapply(query(arrayField, unnest)).nonEmpty)
+      assert(GeneratorNestedColumnAliasing.unapply(query(indexed, unnest)).isEmpty)
+      // Only UNNEST is checked for such a read below it.
+      assert(GeneratorNestedColumnAliasing.unapply(query(indexed, Explode(_))).nonEmpty)
+    }
+  }
+
+  test("SPARK-62411: other generators still alias a struct read through an array index") {
+    val relation = LocalRelation($"doc".struct(StructType.fromDDL("a array<struct<x: int, " +
+      "y: int>>, ts string, extra string, items array<struct<p: int, q: int>>")))
+    val x = $"doc".getField("a").getItem(1).getField("x")
+    withSQLConf(
+        SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true",
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      Seq(
+        relation.generate(Explode($"doc".getField("items")), outputNames = Seq("item"))
+          .select(x, $"doc".getField("ts"), $"item"),
+        // It reads every inline output, as otherwise ColumnPruning's case for unread Generate
+        // outputs matches first on every pass and nested aliasing never runs.
+        relation.generate(Inline($"doc".getField("items")), outputNames = Seq("p", "q"))
+          .select(x, $"doc".getField("ts"), $"p", $"q")
+      ).foreach { query =>
+        val optimized = Optimize.execute(query.analyze)
+        val generate = optimized.collectFirst { case g: Generate => g }.get
+        // Unlike for UNNEST, `doc.a[1].x` is aliased below the Generate and `doc` is pruned.
+        assert(collectGeneratedAliases(generate.child).contains("_extract_x"), optimized)
+        assert(!generate.child.output.exists(_.name == "doc"), optimized)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST is not pruned when the plan below defines a column by an index") {
+    val relation = LocalRelation($"k".int, $"doc".struct(
+      StructType.fromDDL("a array<struct<items: array<int>, z: int>>, more array<int>")))
+    // Later rules can merge the definition of `f` into the alias Project of a field of `f`.
+    def plans(f: Expression): Seq[LogicalPlan] = {
+      val below = relation.select($"k", $"doc".getField("more").as("m"), f.as("f"))
+      Seq(
+        below.generate(Unnest(Seq($"f".getField("items")), withOrdinality = false),
+          unrequiredChildIndex = Seq(1, 2), outputNames = Seq("item")).analyze,
+        below.generate(Unnest(Seq($"m"), withOrdinality = false), outputNames = Seq("item"))
+          .select($"k", $"f".getField("z"), $"item").analyze)
+    }
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      plans($"doc".getField("a").getItem(1)).foreach { plan =>
+        assert(GeneratorNestedColumnAliasing.unapply(plan).isEmpty, plan)
+      }
+      // element_at is not an extractor, so later rules do not push it with the field reads.
+      plans(ElementAt($"doc".getField("a"), Literal(2))).foreach { plan =>
+        assert(GeneratorNestedColumnAliasing.unapply(plan).nonEmpty, plan)
+      }
+    }
+  }
+
+  test("SPARK-62411: UNNEST is not pruned when a subquery below it reads beyond fields") {
+    val inner = LocalRelation($"doc".struct(
+      StructType.fromDDL("a array<struct<items: array<int>, z: int>>")))
+    // Later rules can inline the subquery and merge `f` into the alias Project of `f.items`.
+    def query(f: Expression): LogicalPlan = LocalRelation($"k".int)
+      .select($"k", ScalarSubquery(inner.select(f.as("f")).analyze).as("f"))
+      .generate(Unnest(Seq($"f".getField("items")), withOrdinality = false),
+        outputNames = Seq("item"))
+      .select($"k", $"item")
+      .analyze
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      val indexed = query($"doc".getField("a").getItem(1))
+      assert(GeneratorNestedColumnAliasing.unapply(indexed).isEmpty, indexed)
+      val elementAt = query(ElementAt($"doc".getField("a"), Literal(2)))
+      assert(GeneratorNestedColumnAliasing.unapply(elementAt).nonEmpty, elementAt)
+    }
+  }
+
+  test("SPARK-62411: UNNEST prunes a struct read through element_at or an index of a column") {
+    val relation = LocalRelation($"id".int, $"doc".struct(StructType.fromDDL(
+      "a array<struct<x: int, items: array<int>>>, b string, items array<int>")))
+    val a = $"doc".getField("a")
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      Seq(a.getItem($"id"), ElementAt(a, Literal(2))).foreach { element =>
+        Seq(
+          // Read after the UNNEST.
+          relation.generate(Unnest(Seq($"doc".getField("items")), withOrdinality = false),
+              outputNames = Seq("item"))
+            .select(element.getField("x"), $"item"),
+          // Read in the UNNEST argument.
+          relation.generate(Unnest(Seq(element.getField("items")), withOrdinality = false),
+              outputNames = Seq("item"))
+            .select($"doc".getField("b"), $"item")
+        ).foreach { query =>
+          val optimized = Optimize.execute(query.analyze)
+          val generate = optimized.collectFirst { case g: Generate => g }.get
+          // Only `doc.a` is extracted; the index or element_at runs where it did.
+          assert(collectGeneratedAliases(generate.child).contains("_extract_a"), optimized)
+          assert(!generate.child.output.exists(_.name == "doc"), optimized)
+        }
       }
     }
   }
