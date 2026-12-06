@@ -1888,6 +1888,27 @@ Some of them are as follows.
 
 - Chaining multiple stateful operations on streaming Datasets is not supported with Update and Complete mode.
   - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
+  - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
+    after a stream-stream join when its event time can come from an input of the join that has a
+    watermark but whose join state is never evicted by that event time: no watermark in the join
+    keys and no time range that bounds the input by the other input's watermark, a time range that
+    bounds the input only through another TIMESTAMP column or through one of its columns cast to
+    TIMESTAMP, as `rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)` bounds the left
+    input, by which the join then evicts it, or a watermark in the join keys while that input's key
+    is not its event time. A cast from STRING, FLOAT, DOUBLE or VARIANT outside TRY mode does not
+    bound the input, since eviction cannot evaluate it on every row. To run such a query, bound the
+    event time of that input by the other input's watermark, or join it on its event time with a
+    watermark in the join keys. The join can emit old rows of that input, which the operator would
+    drop as late. Spark follows the operator's event time
+    down to the join through projections, generators, unions and the operators that pass their
+    input's columns through, and through an operator that computes new columns, such as a typed
+    map or mapInPandas, into all the columns of its inputs. The path ends at the event-time
+    column that transformWithState names, as Spark fails the query when transformWithState emits
+    a row at or below the watermark. Where Spark cannot follow the event time, that is through a
+    stateful operator that does not drop late rows by it, such as flatMapGroupsWithState without
+    an event-time timeout, every input whose rows the join emits counts, so the right input of a
+    left semi join never does. An input that has its event time only inside a struct,
+    array or map column counts as never evicted.
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 

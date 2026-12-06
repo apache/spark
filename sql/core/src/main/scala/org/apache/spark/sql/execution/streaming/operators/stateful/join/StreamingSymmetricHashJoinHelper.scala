@@ -19,14 +19,18 @@ package org.apache.spark.sql.execution.streaming.operators.stateful.join
 
 import scala.reflect.ClassTag
 
+import org.json4s.{DefaultFormats, Formats, JField, JInt, JObject, JString, JValue}
+import org.json4s.jackson.JsonMethods.{compact, render}
+
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
-import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
+import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, NamedExpression, PredicateHelper, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
@@ -77,12 +81,15 @@ object StreamingSymmetricHashJoinHelper extends Logging {
   }
   /**
    * Predicate for watermark on state values. See [[JoinStateKeyWatermarkPredicate]] for
-   * the semantics of `stateWatermark` and `prevStateWatermark`.
+   * the semantics of `stateWatermark` and `prevStateWatermark`. `conditionBoundsColumn` is true
+   * only when the join condition bounds the column that `expr` tests, so that a row with a NULL in
+   * it can never match; see [[StreamingJoinHelper.stateEviction]] for when it is false.
    */
   case class JoinStateValueWatermarkPredicate(
       expr: Expression,
       stateWatermark: Long,
-      prevStateWatermark: Option[Long] = None)
+      prevStateWatermark: Option[Long] = None,
+      conditionBoundsColumn: Boolean = false)
     extends JoinStateWatermarkPredicate {
     def desc: String = "value predicate"
   }
@@ -162,6 +169,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     }
   }
 
+  /**
+   * The state watermark of each input: a time at or below which no row of the input that the
+   * join can still emit has its event time, as [[StreamingJoinHelper.stateEviction]] evicts it.
+   * An input evicted by a watermarked join key has the key's watermark, and one evicted by its
+   * event time has that cutoff. An input that is not evicted, or is evicted by another column,
+   * can keep rows of any event time, so it has none.
+   */
   def getStateWatermark(
       leftAttributes: Seq[Attribute],
       rightAttributes: Seq[Attribute],
@@ -169,18 +183,16 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
-      allowMultipleEventTimeColumns: Boolean,
-      inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): (Option[Long], Option[Long]) = {
+      rules: JoinEvictionRules): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
     // clear to reason about the correctness if there are multiple event time columns. Disallow to
     // be conservative.
     WatermarkSupport.findEventTimeColumn(leftAttributes,
-      allowMultipleEventTimeColumns = allowMultipleEventTimeColumns)
+      allowMultipleEventTimeColumns = rules.legacyMode)
     WatermarkSupport.findEventTimeColumn(rightAttributes,
-      allowMultipleEventTimeColumns = allowMultipleEventTimeColumns)
+      allowMultipleEventTimeColumns = rules.legacyMode)
 
     val joinKeyOrdinalForWatermark: Option[Int] = findJoinKeyOrdinalForWatermark(
       leftKeys, rightKeys)
@@ -188,21 +200,16 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     def getOneSideStateWatermark(
         oneSideInputAttributes: Seq[Attribute],
         otherSideInputAttributes: Seq[Attribute]): Option[Long] = {
-      val isWatermarkDefinedOnInput = oneSideInputAttributes.exists(_.metadata.contains(delayKey))
-      val isWatermarkDefinedOnJoinKey = joinKeyOrdinalForWatermark.isDefined
-
-      if (isWatermarkDefinedOnJoinKey) { // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
-        eventTimeWatermarkForEviction
-      } else if (isWatermarkDefinedOnInput) { // case 2 in the StreamingSymmetricHashJoinExec docs
-        StreamingJoinHelper.getStateValueWatermark(
-          attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
-          attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
-          condition,
-          eventTimeWatermarkForEviction,
-          inexactTermsAsExact,
-          seesThroughUnixTimeFunctions)
-      } else {
-        None
+      StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
+          joinKeyOrdinalForWatermark, condition, rules) match {
+        // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
+        case JoinStateEviction.ByKey(_) => eventTimeWatermarkForEviction
+        // case 2 in the StreamingSymmetricHashJoinExec docs
+        case eviction @ JoinStateEviction.ByValue(column, _, _)
+            if column.metadata.contains(delayKey) =>
+          StreamingJoinHelper.stateValueCutoff(eviction, oneSideInputAttributes,
+            otherSideInputAttributes, condition, eventTimeWatermarkForEviction, rules)
+        case _ => None
       }
     }
 
@@ -221,18 +228,16 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
-      useFirstEventTimeColumn: Boolean,
-      inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): JoinStateWatermarkPredicates = {
+      rules: JoinEvictionRules): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
     // clear to reason about the correctness if there are multiple event time columns. Disallow to
     // be conservative.
     WatermarkSupport.findEventTimeColumn(leftAttributes,
-      allowMultipleEventTimeColumns = useFirstEventTimeColumn)
+      allowMultipleEventTimeColumns = rules.legacyMode)
     WatermarkSupport.findEventTimeColumn(rightAttributes,
-      allowMultipleEventTimeColumns = useFirstEventTimeColumn)
+      allowMultipleEventTimeColumns = rules.legacyMode)
 
     val joinKeyOrdinalForWatermark: Option[Int] = findJoinKeyOrdinalForWatermark(
       leftKeys, rightKeys)
@@ -241,65 +246,71 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         oneSideInputAttributes: Seq[Attribute],
         oneSideJoinKeys: Seq[Expression],
         otherSideInputAttributes: Seq[Attribute]): Option[JoinStateWatermarkPredicate] = {
-      val isWatermarkDefinedOnInput = oneSideInputAttributes.exists(_.metadata.contains(delayKey))
-      val isWatermarkDefinedOnJoinKey = joinKeyOrdinalForWatermark.isDefined
-
-      if (isWatermarkDefinedOnJoinKey) { // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
-        val keyExprWithWatermark = BoundReference(
-          joinKeyOrdinalForWatermark.get,
-          oneSideJoinKeys(joinKeyOrdinalForWatermark.get).dataType,
-          oneSideJoinKeys(joinKeyOrdinalForWatermark.get).nullable)
-        val expr = watermarkExpression(Some(keyExprWithWatermark), eventTimeWatermarkForEviction)
-        expr.map { e =>
-          // V4 can skip keys at or below the previous watermark only if late-input filtering
-          // rejects new rows in that range on this same key. A watermark on the other input's
-          // equality key can drive eviction even when this input has no watermark, or has one
-          // on a different column. New rows can then pass late-input filtering with keys
-          // already eligible for eviction. V4 must scan from the beginning to find them;
-          // otherwise, outer joins can fail to emit null rows for these unmatched inputs.
-          val prevStateKeyWatermark =
-            if (oneSideInputAttributes.find(_.metadata.contains(delayKey))
-              .exists(oneSideJoinKeys(joinKeyOrdinalForWatermark.get).semanticEquals)) {
-              eventTimeWatermarkForLateEvents
-            } else {
-              None
+      StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
+          joinKeyOrdinalForWatermark, condition, rules) match {
+        // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
+        case JoinStateEviction.ByKey(keyOrdinal) =>
+          val keyExprWithWatermark = BoundReference(
+            keyOrdinal,
+            oneSideJoinKeys(keyOrdinal).dataType,
+            oneSideJoinKeys(keyOrdinal).nullable)
+          val expr = watermarkExpression(Some(keyExprWithWatermark), eventTimeWatermarkForEviction)
+          expr.map { e =>
+            // V4 can skip keys at or below the previous watermark only if late-input filtering
+            // rejects new rows in that range on this same key. A watermark on the other input's
+            // equality key can drive eviction even when this input has no watermark, or has one
+            // on a different column. New rows can then pass late-input filtering with keys
+            // already eligible for eviction. V4 must scan from the beginning to find them;
+            // otherwise, outer joins can fail to emit null rows for these unmatched inputs.
+            val prevStateKeyWatermark =
+              if (oneSideInputAttributes.find(_.metadata.contains(delayKey))
+                .exists(oneSideJoinKeys(keyOrdinal).semanticEquals)) {
+                eventTimeWatermarkForLateEvents
+              } else {
+                None
+              }
+            // watermarkExpression only provides the expression when eventTimeWatermarkForEviction
+            // is defined.
+            JoinStateKeyWatermarkPredicate(
+              e,
+              eventTimeWatermarkForEviction.get,
+              prevStateKeyWatermark)
+          }
+        // case 2 in the StreamingSymmetricHashJoinExec docs
+        // A cast of arithmetic over a column, such as CAST(expirySec + 3600 AS TIMESTAMP), and a
+        // cast that can fail outside TRY mode are not picked, so such an input is not evicted.
+        // Only the legacy mode and a restored checkpoint keep evicting it by its event time with
+        // the cutoff solved over the whole input; see StreamingJoinHelper.stateEviction.
+        case eviction @ JoinStateEviction.ByValue(column, bounds, cast) =>
+          val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
+          def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(
+            eviction, oneSideInputAttributes, otherSideInputAttributes, condition, watermark, rules)
+          cutoff(eventTimeWatermarkForEviction).flatMap { stateValueWatermark =>
+            // A row can pass late-input filtering but already be eligible for eviction in this
+            // batch: when the previous join-derived cutoff is ahead of the late-input watermark, a
+            // new row can fall at or below that cutoff. So the V4 scan must start at or below the
+            // late-input watermark. Late-input filtering bounds only the event time, so a cutoff
+            // on another column always scans from the beginning. The caller gives a late-input
+            // watermark only after the first micro-batch of a run, whose scan starts at the
+            // beginning (SPARK-62038), and that watermark is the previous micro-batch's eviction
+            // watermark in this run. That micro-batch evicted the event time up to its cutoff at
+            // it, so the scan starts there, capped at the late-input watermark.
+            // TODO: An input evicted by a column other than its event time, or by a cast, scans
+            //  its index from the beginning in every micro-batch, through the entries that earlier
+            //  micro-batches deleted. A start just below the lower of the previous cutoff and the
+            //  smallest value of that column or cast appended since the previous eviction needs
+            //  bookkeeping of that value in each micro-batch.
+            val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
+              cast.isEmpty && eventTime.exists(_.semanticEquals(column))
+            }.flatMap { lateWatermark =>
+              cutoff(Some(lateWatermark)).map(math.min(_, lateWatermark))
             }
-          // watermarkExpression only provides the expression when eventTimeWatermarkForEviction
-          // is defined.
-          JoinStateKeyWatermarkPredicate(
-            e,
-            eventTimeWatermarkForEviction.get,
-            prevStateKeyWatermark)
-        }
-      } else if (isWatermarkDefinedOnInput) { // case 2 in the StreamingSymmetricHashJoinExec docs
-        val stateValueWatermark = StreamingJoinHelper.getStateValueWatermark(
-          attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
-          attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
-          condition,
-          eventTimeWatermarkForEviction,
-          inexactTermsAsExact,
-          seesThroughUnixTimeFunctions)
-        // A row can pass late-input filtering but already be eligible for eviction in this batch.
-        // When the previous join-derived state cutoff is ahead of the late-input watermark, a new
-        // row can fall at or below that cutoff. V4 must scan from the beginning to find such rows.
-        val prevStateValueWatermark = eventTimeWatermarkForLateEvents.flatMap { lateWatermark =>
-          StreamingJoinHelper.getStateValueWatermark(
-            attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
-            attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
-            condition,
-            eventTimeWatermarkForLateEvents,
-            inexactTermsAsExact,
-            seesThroughUnixTimeFunctions).filter(_ <= lateWatermark)
-        }
-        val inputAttributeWithWatermark = oneSideInputAttributes.find(_.metadata.contains(delayKey))
-        val expr = watermarkExpression(inputAttributeWithWatermark, stateValueWatermark)
-        expr.map { e =>
-          // watermarkExpression only provides the expression when eventTimeWatermarkForEviction
-          // is defined
-          JoinStateValueWatermarkPredicate(e, stateValueWatermark.get, prevStateValueWatermark)
-        }
-      } else {
-        None
+            watermarkExpression(Some(eviction.evicted), Some(stateValueWatermark)).map { e =>
+              JoinStateValueWatermarkPredicate(
+                e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
+            }
+          }
+        case JoinStateEviction.NotEvicted => None
       }
     }
 
@@ -399,27 +410,137 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     (keyCutoff, valueCutoff)
   }
 
-  private[join] def findJoinKeyOrdinalForWatermark(
-      leftKeys: Seq[Expression],
-      rightKeys: Seq[Expression]): Option[Int] = {
-    // Join keys of both sides generate rows of the same fields, that is, same sequence of data
-    // types. If one side (say left side) has a column (say timestamp) that has a watermark on it,
-    // then it will never consider joining keys that are < state key watermark (i.e. event time
-    // watermark). On the other side (i.e. right side), even if there is no watermark defined,
-    // there has to be an equivalent column (i.e., timestamp). And any right side data that has the
-    // timestamp < watermark will not match will not match with left side data, as the left side get
-    // filtered with the explicitly defined watermark. So, the watermark in timestamp column in
-    // left side keys effectively causes the timestamp on the right side to have a watermark.
-    // We will use the ordinal of the left timestamp in the left keys to find the corresponding
-    // right timestamp in the right keys.
-    leftKeys.zipWithIndex.collectFirst {
-      case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
-    } orElse {
-      rightKeys.zipWithIndex.collectFirst {
-        case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
+  /**
+   * What state format version 4 orders the state of an input by. It follows from how the input is
+   * evicted, see [[JoinStateOrder.apply]], so it depends on the plan only. The operator metadata
+   * records it for each input, and a restart whose query orders the state otherwise fails, see
+   * [[StreamingSymmetricHashJoinExec.validateNewMetadata]]. The one exception is a change to random
+   * buckets, which index nothing, on an input whose unmatched rows the join does not emit: the
+   * restarted query still reads every stored row of a key, so it only logs a warning, since those
+   * rows only stay in state. The order does not depend on the session time zone: the zone changes
+   * the value of a cutoff, never whether a column has one. Two orders are equal when they order the
+   * state the same way: `name` only appears in error messages.
+   *
+   * A checkpoint's state is stored in this order, so any change to how the order or the eviction
+   * column is picked must ship with a legacy conf that the offset log records, so that restored
+   * checkpoints keep their order. The test "state order of state format version 4 for each query
+   * shape" in `StreamingSymmetricHashJoinHelperSuite` pins the order of each shape.
+   */
+  sealed trait JoinStateOrder {
+    /** The ordinal of the input column whose value orders the state, if a column does. */
+    def valueOrdinal: Option[Int] = None
+    def json: JValue
+    /** Describes the order in an error message. */
+    def sql: String
+  }
+
+  object JoinStateOrder {
+    /** By the watermarked join key at `keyOrdinal`. */
+    case class ByKey(keyOrdinal: Int)(val name: String) extends JoinStateOrder {
+      override def json: JValue = JObject(
+        "by" -> JString("key"), "keyOrdinal" -> JInt(keyOrdinal), "name" -> JString(name))
+      override def sql: String = s"the watermarked join key ${toSQLId(Seq(name))}"
+    }
+
+    /** By the event time, at `ordinal` of the input. */
+    case class ByEventTime(ordinal: Int)(val name: String) extends JoinStateOrder {
+      override def valueOrdinal: Option[Int] = Some(ordinal)
+      override def json: JValue = JObject(
+        "by" -> JString("eventTime"), "ordinal" -> JInt(ordinal), "name" -> JString(name))
+      override def sql: String = s"the event time ${toSQLId(Seq(name))}"
+    }
+
+    /** By another column of the input, at `ordinal`. */
+    case class ByColumn(ordinal: Int)(val name: String) extends JoinStateOrder {
+      override def valueOrdinal: Option[Int] = Some(ordinal)
+      override def json: JValue = JObject(
+        "by" -> JString("column"), "ordinal" -> JInt(ordinal), "name" -> JString(name))
+      override def sql: String = s"the column ${toSQLId(Seq(name))}"
+    }
+
+    /**
+     * By the value of a cast to TIMESTAMP of the input column at `ordinal`, whose type is
+     * `fromType`. `timeZone` is set when the value of the cast depends on the session time zone,
+     * as from DATE or TIMESTAMP_NTZ, so that a restart in another zone, which the checkpoint does
+     * not record otherwise, orders the state differently.
+     */
+    case class ByCast(
+        ordinal: Int,
+        fromType: String,
+        timeZone: Option[String])(val name: String) extends JoinStateOrder {
+      override def valueOrdinal: Option[Int] = Some(ordinal)
+      override def json: JValue = JObject(
+        List[JField]("by" -> JString("cast"), "ordinal" -> JInt(ordinal),
+          "fromType" -> JString(fromType)) ++
+          timeZone.map(z => ("timeZone", JString(z)): JField) ++
+          List[JField]("name" -> JString(name)))
+      override def sql: String = s"the cast of ${toSQLId(Seq(name))} from $fromType to TIMESTAMP" +
+        timeZone.map(z => s" in the time zone $z").getOrElse("")
+    }
+
+    /** By a random bucket, for an input with neither an event time nor a watermarked key. */
+    case object Unordered extends JoinStateOrder {
+      override def json: JValue = JObject("by" -> JString("none"))
+      override def sql: String = "random buckets"
+    }
+
+    /** An order that this version does not know, which it never uses. */
+    case class Unrecognized(override val json: JValue) extends JoinStateOrder {
+      override def sql: String = compact(render(json))
+    }
+
+    /**
+     * The order of the state of an input that `eviction` evicts. The state of an input that is
+     * not evicted is still ordered by its event time.
+     */
+    def apply(
+        eviction: JoinStateEviction,
+        inputAttributes: Seq[Attribute],
+        joinKeys: Seq[Expression]): JoinStateOrder = {
+      val eventTime = inputAttributes.indexWhere(_.metadata.contains(delayKey))
+      eviction match {
+        case JoinStateEviction.ByKey(keyOrdinal) =>
+          ByKey(keyOrdinal)(joinKeys(keyOrdinal) match {
+            case e: NamedExpression => e.name
+            case e => e.sql
+          })
+        case JoinStateEviction.ByValue(column, _, Some(cast)) =>
+          ByCast(
+            inputAttributes.indexWhere(_.semanticEquals(column)),
+            column.dataType.catalogString,
+            cast.timeZoneId.filter(_ => Cast.needsTimeZone(column.dataType, TimestampType)))(
+            column.name)
+        case JoinStateEviction.ByValue(column, _, _) if column.metadata.contains(delayKey) =>
+          ByEventTime(eventTime)(column.name)
+        case JoinStateEviction.ByValue(column, _, _) =>
+          ByColumn(inputAttributes.indexWhere(_.semanticEquals(column)))(column.name)
+        case JoinStateEviction.NotEvicted if eventTime >= 0 =>
+          ByEventTime(eventTime)(inputAttributes(eventTime).name)
+        case JoinStateEviction.NotEvicted => Unordered
+      }
+    }
+
+    def fromJson(json: JValue): JoinStateOrder = {
+      implicit val formats: Formats = DefaultFormats
+      def name: String = (json \ "name").extractOrElse[String]("")
+      json \ "by" match {
+        case JString("key") => ByKey((json \ "keyOrdinal").extract[Int])(name)
+        case JString("eventTime") => ByEventTime((json \ "ordinal").extract[Int])(name)
+        case JString("column") => ByColumn((json \ "ordinal").extract[Int])(name)
+        case JString("cast") => ByCast(
+          (json \ "ordinal").extract[Int],
+          (json \ "fromType").extract[String],
+          (json \ "timeZone").toOption.map(_.extract[String]))(name)
+        case JString("none") => Unordered
+        case _ => Unrecognized(json)
       }
     }
   }
+
+  private[join] def findJoinKeyOrdinalForWatermark(
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression]): Option[Int] =
+    StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
 
   /**
    * A custom RDD that allows partitions to be "zipped" together, while ensuring the tasks'

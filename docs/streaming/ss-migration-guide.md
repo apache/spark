@@ -144,6 +144,63 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
   previous behavior.
 
+- Since Spark 4.5, a new streaming query fails when its first micro-batch is planned if an
+  aggregation, deduplication or other operator that drops late rows follows a stream-stream join,
+  and the operator's event time can come from an input of that join that has a watermark but whose
+  join state is never evicted by that event time: no watermark in the join keys and no time range
+  that bounds it by the other input's watermark, or a watermark in the join keys while that
+  input's key is not its event time. Such a query could drop joined rows as late. This applies in append
+  and update modes. An input that has its event time only inside a struct, array or map column
+  counts as never evicted. Add a watermark in the join keys or a time range on that input, with
+  the event time as a top-level column; when the join keys already have a watermark, join that
+  input on its event time, or the end of its window, at that key position instead. Queries
+  restarted from checkpoints written before Spark 4.5 only log a warning.
+
+- Since Spark 4.5, a stream-stream join evicts the state of an input with its own watermark by
+  the TIMESTAMP column of that input that the join condition bounds, for example by `expiry` in
+  `rightTime BETWEEN leftTime AND expiry`, or by a column of it cast to TIMESTAMP that the
+  condition bounds, for example by `CAST(leftDate AS TIMESTAMP)`. Earlier versions evicted by the
+  event time with the cutoff of that column, and could emit outer join rows too early and lose
+  matches. A cast from STRING, FLOAT, DOUBLE or VARIANT, which can fail on a malformed value, unless
+  it is in TRY mode as `try_cast` writes it, and a cast of an expression over a column, such as
+  `CAST(expirySec + 3600 AS TIMESTAMP)`, give the input no cutoff. A cast from DATE or TIMESTAMP_NTZ
+  fails only for a value beyond the TIMESTAMP range: eviction never evicts a row whose value lies
+  above that range, and evicts one whose value lies below it at once.
+  - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
+    at its first micro-batch when it follows such a join and its event time can come from that
+    input, as described above for an input whose state is never evicted. Bound the event time of
+    that input by the other input's watermark too.
+  - Inputs bounded only through other values: a query started from a new checkpoint no longer evicts
+    an input with its own watermark that the condition bounds only through a column or expression
+    that eviction cannot evaluate exactly, such as a numeric column, a cast that can fail outside
+    TRY mode, or arithmetic inside a cast. Earlier versions applied that cutoff to the event time,
+    which could evict rows that still match. An inner or left semi join keeps such an input's state
+    and logs a warning at its first micro-batch, and an outer join that emits its unmatched rows
+    fails at its first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. Bound the event
+    time of that input, or a TIMESTAMP column of it, by the other input's watermark.
+  - NULL eviction columns: in such a join, and in a time-interval join such as
+    `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
+    is NULL can never match. An outer join now emits it when it arrives, and no join keeps it in
+    state. With state format versions 1 to 3, such rows that a checkpoint of an earlier version
+    holds are evicted, and emitted by an outer join, after the upgrade.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version evicts by the
+    bounded column with state format versions 1 to 3 when no stateful operator follows the join.
+    Otherwise it keeps evicting such inputs by their event time, with the earlier handling of NULL
+    values. Either way, it keeps evicting an input bounded only through other values by its event
+    time, as before, so that its state stays bounded. Where it keeps the earlier eviction, it logs
+    a warning at its first micro-batch, as that eviction can miss matches; start it from a new
+    checkpoint to use the new eviction.
+  - State format version 4 orders the state of each input by the column or cast that evicts it,
+    and records that order in the checkpoint. For a cast, it also records the source type, and the
+    session time zone when the value of the cast depends on it, as for DATE and TIMESTAMP_NTZ. A
+    restart that would order it differently, for example after a change of the join condition, or of
+    `spark.sql.session.timeZone` for such a cast, fails with
+    `STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE`; start the query from a new checkpoint.
+    The exception is an input whose state is not indexed after the restart, because it no longer
+    has an event time or a watermark in the join keys: when the join emits no unmatched rows of
+    that input, the restart only logs a warning, and the rows stored before it are never
+    evicted.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
