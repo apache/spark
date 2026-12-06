@@ -23,7 +23,8 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, ObjectType}
+import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, MapType, ObjectType,
+  StringType}
 
 class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("Semantic equals and hash") {
@@ -253,6 +254,60 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
     equivalence2.addExprTree(coalesceExpr2)
 
     assert(equivalence2.getAllExprStates().count(_.useCount == 2) == 0)
+  }
+
+  test("SPARK-62644: Child after a nullable child is conditional") {
+    val m = AttributeReference("m", MapType(IntegerType, IntegerType))()
+    val m2 = AttributeReference("m2", MapType(IntegerType, IntegerType))()
+    val s = AttributeReference("s", StringType)()
+    // In ANSI mode the cast can fail, so it must not be evaluated ahead of its guard.
+    val cast = Cast(s, IntegerType, ansiEnabled = true)
+    val get1 = GetMapValue(m, cast)
+    val get2 = GetMapValue(m2, cast)
+    val equivalence = new EquivalentExpressions
+    equivalence.addExprTree(get1)
+    equivalence.addExprTree(get2)
+
+    // `cast` is evaluated only when the map is not NULL, so it is not a common
+    // subexpression of the two lookups.
+    assert(equivalence.getCommonSubexpressions.isEmpty)
+
+    // When the maps are not nullable, `cast` is always evaluated and is common.
+    val mFixed = AttributeReference("m", MapType(IntegerType, IntegerType), nullable = false)()
+    val m2Fixed = AttributeReference("m2", MapType(IntegerType, IntegerType), nullable = false)()
+    val getFixed1 = GetMapValue(mFixed, cast)
+    val getFixed2 = GetMapValue(m2Fixed, cast)
+    val equivalenceFixed = new EquivalentExpressions
+    equivalenceFixed.addExprTree(getFixed1)
+    equivalenceFixed.addExprTree(getFixed2)
+
+    assert(equivalenceFixed.getCommonSubexpressions.length == 1)
+    assert(equivalenceFixed.getCommonSubexpressions.head eq cast)
+  }
+
+  test("SPARK-62644: Conditional child that is total or equals an earlier child is collected") {
+    // A total child can be evaluated unconditionally, so it is still collected.
+    val a1 = AttributeReference("a1", IntegerType)()
+    val a2 = AttributeReference("a2", IntegerType)()
+    val b = AttributeReference("b", StringType)()
+    val isNull = IsNull(b)
+    val add1 = Add(a1, isNull)
+    val add2 = Add(a2, isNull)
+    val equivalence1 = new EquivalentExpressions
+    equivalence1.addExprTree(add1)
+    equivalence1.addExprTree(add2)
+
+    assert(equivalence1.getCommonSubexpressions.length == 1)
+    assert(equivalence1.getCommonSubexpressions.head eq isNull)
+
+    // A child that equals an earlier, always evaluated child is evaluated anyway.
+    val f = Add(a1, Literal(1))
+    val addDup = Add(f, f)
+    val equivalence2 = new EquivalentExpressions
+    equivalence2.addExprTree(addDup)
+
+    assert(equivalence2.getCommonSubexpressions.length == 1)
+    assert(equivalence2.getCommonSubexpressions.head eq f)
   }
 
   test("SPARK-34723: Correct parameter type for subexpression elimination under whole-stage") {
@@ -694,7 +749,9 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
   }
 
   test("With exposes independent subexpressions but not unbound references") {
-    val input = AttributeReference("input", IntegerType)()
+    // Non-nullable on purpose: this test is about what `With` exposes, and a nullable
+    // input would let the SPARK-62644 rule hide `shared` behind the nullable `ref`.
+    val input = AttributeReference("input", IntegerType, nullable = false)()
     val shared = Add(input, Literal(1))
     val expression = With(input) { case Seq(ref) =>
       Add(ref, Multiply(shared, shared))
@@ -708,7 +765,9 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
   }
 
   test("With candidates must bind references in their lexical scope") {
-    val input = AttributeReference("input", IntegerType)()
+    // Non-nullable on purpose: this test is about where `With` binds references, and a
+    // nullable input would let the SPARK-62644 rule hide `shared` behind the nullable refs.
+    val input = AttributeReference("input", IntegerType, nullable = false)()
     val shared = Add(input, Literal(1))
     var inner: Expression = null
     val outer = With(input) { case Seq(outerRef) =>
