@@ -109,12 +109,14 @@ case class BloomFilterMightContain(
     } else {
       val bf = ctx.addReferenceObj("bloomFilter", bloomFilter, classOf[BloomFilter].getName)
       val valueEval = valueExpression.genCode(ctx)
+      // The value is parenthesized because a literal value is inlined as its text, and Java reads
+      // `(Long)-1L` as a subtraction, not a cast.
       ev.copy(code = code"""
       ${valueEval.code}
       boolean ${ev.isNull} = ${valueEval.isNull};
       ${CodeGenerator.javaType(dataType)} ${ev.value} = ${CodeGenerator.defaultValue(dataType)};
       if (!${ev.isNull}) {
-        ${ev.value} = $bf.mightContainLong((Long)${valueEval.value});
+        ${ev.value} = $bf.mightContainLong((Long)(${valueEval.value}));
       }""")
     }
   }

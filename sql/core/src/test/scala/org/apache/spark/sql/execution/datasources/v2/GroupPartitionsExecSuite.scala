@@ -17,21 +17,28 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import org.apache.spark.{SparkConf, SparkContext, SparkException}
+import java.util.concurrent.atomic.AtomicInteger
+
+import org.apache.spark.{Partition, SparkConf, SparkContext, SparkException, TaskContext}
 import org.apache.spark.rdd.RDD
+import org.apache.spark.scheduler.ExecutorCacheTaskLocation
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, CodegenObjectFactoryMode, SortOrder, TransformExpression}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, HASH_ROUTING, KeyedPartitioning, KeyedShuffleSpec, KeyReducer, OrderedDistribution, Partitioning, PartitioningCollection, REPLICATED_FOR_JOIN, SPLIT_FOR_JOIN, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, CodegenObjectFactoryMode, Expression, SortOrder, TransformExpression, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, HASH_ROUTING, KeyedPartitioning, KeyedShuffleSpec, KeyReducer, OrderedDistribution, Partitioning, PartitioningCollection, REPLICATED_FOR_JOIN, SPLIT_FOR_JOIN, UngroupingOrigin, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.date
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, BucketReducer, DaysFunctionWithToYearsReducerWithLongResult, DaysToYearsReducerWithLongResult, Reducer, YearsFunction, YearsFunctionWithToYearsReducerWithLongResult}
-import org.apache.spark.sql.execution.{DummySparkPlan, InputAdapter, LeafExecNode, SafeForKWayMerge}
+import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.execution.{DummySparkPlan, InputAdapter, LeafExecNode, SafeForKWayMerge, SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, TimestampType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.tags.DataSourceV2Test
 
+@DataSourceV2Test
 class GroupPartitionsExecSuite extends SharedSparkSession {
 
   private val exprA = AttributeReference("a", IntegerType)()
@@ -89,6 +96,19 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
         ungroupingOrigin = Some(SPLIT_FOR_JOIN))
     }
     assert(e.getMessage.contains("more splits"))
+  }
+
+  test("SPARK-59575: repeated expected partition keys fail fast") {
+    // A repeated key the child holds would emit one group twice under a grouped report.
+    def keyOf(a: Int): InternalRowComparableWrapper =
+      InternalRowComparableWrapper(row(a), Seq(exprA))
+    val child = DummySparkPlan(
+      outputPartitioning = KeyedPartitioning(Seq(exprA), Seq(row(1), row(2), row(3))))
+    val e = intercept[AssertionError] {
+      GroupPartitionsExec(child,
+        expectedPartitionKeys = Some(Seq(keyOf(1) -> 1, keyOf(1) -> 1, keyOf(2) -> 1)))
+    }
+    assert(e.getMessage.contains("must be distinct"))
   }
 
   test("SPARK-59234: the replicate branch emits numSplits entries and does not overflow") {
@@ -242,13 +262,10 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
   }
 
   test("SPARK-59995: the k-way merge ordering falls back to interpreted evaluation") {
-    // The scan drops every sort order over a transform, so none reaches the merge. Here a transform
-    // only stands in for a sort key without generated code. `TransformExpression` generates none,
-    // while `eval` calls its function. The ordering is serialized before any comparison, as the
-    // RDD ships it.
+    // A sort key without generated code, whose `eval` works. The ordering is serialized before any
+    // comparison, as the RDD ships it.
     val ts = AttributeReference("ts", TimestampType)()
-    val ordering = new LazyRowOrdering(
-      Seq(SortOrder(TransformExpression(YearsFunction, Seq(ts)), Ascending)), Seq(ts))
+    val ordering = new LazyRowOrdering(Seq(SortOrder(InterpretedYears(ts), Ascending)), Seq(ts))
     val serializer = new JavaSerializer(new SparkConf()).newInstance()
     def ship(): LazyRowOrdering =
       serializer.deserialize[LazyRowOrdering](serializer.serialize(ordering))
@@ -432,7 +449,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // does not carry is never emitted. When the dropped key is trailing, every kept group
     // still reads as the identity, but the partition count shrank and the hash modulus with
     // it: the child's undeclared rows sit at hash(key) % 3 while the retained claim would
-    // promise hash(key) % 2. The count check catches what the per-group check cannot.
+    // promise hash(key) % 2. The count check catches what the per-group check cannot. The dropped
+    // key's partition is pruned, which is what gives the claim up.
     val child = DummySparkPlan(
       outputPartitioning = KeyedPartitioning(Seq(exprA), Seq(row(1), row(2), row(3)))
         .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))))
@@ -449,10 +467,66 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-59575: an expected-key alignment keeps the claim where every group stays whole") {
+    // A join keeps a grouped marked side in its declared order and aligns an ungrouped one, such
+    // as a union's, to the sorted merged keys. An alignment that only reorders or coalesces emits
+    // every input partition once and declares no new key, so each key's rows stay in one group, as
+    // through a plain regrouping. Only the routing is lost. The other shapes give the claim up, as
+    // a prune does above:
+    // - a pad declares a key the child did not, whose rows may sit undeclared in another group;
+    // - a replicated key, or a split one that moves partitions. Partial clustering asks for that,
+    //   and a cached marked layout can meet it.
+    // A split that is the identity leaves every partition where it was, so it keeps even the
+    // routing.
+    def keyOf(a: Int): InternalRowComparableWrapper =
+      InternalRowComparableWrapper(row(a), Seq(exprA))
+    def aligned(
+        childKeys: Seq[Int],
+        expected: Seq[(Int, Int)],
+        ungroupingOrigin: Option[UngroupingOrigin] = None): Partitioning = {
+      val child = DummySparkPlan(
+        outputPartitioning = KeyedPartitioning(Seq(exprA), childKeys.map(row(_)))
+          .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))))
+      GroupPartitionsExec(child,
+        expectedPartitionKeys = Some(expected.map { case (k, n) => keyOf(k) -> n }),
+        ungroupingOrigin = ungroupingOrigin).outputPartitioning
+    }
+
+    Seq(
+      // The declared order a one-side shuffle onto a union leaves behind.
+      "reorder" -> aligned(Seq(3, 4, 1, 2), Seq(1 -> 1, 2 -> 1, 3 -> 1, 4 -> 1)),
+      "coalesce" -> aligned(Seq(2, 1, 2), Seq(1 -> 1, 2 -> 1))
+    ).foreach {
+      case (name, kp: KeyedPartitioning) =>
+        assert(kp.isGrouped && kp.mayContainUnknownPartitionKeys && !kp.unknownKeysRouted,
+          s"$name: the alignment keeps the claim and loses the routing, got $kp")
+      case (name, other) =>
+        fail(s"$name: the alignment should keep the keyed claim, got $other")
+    }
+    aligned(Seq(1, 1, 2), Seq(1 -> 2, 2 -> 1), Some(SPLIT_FOR_JOIN)) match {
+      case kp: KeyedPartitioning =>
+        assert(kp.mayContainUnknownPartitionKeys && kp.unknownKeysRouted,
+          s"an identity split keeps the claim and the routing, got $kp")
+      case other =>
+        fail(s"an identity split should keep the keyed claim, got $other")
+    }
+
+    Seq(
+      "pad" -> aligned(Seq(2, 1), Seq(1 -> 1, 2 -> 1, 3 -> 1)),
+      "replicate" -> aligned(Seq(2, 1), Seq(1 -> 2, 2 -> 1)),
+      "split" -> aligned(Seq(2, 1, 1), Seq(1 -> 2, 2 -> 1), Some(SPLIT_FOR_JOIN))
+    ).foreach {
+      case (name, u: UnknownPartitioning) =>
+        assert(u.numPartitions === 3, s"$name: the give-up count must match the physical count")
+      case (name, other) =>
+        fail(s"$name: the alignment should give the keyed claim up, got $other")
+    }
+  }
+
   test("SPARK-59050: unknown-keyed child with reducers gives up the keyed claim at the real " +
     "count") {
-    // The reducer instance of the give-up: a reduction regroups by the reduced keys, a
-    // non-identity grouping, so the unknown-keyed claim is dropped at the physical grouped
+    // The reducer instance of the give-up: a reduction regroups by the reduced keys, a key
+    // rewrite, so the unknown-keyed claim is dropped at the physical grouped
     // count. The node must report `UnknownPartitioning` with its physical grouped count;
     // reporting zero partitions is what threw once a parent join built a
     // `PartitioningCollection` over both sides. (`areKeysCompatible` pairs a marked layout
@@ -571,6 +645,23 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       assert(GroupPartitionsExec(columnarChild).supportsColumnar, "test setup")
       assert(!GroupPartitionsExec(columnarChild, sortedMergeOrdering = Some(childOrdering))
         .supportsColumnar)
+    }
+  }
+
+  test("SPARK-62098: a node outside the whitelist below one inside it keeps the merge from " +
+      "running") {
+    // The node walks down through the nodes that mix in SafeForKWayMerge, so the DummySparkPlan
+    // below one counts too.
+    val partitionKeys = Seq(row(1), row(2), row(1))
+    val childOrdering = Seq(SortOrder(exprA, Ascending))
+    val child = SafePassThrough(DummySparkPlan(
+      outputPartitioning = KeyedPartitioning(Seq(exprA), partitionKeys),
+      outputOrdering = childOrdering))
+    withSQLConf(SQLConf.V2_BUCKETING_PRESERVE_ORDERING_ON_COALESCE_ENABLED.key -> "true") {
+      assert(GroupPartitionsExec(child).tryEnableSortedMerge().isEmpty)
+      val merging = GroupPartitionsExec(child, sortedMergeOrdering = Some(childOrdering))
+      val error = intercept[SparkException](merging.execute())
+      assert(error.getMessage.contains("holds DummySparkPlan"))
     }
   }
 
@@ -942,6 +1033,171 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     assert(diverged.withKeyPositionsFor(swapped).isEmpty,
       "there is nothing to move the positions into once the child reports another partitioning")
   }
+
+  test("SPARK-61279: the grouped coalescer prefers a host only when one is ahead") {
+    val sc = spark.sparkContext
+    val parent = sc.makeRDD((0 until 6).map(i => (i, Seq("host-a", "host-b"))))
+    val coalescer = new GroupedPartitionCoalescer(Seq(Seq(0, 1), Seq(2), Seq(3, 4), Seq(5)))
+    // With no host ahead, a group names no location, and neither does a group of one.
+    assert(coalescer.coalesce(4, parent).map(_.prefLoc).toSeq === Seq(None, None, None, None))
+    // The scheduler then offers the locations of the group's first partition that has any.
+    val disjoint = sc.makeRDD(Seq((0, Seq("a", "b", "c")), (1, Seq("d", "e", "f")))).map(identity)
+      .coalesce(1, shuffle = false, Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1)))))
+    assert(disjoint.partitions.map(disjoint.preferredLocations).toSeq === Seq(Nil))
+    assert(sc.getPreferredLocs(disjoint, 0).map(_.host).sorted === Seq("a", "b", "c"))
+    // A caller sizes the coalesced RDD by the groups, so another count is a bug.
+    intercept[IllegalArgumentException](coalescer.coalesce(3, parent))
+    intercept[IllegalArgumentException](coalescer.coalesce(5, parent))
+    // A host that more of a group's partitions prefer than any other host wins.
+    val majority = sc.makeRDD((0 until 5).map { i =>
+      (i, Seq(if (i < 4) "host-a" else "host-b"))
+    })
+    assert(new GroupedPartitionCoalescer(Seq(Seq(0, 1), Seq(2, 3, 4))).coalesce(2, majority)
+      .map(_.prefLoc).toSeq === Seq(Some("host-a"), Some("host-a")))
+    // It need not be preferred by most of them.
+    val plurality = sc.makeRDD(Seq(
+      (0, Seq("host-a")), (1, Seq("host-a")), (2, Seq("host-b")), (3, Seq("host-c"))))
+    assert(new GroupedPartitionCoalescer(Seq(Seq(0, 1, 2, 3))).coalesce(1, plurality)
+      .map(_.prefLoc).toSeq === Seq(Some("host-a")))
+    // A partition counts once for each host it prefers, however often it lists that host.
+    val repeated = sc.makeRDD(Seq(
+      (0, Seq("host-a", "host-a", "host-a")), (1, Seq("host-b")), (2, Seq("host-b"))))
+    assert(new GroupedPartitionCoalescer(Seq(Seq(0, 1, 2))).coalesce(1, repeated)
+      .map(_.prefLoc).toSeq === Seq(Some("host-b")))
+    // That holds when a partition names a host in two forms too.
+    val twoForms = sc.makeRDD(Seq(
+      (0, Seq("executor_host-a_1", "host-a")), (1, Seq("host-b")), (2, Seq("host-b"))))
+    assert(new GroupedPartitionCoalescer(Seq(Seq(0, 1, 2))).coalesce(1, twoForms)
+      .map(_.prefLoc).toSeq === Seq(Some("host-b")))
+    // A null host is not a location, as for the scheduler.
+    val withNull = sc.makeRDD(Seq((0, Seq(null, "host-a")), (1, Seq(null, "host-a"))))
+    assert(new GroupedPartitionCoalescer(Seq(Seq(0, 1))).coalesce(1, withNull)
+      .map(_.prefLoc).toSeq === Seq(Some("host-a")))
+    // Only the driver reads the groups, so tasks do not carry them.
+    val serializer = new JavaSerializer(new SparkConf()).newInstance()
+    val copy = serializer.deserialize[GroupedPartitionCoalescer](serializer.serialize(coalescer))
+    assert(copy.groupedPartitions == null)
+  }
+
+  test("SPARK-61279: groups over a mapped parent prefer the hosts of its lineage") {
+    // As over a scan: `GroupPartitionsExec` coalesces the scan's mapped RDD, which reports no
+    // locations of its own, so the vote reads the hosts the scheduler finds through the lineage.
+    val sc = spark.sparkContext
+    val source = sc.makeRDD(Seq((0, Seq("h2")), (1, Seq("h1")), (2, Seq("h1")), (3, Seq("h3"))))
+    val mapped = source.map(identity)
+    val coalesced = mapped.coalesce(2, shuffle = false,
+      Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1, 2), Seq(3)))))
+    assert(coalesced.partitions.map(coalesced.preferredLocations).toSeq === Seq(Seq("h1"), Nil))
+    // The group of one leaves its location to the scheduler, which finds it through the lineage.
+    assert(sc.getPreferredLocs(coalesced, 1).map(_.host) === Seq("h3"))
+    // With no host anywhere in the lineage, a group names no location.
+    val unplaced = sc.makeRDD(0 until 4, 4).map(identity).coalesce(2,
+      shuffle = false, Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1), Seq(2, 3)))))
+    assert(unplaced.partitions.map(unplaced.preferredLocations).forall(_.isEmpty))
+  }
+
+  test("SPARK-61279: a zipped side that names no location leaves the task to the other side") {
+    // A zip copies each side's own location, so a side whose groups leave their locations to the
+    // scheduler drops out of the zipped task's locations when the other side names a host.
+    val sc = spark.sparkContext
+    // The other side is over a map, as over a scan, and names h3.
+    val pair = sc.makeRDD(Seq((0, Seq("h3")), (1, Seq("h3")))).map(identity)
+      .coalesce(1, shuffle = false, Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1)))))
+    // A group of one: the scheduler would offer both of its input's hosts.
+    val single = sc.makeRDD(Seq((0, Seq("h1", "h2"))))
+      .coalesce(1, shuffle = false, Some(new GroupedPartitionCoalescer(Seq(Seq(0)))))
+    assert(sc.getPreferredLocs(single, 0).map(_.host).toSet === Set("h1", "h2"))
+    val zipped = single.zipPartitions(pair)((left, right) => left ++ right)
+    assert(sc.getPreferredLocs(zipped, 0).map(_.host) === Seq("h3"))
+    // Groups over persisted data: the task leaves the executor that holds the cached block.
+    val cached = sc.makeRDD(Seq((0, Seq("h1")), (1, Seq("h1")))).map(identity).cache()
+    try {
+      val cachedSide = cached.map(identity)
+        .coalesce(1, shuffle = false, Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1)))))
+      cached.count()
+      // The scheduler looks the cached blocks up again when the next job is submitted.
+      cachedSide.count()
+      val cachedLocations = sc.getPreferredLocs(cachedSide, 0)
+      assert(cachedLocations.nonEmpty &&
+        cachedLocations.forall(_.isInstanceOf[ExecutorCacheTaskLocation]), cachedLocations)
+      val zippedCached = cachedSide.zipPartitions(pair)((left, right) => left ++ right)
+      assert(sc.getPreferredLocs(zippedCached, 0).map(_.toString) === Seq("h3"))
+    } finally {
+      cached.unpersist()
+    }
+  }
+
+  test("SPARK-61279: groups over persisted data leave their locations to the scheduler") {
+    // As a `GroupPartitionsExec` over an `InMemoryTableScanExec`, whose cached RDD sits under maps.
+    // A job computes the groups when it is submitted, before the scheduler looks the cached blocks
+    // up, so a host fixed then would be the source's rather than the executor's that holds the
+    // block.
+    val sc = spark.sparkContext
+    val cached = sc.makeRDD(Seq((0, Seq("h1")), (1, Seq("h1")))).map(identity).cache()
+    try {
+      val direct = cached.coalesce(1, shuffle = false,
+        Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1)))))
+      assert(direct.partitions.map(direct.preferredLocations).toSeq === Seq(Nil))
+      val coalesced = cached.map(identity).map(identity).coalesce(1, shuffle = false,
+        Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1)))))
+      assert(coalesced.partitions.map(coalesced.preferredLocations).toSeq === Seq(Nil))
+      cached.count()
+      // The scheduler looks the cached blocks up again when the next job is submitted.
+      coalesced.count()
+      val locations = sc.getPreferredLocs(coalesced, 0)
+      assert(locations.nonEmpty && locations.forall(_.isInstanceOf[ExecutorCacheTaskLocation]),
+        locations)
+    } finally {
+      cached.unpersist()
+    }
+  }
+
+  test("SPARK-61279: a group keeps an executor or HDFS-cache location that is the only one on " +
+      "its host, and the scheduler offers every location of a group of one") {
+    val sc = spark.sparkContext
+    val source = sc.makeRDD(Seq(
+      (0, Seq("executor_h9_7")), (1, Seq("hdfs_cache_h8")), (2, Seq("h1", "h2", "h3")),
+      (3, Seq("executor_h9_7")), (4, Seq("executor_h9_7")),
+      (5, Seq("executor_h9_7")), (6, Seq("h9")), (7, Seq("executor_h1_3")),
+      (8, Seq("hdfs_cache_h8")), (9, Seq("hdfs_cache_h8"))))
+    val groups = Seq(Seq(0), Seq(1), Seq(2), Seq(3, 4, 7), Seq(5, 6), Seq(8, 9))
+    val coalesced = source.map(identity)
+      .coalesce(groups.size, shuffle = false, Some(new GroupedPartitionCoalescer(groups)))
+    // A group of one names no location, so the scheduler offers every location of its input.
+    assert((0 until 3).map(sc.getPreferredLocs(coalesced, _).map(_.toString).sorted) === Seq(
+      Seq("executor_h9_7"), Seq("hdfs_cache_h8"), Seq("h1", "h2", "h3")))
+    // A larger group keeps a location that is the only one its inputs name on the host, whatever
+    // they name on other hosts, and the host otherwise.
+    assert(coalesced.partitions.drop(3).map(coalesced.preferredLocations).toSeq ===
+      Seq(Seq("executor_h9_7"), Seq("h9"), Seq("hdfs_cache_h8")))
+  }
+
+  test("SPARK-61279: groups that share partitions leave their locations to the scheduler") {
+    // As in a partially clustered join: under `REPLICATED_FOR_JOIN` every slot of a split key holds
+    // the key's whole group, and on the other side each split is a group of one.
+    val sc = spark.sparkContext
+    val source = new LocationCountingRDD(sc, Seq(Seq("h1"), Seq("h1", "h2"), Seq("h5"), Seq("h5")))
+    // A key split in two and a key that is not split: only the first one's slots share partitions.
+    val mixed = source.map(identity).coalesce(3, shuffle = false,
+      Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1), Seq(0, 1), Seq(2, 3)))))
+    assert(mixed.partitions.map(mixed.preferredLocations).toSeq === Seq(Nil, Nil, Seq("h5")))
+    // Only the group that votes looks its partitions' locations up, once each.
+    assert(source.lookups.get() === 2)
+    // Zipped with the split side's groups of one, the tasks get master's locations: their own
+    // split's when the split side comes first, and the first replicated partition's otherwise.
+    val replicated = sc.makeRDD(Seq((0, Seq("h1", "x1")), (1, Seq("h1", "y1")))).map(identity)
+      .coalesce(3, shuffle = false,
+        Some(new GroupedPartitionCoalescer(Seq(Seq(0, 1), Seq(0, 1), Seq(0, 1)))))
+    val split = sc.makeRDD(Seq((0, Seq("a")), (1, Seq("b")), (2, Seq("c")))).map(identity)
+      .coalesce(3, shuffle = false,
+        Some(new GroupedPartitionCoalescer(Seq(Seq(0), Seq(1), Seq(2)))))
+    val splitFirst = split.zipPartitions(replicated)((left, right) => left ++ right)
+    assert((0 until 3).map(sc.getPreferredLocs(splitFirst, _).map(_.host)) ===
+      Seq(Seq("a"), Seq("b"), Seq("c")))
+    val replicatedFirst = replicated.zipPartitions(split)((left, right) => left ++ right)
+    assert((0 until 3).map(sc.getPreferredLocs(replicatedFirst, _).map(_.host).sorted) ===
+      Seq.fill(3)(Seq("h1", "x1")))
+  }
 }
 
 private case class DummyLeafSparkPlan(
@@ -964,6 +1220,16 @@ private case class UnsafeColumnarLeaf(override val outputPartitioning: Partition
   override def output: Seq[Attribute] = Seq.empty
 }
 
+/** A node that returns its child's rows as they are, and mixes in SafeForKWayMerge. */
+private case class SafePassThrough(child: SparkPlan) extends UnaryExecNode with SafeForKWayMerge {
+  override def output: Seq[Attribute] = child.output
+  override def outputPartitioning: Partitioning = child.outputPartitioning
+  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+  override protected def doExecute(): RDD[InternalRow] = child.execute()
+  override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
+    copy(child = newChild)
+}
+
 /** A leaf whose ordering follows a config, the way a V2 scan's key-derived ordering does. */
 private case class ConfOrderedLeaf(
     ordering: Seq[SortOrder],
@@ -983,5 +1249,29 @@ private case class ExecutableKeyedLeaf(kp: KeyedPartitioning)
   override protected def doExecute(): RDD[InternalRow] = {
     val n = kp.numPartitions
     SparkContext.getActive.get.parallelize(0 until n, n).map(i => InternalRow(i))
+  }
+}
+
+/** The years since the epoch of a timestamp, computed by `eval` only. It generates no code. */
+private case class InterpretedYears(child: Expression) extends UnaryExpression {
+  override def dataType: DataType = IntegerType
+  override protected def nullSafeEval(input: Any): Any =
+    YearsFunction.invoke(input.asInstanceOf[Long])
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
+  override protected def withNewChildInternal(newChild: Expression): InterpretedYears =
+    copy(child = newChild)
+}
+
+/** An RDD that counts how often its preferred locations are looked up. */
+private class LocationCountingRDD(sc: SparkContext, locations: Seq[Seq[String]])
+  extends RDD[Int](sc, Nil) {
+  val lookups = new AtomicInteger()
+  override def compute(split: Partition, context: TaskContext): Iterator[Int] = Iterator.empty
+  override protected def getPartitions: Array[Partition] =
+    locations.indices.map(i => new Partition { override def index: Int = i }).toArray
+  override protected def getPreferredLocations(split: Partition): Seq[String] = {
+    lookups.incrementAndGet()
+    locations(split.index)
   }
 }
