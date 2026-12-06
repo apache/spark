@@ -52,9 +52,13 @@ import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
 import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
@@ -1219,6 +1223,198 @@ class SparkConnectServiceSuite
     } finally {
       spark.sparkContext.removeSparkListener(listener)
     }
+  }
+
+  private case class AdaptiveRootResult(
+      executionName: String,
+      numTasks: Int,
+      numShuffleStages: Int,
+      values: Seq[Long])
+
+  // Executes `root` applied on top of the query `inputSql` with AQE enabled, and returns the
+  // name of the SQL execution, the number of launched tasks and shuffle map stages, and the
+  // values of the first (bigint) result column.
+  // `inputSql` must contain a shuffle or a subquery, so that the executed plan root is an
+  // AdaptiveSparkPlanExec rather than the CollectLimitExec/CollectTailExec itself.
+  private def runWithAdaptiveRoot(
+      inputSql: String,
+      root: proto.Relation => proto.Relation): AdaptiveRootResult = {
+    val input = proto.Relation
+      .newBuilder()
+      .setSql(proto.SQL.newBuilder().setQuery(inputSql))
+      .build()
+    val plan = proto.Plan.newBuilder().setRoot(root(input)).build()
+
+    val sessionId = UUID.randomUUID.toString
+    val context = proto.UserContext.newBuilder().setUserId("c1").build()
+    val request = proto.ExecutePlanRequest
+      .newBuilder()
+      .setPlan(plan)
+      .setUserContext(context)
+      .setSessionId(sessionId)
+      .build()
+
+    val session = SparkConnectService.getOrCreateIsolatedSession("c1", sessionId, None).session
+    session.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
+    // Keep the shuffle partitions as they are, otherwise AQE coalesces them into one.
+    session.conf.set(SQLConf.COALESCE_PARTITIONS_ENABLED.key, "false")
+    session.conf.set(SQLConf.SHUFFLE_PARTITIONS.key, numShufflePartitions.toString)
+    // executeTake starts with this number of partitions.
+    session.conf.set(SQLConf.LIMIT_INITIAL_NUM_PARTITIONS.key, "1")
+
+    val executionNames = new java.util.concurrent.CopyOnWriteArrayList[String]()
+    val queryListener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+        executionNames.add(funcName)
+      }
+      override def onFailure(funcName: String, qe: QueryExecution, e: Exception): Unit = {}
+    }
+    session.listenerManager.register(queryListener)
+
+    val numTasks = new AtomicInteger(0)
+    val numShuffleStages = new AtomicInteger(0)
+    val rootNodeNames = new java.util.concurrent.CopyOnWriteArrayList[String]()
+    val listener = new SparkListener {
+      override def onTaskEnd(taskEnd: org.apache.spark.scheduler.SparkListenerTaskEnd): Unit = {
+        numTasks.incrementAndGet()
+      }
+      override def onStageCompleted(
+          stageCompleted: org.apache.spark.scheduler.SparkListenerStageCompleted): Unit = {
+        if (stageCompleted.stageInfo.shuffleDepId.isDefined) {
+          numShuffleStages.incrementAndGet()
+        }
+      }
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case e: SparkListenerSQLExecutionStart => rootNodeNames.add(e.sparkPlanInfo.nodeName)
+        case _ =>
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+
+    try {
+      val instance = new SparkConnectService(false)
+      val responses = new java.util.concurrent.CopyOnWriteArrayList[proto.ExecutePlanResponse]()
+      @volatile var done = false
+      instance.executePlan(
+        request,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses.add(v)
+          override def onError(t: Throwable): Unit = throw t
+          override def onCompleted(): Unit = { done = true }
+        })
+
+      Eventually.eventually(timeout(10.seconds)) {
+        assert(done)
+      }
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+
+      // The test is only meaningful if AQE wrapped the plan.
+      assert(rootNodeNames.asScala.toSeq == Seq("AdaptiveSparkPlan"))
+      assert(executionNames.size == 1)
+
+      // At least one batch is sent, even for an empty result.
+      val batches = responses.asScala.toSeq.filter(_.hasArrowBatch).map(_.getArrowBatch)
+      assert(batches.nonEmpty)
+
+      val values = mutable.Buffer.empty[Long]
+      val allocator = new RootAllocator()
+      try {
+        batches.foreach { batch =>
+          val reader = new ArrowStreamReader(batch.getData.newInput(), allocator)
+          try {
+            while (reader.loadNextBatch()) {
+              val vector = reader.getVectorSchemaRoot.getVector(0).asInstanceOf[BigIntVector]
+              (0 until vector.getValueCount).foreach(i => values += vector.get(i))
+            }
+          } finally {
+            reader.close()
+          }
+        }
+      } finally {
+        allocator.close()
+      }
+      assert(values.size == batches.map(_.getRowCount).sum)
+      AdaptiveRootResult(
+        executionNames.get(0),
+        numTasks.get(),
+        numShuffleStages.get(),
+        values.toSeq)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+      session.listenerManager.unregister(queryListener)
+    }
+  }
+
+  private val numShufflePartitions = 100
+
+  private val repartitionedSql =
+    s"SELECT /*+ REPARTITION($numShufflePartitions) */ id FROM range(0, 10000, 1, 10)"
+
+  // The sort is descending, because an ascending one is removed as redundant over a range.
+  private val sortedSql = "SELECT id FROM range(0, 1000, 1, 10) ORDER BY id DESC"
+
+  // The query runs as the given SQL execution only if it is collected with executeCollect().
+  // With execute(), CollectLimitExec and CollectTailExec add a shuffle to gather all the
+  // partitions into a single one, on top of the shuffles of the input query.
+  private def assertExecuteCollect(
+      result: AdaptiveRootResult,
+      executionName: String,
+      numInputShuffles: Int): Unit = {
+    assert(result.executionName == executionName)
+    assert(result.numShuffleStages == numInputShuffles)
+  }
+
+  // With executeCollect/executeTake only the first partitions of the child are read, while
+  // execute() reads all of them.
+  private def assertFewerTasksThanShufflePartitions(result: AdaptiveRootResult): Unit = {
+    assert(
+      result.numTasks < numShufflePartitions,
+      s"Expected fewer tasks than shuffle partitions ($numShufflePartitions), " +
+        s"but got ${result.numTasks}")
+    assert(result.numTasks >= 1)
+  }
+
+  test("SPARK-62612: Use executeCollect for limit under an adaptive plan root") {
+    val result = runWithAdaptiveRoot(repartitionedSql, _.limit(1))
+    assert(result.values.size == 1)
+    assert(result.values.head >= 0 && result.values.head < 10000)
+    assertExecuteCollect(result, "collectLimitArrow", numInputShuffles = 1)
+    assertFewerTasksThanShufflePartitions(result)
+  }
+
+  test("SPARK-62612: Use executeCollect for limit under an adaptive plan root with a subquery") {
+    // The subquery makes the plan adaptive, while neither the query nor the subquery shuffles.
+    val result = runWithAdaptiveRoot(
+      s"SELECT id FROM range(0, 10000, 1, $numShufflePartitions) " +
+        "WHERE id >= (SELECT min(id) FROM range(0, 10, 1, 1))",
+      _.limit(1))
+    assert(result.values == Seq(0L))
+    assertExecuteCollect(result, "collectLimitArrow", numInputShuffles = 0)
+    assertFewerTasksThanShufflePartitions(result)
+  }
+
+  test("SPARK-62612: Use executeCollect for tail under an adaptive plan root") {
+    val result = runWithAdaptiveRoot(sortedSql, _.tail(3))
+    assert(result.values == Seq(2L, 1L, 0L))
+    assertExecuteCollect(result, "collectTailArrow", numInputShuffles = 1)
+    assertFewerTasksThanShufflePartitions(result)
+  }
+
+  test("SPARK-62612: Use executeCollect for offset under an adaptive plan root") {
+    // Offset without limit is planned as CollectLimitExec(limit = -1).
+    // All the partitions are read either way, so the number of tasks is not checked.
+    val result = runWithAdaptiveRoot(sortedSql, _.offset(990))
+    assert(result.values == (9L to 0L by -1))
+    assertExecuteCollect(result, "collectLimitArrow", numInputShuffles = 1)
+  }
+
+  // AQE turns the final plan into an empty local relation once the shuffle of the input query
+  // turns out to be empty, so neither the tasks nor the shuffles differ from execute().
+  test(
+    "SPARK-62612: Use executeCollect for limit of an empty result under an adaptive plan root") {
+    val result = runWithAdaptiveRoot(s"$repartitionedSql WHERE id < 0", _.limit(1))
+    assert(result.values.isEmpty)
+    assert(result.executionName == "collectLimitArrow")
   }
 
   protected def withCommandTest(sessionId: String)(f: VerifyEvents => Unit): Unit = {
