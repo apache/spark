@@ -312,9 +312,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
   def normalization: Option[CharVarcharReadNormalization] = None
 
-  // The conjuncts of the filter above a scan that normalizes, on columns that it does not
-  // normalize, which the scan evaluates on the rows it reads before it normalizes them, so that
-  // it normalizes only the rows they keep. They stay in the filter above too.
+  // Post-scan guards evaluated on raw columns before normalization can fail, e.g. on an
+  // overlength string or a duplicate map key. Top-level padding does not need these guards.
   def preNormalizationFilters: Seq[Expression] = Nil
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
@@ -788,6 +787,14 @@ case class FileSourceScanExec(
   override def normalizedAttributeIds: Set[ExprId] =
     normalization.toSeq.flatMap(_.columns.map(column => output(column.ordinal).exprId)).toSet
 
+  override def vectorTypes: Option[Seq[String]] = super.vectorTypes.map { types =>
+    normalization.fold(types) { norm =>
+      norm.columns.foldLeft(types) { (result, column) =>
+        result.updated(column.ordinal, classOf[CharVarcharColumnVector].getName)
+      }
+    }
+  }
+
   // Note that some vals referring the file-based relation are lazy intentionally
   // so that this plan can be canonicalized on executor side too. See SPARK-23731.
   //
@@ -801,9 +808,9 @@ case class FileSourceScanExec(
       // Only output columnar if there is WSCG to read it.
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
-      // The normalization works on rows, so a scan that normalizes returns rows.
-      // TODO: normalize the columnar batches of the scan, which also lets it offer storage filters.
-      val decision = requiredWholeStageCodegenSettings && normalization.isEmpty &&
+      val decision = requiredWholeStageCodegenSettings &&
+        normalization.forall(CharVarcharColumnVector.canWrap(
+          relation.fileFormat, _, preNormalizationFilters.nonEmpty)) &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
       decision
@@ -859,11 +866,15 @@ case class FileSourceScanExec(
     readRDD
   }
 
-  // The normalization is applied per partition, as its projection is not thread-safe. Like the
-  // rows of a reader, the projected rows are reused, and a consumer that keeps them copies them.
-  // The rows that `preNormalizationFilters` reject are dropped before the projection, which reads
-  // their raw values, so that they are not normalized, nor checked.
+  // The batch view normalizes strings on access, without buffering their padded bytes. The row
+  // projection is not thread-safe, so each partition creates its own and applies it only after
+  // the pre-normalization filters have discarded rows on their raw values.
   lazy val inputRDD: RDD[InternalRow] = normalization match {
+    case Some(norm) if supportsColumnar =>
+      fileRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
+        val columns = norm.columnarFunctions
+        batches.map(batch => CharVarcharColumnVector.wrapBatch(batch, columns))
+      }.asInstanceOf[RDD[InternalRow]]
     case Some(norm) =>
       val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
       fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
