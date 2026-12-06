@@ -262,6 +262,38 @@ checkpoint file exists after the rename and fails the write if it does not, inst
 a batch whose checkpoint file is missing, which would make later restarts of the query fail.
 The check adds one existence request per checkpoint file written, so it is disabled by default.
 
+### Reading S3 multipart uploads in progress
+
+An object written to S3 with a multipart upload only appears once the upload completes. The
+`s3-multipart` Structured Streaming source reads the parts of uploads under a prefix as soon as
+each part is uploaded, with the S3 `GetPart` API:
+
+{% highlight scala %}
+spark.readStream.format("s3-multipart").load("s3://bucket/prefix")
+{% endhighlight %}
+
+Each row is one part, with the columns `key`, `uploadId`, `partNumber` and `content`. Each part is
+read once, and a part is only read when all parts before it have been uploaded.
+
+1. Part boundaries are chosen by the writer, so a record may span two parts. Rows of one batch are
+not ordered; sort on `partNumber` to reassemble an object.
+
+1. A part is one binary value, so parts must be smaller than 2 GiB.
+
+1. Every upload in progress under the prefix is read from its first part, including uploads that
+were abandoned without being aborted.
+
+1. Only uploads that are in progress when the source polls are found. An upload that starts and
+completes between two polls is not read.
+
+1. S3 lets a writer replace a part until the upload completes. A part that has been read is not
+read again.
+
+1. The source uses the default credential and region providers of the AWS SDK, not the `fs.s3a`
+options, and needs the
+`s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts`, `s3:GetObject` and
+`s3:GetIncompleteUpload` permissions.
+
 ## Committing work into cloud storage safely and fast.
 
 As covered earlier, commit-by-rename is dangerous on any object store which
