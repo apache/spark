@@ -2685,6 +2685,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "DESC_TABLE_COLUMN_NESTED" : {
+    "message" : [
+      "<command> does not support nested column: <column>."
+    ],
+    "sqlState" : "0A000"
+  },
   "DISTINCT_WINDOW_FUNCTION_UNSUPPORTED" : {
     "message" : [
       "Distinct window functions are not supported: <windowExpr>."
@@ -11325,11 +11331,6 @@
   "_LEGACY_ERROR_TEMP_1059" : {
     "message" : [
       "STORED AS with file format '<serdeInfo>' is invalid."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1060" : {
-    "message" : [
-      "<command> does not support nested column: <column>."
     ]
   },
   "_LEGACY_ERROR_TEMP_1071" : {
