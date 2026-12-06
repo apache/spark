@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.jdbc.{JdbcDialect, JdbcDialects, JdbcType, NoopDialect}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils
-import org.apache.spark.util.{NextIterator, TaskInterruptListener}
+import org.apache.spark.util.{NextIterator, TaskInterruptListener, ThreadUtils}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -633,6 +633,39 @@ object JdbcUtils extends Logging with SQLConfHelper {
         throw QueryExecutionErrors.cannotTranslateNonNullValueForFieldError(pos)
   }
 
+  private lazy val connectionAbortExecutor =
+    ThreadUtils.newDaemonCachedThreadPool("jdbc-connection-abort")
+
+  /**
+   * Registers a task interrupt listener that aborts `conn`, so that a task blocked in a native
+   * JDBC call, which ignores `Thread.interrupt()`, fails instead of hanging.
+   *
+   * The listener runs on the thread that kills the task, under the task's locks, so the abort
+   * runs on a separate thread. `abort` is used rather than `close` because `close` can wait on
+   * the driver lock held by the blocked statement (MySQL) or commit the open transaction
+   * (Oracle). Drivers whose `abort` leaves the connection open (H2) are closed instead.
+   */
+  private[jdbc] def abortConnectionOnTaskInterrupt(context: TaskContext, conn: Connection): Unit = {
+    context.addTaskInterruptListener(new TaskInterruptListener {
+      override def onTaskInterrupted(context: TaskContext, reason: String): Unit = {
+        connectionAbortExecutor.execute { () =>
+          try {
+            try {
+              conn.abort(ThreadUtils.sameThreadExecutorService())
+            } finally {
+              if (!conn.isClosed) {
+                conn.close()
+              }
+            }
+          } catch {
+            case NonFatal(e) =>
+              logWarning("Exception closing JDBC connection on task interrupt", e)
+          }
+        }
+      }
+    })
+  }
+
   /**
    * Saves a partition of a DataFrame to the JDBC database.  This is done in
    * a single database transaction (unless isolation level is "NONE")
@@ -722,24 +755,13 @@ object JdbcUtils extends Logging with SQLConfHelper {
 
     val conn = withWriteException { dialect.createConnectionFactory(options)(-1) }
 
-    // Close JDBC connection so blocked native reads (e.g. executeBatch) fail instead of
+    // Abort JDBC connection so blocked native reads (e.g. executeBatch) fail instead of
     // ignoring Thread.interrupt(). Listener registered after opening the connection; we don't need
     // to synchronize or use atomic references.
     // Interrupt during connection setup can miss the listener; finally still closes the
-    // connection. After registration, closing connection makes later JDBC calls throw
+    // connection. After registration, aborting connection makes later JDBC calls throw
     // SQLException and the task unwinds.
-    Option(TaskContext.get()).foreach { tc =>
-      tc.addTaskInterruptListener(new TaskInterruptListener {
-        override def onTaskInterrupted(context: TaskContext, reason: String): Unit = {
-          try {
-            conn.close()
-          } catch {
-            case NonFatal(e) =>
-              logWarning("Exception closing JDBC connection on task interrupt", e)
-          }
-        }
-      })
-    }
+    Option(TaskContext.get()).foreach(abortConnectionOnTaskInterrupt(_, conn))
 
     var committed = false
 
