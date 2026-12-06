@@ -118,6 +118,43 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("only length checks and rejected map key collisions are failable") {
+    val output = Seq(plainAttr("s"), attr("c", CharType(2)), attr("v", VarcharType(3)),
+      attr("keys", ArrayType(MapType(CharType(2), IntegerType))),
+      attr("values", MapType(IntegerType, CharType(2))))
+    val padding = CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, output).get
+    val check = CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, output).get
+    for (policy <- Seq("EXCEPTION", "LAST_WIN")) {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> policy) {
+        val expected = if (policy == "EXCEPTION") Seq(3) else Nil
+        assert(padding.failableColumns.map(_.ordinal) === expected)
+        assert(check.failableColumns.map(_.ordinal) === Seq(1, 2, 3, 4))
+      }
+    }
+  }
+
+  test("external Row encoder checks are deferred leaf by leaf, only in Check mode") {
+    val char = CharType(3)
+    val varchar = VarcharType(5)
+    def field(name: String, dataType: DataType): StructField =
+      StructField(name, dataType, nullable = false).withComment(name)
+    def nested(key: DataType, fields: StructField*): DataType =
+      MapType(key, ArrayType(StructType(fields), containsNull = false), valueContainsNull = false)
+
+    val encoded = nested(char, field("v", varchar), field("s", char), field("n", IntegerType))
+    val declared = nested(char, field("v", varchar), field("s", StringType),
+      field("n", IntegerType))
+    val expected = nested(StringType, field("v", StringType), field("s", char),
+      field("n", IntegerType))
+    val attr = AttributeReference("m", encoded, nullable = false)()
+    val other = AttributeReference("other", char)()
+    val input = Seq(other, attr)
+    val check = CharVarcharReadNormalization(CharVarcharReadMode.Check,
+      Seq(NormalizedColumn(1, declared)))
+    assert(check.externalRowEncoderOutput(input) == Seq(other, attr.withDataType(expected)))
+    assert(check.copy(mode = CharVarcharReadMode.Padding).externalRowEncoderOutput(input) == input)
+  }
+
   test("normalizedExprs references the columns that are not normalized") {
     val output = Seq(plainAttr("a"), attr("c", CharType(5)))
     val exprs = CharVarcharReadNormalization
