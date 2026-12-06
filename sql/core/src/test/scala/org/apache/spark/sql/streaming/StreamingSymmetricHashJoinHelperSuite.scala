@@ -203,6 +203,17 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         None, byEventTime, byEventTime),
       ("a bound through arithmetic inside a cast", left,
         rt <= Cast(ln + 60L, TimestampType, Some("UTC")), None, byEventTime, byEventTime),
+      // A constant-only or negative-sign conjunct gives the event time a cutoff only under the
+      // legacy rules, so the default rules evict by the column that a rising bound bounds, and
+      // never by a column that only such a conjunct bounds.
+      ("a bound through another column next to a negative-sign conjunct", left,
+        rt <= le && lt.cast(LongType) + rt.cast(LongType) > 100, None, byEventTime,
+        """{"by":"column","ordinal":2,"name":"le"}"""),
+      ("a bound through another column next to a constant-only conjunct", left,
+        rt <= le && lt.cast(LongType) > 10, None, byEventTime,
+        """{"by":"column","ordinal":2,"name":"le"}"""),
+      ("only a negative-sign conjunct on another column", left,
+        le.cast(LongType) + rt.cast(LongType) > 100, None, byEventTime, byEventTime),
       ("no bound", left, rt >= lt, None, byEventTime, byEventTime))
     val defaultRules = JoinEvictionRules.fromConf(new SQLConf)
     shapes.foreach { case (shape, input, condition, keyOrdinal, legacyOrder, defaultOrder) =>

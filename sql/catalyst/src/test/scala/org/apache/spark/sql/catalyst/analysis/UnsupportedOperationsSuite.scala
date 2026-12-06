@@ -563,8 +563,9 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
 
     // A range condition bounds state only if it can be rearranged to `attribute > watermark + c`.
     // The check at query start runs before the confs of a checkpoint are restored, so it takes
-    // every conjunct, as earlier versions do. The join fails at its first batch when the restored
-    // confs leave such an input without eviction.
+    // every conjunct, as earlier versions do. An outer join fails at its first batch when the
+    // restored confs leave such an input, with its own watermark and unmatched rows that the join
+    // emits, without eviction; a left semi join keeps that input's state.
     assertSupportedInStreamingPlan(
       s"$joinType join with stream-stream relations and an extra constant-only bound",
       leftRelation.join(rightRelation, joinType = joinType,

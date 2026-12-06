@@ -4775,15 +4775,15 @@ object SQLConf {
       .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, every range " +
         "conjunct of a stream-stream join condition gives a state cutoff, as in Spark 4.4 and " +
         "earlier, also one without the other input's watermarked column, such as " +
-        "CAST(leftTime AS LONG) > 10, which caps the cutoff of the other conjuncts, and one in " +
-        "which that column has a negative sign, such as " +
+        "CAST(leftTime AS LONG) > 10, which caps the cutoff of the other conjuncts, and one " +
+        "that, written as leftTime > ..., subtracts that column, such as " +
         "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100, which evicts rows that later " +
         "rows of the other input still match. When false, outside the legacy mode with a single " +
-        "global watermark, an input has a cutoff only when a conjunct in which that column has " +
-        "a positive sign gives it one, and an outer join without a watermark in the join keys " +
-        "fails when an input whose unmatched rows it emits, a full outer join's included, has " +
-        "an event time but no such cutoff. The checkpoint pins the value across restarts. " +
-        "Checkpoints written without this setting restore true.")
+        "global watermark, an input has a cutoff only when a conjunct that, written as " +
+        "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
+        "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
+        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
+        "across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

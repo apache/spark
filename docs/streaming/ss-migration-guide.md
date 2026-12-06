@@ -193,18 +193,19 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     that input, the restart only logs a warning, and the rows stored before it are never
     evicted.
 
-- Since Spark 4.5, a stream-stream join removes a row from its state only by a time range in
-  which the other input's watermarked time is added, such as
-  `leftTime > rightTime - INTERVAL 5 SECONDS`, so that the range moves forward with that
+- Since Spark 4.5, a stream-stream join removes a row from its state only by a time range that,
+  written as `leftTime > ...`, adds the other input's watermarked time, such as
+  `leftTime > rightTime - INTERVAL 5 SECONDS` or
+  `CAST(leftTime AS LONG) - CAST(rightTime AS LONG) > 2`, so that the range moves forward with that
   watermark. Two other kinds of conditions no longer remove rows:
   - A condition without the other input's time, such as `CAST(leftTime AS LONG) > 10`. Earlier
     versions kept every row above that fixed time, whatever the other conditions allowed, so a
     left outer join with `leftTime > rightTime - INTERVAL 5 SECONDS AND
     CAST(leftTime AS LONG) > 10` never output its unmatched left rows. It now outputs them.
-  - A condition in which the other input's time is subtracted, such as
-    `CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100`. Earlier versions removed rows that
-    later rows of the other input still matched, so the join lost those matches. It now keeps
-    them.
+  - A condition that, written as `leftTime > ...`, subtracts the other input's time, such as
+    `CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100`, which reads
+    `leftTime > 100 - rightTime`. Earlier versions removed rows that later rows of the other
+    input still matched, so the join lost those matches. It now keeps them.
 
   A new outer join without a watermark in the join keys whose only time ranges are of these two
   kinds now fails in its first micro-batch, because it would never output its unmatched rows. A
