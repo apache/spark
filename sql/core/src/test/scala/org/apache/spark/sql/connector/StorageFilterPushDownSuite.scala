@@ -33,6 +33,7 @@ import org.apache.spark.sql.internal.connector.StorageFilterImpl
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BinaryType, DoubleType, LongType, StructType}
 import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.util.sketch.BloomFilter
 
 /**
  * Covers the storage-filter contract for a data source v2 scan. With
@@ -166,6 +167,40 @@ class StorageFilterPushDownSuite
           "the reader must have dropped rows, otherwise the filter did nothing")
       }
     }
+  }
+
+  Seq(false, true).foreach { aqe =>
+    test(s"SPARK-62673: the scan reports the expected false positive rate of its bloom filter " +
+        s"(AQE $aqe)") {
+      // A bloom filter sized for 10 items at a rate of 30%. The one key it gets gives it a rate
+      // well over the 0.1 ppm the metric shows at least.
+      withBloomJoin(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "10",
+          SQLConf.RUNTIME_BLOOM_FILTER_FPP.key -> "0.3") {
+        val plan = runBloomJoin()
+        val scan = scanOf(plan)
+        val fpps = scan.storageFilters.map(StorageFilterPlanning.withSubqueryResults).flatMap(
+          _.collect { case BloomFilterMightContain(Literal(bytes: Array[Byte], _), _) =>
+            BloomFilter.readFrom(bytes).expectedFpp()
+          })
+        assert(fpps.size == 1 && fpps.head > 1e-6,
+          s"test setup: the scan must get one bloom filter with a noticeable rate: $fpps\n$plan")
+        assert(scan.metrics(StorageFilterPlanning.EXPECTED_FPP_METRIC).value ==
+          StorageFilterPlanning.expectedFppValue(fpps.head))
+      }
+    }
+  }
+
+  test("SPARK-62673: the expected false positive rate metric keeps the largest rate it is set " +
+      "to, and 0.1 ppm at least") {
+    val (_, metric) = StorageFilterPlanning.expectedFppMetric(spark.sparkContext)
+    // An average metric leaves out zeros, so a rate under 0.1 ppm shows as 0.1.
+    StorageFilterPlanning.setExpectedFpp(metric, 1e-9)
+    assert(metric.value == 1)
+    StorageFilterPlanning.setExpectedFpp(metric, 0.25)
+    assert(metric.value == 2500000)
+    StorageFilterPlanning.setExpectedFpp(metric, 0.01)
+    assert(metric.value == 2500000)
   }
 
   Seq(false, true).foreach { columnar =>

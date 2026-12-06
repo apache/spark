@@ -679,7 +679,9 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
     } else {
       None
     }
-  } ++ storageFilterMetrics ++ driverMetrics
+  } ++ storageFilterMetrics ++ driverMetrics ++
+    // Not one of `driverMetrics`, which `sendDriverMetrics` posts even when nothing set them.
+    Option.when(storageFilters.nonEmpty)(StorageFilterPlanning.expectedFppMetric(sparkContext))
 
   // The format creates these, and this node carries them into `metrics` for the SQL UI.
   protected lazy val storageFilterMetrics: Map[String, SQLMetric] = if (storageFilters.nonEmpty) {
@@ -854,6 +856,13 @@ case class FileSourceScanExec(
       createBucketedReadRDD(relation.bucketSpec.get, readFile, dynamicallySelectedPartitions)
     } else {
       createReadRDD(readFile, dynamicallySelectedPartitions)
+    }
+    // Only where the format builds the reader that applies the storage filters.
+    if (storageFilterReader.isDefined) {
+      StorageFilterPlanning.maxExpectedFpp(preparedStorageFilters).foreach { fpp =>
+        StorageFilterPlanning.reportExpectedFpp(
+          sparkContext, longMetric(StorageFilterPlanning.EXPECTED_FPP_METRIC), fpp)
+      }
     }
     sendDriverMetrics()
     readRDD
