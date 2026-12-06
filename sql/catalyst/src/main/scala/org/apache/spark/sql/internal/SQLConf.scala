@@ -10330,6 +10330,23 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED =
+    buildConf("spark.sql.optimizer.mergeSingleInsertDeferredConstantFolding.enabled")
+      .internal()
+      .doc("When true, single-clause insert-only MERGE can use MergeRows to defer " +
+        "constant-folding failures. A failing constant in a value is evaluated only for rows " +
+        "the clause selects, and one in the condition only for unmatched source rows that " +
+        "reach the clause. Subquery, window, scalar Python UDF and external UDF values, and " +
+        "queries excluding ConstantFolding, keep the Project plan and eager folding. This " +
+        "probes supported expressions during analysis and can prevent source-condition " +
+        "pushdown and nested-field pruning of source columns, increasing scan and join work. " +
+        "When false, it keeps the Project rewrite and eager constant folding without the " +
+        "analysis-time probe.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val INSERT_INTO_NESTED_TYPE_COERCION_ENABLED =
     buildConf("spark.sql.insertNestedTypeCoercion.enabled")
       .internal()

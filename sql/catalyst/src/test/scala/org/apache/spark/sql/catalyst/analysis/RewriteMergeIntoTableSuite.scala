@@ -1,0 +1,350 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.catalyst.analysis
+
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+
+import org.apache.spark.api.python.PythonEvalType
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.dsl.expressions._
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
+import org.apache.spark.sql.catalyst.plans.{LeftAnti, PlanTest}
+import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTable
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DoubleType, LongType, NullType, StringType, StructType}
+
+class RewriteMergeIntoTableSuite extends PlanTest {
+  private val source = LocalRelation($"sourceId".long)
+  private val key = source.output.head
+  private val table = new InMemoryRowLevelOperationTable(
+    "target", new StructType().add("id", LongType), Array.empty, Collections.emptyMap())
+  private val target = DataSourceV2Relation.create(table, None, None)
+  private val joinCondition = key === target.output.head
+
+  private def rewrite(actions: Seq[InsertAction]): InsertOnlyMerge = {
+    val plan = MergeIntoTable(target, source, joinCondition, Nil, actions, Nil,
+      withSchemaEvolution = false)
+    assert(plan.resolved && plan.aligned)
+    RewriteMergeIntoTable(plan).asInstanceOf[InsertOnlyMerge]
+  }
+
+  private def rewriteWithFallback(actions: Seq[InsertAction]): InsertOnlyMerge = {
+    withSQLConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
+      rewrite(actions)
+    }
+  }
+
+  private def insert(condition: Expression, value: Expression = key): InsertAction = {
+    InsertAction(Some(condition), Seq(Assignment(target.output.head, value)))
+  }
+
+  namedGridTest("skip the single-insert folding probe when disabled")(
+      Map("default" -> None, "explicit false" -> Some("false"))) { setting =>
+    val settings = setting.toSeq.map(
+      SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> _)
+    withSQLConf((Seq(SQLConf.ANSI_ENABLED.key -> "true") ++ settings): _*) {
+      assert(!SQLConf.get.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED))
+      val evaluations = new AtomicInteger()
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val condition = key > CountingConstant(evaluations) && bad === 1L
+      val result = rewrite(Seq(insert(condition, bad)))
+      val project = result.query.asInstanceOf[Project]
+      comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == bad)
+      assert(evaluations.get() == 0)
+    }
+  }
+
+  namedGridTest("preserve the projection when prepared constants fold")(Map(
+    "cast" -> (key > Cast(Literal("5"), LongType)),
+    "runtime replaceable" ->
+      (Cast(key, DoubleType) > new TryDivide(Literal(10.0), Literal(2.0))),
+    "current date" ->
+      (CurrentDate(Some("UTC")) === Cast(Literal("today"), DateType, Some("UTC"))),
+    "current timezone" -> (CurrentTimeZone() === Literal("UTC"))
+  )) { condition =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val result = rewriteWithFallback(Seq(insert(condition)))
+      val project = result.query.asInstanceOf[Project]
+      val join = project.child.asInstanceOf[Join]
+      assert(join.joinType == LeftAnti)
+      comparePlans(join.left, Filter(condition, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == key)
+    }
+  }
+
+  test("push a safe condition below the anti join when only the value fails to fold") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val result = rewriteWithFallback(Seq(insert(key > Cast(Literal("5"), LongType), bad)))
+      val rows = result.query.asInstanceOf[MergeRows]
+      assert(rows.notMatchedInstructions.head.condition == TrueLiteral)
+      assert(rows.notMatchedInstructions.head.outputs.head.head == bad)
+      comparePlans(rows.child.asInstanceOf[Join].left,
+        Filter(key > Cast(Literal("5"), LongType), source))
+    }
+  }
+
+  gridTest("preserve the projection and skip folding for lifted UDF values")(for {
+    enabled <- Seq(None, Some(false), Some(true))
+    conditionKind <- Seq("safe", "current user", "conjuncts", "null")
+    udfKind <- Seq("Python", "external")
+  } yield (enabled, conditionKind, udfKind)) { case (enabled, conditionKind, udfKind) =>
+    val settings = enabled.toSeq.map(value =>
+      SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> value.toString)
+    withSQLConf((Seq(SQLConf.ANSI_ENABLED.key -> "true") ++ settings): _*) {
+      val evaluations = new AtomicInteger()
+      val rejected = Cast(key, StringType) === Lower(CurrentUser())
+      val condition = conditionKind match {
+        case "safe" => key > 5L
+        case "current user" => rejected
+        case "conjuncts" => key > 5L && rejected
+        case "null" => Literal(null)
+      }
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val udf = udfKind match {
+        case "Python" => PythonUDF("udf", null, LongType, Seq(key), PythonEvalType.SQL_BATCHED_UDF,
+          udfDeterministic = true)
+        case "external" => ExternalUserDefinedFunction(Some("udf"), null, Array.emptyByteArray,
+          LongType, Seq(key), udfDeterministic = true, udfNullable = true)
+      }
+      val value = udf + (CountingConstant(evaluations) + bad)
+      val result = rewrite(Seq(insert(condition, value)))
+      val project = result.query.asInstanceOf[Project]
+      val booleanCond = if (condition.dataType == NullType) {
+        Cast(condition, BooleanType)
+      } else {
+        condition
+      }
+      comparePlans(project.child.asInstanceOf[Join].left, Filter(booleanCond, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == value)
+      assert(evaluations.get() == 0)
+    }
+  }
+
+  gridTest("push safe conjuncts of a condition that cannot be folded")(
+      Seq("current user", "conditional failure", "failure")) { rejectedKind =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val rejected = rejectedKind match {
+        case "current user" => Cast(key, StringType) === Lower(CurrentUser())
+        case "conditional failure" => If(key > 0L, bad === 1L, FalseLiteral)
+        case "failure" => bad === 1L
+      }
+      val lowerBound = key > Cast(Literal("5"), LongType)
+      val upperBound = key < 10L
+      val condition = lowerBound && rejected && upperBound
+      val result = rewriteWithFallback(Seq(insert(condition)))
+      val rows = result.query.asInstanceOf[MergeRows]
+      comparePlans(rows.child.asInstanceOf[Join].left,
+        Filter(lowerBound && upperBound, source))
+      assert(rows.notMatchedInstructions.head.condition == rejected)
+      assert(!rejected.exists(_.containsTag(ConstantFolding.FAILED_TO_EVALUATE)))
+    }
+  }
+
+  gridTest("keep rejected throwable conditions intact above the anti join")(for {
+    conditionKind <- Seq("raise error", "assert true", "division after throwable rejection")
+    withBounds <- Seq(false, true)
+  } yield (conditionKind, withBounds)) { case (conditionKind, withBounds) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val current = Cast(key, StringType) === Lower(CurrentUser())
+      val error = RaiseError(Literal("negative"))
+      val rejected = conditionKind match {
+        case "raise error" =>
+          current && If(key < 0L, Cast(error, BooleanType), TrueLiteral)
+        case "assert true" =>
+          current && IsNull(AssertTrue(key > 0L))
+        case "division after throwable rejection" =>
+          val bad = IntegralDivide(Literal(1L), Literal(0L))
+          If(key > 0L, bad === 1L, IsNull(error)) &&
+            Divide(Cast(key, DoubleType), Cast(key - 1L, DoubleType)) > 1.0
+      }
+      val condition = if (withBounds) key > 5L && rejected && key < 10L else rejected
+      assert(condition.throwable)
+      val result = rewriteWithFallback(Seq(insert(condition)))
+      val rows = result.query.asInstanceOf[MergeRows]
+      comparePlans(rows.child.asInstanceOf[Join].left, source)
+      assert(rows.notMatchedInstructions.head.condition == condition)
+    }
+  }
+
+  test("preserve source filtering when a throwable condition passes the whole folding check") {
+    val condition = key > 0L && If(key < 0L,
+      Cast(RaiseError(Literal("negative")), BooleanType), TrueLiteral)
+    assert(condition.throwable)
+    val result = rewriteWithFallback(Seq(insert(condition)))
+    val project = result.query.asInstanceOf[Project]
+    comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
+  }
+
+  gridTest("keep folds of current catalog, database, path and user functions in MergeRows")(for {
+    current <- Seq(CurrentDatabase(), CurrentCatalog(), CurrentUser(), CurrentPath())
+    inCondition <- Seq(false, true)
+  } yield (current, inCondition)) { case (current, inCondition) =>
+    val value = Cast(current, LongType)
+    val action = if (inCondition) insert(key > value) else insert(TrueLiteral, value)
+    val result = rewriteWithFallback(Seq(action))
+    val rows = result.query.asInstanceOf[MergeRows]
+    if (inCondition) {
+      comparePlans(rows.child.asInstanceOf[Join].left, source)
+    }
+  }
+
+  gridTest("push conditions comparing a source column with a current function")(for {
+    current <- Seq(CurrentDatabase(), CurrentCatalog(), CurrentUser(), CurrentPath())
+    failingValue <- Seq(false, true)
+  } yield (current, failingValue)) { case (current, failingValue) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val condition = Cast(key, StringType) === current
+      val value = if (failingValue) IntegralDivide(Literal(1L), Literal(0L)) else key
+      val result = rewriteWithFallback(Seq(insert(condition, value)))
+      val join = result.query match {
+        case rows: MergeRows =>
+          assert(failingValue)
+          assert(rows.notMatchedInstructions.head.condition == TrueLiteral)
+          rows.child.asInstanceOf[Join]
+        case project: Project =>
+          assert(!failingValue)
+          project.child.asInstanceOf[Join]
+      }
+      comparePlans(join.left, Filter(condition, source))
+    }
+  }
+
+  namedGridTest("preserve the projection for subqueries and window values")(Map(
+    "scalar subquery" -> ScalarSubquery(LocalRelation($"subqueryId".long)),
+    "window" -> Cast(WindowExpression(RowNumber(), WindowSpecDefinition(
+      Nil, Seq(SortOrder(key, Ascending)),
+      SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow))), LongType)
+  )) { value =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val condition = If(key > 0L, TrueLiteral, bad === 1L)
+      val result = rewriteWithFallback(Seq(insert(condition, value)))
+      val project = result.query.asInstanceOf[Project]
+      comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == value)
+    }
+  }
+
+  test("reuse folded constants in the condition and values") {
+    val evaluations = new AtomicInteger()
+    val condition = CountingConstant(evaluations) > 0L
+    val result = rewriteWithFallback(Seq(insert(condition, CountingConstant(evaluations))))
+    assert(evaluations.get() == 2)
+    ConstantFolding(result)
+    assert(evaluations.get() == 2)
+  }
+
+  test("preserve runtime-replaceable wrappers in analyzed values") {
+    val value = new Nvl(key, Literal(0L))
+    val result = rewriteWithFallback(Seq(insert(TrueLiteral, value)))
+    val project = result.query.asInstanceOf[Project]
+    assert(project.projectList.head.asInstanceOf[Alias].child == value)
+  }
+
+  test("do not fold expressions when ConstantFolding is excluded") {
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName) {
+      val evaluations = new AtomicInteger()
+      val condition = key > CountingConstant(evaluations)
+      val value = CountingConstant(evaluations)
+      val result = rewriteWithFallback(Seq(insert(condition, value)))
+      val project = result.query.asInstanceOf[Project]
+      comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == value)
+      assert(evaluations.get() == 0)
+    }
+  }
+
+  test("preserve the projection for failing constants when ConstantFolding is excluded") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName) {
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val condition = bad === 1L
+      val result = rewriteWithFallback(Seq(insert(condition, bad)))
+      val project = result.query.asInstanceOf[Project]
+      comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
+      assert(project.projectList.head.asInstanceOf[Alias].child == bad)
+    }
+  }
+
+  test("leave current-time values for the optimizer") {
+    val value = Cast(CurrentTimestamp(), LongType, Some("UTC"))
+    val result = rewriteWithFallback(Seq(insert(TrueLiteral, value)))
+    val project = result.query.asInstanceOf[Project]
+    assert(project.projectList.head.asInstanceOf[Alias].child == value)
+  }
+
+  gridTest("keep failed folds in MergeRows")(Seq("condition", "value", "if input", "if branch")) {
+      position =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val action = position match {
+        case "condition" => insert(bad === 1L)
+        case "value" => insert(TrueLiteral, bad)
+        case "if input" => insert(If(bad === 1L, key > 0L, key < 0L))
+        case "if branch" => insert(If(key > 0L, bad === 1L, FalseLiteral))
+      }
+      val result = rewriteWithFallback(Seq(action))
+      assert(result.query.isInstanceOf[MergeRows])
+      assert(!action.exists(_.containsTag(ConstantFolding.FAILED_TO_EVALUATE)))
+    }
+  }
+
+  test("multiple insert actions keep MergeRows") {
+    val result = rewrite(Seq(insert(key < 0L, Literal(0L)), insert(TrueLiteral)))
+    assert(result.query.isInstanceOf[MergeRows])
+  }
+
+  test("a conditional insert value keeps its own failed folds protected") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val value = If(key > 0L, key, IntegralDivide(Literal(1L), Literal(0L)))
+      val result = rewriteWithFallback(Seq(insert(TrueLiteral, value)))
+      val project = result.query.asInstanceOf[Project]
+      assert(project.projectList.head.asInstanceOf[Alias].child == value)
+    }
+  }
+
+  namedGridTest("preserve false and null insert conditions")(
+      Map("false" -> FalseLiteral, "boolean null" -> Literal.create(null, BooleanType),
+        "void null" -> Literal(null))) { condition =>
+    val result = rewriteWithFallback(Seq(insert(condition)))
+    val project = result.query.asInstanceOf[Project]
+    val expected = if (condition.dataType == NullType) Cast(condition, BooleanType) else condition
+    comparePlans(project.child.asInstanceOf[Join].left, Filter(expected, source))
+  }
+
+  private case class CountingConstant(evaluations: AtomicInteger)
+      extends LeafExpression with CodegenFallback {
+    override def foldable: Boolean = true
+    override def nullable: Boolean = false
+    override def dataType: DataType = LongType
+    override def eval(input: InternalRow): Any = {
+      evaluations.incrementAndGet()
+      5L
+    }
+  }
+}
