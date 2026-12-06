@@ -4753,6 +4753,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS =
+    buildConf("spark.sql.streaming.join.legacy.deriveNoCutoffThroughUnixTimeFunctions")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
+        "join derives no state cutoff from a range condition through unix_seconds, " +
+        "unix_millis, unix_micros, unix_timestamp or to_unix_timestamp of a timestamp. When " +
+        "false, it reads a comparison through them in their unit, lowers the cutoff by one " +
+        "unit for each call of the functions other than unix_micros, which round to their " +
+        "unit, and derives no cutoff when the comparison adds the times of both inputs. The " +
+        "checkpoint pins the value across restarts. Checkpoints written without this setting " +
+        "restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_JOIN_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.join.stateFormatVersion")
       .internal()

@@ -128,6 +128,22 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   Queries restarted from checkpoints written by earlier Spark versions keep their previous
   behavior.
 
+- Since Spark 4.5, a stream-stream join derives a state cutoff from a range condition through
+  `unix_seconds`, `unix_millis`, `unix_micros`, `unix_timestamp` and `to_unix_timestamp` of a
+  timestamp, as it does through a cast to a number. Earlier versions derived none, so an inner
+  join with such a condition kept its state without bound, and an outer or left semi join that
+  only such a condition bounds failed to start. Now the inner join evicts its state, and its output
+  watermark follows those cutoffs, so a stateful operator after it can emit later; the outer or
+  left semi join starts. A row stays one second or one millisecond longer for each call of the
+  functions other than `unix_micros`, since they round to their unit. A condition that adds the
+  times of both inputs, as in `unix_seconds(lt) + unix_seconds(rt) > c`, still gives no cutoff.
+  As with a cast, the join keeps the lowest cutoff of all the comparisons in its condition, so a
+  comparison through these functions that is looser than another one keeps rows as long as the
+  looser one needs: with both `lt >= rt - INTERVAL 10 MINUTES` and
+  `unix_seconds(lt) >= unix_seconds(rt) - 3600`, the join now keeps about an hour of state instead
+  of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
+  previous behavior.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, a new streaming query whose only stateful operator is a stream-stream join
