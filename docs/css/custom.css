@@ -206,7 +206,7 @@ section {
 }
 
 .spark-run-now .nav-link:focus,
-.nav-link:hover {
+.spark-run-now .nav-link:hover {
   color: #ffffff;
   border: 1px solid transparent;
 }
