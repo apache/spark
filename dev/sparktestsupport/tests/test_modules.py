@@ -38,11 +38,15 @@ class IsIgnoredFileTests(unittest.TestCase):
 
     def test_agent_docs_are_ignored(self):
         for path in [
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            "python/pyspark/ml/connect/AGENTS.md",
+            "python/pyspark/ml/connect/AGENTS.override.md",
             ".agents/pr-workflow.md",
             "sql/core/.agents/x.md",
             ".ignore",
             "python/.ignore",
-            "dev/agent_docs_lint.py",
         ]:
             self.assertTrue(modules.is_ignored_file(path), path)
         self.assertFalse(modules.is_ignored_file("x.agents/y.md"))

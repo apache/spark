@@ -46,6 +46,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/spark-test-image/lint/Dockerfile": {
                 modules.lint_js,
                 modules.lint_java,
+                modules.lint_agent_docs,
             },
             "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.lint_js},
             "ui-test/package.json": set(),
@@ -74,6 +75,30 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             "dev/checkstyle.xml": {modules.lint_java},
             "dev/lint-java": {modules.lint_java},
             "pom.xml": {modules.build, modules.lint_java},
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+
+    def test_lint_agent_docs_module_selection(self):
+        self.assertIn(
+            modules.ShellScriptTestGoal("dev/lint-agent-docs"),
+            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
+        )
+        cases = {
+            # Agent docs and the lint select only this module. A nested doc does not also select
+            # the module that owns its directory.
+            "AGENTS.md": {modules.lint_agent_docs},
+            "python/pyspark/ml/connect/CLAUDE.md": {modules.lint_agent_docs},
+            "python/pyspark/ml/connect/AGENTS.override.md": {modules.lint_agent_docs},
+            "sql/core/.agents/x.md": {modules.lint_agent_docs},
+            "dev/lint-agent-docs": {modules.lint_agent_docs},
+            "dev/lint/agent_docs/agent_docs_lint.py": {modules.lint_agent_docs},
+            # Similar non-agent-doc paths do not select this module.
+            "docs/NOT_AGENTS.md": {modules.docs},
+            "sql/core/.agents/skills/foo/SKILL.md": {modules.sql},
+            # Other ignored files still select nothing, even inside a module's directory.
+            "sql/core/README.md": set(),
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
