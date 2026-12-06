@@ -143,7 +143,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 
   // The left input is bounded only through a DATE column cast to TIMESTAMP. The cast takes the
   // session time zone, so the date of day 5 ends the range at day 5 08:00 UTC.
-  private def joinWithCastDate(joinType: String)
+  private def joinWithCastDate(joinType: String, cast: String = "CAST(leftDate AS TIMESTAMP)")
       : (MemoryStream[(Int, Long, Int)], MemoryStream[(Int, Long)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Long, Int)]
     val rightInput = MemoryStream[(Int, Long)]
@@ -154,8 +154,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     val right = rightInput.toDF().toDF("rightKey", "time")
       .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
       .withWatermark("rightTime", "1 hour")
-    val condition = expr(
-      "leftKey = rightKey AND rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)")
+    val condition = expr(s"leftKey = rightKey AND rightTime BETWEEN leftTime AND $cast")
     val result = left.join(right, condition, joinType)
       .select($"leftKey", $"rightTime".cast("long").as("matchTime"), $"leftTime".cast("long"))
     (leftInput, rightInput, result)
@@ -424,15 +423,20 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // The largest TIMESTAMP_NTZ lies beyond the TIMESTAMP range in Los Angeles.
+  // The largest TIMESTAMP_NTZ lies beyond the TIMESTAMP range in Los Angeles: its cast to
+  // TIMESTAMP there adds 8 hours to the largest local time.
+  private val largestTimestampNtz = java.time.LocalDateTime.of(294247, 1, 10, 4, 0, 54, 775807000)
+
   for (version <- Seq(2, 4)) {
     test(s"a row whose cast from timestamp_ntz overflows is never evicted, V$version") {
       withJoinConf(version) {
         withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          // A column, not a literal: try_cast of a non-null up-cast input is not nullable.
+          assert(Seq(largestTimestampNtz).toDF("v")
+            .selectExpr("try_cast(v AS TIMESTAMP)").head().isNullAt(0))
           val leftInput = MemoryStream[(Int, Long, String)]
           val rightInput = MemoryStream[(Int, Long)]
-          val bound = when($"end" === "max",
-            timestamp_micros(lit(Long.MaxValue)).cast("timestamp_ntz"))
+          val bound = when($"end" === "max", lit(largestTimestampNtz))
             .otherwise(to_timestamp_ntz($"end"))
           testStream(joinWithCastEnd(leftInput, rightInput, bound))(
             StreamProgressLockedActions(Seq(
@@ -445,6 +449,63 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
             // Eviction runs at the watermark of 940 s, and keeps the row above the range.
             AddData(rightInput, (9, 1000L)),
             CheckNewAnswer())
+        }
+      }
+    }
+  }
+
+  // try_cast gives NULL for a date beyond the TIMESTAMP range, in the condition as in eviction,
+  // so the row can never match: it is emitted on arrival and not stored.
+  for (version <- Seq(2, 4)) {
+    test(s"a row whose try_cast from date overflows is emitted on arrival, V$version") {
+      withJoinConf(version) {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          val day = 86400L
+          val (leftInput, rightInput, result) =
+            joinWithCastDate("left_outer", cast = "try_cast(leftDate AS TIMESTAMP)")
+          testStream(result)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, day, 5), (3, day, Int.MaxValue)),
+              AddData(rightInput, (1, 2 * day)))),
+            CheckNewAnswer(Row(3, null, day), Row(1, 2 * day, day)),
+            assertNumStateRows(total = 2, updated = 2))
+        }
+      }
+    }
+  }
+
+  // A checkpoint that restores the earlier eviction keeps evicting an input bounded only through a
+  // cast that can fail by its event time. A new checkpoint would not evict it, so the restart
+  // warning names the remedy, try_cast included.
+  test("V2 restart from the earlier eviction of an input bounded only through a cast that can " +
+      "fail names try_cast") {
+    withJoinConf(2) {
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withTempDir { checkpoint =>
+          val leftInput = MemoryStream[(Int, Long, String)]
+          val rightInput = MemoryStream[(Int, Long)]
+          withSQLConf(legacyEvictionKey -> "true") {
+            testStream(joinWithCastEnd(leftInput, rightInput, $"end"))(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              StreamProgressLockedActions(Seq(
+                AddData(leftInput, (1, 100L, "1970-01-01 00:33:20")),
+                AddData(rightInput, (9, 100L)))),
+              CheckNewAnswer(),
+              StopStream)
+          }
+          val logAppender = new LogAppender("earlier eviction through a string cast")
+          withLogAppender(logAppender, level = Some(Level.WARN)) {
+            testStream(joinWithCastEnd(leftInput, rightInput, $"end"))(
+              StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+              AddData(rightInput, (9, 100L)),
+              CheckNewAnswer(),
+              StopStream)
+          }
+          val earlierEviction = warnings(logAppender, earlierEvictionWarning)
+          assert(earlierEviction.nonEmpty && earlierEviction.forall { w =>
+            w.contains(unevaluableBoundRemedy) &&
+              w.contains("use `try_cast` for a cast that can fail")
+          })
         }
       }
     }

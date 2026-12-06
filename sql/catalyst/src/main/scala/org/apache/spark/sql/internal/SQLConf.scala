@@ -4779,10 +4779,10 @@ object SQLConf {
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
         "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
-        "TIMESTAMP, scans its index from the beginning in every micro-batch. The state of an " +
-        "input evicted by a cast is ordered by the value of the cast, so all rows of a join key " +
-        "with the same value, such as one DATE, share one entry, which the join rewrites whole " +
-        "when it marks or removes a matched row of it. NOTE: version 1 is DEPRECATED and " +
+        "TIMESTAMP, scans its index from the beginning in every micro-batch. The state of such " +
+        "an input is ordered by the value of that column or cast, so all rows of a join key with " +
+        "the same value, such as one DATE, share one entry, which the join rewrites whole when " +
+        "it marks or removes a matched row of it. NOTE: version 1 is DEPRECATED and " +
         "should not be explicitly set by users.")
       .version("3.0.0")
       .intConf

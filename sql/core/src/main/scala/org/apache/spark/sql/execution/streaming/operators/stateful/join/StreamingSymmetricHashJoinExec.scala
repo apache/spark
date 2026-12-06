@@ -28,7 +28,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
@@ -477,7 +477,8 @@ case class StreamingSymmetricHashJoinExec(
               log" Its join condition bounds that input only through a column or expression " +
                 log"that state eviction cannot evaluate exactly, so also bound the event time " +
                 log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
-                log"for example a column that `timestamp_seconds` computes before the join."
+                log"for example a column that `timestamp_seconds` computes before the join, or " +
+                log"use `try_cast` for a cast that can fail."
             } else {
               log""
             }
@@ -979,7 +980,7 @@ case class StreamingSymmetricHashJoinExec(
     // test the event time that the condition need not bound, see StreamingJoinHelper.stateEviction.
     private[this] val isEvictionColumnNull: UnsafeRow => Boolean = stateWatermarkPredicate match {
       case Some(JoinStateValueWatermarkPredicate(LessThanOrEqual(column, _), _, _, true)) =>
-        Predicate.create(IsNull(column), inputAttributes).eval _
+        Predicate.create(StreamingJoinHelper.evictionNullTest(column), inputAttributes).eval _
       case _ => _ => false
     }
 
@@ -989,7 +990,8 @@ case class StreamingSymmetricHashJoinExec(
     // micro-batch in the legacy mode does, so it evicts such a row once its cutoff reaches 0.
     private[this] val stateValueWatermarkPredicateFunc = stateWatermarkPredicate match {
       case Some(JoinStateValueWatermarkPredicate(expr @ LessThanOrEqual(column, _), _, _, true)) =>
-        Predicate.create(Or(expr, IsNull(column)), inputAttributes).eval _
+        Predicate.create(Or(expr, StreamingJoinHelper.evictionNullTest(column)), inputAttributes)
+          .eval _
       case Some(JoinStateValueWatermarkPredicate(expr, _, _, _)) =>
         Predicate.create(expr, inputAttributes).eval _
       case _ =>

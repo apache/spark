@@ -22,7 +22,7 @@ import java.time.Duration
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, EvalMode, Expression, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, EvalMode, Expression, IsNull, Literal, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
 import org.apache.spark.sql.catalyst.expressions.{ToUnixTimestamp, UnixMicros, UnixMillis}
 import org.apache.spark.sql.catalyst.expressions.{UnixSeconds, UnixTimestamp}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
@@ -30,8 +30,8 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LeafNode, Statistics}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, TimestampLTZNanosType, TimestampNTZType, TimestampType, VariantType, YearMonthIntervalType}
-import org.apache.spark.unsafe.types.CalendarInterval
+import org.apache.spark.sql.types.{BooleanType, CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, VariantType, YearMonthIntervalType}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal}
 
 class StreamingJoinHelperSuite extends AnalysisTest {
 
@@ -206,6 +206,40 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       _.getMessage.getFormattedMessage.contains("Error trying to extract state constraint")))
   }
 
+  test("eviction value of a cast maps a value beyond the TIMESTAMP range to its end") {
+    import StreamingJoinHelper.evictionValue
+    def nanos(micros: Long): Literal =
+      Literal(TimestampNanosVal.fromParts(micros, 0.toShort), TimestampNTZNanosType(9))
+    // In -08:00 the largest value lies above the range, and in +09:00 the smallest below it.
+    Seq(
+      (nanos(Long.MaxValue), "-08:00", Long.MaxValue),
+      (nanos(Long.MinValue), "+09:00", Long.MinValue),
+      (nanos(0L), "-08:00", 8L * 3600 * 1000000)).foreach { case (value, zone, expected) =>
+      val cast = Cast(value, TimestampType, Some(zone), EvalMode.ANSI)
+      assert(evictionValue(cast).eval() === expected, s"$value $zone")
+    }
+    assert(evictionValue(Cast(Literal(null, TimestampNTZNanosType(9)), TimestampType,
+      Some("-08:00"), EvalMode.ANSI)).eval() === null)
+    // A cast in TRY mode is read as it is: NULL for a value beyond the range.
+    val tryCast = Cast(Literal(Int.MaxValue, DateType), TimestampType, Some("UTC"), EvalMode.TRY)
+    assert(evictionValue(tryCast) == tryCast)
+    assert(evictionValue(tryCast).eval() === null)
+  }
+
+  test("the NULL test of an eviction value tests the source of a cast outside TRY mode") {
+    import StreamingJoinHelper.{evictionNullTest, evictionValue}
+    val leftDate = AttributeReference("leftDate", DateType)()
+    val leftSec = AttributeReference("leftSec", LongType)()
+    val expiry = AttributeReference("expiry", TimestampType)()
+    assert(evictionNullTest(evictionValue(Cast(leftDate, TimestampType, Some("UTC")))) ==
+      IsNull(leftDate))
+    assert(evictionNullTest(evictionValue(Cast(leftSec, TimestampType, Some("UTC")))) ==
+      IsNull(leftSec))
+    val tryCast = Cast(leftDate, TimestampType, Some("UTC"), EvalMode.TRY)
+    assert(evictionNullTest(evictionValue(tryCast)) == IsNull(tryCast))
+    assert(evictionNullTest(expiry) == IsNull(expiry))
+  }
+
   test("state value watermark column prefers the event time, then TIMESTAMP columns and casts") {
     val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = metadata)()
@@ -238,9 +272,10 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     def stringCast(mode: EvalMode.Value): Cast =
       Cast(leftString, TimestampType, Some("UTC"), mode)
     val leftDouble = AttributeReference("leftDouble", DoubleType)()
+    val leftFloat = AttributeReference("leftFloat", FloatType)()
     val leftVariant = AttributeReference("leftVariant", VariantType)()
     for {
-      source <- Seq(leftString, leftDouble, leftVariant)
+      source <- Seq(leftString, leftDouble, leftFloat, leftVariant)
       mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY)
     } {
       val cast = Cast(source, TimestampType, Some("UTC"), mode)

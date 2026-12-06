@@ -305,6 +305,10 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             }.flatMap { lateWatermark =>
               cutoff(Some(lateWatermark)).map(math.min(_, lateWatermark))
             }
+            // TODO: For a cast from DATE outside TRY mode, state formats 1 to 3 convert every
+            //  stored row's date in each eviction. The start of a day never decreases with the
+            //  date, so `date <= d`, with d the latest date whose start of day in the cast's time
+            //  zone is at or below the cutoff, computed once per micro-batch, evicts the same rows.
             watermarkExpression(Some(eviction.evicted), Some(stateValueWatermark)).map { e =>
               JoinStateValueWatermarkPredicate(
                 e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
@@ -412,13 +416,18 @@ object StreamingSymmetricHashJoinHelper extends Logging {
 
   /**
    * What state format version 4 orders the state of an input by. It follows from how the input is
-   * evicted, see [[JoinStateOrder.apply]], so it depends on the plan only. The operator metadata
+   * evicted, see [[JoinStateOrder.apply]], so it depends on the plan and on the join's
+   * [[JoinEvictionRules]]: the legacy mode, which the session's
+   * `spark.sql.streaming.statefulOperator.allowMultiple` sets, and the confs that the offset log
+   * restores, such as `spark.sql.streaming.join.legacy.evictByEventTime`. The operator metadata
    * records it for each input, and a restart whose query orders the state otherwise fails, see
    * [[StreamingSymmetricHashJoinExec.validateNewMetadata]]. The one exception is a change to random
    * buckets, which index nothing, on an input whose unmatched rows the join does not emit: the
    * restarted query still reads every stored row of a key, so it only logs a warning, since those
-   * rows only stay in state. The order does not depend on the session time zone: the zone changes
-   * the value of a cutoff, never whether a column has one. Two orders are equal when they order the
+   * rows only stay in state. Only the order of an input evicted by a cast whose value depends on
+   * the session time zone, such as a cast from DATE or TIMESTAMP_NTZ, records that zone, so a
+   * restart in another zone fails; the other orders record no zone, since the zone changes the
+   * value of their cutoff, never whether a column has one. Two orders are equal when they order the
    * state the same way: `name` only appears in error messages.
    *
    * A checkpoint's state is stored in this order, so any change to how the order or the eviction

@@ -436,6 +436,17 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
+   * Whether a row's eviction value is NULL, so that the row can never match. For a picked cast
+   * outside TRY mode, that is whether its source column is NULL: through [[evictionValue]], such a
+   * cast is NULL exactly when its source is, and testing the source spares converting each row.
+   */
+  def evictionNullTest(evicted: Expression): Expression = evicted match {
+    case If(IsNull(source), Literal(null, _), _) => IsNull(source)
+    case c: Cast if c.evalMode != EvalMode.TRY => IsNull(c.child)
+    case e => IsNull(e)
+  }
+
+  /**
    * The state value watermark of a column, or of a cast of a column. A cast is solved as itself,
    * so that only a comparison of the cast bounds it, not another expression of its column.
    */
