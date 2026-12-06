@@ -489,6 +489,10 @@ a:hover {
     widows: 3;
     page-break-after: avoid;
   }
+
+  .navbar {
+    display: none;
+  }
 }
 
 *,
