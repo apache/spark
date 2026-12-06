@@ -9015,18 +9015,15 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a V1 file source scan normalizes the CHAR and VARCHAR values it returns, " +
-        "instead of a projection above the scan. Other relations keep the projection. The " +
-        "read-side CHAR padding or checks apply as they do with the projection. The filters on " +
-        "the columns that the scan does not normalize run before the padding or checks, as " +
-        "with the projection, so a row that they discard is not checked. A filter that reads a " +
-        "normalized column, a non-deterministic filter, a filter with a subquery, and a filter " +
-        "that can fail written after one of those run after the padding or checks, so under " +
-        "standard CHAR/VARCHAR semantics an overlong value fails the query even if only such a " +
-        "filter would have discarded its row. A scan that normalizes a column returns rows " +
-        "instead of columnar batches, and is offered no storage filters, not even for a column " +
-        "it does not normalize. The metadata-only optimization does not answer from a " +
-        "normalized partition column.")
+      .doc("When true, V1 file source scans and DSv2 batch scans normalize the CHAR and VARCHAR " +
+        "values they return, instead of a projection above the scan. Other relations keep the " +
+        "projection. Built-in V1 Parquet and ORC scans can return columnar batches when only " +
+        "top-level values need normalization. A V1 batch scan can offer storage filters on " +
+        "columns it does not normalize. A normalizing DSv2 batch scan returns rows and does " +
+        "not push filters on normalized columns, joins, aggregates or top-N. A V1 file scan " +
+        "returns rows when it normalizes nested values or must evaluate " +
+        "filters before standard CHAR/VARCHAR length checks. The metadata-only optimization " +
+        "does not answer from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

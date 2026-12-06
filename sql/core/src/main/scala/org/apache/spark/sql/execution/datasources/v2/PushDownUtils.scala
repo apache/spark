@@ -28,7 +28,6 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeS
 import org.apache.spark.sql.catalyst.plans.logical.SampleMethod
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, InternalRowComparableWrapper}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.{IdentityTransform, SortOrder, Transform}
@@ -858,9 +857,17 @@ object PushDownUtils extends Logging {
       schema: StructType,
       relation: DataSourceV2Relation): Seq[AttributeReference] = {
     val nameToAttr = Utils.toMap(relation.output.map(_.name), relation.output)
-    val cleaned = CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema)
-    toAttributes(cleaned).map { a =>
-      val orig = nameToAttr(a.name)
+    schema.map { field =>
+      val orig = nameToAttr(field.name)
+      // The analyzed column, including a metadata column, determines its representation. The
+      // read schema determines the layout: do not restore nested fields the source pruned.
+      val keepTypes = CharVarcharUtils.hasCharVarchar(orig.dataType)
+      val readField = CharVarcharUtils.charVarcharField(field, keepTypes)
+      val dataType = if (keepTypes) {
+        CharVarcharUtils.restoreCharVarcharType(readField.dataType, orig.dataType)
+      } else {
+        readField.dataType
+      }
       // Keep exprId. Drop __CHAR_VARCHAR_TYPE_STRING only when the relation
       // attribute already has none; keep it otherwise. This runs in the
       // optimizer with no second padding pass, so re-stamping a cleaned
@@ -870,11 +877,11 @@ object PushDownUtils extends Logging {
       // cleaned metadata across versioned-table refresh, so a padded
       // relation still arrives unstamped. Do not key off the session conf.
       val metadata = if (CharVarcharUtils.getRawTypeString(orig.metadata).isEmpty) {
-        CharVarcharUtils.cleanMetadata(a.metadata)
+        CharVarcharUtils.cleanMetadata(readField.metadata)
       } else {
-        a.metadata
+        readField.metadata
       }
-      a.withExprId(orig.exprId).withMetadata(metadata)
+      AttributeReference(readField.name, dataType, readField.nullable, metadata)(orig.exprId)
     }
   }
 }
