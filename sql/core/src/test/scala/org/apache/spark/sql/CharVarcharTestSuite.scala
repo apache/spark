@@ -4461,7 +4461,14 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     }
   }
 
+  // Whether the scan normalizes the CHAR/VARCHAR values it returns, see
+  // DSV2CharVarcharScanTestSuite.
+  protected def readSideInScan: Boolean = false
+
   private def withPrunedV2CharRelation(body: (DataFrame, DataSourceV2Relation) => Unit): Unit = {
+    // A scan that normalizes the values keeps the raw types of the relation, which it normalizes
+    // by, instead of cleaning them for a projection above it.
+    assume(!readSideInScan, "the relation keeps its raw types for the scan that normalizes")
     withTable("std_v2_prune") {
       sql(s"CREATE TABLE std_v2_prune (c CHAR(5), extra INT) USING $format")
       sql("INSERT INTO std_v2_prune VALUES ('ab', 1)")
@@ -4552,5 +4559,18 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         assertPrunedScanCharMarker(df, expectMarker = true)
       }
     }
+  }
+}
+
+/**
+ * Runs the DSv2 tests with the scan that normalizes the CHAR and VARCHAR values it returns, see
+ * spark.sql.charVarchar.readSideInScan.enabled.
+ */
+@DataSourceV2Test
+class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
+  override protected def readSideInScan: Boolean = true
+
+  protected override def sparkConf = {
+    super.sparkConf.set(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key, "true")
   }
 }

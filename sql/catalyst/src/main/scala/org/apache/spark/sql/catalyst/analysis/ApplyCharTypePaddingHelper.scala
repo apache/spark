@@ -50,9 +50,11 @@ object ApplyCharTypePaddingHelper {
 
   private[sql] def readSidePadding(
       relation: LogicalPlan,
-      cleanedRelation: () => LogicalPlan): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
+      cleanedRelation: () => LogicalPlan,
+      pad: Attribute => Expression = CharVarcharUtils.addPaddingForScan)
+      : (LogicalPlan, Seq[(Attribute, Attribute)]) = {
     val projectList = relation.output.map { attr =>
-      CharVarcharUtils.addPaddingForScan(attr) match {
+      pad(attr) match {
         case ne: NamedExpression => ne
         case other => Alias(other, attr.name)(explicitMetadata = Some(attr.metadata))
       }

@@ -18,9 +18,10 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * The read-side normalization that a scan applies to the CHAR and VARCHAR values it returns.
@@ -60,6 +61,19 @@ private[sql] object CharVarcharReadMode {
   }
 }
 
+/** How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet. */
+private[sql] case class CharVarcharReadPolicy(
+    mode: Option[CharVarcharReadMode],
+    inScan: Boolean,
+    firstClassTypes: Boolean)
+
+private[sql] object CharVarcharReadPolicy {
+  def fromConf(conf: SQLConf): CharVarcharReadPolicy = CharVarcharReadPolicy(
+    CharVarcharReadMode.fromConf(conf),
+    conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
+    conf.charVarcharFirstClassTypes)
+}
+
 /**
  * A column of a scan output whose values the scan normalizes.
  *
@@ -79,9 +93,10 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *
  * A scan is meant to derive it from its output attributes and to apply it to the rows or the
  * columnar batches it returns, so that the scan keeps ordinary attributes in the logical plan,
- * without a normalization projection above it. FileSourceScanExec uses it (SPARK-62526) when
- * spark.sql.charVarchar.readSideInScan.enabled is on, and only for V1 file source relations. With
- * the setting off, and for DSv2, Hive table, other V1 and external lookup relations,
+ * without a normalization projection above it. FileSourceScanExec (SPARK-62526), BatchScanExec,
+ * and the planning of a DSv2 V1 fallback scan (RowDataSourceScanExec) and local scan use it when
+ * spark.sql.charVarchar.readSideInScan.enabled is on, for V1 file source relations and DSv2
+ * relations. With the setting off, and for Hive table, other V1 and external lookup relations,
  * ApplyCharTypePadding normalizes in a projection above the relation. The descriptor holds no
  * attributes, so it does not depend on the attribute IDs of the scan. It is only valid for the
  * output it was derived from, which a scan passes where the layout of its rows matters.
@@ -146,6 +161,84 @@ private[sql] case class CharVarcharReadNormalization(
   def rowProjection(input: Seq[Attribute]): UnsafeProjection = {
     UnsafeProjection.create(normalizedExprs(input))
   }
+
+  /**
+   * A V1 fallback encodes external Rows before the scan filters and normalizes them. Defer an
+   * encoder's CHAR/VARCHAR conversion only if the scan checks that leaf against the same type.
+   * A different encoder type can pad or trim the value before the scan checks its declared type.
+   */
+  def externalRowEncoderOutput(input: Seq[AttributeReference]): Seq[AttributeReference] = {
+    if (mode != CharVarcharReadMode.Check) return input
+
+    def defer(encoded: StringType, checked: StringType): StringType = encoded match {
+      case c: CharType if c == checked => c.toStringType
+      case v: VarcharType if v == checked => v.toStringType
+      case _ => encoded
+    }
+    input.zipWithIndex.map { case (attr, i) =>
+      rawTypeByOrdinal.get(i).fold(attr) { dt =>
+        attr.withDataType(CharVarcharUtils.mapStringLeaves(attr.dataType, dt)(defer))
+      }
+    }
+  }
+
+  def isTopLevel: Boolean =
+    columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
+
+  private lazy val mapKeyColumns: Seq[NormalizedColumn] = columns.filter { column =>
+    column.rawType.existsRecursively {
+      case m: MapType => CharVarcharReadNormalization.needsNormalization(m.keyType, mode)
+      case _ => false
+    }
+  }
+
+  /** Whether normalizing a referenced column can make distinct map keys equal. */
+  def normalizesMapKeys(output: Seq[Attribute], references: AttributeSet): Boolean =
+    mapKeyColumns.exists(c => references.contains(output(c.ordinal)))
+
+  /** Columns whose length check or duplicate map key check can fail on read. */
+  def failableColumns: Seq[NormalizedColumn] = mode match {
+    case CharVarcharReadMode.Check => columns
+    case CharVarcharReadMode.Padding if mapKeyColumns.nonEmpty &&
+        SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY) == SQLConf.MapKeyDedupPolicy.EXCEPTION =>
+      mapKeyColumns
+    case _ => Nil
+  }
+
+  /**
+   * Whether a scan can normalize its columnar batches as well as its rows. It can if each column
+   * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
+   * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
+   * the expressions of [[normalizedExprs]]. A scan that filters rows before checking their
+   * lengths also uses the row path, where it can explicitly apply the filters first.
+   */
+  def supportsColumnar(hasPreNormalizationFilters: Boolean): Boolean = {
+    isTopLevel && !hasPreNormalizationFilters
+  }
+
+  /**
+   * The normalization of the values of each column, as pairs of the ordinal of a column and the
+   * function that normalizes one of its values, for the columns where [[supportsColumnar]] holds.
+   * The caller handles nulls. The functions are the ones that the expressions of
+   * [[normalizedExprs]] call on a top-level column, so the batch and the row paths agree.
+   */
+  def columnarFunctions: Seq[(Int, UTF8String => UTF8String)] = {
+    require(isTopLevel, s"The columns to normalize are not top-level: $columns")
+    columns.map { column =>
+      val normalize: UTF8String => UTF8String = (column.rawType, mode) match {
+        case (c: CharType, CharVarcharReadMode.Padding) =>
+          value => CharVarcharCodegenUtils.readSidePadding(value, c.length)
+        case (c: CharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.charTypeReadSideCheck(value, c.length)
+        case (v: VarcharType, CharVarcharReadMode.Check) =>
+          value => CharVarcharCodegenUtils.varcharTypeReadSideCheck(value, v.length)
+        case (rawType, _) =>
+          throw SparkException.internalError(
+            s"No read-side normalization of the type ${rawType.catalogString} under $mode")
+      }
+      column.ordinal -> normalize
+    }
+  }
 }
 
 private[sql] object CharVarcharReadNormalization {
@@ -176,12 +269,12 @@ private[sql] object CharVarcharReadNormalization {
   }
 
   /**
-   * The normalization of a file scan with output attributes `scanOutput`, given the output of its
-   * relation. The scan's attributes take their metadata from the file schema, which may lack the
-   * raw types that the relation output carries, so the raw types come from the relation attribute
-   * with the same exprId. A column that `isRead` rejects, such as a partition column that the
-   * query does not use, is left as it is: nothing consumes its value, so the scan does not pay
-   * for its normalization, or fail on its check.
+   * The normalization of a scan with output attributes `scanOutput`, given the output of its
+   * relation. The scan's attributes may take their metadata from the schema of the data, which may
+   * lack the raw types that the relation output carries, so the raw types come from the relation
+   * attribute with the same exprId. A column that `isRead` rejects, such as a partition column
+   * that the query does not use, is left as it is: nothing consumes its value, so the scan does
+   * not pay for its normalization, or fail on its check.
    */
   def fromScanOutput(
       mode: CharVarcharReadMode,

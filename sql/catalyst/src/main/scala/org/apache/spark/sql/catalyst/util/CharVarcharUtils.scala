@@ -82,7 +82,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * re-construct the original data type with CharType/VarcharType later when needed.
    */
   def replaceCharVarcharWithStringInSchema(st: StructType): StructType = {
-    replaceCharVarcharWithStringInSchema(st, replaceCharVarcharWithString)
+    charVarcharSchema(st, SQLConf.get.charVarcharFirstClassTypes)
   }
 
   /**
@@ -92,21 +92,68 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * CHAR/VARCHAR types are enabled.
    */
   def replaceCharVarcharWithStringInSchemaAlways(st: StructType): StructType = {
-    replaceCharVarcharWithStringInSchema(st, replaceCharVarcharWithStringAlways)
+    charVarcharSchema(st, firstClassTypes = false)
   }
 
-  private def replaceCharVarcharWithStringInSchema(
+  /** Builds annotated fields in the representation a relation was analyzed with. */
+  private[sql] def charVarcharSchema(
       st: StructType,
-      replace: DataType => DataType): StructType = {
-    StructType(st.map { field =>
-      if (hasCharVarchar(field.dataType)) {
-        val metadata = new MetadataBuilder().withMetadata(field.metadata)
-          .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, field.dataType.catalogString).build()
-        field.copy(dataType = replace(field.dataType), metadata = metadata)
-      } else {
-        field
+      firstClassTypes: => Boolean,
+      fromTableColumns: Boolean = false): StructType = {
+    lazy val keepTypes = firstClassTypes
+    StructType(st.map(charVarcharField(_, keepTypes, fromTableColumns)))
+  }
+
+  private[sql] def charVarcharField(
+      field: StructField,
+      firstClassTypes: => Boolean,
+      fromTableColumns: Boolean = false): StructField = {
+    if (hasCharVarchar(field.dataType)) {
+      val metadata = new MetadataBuilder().withMetadata(field.metadata)
+        .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, field.dataType.catalogString).build()
+      val dt = if (firstClassTypes) field.dataType else {
+        replaceCharVarcharWithStringAlways(field.dataType)
       }
-    })
+      field.copy(dataType = dt, metadata = metadata)
+    } else if (fromTableColumns && field.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
+        firstClassTypes) {
+      // Some tables (e.g. JDBC) report fields converted to STRING by the session that loaded
+      // them. Their metadata holds the declaration for a new read using first-class types.
+      val declared = getRawType(field.metadata).get
+      field.copy(dataType = restoreCharVarcharType(field.dataType, declared))
+    } else {
+      field
+    }
+  }
+
+  /**
+   * Restores the string types that expressions were analyzed against, even when the reader
+   * reports different bounds. Keeps the reader's layout, metadata, nullability and collation.
+   */
+  private[sql] def restoreCharVarcharType(dt: DataType, declared: DataType): DataType = {
+    if (dt == declared) dt else mapStringLeaves(dt, declared) { (read, target) =>
+      if (read.collationId == target.collationId) target else read
+    }
+  }
+
+  /** Transforms matching string leaves without adding fields omitted by pruning. */
+  private[util] def mapStringLeaves(dt: DataType, declared: DataType)(
+      f: (StringType, StringType) => StringType): DataType = {
+    def recur(read: DataType, target: DataType): DataType = mapStringLeaves(read, target)(f)
+    (dt, declared) match {
+      case (s: StringType, d: StringType) => f(s, d)
+      case (StructType(fields), struct: StructType) =>
+        StructType(fields.map { field =>
+          struct.getFieldIndex(field.name).fold(field) { i =>
+            field.copy(dataType = recur(field.dataType, struct(i).dataType))
+          }
+        })
+      case (a: ArrayType, d: ArrayType) =>
+        a.copy(elementType = recur(a.elementType, d.elementType))
+      case (m: MapType, d: MapType) =>
+        m.copy(keyType = recur(m.keyType, d.keyType), valueType = recur(m.valueType, d.valueType))
+      case _ => dt
+    }
   }
 
   /**

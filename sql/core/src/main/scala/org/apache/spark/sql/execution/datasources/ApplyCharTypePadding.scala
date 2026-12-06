@@ -26,8 +26,10 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan,
   OverwriteByExpression, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, REPLACE_DATA, WRITE_DELTA}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharUtils}
+import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
   ExtractV2Table}
@@ -45,6 +47,7 @@ import org.apache.spark.sql.internal.SQLConf
 object ApplyCharTypePadding extends Rule[LogicalPlan] {
 
   private val readSidePaddingOverrideWarned = new AtomicBoolean(false)
+  private val v2TablePadding = TreeNodeTag[Boolean]("v2TablePadding")
 
   private def warnReadSidePaddingOverride(): Unit = {
     if (readSidePaddingOverrideWarned.compareAndSet(false, true)) {
@@ -73,13 +76,13 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       case Some(mode) =>
         // A DELETE that is not rewritten as a row-level operation does not read its table, so
         // the table is not padded, and the condition gets the padding instead, see
-        // padDeleteConditions. Under the flag, every plan reads its file sources through the
-        // scan, which normalizes the values it returns, so that all reads of a table have the
-        // same shape and a cache entry that one of them created answers the others. The source
-        // query of a V1 CTAS, of an INSERT into an InsertableRelation and of INSERT OVERWRITE
-        // DIRECTORY is an inner child of its command, and is padded when the command runs and
-        // analyzes it; the source query of an INSERT into a file source table is a child of its
-        // command, and this rule pads it in the same run.
+        // padDeleteConditions. Under the flag, every plan reads its file sources and DSv2 batch
+        // sources through the scan, which normalizes the values it returns, so that all reads of
+        // a table have the same shape and a cache entry that one of them created answers the
+        // others. The source query of a V1 CTAS, of an INSERT into an InsertableRelation and of
+        // INSERT OVERWRITE DIRECTORY is an inner child of its command, and is padded when the
+        // command runs and analyzes it; the source query of an INSERT into a file source table is
+        // a child of its command, and this rule pads it in the same run.
         val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
         val newPlan = padRelations(plan, mode, scanOwned = flagOn)
         padRowLevelConditions(padDeleteConditions(
@@ -90,8 +93,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     }
   }
 
-  // Pads the relations of `plan`. A scan-owned file relation is read through the scan, see
-  // scanOwnedRead; the other relations keep the projection of readSidePadding.
+  // Pads the relations of `plan`. A scan-owned file or DSv2 batch relation is read through the
+  // scan, see scanOwnedRead and padV2Read; the other relations keep the projection of
+  // readSidePadding.
   private def padRelations(
       plan: LogicalPlan,
       mode: CharVarcharReadMode,
@@ -109,9 +113,12 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       case r: LogicalRelation =>
         ApplyCharTypePaddingHelper.readSidePadding(r, () =>
           r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+      // A DSv2 relation that records a read mode was analyzed already, and keeps the mode it was
+      // analyzed with, as a LogicalRelation does.
+      case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
+        r -> Nil
       case r: DataSourceV2Relation =>
-        ApplyCharTypePaddingHelper.readSidePadding(r, () =>
-          r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)))
+        padV2Read(r)
       // A lookup-only table is read through an external lookup join, which evaluates the
       // padding projection on the lookup results.
       case r: ExternalLookupRelation =>
@@ -136,6 +143,44 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     relation.copy(charVarcharReadMode = Some(mode)) -> Nil
   }
 
+  // Row-level operation scans follow the same policy as ordinary batch reads. A column that
+  // ResolveRowLevelCommandAssignments cleaned to preserve its stored value has no raw type here.
+  private def padV2Read(r: DataSourceV2Relation): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
+    r.readPolicy.mode match {
+      case None => r -> Nil
+      case Some(mode) if r.readPolicy.inScan && r.table.capabilities.contains(
+          TableCapability.BATCH_READ) =>
+        if (CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined) {
+          r.copy(charVarcharReadMode = Some(mode)) -> Nil
+        } else {
+          r -> Nil
+        }
+      case Some(mode) =>
+        val padded = ApplyCharTypePaddingHelper.readSidePadding(r,
+          () => r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata)),
+          attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes)
+          }.getOrElse(attr))
+        if (padded._1.isInstanceOf[Project]) padded._1.setTagValue(v2TablePadding, true)
+        padded
+    }
+  }
+
+  /** Only the analyzer's table padding projection, not a cached query's own SELECT list. */
+  private[sql] def stripV2TablePadding(plan: LogicalPlan): LogicalPlan = plan match {
+    case p @ Project(_, r: DataSourceV2Relation) if p.containsTag(v2TablePadding) => r
+    case other => other
+  }
+
+  /** Rebuild a whole-table cache against its new schema with the original analysis policy. */
+  private[sql] def refreshedTableRead(r: DataSourceV2Relation, table: Table): LogicalPlan = {
+    val refreshed = r.copy(table = table, output = r.outputForRefreshedTable(table),
+      charVarcharReadMode = None)
+    val read = padV2Read(refreshed)._1
+    read.setAnalyzed()
+    read
+  }
+
   /**
    * The plan that analysis builds for `relation` when the scan does not normalize: the relation
    * without its read mode, below the padding projection of that mode. The projection keeps the
@@ -145,22 +190,46 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   private[sql] def withReadModeAsProjection(relation: LogicalRelation): LogicalPlan = {
     relation.charVarcharReadMode match {
       case Some(mode) =>
-        val projectList = relation.output.map { attr =>
-          CharVarcharUtils.getRawType(attr.metadata).map { rawType =>
-            CharVarcharUtils.addPaddingForScan(
-              attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType)) match {
-              case ne: NamedExpression => ne
-              case other =>
-                Alias(other, attr.name)(
-                  exprId = attr.exprId, explicitMetadata = Some(attr.metadata))
-            }
-          }.getOrElse(attr)
+        readModeAsProjection(relation.output, mode) { output =>
+          relation.copy(output = output, charVarcharReadMode = None)
         }
-        Project(projectList, relation.copy(
-          output = relation.output.map(CharVarcharUtils.cleanAttrMetadata),
-          charVarcharReadMode = None))
       case None => relation
     }
+  }
+
+  /**
+   * The plan that analysis builds for `relation` when the scan does not normalize: the relation
+   * without its read mode, below the padding projection of that mode. See
+   * [[withReadModeAsProjection]] for a file source relation.
+   */
+  private[sql] def withReadModeAsProjection(relation: DataSourceV2Relation): LogicalPlan = {
+    relation.charVarcharReadMode match {
+      case Some(mode) =>
+        readModeAsProjection(relation.output, mode) { output =>
+          relation.copy(output = output, charVarcharReadMode = None)
+        }
+      case None => relation
+    }
+  }
+
+  // The projection of `mode` over the output of a relation, over the relation that `child` builds
+  // from the output with the attributes cleaned of their raw types.
+  private def readModeAsProjection(
+      output: Seq[AttributeReference],
+      mode: CharVarcharReadMode)(
+      child: Seq[AttributeReference] => LogicalPlan): LogicalPlan = {
+    val projectList = output.map { attr =>
+      CharVarcharUtils.getRawType(attr.metadata).map { rawType =>
+        CharVarcharUtils.addPaddingForScan(
+          attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType)) match {
+          case ne: NamedExpression => ne
+          case other =>
+            Alias(other, attr.name)(
+              exprId = attr.exprId, explicitMetadata = Some(attr.metadata))
+        }
+      }.getOrElse(attr)
+    }
+    Project(projectList, child(output.map(CharVarcharUtils.cleanAttrMetadata)))
   }
 
   /**
@@ -221,7 +290,17 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   // projects directly on top of the read relation.
   private def targetColumnPaddings(query: LogicalPlan): AttributeMap[Expression] = {
     AttributeMap(query.collect {
-      case Project(projectList, ExtractV2Table(_: RowLevelOperationTable)) =>
+      case r @ ExtractV2Table(_: RowLevelOperationTable) if r.readNormalization.isDefined =>
+        // The query reads normalized values directly from the scan. The connector and the
+        // runtime group filter instead evaluate the command condition against stored values.
+        val norm = r.readNormalization.get
+        norm.columns.map { column =>
+          val attr = r.output(column.ordinal)
+          attr -> CharVarcharUtils.addPaddingForScan(CharVarcharUtils.cleanAttrMetadata(attr),
+            column.rawType, norm.mode, r.readPolicy.firstClassTypes)
+        }
+      case Project(projectList, r @ ExtractV2Table(_: RowLevelOperationTable))
+          if r.charVarcharReadMode.isEmpty =>
         projectList.collect {
           case alias: Alias if hasRawType(alias) =>
             val padded = alias.child.transform {

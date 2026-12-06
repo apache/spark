@@ -17,8 +17,14 @@
 
 package org.apache.spark.sql.connector
 
+import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.InSubquery
+import org.apache.spark.sql.catalyst.planning.DeltaBasedRowLevelOperation
+import org.apache.spark.sql.catalyst.trees.TreePattern.DYNAMIC_PRUNING_EXPRESSION
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
+import org.apache.spark.sql.connector.read.LocalScan
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.tags.DataSourceV2Test
@@ -180,6 +186,40 @@ class DeltaBasedUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase {
   test("update runtime group filtering (AQE disabled)") {
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       checkUpdateRuntimeGroupFiltering()
+    }
+  }
+
+  test("SPARK-62532: no raw group filter above a local scan that pads a CHAR group key") {
+    withCharReadPadding(inScan = true) {
+      sql(s"""CREATE TABLE $tableNameAsString (pk INT NOT NULL, id INT, dep CHAR(3))
+             |PARTITIONED BY (dep)
+             |TBLPROPERTIES ('supports-deltas'='true', 'use-local-row-level-scan'='true')
+             |""".stripMargin)
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $tableNameAsString VALUES (1, 0, 'hr'), (2, 0, 'it')")
+      }
+
+      withSQLConf(
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> "true") {
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(s"UPDATE $tableNameAsString SET pk = pk, id = length(dep), dep = dep WHERE pk = 1")
+        }
+        val plan = qe.optimizedPlan
+        val read = plan.collectFirst {
+          case DeltaBasedRowLevelOperation(_, _, Some(_), r: DataSourceV2ScanRelation)
+              if r.scan.isInstanceOf[LocalScan] => r
+        }.getOrElse(fail(s"expected a delta group condition and local scan: $plan"))
+        assert(read.relation.charVarcharReadMode.contains(CharVarcharReadMode.Padding))
+        assert(read.runtimeFilterAttrs.map(_.name).toSet == Set("dep"))
+        assert(!plan.containsPattern(DYNAMIC_PRUNING_EXPRESSION), plan)
+      }
+
+      // The matching raw key is 'hr', but the local scan returns 'hr ' to the UPDATE.
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1, 3, "hr "), Row(2, 0, "it")))
+      }
     }
   }
 
