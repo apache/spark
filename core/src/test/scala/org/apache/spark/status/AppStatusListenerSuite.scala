@@ -1986,6 +1986,47 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     }
   }
 
+  test("SPARK-62646: Subtract the sizes of a block removed from a BlockManager") {
+    val listener = new AppStatusListener(store, conf, true)
+    val bm = BlockManagerId("1", "1.example.com", 42)
+    listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+      new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
+    val level = StorageLevel.MEMORY_AND_DISK
+    val rddBlock1 = RddBlock(1, 1, 1L, 2L)
+    val rddBlock2 = RddBlock(1, 2, 3L, 4L)
+    val rddInfo = new RDDInfo(rddBlock1.rddId, "rdd1", 2, level, false, Nil)
+    val stage = new StageInfo(0, 0, "stage0", 2, Seq(rddInfo), Nil, "details0",
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+    Seq(rddBlock1, rddBlock2).foreach { block =>
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm, block.blockId, level, block.memSize, block.diskSize)))
+    }
+    val broadcast = BroadcastBlockId(1L, "piece0")
+    listener.onBlockUpdated(SparkListenerBlockUpdated(
+      BlockUpdatedInfo(bm, broadcast, level, 5L, 6L)))
+    // BlockManager reports a removed block with its sizes and with replication 0, which keeps
+    // the memory and disk flags of its storage level.
+    val removedLevel = StorageLevel(level.toInt, 0)
+    listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+      bm, rddBlock1.blockId, removedLevel, rddBlock1.memSize, rddBlock1.diskSize)))
+    listener.onBlockUpdated(SparkListenerBlockUpdated(
+      BlockUpdatedInfo(bm, broadcast, removedLevel, 5L, 6L)))
+
+    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+      assert(exec.info.memoryUsed == rddBlock2.memSize)
+      assert(exec.info.diskUsed == rddBlock2.diskSize)
+    }
+    check[RDDStorageInfoWrapper](rddBlock1.rddId) { wrapper =>
+      assert(wrapper.info.memoryUsed == rddBlock2.memSize)
+      assert(wrapper.info.diskUsed == rddBlock2.diskSize)
+      val dist = wrapper.info.dataDistribution.get.head
+      assert(dist.memoryUsed == rddBlock2.memSize)
+      assert(dist.diskUsed == rddBlock2.diskSize)
+    }
+  }
+
   test("SPARK-34877 - check YarnAmInfoEvent is populated correctly") {
     def checkInfoPopulated(listener: AppStatusListener,
        logUrlMap: Map[String, String], processId: String): Unit = {
