@@ -374,6 +374,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RewriteAsOfJoin,
       RewriteNearestByJoin,
       EvalInlineTables,
+      EvalGapFillCurrentTimeValues,
       ReplaceTranspose,
       RewriteCollationJoin
     )
@@ -1666,8 +1667,12 @@ object ColumnPruning extends Rule[LogicalPlan] {
         !w.query.outputSet.subsetOf(w.references) =>
       w.withPrunedQuery(prunedChild(w.query, w.references))
 
-    // prune unrequired references
-    case p @ Project(_, g: Generate) if p.references != g.outputSet =>
+    // prune unrequired references. This also prunes a child column that neither the Project nor
+    // the generator reads when the Project reads the whole Generate output, as after
+    // FoldablePropagation frees a generator input. The generic Project case below would keep the
+    // old pass-through positions for the pruned child.
+    case p @ Project(_, g: Generate) if p.references != g.outputSet ||
+        !g.child.outputSet.subsetOf(p.references ++ g.generator.references) =>
       val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
       val newChild = prunedChild(g.child, requiredAttrs)
       val unrequired = g.generator.references -- p.references
