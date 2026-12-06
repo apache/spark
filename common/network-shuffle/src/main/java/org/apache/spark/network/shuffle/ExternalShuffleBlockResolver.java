@@ -248,7 +248,7 @@ public class ExternalShuffleBlockResolver {
     }
     for (String localDir : localDirs) {
       try {
-        canonicalLocalDirs.put(localDir, new File(localDir).getCanonicalFile().toPath());
+        canonicalLocalDirs.put(localDir, LocalDirValidator.realPath(new File(localDir)));
       } catch (IOException e) {
         logger.warn("Failed to resolve local dir {}; will resolve it at each use", localDir, e);
       }
@@ -472,11 +472,11 @@ public class ExternalShuffleBlockResolver {
    * check only.
    */
   private boolean isContained(ExecutorShuffleInfo executor, File file) throws IOException {
-    Path canonicalFile = file.getCanonicalFile().toPath();
+    Path canonicalFile = LocalDirValidator.realPath(file);
     for (String localDir : executor.localDirs) {
       Path canonicalDir = canonicalLocalDirs.get(localDir);
       if (canonicalDir == null) {
-        canonicalDir = new File(localDir).getCanonicalFile().toPath();
+        canonicalDir = LocalDirValidator.realPath(new File(localDir));
       }
       if (canonicalFile.startsWith(canonicalDir)) {
         return true;

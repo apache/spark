@@ -18,9 +18,11 @@
 package org.apache.spark.network.shuffle;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 
 import org.apache.spark.network.util.JavaUtils;
+import org.junit.Assume;
 import org.junit.Test;
 
 import static org.junit.Assert.*;
@@ -109,6 +111,36 @@ public class LocalDirValidatorSuite {
       assertThrows("validate must reject a localDir scoped to a different application",
         IllegalArgumentException.class,
         () -> validator.validate(new String[] { otherAppDir.getPath() }, "app0"));
+    } finally {
+      JavaUtils.deleteRecursively(root);
+    }
+  }
+
+  /**
+   * realPath() resolves a path like getCanonicalFile(): an existing path, a path through a link
+   * and a path with a missing tail, and it fails for a path that cannot be resolved.
+   */
+  @Test
+  public void realPathResolvesLikeGetCanonicalFile() throws Exception {
+    File root = Files.createTempDirectory("ess-real-path").toFile();
+    try {
+      File dir = new File(root, "a/b");
+      assertTrue("precondition: directory created", dir.mkdirs());
+      File link = new File(root, "link");
+      try {
+        Files.createSymbolicLink(link.toPath(), new File(root, "a").toPath());
+      } catch (UnsupportedOperationException | IOException e) {
+        Assume.assumeTrue("symlinks unsupported on this filesystem", false);
+      }
+      for (File file : new File[] { dir, new File(link, "b"), new File(link, "b/missing/x") }) {
+        assertEquals(file.getCanonicalFile().toPath(), LocalDirValidator.realPath(file));
+      }
+
+      File loopA = new File(root, "loopA");
+      File loopB = new File(root, "loopB");
+      Files.createSymbolicLink(loopA.toPath(), loopB.toPath());
+      Files.createSymbolicLink(loopB.toPath(), loopA.toPath());
+      assertThrows(IOException.class, () -> LocalDirValidator.realPath(new File(loopA, "x")));
     } finally {
       JavaUtils.deleteRecursively(root);
     }

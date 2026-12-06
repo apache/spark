@@ -19,6 +19,7 @@ package org.apache.spark.network.shuffle;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -73,7 +74,7 @@ class LocalDirValidator {
   private void validateContained(String localDir, String appId) {
     Path canonical;
     try {
-      canonical = new File(localDir).getCanonicalFile().toPath();
+      canonical = realPath(new File(localDir));
     } catch (IOException e) {
       throw new IllegalArgumentException(
         "localDirs entry could not be canonicalized: " + localDir, e);
@@ -112,7 +113,7 @@ class LocalDirValidator {
           continue;
         }
         try {
-          roots.add(new File(root).getCanonicalFile().toPath());
+          roots.add(realPath(new File(root)));
         } catch (IOException e) {
           logger.warn("Ignoring local dir root that could not be canonicalized: {}",
             root);
@@ -120,5 +121,31 @@ class LocalDirValidator {
       }
     }
     return roots;
+  }
+
+  /**
+   * Resolves {@code file} like {@link File#getCanonicalFile()}, but with {@link Path#toRealPath},
+   * which does not use the canonical path cache that Java 8 and 11 keep by default
+   * ({@code sun.io.useCanonCaches}). That cache can return the earlier form of a path for up to
+   * 30 seconds after another process replaced it, for example a directory swapped for a link. A
+   * missing tail is kept as it is, as getCanonicalFile() does.
+   */
+  static Path realPath(File file) throws IOException {
+    Path existing = file.getAbsoluteFile().toPath();
+    Path missingTail = null;
+    while (true) {
+      try {
+        Path real = existing.toRealPath();
+        return missingTail == null ? real : real.resolve(missingTail).normalize();
+      } catch (NoSuchFileException e) {
+        Path parent = existing.getParent();
+        if (parent == null) {
+          throw e;
+        }
+        Path name = existing.getFileName();
+        missingTail = missingTail == null ? name : name.resolve(missingTail);
+        existing = parent;
+      }
+    }
   }
 }
