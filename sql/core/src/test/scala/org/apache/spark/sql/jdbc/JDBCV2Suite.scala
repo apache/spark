@@ -1791,8 +1791,7 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "year(date1) = 2022 AND quarter(date1) = 2")
     checkFiltersRemoved(df2)
     val expectedPlanFragment2 =
-      "[DATE1 IS NOT NULL, EXTRACT(YEAR FROM DATE1) = 2022, " +
-        "EXTRACT(QUARTER FROM DATE1) = 2]"
+      "[DATE1 IS NOT NULL, DATE1 >= 18993, DATE1 < 19358, EXTRACT(QUARTER FROM DATE1) = 2]"
     checkPushedInfo(df2, expectedPlanFragment2)
     checkAnswer(df2, Seq(Row("amy"), Row("alex")))
 
