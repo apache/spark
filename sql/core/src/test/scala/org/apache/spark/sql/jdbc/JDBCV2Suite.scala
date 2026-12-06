@@ -19,7 +19,7 @@ package org.apache.spark.sql.jdbc
 
 import java.lang.reflect.Proxy
 import java.sql.{Connection, DatabaseMetaData, DriverManager}
-import java.util.{HexFormat, Properties}
+import java.util.{HexFormat, Properties, TimeZone}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1638,6 +1638,145 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     }
   }
 
+  test("SPARK-58372: fractional to integral cast pushed down to H2 truncates like Spark") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // Each value is between 1 and 2 (bonus / 800 up to 1.625, salary / 8000 up to 1.5), so
+      // truncation gives 1 everywhere while H2's own cast rounds some of them to 2.
+      Seq("bonus / 800", "salary / 8000").foreach { expr =>
+        val filtered = sql(s"SELECT name FROM h2.test.employee WHERE CAST($expr AS INT) = 1")
+        checkFiltersRemoved(filtered)
+        checkAnswer(filtered,
+          Seq(Row("amy"), Row("alex"), Row("cathy"), Row("david"), Row("jen")))
+
+        val aggregated = sql(s"SELECT SUM(CAST($expr AS INT)) FROM h2.test.employee")
+        checkAggregateRemoved(aggregated)
+        checkAnswer(aggregated, Seq(Row(5L)))
+      }
+    }
+  }
+
+  test("SPARK-58372: tasks compile pushed filters as pushdown did") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val allRows = Seq(Row("amy"), Row("alex"), Row("cathy"), Row("david"), Row("jen"))
+      val df = withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "false") {
+        val df = sql("SELECT name FROM h2.test.employee WHERE CAST(bonus / 800 AS INT) = 1")
+        checkFiltersRemoved(df)
+        checkAnswer(df, allRows)
+        df
+      }
+      // Recompiling in the tasks under the legacy conf would drop TRUNC, so H2 would round.
+      withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+        checkAnswer(df, allRows)
+      }
+
+      // `inputFiles` pushes the filter down without planning the scan. Recompiling the filter
+      // without the legacy conf would refuse it, so it would drop out of the WHERE clause.
+      val datetimeDf =
+        withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+          val df = sql("SELECT name FROM h2.test.datetime WHERE CAST(time1 AS BIGINT) < 0")
+          df.inputFiles
+          df
+        }
+      withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "false") {
+        // H2 rejects the legacy SQL, so the error shows the filter reached the database.
+        val e = intercept[SparkException](datetimeDf.collect())
+        assert(e.getMessage.contains("TIMESTAMP to BIGINT"))
+      }
+    }
+  }
+
+  test("SPARK-61543: casts between TIMESTAMP and wall-clock values are pushed only when the " +
+      "session and JVM zones have the same rules") {
+    withTable("h2.test.ts_cast") {
+      sql("CREATE TABLE h2.test.ts_cast (id INT, s VARCHAR(32), d DATE, ts TIMESTAMP)")
+      // Inserted in the America/Los_Angeles session; row 1's `ts` is already June 26 in UTC.
+      sql("INSERT INTO h2.test.ts_cast VALUES " +
+        "(1, '2026-06-25 18:00:00', DATE '2026-06-25', TIMESTAMP '2026-06-25 18:00:00'), " +
+        "(2, '2026-06-26 01:00:00', DATE '2026-06-26', TIMESTAMP '2026-06-26 01:00:00')")
+      val filters = Seq(
+        "s >= TIMESTAMP '2026-06-26 00:00:00'",
+        "d IN (TIMESTAMP '2026-06-26 00:00:00', TIMESTAMP '2026-06-27 00:00:00')",
+        "CAST(s AS TIMESTAMP_NTZ) IN " +
+          "(TIMESTAMP '2026-06-26 01:00:00', TIMESTAMP '2026-06-27 00:00:00')",
+        "CAST(ts AS DATE) = d")
+      def read(filter: String, pushDown: Boolean): DataFrame =
+        spark.read.option("pushDownPredicate", pushDown.toString).table("h2.test.ts_cast")
+          .where(filter).select("id")
+      def check(filter: String, pushed: Boolean): Unit = {
+        val df = read(filter, pushDown = true)
+        checkFiltersRemoved(df, removed = pushed)
+        val expected = read(filter, pushDown = false)
+        assert(!expected.isEmpty)
+        checkAnswer(df, expected)
+      }
+
+      // The test JVM zone is America/Los_Angeles; US/Pacific has the same rules.
+      for (sessionTz <- Seq("UTC", "America/Los_Angeles", "US/Pacific");
+           java8Api <- Seq(true, false); filter <- filters) {
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz,
+            SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          withClue(s"session=$sessionTz java8API=$java8Api filter=$filter") {
+            check(filter, pushed = sessionTz != "UTC")
+          }
+        }
+      }
+
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+        check("CAST(s AS TIMESTAMP_LTZ(9)) >= CAST('2026-06-26 00:00:00' AS TIMESTAMP_LTZ(9))",
+          pushed = false)
+      }
+
+      // The legacy flag writes session-zone literals, so it keeps the casts compared with them,
+      // but only when the Data Source V2 legacy conf also translates casts in another zone.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true",
+          SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+        filters.take(3).foreach { filter =>
+          withClue(s"legacy filter=$filter") { check(filter, pushed = false) }
+        }
+        withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          filters.take(3).foreach { filter =>
+            withClue(s"legacy filter=$filter") { check(filter, pushed = true) }
+          }
+        }
+      }
+
+      // Tasks compile the pushed cast and its literal under the flag the scan was planned with.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true") {
+        val df = withSQLConf(
+            SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true",
+            SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          val df = read(filters.head, pushDown = true)
+          checkFiltersRemoved(df)
+          df
+        }
+        checkAnswer(df, Seq(Row(2)))
+      }
+
+      // Tasks running in another session time zone must not drop the cast the scan pushed.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          val df = sql(s"SELECT id FROM h2.test.ts_cast WHERE ${filters.head}")
+          checkFiltersRemoved(df)
+          df
+        }
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          checkAnswer(df, Seq(Row(2)))
+        }
+      }
+    }
+  }
+
   test("scan with filter push-down with date time functions") {
     val df1 = sql("SELECT name FROM h2.test.datetime WHERE " +
       "dayofyear(date1) > 100 AND dayofmonth(date1) > 10 ")
@@ -1718,6 +1857,44 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "PushedTopN: ORDER BY [EXTRACT(DAY_OF_YEAR FROM DATE1) ASC NULLS FIRST] LIMIT 1,"
     checkPushedInfo(df9, expectedPlanFragment9)
     checkAnswer(df9, Seq(Row("alex")))
+  }
+
+  // time1 is midnight in the JVM default zone (America/Los_Angeles in tests), which is 21:00 of the
+  // previous day in Pacific/Honolulu. A zone-dependent field of a TIMESTAMP must be evaluated in
+  // the session time zone, not pushed to the source (which evaluates it in its own zone).
+  // ANSI is pinned because `dayofmonth(time1)` casts `time1` to DATE and only an ANSI cast is
+  // translated to a V2 cast: without it the cast is never pushed, whatever the time zone.
+  private def checkDatetimeFieldsInSessionTimeZone(fixed: Boolean): Unit = {
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Pacific/Honolulu",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      // hour(time1) is 21 for both rows in Honolulu (midnight LA -> 21:00 of the previous day).
+      val hour = sql("SELECT name FROM h2.test.datetime WHERE hour(time1) = 21")
+      checkFiltersRemoved(hour, removed = !fixed)
+      checkAnswer(hour, if (fixed) Seq(Row("amy"), Row("alex")) else Seq.empty)
+      // dayofmonth(time1) reads CAST(time1 AS DATE); in Honolulu amy -> 18, alex -> 17.
+      val day = sql("SELECT name FROM h2.test.datetime WHERE dayofmonth(time1) = 18")
+      checkFiltersRemoved(day, removed = !fixed)
+      checkAnswer(day, if (fixed) Seq(Row("amy")) else Seq(Row("alex")))
+      // date1 fields do not depend on the time zone: still pushed either way, same correct rows.
+      val date = sql("SELECT name FROM h2.test.datetime WHERE dayofmonth(date1) = 18")
+      checkFiltersRemoved(date, removed = true)
+      checkAnswer(date, Seq(Row("alex")))
+    }
+  }
+
+  test("SPARK-61560: datetime fields of a timestamp are evaluated in the session time zone") {
+    checkDatetimeFieldsInSessionTimeZone(fixed = true)
+  }
+
+  test("SPARK-61560: datetime fields of a timestamp are evaluated in the session time zone " +
+      "(gate off reproduces the bug)") {
+    // The JDBC dialect also refuses the TIMESTAMP to DATE cast unless its literals are legacy.
+    withSQLConf(
+        SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true",
+        SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+      checkDatetimeFieldsInSessionTimeZone(fixed = false)
+    }
   }
 
   test("scan with filter push-down with misc functions") {

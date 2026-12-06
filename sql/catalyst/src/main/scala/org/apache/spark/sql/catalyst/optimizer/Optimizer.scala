@@ -930,23 +930,43 @@ object RemoveNoopUnion extends Rule[LogicalPlan] {
  */
 object LimitPushDown extends Rule[LogicalPlan] {
 
-  private def stripGlobalLimitIfPresent(plan: LogicalPlan): LogicalPlan = {
+  // A GlobalLimit over unordered rows can keep any of them, so a smaller LocalLimit can replace it.
+  // Over a global Sort it keeps the top rows, but a LocalLimit keeps the first rows of each
+  // partition, so it stays. A caller that only needs to know whether `plan` is empty can drop it.
+  private def stripGlobalLimitIfPresent(
+      plan: LogicalPlan,
+      keepOrderedLimit: Boolean = true): LogicalPlan = {
     plan match {
+      case GlobalLimit(_, child)
+          if keepOrderedLimit && child.containsPattern(SORT) && outputsGlobalSortOrder(child) =>
+        plan
       case GlobalLimit(_, child) => child
       case _ => plan
     }
   }
 
-  private def maybePushLocalLimit(limitExp: Expression, plan: LogicalPlan): LogicalPlan = {
+  // Whether `plan` outputs the rows of a global Sort in the sort order.
+  private def outputsGlobalSortOrder(plan: LogicalPlan): Boolean = plan match {
+    case s: Sort => s.global
+    case p: OrderPreservingUnaryNode => outputsGlobalSortOrder(p.child)
+    // A Python UDF evaluation returns each row in the order it read it.
+    case p: BaseEvalPython => outputsGlobalSortOrder(p.child)
+    case _ => false
+  }
+
+  private def maybePushLocalLimit(
+      limitExp: Expression,
+      plan: LogicalPlan,
+      keepOrderedLimit: Boolean = true): LogicalPlan = {
     (limitExp, plan.maxRowsPerPartition) match {
       case (IntegerLiteral(newLimit), Some(childMaxRows)) if newLimit < childMaxRows =>
         // If the child has a cap on max rows per partition and the cap is larger than
         // the new limit, put a new LocalLimit there.
-        LocalLimit(limitExp, stripGlobalLimitIfPresent(plan))
+        LocalLimit(limitExp, stripGlobalLimitIfPresent(plan, keepOrderedLimit))
 
       case (_, None) =>
         // If the child has no cap, put the new LocalLimit.
-        LocalLimit(limitExp, stripGlobalLimitIfPresent(plan))
+        LocalLimit(limitExp, stripGlobalLimitIfPresent(plan, keepOrderedLimit))
 
       case _ =>
         // Otherwise, don't put a new LocalLimit.
@@ -1030,9 +1050,10 @@ object LimitPushDown extends Rule[LogicalPlan] {
     // Merge offset value and limit value into LocalLimit and pushes down LocalLimit through Offset.
     case LocalLimit(le, Offset(oe, grandChild)) =>
       Offset(oe, LocalLimit(Add(le, oe), grandChild))
-    // Push down local limit 1 if join type is LeftSemiOrAnti and join condition is empty.
+    // Push down local limit 1 if join type is LeftSemiOrAnti and join condition is empty. Only
+    // whether the right side is empty matters, so its GlobalLimit can go even over a Sort.
     case j @ Join(_, right, LeftSemiOrAnti(_), None, _) if !right.maxRows.exists(_ <= 1) =>
-      j.copy(right = maybePushLocalLimit(Literal(1, IntegerType), right))
+      j.copy(right = maybePushLocalLimit(Literal(1, IntegerType), right, keepOrderedLimit = false))
     // Push down limits through Python UDFs.
     case LocalLimit(le, udf: BatchEvalPython) =>
       LocalLimit(le, udf.copy(child = maybePushLocalLimit(le, udf.child)))
@@ -1637,6 +1658,14 @@ object ColumnPruning extends Rule[LogicalPlan] {
     case e @ MergeRows(_, _, _, _, _, _, _, child) if !child.outputSet.subsetOf(e.references) =>
       e.copy(child = prunedChild(child, e.references))
 
+    // prune unused columns from the query of ReplaceData/WriteDelta whose write relation's data
+    // column names differ from the table's, which a column update can cause; a column update that
+    // declares every data column in table order keeps its query, like a full-width write
+    case w: RowLevelWrite
+      if RowLevelWrite.dataColumnNames(w.table) != RowLevelWrite.dataColumnNames(w.originalTable) &&
+        !w.query.outputSet.subsetOf(w.references) =>
+      w.withPrunedQuery(prunedChild(w.query, w.references))
+
     // prune unrequired references
     case p @ Project(_, g: Generate) if p.references != g.outputSet =>
       val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
@@ -2186,7 +2215,7 @@ object CollapseRepartition extends Rule[LogicalPlan] {
     // Case 2: When a RepartitionByExpression has a child of global Sort, Repartition or
     // RepartitionByExpression we can remove the child.
     case r @ RepartitionByExpression(
-        _, child @ (Sort(_, true, _, _) | _: RepartitionOperation), _, _) =>
+        _, child @ (Sort(_, true, _, _) | _: RepartitionOperation), _, _, _) =>
       r.withNewChildren(child.children)
     // Case 3: When a RebalancePartitions has a child of local or global Sort, Repartition or
     // RepartitionByExpression we can remove the child.
@@ -2206,7 +2235,7 @@ object CollapseRepartition extends Rule[LogicalPlan] {
 object OptimizeRepartition extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(REPARTITION_OPERATION), ruleId) {
-    case r @ RepartitionByExpression(partitionExpressions, _, numPartitions, _)
+    case r @ RepartitionByExpression(partitionExpressions, _, numPartitions, _, _)
       if partitionExpressions.nonEmpty && partitionExpressions.forall(_.foldable) &&
         numPartitions.isEmpty =>
       r.copy(optNumPartitions = Some(1))
@@ -2899,10 +2928,6 @@ object PushDownPredicates extends Rule[LogicalPlan] {
  * 2) the predicate is deterministic and the operator will not change any of rows.
  * 3) We don't add double evaluation OR double evaluation would be cheap OR we're configured to.
  *
- * Note: if a new push-through case is added here, or the translation applied to pushed
- * conditions changes (e.g. how aliases are substituted), also update
- * `removePushedDownFilter` in [[PushdownPredicatesAndPruneColumnsForCTEDef]], which mirrors
- * this rule's cases to locate and remove filters previously pushed into CTE definitions.
  */
 object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan transform applyLocally
@@ -3129,8 +3154,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // final plan outputs. Streaming aggregates keep the previous behavior, with conjuncts pushed
   // below them unnormalized: rules can still replace them with a Project of the raw keys (see
   // NormalizeFloatingNumbers.readsNormalizedKeys), and keeping a conjunct above one could separate
-  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator. The CTE
-  // rule PushdownPredicatesAndPruneColumnsForCTEDef uses this too, to find the filters it pushed.
+  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
   private[optimizer] def pushBelowAggregate(
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {

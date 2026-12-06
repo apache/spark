@@ -369,6 +369,7 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
                  | PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF
                  | PythonEvalType.SQL_ARROW_BATCHED_UDF
                  | PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF
                  | PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF

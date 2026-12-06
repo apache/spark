@@ -164,6 +164,12 @@ case class AnalysisContext(
     // 2. If we are not resolving a view, this field will be updated everytime the analyzer
     //    lookup a temporary function. And export to the view metadata.
     referredTempFunctionNames: mutable.Set[String] = mutable.Set.empty,
+    // The temporary functions that resolution built in this analysis, including in the SQL
+    // functions it expands but not in views. Unlike `referredTempFunctionNames`, a lookup that only
+    // checks whether a function exists does not add to it. A persistent SQL function rejects them
+    // unless `spark.sql.legacy.allowTempFunctionInPersistedSQLFunction` is set. Insertion order
+    // keeps the name the error reports deterministic.
+    boundTempFunctionNames: mutable.Set[String] = mutable.LinkedHashSet.empty,
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
     // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
     // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
@@ -634,6 +640,8 @@ class Analyzer(
         self.singlePassResolverExtensions
       override val singlePassMetadataResolverExtensions: Seq[ResolverExtension] =
         self.singlePassMetadataResolverExtensions
+      override def singlePassHintResolutionRules: Seq[Rule[LogicalPlan]] =
+        self.singlePassHintResolutionRules
       override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
         self.singlePassPostHocResolutionRules
       override val singlePassExtendedResolutionChecks: Seq[LogicalPlan => Unit] =
@@ -704,8 +712,24 @@ class Analyzer(
   }
 
   /**
+   * Analyzes `plan` and returns the temporary functions it refers to, recorded the same way as
+   * for a view's query. Used to reject temporary functions in a metric view's source, which is
+   * resolved in the metric view's own context when it is read. It runs the fixed-point analyzer
+   * without `checkAnalysis`, so call it after `plan` has been analyzed successfully.
+   */
+  private[sql] def referredTempFunctions(plan: LogicalPlan): Seq[String] = {
+    AnalysisContext.withNewAnalysisContext {
+      AnalysisHelper.markInAnalyzer {
+        executeSameContext(plan)
+      }
+      AnalysisContext.get.referredTempFunctionNames.toSeq
+    }
+  }
+
+  /**
    * Like [[execute]], but also returns the temporary variables recorded via IDENTIFIER clauses
-   * during this analysis (`AnalysisContext.referredTempVariableNamesUnderIdentifier`).
+   * during this analysis (`AnalysisContext.referredTempVariableNamesUnderIdentifier`), and the
+   * temporary functions that function resolution built (`AnalysisContext.boundTempFunctionNames`).
    *
    * SQL function creation analyzes the body, inspects it, and only then runs `checkAnalysis`, so
    * it cannot go through [[executeAndCheckReferredTempVariablesUnderIdentifier]]. It still needs
@@ -714,17 +738,21 @@ class Analyzer(
    *
    * Only the variables read by the body itself are returned. A SQL function that the body calls
    * is expanded in a context of its own, so a variable it reads through an IDENTIFIER clause stays
-   * that function's dependency rather than becoming one of the function under creation.
+   * that function's dependency rather than becoming one of the function under creation. Temporary
+   * functions, by contrast, include those built while expanding a called function.
    */
-  def executeWithReferredTempVariablesUnderIdentifier(
+  def executeWithReferredTempObjects(
       plan: LogicalPlan,
-      isPersistentSQLFunctionBody: Boolean = false): (LogicalPlan, Seq[Seq[String]]) = {
+      isPersistentSQLFunctionBody: Boolean = false)
+      : (LogicalPlan, Seq[Seq[String]], Seq[String]) = {
     AnalysisContext.withNewAnalysisContext {
       AnalysisContext.withSharingIdentifierVariablesWithNestedSQLFunctions(share = false) {
         AnalysisContext.withPersistentSQLFunctionBody(isPersistentSQLFunctionBody) {
           val analyzed = executeSameContext(plan)
-          // Read the accumulator before the context is restored on exit.
-          (analyzed, AnalysisContext.get.referredTempVariableNamesUnderIdentifier.toSeq)
+          // Read the accumulators before the context is restored on exit.
+          val context = AnalysisContext.get
+          (analyzed, context.referredTempVariableNamesUnderIdentifier.toSeq,
+            context.boundTempFunctionNames.toSeq)
         }
       }
     }
@@ -778,6 +806,16 @@ class Analyzer(
    * See [[ResolverExtension]] for more info.
    */
   val singlePassMetadataResolverExtensions: Seq[ResolverExtension] = Nil
+
+  /**
+   * Rules for the "Hints" batch of the single-pass Resolver. They are applied before the relation
+   * metadata is resolved, which is the position the fixed-point "Hints" batch has relative to
+   * `ResolveSQLOnFile`.
+   *
+   * Defaults to [[hintResolutionRules]], so that the two analyzers stay in sync by default.
+   * Override to run a different set of rules under the single-pass Resolver.
+   */
+  def singlePassHintResolutionRules: Seq[Rule[LogicalPlan]] = hintResolutionRules
 
   /**
    * Override to provide rules to do post-hoc resolution. This batch is to run right after the
@@ -1452,6 +1490,9 @@ class Analyzer(
         view.copy(child = resolveTableReferencesInTempView(view.child))
       case p @ SubqueryAlias(_, view: View) =>
         p.copy(child = resolveViews(view, options))
+      case mv: MetricViewPlaceholder if !mv.isCreate && !mv.child.resolved =>
+        ViewResolution.resolveMetricView(
+          mv, resolveChild = executeSameContext, checkAnalysis = checkAnalysis)
       case _ => plan
     }
 
@@ -1978,7 +2019,7 @@ class Analyzer(
       // table `t` even if there is a Project node between the table scan node and Sort node.
       // We also need to propagate the missing attributes from the descendant node to the current
       // node, and project them way at the end via an extra Project.
-      case r @ RepartitionByExpression(partitionExprs, child, _, _)
+      case r @ RepartitionByExpression(partitionExprs, child, _, _, _)
         if !r.resolved || r.missingInput.nonEmpty =>
         val resolvedBasic = partitionExprs.map(resolveExpressionByPlanChildren(_, r))
         val (newPartitionExprs, newChild) = resolveExprsAndAddMissingAttrs(resolvedBasic, child)

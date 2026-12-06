@@ -325,7 +325,9 @@ case class EnsureRequirements(
         }
 
         child match {
-          case s: ShuffleExchangeExec =>
+          // A CTE-reuse shuffle is immutable: don't rewrite its partitioning in place,
+          // wrap it in a new shuffle so the shared exchange stays canonically equal.
+          case s: ShuffleExchangeExec if !s.isCreatedForSubplanReuse =>
             s.copy(outputPartitioning = newPartitioning)
           case gpe: GroupPartitionsExec =>
             // Strip every grouping this rule inserted (they can stack on a re-run): a
@@ -342,7 +344,9 @@ case class EnsureRequirements(
    * when no child can serve, and then they all take a shuffle.
    *
    * Find out the shuffle spec that gives better parallelism. A child with no `ShuffleExchangeLike`
-   * node comes first, and the largest number of partitions decides among those.
+   * node comes first, and the largest number of partitions decides among those. A child that is a
+   * CTE reuse shuffle (`isCreatedForSubplanReuse`) ranks like one with no exchange, since it
+   * cannot be re-partitioned in place.
    *
    * NOTE: this is not optimal for the case when there are more than 2 children. Consider:
    *   (10, 10, 11)
@@ -384,6 +388,14 @@ case class EnsureRequirements(
     val pairings: Seq[Seq[Pairing]] = childMembers.zipWithIndex.map { case (members, index) =>
       members.map(new Pairing(_, index))
     }
+    // Whether the child's own shuffle can be re-partitioned in place, so that re-shuffling it adds
+    // no shuffle. A CTE reuse shuffle cannot: `shuffleToCoPartition` wraps it in a new shuffle to
+    // keep the shared exchange canonically equal, so keeping its layout is as free as keeping that
+    // of a child with no exchange, which is how the AQE plan ranks the same CTE reference.
+    def hasReshufflableExchange(child: SparkPlan): Boolean = child match {
+      case s: ShuffleExchangeLike => !s.isCreatedForSubplanReuse
+      case _ => false
+    }
     // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
     // during shuffle. To achieve a good trade-off between parallelism and shuffle cost, we only
     // consider the minimum parallelism iff ALL children need to be re-shuffled.
@@ -393,14 +405,15 @@ case class EnsureRequirements(
     //      layout (`canServe` above, as for the case of `RangePartitioning`), therefore it needs
     //      to be re-shuffled according to another child's shuffle spec.
     //   2. It already has `ShuffleExchangeLike`, so we can re-use existing shuffle without
-    //      introducing extra shuffle.
+    //      introducing extra shuffle. A CTE reuse shuffle is the exception: re-shuffling it adds
+    //      a shuffle on top (see `hasReshufflableExchange`).
     //
     // On the other hand, in scenarios such as:
     //   HashPartitioning(5) <-> HashPartitioning(6)
     // while `spark.sql.shuffle.partitions` is 10, we'll only re-shuffle the left side and make it
     // HashPartitioning(6).
     val shouldConsiderMinParallelism = children.zip(pairings).forall { case (child, members) =>
-      !members.exists(_.canServe) || child.isInstanceOf[ShuffleExchangeLike]
+      !members.exists(_.canServe) || hasReshufflableExchange(child)
     }
     // Choose all the children whose spec can be used to shuffle other children, each with the
     // members that can serve as the layout. Any other member would build a partitioning its own
@@ -414,7 +427,8 @@ case class EnsureRequirements(
       case _ => None
     }
     // Rank on two things at once. A child with no `ShuffleExchangeLike` node comes first, since
-    // keeping it costs nothing. For instance, if we have:
+    // keeping it costs nothing, and so does a child that is a CTE reuse shuffle, which cannot be
+    // re-shuffled without adding a shuffle. For instance, if we have:
     //   A: (No_Exchange, 100) <---> B: (Exchange, 120)
     // it's better to pick A and change B to (Exchange, 100) instead of picking B and insert a
     // new shuffle for A. Then the best parallelism decides, and for a collection that is the best
@@ -423,7 +437,7 @@ case class EnsureRequirements(
     // What the winner contributes is its members, the alternatives the layout is picked from below,
     // each with the member every child pairs with it. Empty when no child can serve as the layout.
     val bestPairings: Seq[Pairing] = candidateSpecs.maxByOption { case (child, members) =>
-      (!child.isInstanceOf[ShuffleExchangeLike], members.map(_.member.numPartitions).max)
+      (!hasReshufflableExchange(child), members.map(_.member.numPartitions).max)
     }.toSeq.flatMap(_._2)
 
     // Which children the winner reaches at all, over all of its serving members.
@@ -679,17 +693,13 @@ case class EnsureRequirements(
       l.joinKeyPositions.isEmpty && r.joinKeyPositions.isEmpty
 
     // Whether the merged key list below may be narrowed to what the join type allows. Not when
-    // either side is marked. Narrowing drops groups that side holds, so the expected-key alignment
-    // is non-identity and `GroupPartitionsExec` gives up the marked claim. That costs the pair its
-    // join at the final gate, a poor trade for pruning a few groups.
+    // either side is marked. Narrowing drops groups that side holds, and `GroupPartitionsExec`
+    // gives up the marked claim on an alignment that prunes. That costs the pair its join at the
+    // final gate, a poor trade for pruning a few groups.
     //
     // Narrowing is the only thing here that can shrink the list below a marked side's own keys: the
     // merging arms take the union, and `KeyedShuffleSpec.areKeysCompatible` pairs a marked layout
     // only with one whose keys are a subset of its own.
-    //
-    // Sorting is the other way a regrouping stops being the identity, and this does not address it.
-    // `mergeAndDedupPartitions` sorts, so a marked side whose declared order is not the sorted one
-    // is relabelled even where the key set is unchanged.
     val partitionFilter = conf.getConf(SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED)
     def filtersKeys(l: KeyedPartitioning, r: KeyedPartitioning): Boolean =
       partitionFilter && !l.mayContainUnknownPartitionKeys && !r.mayContainUnknownPartitionKeys
@@ -750,7 +760,8 @@ case class EnsureRequirements(
     // Entering the push branch is not the same as taking it. The keys agree for this pair by
     // construction, since `agreeingPairs` filtered on exactly that and an empty result returned
     // above, so what the branch pushes always applies to the pair it was chosen for. The gate at
-    // the end can still discard the result, when a node it builds gives up its keyed claim.
+    // the end can still discard the result, when a node it builds gives up its keyed claim or two
+    // marked sides lose their routing.
     val pushCommonValues =
       (!compatibleAsIs || conf.v2BucketingPartiallyClusteredDistributionEnabled) &&
         (conf.v2BucketingPushPartValuesEnabled ||
@@ -822,6 +833,18 @@ case class EnsureRequirements(
         mergeAndDedupPartitions(leftReducedKeys, rightReducedKeys, joinType, reducedKeyOrdering,
           filterPartitions = filtersKeys(leftPartitioning, rightPartitioning))
           .map((_, 1))
+      // A marked side's spec holds every merged key, because `filtersKeys` keeps the merge from
+      // narrowing it and its partner's keys are a subset of its own. So the merge can take the
+      // order that spec reports instead of the sorted one, and the sizes alone say it applies.
+      // That order is as deterministic as the sorted one (SPARK-41471), since the side's producer
+      // fixed it. For a grouped marked child it is the declared order, which makes its alignment
+      // the identity. So a routed (`HASH_ROUTING`) child keeps its hash routing, and it can still
+      // be the shuffle template of a later join. The spec of an ungrouped child is grouped and
+      // sorted already, and a marked partner declares the same order.
+      Seq((leftPartitioning, leftReducers), (rightPartitioning, rightReducers)).collectFirst {
+        case (p, None) if p.mayContainUnknownPartitionKeys &&
+            p.numPartitions == mergedPartitionKeys.size => p.partitionKeys
+      }.foreach(keys => mergedPartitionKeys = keys.map((_, 1)))
 
       logInfo(log"After merging, there are " +
         log"${MDC(LogKeys.NUM_PARTITIONS, mergedPartitionKeys.size)} partitions")
@@ -985,11 +1008,12 @@ case class EnsureRequirements(
     }
 
     // The pairing is only worth committing to if both children still declare the same aligned key
-    // sequence once the grouping has been pushed into them. A `GroupPartitionsExec` gives up its
-    // keyed claim when the grouping re-labels the keys or replicates them into expected slots,
-    // which a layout holding undeclared rows cannot survive (see `KeyLayout.unknownKeysOrigin`),
-    // and only the node knows the permutation it performs, so that answer arrives after the pairing
-    // was chosen.
+    // sequence once the grouping has been pushed into them. A `GroupPartitionsExec` gives up a
+    // marked layout's keyed claim for some groupings (see
+    // `GroupPartitionsExec.computeOutputPartitioning`), and only the node knows what its grouping
+    // does, so that answer arrives after the pairing was chosen. Such a grouping reaches a marked
+    // side, for example, when a cached plan carries the layout into a join under partial
+    // clustering, which can replicate it.
     // Asking before returning is what keeps the join from skipping both shuffles for a child that
     // no longer satisfies its distribution, which is a plan `ValidateRequirements` rejects and
     // every AQE rule that needs a valid plan then refuses to touch.
@@ -1001,22 +1025,30 @@ case class EnsureRequirements(
     // `KeyLayout.describesSameKeys` asks exactly that, and it compares the key types as well as
     // the rows.
     //
-    // Check both pushed alignment and plain grouping. Plain grouping retains a marked keyed claim
-    // but loses routing; pushed key rewrites or non-identity expected alignment drop the claim.
+    // Two marked sides were paired because both route their undeclared rows by the hash
+    // (`KeyLayout.routesUndeclaredRowsWith`, which `KeyedShuffleSpec.areKeysCompatible` asks too).
+    // An alignment that moves partitions keeps a marked claim but not its routing, so such a pair
+    // declines once either side lost it. No alignment reaches here with one today, since the
+    // merge keeps a routed side's declared order, and the shapes that would move it give the claim
+    // up. This is defense in depth.
+    //
+    // Check both pushed alignment and plain grouping.
     val (newLeft, newRight) =
       pushed.getOrElse((groupIfNeeded(rawLeft), groupIfNeeded(rawRight)))
     def declaredLayout(plan: SparkPlan): Option[KeyLayout] =
       PartitioningCollection.representativeOf(plan.outputPartitioning).map(_.layout)
     val committed = (declaredLayout(newLeft), declaredLayout(newRight)) match {
-      case (Some(left), Some(right)) => left.describesSameKeys(right)
+      case (Some(left), Some(right)) =>
+        left.describesSameKeys(right) && left.routesUndeclaredRowsWith(right)
       case _ => false
     }
     // Announced here rather than where the branch runs, since the gate can still discard what it
     // built, and a log that names a pushdown should name one that happens.
     if (pushCommonValues) {
       if (!committed) {
-        logInfo("Not storage-partitioning this join after all: the two sides no longer declare " +
-          "the same partition keys once regrouped onto the merged partition values")
+        logInfo("Not storage-partitioning this join after all: once regrouped onto the merged " +
+          "partition values, the two sides no longer declare the same partition keys, or two " +
+          "marked sides no longer route their undeclared rows alike")
       } else if ((newLeft ne rawLeft) || (newRight ne rawRight)) {
         logInfo("Pushing common partition values for storage-partitioned join")
       }
@@ -1181,7 +1213,8 @@ case class EnsureRequirements(
    * The spec is built from `toGrouped` for the same reason, but only for a source that is not
    * grouped: the join is then planned against the layout the node will emit, one partition per
    * distinct key, in the order `GroupPartitionsExec` sorts them. A grouped source gets no node, so
-   * its spec keeps its own key order.
+   * its spec keeps its own key order. A later alignment in `checkKeyGroupCompatible` can still lay
+   * the keys out in a marked side's declared order, see `KeyedPartitioning.groupedKeyRowOrdering`.
    */
   private def createKeyedShuffleSpecs(
       partitioning: Partitioning,
