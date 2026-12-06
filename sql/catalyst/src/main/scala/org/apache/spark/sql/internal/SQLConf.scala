@@ -3985,6 +3985,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val INSERT_VARIANT_CANONICALIZATION_ENABLED =
+    buildConf("spark.sql.optimizer.insertVariantCanonicalization.enabled")
+      .internal()
+      .doc("When true, the optimizer wraps Variant values in CanonicalizeVariant wherever they " +
+        "are compared by value or hashed: equality predicates and join conditions, IN lists and " +
+        "subqueries, set operations, grouping, distinct, deduplication and partitioning keys, " +
+        "and equality-based aggregates such as collect_set, so equal Variants share one binary " +
+        "representation. When false, Variants are compared by their stored bytes.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val OPTIMIZE_EXPAND_RATIO =
     buildConf("spark.sql.optimizer.optimizeExpandRatio")
       .internal()
@@ -10985,6 +10998,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def exchangeReuseEnabled: Boolean = getConf(EXCHANGE_REUSE_ENABLED)
 
   def subqueryReuseEnabled: Boolean = getConf(SUBQUERY_REUSE_ENABLED)
+
+  def insertVariantCanonicalizationEnabled: Boolean =
+    getConf(INSERT_VARIANT_CANONICALIZATION_ENABLED)
 
   def rewriteCountDistinctConditionalEnabled: Boolean =
     getConf(REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED)
