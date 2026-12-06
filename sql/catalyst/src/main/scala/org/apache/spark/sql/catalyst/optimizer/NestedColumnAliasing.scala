@@ -185,9 +185,23 @@ object NestedColumnAliasing {
       plan: LogicalPlan,
       nestedFieldToAlias: Map[Expression, Alias],
       attrToAliases: AttributeMap[Seq[Alias]]): LogicalPlan = {
-    plan.withNewChildren(plan.children.map { plan =>
-      Project(plan.output.flatMap(a => attrToAliases.getOrElse(a, Seq(a))), plan)
-    }).transformExpressions {
+    val newPlan = plan match {
+      // `unrequiredChildIndex` holds positions in the child output, which shift when an attribute
+      // is replaced by its aliases. The aliases of an unrequired attribute are unrequired too.
+      case g: Generate =>
+        val unrequired = g.unrequiredChildIndex.toSet
+        val newChildOutput = g.child.output.zipWithIndex.flatMap { case (a, i) =>
+          attrToAliases.getOrElse(a, Seq(a)).map(_ -> unrequired.contains(i))
+        }
+        g.copy(
+          unrequiredChildIndex = newChildOutput.zipWithIndex.collect { case ((_, true), i) => i },
+          child = Project(newChildOutput.map(_._1), g.child))
+      case _ =>
+        plan.withNewChildren(plan.children.map { plan =>
+          Project(plan.output.flatMap(a => attrToAliases.getOrElse(a, Seq(a))), plan)
+        })
+    }
+    newPlan.transformExpressions {
       case f: ExtractValue if nestedFieldToAlias.contains(f.canonicalized) =>
         nestedFieldToAlias(f.canonicalized).toAttribute
     }
@@ -238,6 +252,27 @@ object NestedColumnAliasing {
                               _: AttributeReference, _, _, _, _) if canAlias(e) => Seq(e)
     case es if es.children.nonEmpty => es.children.flatMap(collectRootReferenceAndExtractValue)
     case _ => Seq.empty
+  }
+
+  /**
+   * Returns the roots of the aliasable nested field reads in `e` that use anything other than
+   * struct field reads, also over arrays of structs, and `map_keys` or `map_values`, such as
+   * `a[1].x` through an array index or `m['k'].x` through a map lookup. These include every such
+   * read that can fail or is nondeterministic, and some that cannot.
+   */
+  def rootsOfUnsafeExtractValues(e: Expression): Seq[Attribute] = {
+    def readsFieldsOnly(e: Expression): Boolean = e match {
+      case _: Attribute => true
+      case g: GetStructField => readsFieldsOnly(g.child)
+      case g: GetArrayStructFields => readsFieldsOnly(g.child)
+      case m: MapKeys => readsFieldsOnly(m.child)
+      case m: MapValues => readsFieldsOnly(m.child)
+      case _ => false
+    }
+    collectRootReferenceAndExtractValue(e).flatMap {
+      case ev: ExtractValue if !readsFieldsOnly(ev) => ev.references.toSeq
+      case _ => Seq.empty
+    }
   }
 
   /**
@@ -362,9 +397,19 @@ object GeneratorNestedColumnAliasing {
         SQLConf.get.nestedSchemaPruningEnabled) && canPruneGenerator(g.generator) =>
       // On top on `Generate`, a `Project` that might have nested column accessors.
       // We try to get alias maps for both project list and generator's children expressions.
+      // TODO(SPARK-62419): A struct whose fields are all used, some only by the generator and the
+      // rest above it, is not aliased, so it is copied whole into every generated row.
+      // An aliased accessor runs below the Generate, once per input row, and later rules can push
+      // it further, e.g. below a join, along with the reads of the operators there. For UNNEST,
+      // keep the struct of one that does more than read fields, and do not prune at all when the
+      // plan below has an array index or map lookup, so it runs on the same rows as without
+      // aliasing.
+      // TODO: other generators still alias such accessors. Changing them would change the plans
+      // of existing streaming queries.
+      val exprs = projectList ++ g.generator.children
       val attrToExtractValues = NestedColumnAliasing.getAttributeToExtractValues(
-        projectList ++ g.generator.children, Seq.empty)
-      if (attrToExtractValues.isEmpty) {
+        exprs, unnestUnsafeRoots(g, exprs))
+      if (attrToExtractValues.isEmpty || unnestReadsBeyondFieldsBelow(g)) {
         return None
       }
       val generatorOutputSet = AttributeSet(g.qualifiedGeneratorOutput)
@@ -482,11 +527,34 @@ object GeneratorNestedColumnAliasing {
       // only use part of nested column of it. A required child output means it is referred
       // as a whole or partially by higher projection, pruning it here will cause unresolved
       // query plan.
-      NestedColumnAliasing.rewritePlanIfSubsetFieldsUsed(
-        plan, g.generator.children, g.requiredChildOutput)
+      val attrToExtractValues = NestedColumnAliasing.getAttributeToExtractValues(
+        g.generator.children, g.requiredChildOutput ++ unnestUnsafeRoots(g, g.generator.children))
+      if (attrToExtractValues.isEmpty || unnestReadsBeyondFieldsBelow(g)) {
+        None
+      } else {
+        Some(NestedColumnAliasing.rewritePlanWithAliases(plan, attrToExtractValues))
+      }
 
     case _ =>
       None
+  }
+
+  private def unnestUnsafeRoots(g: Generate, exprs: Seq[Expression]): Seq[Attribute] =
+    g.generator match {
+      case _: Unnest => exprs.flatMap(NestedColumnAliasing.rootsOfUnsafeExtractValues)
+      case _ => Seq.empty
+    }
+
+  // Later rules can merge the alias Project with an expression below the Generate, such as
+  // `doc.a[1] AS f`, and push the merged read further, also when it reaches the struct through
+  // renames or generators there. So any array index or map lookup below blocks the rewrite.
+  private def unnestReadsBeyondFieldsBelow(g: Generate): Boolean = g.generator match {
+    case _: Unnest => g.child.exists(_.expressions.exists(_.exists {
+      case _: GetStructField | _: GetArrayStructFields => false
+      case _: ExtractValue => true
+      case _ => false
+    }))
+    case _ => false
   }
 
   /**
@@ -516,6 +584,8 @@ object GeneratorNestedColumnAliasing {
     case _: Stack => true
     case _: PosExplode => true
     case _: Inline => true
+    // Unlike for ExplodeBase, fields read from the UNNEST output are not pushed into its input.
+    case _: Unnest => SQLConf.get.getConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST)
     case _ => false
   }
 }
