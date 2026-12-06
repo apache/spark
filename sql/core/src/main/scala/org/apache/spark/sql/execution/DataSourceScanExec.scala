@@ -316,8 +316,12 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // normalize, which the scan evaluates on the rows it reads before it normalizes them, so that
   // it normalizes only the rows they keep. They stay in the filter above too.
   def preNormalizationFilters: Seq[Expression] = Nil
-  // Disable bucketed scan based on physical query plan, see rule
-  // [[DisableUnnecessaryBucketedScan]] for details.
+  // Whether this scan's bucketing is disabled. The flag is frozen at planning:
+  // FileSourceStrategy sets it from `spark.sql.sources.bucketing.enabled`, and
+  // DisableUnnecessaryBucketedScan may later disable a scan the query plan does not need
+  // bucketed (see that rule). `bucketedScan` no longer reads the live config, so a caller that
+  // builds a scan directly must set this from the config; the `false` default means bucketed
+  // whatever the live config.
   def disableBucketedScan: Boolean
   // The output attributes whose values the scan normalizes, see [[CharVarcharReadNormalization]].
   def normalizedAttributeIds: Set[ExprId] = Set.empty
@@ -461,8 +465,12 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
 
   // exposed for testing
   lazy val bucketedScan: Boolean = {
-    if (getSqlConf(relation.sparkSession).bucketingEnabled && relation.bucketSpec.isDefined
-      && !disableBucketedScan) {
+    // The bucketing decision is frozen into `disableBucketedScan` at planning: FileSourceStrategy
+    // sets it from `spark.sql.sources.bucketing.enabled` (true when bucketing is off and the
+    // scan reads every bucket column), so a scan rebuilt after planning (the copy
+    // PlanAdaptiveDynamicPruningFilters makes at AQE stage creation) keeps the decision the plan
+    // was built with instead of re-reading the live config (SPARK-60610).
+    if (relation.bucketSpec.isDefined && !disableBucketedScan) {
       val spec = relation.bucketSpec.get
       val bucketColumns = spec.bucketColumnNames.flatMap(n => toAttribute(n))
       bucketColumns.size == spec.bucketColumnNames.size
@@ -757,8 +765,12 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  * @param optionalNumCoalescedBuckets Number of coalesced buckets.
  * @param dataFilters Filters on non-partition columns.
  * @param tableIdentifier Identifier for the table in the metastore.
- * @param disableBucketedScan Disable bucketed scan based on physical query plan, see rule
- *                            [[DisableUnnecessaryBucketedScan]] for details.
+ * @param disableBucketedScan Whether bucketing is disabled for this scan, frozen at planning.
+ *                            FileSourceStrategy sets it from `spark.sql.sources.bucketing.enabled`,
+ *                            and DisableUnnecessaryBucketedScan may later disable a scan the query
+ *                            plan does not need bucketed (see that rule). A caller building a scan
+ *                            directly must set it from the config; the `false` default means
+ *                            bucketed whatever the live config.
  * @param storageFilters Filters evaluated by the storage layer (e.g. parquet reader) to drive
  *                       value-column IO pruning based on key-column evaluation. May contain
  *                       subqueries, which `preparedStorageFilters` materializes on the driver.
