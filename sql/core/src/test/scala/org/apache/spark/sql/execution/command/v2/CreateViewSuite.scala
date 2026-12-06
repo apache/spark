@@ -20,6 +20,8 @@ package org.apache.spark.sql.execution.command.v2
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, TableCatalog, View}
 import org.apache.spark.sql.execution.command
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{CharType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
@@ -42,6 +44,38 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
     sql(s"CREATE VIEW $view AS SELECT 1 AS x")
     val stored = viewCatalog.getStoredView(Array(namespace), "v2_create_owner")
     assert(stored.properties().containsKey(TableCatalog.PROP_OWNER))
+  }
+
+  test("SPARK-62512: V2 CREATE VIEW keeps the CHAR/VARCHAR type of a column with a comment") {
+    val name = "v2_create_char_comment"
+    val view = s"$catalog.$namespace.$name"
+    val src = "spark_catalog.default.src_char_comment"
+    val viewDdl = s"VIEW $view (k COMMENT 'char column', w COMMENT 'varchar column') " +
+      s"AS SELECT c, v FROM $src"
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql(s"CREATE $viewDdl")
+        val cols = viewCatalog.getStoredView(Array(namespace), name).columns()
+        assert(cols.map(_.name()).toSeq === Seq("k", "w"))
+        assert(cols(0).dataType() === CharType(5))
+        assert(cols(0).comment() === "char column")
+        assert(cols(1).dataType() === VarcharType(3))
+        assert(cols(1).comment() === "varchar column")
+
+        // The kept CHAR type follows CHAR_AS_VARCHAR, as it does for a column without a comment.
+        withSQLConf(SQLConf.CHAR_AS_VARCHAR.key -> "true") {
+          sql(s"CREATE OR REPLACE $viewDdl")
+          val replaced = viewCatalog.getStoredView(Array(namespace), name).columns()
+          assert(replaced(0).dataType() === VarcharType(5))
+          assert(replaced(0).comment() === "char column")
+        }
+      }
+    }
   }
 
   test("V2: CREATE VIEW on a non-ViewCatalog catalog fails with MISSING_CATALOG_ABILITY.VIEWS") {
