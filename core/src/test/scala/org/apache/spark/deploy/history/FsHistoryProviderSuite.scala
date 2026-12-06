@@ -499,6 +499,14 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     testHandlingExecutorLogUrl(conf, expected, isCompletedApp = false)
   }
 
+  test("SPARK-62643: empty custom log url is not applied") {
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, "")
+    val execInfo = createTestExecutorInfo("app1", "user1", 1)
+
+    testHandlingExecutorLogUrl(conf, Map(execInfo -> execInfo.logUrlMap))
+  }
+
   test("SPARK-62086: custom driver log url, no driver log urls recorded") {
     // Some cluster managers, e.g. Kubernetes, record neither log urls nor attributes for the
     // driver. APP_ID is provided from the application info.
@@ -734,6 +742,19 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
       driverAttributes = Some(driverInfo.attributes),
       expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)),
       isCompletedApp = false)
+  }
+
+  test("SPARK-62643: empty custom driver log url falls back to custom executor log url") {
+    // The empty custom driver log url is handled as if it were not set, so the custom executor
+    // log url applies to the driver.
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, getCustomExecutorLogUrl(includeFileName = false))
+      .set(CUSTOM_DRIVER_LOG_URL, "")
+    val driverInfo = createTestExecutorInfo("app1", "user1", 0)
+
+    testHandlingDriverLogUrl(conf, driverLogs = Some(driverInfo.logUrlMap),
+      driverAttributes = Some(driverInfo.attributes),
+      expectedDriverLogs = Map("log" -> getExpectedExecutorLogUrl(driverInfo.attributes, None)))
   }
 
   private def getCustomExecutorLogUrl(includeFileName: Boolean): String = {
