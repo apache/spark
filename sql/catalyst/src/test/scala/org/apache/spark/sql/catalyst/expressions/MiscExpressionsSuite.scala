@@ -18,12 +18,14 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.io.PrintStream
+import java.util.UUID
 
 import scala.util.Random
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 class MiscExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -116,6 +118,120 @@ class MiscExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       val otherPartition = Uuid(Some(seed))
       otherPartition.initialize(1)
       assert(first.eval() == otherPartition.eval())
+    }
+  }
+
+  test("uuidv7") {
+    checkEvaluation(Length(UuidV7(Some(0))), 36)
+    val before = System.currentTimeMillis()
+    val r = new Random()
+    for (seed1 <- Seq(Some(r.nextLong()), Some(Long.MinValue))) {
+      val unsafeRow = evaluateWithUnsafeProjection(UuidV7(seed1))
+      val values = Seq(
+        evaluateWithoutCodegen(UuidV7(seed1)).toString,
+        evaluateWithMutableProjection(UuidV7(seed1)).toString,
+        unsafeRow.getUTF8String(0).toString,
+        unsafeRow.getUTF8String(1).toString)
+      val after = System.currentTimeMillis()
+      values.foreach { s =>
+        val parsed = UUID.fromString(s)
+        assert(s === parsed.toString)
+        assert(parsed.version() === 7)
+        assert(parsed.variant() === 2)
+        val ts = (parsed.getMostSignificantBits >>> 16) & 0xFFFFFFFFFFFFL
+        assert(ts >= before && ts <= after)
+      }
+    }
+  }
+
+  test("uuidv7 codegen incorporates partitionIndex into seed") {
+    def nonTimestampBits(s: String): (Long, Long) = {
+      val parsed = UUID.fromString(s)
+      (parsed.getMostSignificantBits & 0xFFFL, parsed.getLeastSignificantBits)
+    }
+
+    val seed = Some(42L)
+    withSQLConf(
+        SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString) {
+      val unsafeProj = UnsafeProjection.create(Seq(UuidV7(seed)))
+      unsafeProj.initialize(1)
+      val unsafeBits = nonTimestampBits(unsafeProj(EmptyRow).getUTF8String(0).toString)
+
+      val mutableProj = MutableProjection.create(Seq(UuidV7(seed)))
+      mutableProj.initialize(1)
+      val mutableBits = nonTimestampBits(mutableProj(EmptyRow).getUTF8String(0).toString)
+
+      val interpPart1 = UuidV7(seed)
+      interpPart1.initialize(1)
+      val interpPart1Bits = nonTimestampBits(interpPart1.eval().toString)
+
+      val interpPart0 = UuidV7(seed)
+      interpPart0.initialize(0)
+      val interpPart0Bits = nonTimestampBits(interpPart0.eval().toString)
+
+      assert(unsafeBits === interpPart1Bits)
+      assert(mutableBits === interpPart1Bits)
+      assert(unsafeBits !== interpPart0Bits)
+    }
+  }
+
+  Seq(0L, 42L, Long.MinValue).foreach { seed =>
+    test(s"uuidv7 fresh copies own independent generators for seed $seed") {
+      def extractTs(s: String): Long =
+        (UUID.fromString(s).getMostSignificantBits >>> 16) & 0xFFFFFFFFFFFFL
+
+      // Runs `body` until all produced pairs share a single millisecond across every step.
+      def runInOneMs(body: => Seq[(String, String)]): Seq[(String, String)] = {
+        var attempts = 0
+        while (attempts < 100) {
+          val pairs = body
+          val timestamps = pairs.flatMap { case (a, b) => Seq(extractTs(a), extractTs(b)) }
+          if (timestamps.nonEmpty && timestamps.forall(_ == timestamps.head)) {
+            return pairs
+          }
+          attempts += 1
+        }
+        fail("Failed to evaluate paired UuidV7 calls within a single millisecond")
+      }
+
+      val original = UuidV7(Some(seed))
+      val first = original.freshCopyIfContainsStatefulExpression().asInstanceOf[UuidV7]
+      val second = original.freshCopyIfContainsStatefulExpression().asInstanceOf[UuidV7]
+      assert(first ne original)
+      assert(second ne original)
+      assert(first ne second)
+      assert(first.randomSeed == original.randomSeed)
+
+      // Evaluate `original` and `second` in lockstep on partition 0, then re-initialize `first`
+      // on partition 1 and advance it, and evaluate `original` and `second` again without
+      // re-initializing them. Every pair before and after must match.
+      val isolationPairs = runInOneMs {
+        original.initialize(0)
+        first.initialize(0)
+        second.initialize(0)
+        val beforePairs = (0 until 5).map(_ => (original.eval().toString, second.eval().toString))
+        first.initialize(1)
+        for (_ <- 0 until 50) first.eval()
+        val afterPairs = (0 until 5).map(_ => (original.eval().toString, second.eval().toString))
+        beforePairs ++ afterPairs
+      }
+      isolationPairs.foreach { case (vOrig, vSecond) =>
+        assert(vOrig === vSecond)
+      }
+
+      // `first` initialized on partition 1 must match an independent partition-1 instance across
+      // every step and differ from partition 0's random bits.
+      val otherPartition = UuidV7(Some(seed))
+      val part1Pairs = runInOneMs {
+        first.initialize(1)
+        otherPartition.initialize(1)
+        (0 until 5).map(_ => (first.eval().toString, otherPartition.eval().toString))
+      }
+      part1Pairs.foreach { case (vFirst, vOther) =>
+        assert(vFirst === vOther)
+      }
+      assert((UUID.fromString(part1Pairs.head._1).getLeastSignificantBits & 0xFFFFFFFFL) !==
+        (UUID.fromString(isolationPairs.head._1).getLeastSignificantBits & 0xFFFFFFFFL))
     }
   }
 

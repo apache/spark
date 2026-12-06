@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql
 
+import java.util.UUID
+
 import org.apache.spark.{SPARK_REVISION, SPARK_VERSION_SHORT}
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -94,6 +96,67 @@ class MiscFunctionsSuite extends SharedSparkSession {
     val df = Seq((1, 2)).toDF("a", "b")
     assert(df.selectExpr("uuid()").collect() != null)
     assert(df.select(uuid()).collect() != null)
+  }
+
+  test("uuidv7") {
+    val before = System.currentTimeMillis()
+    val sqlDf = spark.range(0, 100, 1, 1).selectExpr("uuidv7()")
+    val apiDf = spark.range(0, 100, 1, 4).select(uuidv7())
+    assert(sqlDf.columns === Array("uuidv7()"))
+    assert(apiDf.columns === Array("uuidv7()"))
+    val sqlResult = sqlDf.as[String].collect()
+    val apiResult = apiDf.as[String].collect()
+    val after = System.currentTimeMillis()
+
+    // Single-partition SQL results should be strictly monotonically increasing.
+    assert(sqlResult.length == 100)
+    sqlResult.sliding(2).foreach { case Array(prev, curr) =>
+      assert(curr > prev)
+    }
+
+    // Multi-partition DataFrame API results should all be unique, valid RFC 9562 UUIDv7s.
+    assert(apiResult.distinct.length == 100)
+    (sqlResult ++ apiResult).foreach { s =>
+      val parsed = UUID.fromString(s)
+      assert(s === parsed.toString)
+      assert(parsed.version() === 7)
+      assert(parsed.variant() === 2)
+      val ts = (parsed.getMostSignificantBits >>> 16) & 0xFFFFFFFFFFFFL
+      assert(ts >= before && ts <= after)
+    }
+
+    // Verify single-pass resolver handles uuidv7() as well.
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_THROW_FROM_RESOLVER_GUARD.key -> "true") {
+      val sp = sql("SELECT uuidv7()").as[String].head()
+      val parsed = UUID.fromString(sp)
+      assert(parsed.version() === 7 && parsed.variant() === 2)
+    }
+
+    // uuidv7() accepts no arguments.
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT uuidv7(1)")
+      },
+      condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      parameters = Map(
+        "functionName" -> "`uuidv7`",
+        "expectedNum" -> "0",
+        "actualNum" -> "1",
+        "docroot" -> "https://spark.apache.org/docs/latest"),
+      context = ExpectedContext(fragment = "uuidv7(1)", start = 7, stop = 15))
+
+    // Internal seeded helper is not exposed in SQL.
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT seeded_uuidv7(1)")
+      },
+      condition = "UNRESOLVED_ROUTINE",
+      parameters = Map(
+        "routineName" -> "`seeded_uuidv7`",
+        "searchPath" -> "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]"),
+      context = ExpectedContext(fragment = "seeded_uuidv7(1)", start = 7, stop = 22))
   }
 
   test("aes_encrypt") {

@@ -53,13 +53,25 @@ public final class UUIDv7Generator {
    * @return a new UUIDv7
    */
   public static UUID generate() {
-    long timestamp = System.currentTimeMillis();
+    return generate(
+      System.currentTimeMillis(),
+      Holder.SECURE_RANDOM.nextInt(),
+      Holder.SECURE_RANDOM.nextLong());
+  }
 
+  /**
+   * Assemble a UUIDv7 from a Unix epoch timestamp in milliseconds and random/counter bits.
+   *
+   * @param timestampMs Unix timestamp in milliseconds (lower 48 bits are used)
+   * @param randA 12-bit rand_a field (lower 12 bits are used)
+   * @param randB 62-bit rand_b field (lower 62 bits are used)
+   * @return a new UUIDv7
+   */
+  public static UUID generate(long timestampMs, int randA, long randB) {
     // 48-bit timestamp | 4-bit version (0111) | 12-bit rand_a
-    long msb = (timestamp << 16) | (0x7L << 12) | (Holder.SECURE_RANDOM.nextInt() & 0xFFF);
+    long msb = (timestampMs << 16) | (0x7L << 12) | (randA & 0xFFFL);
 
-    long randB = Holder.SECURE_RANDOM.nextLong();
-    // Set variant to IETF (0b10)
+    // Set variant to IETF (0b10) | 62-bit rand_b
     long lsb = (randB & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L;
 
     return new UUID(msb, lsb);
