@@ -24,7 +24,7 @@ import org.apache.spark.mllib.linalg.{Matrices => OldMatrices, MatrixUDT => OldM
   Vector => OldVector, Vectors => OldVectors, VectorUDT => OldVectorUDT}
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{ScalaUDF, With}
-import org.apache.spark.sql.catalyst.expressions.ml.{VectorPosExplode, VectorScaleShift, VectorToArray, VectorToArrayData}
+import org.apache.spark.sql.catalyst.expressions.ml.{VectorPosExplode, VectorScaleShift, VectorToArray}
 import org.apache.spark.sql.functions.{col, from_json, lit, posexplode, rand, struct, transform, typedLit, udf, unwrap_udt, when, wrap_udt}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DoubleType, FloatType, StructField, StructType, UserDefinedType}
@@ -147,8 +147,10 @@ class FunctionsSuite extends MLTest {
       val result = df.select(vector_to_array($"vec", dtype), vector_to_array($"oldVec", dtype))
       assert(result.queryExecution.analyzed.exists(_.expressions.exists(
         _.exists(_.isInstanceOf[VectorToArray]))))
+      assert(result.queryExecution.optimizedPlan.exists(_.expressions.exists(
+        _.exists(_.isInstanceOf[VectorToArray]))))
       assert(!result.queryExecution.optimizedPlan.exists(_.expressions.exists(
-        _.exists(e => e.isInstanceOf[ScalaUDF] || e.isInstanceOf[VectorToArray]))))
+        _.exists(_.isInstanceOf[ScalaUDF]))))
       val elementType = if (dtype == "float32") FloatType else DoubleType
       assert(result.schema.fields.forall(
         _.dataType == ArrayType(elementType, containsNull = false)))
@@ -265,7 +267,7 @@ class FunctionsSuite extends MLTest {
     val df = spark.createDataFrame(rows, schema)
     val result = df.select(vector_to_array($"vec").as("arr")).filter($"arr"(1) > 0)
     val conversions = result.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(
-      _.collect { case e: VectorToArrayData => e }))
+      _.collect { case e: VectorToArray => e }))
     assert(conversions.length === 1)
     checkAnswer(result, Row(Seq(0.0, 2.0, 0.0)))
   }

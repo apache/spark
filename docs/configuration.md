@@ -706,10 +706,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
   </td>
   <td>3.0.0</td>
 </tr>
@@ -724,10 +724,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
 
     <code>spark.executor.defaultJavaOptions</code> will be prepended to this configuration.
   </td>
@@ -1566,7 +1566,7 @@ Apart from these, the following properties are also available, and may be useful
     Whether the ExternalShuffleService re-resolves the path of a shuffle or RDD block file when
     serving it, and refuses the file if the resolved path is no longer under the executor's
     registered local directories. Disabling it skips the path canonicalization done on each
-    block fetch.
+    block fetch. Removing a block always checks its path, whatever this setting says.
   </td>
   <td>4.1.4</td>
 </tr>
@@ -1948,7 +1948,7 @@ Apart from these, the following properties are also available, and may be useful
     which will be also effective when accessing the application on history server. The new log urls must be
     permanent, otherwise you might have dead link for executor log urls.
     <p/>
-    For now, only YARN and K8s cluster manager supports this configuration
+    For now, only the YARN and K8s cluster managers support this configuration
   </td>
   <td>3.0.0</td>
 </tr>
