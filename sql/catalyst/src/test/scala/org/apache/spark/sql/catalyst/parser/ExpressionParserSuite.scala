@@ -616,6 +616,10 @@ class ExpressionParserSuite extends AnalysisTest {
       CaseKeyWhen($"a" || $"b", Seq(true, $"c", false, $"d", $"e")))
     assertEqual("case 'a'='a' when true then 1 end",
       CaseKeyWhen("a" ===  "a", Seq(true, 1)))
+    // An operand that may be nondeterministic is compared with each WHEN value but read once.
+    assertEqual("case rand() when 1 then b else c end",
+      SimpleCaseWhen($"rand".function(), Seq((Literal(1), $"b".expr)), Some($"c".expr),
+        EqualTo(_, _)))
     assertEqual("case when a = 1 then b when a = 2 then c else d end",
       CaseWhen(Seq(($"a" === 1, $"b".expr), ($"a" === 2, $"c".expr)), $"d"))
     assertEqual("case when (1) + case when a > b then c else d end then f else g end",

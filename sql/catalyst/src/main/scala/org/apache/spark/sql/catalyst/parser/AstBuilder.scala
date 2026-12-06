@@ -4719,10 +4719,18 @@ class AstBuilder extends DataTypeAstBuilder
    */
   override def visitSimpleCase(ctx: SimpleCaseContext): Expression = withOrigin(ctx) {
     val e = expression(ctx.value)
-    val branches = ctx.whenClause.asScala.map { wCtx =>
-      (EqualTo(e, expression(wCtx.condition)), expression(wCtx.result))
+    val whenClauses = ctx.whenClause.asScala.toSeq.map { wCtx =>
+      (expression(wCtx.condition), expression(wCtx.result))
     }
-    CaseWhen(branches.toSeq, Option(ctx.elseExpression).map(expression))
+    val elseValue = Option(ctx.elseExpression).map(expression)
+    // Comparing each WHEN value with its own copy of an operand that may be nondeterministic, as a
+    // function call or a subquery may be, would read it once per WHEN.
+    if (e.exists(x => x.isInstanceOf[UnresolvedFunction] ||
+        x.isInstanceOf[SubqueryExpression] || !x.deterministic)) {
+      SimpleCaseWhen(e, whenClauses, elseValue, EqualTo(_, _))
+    } else {
+      CaseWhen(whenClauses.map { case (w, result) => (EqualTo(e, w), result) }, elseValue)
+    }
   }
 
   /**

@@ -219,6 +219,40 @@ class ConditionalExpressionSuite extends SparkFunSuite with ExpressionEvalHelper
         (Literal(12) === Literal(42), Literal(1))))
   }
 
+  test("SimpleCaseWhenOnce compares the operand it reads with each WHEN value") {
+    val row = create_row(null, 1, 2)
+    val c1 = $"a".int.at(0)
+    val c2 = $"a".int.at(1)
+    val c3 = $"a".int.at(2)
+    def simpleCase(
+        operand: Expression,
+        branches: Seq[(Expression, Expression)],
+        elseValue: Option[Expression] = None,
+        compare: (Expression, Expression) => Expression = EqualTo(_, _)): Expression = {
+      val ref = SimpleCaseOperandValue(IntegerType, nullable = true)
+      SimpleCaseWhenOnce(operand,
+        CaseWhen(branches.map { case (w, result) => (compare(ref, w), result) }, elseValue))
+    }
+
+    checkEvaluation(simpleCase(c3, Seq(c2 -> Literal("a"), Literal(2) -> Literal("b"))), "b", row)
+    checkEvaluation(simpleCase(c2, Seq(c3 -> Literal("a")), Some(Literal("z"))), "z", row)
+    // A NULL operand equals no WHEN value, but it is not distinct from NULL.
+    checkEvaluation(simpleCase(c1, Seq(c1 -> Literal("a")), Some(Literal("z"))), "z", row)
+    checkEvaluation(
+      simpleCase(c1, Seq(c2 -> Literal("a"), Literal.create(null, IntegerType) -> Literal("n")),
+        Some(Literal("z")), EqualNullSafe(_, _)),
+      "n", row)
+    // Enough branches for code generation to split them into methods.
+    val branches = (0 until 200).map { i =>
+      (Literal(i + 100): Expression, Literal(s"v$i"): Expression)
+    } :+ (c3 -> Literal("hit"))
+    checkEvaluation(simpleCase(c3, branches), "hit", row)
+    // A simple CASE nested in another one reads its own operand.
+    checkEvaluation(
+      simpleCase(c2, Seq(Literal(1) -> simpleCase(c3, Seq(Literal(2) -> Literal("inner"))))),
+      "inner", row)
+  }
+
   test("SPARK-22705: case when should use less global variables") {
     val ctx = new CodegenContext()
     CaseWhen(Seq((Literal.create(false, BooleanType), Literal(1)),
