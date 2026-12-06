@@ -191,6 +191,44 @@ public class ExternalShuffleBlockResolverSuite {
     }
   }
 
+  /**
+   * A fetch resolves the path of the block file, and Java 8 and 11 cache such resolutions by
+   * default. A subdir that another process replaces with a link after that fetch must still be
+   * refused on the next fetch.
+   */
+  @Test
+  public void blockFileOfSubdirReplacedAfterAFetchRejected() throws Exception {
+    File root = Files.createTempDirectory("ess-local").toFile();
+    File outsideDir = Files.createTempDirectory("ess-outside").toFile();
+    try {
+      File localDir = new File(root, "blockmgr-x");
+      String[] localDirs = { localDir.getPath() };
+      ExternalShuffleBlockResolver resolver = new ExternalShuffleBlockResolver(conf, null);
+      resolver.registerExecutor("app0", "exec0",
+        new ExecutorShuffleInfo(localDirs, 1, SORT_MANAGER));
+      File blockFile = new File(ExecutorDiskUtils.getFilePath(localDirs, 1, "rdd_0_0"));
+      assertTrue("precondition: directory created", blockFile.getParentFile().mkdirs());
+      Files.write(blockFile.toPath(), "block".getBytes(StandardCharsets.UTF_8));
+      try (InputStream in = resolver.getRddBlockData("app0", "exec0", 0, 0).createInputStream()) {
+        assertEquals("block",
+          CharStreams.toString(new InputStreamReader(in, StandardCharsets.UTF_8)));
+      }
+
+      // Replace the subdir outside the JVM: deleteRecursively uses rm -rf on Unix.
+      Files.write(new File(outsideDir, blockFile.getName()).toPath(),
+        "should not be served".getBytes(StandardCharsets.UTF_8));
+      JavaUtils.deleteRecursively(blockFile.getParentFile());
+      createSymbolicLinkOrSkip(blockFile.getParentFile(), outsideDir);
+
+      RuntimeException e = assertThrows(RuntimeException.class,
+        () -> resolver.getRddBlockData("app0", "exec0", 0, 0));
+      assertTrue("Bad error message: " + e, e.getMessage().contains("resolves outside"));
+    } finally {
+      JavaUtils.deleteRecursively(root);
+      JavaUtils.deleteRecursively(outsideDir);
+    }
+  }
+
   @Test
   public void canonicalLocalDirsEvictedOnApplicationRemoved() throws IOException {
     ExternalShuffleBlockResolver resolver =
@@ -539,12 +577,10 @@ public class ExternalShuffleBlockResolverSuite {
         writer.close();
       }
 
-      // Replace "a" with a symlink loop so getCanonicalFile throws an IOException. Delete with
-      // File.delete(), which also clears the canonical path cache that Java 8 and 11 keep by
-      // default (sun.io.useCanonCaches), so the reload sees the loop and not the cached dir.
+      // Replace "a" with a symlink loop, outside the JVM (deleteRecursively uses rm -rf on Unix),
+      // so resolving the local dir throws an IOException.
+      JavaUtils.deleteRecursively(new File(root, "a"));
       File a = new File(root, "a");
-      assertTrue(localDir.delete());
-      assertTrue(a.delete());
       File b = new File(root, "b");
       createSymbolicLinkOrSkip(a, b);
       createSymbolicLinkOrSkip(b, a);
