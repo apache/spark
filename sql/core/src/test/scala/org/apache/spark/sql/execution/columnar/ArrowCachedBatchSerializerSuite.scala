@@ -304,6 +304,32 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     }
   }
 
+  test("column projection loads a struct with no fields from a compressed cache") {
+    val schema = new StructType()
+      .add("id", LongType)
+      .add("name", StringType)
+      .add("empty", new StructType())
+    val rows = (0 until 200).map(i => Row(i.toLong, s"n$i", if (i % 3 == 0) null else Row()))
+    Seq("none", "zstd", "lz4").foreach { codec =>
+      Seq(false, true).foreach { vectorized =>
+        withSQLConf(
+            SQLConf.ARROW_EXECUTION_COMPRESSION_CODEC.key -> codec,
+            SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+          val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          df.cache()
+          try {
+            checkAnswer(df.select("empty"), rows.map(r => Row(r.get(2))))
+            checkAnswer(df.select("empty", "id"), rows.map(r => Row(r.get(2), r.get(0))))
+            checkAnswer(df.select($"empty".isNotNull), rows.map(r => Row(r.get(2) != null)))
+            checkAnswer(df.select("id", "name", "empty"), rows)
+          } finally {
+            df.unpersist()
+          }
+        }
+      }
+    }
+  }
+
   test("column projection prunes deeply nested columns on load") {
     // The buffer-span arithmetic must skip (and, when selected, copy) a column's ENTIRE buffer
     // subtree, at arbitrary nesting depth. Exercise array<struct>, struct<struct<struct>>, and
