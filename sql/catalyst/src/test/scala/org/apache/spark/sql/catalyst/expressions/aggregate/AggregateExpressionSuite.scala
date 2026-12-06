@@ -17,13 +17,15 @@
 
 package org.apache.spark.sql.catalyst.expressions.aggregate
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkArithmeticException, SparkFunSuite}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeSet, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, AttributeSet, BindReferences, EvalMode, ExpressionEvalHelper, Literal, NumericEvalContext}
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
+import org.apache.spark.sql.types.{Decimal, DecimalType, LongType}
 
-class AggregateExpressionSuite extends SparkFunSuite {
+class AggregateExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("test references from unresolved aggregate functions") {
     val x = UnresolvedAttribute("x")
@@ -145,5 +147,63 @@ class AggregateExpressionSuite extends SparkFunSuite {
     )
     assert(RegrIntercept(Literal(3.0D), Literal(1D)).checkInputDataTypes() ===
       TypeCheckResult.TypeCheckSuccess)
+  }
+
+  test("SPARK-38506: UnsignedMultiplyHigh eval and codegen on boundary inputs") {
+    def unsignedLong(x: Long): BigInt = if (x >= 0) BigInt(x) else (BigInt(1) << 64) + BigInt(x)
+    def expectedHigh(x: Long, y: Long): Long = ((unsignedLong(x) * unsignedLong(y)) >> 64).toLong
+
+    val cases = Seq(
+      (0L, 0L),
+      (0L, -1L),
+      (-1L, 1L),
+      (-1L, 2L),
+      (Long.MinValue, 2L),
+      (Long.MinValue, Long.MinValue),
+      (Long.MaxValue, Long.MaxValue),
+      (-1L, -1L),
+      (0x123456789ABCDEF0L, 0xFEDCBA9876543210L)
+    )
+    cases.foreach { case (x, y) =>
+      checkEvaluation(UnsignedMultiplyHigh(Literal(x), Literal(y)), expectedHigh(x, y))
+    }
+    checkEvaluation(UnsignedMultiplyHigh(Literal.create(null, LongType), Literal(1L)), null)
+    checkEvaluation(UnsignedMultiplyHigh(Literal(1L), Literal.create(null, LongType)), null)
+  }
+
+  test("SPARK-38506: MergeBuffer try_avg(DECIMAL) count scaling never produces null NPE") {
+    val decType = DecimalType(20, 2)
+    val sumType = DecimalType(30, 2)
+    val tryAvg = Average(Literal.create(null, decType), EvalMode.TRY)
+    val sumIn = AttributeReference("sum", sumType, nullable = true)()
+    val countIn = AttributeReference("count", LongType, nullable = false)()
+    val multIn = AttributeReference("m", LongType, nullable = false)()
+
+    // TRY eval mode is disallowed for count scaling so count cannot become null.
+    intercept[IllegalArgumentException] {
+      MergeBuffer(tryAvg, Seq(sumIn, countIn), Some(multIn), NumericEvalContext(EvalMode.TRY))
+    }
+
+    // ANSI count scaling throws ARITHMETIC_OVERFLOW rather than NPE in DecimalDivide.
+    val mbAnsi = MergeBuffer(
+      tryAvg, Seq(sumIn, countIn), Some(multIn), NumericEvalContext(EvalMode.ANSI))
+    val ansiInputs = mbAnsi.aggBufferAttributes ++ Seq(sumIn, countIn, multIn)
+    val ansiUpdate = mbAnsi.updateExpressions.map(BindReferences.bindReference(_, ansiInputs))
+    val overflowRow = InternalRow(
+      Decimal(0L, 30, 2), 0L, Decimal(0L, 30, 2), 4_000_000_000L, 4_000_000_000L)
+    val e = intercept[SparkArithmeticException] {
+      ansiUpdate.foreach(_.eval(overflowRow))
+    }
+    assert(e.getCondition === "ARITHMETIC_OVERFLOW")
+
+    // LEGACY count scaling wraps without nulling count or throwing NPE on evaluate.
+    val mbLegacy = MergeBuffer(
+      tryAvg, Seq(sumIn, countIn), Some(multIn), NumericEvalContext(EvalMode.LEGACY))
+    val legacyInputs = mbLegacy.aggBufferAttributes ++ Seq(sumIn, countIn, multIn)
+    val legacyUpdate = mbLegacy.updateExpressions.map(BindReferences.bindReference(_, legacyInputs))
+    val legacyEval = BindReferences.bindReference(
+      mbLegacy.evaluateExpression, mbLegacy.aggBufferAttributes)
+    val updatedBuf = legacyUpdate.map(_.eval(overflowRow))
+    assert(legacyEval.eval(InternalRow.fromSeq(updatedBuf)) === Decimal(0L, 24, 6))
   }
 }

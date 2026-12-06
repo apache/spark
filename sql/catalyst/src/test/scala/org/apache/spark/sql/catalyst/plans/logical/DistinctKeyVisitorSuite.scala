@@ -76,6 +76,14 @@ class DistinctKeyVisitorSuite extends PlanTest {
     // Aggregate should also propagate distinct keys from child
     checkDistinctAttributes(t1.limit(1).groupBy($"a", $"b")($"a", $"b"),
       Set(ExpressionSet(Seq(a)), ExpressionSet(Seq(b))))
+
+    // A map-side-only PartialAggregate only deduplicates within a partition, not across the
+    // whole relation, so it must not claim its grouping keys as distinct, though it preserves
+    // keys that were already globally distinct in its child when retained in groupingExpressions.
+    checkDistinctAttributes(PartialAggregate(Seq(a), Nil, Nil, t1), Set.empty)
+    checkDistinctAttributes(PartialAggregate(Seq(a), Nil, Nil, Distinct(t1)), Set.empty)
+    checkDistinctAttributes(PartialAggregate(Seq(a, b, c), Nil, Nil, Distinct(t1)),
+      Set(ExpressionSet(Seq(a, b, c))))
   }
 
   test("Distinct's distinct attributes") {
