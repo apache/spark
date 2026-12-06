@@ -1161,6 +1161,10 @@ def assertDataFrameEqual(
                 if abs(val1 - val2) > (atol + rtol * abs(val2)):
                     return False
             elif isinstance(val1, Decimal) and isinstance(val2, Decimal):
+                if val1.is_nan() or val2.is_nan():
+                    return val1.is_nan() and val2.is_nan()
+                if val1.is_infinite() or val2.is_infinite():
+                    return val1 == val2
                 if abs(val1 - val2) > (Decimal(atol) + Decimal(rtol) * abs(val2)):
                     return False
             elif isinstance(val1, VariantVal) and isinstance(val2, VariantVal):

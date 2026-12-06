@@ -147,6 +147,8 @@ def _assert_pandas_almost_equal(
             return compare_vals_approx(val1, list(val2))
         # compare vals for approximate equality
         if isinstance(val1, (float, decimal.Decimal)) or isinstance(val2, (float, decimal.Decimal)):
+            if val1 in (np.inf, -np.inf) or val2 in (np.inf, -np.inf):
+                return val1 == val2
             if abs(float(val1) - float(val2)) > (atol + rtol * abs(float(val2))):
                 return False
         elif val1 != val2:
