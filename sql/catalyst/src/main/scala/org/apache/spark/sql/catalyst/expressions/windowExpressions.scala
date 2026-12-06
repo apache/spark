@@ -1241,7 +1241,7 @@ case class NullIndex(input: Expression)
  * for BFILL and LINEAR. For LINEAR, `last_time_k` and `next_time_k` follow the value with its
  * time. Only rows with a time give values. The values of a row next to which GAP FILL adds no
  * row can be NULL, because [[GapFillRows]] does not read them. The clause values are those of
- * [[GapFillRows]]. It reads the whole series, and its frame reads the time from `timeColumn`.
+ * [[GapFillRows]]. Its frame is the whole series, and it reads the time from `timeColumn`.
  */
 case class GapFillNeighbors(
     timeColumn: Expression,

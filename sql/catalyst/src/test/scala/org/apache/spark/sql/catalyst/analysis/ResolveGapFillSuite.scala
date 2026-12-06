@@ -706,6 +706,18 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     }
   }
 
+  test("a CONSTANT is cast with the ANSI checks when ANSI mode is on") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // The same values as with ANSI mode off fail during analysis.
+      Seq(3000000000L -> "CAST_OVERFLOW", "abc" -> "CAST_INVALID_INPUT").foreach {
+        case (value, condition) =>
+          val error = intercept[SparkThrowable](
+            generatorOf(gapFill(fill = Seq("v" -> GapFillMethod.Constant(Literal(value))))))
+          assert(error.getCondition == condition)
+      }
+    }
+  }
+
   test("a CONSTANT is cast to TIMESTAMP in the session time zone") {
     val plan = gapFill(fill = Seq("ltz" -> GapFillMethod.Constant(Literal("2026-01-01 00:00:00"))))
     val utc = DateTimeUtils.localDateTimeToMicros(LocalDateTime.parse("2026-01-01T00:00:00"))

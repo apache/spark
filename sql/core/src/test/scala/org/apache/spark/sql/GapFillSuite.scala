@@ -238,6 +238,21 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("the optimizer can run again over an optimized GAP FILL plan") {
+    withReadings {
+      // As it does for the subqueries of a row-level DELETE, UPDATE or MERGE. Nothing above GAP
+      // FILL reads p, so ColumnPruning puts a Project in place of the Window under the Generate,
+      // and an empty input puts an empty relation there.
+      Seq("readings", "(SELECT * FROM readings WHERE false)").foreach { input =>
+        val optimized = sql(s"SELECT max(v) FROM $input GAP FILL (PARTITION BY p ORDER BY ts " +
+          "BIN WIDTH INTERVAL 1 HOUR)").queryExecution.optimizedPlan
+        assert(!generateOf(optimized).child.isInstanceOf[Window], input)
+        val again = spark.sessionState.optimizer.execute(optimized)
+        assert(generateOf(again).generator == generateOf(optimized).generator, input)
+      }
+    }
+  }
+
   test("a view knows the session variables that GAP FILL clause values read") {
     withReadings {
       withSessionVariable("bw", "n") {
@@ -792,8 +807,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         s"SELECT * FROM VALUES ('p1') AS o(p), LATERAL (SELECT * FROM readings $outerPartitionBy)",
         "GAP_FILL_COLUMNS_NOT_IN_INPUT",
         Map("columnName" -> "`o`.`p`", "clause" -> "PARTITION BY"), outerPartitionBy)
-      // So is a nested field of one. Under HAVING the field resolves without an alias. It comes
-      // before a nested column of the input in an earlier clause.
+      // Neither is a nested field of one. Under HAVING the field resolves without an alias. It
+      // comes before a nested column of the input in an earlier clause.
       val outer = "(SELECT named_struct('a', 'p1') AS s) AS o"
       val nestedClause =
         "GAP FILL (PARTITION BY n.a ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (s.a NULL))"

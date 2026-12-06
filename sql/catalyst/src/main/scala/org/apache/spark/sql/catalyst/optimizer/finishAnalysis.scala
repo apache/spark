@@ -121,6 +121,12 @@ object EvalInlineTables extends Rule[LogicalPlan] with CastSupport {
  *
  * It does not enter subquery plans, because SpecialDatetimeValues does not either. FinishAnalysis
  * runs both rules on each subquery plan later, in this order.
+ *
+ * The optimizer can run this rule again over a plan that it optimized already, for example when it
+ * optimizes the subqueries of a row-level DELETE, UPDATE or MERGE a second time. Then every clause
+ * value is a literal, an earlier run copied the values into GapFillNeighbors, and later rules may
+ * have put another node in place of the Window under the generator. So the rule leaves such a
+ * Generate unchanged.
  */
 object EvalGapFillCurrentTimeValues extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -128,9 +134,14 @@ object EvalGapFillCurrentTimeValues extends Rule[LogicalPlan] {
       case g @ Generate(gapFill: GapFillRows, _, _, _, _, _) => withPosition(g) {
         // The generator's values are evaluated and checked first, so its errors come first.
         val generator = GapFillResolution.evalCurrentTimeValues(gapFill)
-        g.copy(
-          generator = generator,
-          child = GapFillResolution.withClauseValuesOf(generator, g.child))
+        if (generator == gapFill && !g.child.isInstanceOf[Window]) {
+          // An earlier run evaluated the values and copied them into GapFillNeighbors.
+          g
+        } else {
+          g.copy(
+            generator = generator,
+            child = GapFillResolution.withClauseValuesOf(generator, g.child))
+        }
       }
     }
   }
