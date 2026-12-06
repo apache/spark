@@ -1376,6 +1376,31 @@ case class EqualNull(left: Expression, right: Expression, replacement: Expressio
     this.copy(replacement = newChild)
 }
 
+/**
+ * A comparison, IN or IN subquery of decimals that type coercion rewrote to compare exactly,
+ * because their common type would round an operand (see `DecimalPrecisionTypeCoercion`). It
+ * keeps the `original` expression for its SQL form, so that the rewrite does not change the name
+ * of an unaliased column, and shows the rewrite in plans.
+ */
+case class ExactDecimalComparison(original: Expression, replacement: Expression)
+    extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def parameters: Seq[Expression] = original.children
+
+  override def makeSQLString(childrenSQL: Seq[String]): String = {
+    val prettyChildren = original.children.zip(childrenSQL).map {
+      case (query: ListQuery, _) => query
+      case (child, sql) => PrettyAttribute(sql, child.dataType)
+    }
+    original.withNewChildren(prettyChildren).sql
+  }
+
+  override def toString: String = replacement.toString
+
+  override protected def withNewChildInternal(newChild: Expression): ExactDecimalComparison =
+    copy(replacement = newChild)
+}
+
 @ExpressionDescription(
   usage = "expr1 _FUNC_ expr2 - Returns true if `expr1` is less than `expr2`.",
   arguments = """
