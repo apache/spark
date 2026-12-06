@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.CollationStrength.{Default, Explicit, Implicit, Indeterminate}
 import org.apache.spark.sql.catalyst.analysis.TypeCoercion.haveSameType
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.ListAgg
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -86,6 +87,25 @@ object CollationTypeCoercion extends SQLConfHelper {
           getMap
       }
 
+    // Like `GetMapValue` above, only a string literal key takes the collation of the map key.
+    case elementAt: ElementAt =>
+      castKeyLiteralToMapKeyType(elementAt.left, elementAt.right)
+        .map(newKey => elementAt.copy(right = newKey))
+        .getOrElse(elementAt)
+
+    case containsKey: MapContainsKey =>
+      castKeyLiteralToMapKeyType(containsKey.left, containsKey.right)
+        .map(newKey => containsKey.copy(right = newKey))
+        .getOrElse(containsKey)
+
+    // The order expressions of `WITHIN GROUP` are not inputs of the result, so only the value
+    // and the delimiter are collated to a single type.
+    case listAgg: ListAgg =>
+      collateToSingleType(listAgg, Seq(listAgg.child, listAgg.delimiter)) match {
+        case Seq(newChild, newDelimiter) =>
+          listAgg.copy(child = newChild, delimiter = newDelimiter)
+      }
+
     case otherExpr @ (_: In | _: InSubquery | _: CreateArray | _: ArrayJoin | _: Concat |
         _: Greatest | _: Least | _: Coalesce | _: ArrayContains | _: ArrayExcept | _: ConcatWs |
         _: Mask | _: StringReplace | _: StringTranslate | _: StringTrim | _: StringTrimLeft |
@@ -95,11 +115,28 @@ object CollationTypeCoercion extends SQLConfHelper {
         _: LessThan | _: LessThanOrEqual | _: StartsWith | _: StringInstr | _: ToNumber |
         _: TryToNumber | _: StringToMap | _: Levenshtein  | _: StringSplitSQL | _: SplitPart |
         _: Lag | _: Lead | _: RegExpReplace | _: StringRPad | _: StringLPad | _: Overlay |
-        _: Elt | _: SubstringIndex | _: StringLocate | _: If | _: StringInstrWithOccurrence) =>
+        _: Elt | _: SubstringIndex | _: StringLocate | _: If | _: StringInstrWithOccurrence |
+        _: ArrayInsert | _: ArrayPrepend | _: MapConcat) =>
       val newChildren = collateToSingleType(otherExpr, otherExpr.children)
       otherExpr.withNewChildren(newChildren)
 
     case other => other
+  }
+
+  /**
+   * Casts a string literal `key` to the key type of the map `map` if the key type is a string
+   * type of a different collation.
+   */
+  private def castKeyLiteralToMapKeyType(
+      map: Expression,
+      key: Expression): Option[Expression] = {
+    (map.dataType, key) match {
+      case (MapType(keyType: StringType, _, _), Literal(_, literalType: StringType))
+          if keyType.collationId != literalType.collationId =>
+        Some(Cast(key, keyType, timeZoneId = Some(conf.sessionLocalTimeZone)))
+      case _ =>
+        None
+    }
   }
 
   /**

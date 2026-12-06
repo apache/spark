@@ -949,6 +949,61 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
     }
   }
 
+  testFixedPointAndSinglePass(
+      "SPARK-62441: string literal mixed with a collated input of an array, map or listagg") {
+    withTempView("lcase_tbl", "lcase_rows") {
+      sql(
+        """CREATE TEMPORARY VIEW lcase_tbl AS SELECT
+          |  array(CAST('a' AS STRING COLLATE UTF8_LCASE)) AS arr,
+          |  map(CAST('k' AS STRING COLLATE UTF8_LCASE), CAST('v' AS STRING COLLATE UTF8_LCASE))
+          |    AS m
+          |""".stripMargin)
+      sql(
+        """CREATE TEMPORARY VIEW lcase_rows AS
+          |SELECT CAST(col AS STRING COLLATE UTF8_LCASE) AS s
+          |FROM VALUES ('B'), ('a'), ('a') AS t(col)
+          |""".stripMargin)
+
+      Seq("listagg", "string_agg").foreach { func =>
+        checkAnswer(
+          sql(s"SELECT $func(s, ', ') WITHIN GROUP (ORDER BY s), " +
+            s"collation($func(s, ', ')) FROM lcase_rows"),
+          Row("a, a, B", UTF8_LCASE_COLLATION_NAME))
+        checkAnswer(
+          sql(s"SELECT $func(DISTINCT s, ', ') WITHIN GROUP (ORDER BY s) FROM lcase_rows"),
+          Row("a, B"))
+      }
+
+      checkAnswer(
+        sql("SELECT array_insert(arr, 1, 'x'), collation(array_insert(arr, 1, 'x')[0]) " +
+          "FROM lcase_tbl"),
+        Row(Seq("x", "a"), UTF8_LCASE_COLLATION_NAME))
+      checkAnswer(
+        sql("SELECT array_prepend(arr, 'x'), collation(array_prepend(arr, 'x')[0]) " +
+          "FROM lcase_tbl"),
+        Row(Seq("x", "a"), UTF8_LCASE_COLLATION_NAME))
+      checkAnswer(
+        sql("SELECT collation(array_prepend(arr, 'x' COLLATE UNICODE)[0]) FROM lcase_tbl"),
+        Row(UNICODE_COLLATION_NAME))
+
+      assertQuerySchema(
+        sql("SELECT map_concat(m, map('k2', 'v2')) FROM lcase_tbl"),
+        MapType(StringType("UTF8_LCASE"), StringType("UTF8_LCASE")))
+      checkAnswer(
+        sql("SELECT map_concat(m, map('k2', 'v2')) FROM lcase_tbl"),
+        Row(Map("k" -> "v", "k2" -> "v2")))
+
+      checkAnswer(
+        sql("SELECT map_contains_key(m, 'K'), element_at(m, 'K'), try_element_at(m, 'K') " +
+          "FROM lcase_tbl"),
+        Row(true, "v", "v"))
+      // Like `m['K' COLLATE UNICODE]`, a key of another explicit collation still fails.
+      assertThrowsError(
+        sql("SELECT element_at(m, 'K' COLLATE UNICODE) FROM lcase_tbl"),
+        "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES")
+    }
+  }
+
   private def withSessionVariable(name: String, value: String, collation: Option[String] = None)(
       body: => Unit): Unit = {
     sql(s"DECLARE $name = '$value'" + collation.map(c => s" COLLATE $c").getOrElse(""))
