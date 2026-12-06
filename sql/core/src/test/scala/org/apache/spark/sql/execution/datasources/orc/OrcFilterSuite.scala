@@ -21,7 +21,7 @@ import java.io.File
 import java.math.MathContext
 import java.nio.charset.StandardCharsets
 import java.sql.{Date, Timestamp}
-import java.time.{Duration, Instant, LocalDateTime, LocalTime, Period, ZoneOffset}
+import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period, ZoneOffset}
 
 import scala.jdk.CollectionConverters._
 
@@ -670,6 +670,66 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
           }
         }
       }
+    }
+  }
+
+  test("SPARK-62494: filter pushdown - date before 1582-10-15 with a bloom filter") {
+    // Spark writes DATE values in the hybrid Julian/Gregorian calendar, so the bloom filter of a
+    // date before 1582-10-15 holds its hybrid day number, while ORC tests a pushed down date
+    // against it as its proleptic Gregorian day number.
+    val days = Seq("0763-07-15", "1400-11-20", "1582-10-04", "1582-10-15", "1582-10-16",
+      "2000-01-01")
+    withTempPath { dir =>
+      sql(s"SELECT CAST(c AS DATE) AS d FROM VALUES ${days.map(d => s"('$d')").mkString(", ")}, " +
+        "(NULL) AS t(c)").coalesce(1)
+        .write.option("orc.bloom.filter.columns", "d").orc(dir.getCanonicalPath)
+      Seq(false, true).foreach { java8Api =>
+        withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          def date(d: String): Any = if (java8Api) LocalDate.parse(d) else Date.valueOf(d)
+          val df = spark.read.orc(dir.getCanonicalPath)
+          def check(condition: String, expected: Seq[String]): Unit = {
+            checkAnswer(df.where(condition),
+              expected.map(d => Row(if (d == null) null else date(d))))
+          }
+          withAllNativeOrcReaders {
+            days.foreach { d =>
+              check(s"d = DATE'$d'", Seq(d))
+              check(s"d <=> DATE'$d'", Seq(d))
+              check(s"d IN (DATE'$d', DATE'1999-01-01')", Seq(d))
+              check(s"d IN (DATE'$d', DATE'2000-01-01')", Seq(d, "2000-01-01").distinct)
+              check(s"d != DATE'$d'", days.filter(_ != d))
+              check(s"NOT (d <=> DATE'$d')", days.filter(_ != d) :+ null)
+              check(s"d <= DATE'$d'", days.filter(_ <= d))
+              check(s"d >= DATE'$d'", days.filter(_ >= d))
+            }
+            check("d = DATE'1400-11-28'", Nil)
+            check("d IN (DATE'1400-11-28', DATE'1999-01-01')", Nil)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62494: =, <=> and IN with a date before 1582-10-15 are pushed down as BETWEEN") {
+    import org.apache.spark.sql.sources._
+    val schema = new StructType().add("d", DateType)
+    def pushed(filter: Filter): String = OrcFilters.createFilter(schema, Seq(filter)).get
+      .asInstanceOf[SearchArgumentImpl].toOldString
+    Seq(false, true).foreach { java8Api =>
+      def date(d: String): Any = if (java8Api) LocalDate.parse(d) else Date.valueOf(d)
+      val old = date("1582-10-04")
+      val switch = date("1582-10-15")
+      assert(pushed(EqualTo("d", old)) ==
+        "leaf-0 = (BETWEEN d 1582-10-04 1582-10-04), expr = leaf-0")
+      assert(pushed(EqualNullSafe("d", old)) == "leaf-0 = (IS_NULL d), " +
+        "leaf-1 = (BETWEEN d 1582-10-04 1582-10-04), expr = (and (not leaf-0) leaf-1)")
+      assert(pushed(In("d", Array(old, null, switch))) == "leaf-0 = (BETWEEN d 1582-10-04 " +
+        "1582-10-04), leaf-1 = (BETWEEN d 1582-10-15 1582-10-15), expr = (or leaf-0 leaf-1)")
+      assert(pushed(EqualTo("d", switch)) == "leaf-0 = (EQUALS d 1582-10-15), expr = leaf-0")
+      assert(pushed(EqualNullSafe("d", switch)) ==
+        "leaf-0 = (NULL_SAFE_EQUALS d 1582-10-15), expr = leaf-0")
+      assert(pushed(In("d", Array(switch, date("2000-01-01")))) ==
+        "leaf-0 = (IN d 1582-10-15 2000-01-01), expr = leaf-0")
     }
   }
 
