@@ -152,7 +152,10 @@ private[sql] class ExecutionListenerBus private(sessionUUID: String)
   }
 
   override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-    case e: SparkListenerSQLExecutionEnd => postToAll(e)
+    case e: SparkListenerSQLExecutionEnd => e.pipelinedPlan match {
+      case Some((root, selected)) => root.withPlan(selected) { postToAll(e) }
+      case None => postToAll(e)
+    }
     case _ =>
   }
 
