@@ -24,6 +24,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
+- Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
+  and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs by default. A query
+  can fail to restart if its checkpoint records a previously non-nullable result in its state,
+  as can happen with checkpoints created before Spark 4.3. The query can report
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` for a state key, such as a grouping key, or
+  `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` for a state value, such as an input column retained
+  by a stream-stream join. To restore the previous nullability and the error when a getter
+  evaluates an empty sketch, set `spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch` to
+  `true` before analyzing the query on each restart. You can also use a new checkpoint location
+  to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
+  to bypass these schema compatibility errors for the query.
+
 - Since Spark 4.5, a watermark defined on a window column, such as
   `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
   end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
@@ -79,6 +91,42 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     behavior, including the cases above in which the number of joins can change, and
     `spark.sql.optimizer.pushDownJoinThroughUnion.enabled` can still change it for them. To get
     the single join for such a query, start it from a new checkpoint location.
+
+- Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
+  batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
+  padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
+  also applies to queries restarted from existing checkpoints, so a query whose earlier output
+  contained such matches returns different rows after the upgrade. Null-safe equality (`<=>`)
+  still matches NULL keys. To restore the previous behavior, set
+  `spark.sql.streaming.join.skipNullEqualityKeys.enabled` to `false`. (See
+  [SPARK-61382](https://issues.apache.org/jira/browse/SPARK-61382) for more details.)
+
+- Since Spark 4.5, a stream-stream join keeps each buffered row until no later row of the other
+  input can match it, also when its range condition adds whole days to a time or casts a time to
+  a number. Earlier versions counted a day as 24 hours, although Spark adds days in the session
+  time zone, where a day can last 23 or 25 hours, and counted a cast such as
+  `CAST(ts AS BIGINT)` as exact, although it drops the fraction of a second. Such a join could
+  remove a row too early, so it lost a match, and an outer join emitted the row with nulls
+  before the match arrived. Now the join keeps these rows longer:
+  - for each addition or subtraction of a day-time interval of 24 hours or more, such as
+    `INTERVAL 1 DAY`, `INTERVAL 24 HOURS` or `INTERVAL 36 HOURS`, or of a calendar interval
+    with days, by the range of UTC offsets of the session time zone: not at all in a zone with
+    a fixed offset, such as UTC, one hour in `America/Los_Angeles`, and at most 36 hours;
+  - one unit of the target type longer for each cast of a value with a fractional part, such as
+    a time, to an integral type, or to a DECIMAL with fewer fractional digits, such as one second
+    for `CAST(ts AS BIGINT)`; a cast from an integral type adds nothing;
+  - between 256 and 512 seconds longer for each cast to FLOAT, and each FLOAT addition or
+    subtraction, in a comparison of two times between 2004 and 2038, about 425 seconds for a
+    time in 2026, since FLOAT rounds such a time to a multiple of 128 seconds.
+
+  The join keeps more state, emits unmatched outer rows later, and its output watermark, which
+  later stateful operators use, can fall further behind, by up to the same amount. A condition
+  that adds the times of both inputs through casts, as in
+  `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, still gets a cutoff that a later row far above
+  the watermark can undercut, so such a join can still lose matches. The checkpoint does not
+  record the session time zone, so a query restarted in another zone uses that zone's margin.
+  Queries restarted from checkpoints written by earlier Spark versions keep their previous
+  behavior.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
