@@ -717,7 +717,7 @@ object UnsupportedOperationChecker extends Logging {
       SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
     def hasCutoff(stateSide: LogicalPlan, otherSide: LogicalPlan): Boolean =
       StreamingJoinHelper.getStateValueWatermark(stateSide.outputSet, otherSide.outputSet,
-        join.condition, Some(1000000), inexactTermsAsExact = true,
+        join.condition, Some(1000000), inexactTermsAsExact = false,
         seesThroughUnixTimeFunctions).isDefined
     val hasValidWatermarkRange = join.joinType match {
       case LeftOuter | LeftSemi => hasCutoff(join.left, join.right)

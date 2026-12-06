@@ -189,8 +189,9 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
     }
   }
 
-  Seq("unix_seconds" -> 1L, "unix_millis" -> 1000L, "unix_micros" -> 1000000L,
-      "unix_timestamp" -> 1L, "to_unix_timestamp" -> 1L).foreach {
+  // The solver rows cover the unit and the margin of each function; the join runs the same way
+  // for all of them.
+  Seq("unix_micros" -> 1000000L, "unix_timestamp" -> 1L).foreach {
     case (function, perSecond) =>
       testWithStateFormats(s"a left outer join bounded through $function emits unmatched rows") {
         withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
@@ -304,8 +305,9 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
     }
   }
 
-  // On 4.0+, BETWEEN with an input that is not an attribute hides it in a common expression,
-  // which the solver does not see through; that is handled separately.
+  // These tests spell out >= and <= rather than BETWEEN: a BETWEEN whose input is not an
+  // attribute hides that input in a common expression, which the solver does not see through.
+  // That is handled separately.
   private val unixMillisBound =
     "lk = rk AND unix_millis(rt) >= unix_millis(lt) AND unix_millis(rt) <= unix_millis(lt) + 10000"
 
@@ -336,8 +338,6 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
         val leftInput = MemoryStream[(Int, Long)]
         val rightInput = MemoryStream[(Int, Long)]
         val (left, right) = watermarkedInputs(leftInput, rightInput)
-        // On 4.0+, BETWEEN with an input that is not an attribute hides it in a common
-        // expression, which the solver does not see through; that is handled separately.
         val unixBound = "lk = rk AND unix_seconds(rt) >= unix_seconds(lt) AND " +
           "unix_seconds(rt) <= unix_seconds(lt) + 10"
         val intervalBound = "lk = rk AND rt BETWEEN lt AND lt + INTERVAL 10 SECONDS"

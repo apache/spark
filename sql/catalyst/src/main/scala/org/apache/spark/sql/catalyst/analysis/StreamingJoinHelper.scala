@@ -311,7 +311,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // A term of rightTime with a minus sign makes the bound fall as rightTime rises, as in
     // unix_seconds(leftTime) + unix_seconds(rightTime) > c. A comparison through a unix time
     // function, which the earlier rules did not solve, gives no cutoff then.
-    // TODO(SPARK-61985): the same for casts, which the earlier rules solve.
+    // TODO(SPARK-61985): the same for casts, which the earlier rules solve; then drop the
+    // condition on unix time functions, so that one rule covers both.
     val watermarkTerms = terms.filter(_.references.exists(attributesWithEventWatermark.contains))
     if (seesThroughUnixTimeFunctions &&
         watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) &&

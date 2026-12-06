@@ -441,6 +441,18 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       seesThroughUnixTimeFunctions = true, inexactTermsAsExact = true) === Some(11000L - 2))
     assert(cutoff(UnixMillis(leftTime) > UnixMillis(rightTime) + 1000L,
       seesThroughUnixTimeFunctions = true, inexactTermsAsExact = false) === Some(11000L - 2))
+
+    // The cutoff is the lowest over the comparisons, as for casts, so a looser comparison through
+    // these functions lowers the cutoff that a tighter interval gives: an hour and 2 s of
+    // margins below the watermark instead of 10 minutes.
+    val tenMinutesEarlier =
+      TimestampAddInterval(rightTime, Literal(-600000000L, DayTimeIntervalType()), Some("UTC"))
+    val tightAndLoose =
+      leftTime >= tenMinutesEarlier && UnixSeconds(leftTime) >= UnixSeconds(rightTime) - 3600L
+    assert(cutoff(tightAndLoose, seesThroughUnixTimeFunctions = false) ===
+      Some(10000L - 600000L - 1))
+    assert(cutoff(tightAndLoose, seesThroughUnixTimeFunctions = true) ===
+      Some(10000L - 3600000L - 2000L - 1))
   }
 
   test("SPARK-62662: no cutoff through unix time functions of both times with one sign") {
