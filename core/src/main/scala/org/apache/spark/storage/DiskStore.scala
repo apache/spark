@@ -37,7 +37,7 @@ import org.apache.spark.security.CryptoStreamUtils
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.array.ByteArrayMethods
 import org.apache.spark.util.Utils
-import org.apache.spark.util.io.ChunkedByteBuffer
+import org.apache.spark.util.io.{BroadcastBufferSize, ChunkedByteBuffer}
 
 /**
  * Stores BlockManager blocks on disk.
@@ -115,17 +115,22 @@ private[spark] class DiskStore(
   }
 
   def getBytes(blockId: BlockId): BlockData = {
-    getBytes(diskManager.getFile(blockId.name), getSize(blockId))
+    val isPiece = blockId match {
+      case BroadcastBlockId(_, field) => field.startsWith("piece")
+      case _ => false
+    }
+    getBytes(diskManager.getFile(blockId.name), getSize(blockId), isPiece)
   }
 
-  def getBytes(f: File, blockSize: Long): BlockData = securityManager.getIOEncryptionKey() match {
-    case Some(key) =>
-      // Encrypted blocks cannot be memory mapped; return a special object that does decryption
-      // and provides InputStream / FileRegion implementations for reading the data.
-      new EncryptedBlockData(f, blockSize, conf, key)
+  def getBytes(f: File, blockSize: Long): BlockData = getBytes(f, blockSize, isPiece = false)
 
-    case _ =>
-      new DiskBlockData(minMemoryMapBytes, maxMemoryMapBytes, f, blockSize)
+  private def getBytes(f: File, blockSize: Long, isPiece: Boolean): BlockData = {
+    securityManager.getIOEncryptionKey() match {
+      case Some(key) =>
+        new EncryptedBlockData(f, blockSize, conf, key, isPiece)
+      case _ =>
+        new DiskBlockData(minMemoryMapBytes, maxMemoryMapBytes, f, blockSize, isPiece)
+    }
   }
 
   def remove(blockId: BlockId): Boolean = {
@@ -175,7 +180,8 @@ private class DiskBlockData(
     minMemoryMapBytes: Long,
     maxMemoryMapBytes: Long,
     file: File,
-    blockSize: Long) extends BlockData {
+    blockSize: Long,
+    isPiece: Boolean) extends BlockData {
 
   override def toInputStream(): InputStream = new FileInputStream(file)
 
@@ -199,7 +205,8 @@ private class DiskBlockData(
       var remaining = blockSize
       val chunks = new ListBuffer[ByteBuffer]()
       while (remaining > 0) {
-        val chunkSize = math.min(remaining, maxMemoryMapBytes)
+        val limit = math.min(remaining, maxMemoryMapBytes)
+        val chunkSize = if (isPiece) BroadcastBufferSize.next(limit).toLong else limit
         val chunk = allocator(chunkSize.toInt)
         remaining -= chunkSize
         JavaUtils.readFully(channel, chunk)
@@ -238,7 +245,12 @@ private[spark] class EncryptedBlockData(
     file: File,
     blockSize: Long,
     conf: SparkConf,
-    key: Array[Byte]) extends BlockData {
+    key: Array[Byte],
+    isPiece: Boolean) extends BlockData {
+
+  def this(file: File, blockSize: Long, conf: SparkConf, key: Array[Byte]) = {
+    this(file, blockSize, conf, key, isPiece = false)
+  }
 
   override def toInputStream(): InputStream = Channels.newInputStream(open())
 
@@ -253,7 +265,8 @@ private[spark] class EncryptedBlockData(
       var remaining = blockSize
       val chunks = new ListBuffer[ByteBuffer]()
       while (remaining > 0) {
-        val chunkSize = math.min(remaining, ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH)
+        val limit = math.min(remaining, ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH)
+        val chunkSize = if (isPiece) BroadcastBufferSize.next(limit).toLong else limit
         val chunk = allocator(chunkSize.toInt)
         remaining -= chunkSize
         JavaUtils.readFully(source, chunk)
