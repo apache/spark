@@ -45,7 +45,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone
 import org.apache.spark.sql.connector.catalog.TableCapability
 import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, SparkPlan}
 import org.apache.spark.sql.execution.datasources.{CommonFileDataSourceSuite, DataSource, FilePartition}
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, FileDataSourceV2, FileTable, PlannedScan}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, FileDataSourceV2, FileTable}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy._
@@ -2081,6 +2081,39 @@ abstract class AvroSuite
             "columnType" -> "UDT(\"INTERVAL\")",
             "format" -> "Avro")
         )
+      }
+    }
+  }
+
+  test("FILE is not supported in Avro") {
+    val file = new FileRef("s3://bucket/a.pdf", null, 10L, "application/pdf", null)
+    Seq[(DataType, Any)](
+      FileType.external -> file,
+      new StructType().add("f", FileType.external) -> Row(file),
+      ArrayType(FileType.external) -> Seq(file)).foreach { case (dataType, value) =>
+      val schema = new StructType().add("c", dataType)
+      withTempDir { dir =>
+        val tempDir = new File(dir, "files").getCanonicalPath
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row(value)), 1), schema)
+              .write.format("avro").save(tempDir)
+          },
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`c`",
+            "columnType" -> s""""${dataType.sql}"""",
+            "format" -> "Avro"))
+        spark.range(1).selectExpr("CAST(id AS STRING) AS c").write.format("avro").save(tempDir)
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.read.schema(schema).format("avro").load(tempDir).collect()
+          },
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`c`",
+            "columnType" -> s""""${dataType.sql}"""",
+            "format" -> "Avro"))
       }
     }
   }
@@ -4244,7 +4277,7 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
       })
 
       val fileScan = df.queryExecution.executedPlan collectFirst {
-        case BatchScanExec(_, PlannedScan(f: AvroScan), _, _, _, _, _, _) => f
+        case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _) => f
       }
       assert(fileScan.nonEmpty)
       assert(fileScan.get.partitionFilters.nonEmpty)
@@ -4278,7 +4311,7 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
       assert(filterCondition.isDefined)
 
       val fileScan = df.queryExecution.executedPlan collectFirst {
-        case BatchScanExec(_, PlannedScan(f: AvroScan), _, _, _, _, _, _) => f
+        case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _) => f
       }
       assert(fileScan.nonEmpty)
       assert(fileScan.get.partitionFilters.isEmpty)
@@ -4359,7 +4392,7 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
             .where("value = 'a'")
 
           val fileScan = df.queryExecution.executedPlan collectFirst {
-            case BatchScanExec(_, PlannedScan(f: AvroScan), _, _, _, _, _, _) => f
+            case BatchScanExec(_, f: AvroScan, _, _, _, _, _, _, _, _) => f
           }
           assert(fileScan.nonEmpty)
           if (filtersPushdown) {
