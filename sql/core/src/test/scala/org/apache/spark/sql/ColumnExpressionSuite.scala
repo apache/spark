@@ -1028,8 +1028,9 @@ class ColumnExpressionSuite extends SharedSparkSession {
     val query = "SELECT a, CASE WHEN a < 0 THEN NULL ELSE nullif(nullif(a + b, b), c) END AS r " +
       "FROM VALUES (0, 5, 3), (2, 5, 7), (4, 5, 6), (-1, 1, 1) AS t(a, b, c)"
     // The shape assertion keeps a rewrite change from leaving this with no `With` at all and still
-    // passing on the answers. It survives `ConvertToLocalRelation` only because
-    // `CommonExpressionDef` is `Unevaluable`; otherwise the whole `VALUES` projection would fold.
+    // passing on the answers. The test session excludes `ConvertToLocalRelation` (see
+    // `SparkSessionBinder`), which would otherwise fold this projection now that a definition's
+    // `Unevaluable` marker does not count.
     // The conf block pins the default `NullIf` builds under, so a suite-level override cannot turn
     // this into a test of the inlining path.
     withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
@@ -1130,6 +1131,102 @@ class ColumnExpressionSuite extends SharedSparkSession {
           spark.sql(query),
           Seq(Row(0L, 0L), Row(1L, 2L), Row(2L, 6L), Row(3L, 12L)))
       }
+    }
+  }
+
+  test("SPARK-62323: a NULLIF or BETWEEN in a lambda function reads its input once per element") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      onEachEvalPath {
+        // A definition that reads `x` was inlined, so each reference drew its own value, and
+        // `nullif(_, true)` returned true and the empty BETWEEN window held for about a quarter and
+        // a sixth of the 200 elements.
+        checkAnswer(
+          spark.sql("SELECT " +
+            "size(filter(transform(sequence(1, 200), " +
+            "x -> nullif(rand(1) + x * 0 > 0.5, true)), v -> v)), " +
+            "size(filter(transform(sequence(1, 200), " +
+            "x -> rand(2) + x * 0 BETWEEN 0.6 AND 0.4), v -> v))"),
+          Row(0, 0))
+        // A definition that reads no lambda variable was evaluated once per row, so every element
+        // got the same value, and it was evaluated even for an empty array (the ANSI case below).
+        checkAnswer(
+          spark.sql(
+            "SELECT size(array_distinct(transform(sequence(1, 100), x -> nullif(rand(3), 2))))"),
+          Row(100))
+        // A nondeterministic definition keeps its `With` too, so every element compares against
+        // the same draw.
+        checkAnswer(
+          spark.sql("SELECT size(filter(transform(sequence(1, 200), " +
+            "x -> nullif(rand(5) > 0.5, true)), v -> v)) FROM range(1)"),
+          Row(0))
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          val df = Seq((Seq.empty[Int], 4, 0), (Seq(1, 2), 4, 2)).toDF("arr", "a", "b")
+          checkAnswer(
+            df.selectExpr("transform(arr, x -> nullif(a / b, 1))"),
+            Seq(Row(Seq.empty[Double]), Row(Seq(2.0, 2.0))))
+          // `zip_with` and `map_zip_with` evaluate their second argument only if the first one is
+          // not null, and `aggregate` its start value only if the array is not null.
+          checkAnswer(
+            df.selectExpr(
+              "zip_with(CAST(NULL AS ARRAY<INT>), array(nullif(a / b, 1)), (x, y) -> y)",
+              "map_zip_with(CAST(NULL AS MAP<INT, INT>), map(1, nullif(a / b, 1)), " +
+                "(k, v1, v2) -> v2)",
+              "aggregate(CAST(NULL AS ARRAY<INT>), nullif(a / b, 1), (acc, x) -> acc)"),
+            Seq(Row(null, null, null), Row(null, null, null)))
+          // An expensive definition keeps its `With` in those arguments, and it is evaluated when
+          // the argument is reached. One nested in the lambda of a generated function runs there.
+          checkAnswer(
+            Seq((Seq(1, 2), 4)).toDF("arr", "a").selectExpr(
+              "zip_with(arr, array(nullif(array_join(array(cast(a as string)), '-'), 'x')), " +
+                "(x, y) -> y)",
+              "map_zip_with(map(1, 0), map(1, nullif(array_join(array(cast(a as string)), " +
+                "'-'), 'x')), (k, v1, v2) -> v2)",
+              "aggregate(arr, nullif(array_join(array(cast(a as string)), '-'), 'x'), " +
+                "(acc, x) -> concat(acc, cast(x as string)))",
+              "transform(arr, x -> nullif(nullif(x + 1, 2) + 1, 3))"),
+            Row(Seq("4", null), Map(1 -> "4"), "412", Seq(null, 4)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62323: a With kept in a lambda of a recursive CTE anchor") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      // The anchor's Project holds a `With` in its lambda, and `UnionLoopExec` converts it to a
+      // `LocalRelation` only if a definition's `Unevaluable` marker does not count. Otherwise the
+      // previous level's Project is spliced into the recursion, and at three levels the two
+      // lambdas share one variable id, which codegen rejects.
+      checkAnswer(
+        spark.sql(
+          """WITH RECURSIVE r(n, arr) AS (
+            |  SELECT 1, transform(array(1, 2, 3), x -> nullif(x + 1, 0))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
+            |SELECT * FROM r ORDER BY n""".stripMargin),
+        Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+      // An anchor whose `With` sits in a conditional branch of its lambda reaches the same splice
+      // path on master, where it fails before this change.
+      checkAnswer(
+        spark.sql(
+          """WITH RECURSIVE r(n, arr) AS (
+            |  SELECT 1, transform(array(1, 2, 3), x -> IF(x > 0, nullif(x + 1, 0), 0))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
+            |SELECT * FROM r ORDER BY n""".stripMargin),
+        Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+    }
+  }
+
+  test("SPARK-62323: a With in a conditional branch is not folded before a filter is pushed") {
+    // The test session excludes `ConvertToLocalRelation`; with it enabled, a projection holding a
+    // `With` must still not fold, or the row the filter above removes would be evaluated first.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true", SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+      SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      checkAnswer(
+        spark.sql(
+          "SELECT v FROM (SELECT a, CASE WHEN a > 0 THEN nullif(10 / (a - 1), 0) END AS v " +
+            "FROM VALUES (1), (2) AS t(a)) WHERE a = 2"),
+        Row(10.0))
     }
   }
 
