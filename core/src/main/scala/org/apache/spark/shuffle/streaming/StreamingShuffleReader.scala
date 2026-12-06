@@ -240,11 +240,25 @@ class StreamingShuffleReader[K, C](
           )
       }
 
+      // Number of polls that did not yet find all shuffle writers, used to log progress
+      // periodically. Kept across polls so the progress log actually fires.
+      var retryCount = 0
       while (!shouldStop()) {
         val shuffleLocationResponseOption =
           tracker.getAvailableShuffleWriterTaskLocations(streamingShuffleHandle.shuffleId)
 
-        var retryCount = 0
+        if (shuffleLocationResponseOption.isEmpty) {
+          // The tracker does not know this shuffle, e.g. it was unregistered while this task is
+          // still running. Back off before re-polling: on an executor every poll is an RPC to
+          // the driver. The task is expected to be killed, which stops this loop.
+          Thread.sleep(10)
+          retryCount += 1
+          if (retryCount % 100 == 0) {
+            logWarning(log"Shuffle ${MDC(LogKeys.SHUFFLE_ID, streamingShuffleHandle.shuffleId)}" +
+              log" is not registered with the streaming shuffle output tracker." +
+              log" Still attempting to get shuffle writer locations.")
+          }
+        }
         shuffleLocationResponseOption.foreach {
           case ShuffleLocationResponse(shuffleWriterLocations, numShuffleWriters) =>
             if (!totalNumShuffleWriters.compareAndSet(-1, numShuffleWriters)) {

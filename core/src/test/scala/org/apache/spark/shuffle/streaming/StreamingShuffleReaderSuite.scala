@@ -19,8 +19,15 @@ package org.apache.spark.shuffle.streaming
 
 import java.util.Properties
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
+
+import scala.concurrent.duration._
 
 import io.netty.buffer.Unpooled
+import org.apache.logging.log4j.core.LogEvent
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
+import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.matchers.should.Matchers
 import org.scalatestplus.mockito.MockitoSugar
 
@@ -168,6 +175,75 @@ class StreamingShuffleReaderSuite
         // Constructing the reader starts a background task-discovery thread; the task-completion
         // listener (cleanupResources) shuts it down.
         context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  // Counts the log events whose message contains `substring`. Unlike LogAppender it keeps no
+  // events and has no cap, so it can count a high-rate stream of identical messages.
+  private class CountingAppender(substring: String)
+      extends AbstractAppender("countingAppender", null, null, true, Property.EMPTY_ARRAY) {
+    val count = new AtomicInteger(0)
+    override def append(event: LogEvent): Unit = {
+      if (event.getMessage.getFormattedMessage.contains(substring)) count.incrementAndGet()
+    }
+  }
+
+  // Constructs a reader for `shuffleId` (its task-discovery thread starts polling the tracker
+  // right away), runs `f`, then completes the task so the discovery thread is shut down.
+  private def withReader(sc: SparkContext, shuffleId: Int)(f: => Unit): Unit = {
+    val rdd = sc.parallelize(1 to 4).map(x => (x, x))
+    val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(2))
+    val handle = new StreamingShuffleHandle(shuffleId, dep)
+    val context = createTaskContext(sc.conf, 0)
+    try {
+      new StreamingShuffleManager().getReader[Int, Int](handle, 0, 1, 0, 1, context, null)
+      f
+    } finally {
+      context.markTaskCompleted(None)
+    }
+  }
+
+  test("task discovery backs off while the shuffle is unknown to the tracker") {
+    // The tracker returns None for a shuffle it does not know, e.g. one that was unregistered
+    // (ContextCleaner / RDD.cleanShuffleDependencies) while a reader task of a cancelled job is
+    // still running. Task discovery must not re-poll the tracker in a tight loop then: on an
+    // executor every poll is an RPC to the driver, and the driver logs a warning per poll.
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      val appender = new CountingAppender("that hasn't been registered")
+      withLogAppender(appender,
+          loggerNames = Seq(classOf[StreamingShuffleOutputTrackerMaster].getName),
+          level = Some(org.apache.logging.log4j.Level.WARN)) {
+        withReader(sc, shuffleId = 42) {
+          // Wait until discovery is polling, then measure the poll rate over a fixed window.
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            assert(appender.count.get() > 0)
+          }
+          val start = appender.count.get()
+          Thread.sleep(500)
+          val polls = appender.count.get() - start
+          // With a 10 ms back-off there are at most ~50 polls in 500 ms; allow generous slack
+          // for scheduling jitter. A tight loop polls tens of thousands of times here.
+          assert(polls <= 100, s"$polls tracker polls in 500 ms")
+        }
+      }
+    }
+  }
+
+  test("task discovery logs progress while waiting for shuffle writers") {
+    // The shuffle is registered with one writer that never shows up, so discovery keeps
+    // waiting and must periodically report that it is still doing so.
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+        .registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+      val appender = new CountingAppender("Still attempting to get shuffle writer locations")
+      withLogAppender(appender, loggerNames = Seq(classOf[StreamingShuffleReader[_, _]].getName)) {
+        withReader(sc, shuffleId = 0) {
+          eventually(timeout(10.seconds), interval(50.milliseconds)) {
+            assert(appender.count.get() > 0)
+          }
+        }
       }
     }
   }
