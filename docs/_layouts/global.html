@@ -22,6 +22,10 @@
         {% endif %}
 
 
+        {% comment %}
+        Keep Bootstrap CSS in sync with Bootstrap JS below and with what's used on the main website.
+        See: https://github.com/apache/spark-website/blob/asf-site/css/bootstrap.min.css
+        {% endcomment %}
         <link rel="stylesheet" href="{{ rel_path_to_root }}css/bootstrap.min.css">
         <link rel="preconnect" href="https://fonts.googleapis.com">
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -139,7 +143,7 @@
                 <div class="row">
                   <h1 style="max-width: 680px;">Apache Spark - A Unified engine for large-scale data analytics</h1>
                 </div>
-                <div class="content mr-3">
+                <div class="content me-3">
                   Apache Spark is a unified analytics engine for large-scale data processing.
                   It provides high-level APIs in Java, Scala, Python and R,
                   and an optimized engine that supports general execution graphs.
@@ -171,14 +175,14 @@
                 {% endif %}
                 <input id="nav-trigger" class="nav-trigger" checked type="checkbox">
                 <label for="nav-trigger"></label>
-                <div class="content-with-sidebar mr-3" id="content">
+                <div class="content-with-sidebar me-3" id="content">
                     <h1 class="title">{{ page.title }}</h1>
 
                     {{ content }}
 
                 </div>
             {% else %}
-                <div class="content mr-3" id="content">
+                <div class="content me-3" id="content">
                     {% if page.url != "/" %}
                         <h1 class="title">{{ page.title }}</h1>
                     {% endif %}
@@ -189,6 +193,10 @@
         </div>
 
         <script src="{{ rel_path_to_root }}js/vendor/jquery.min.js"></script>
+        {% comment %}
+        Keep Bootstrap JS in sync with Bootstrap CSS above and with what's used on the main website.
+        See: https://github.com/apache/spark-website/blob/asf-site/js/bootstrap.bundle.min.js
+        {% endcomment %}
         <script src="{{ rel_path_to_root }}js/vendor/bootstrap.bundle.min.js"></script>
 
         {% comment %}
