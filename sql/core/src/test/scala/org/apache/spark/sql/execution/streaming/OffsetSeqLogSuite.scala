@@ -113,6 +113,20 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
   }
 
+  test("SPARK-61985: old checkpoints take join cutoffs from conjuncts of any sign") {
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS
+    val (_, offsets) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsets.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    val restored = new SQLConf
+    restored.setConf(entry, false)
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    assert(restored.getConf(entry))
+
+    assert(!spark.sessionState.conf.getConf(entry))
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+  }
+
   test("streaming EXCEPT compatibility defaults to legacy behavior for old checkpoints") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
@@ -155,6 +169,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(
       SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key).contains("false"))
+  }
+
+  test("SPARK-61988: old checkpoints keep evicting stream-stream join state by the event time") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-61988: new checkpoints evict stream-stream join state by the bounded column") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key).contains("false"))
   }
 
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {

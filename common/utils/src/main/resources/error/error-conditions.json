@@ -8744,6 +8744,30 @@
     ],
     "sqlState" : "55019"
   },
+  "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED" : {
+    "message" : [
+      "The <side> input of a stream-stream <joinType> join would never be evicted, so the join would never emit its unmatched rows."
+    ],
+    "subClass" : {
+      "NON_RISING_BOUND" : {
+        "message" : [
+          "Its join condition bounds that input only through conjuncts whose bound does not rise with the other input's watermark: one without that watermark, such as `CAST(leftTime AS LONG) > 10`, or one in which it has a negative sign, such as `CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100`. Add a range condition that bounds that input by the other input's watermark, such as `leftTime > rightTime - INTERVAL 5 SECONDS`, or a watermark in the join keys."
+        ]
+      },
+      "UNEVALUABLE_BOUND" : {
+        "message" : [
+          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join."
+        ]
+      }
+    },
+    "sqlState" : "0A000"
+  },
+  "STREAMING_JOIN_STATE_V4_CHECKPOINT_INCOMPATIBLE" : {
+    "message" : [
+      "The checkpoint orders the state format version 4 state of the <side> input by <checkpointOrder>, but this query orders it by <queryOrder>, for example because the join condition or the join keys changed. Start the query from a new checkpoint."
+    ],
+    "sqlState" : "55019"
+  },
   "STREAMING_OUTPUT_MODE" : {
     "message" : [
       "Invalid streaming output mode: <outputMode>."

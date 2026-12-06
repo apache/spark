@@ -1122,7 +1122,7 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
         assert(query.lastExecution.executedPlan.collect {
           case j @ StreamingSymmetricHashJoinExec(_, _, _, _, _, _, _, _, _,
             ShuffleExchangeExec(opA: HashPartitioning, _, _, _, _),
-            ShuffleExchangeExec(opB: HashPartitioning, _, _, _, _), _)
+            ShuffleExchangeExec(opB: HashPartitioning, _, _, _, _), _, _)
               if partitionExpressionsColumns(opA.expressions) === Seq("a", "b")
                 && partitionExpressionsColumns(opB.expressions) === Seq("a", "b")
                 && opA.numPartitions == numPartitions && opB.numPartitions == numPartitions => j
@@ -2017,11 +2017,15 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
       val leftData = AddData(leftInput, (1, 1800000000000L))
       val rightData = AddData(rightInput, (1, 1800000005000L))
       val (first, second) = if (leftFirst) (leftData, rightData) else (rightData, leftData)
-      testStream(joined)(
-        first,
-        CheckNewAnswer(),
-        second,
-        CheckNewAnswer((1, 1800000000000L, 1800000005000L)))
+      // The constant bound gives the left input no cutoff that rises with the right watermark, so
+      // a new query fails (SPARK-61985). A checkpoint of an earlier version keeps running it.
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
+        testStream(joined)(
+          first,
+          CheckNewAnswer(),
+          second,
+          CheckNewAnswer((1, 1800000000000L, 1800000005000L)))
+      }
     }
   }
 
