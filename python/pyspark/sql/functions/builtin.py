@@ -176,6 +176,14 @@ def _options_to_str(options: Optional[Mapping[str, Any]] = None) -> Mapping[str,
     return {}
 
 
+def _window_default_value(default: Any) -> Any:
+    # A Column or a list can't be passed to the JVM as is. Wrap it with `lit` like
+    # Spark Connect does, so that `lag` and `lead` accept the same default values.
+    if isinstance(default, (Column, list)):
+        return lit(default)._jc
+    return _enum_to_value(default)
+
+
 @_try_remote_functions
 def lit(col: Any) -> Column:
     """
@@ -9580,7 +9588,7 @@ def lag(col: "ColumnOrName", offset: int = 1, default: Optional[Any] = None) -> 
     from pyspark.sql.classic.column import _to_java_column
 
     return _invoke_function(
-        "lag", _to_java_column(col), _enum_to_value(offset), _enum_to_value(default)
+        "lag", _to_java_column(col), _enum_to_value(offset), _window_default_value(default)
     )
 
 
@@ -9670,7 +9678,7 @@ def lead(col: "ColumnOrName", offset: int = 1, default: Optional[Any] = None) ->
     from pyspark.sql.classic.column import _to_java_column
 
     return _invoke_function(
-        "lead", _to_java_column(col), _enum_to_value(offset), _enum_to_value(default)
+        "lead", _to_java_column(col), _enum_to_value(offset), _window_default_value(default)
     )
 
 
