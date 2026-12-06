@@ -26,8 +26,9 @@ import org.apache.spark.sql.catalyst.catalog.{
   TemporaryViewRelation,
   UnresolvedCatalogRelation
 }
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View => LogicalView}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
   CatalogManager,
   CatalogPlugin,
@@ -528,7 +529,33 @@ class RelationResolution(
       // A view is interpreted via v1: project it to a `CatalogTable` and run the v1 scan path,
       // which expands the view text.
       case v: View =>
-        createDataSourceV1Scan(V1Table.toCatalogTable(catalog, ident, v))
+        // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo` or
+        // `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not support
+        // them, so expose such view columns as "annotated" strings, as
+        // `SessionCatalog.getTableMetadata` does for a v1 view.
+        val viewTable = V1Table.toCatalogTable(catalog, ident, v)
+        // `viewSchemaMode` throws for the UNSUPPORTED mode that some v2 views store, such as
+        // metric views, so check the stored mode directly.
+        val evolves = conf.viewSchemaBindingEnabled &&
+          viewTable.properties.get(CatalogTable.VIEW_SCHEMA_MODE).exists { mode =>
+            mode == SchemaEvolution.toString || mode == SchemaTypeEvolution.toString
+          }
+        // An evolution view returns the columns of its body, and the schema sync compares its
+        // schema with the body's output, so type it under the configs the body resolves under.
+        val typingConf = if (evolves) {
+          LogicalView.effectiveSQLConf(
+            viewTable.viewSQLConfigs, isTempView = false, viewTable.createVersion)
+        } else {
+          conf
+        }
+        val schema = if (typingConf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
+          viewTable.schema
+        } else {
+          SQLConf.withExistingConf(typingConf) {
+            CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
+          }
+        }
+        createDataSourceV1Scan(viewTable.copy(schema = schema))
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,
       // either it must be session catalog, or tracksPartitionsInCatalog
