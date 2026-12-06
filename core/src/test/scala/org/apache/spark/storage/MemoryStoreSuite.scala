@@ -723,18 +723,31 @@ class MemoryStoreSuite
 
   test("SPARK-62048: putIteratorAsBytes closes the compression stream when the task is killed " +
       "while unrolling") {
-    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager())
+    // The store is large enough that unrolling does not stop before the kill.
+    val (memoryStore, _) = makeMemoryStore(1 << 20, closeTrackingSerializerManager())
     val tc = TaskContext.empty()
     TaskContext.setTaskContext(tc)
     try {
-      // Task.kill() marks the context as interrupted before it interrupts the task thread, so
-      // unrolling stops with a partially serialized block and then the task is killed.
-      tc.markInterrupted("test kill")
-      Thread.currentThread().interrupt()
-      val e = intercept[TaskKilledException] {
-        memoryStore.putIteratorAsBytes(
-          rdd(0, 0), Iterator.fill[Any](10)(new Array[Byte](10)), ClassTag.Any, MemoryMode.ON_HEAP)
+      // Task.kill() marks the context as interrupted before it interrupts the task thread. The
+      // kill happens inside the iterator, after enough random data has been written that the
+      // compression stream has emitted output into the buffer, so the discarded block is not empty.
+      val random = new Random(42)
+      var produced = 0
+      val values = Iterator.fill[Any](400) {
+        produced += 1
+        if (produced == 300) {
+          tc.markInterrupted("test kill")
+          Thread.currentThread().interrupt()
+        }
+        val bytes = new Array[Byte](1000)
+        random.nextBytes(bytes)
+        bytes
       }
+      val e = intercept[TaskKilledException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      // Unrolling stopped at the interrupt check after the 300th value.
+      assert(produced === 300)
       assert(e.reason === "test kill")
       assert(e.getSuppressed.isEmpty)
       assert(CloseTrackingCompressionCodec.opened.get === 1)
@@ -745,6 +758,67 @@ class MemoryStoreSuite
     } finally {
       Thread.interrupted()
       TaskContext.unset()
+    }
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when closing the " +
+      "serializer fails") {
+    // Kryo buffers its output until close, so a write failure surfaces when the serializer is
+    // closed. Java serialization writes each object out as it goes, so the failure would surface
+    // in writeObject instead, which is not what this test covers.
+    val ser = new KryoSerializer(new SparkConf(false))
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+    val error = new IllegalStateException("iterator failed")
+    // The values are small, so Kryo still buffers them. The iterator then makes writes to the
+    // compression stream fail, so closing the serializer fails while it flushes.
+    val values = (1 to 3).iterator.map { i =>
+      if (i == 3) {
+        CloseTrackingCompressionCodec.failWrites = true
+        throw error
+      }
+      new Array[Byte](10)
+    }
+    val blockId = rdd(0, 0)
+    val e = intercept[IllegalStateException] {
+      memoryStore.putIteratorAsBytes(blockId, values, ClassTag.Any, MemoryMode.ON_HEAP)
+    }
+    assert(e eq error)
+    assert(e.getSuppressed.length === 1)
+    assert(e.getSuppressed.head.getMessage.contains(
+      CloseTrackingCompressionCodec.writeFailureMessage))
+    assert(CloseTrackingCompressionCodec.opened.get === 1)
+    assert(CloseTrackingCompressionCodec.closed.get === 1,
+      "compression stream should be closed once when the serializer fails to close")
+    assert(!memoryStore.contains(blockId))
+  }
+
+  test("SPARK-62048: putIteratorAsBytes closes the compression stream when the input iterator " +
+      "throws after the buffer has chunks") {
+    // Random data does not compress, so the compressed output fills chunks before the throw. Only
+    // on-heap memory is tested: the suite's off-heap pool is too small for unrolling to reach
+    // the throw, so the block is returned as partially serialized instead.
+    val memoryMode = MemoryMode.ON_HEAP
+    for (ser <- testSerializers) {
+      val hint = s"($memoryMode, ${ser.getClass.getSimpleName})"
+      val (memoryStore, _) = makeMemoryStore(1 << 20, closeTrackingSerializerManager(ser = ser))
+      val random = new Random(42)
+      val error = new IllegalStateException("iterator failed")
+      val values = (1 to 400).iterator.map { i =>
+        if (i == 300) throw error
+        val bytes = new Array[Byte](1000)
+        random.nextBytes(bytes)
+        bytes
+      }
+      val blockId = rdd(0, 0)
+      val e = intercept[IllegalStateException] {
+        memoryStore.putIteratorAsBytes(blockId, values, ClassTag.Any, memoryMode)
+      }
+      assert(e eq error, hint)
+      assert(e.getSuppressed.isEmpty, hint)
+      assert(CloseTrackingCompressionCodec.opened.get === 1, hint)
+      assert(CloseTrackingCompressionCodec.closed.get === 1,
+        s"compression stream should be closed on failure $hint")
+      assert(!memoryStore.contains(blockId), hint)
     }
   }
 
@@ -791,7 +865,15 @@ private class CloseTrackingCompressionCodec(conf: SparkConf) extends ZStdCompres
     val zstdStream = super.compressedOutputStream(s)
     opened.incrementAndGet()
     new FilterOutputStream(zstdStream) {
-      override def write(b: Array[Byte], off: Int, len: Int): Unit = out.write(b, off, len)
+      override def write(b: Int): Unit = {
+        if (failWrites) throw new IOException(writeFailureMessage)
+        out.write(b)
+      }
+
+      override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+        if (failWrites) throw new IOException(writeFailureMessage)
+        out.write(b, off, len)
+      }
 
       override def close(): Unit = {
         closed.incrementAndGet()
@@ -812,14 +894,17 @@ private class UnserializableValue extends KryoSerializable {
 
 private object CloseTrackingCompressionCodec {
   val closeFailureMessage = "close failed"
+  val writeFailureMessage = "write failed"
   val opened = new AtomicInteger(0)
   val closed = new AtomicInteger(0)
   @volatile var failOnClose = false
+  @volatile var failWrites = false
 
   def reset(failOnClose: Boolean): Unit = {
     opened.set(0)
     closed.set(0)
     this.failOnClose = failOnClose
+    this.failWrites = false
   }
 }
 

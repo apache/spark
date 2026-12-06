@@ -1355,8 +1355,8 @@ private[spark] object Utils
       block
     } catch {
       case t: Throwable =>
-        // Purposefully not using NonFatal: errors it does not match, such as an
-        // InterruptedException from a task kill, fail the task without killing the executor,
+        // Purposefully not using NonFatal: some errors it does not match, such as an
+        // InterruptedException from a task kill, end the task without killing the executor,
         // so the resources must be released for them too.
         try {
           failureCallback

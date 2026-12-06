@@ -1429,20 +1429,31 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
   }
 
   test("tryWithSafeFailureCallback") {
+    // Set a task context, so that the checks below can see whether the helper fails the task.
+    val tc = TaskContext.empty()
+    TaskContext.setTaskContext(tc)
     // On success, the result is returned and the callback is not run.
     var callbackRuns = 0
     assert(Utils.tryWithSafeFailureCallback(1)(callbackRuns += 1) === 1)
     assert(callbackRuns === 0)
 
     // On failure, the callback runs and the original throwable is rethrown, including errors
-    // that NonFatal does not match.
+    // that NonFatal does not match. Unlike tryWithSafeFinallyAndFailureCallbacks, the helper
+    // neither logs the original error nor marks the task as failed.
     val e = new InterruptedException("Block")
-    val e1 = intercept[InterruptedException] {
-      Utils.tryWithSafeFailureCallback(throw e)(callbackRuns += 1)
+    val blockLogs = new LogAppender("block error")
+    var e1: InterruptedException = null
+    withLogAppender(blockLogs, level = Some(Level.WARN)) {
+      e1 = intercept[InterruptedException] {
+        Utils.tryWithSafeFailureCallback(throw e)(callbackRuns += 1)
+      }
     }
     assert(e1 eq e)
     assert(e1.getSuppressed.isEmpty)
     assert(callbackRuns === 1)
+    assert(!tc.isFailed())
+    assert(!blockLogs.loggingEvents.exists(_.getLevel == Level.ERROR))
+    assert(!blockLogs.loggingEvents.exists(_.getThrown eq e))
 
     // A throwable from the callback is suppressed into the original one.
     val blockError = new Error("Block")
@@ -1466,6 +1477,7 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     }
     assert(e3 eq sameError)
     assert(e3.getSuppressed.isEmpty)
+    TaskContext.unset()
   }
 
   test("load extensions") {

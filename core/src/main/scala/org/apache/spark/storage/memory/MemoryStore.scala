@@ -17,7 +17,7 @@
 
 package org.apache.spark.storage.memory
 
-import java.io.OutputStream
+import java.io.{FilterOutputStream, OutputStream}
 import java.nio.ByteBuffer
 import java.util.LinkedHashMap
 import java.util.zip.Checksum
@@ -756,13 +756,17 @@ private class SerializedValuesHolder[T](
   val redirectableStream = new RedirectableOutputStream
   val bbos = new ChunkedByteBufferOutputStream(chunkSize, allocator)
   redirectableStream.setOutputStream(bbos)
+  // The compression stream that `serializationStream` writes to. It is kept so that
+  // `closeOnFailure()` can close it when closing `serializationStream` fails.
+  private[this] var compressedStream: OutputStream = _
   val serializationStream: SerializationStream = {
     val autoPick = !blockId.isInstanceOf[StreamBlockId]
     val ser = serializerManager.getSerializer(classTag, autoPick).newInstance()
     // Optionally fold a content checksum over the serialized+compressed plaintext (composed above
     // the sink, below compression).
     val sink = serializerManager.wrapForChecksum(checksum, redirectableStream)
-    val compressedStream = serializerManager.wrapForCompression(blockId, sink)
+    compressedStream = new CloseOnceOutputStream(
+      serializerManager.wrapForCompression(blockId, sink))
     Utils.tryWithSafeFailureCallback {
       ser.serializeStream(compressedStream)
     } {
@@ -808,7 +812,15 @@ private class SerializedValuesHolder[T](
         serializationStreamClosed = true
         // close() might write buffered data or end-of-stream markers, so discard that output.
         redirectableStream.setOutputStream(OutputStream.nullOutputStream())
-        serializationStream.close()
+        try {
+          serializationStream.close()
+        } catch {
+          case t: Throwable =>
+            // A serializer whose close() fails, for example while flushing into the compression
+            // stream, might not close that stream, so close it here. The original error is
+            // rethrown, and an error from this close is suppressed into it.
+            Utils.tryWithSafeFailureCallback(throw t)(compressedStream.close())
+        }
       }
     } finally {
       // This does not allocate, and it is a no-op if `build()` handed the buffers to an entry.
@@ -872,6 +884,25 @@ private[storage] class PartiallyUnrolledIterator[T](
 }
 
 /**
+ * An [[OutputStream]] which closes the stream it wraps at most once. A close that fails part way
+ * might already have closed the wrapped stream, so a later close must not close it again.
+ */
+private class CloseOnceOutputStream(out: OutputStream) extends FilterOutputStream(out) {
+  private[this] var closed = false
+
+  override def write(b: Int): Unit = out.write(b)
+
+  override def write(b: Array[Byte], off: Int, len: Int): Unit = out.write(b, off, len)
+
+  override def close(): Unit = {
+    if (!closed) {
+      closed = true
+      out.close()
+    }
+  }
+}
+
+/**
  * A wrapper which allows an open [[OutputStream]] to be redirected to a different sink.
  */
 private[storage] class RedirectableOutputStream extends OutputStream {
@@ -912,9 +943,15 @@ private[storage] class PartiallySerializedBlock[T](
     rest: Iterator[T],
     classTag: ClassTag[T]) {
 
+  // Whether `unrolledBuffer` has been evaluated. A lazy val cannot be queried, and evaluating it
+  // allocates a trimmed copy of the last chunk, which `discard()` must not do.
+  private[this] var unrolledBufferCreated = false
+
   private lazy val unrolledBuffer: ChunkedByteBuffer = {
     bbos.close()
-    bbos.toChunkedByteBuffer
+    val buffer = bbos.toChunkedByteBuffer
+    unrolledBufferCreated = true
+    buffer
   }
 
   // If the task does not fully consume `valuesIterator` or otherwise fails to consume or dispose of
@@ -925,7 +962,10 @@ private[storage] class PartiallySerializedBlock[T](
     taskContext.addTaskCompletionListener[Unit] { _ =>
       // When a task completes, its unroll memory will automatically be freed. Thus we do not call
       // releaseUnrollMemoryForThisTask() here because we want to avoid double-freeing.
-      unrolledBuffer.dispose()
+      // Once discard() has freed the buffers, evaluating unrolledBuffer would allocate again.
+      if (!discarded) {
+        unrolledBuffer.dispose()
+      }
     }
   }
 
@@ -960,7 +1000,13 @@ private[storage] class PartiallySerializedBlock[T](
         serializationStream.close()
       } finally {
         discarded = true
-        unrolledBuffer.dispose()
+        // Free the chunks without allocating. Evaluating unrolledBuffer here would copy the last
+        // chunk, which can fail when direct memory is exhausted and would skip the release below.
+        if (unrolledBufferCreated) {
+          unrolledBuffer.dispose()
+        } else {
+          bbos.dispose()
+        }
         memoryStore.releaseUnrollMemoryForThisTask(memoryMode, unrollMemory)
       }
     }

@@ -39,6 +39,8 @@ class PartiallySerializedBlockSuite
 
   private val blockId = new TestBlockId("test")
   private val conf = new SparkConf()
+  // The buffer stream of the latest partiallyUnroll() call, to verify how discard() frees it.
+  private var lastBbos: ChunkedByteBufferOutputStream = _
   private val memoryStore = Mockito.mock(classOf[MemoryStore], Mockito.RETURNS_SMART_NULLS)
   private val serializerManager = new SerializerManager(new JavaSerializer(conf), conf)
 
@@ -65,6 +67,7 @@ class PartiallySerializedBlockSuite
       }.when(spy).toChunkedByteBuffer
       spy
     }
+    lastBbos = bbos
 
     val serializer = serializerManager
       .getSerializer(implicitly[ClassTag[T]], autoPick = true).newInstance()
@@ -168,7 +171,9 @@ class PartiallySerializedBlockSuite
       Mockito.verify(partiallySerializedBlock.invokePrivate(getSerializationStream())).close()
       Mockito.verify(partiallySerializedBlock.invokePrivate(getRedirectableOutputStream())).close()
       Mockito.verifyNoMoreInteractions(memoryStore)
-      Mockito.verify(partiallySerializedBlock.getUnrolledChunkedByteBuffer, atLeastOnce).dispose()
+      // discard() frees the chunks without building the trimmed ChunkedByteBuffer, which allocates.
+      Mockito.verify(lastBbos).dispose()
+      Mockito.verify(lastBbos, Mockito.never()).toChunkedByteBuffer
     }
 
     test(s"$testCaseName with finishWritingToStream() and numBuffered = $numItemsToBuffer") {
