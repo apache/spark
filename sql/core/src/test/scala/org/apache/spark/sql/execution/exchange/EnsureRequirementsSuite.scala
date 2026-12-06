@@ -3647,25 +3647,22 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-59289: pushed positions compose with the ones a node already carries") {
+  test("SPARK-62614: an identity-form position serves as the layout") {
     val aL = AttributeReference("aL", IntegerType)()
     val cL = AttributeReference("cL", IntegerType)()
     val tsL = AttributeReference("tsL", IntegerType)()
     val tsR = AttributeReference("tsR", IntegerType)()
     val aR = AttributeReference("aR", IntegerType)()
-    // Partitioned by [bucket(4, cL), years(tsL), aL] and clustered on [years(tsL), aL], so the two
-    // position derivations disagree twice over. `positionsCoveringClusterKeys` keeps 1 and 2,
-    // because `years(tsL)` *is* a clustering key while `cL` is not named at all.
-    // `KeyedShuffleSpec.keyPositions` reads an expression's reference instead, so over the
-    // projected report [years(tsL), aL] it keeps only position 1, `tsL` being no clustering key of
-    // its own.
+    // Partitioned by [bucket(4, cL), years(tsL), aL] and clustered on [years(tsL), aL], so
+    // projecting the source onto its cluster keys merges the first two partitions and the
+    // per-child step really does put a grouping node there.
     //
-    // The right side reports nothing, so the pairing declines and the shuffle step pushes that 1
-    // into the node the per-child step already built. Read as a raw position it means
-    // `years(tsL)`, and the join would run grouped on the wrong column. Composed through the
-    // node's own [1, 2] it means `aL`, which is what the clustering asked for.
-    // Projecting onto 1 and 2 merges the first two, so the source does not satisfy as it stands
-    // and the per-child step really does put a projecting node there.
+    // `years(tsL)` is its own cluster key, which only the identity form places. The spec over the
+    // node's report must keep it and still serve as the layout: the other child is laid out on its
+    // own key `tsR` at that position, not on `years(tsR)`. The right side reports nothing, so it
+    // is shuffled onto this side's keys and the left keeps its layout. `years` declares
+    // `TimestampType`, so over the `IntegerType` argument here it is not evaluable; the identity
+    // template serves it all the same.
     val keys = Seq(InternalRow(1, 1, 1), InternalRow(2, 1, 1), InternalRow(3, 2, 2))
     val left = new DummySparkPlanWithBatchScanChild(
       outputPartitioning =
@@ -3675,6 +3672,53 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       children = Seq(left, right),
       requiredChildDistribution = Seq(
         ClusteredDistribution(Seq(years(tsL), aL)), ClusteredDistribution(Seq(tsR, aR))),
+      requiredChildOrdering = Seq(Nil, Nil))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val planned = EnsureRequirements.apply(parent)
+      val reported = planned.children.head.outputPartitioning.asInstanceOf[Expression]
+        .collectFirst { case k: KeyedPartitioning => k.expressions }
+      assert(reported.contains(Seq(years(tsL), aL)),
+        s"the left must keep both of its keys, got $reported")
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+      assert(shuffles.size == 1,
+        s"only the right side is shuffled, got $shuffles")
+      val rightKey =
+        shuffles.head.asInstanceOf[KeyedPartitioning].expressions
+      assert(rightKey == Seq(tsR, aR),
+        s"the right side is laid out on its own key tsR, not on years(tsR), got $rightKey")
+      assert(ValidateRequirements.validate(planned),
+        s"the planned tree has to satisfy its requirements, got " +
+          s"${planned.children.map(_.outputPartitioning)}")
+    }
+  }
+
+  test("SPARK-59289: pushed positions compose with the ones a node already carries") {
+    val aL = AttributeReference("aL", IntegerType)()
+    val cL = AttributeReference("cL", IntegerType)()
+    val tsL = AttributeReference("tsL", IntegerType)()
+    val aR = AttributeReference("aR", IntegerType)()
+    // An earlier pass grouped [bucket(4, cL), years(tsL), aL] onto [years(tsL), aL], positions 1
+    // and 2 of the raw report. The node reports those two expressions.
+    //
+    // The new requirement clusters on `aL` alone, which is position 1 of what the node reports and
+    // position 2 of the raw child. Read as a raw position it would mean `years(tsL)`, and the join
+    // would run grouped on the wrong column. Composed through the node's own [1, 2] it means
+    // `aL`, which is what the clustering asked for.
+    val keys = Seq(InternalRow(1, 1, 1), InternalRow(2, 1, 1), InternalRow(3, 2, 2))
+    val raw = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning =
+        KeyedPartitioning(Seq(bucket(4, cL), years(tsL), aL), keys))
+    val left = GroupPartitionsExec(raw, joinKeyPositions = Some(Seq(1, 2)))
+    val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(3))
+    val parent = DummySparkPlan(
+      children = Seq(left, right),
+      requiredChildDistribution = Seq(
+        ClusteredDistribution(Seq(aL)), ClusteredDistribution(Seq(aR))),
       requiredChildOrdering = Seq(Nil, Nil))
 
     withSQLConf(
