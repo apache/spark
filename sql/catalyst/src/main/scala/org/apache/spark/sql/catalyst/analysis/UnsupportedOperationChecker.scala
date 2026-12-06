@@ -710,12 +710,15 @@ object UnsupportedOperationChecker extends Logging {
 
     // Check if the nullable side has a watermark, and there's a range condition which
     // implies a state value watermark on the first side.
-    // Only whether a cutoff exists matters here. Both cutoff rules give one for the same
-    // conditions, since the rules for new checkpoints only lower it, so this check does not depend
-    // on the rules that a checkpoint pins, which are restored after it runs.
+    // Only whether a cutoff exists matters here. It is the same whether or not inexact terms
+    // count as exact, but not for the unix time functions, so this check reads their rules as the
+    // run will apply them: StreamingQueryManager restores them from the checkpoint first.
+    val seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
+      SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
     def hasCutoff(stateSide: LogicalPlan, otherSide: LogicalPlan): Boolean =
       StreamingJoinHelper.getStateValueWatermark(stateSide.outputSet, otherSide.outputSet,
-        join.condition, Some(1000000), inexactTermsAsExact = false).isDefined
+        join.condition, Some(1000000), inexactTermsAsExact = false,
+        seesThroughUnixTimeFunctions).isDefined
     val hasValidWatermarkRange = join.joinType match {
       case LeftOuter | LeftSemi => hasCutoff(join.left, join.right)
       case RightOuter => hasCutoff(join.right, join.left)
