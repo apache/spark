@@ -319,7 +319,7 @@ Security options for the Spark History Server are covered more detail in the
       When <code>spark.history.fs.cleaner.enabled=true</code>, specifies the maximum number of files in the event log directory.
       Spark tries to clean up the completed attempt logs to maintain the log directory under this limit.
       This should be smaller than the underlying file system limit like
-      `dfs.namenode.fs-limits.max-directory-items` in HDFS.
+      <code>dfs.namenode.fs-limits.max-directory-items</code> in HDFS.
       When multiple log directories are configured, this limit applies to the total number of
       files across all directories. The oldest completed attempts are deleted first regardless
       of which directory they belong to.
@@ -476,13 +476,13 @@ Security options for the Spark History Server are covered more detail in the
     <td><code>spark.history.custom.executor.log.url.applyIncompleteApplication</code></td>
     <td>
         Specifies whether to apply custom spark driver log URL to incomplete applications as well.
-        If this is set to `false`, the driver of an incomplete application is handled as if
+        If this is set to <code>false</code>, the driver of an incomplete application is handled as if
         <code>spark.history.custom.driver.log.url</code> were not set, so
         <code>spark.history.custom.executor.log.url</code> applies to it as specified by
         <code>spark.history.custom.executor.log.url.applyIncompleteApplication</code>. This has no
         effect if <code>spark.history.custom.driver.log.url</code> is not set.
         Please note that incomplete applications may include applications which
-        didn't shut down gracefully. Even if this is set to `true`, this configuration has no effect
+        didn't shut down gracefully. Even if this is set to <code>true</code>, this configuration has no effect
         on a live application, it only affects the history server.
     </td>
     <td>4.5.0</td>
