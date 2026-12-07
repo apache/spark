@@ -2034,6 +2034,35 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     }
   }
 
+  test("SPARK-62711: Do not count the removal of an RDD block that an executor does not have") {
+    val listener = new AppStatusListener(store, conf, true)
+    val bm = BlockManagerId("1", "1.example.com", 42)
+    listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+      new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
+    val rddBlock = RddBlock(1, 1, 1L, 2L)
+    val level = StorageLevel.MEMORY_AND_DISK
+    val rddInfo = new RDDInfo(rddBlock.rddId, "rdd1", 2, level, false, Nil)
+    val stage = new StageInfo(0, 0, "stage0", 2, Seq(rddInfo), Nil, "details0",
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+    listener.onBlockUpdated(SparkListenerBlockUpdated(
+      BlockUpdatedInfo(bm, rddBlock.blockId, level, rddBlock.memSize, rddBlock.diskSize)))
+    // A task fails before it stores another block. BlockManager still reports the removal of
+    // that block, with sizes 0 and an invalid storage level.
+    listener.onBlockUpdated(SparkListenerBlockUpdated(
+      BlockUpdatedInfo(bm, RDDBlockId(rddBlock.rddId, 2), StorageLevel(0, 0), 0L, 0L)))
+    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+      assert(exec.info.rddBlocks == 1)
+    }
+
+    listener.onUnpersistRDD(SparkListenerUnpersistRDD(rddBlock.rddId))
+    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+      assert(exec.info.memoryUsed == 0)
+      assert(exec.info.diskUsed == 0)
+    }
+  }
+
   test("SPARK-34877 - check YarnAmInfoEvent is populated correctly") {
     def checkInfoPopulated(listener: AppStatusListener,
        logUrlMap: Map[String, String], processId: String): Unit = {

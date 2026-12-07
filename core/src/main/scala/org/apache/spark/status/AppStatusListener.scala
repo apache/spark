@@ -1152,7 +1152,11 @@ private[spark] class AppStatusListener(
           current :+ executorId
         }
       } else {
-        rddBlocksDelta = -1
+        // BlockManager also reports a block as removed when storing it fails, even if the
+        // executor does not have the block.
+        if (partition.executors.contains(executorId)) {
+          rddBlocksDelta = -1
+        }
         partition.executors.filter(_ != executorId)
       }
 
