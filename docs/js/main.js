@@ -82,7 +82,7 @@ function codeTabs() {
     e.preventDefault();
     var scrollOffset = $(this).offset().top - $(document).scrollTop();
     $("." + $(this).attr('data-tab-lang')).tab('show');
-    $(document).scrollTop($(this).offset().top - scrollOffset);
+    window.scrollTo({ top: $(this).offset().top - scrollOffset, behavior: "instant" });
   });
 }
 

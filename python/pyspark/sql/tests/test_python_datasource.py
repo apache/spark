@@ -31,10 +31,14 @@ from pyspark.errors import AnalysisException, PySparkNotImplementedError, Python
 from pyspark.memory_profiler_ext import has_memory_profiler
 from pyspark.sql.datasource import (
     CaseInsensitiveDict,
+    ClusteredDistribution,
     DataSource,
     DataSourceArrowWriter,
+    DataSourceLookupReader,
     DataSourceReader,
+    DataSourceStreamWriter,
     DataSourceWriter,
+    Distribution,
     EqualNullSafe,
     EqualTo,
     Filter,
@@ -47,9 +51,14 @@ from pyspark.sql.datasource import (
     LessThan,
     LessThanOrEqual,
     Not,
+    NullOrdering,
+    OrderedDistribution,
+    SortDirection,
+    SortOrder,
     StringContains,
     StringEndsWith,
     StringStartsWith,
+    UnspecifiedDistribution,
     WriterCommitMessage,
 )
 from pyspark.sql.functions import spark_partition_id
@@ -163,6 +172,575 @@ class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
 
         self.assertEqual(pe.exception.getCondition(), "UNSUPPORTED_FILTER")
         self.assertEqual(pe.exception.getMessageParameters(), {"name": "UnknownFilter"})
+
+
+@unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+class PythonDataSourceLookupPlanningTests(unittest.TestCase):
+    """
+    Tests of the driver-side lookup planning workers, run without a Spark session: the lookup
+    support of a class, from `data_source_lookup_support`, and the lookup planning of
+    `plan_data_source_lookup`.
+    """
+
+    @staticmethod
+    def _write_utf8(value, infile):
+        from pyspark.serializers import write_with_length
+
+        write_with_length(value.encode("utf-8"), infile)
+
+    def _lookup_support(self, data_source_cls):
+        """Runs `data_source_lookup_support` and returns its (lookupReader, reader) flags."""
+        from pyspark.serializers import CloudPickleSerializer, read_int
+
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker import data_source_lookup_support
+
+        infile = io.BytesIO()
+        CloudPickleSerializer()._write_with_length(data_source_cls, infile)
+        infile.seek(0)
+        outfile = io.BytesIO()
+        data_source_lookup_support._main(infile, outfile)
+
+        outfile.seek(0)
+        return read_int(outfile), read_int(outfile)
+
+    def _run_planner(self, reader, candidates, filters=(), filter_pushdown=True, outfile=None):
+        """
+        Runs `plan_data_source_lookup` with a data source whose `lookupReader()` returns `reader`,
+        and returns its reply, from the start, in `outfile` if given.
+        """
+        from pyspark.serializers import CloudPickleSerializer
+
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker import plan_data_source_lookup
+
+        class LookupDataSource(DataSource):
+            def lookupReader(self, schema):
+                return reader
+
+        schema = StructType().add("id", "long").add("tier", "integer")
+        infile = io.BytesIO()
+        CloudPickleSerializer()._write_with_length(LookupDataSource(options={}), infile)
+        self._write_utf8(schema.json(), infile)
+        self._write_utf8(json.dumps(list(filters)), infile)
+        self._write_utf8(json.dumps(candidates), infile)
+        infile.write(b"\x01" if filter_pushdown else b"\x00")
+        infile.seek(0)
+        outfile = outfile if outfile is not None else io.BytesIO()
+        plan_data_source_lookup._main(infile, outfile)
+        outfile.seek(0)
+        return outfile
+
+    def _plan_lookup(self, reader, candidates, filters=(), filter_pushdown=True):
+        """
+        Runs `plan_data_source_lookup` with a data source whose `lookupReader()` returns `reader`,
+        and returns the planned reader, the pushed filter indices, the selected candidate
+        indices and the maximum number of parameter rows per request.
+        """
+        from pyspark.serializers import CloudPickleSerializer, read_int
+
+        outfile = self._run_planner(reader, candidates, filters, filter_pushdown)
+        # No planned reader for a selection that Spark rejects.
+        length = read_int(outfile)
+        planned = CloudPickleSerializer().loads(outfile.read(length)) if length else None
+        pushed = [read_int(outfile) for _ in range(read_int(outfile))]
+        selected = [read_int(outfile) for _ in range(read_int(outfile))]
+        max_rows = read_int(outfile)
+        self.assertEqual(outfile.read(), b"")
+        return planned, pushed, selected, max_rows
+
+    def _contract_violation(self, reader, candidates):
+        """
+        Runs `plan_data_source_lookup` with a reader that breaks the contract of the lookup API,
+        and returns the subclass and the parameters of the JVM error that it reports.
+        """
+        from pyspark.serializers import read_int
+
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker import plan_data_source_lookup
+
+        outfile = self._run_planner(reader, candidates)
+
+        def read_utf8():
+            return outfile.read(read_int(outfile)).decode("utf-8")
+
+        self.assertEqual(read_int(outfile), plan_data_source_lookup.LOOKUP_CONTRACT_VIOLATION)
+        subclass = read_utf8()
+        parameters = dict((read_utf8(), read_utf8()) for _ in range(read_int(outfile)))
+        self.assertEqual(outfile.read(), b"")
+        return subclass, parameters
+
+    @staticmethod
+    def _candidate(op, column, data_type='"long"'):
+        return {"op": op, "columnPath": [column], "dataType": data_type}
+
+    class _SelectingReader(DataSourceLookupReader):
+        """Records the candidates and selects them with `select`, a function of the candidates."""
+
+        def __init__(self, select):
+            self.select = select
+            self.candidates = None
+
+        def selectLookupPredicates(self, candidates):
+            self.candidates = candidates
+            return self.select(candidates)
+
+        def lookup(self, parameters):
+            return iter([])
+
+    def test_lookup_support_is_found_on_the_class(self):
+        class PlainDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "plain"
+
+            def schema(self):
+                return "id INT"
+
+            def reader(self, schema): ...
+
+        class HintModeDataSource(PlainDataSource):
+            @classmethod
+            def name(cls):
+                return "hint_mode"
+
+            def lookupReader(self, schema): ...
+
+        class LookupOnlyDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "lookup_only"
+
+            def schema(self):
+                return "id INT"
+
+            def lookupReader(self, schema): ...
+
+        class WriteOnlyDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "write_only"
+
+            def schema(self):
+                return "id INT"
+
+            def writer(self, schema, overwrite): ...
+
+        # A subclass inherits the methods that its parent overrides.
+        class InheritedHintModeDataSource(HintModeDataSource):
+            @classmethod
+            def name(cls):
+                return "inherited_hint_mode"
+
+        # No data source is created, so none of its code runs.
+        class FailingDataSource(LookupOnlyDataSource):
+            def __init__(self, options):
+                raise AssertionError("a data source was created")
+
+            @classmethod
+            def name(cls):
+                raise AssertionError("name() was called")
+
+        for data_source_cls, flags in [
+            (PlainDataSource, (0, 1)),
+            (HintModeDataSource, (1, 1)),
+            (LookupOnlyDataSource, (1, 0)),
+            (WriteOnlyDataSource, (0, 0)),
+            (InheritedHintModeDataSource, (1, 1)),
+            (FailingDataSource, (1, 0)),
+        ]:
+            with self.subTest(data_source=data_source_cls.__name__):
+                self.assertEqual(self._lookup_support(data_source_cls), flags)
+
+    def test_plan_lookup_decodes_every_candidate_shape(self):
+        from pyspark.sql.datasource import LookupParameter
+        from pyspark.sql.types import DateType, DecimalType, LongType, StringType
+
+        ops = [
+            ("=", EqualTo, '"long"', LongType()),
+            ("<=>", EqualNullSafe, '"string"', StringType()),
+            ("<", LessThan, '"date"', DateType()),
+            ("<=", LessThanOrEqual, '"decimal(10,2)"', DecimalType(10, 2)),
+            (">", GreaterThan, '"long"', LongType()),
+            (">=", GreaterThanOrEqual, '"long"', LongType()),
+        ]
+        reader = self._SelectingReader(lambda candidates: list(range(len(candidates)))[::-1])
+        planned, _, selected, _ = self._plan_lookup(
+            reader, [self._candidate(op, "id", json_type) for op, _, json_type, _ in ops]
+        )
+        # The selection keeps the reader's order.
+        self.assertEqual(selected, [5, 4, 3, 2, 1, 0])
+        self.assertEqual(len(planned.candidates), len(ops))
+        for candidate, (op, filter_cls, _, data_type) in zip(planned.candidates, ops):
+            with self.subTest(op=op):
+                self.assertIs(type(candidate), filter_cls)
+                self.assertEqual(candidate.attribute, ("id",))
+                self.assertIsInstance(candidate.value, LookupParameter)
+                self.assertEqual(candidate.value.dataType, data_type)
+
+    def test_plan_lookup_passes_the_selected_positions(self):
+        # Two candidates of the same shape, as from `t.id = s.a AND t.id = s.b`, are told apart
+        # by position.
+        candidates = [self._candidate("=", "id"), self._candidate("=", "id")]
+        for selection, expected in [
+            ([1], [1]),
+            ((1, 0), [1, 0]),
+            (range(2), [0, 1]),
+            # A duplicate selection is passed on for the JVM to reject.
+            ([0, 0], [0, 0]),
+            # Up to its first repeat, which the JVM reports first, as for a Scala connector.
+            ([0, 0, 5], [0, 0]),
+            ([1, 0, 1, 2**40], [1, 0, 1]),
+            # An empty selection too.
+            ([], []),
+        ]:
+            with self.subTest(selection=selection):
+                _, _, selected, _ = self._plan_lookup(
+                    self._SelectingReader(lambda _: selection), candidates
+                )
+                self.assertEqual(selected, expected)
+
+        # A candidate's LookupParameter equals only itself, so `index` finds its position.
+        reader = self._SelectingReader(lambda candidates: [candidates.index(candidates[1])])
+        _, _, selected, _ = self._plan_lookup(reader, candidates)
+        self.assertEqual(selected, [1])
+
+        # A position that is not one of a candidate is rejected, with the JVM's error for a
+        # Scala connector, also one that a Java int cannot hold.
+        for position in [2, -1, 2**40]:
+            with self.subTest(position=position):
+                self.assertEqual(
+                    self._contract_violation(
+                        self._SelectingReader(lambda _: [0, position]), candidates
+                    ),
+                    (
+                        "INVALID_SELECTED_PREDICATE_POSITION",
+                        {"position": str(position), "maxPosition": "1"},
+                    ),
+                )
+        # A position out of range before a repeat is reported first.
+        self.assertEqual(
+            self._contract_violation(self._SelectingReader(lambda _: [0, 5, 0]), candidates),
+            ("INVALID_SELECTED_PREDICATE_POSITION", {"position": "5", "maxPosition": "1"}),
+        )
+
+    def test_plan_lookup_rejects_a_changed_list_of_candidates(self):
+        from pyspark.sql.datasource import LookupParameter
+        from pyspark.sql.types import LongType
+
+        candidates = [
+            self._candidate("=", "id"),
+            self._candidate("=", "id"),
+            self._candidate("=", "tier"),
+        ]
+
+        def changing(change, selection):
+            def select(candidates):
+                change(candidates)
+                return selection
+
+            return self._SelectingReader(select)
+
+        # The positions refer to the offered order, so a reader that changes the list fails, with
+        # the JVM's error for a Scala connector.
+        for name, change, position in [
+            ("reversed", lambda c: c.reverse(), "0"),
+            ("removed", lambda c: c.pop(), "2"),
+            ("cleared", lambda c: c.clear(), "0"),
+            (
+                "replaced",
+                lambda c: c.__setitem__(1, EqualTo(("id",), LookupParameter(LongType()))),
+                "1",
+            ),
+        ]:
+            with self.subTest(change=name):
+                self.assertEqual(
+                    self._contract_violation(changing(change, [0]), candidates),
+                    ("MODIFIED_CANDIDATES", {"position": position}),
+                )
+
+        # An equal rebuilt candidate and an appended one change no offered position, and the
+        # JVM rejects an empty selection first.
+        for name, change, selection in [
+            ("rebuilt", lambda c: c.__setitem__(1, EqualTo(c[1].attribute, c[1].value)), [1]),
+            ("appended", lambda c: c.append(EqualTo(("id",), 1)), [2]),
+            ("cleared with no selection", lambda c: c.clear(), []),
+        ]:
+            with self.subTest(change=name):
+                _, _, selected, _ = self._plan_lookup(changing(change, selection), candidates)
+                self.assertEqual(selected, selection)
+
+        # A position of an appended candidate is not one of an offered candidate.
+        self.assertEqual(
+            self._contract_violation(
+                changing(lambda c: c.append(EqualTo(("id",), 1)), [3]), candidates
+            ),
+            ("INVALID_SELECTED_PREDICATE_POSITION", {"position": "3", "maxPosition": "2"}),
+        )
+
+    def test_plan_lookup_pushes_filters_before_selecting_predicates(self):
+        class FilteringReader(DataSourceLookupReader):
+            def __init__(self):
+                # The planning calls, in order. The planned reader is a copy that carries them.
+                self.calls = []
+                self.pushed = None
+
+            def pushFilters(self, filters):
+                self.calls.append("pushFilters")
+                self.pushed = [f for f in filters if isinstance(f, IsNotNull)]
+                return [f for f in filters if not isinstance(f, IsNotNull)]
+
+            def selectLookupPredicates(self, candidates):
+                self.calls.append("selectLookupPredicates")
+                return [0]
+
+            def maxParameterRowsPerRequest(self):
+                self.calls.append("maxParameterRowsPerRequest")
+                return 10
+
+            def lookup(self, parameters):
+                return iter([])
+
+        filters = [
+            {"name": "IsNull", "columnPath": ["tier"], "isNegated": False},
+            {"name": "IsNotNull", "columnPath": ["tier"], "isNegated": False},
+        ]
+        planned, pushed, selected, max_rows = self._plan_lookup(
+            FilteringReader(), [self._candidate("=", "id")], filters=filters
+        )
+        self.assertEqual(
+            planned.calls, ["pushFilters", "selectLookupPredicates", "maxParameterRowsPerRequest"]
+        )
+        self.assertEqual(pushed, [1])
+        self.assertEqual(selected, [0])
+        self.assertEqual(max_rows, 10)
+        # The planned reader carries the state that the planning methods set.
+        self.assertEqual(planned.pushed, [IsNotNull(("tier",))])
+
+        # pushFilters is not called when there are no filters.
+        planned, pushed, _, _ = self._plan_lookup(FilteringReader(), [self._candidate("=", "id")])
+        self.assertEqual(planned.calls, ["selectLookupPredicates", "maxParameterRowsPerRequest"])
+        self.assertEqual(pushed, [])
+
+    def test_plan_lookup_rejects_push_filters_when_pushdown_is_disabled(self):
+        from pyspark.errors import PySparkAssertionError
+
+        class FilteringReader(self._SelectingReader):
+            def pushFilters(self, filters):
+                return filters
+
+        with self.assertRaises(PySparkAssertionError) as pe:
+            self._plan_lookup(
+                FilteringReader(lambda candidates: [0]),
+                [self._candidate("=", "id")],
+                filter_pushdown=False,
+            )
+        self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_PUSHDOWN_DISABLED")
+        self.assertEqual(
+            pe.exception.getMessageParameters(),
+            {
+                "type": "FilteringReader",
+                "method": "pushFilters",
+                "conf": "spark.sql.python.filterPushdown.enabled",
+            },
+        )
+
+        # A reader that does not override pushFilters plans with pushdown disabled. A method
+        # named pushLimit is not a pushdown method of a lookup reader.
+        class LimitReader(self._SelectingReader):
+            def pushLimit(self, limit):
+                return True
+
+        _, pushed, selected, _ = self._plan_lookup(
+            LimitReader(lambda candidates: [0]),
+            [self._candidate("=", "id")],
+            filter_pushdown=False,
+        )
+        self.assertEqual((pushed, selected), ([], [0]))
+
+    def test_plan_lookup_leaves_a_rejected_selection_to_the_jvm(self):
+        import threading
+
+        from pyspark.serializers import read_int
+
+        # A selection that Spark rejects, empty or with a repeated position, is passed on with
+        # no planned reader: the reader is neither asked for its request size, which it may
+        # derive from its selection, nor pickled, so Spark reports the selection's error.
+        class UnsizedReader(self._SelectingReader):
+            def selectLookupPredicates(self, candidates):
+                self.lock = threading.Lock()
+                return super().selectLookupPredicates(candidates)
+
+            def maxParameterRowsPerRequest(self):
+                raise AssertionError("maxParameterRowsPerRequest() was called")
+
+        candidates = [self._candidate("=", "id"), self._candidate("=", "id")]
+        for selection in ([], [1, 1]):
+            with self.subTest(selection=selection):
+                outfile = self._run_planner(UnsizedReader(lambda _: selection), candidates)
+                self.assertEqual(read_int(outfile), 0)  # no planned reader
+                self.assertEqual([read_int(outfile) for _ in range(read_int(outfile))], [])
+                selected = [read_int(outfile) for _ in range(read_int(outfile))]
+                self.assertEqual(selected, selection)
+                self.assertEqual(read_int(outfile), 0)  # no request size
+                self.assertEqual(outfile.read(), b"")
+
+    def test_plan_lookup_fails_for_a_reader_that_cannot_be_pickled(self):
+        import threading
+
+        class LockingReader(self._SelectingReader):
+            def selectLookupPredicates(self, candidates):
+                self.lock = threading.Lock()
+                return super().selectLookupPredicates(candidates)
+
+        # The planned reader is pickled before anything else is written, so the reply holds
+        # nothing that the JVM could misread as a plan.
+        outfile = io.BytesIO()
+        with self.assertRaisesRegex(Exception, "cannot pickle"):
+            self._run_planner(
+                LockingReader(lambda _: [0]), [self._candidate("=", "id")], outfile=outfile
+            )
+        self.assertEqual(outfile.getvalue(), b"")
+
+    def test_pushdown_check_of_a_reader_class_with_both_bases(self):
+        from pyspark.errors import PySparkAssertionError
+        from pyspark.sql.worker.utils import (
+            check_pushdown_not_disabled,
+            is_reader_method_overridden,
+        )
+
+        # One reader class may serve batch reads and lookups, with its bases in either order.
+        class BatchFirstReader(DataSourceReader, DataSourceLookupReader):
+            def read(self, partition):
+                return iter([])
+
+            def selectLookupPredicates(self, candidates):
+                return [0]
+
+            def lookup(self, parameters):
+                return iter([])
+
+        class LookupFirstReader(DataSourceLookupReader, DataSourceReader):
+            read = BatchFirstReader.read
+            selectLookupPredicates = BatchFirstReader.selectLookupPredicates
+            lookup = BatchFirstReader.lookup
+
+        for reader_cls in (BatchFirstReader, LookupFirstReader):
+            with self.subTest(reader=reader_cls.__name__):
+                # It implements no pushdown method, so it passes the checks of both paths.
+                check_pushdown_not_disabled(
+                    reader_cls(), enable_filter_pushdown=False, enable_limit_pushdown=False
+                )
+                check_pushdown_not_disabled(reader_cls(), enable_filter_pushdown=False)
+                self.assertFalse(is_reader_method_overridden(reader_cls(), "pushFilters"))
+                self.assertFalse(is_reader_method_overridden(reader_cls(), "pushLimit"))
+
+                class LimitingReader(reader_cls):
+                    def pushLimit(self, limit):
+                        return True
+
+                # Its pushLimit is a batch read's method: the batch path finds it, and lookup
+                # planning, which checks only pushFilters, does not.
+                self.assertTrue(is_reader_method_overridden(LimitingReader(), "pushLimit"))
+                with self.assertRaises(PySparkAssertionError) as pe:
+                    check_pushdown_not_disabled(
+                        LimitingReader(), enable_filter_pushdown=True, enable_limit_pushdown=False
+                    )
+                self.assertEqual(pe.exception.getMessageParameters()["method"], "pushLimit")
+                check_pushdown_not_disabled(LimitingReader(), enable_filter_pushdown=False)
+
+    def test_plan_lookup_reports_the_request_size(self):
+        class SizedReader(self._SelectingReader):
+            def __init__(self, max_rows):
+                super().__init__(lambda candidates: [0])
+                self.max_rows = max_rows
+
+            def maxParameterRowsPerRequest(self):
+                return self.max_rows
+
+        candidates = [self._candidate("=", "id")]
+        # The default is 1000, Spark's own cap.
+        _, _, _, max_rows = self._plan_lookup(
+            self._SelectingReader(lambda candidates: [0]), candidates
+        )
+        self.assertEqual(max_rows, 1000)
+        # The JVM rejects a value that is not positive; a value out of the range of a Java int
+        # keeps its sign.
+        for value, expected in [(0, 0), (-1, -1), (2**40, 2**31 - 1), (-(2**40), -(2**31))]:
+            with self.subTest(value=value):
+                _, _, _, max_rows = self._plan_lookup(SizedReader(value), candidates)
+                self.assertEqual(max_rows, expected)
+
+    def test_plan_lookup_validates_what_the_reader_returns(self):
+        # Each violation is reported with the subclass and the parameters of the JVM's error
+        # DATA_SOURCE_INVALID_EXTERNAL_LOOKUP, which it raises for a Scala connector.
+        candidates = [self._candidate("=", "id")]
+
+        self.assertEqual(
+            self._contract_violation(object(), candidates),
+            (
+                "INVALID_RESULT_TYPE",
+                {
+                    "method": "DataSource.lookupReader()",
+                    "type": "object",
+                    "expected": "a DataSourceLookupReader",
+                },
+            ),
+        )
+        self.assertEqual(
+            self._contract_violation(None, candidates),
+            ("NULL_RESULT", {"method": "DataSource.lookupReader()"}),
+        )
+
+        method = "DataSourceLookupReader.selectLookupPredicates()"
+        for selection, expected in [
+            (None, ("NULL_RESULT", {"method": method})),
+            (iter([]), "list_iterator"),
+            ({0}, "set"),
+            (0, "int"),
+            # A string is a sequence, of strings.
+            ("0", "str holding str"),
+            # A bool is an int in Python, but not a position.
+            ([True], "list holding bool"),
+            ([0, None], "list holding NoneType"),
+            ((0.0,), "tuple holding float"),
+            ([EqualTo(("id",), 1)], "list holding EqualTo"),
+        ]:
+            if isinstance(expected, str):
+                expected = (
+                    "INVALID_RESULT_TYPE",
+                    {"method": method, "type": expected, "expected": "a sequence of ints"},
+                )
+            with self.subTest(selection=selection):
+                self.assertEqual(
+                    self._contract_violation(
+                        self._SelectingReader(lambda _: selection), candidates
+                    ),
+                    expected,
+                )
+
+        class SizedReader(self._SelectingReader):
+            def __init__(self, max_rows):
+                super().__init__(lambda candidates: [0])
+                self.max_rows = max_rows
+
+            def maxParameterRowsPerRequest(self):
+                return self.max_rows
+
+        method = "DataSourceLookupReader.maxParameterRowsPerRequest()"
+        for value in [True, "5", 5.0]:
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self._contract_violation(SizedReader(value), candidates),
+                    (
+                        "INVALID_RESULT_TYPE",
+                        {"method": method, "type": type(value).__name__, "expected": "an int"},
+                    ),
+                )
+        self.assertEqual(
+            self._contract_violation(SizedReader(None), candidates),
+            ("NULL_RESULT", {"method": method}),
+        )
 
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
@@ -1491,6 +2069,715 @@ class BasePythonDataSourceTestsMixin:
             df.write.format("arrow_sink").mode("append").save(d)
             df2 = self.spark.read.format("json").load(d)
             assertDataFrameEqual(df2, df)
+
+    WRITE_DIST_CONF = "spark.sql.python.writeDistributionAndOrdering.enabled"
+
+    # AQE coalescing would merge the post-shuffle partitions of these tiny test inputs back
+    # into a single task, which hides how the required distribution split them up.
+    NO_COALESCE_CONF = "spark.sql.adaptive.coalescePartitions.enabled"
+
+    # Without coalescing, every one of the default 200 shuffle partitions would start a Python
+    # write task. Keys "a" and "b" still land in different partitions out of 4.
+    SHUFFLE_PARTITIONS_CONF = "spark.sql.shuffle.partitions"
+
+    def _write_conf(self, enabled=True):
+        return {
+            "spark.sql.adaptive.enabled": True,
+            self.WRITE_DIST_CONF: enabled,
+            self.NO_COALESCE_CONF: False,
+            self.SHUFFLE_PARTITIONS_CONF: 4,
+        }
+
+    def _register_write_requirements_source(
+        self,
+        name,
+        path,
+        distribution=None,
+        ordering=None,
+        strictly_required=None,
+        num_partitions=None,
+        advisory_size=None,
+    ):
+        """Registers a data source whose writer records the rows each task received.
+
+        Each task writes the rows it was handed to its own JSON file under `path`, so a
+        test can read them back with `_read_tasks` and assert on how Spark distributed and
+        ordered the data. Files are used rather than an in-memory collection because the
+        writer runs in a separate Python worker process.
+        """
+
+        class TestWriter(DataSourceWriter):
+            def write(self, iterator):
+                from pyspark import TaskContext
+
+                rows = [[row.key, row.value] for row in iterator]
+                output = os.path.join(path, f"{TaskContext.get().partitionId()}.json")
+                with open(output, "w") as f:
+                    json.dump(rows, f)
+                return WriterCommitMessage()
+
+            if distribution is not None:
+
+                def requiredDistribution(self):
+                    return distribution
+
+            if ordering is not None:
+
+                def requiredOrdering(self):
+                    return ordering
+
+            if strictly_required is not None:
+
+                def distributionStrictlyRequired(self):
+                    return strictly_required
+
+            if num_partitions is not None:
+
+                def requiredNumPartitions(self):
+                    return num_partitions
+
+            if advisory_size is not None:
+
+                def advisoryPartitionSizeInBytes(self):
+                    return advisory_size
+
+        class TestDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return name
+
+            def writer(self, schema, overwrite):
+                return TestWriter()
+
+        self.spark.dataSource.register(TestDataSource)
+
+    def _read_tasks(self, path):
+        """Returns the rows each write task received, as a list of lists of [key, value]."""
+        tasks = []
+        for entry in sorted(os.listdir(path)):
+            with open(os.path.join(path, entry)) as f:
+                rows = json.load(f)
+            # Skip tasks that got no rows; they say nothing about distribution.
+            if rows:
+                tasks.append(rows)
+        return tasks
+
+    def _input_tasks(self, df):
+        """Returns the rows in each non-empty partition of `df`, in `_read_tasks` form."""
+        # spark_partition_id rather than df.rdd, which Spark Connect does not support.
+        tasks = {}
+        for r in df.select("key", "value", spark_partition_id().alias("pid")).collect():
+            tasks.setdefault(r.pid, []).append([r.key, r.value])
+        return [tasks[pid] for pid in sorted(tasks)]
+
+    def _write_df(self):
+        # Start from several partitions with interleaved keys, so that a required
+        # distribution has to move rows in order to co-locate them.
+        return self.spark.createDataFrame(
+            [(k, v) for v in range(3) for k in ["a", "b"]], "key string, value int"
+        ).repartition(4)
+
+    def test_write_no_requirements_keeps_input_layout(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_default") as d:
+            self._register_write_requirements_source("write_req_default", d)
+            df = self._write_df()
+            with self.sql_conf(self._write_conf()):
+                df.write.format("write_req_default").mode("append").save()
+                expected = self._input_tasks(df)
+            # A writer that asks for nothing gets the input partitioning untouched.
+            self.assertEqual(self._read_tasks(d), expected)
+
+    def test_write_clustered_distribution(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_clustered") as d:
+            self._register_write_requirements_source(
+                "write_req_clustered", d, distribution=ClusteredDistribution((("key",),))
+            )
+            with self.sql_conf(self._write_conf()):
+                self._write_df().write.format("write_req_clustered").mode("append").save()
+            tasks = self._read_tasks(d)
+            # Rows are clustered by `key`, so each task sees exactly one key.
+            for rows in tasks:
+                self.assertEqual(len({key for key, _ in rows}), 1)
+            # The two keys land in two different tasks, and no row is lost.
+            self.assertEqual(len(tasks), 2)
+            self.assertEqual(sum(len(rows) for rows in tasks), 6)
+
+    def test_write_required_ordering(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_ordering") as d:
+            self._register_write_requirements_source(
+                "write_req_ordering",
+                d,
+                distribution=ClusteredDistribution((("key",),)),
+                ordering=[SortOrder(("key",)), SortOrder(("value",), SortDirection.DESCENDING)],
+            )
+            with self.sql_conf(self._write_conf()):
+                self._write_df().write.format("write_req_ordering").mode("append").save()
+            # Within each task rows arrive sorted by key asc, then value desc.
+            for rows in self._read_tasks(d):
+                self.assertEqual(rows, sorted(rows, key=lambda r: (r[0], -r[1])))
+
+    def test_write_null_ordering(self):
+        df = self.spark.createDataFrame(
+            [("a", v) for v in [1, None, 2]], "key string, value int"
+        ).repartition(3)
+        cases = [
+            # Without an explicit null ordering, nulls go first for an ascending sort and last
+            # for a descending one.
+            ("write_req_nulls_default_asc", SortOrder(("value",)), [None, 1, 2]),
+            (
+                "write_req_nulls_default",
+                SortOrder(("value",), SortDirection.DESCENDING),
+                [2, 1, None],
+            ),
+            (
+                "write_req_nulls_first",
+                SortOrder(("value",), SortDirection.DESCENDING, NullOrdering.NULLS_FIRST),
+                [None, 2, 1],
+            ),
+            (
+                "write_req_nulls_last",
+                SortOrder(("value",), SortDirection.ASCENDING, NullOrdering.NULLS_LAST),
+                [1, 2, None],
+            ),
+        ]
+        for name, order, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(
+                    name, d, distribution=ClusteredDistribution((("key",),)), ordering=[order]
+                )
+                with self.sql_conf(self._write_conf()):
+                    df.write.format(name).mode("append").save()
+                self.assertEqual([[v for _, v in rows] for rows in self._read_tasks(d)], [expected])
+
+    def test_write_nested_column_path(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_nested") as d:
+            self._register_write_requirements_source(
+                "write_req_nested", d, distribution=ClusteredDistribution((("s", "k"),))
+            )
+            df = self._write_df().selectExpr(
+                "key", "value", "named_struct('k', key, 'v', value) AS s"
+            )
+            with self.sql_conf(self._write_conf()):
+                df.write.format("write_req_nested").mode("append").save()
+            # Clustering by the nested field `s.k`, which equals `key`, co-locates each key.
+            # Clustering by the whole struct `s` would not, as `s.v` varies within a key.
+            tasks = self._read_tasks(d)
+            for rows in tasks:
+                self.assertEqual(len({key for key, _ in rows}), 1)
+            self.assertEqual(len(tasks), 2)
+            self.assertEqual(sum(len(rows) for rows in tasks), 6)
+
+    def test_write_requirements_use_writer_inputs(self):
+        # The planning writer gets the write's schema, options and overwrite flag: it clusters
+        # by the column named in an option, and only when all three are what the write passed.
+        # The option is set and read with different casing, as option keys are case-insensitive.
+        for mode in ["append", "overwrite"]:
+            name = f"write_req_inputs_{mode}"
+            expected_overwrite = mode == "overwrite"
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix=name) as d:
+
+                class InputsWriter(DataSourceWriter):
+                    def __init__(self, schema, options, overwrite):
+                        self.schema = schema
+                        self.options = options
+                        self.overwrite = overwrite
+
+                    def write(self, iterator):
+                        from pyspark import TaskContext
+
+                        rows = [[row.key, row.value] for row in iterator]
+                        output = os.path.join(d, f"{TaskContext.get().partitionId()}.json")
+                        with open(output, "w") as f:
+                            json.dump(rows, f)
+                        return WriterCommitMessage()
+
+                    def requiredDistribution(self):
+                        assert self.schema.fieldNames() == ["key", "value"], self.schema
+                        assert self.overwrite is expected_overwrite, self.overwrite
+                        return ClusteredDistribution(((self.options["cluster_by"],),))
+
+                class InputsDataSource(DataSource):
+                    @classmethod
+                    def name(cls):
+                        return name
+
+                    def writer(self, schema, overwrite):
+                        return InputsWriter(schema, self.options, overwrite)
+
+                self.spark.dataSource.register(InputsDataSource)
+                with self.sql_conf(self._write_conf()):
+                    writer = self._write_df().write.format(name)
+                    writer.option("Cluster_By", "key").mode(mode).save()
+                tasks = self._read_tasks(d)
+                for rows in tasks:
+                    self.assertEqual(len({key for key, _ in rows}), 1)
+                self.assertEqual(len(tasks), 2)
+                self.assertEqual(sum(len(rows) for rows in tasks), 6)
+
+    def test_write_requirements_planned_once(self):
+        # Spark reads each requirement separately, but asks the Python writer only once per write.
+        with tempfile.TemporaryDirectory(prefix="write_req_once") as d:
+            calls = os.path.join(d, "calls")
+
+            def record(method):
+                with open(calls, "a") as f:
+                    f.write(method + "\n")
+
+            class CountingWriter(DataSourceWriter):
+                def write(self, iterator):
+                    return WriterCommitMessage()
+
+                def requiredDistribution(self):
+                    record("requiredDistribution")
+                    return ClusteredDistribution((("key",),))
+
+                def distributionStrictlyRequired(self):
+                    record("distributionStrictlyRequired")
+                    return True
+
+                def requiredNumPartitions(self):
+                    record("requiredNumPartitions")
+                    return 0
+
+                def advisoryPartitionSizeInBytes(self):
+                    record("advisoryPartitionSizeInBytes")
+                    return 0
+
+                def requiredOrdering(self):
+                    record("requiredOrdering")
+                    return [SortOrder(("value",))]
+
+            class CountingDataSource(DataSource):
+                @classmethod
+                def name(cls):
+                    return "write_req_once"
+
+                def writer(self, schema, overwrite):
+                    return CountingWriter()
+
+            self.spark.dataSource.register(CountingDataSource)
+            with self.sql_conf(self._write_conf()):
+                self._write_df().write.format("write_req_once").mode("append").save()
+            with open(calls) as f:
+                recorded = f.read().split()
+            # Each requirement was evaluated exactly once.
+            self.assertEqual(
+                sorted(recorded),
+                [
+                    "advisoryPartitionSizeInBytes",
+                    "distributionStrictlyRequired",
+                    "requiredDistribution",
+                    "requiredNumPartitions",
+                    "requiredOrdering",
+                ],
+            )
+
+    def test_write_non_strict_distribution(self):
+        # A single key spread over several input partitions, with a tiny advisory size, so that
+        # adaptive execution splits its skewed shuffle partition whenever it is allowed to.
+        df = self.spark.createDataFrame(
+            [("a", v) for v in range(40)], "key string, value int"
+        ).repartition(4)
+        # None leaves distributionStrictlyRequired unset, which must default to strict.
+        for strict in [True, False, None]:
+            name = f"write_req_strict_{str(strict).lower()}"
+            with self.subTest(strict=strict), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(
+                    name,
+                    d,
+                    distribution=ClusteredDistribution((("key",),)),
+                    strictly_required=strict,
+                    advisory_size=1,
+                )
+                with self.sql_conf(self._write_conf()):
+                    df.write.format(name).mode("append").save()
+                tasks = self._read_tasks(d)
+                self.assertEqual(sum(len(rows) for rows in tasks), 40)
+                # Only a best-effort distribution may split the key across tasks.
+                if strict is False:
+                    self.assertGreater(len(tasks), 1)
+                else:
+                    self.assertEqual(len(tasks), 1)
+
+    def test_write_invalid_strictly_required(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_bad_strict") as d:
+            self._register_write_requirements_source(
+                "write_req_bad_strict",
+                d,
+                distribution=ClusteredDistribution((("key",),)),
+                strictly_required="false",
+            )
+            with self.sql_conf(self._write_conf()):
+                with self.assertRaises(AnalysisException) as cm:
+                    self._write_df().write.format("write_req_bad_strict").mode("append").save()
+            self.assertIn("DATA_SOURCE_TYPE_MISMATCH", str(cm.exception))
+
+    def test_write_required_num_partitions(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_num_parts") as d:
+            self._register_write_requirements_source(
+                "write_req_num_parts",
+                d,
+                distribution=ClusteredDistribution((("value",),)),
+                num_partitions=2,
+            )
+            # More distinct values than requested partitions, which the 4 shuffle partitions of
+            # `_write_conf` would otherwise spread over more than 2 tasks.
+            df = self.spark.createDataFrame(
+                [("a", v) for v in range(16)], "key string, value int"
+            ).repartition(4)
+            with self.sql_conf(self._write_conf()):
+                df.write.format("write_req_num_parts").mode("append").save()
+            tasks = self._read_tasks(d)
+            self.assertEqual(len(tasks), 2)
+            self.assertEqual(sum(len(rows) for rows in tasks), 16)
+
+    def test_write_ordered_distribution(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_ordered_dist") as d:
+            self._register_write_requirements_source(
+                "write_req_ordered_dist",
+                d,
+                distribution=OrderedDistribution((SortOrder(("value",)),)),
+            )
+            df = self.spark.createDataFrame(
+                [("a", v) for v in range(16)], "key string, value int"
+            ).repartition(4)
+            with self.sql_conf(self._write_conf()):
+                df.write.format("write_req_ordered_dist").mode("append").save()
+            tasks = self._read_tasks(d)
+            # Range partitioning by `value`: each task holds a contiguous range of values, and
+            # the ranges increase with the partition id. Hash clustering would interleave them.
+            self.assertGreater(len(tasks), 1)
+            for prev, cur in zip(tasks, tasks[1:]):
+                self.assertLess(max(v for _, v in prev), min(v for _, v in cur))
+            self.assertEqual(sorted(v for rows in tasks for _, v in rows), list(range(16)))
+
+    def test_write_unspecified_distribution_with_ordering(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_unspec") as d:
+            self._register_write_requirements_source(
+                "write_req_unspec",
+                d,
+                distribution=UnspecifiedDistribution(),
+                ordering=[SortOrder(("value",))],
+            )
+            # One partition holding the values in descending order, so the sort must reorder it.
+            df = self.spark.createDataFrame(
+                [("a", v) for v in reversed(range(6))], "key string, value int"
+            ).coalesce(1)
+            with self.sql_conf(self._write_conf()):
+                df.write.format("write_req_unspec").mode("append").save()
+            # Ordering alone is a local sort, so rows stay in their partition but arrive sorted.
+            self.assertEqual(
+                [[v for _, v in rows] for rows in self._read_tasks(d)], [list(range(6))]
+            )
+
+    def test_write_requirements_disabled(self):
+        # With the config off, a writer that asks for nothing keeps the input layout.
+        with tempfile.TemporaryDirectory(prefix="write_req_disabled") as d:
+            self._register_write_requirements_source("write_req_disabled", d)
+            df = self._write_df()
+            with self.sql_conf(self._write_conf(enabled=False)):
+                df.write.format("write_req_disabled").mode("append").save()
+                expected = self._input_tasks(df)
+            self.assertEqual(self._read_tasks(d), expected)
+
+        # A writer that overrides any requirement method fails rather than have it ignored.
+        cases = [
+            ("requiredDistribution", dict(distribution=ClusteredDistribution((("key",),)))),
+            ("distributionStrictlyRequired", dict(strictly_required=True)),
+            ("requiredNumPartitions", dict(num_partitions=2)),
+            ("advisoryPartitionSizeInBytes", dict(advisory_size=1)),
+            ("requiredOrdering", dict(ordering=[SortOrder(("value",))])),
+        ]
+        for method, requirements in cases:
+            name = f"write_req_disabled_{method.lower()}"
+            with self.subTest(method=method), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(name, d, **requirements)
+                with self.sql_conf(self._write_conf(enabled=False)):
+                    with self.assertRaises(AnalysisException) as cm:
+                        self._write_df().write.format(name).mode("append").save()
+                self.assertIn("DATA_SOURCE_WRITE_REQUIREMENTS_DISABLED", str(cm.exception))
+                self.assertIn(f"implements {method}()", str(cm.exception))
+                self.assertEqual(os.listdir(d), [])
+
+    def test_write_requirements_skipped_for_streaming(self):
+        # The requirements come from the batch writer, which this streaming-only sink lacks,
+        # so a streaming write must not ask for them.
+        class StreamOnlyWriter(DataSourceStreamWriter):
+            def __init__(self, path):
+                self.path = path
+
+            def write(self, iterator):
+                from pyspark import TaskContext
+
+                rows = [row.id for row in iterator]
+                output = os.path.join(self.path, f"{TaskContext.get().partitionId()}.json")
+                with open(output, "w") as f:
+                    json.dump(rows, f)
+                return WriterCommitMessage()
+
+            def commit(self, messages, batchId):
+                pass
+
+            def abort(self, messages, batchId):
+                pass
+
+        class StreamOnlySink(DataSource):
+            @classmethod
+            def name(cls):
+                return "write_req_stream_only"
+
+            def streamWriter(self, schema, overwrite):
+                return StreamOnlyWriter(self.options["path"])
+
+        with tempfile.TemporaryDirectory(prefix="write_req_stream") as root:
+            src, out, ckpt = (os.path.join(root, n) for n in ("src", "out", "ckpt"))
+            os.mkdir(out)
+            self.spark.range(0, 6).write.json(src)
+            self.spark.dataSource.register(StreamOnlySink)
+            with self.sql_conf(self._write_conf()):
+                q = (
+                    self.spark.readStream.schema("id long")
+                    .json(src)
+                    .writeStream.format("write_req_stream_only")
+                    .option("checkpointLocation", ckpt)
+                    .trigger(availableNow=True)
+                    .start(out)
+                )
+                q.awaitTermination()
+            self.assertIsNone(q.exception())
+            written = []
+            for entry in os.listdir(out):
+                with open(os.path.join(out, entry)) as f:
+                    written.extend(json.load(f))
+            self.assertEqual(sorted(written), list(range(6)))
+
+    def test_write_requirements_skipped_for_continuous(self):
+        # A continuous query builds its write on the thread that starts it, which must not ask
+        # the batch writer for requirements either: this sink's batch writer requires a
+        # distribution that continuous execution rejects.
+        class NoopStreamWriter(DataSourceStreamWriter):
+            def write(self, iterator):
+                for _ in iterator:
+                    pass
+                return WriterCommitMessage()
+
+            def commit(self, messages, batchId):
+                pass
+
+            def abort(self, messages, batchId):
+                pass
+
+        class ClusteredWriter(DataSourceWriter):
+            def write(self, iterator):
+                return WriterCommitMessage()
+
+            def requiredDistribution(self):
+                return ClusteredDistribution((("value",),))
+
+        class ContinuousSink(DataSource):
+            @classmethod
+            def name(cls):
+                return "write_req_continuous"
+
+            def writer(self, schema, overwrite):
+                return ClusteredWriter()
+
+            def streamWriter(self, schema, overwrite):
+                return NoopStreamWriter()
+
+        self.spark.dataSource.register(ContinuousSink)
+        with tempfile.TemporaryDirectory(prefix="write_req_continuous") as ckpt:
+            with self.sql_conf(self._write_conf()):
+                q = (
+                    self.spark.readStream.format("rate")
+                    .load()
+                    .writeStream.format("write_req_continuous")
+                    .option("checkpointLocation", ckpt)
+                    .trigger(continuous="1 second")
+                    .start()
+                )
+            try:
+                self.assertTrue(q.isActive)
+                self.assertIsNone(q.exception())
+            finally:
+                q.stop()
+
+    def test_write_invalid_requirement_values(self):
+        cases = [
+            ("write_req_bad_num_parts_bool", dict(num_partitions=True)),
+            ("write_req_bad_num_parts_float", dict(num_partitions=1.5)),
+            ("write_req_bad_num_parts_big", dict(num_partitions=2**31)),
+            ("write_req_bad_advisory_float", dict(advisory_size=1.5)),
+            ("write_req_bad_advisory_big", dict(advisory_size=2**63)),
+            ("write_req_bad_ordering_type", dict(ordering="value")),
+            ("write_req_bad_sort_order", dict(ordering=[("value",)])),
+            ("write_req_bad_direction", dict(ordering=[SortOrder(("value",), "asc")])),
+            (
+                "write_req_bad_null_ordering",
+                dict(ordering=[SortOrder(("value",), SortDirection.ASCENDING, "first")]),
+            ),
+        ]
+        for name, requirements in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(
+                    name, d, distribution=ClusteredDistribution((("key",),)), **requirements
+                )
+                with self.sql_conf(self._write_conf()):
+                    with self.assertRaises(AnalysisException) as cm:
+                        self._write_df().write.format(name).mode("append").save()
+                self.assertIn("DATA_SOURCE_TYPE_MISMATCH", str(cm.exception))
+
+    def test_write_partition_sizing_without_distribution(self):
+        cases = [
+            ("write_req_bad_num_parts", dict(num_partitions=3), "PARTITION_NUM"),
+            ("write_req_bad_advisory", dict(advisory_size=1024), "PARTITION_SIZE"),
+        ]
+        for name, requirements, error in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(
+                    name, d, distribution=UnspecifiedDistribution(), **requirements
+                )
+                with self.sql_conf(self._write_conf()):
+                    with self.assertRaises(AnalysisException) as cm:
+                        self._write_df().write.format(name).mode("append").save()
+                self.assertIn(
+                    f"INVALID_WRITE_DISTRIBUTION.{error}_WITH_UNSPECIFIED_DISTRIBUTION",
+                    str(cm.exception),
+                )
+
+    def test_write_partition_sizing_below_one_means_none(self):
+        # Values below 1 mean no requirement, including ones that would overflow the JVM fields.
+        with tempfile.TemporaryDirectory(prefix="write_req_below_one") as d:
+            self._register_write_requirements_source(
+                "write_req_below_one",
+                d,
+                distribution=UnspecifiedDistribution(),
+                num_partitions=-(2**40),
+                advisory_size=-(2**70),
+            )
+            df = self._write_df()
+            with self.sql_conf(self._write_conf()):
+                df.write.format("write_req_below_one").mode("append").save()
+                expected = self._input_tasks(df)
+            self.assertEqual(self._read_tasks(d), expected)
+
+    def test_write_num_partitions_and_advisory_size(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_both_sizes") as d:
+            self._register_write_requirements_source(
+                "write_req_both_sizes",
+                d,
+                distribution=ClusteredDistribution((("key",),)),
+                num_partitions=3,
+                advisory_size=1024,
+            )
+            with self.sql_conf(self._write_conf()):
+                with self.assertRaises(AnalysisException) as cm:
+                    self._write_df().write.format("write_req_both_sizes").mode("append").save()
+            self.assertIn("INVALID_WRITE_DISTRIBUTION.PARTITION_NUM_AND_SIZE", str(cm.exception))
+
+    def test_write_empty_distribution(self):
+        cases = [
+            ("write_req_empty_clustering", ClusteredDistribution(()), "'clustering'"),
+            ("write_req_empty_ordering", OrderedDistribution(()), "'ordering'"),
+        ]
+        for name, distribution, field in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(name, d, distribution=distribution)
+                with self.sql_conf(self._write_conf()):
+                    with self.assertRaises(AnalysisException) as cm:
+                        self._write_df().write.format(name).mode("append").save()
+                self.assertIn("DATA_SOURCE_EMPTY_DISTRIBUTION", str(cm.exception))
+                self.assertIn(f"empty {field}", str(cm.exception))
+
+    def test_write_invalid_column_path(self):
+        # A bare string is a common mistake: a column must be a tuple of name parts.
+        cases = [
+            (
+                "write_req_bad_cluster_column",
+                dict(distribution=ClusteredDistribution(("key",))),
+                "key",
+            ),
+            ("write_req_bad_order_column", dict(ordering=[SortOrder("value")]), "value"),
+            (
+                "write_req_bad_range_column",
+                dict(distribution=OrderedDistribution((SortOrder("value"),))),
+                "value",
+            ),
+            ("write_req_empty_order_column", dict(ordering=[SortOrder(())]), ()),
+            (
+                "write_req_bad_range_column_part",
+                dict(distribution=OrderedDistribution((SortOrder(("value", 1)),))),
+                ("value", 1),
+            ),
+        ]
+        for name, requirements, column in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(name, d, **requirements)
+                with self.sql_conf(self._write_conf()):
+                    with self.assertRaises(AnalysisException) as cm:
+                        self._write_df().write.format(name).mode("append").save()
+                self.assertIn("DATA_SOURCE_INVALID_COLUMN_PATH", str(cm.exception))
+                self.assertIn(f"invalid column reference: {column!r}", str(cm.exception))
+
+    def test_write_invalid_distribution_type(self):
+        cases = [
+            ("write_req_bad_dist", "clustered by key", "an instance of Distribution"),
+            ("write_req_base_dist", Distribution(), "one of UnspecifiedDistribution"),
+            # A bare string or SortOrder where the field needs a tuple of them.
+            (
+                "write_req_bad_clustering",
+                ClusteredDistribution("key"),
+                "a tuple of ColumnPath for 'ClusteredDistribution.clustering'",
+            ),
+            (
+                "write_req_bad_range_ordering",
+                OrderedDistribution(SortOrder(("value",))),
+                "a tuple of SortOrder for 'OrderedDistribution.ordering'",
+            ),
+        ]
+        for name, distribution, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix=name) as d:
+                self._register_write_requirements_source(name, d, distribution=distribution)
+                with self.sql_conf(self._write_conf()):
+                    with self.assertRaises(AnalysisException) as cm:
+                        self._write_df().write.format(name).mode("append").save()
+                self.assertIn("DATA_SOURCE_TYPE_MISMATCH", str(cm.exception))
+                self.assertIn(f"Expected {expected}", str(cm.exception))
+
+    def test_write_requirements_writer_type_mismatch(self):
+        class NotAWriter:
+            def write(self, iterator):
+                return WriterCommitMessage()
+
+        class NotAWriterDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "write_req_not_a_writer"
+
+            def writer(self, schema, overwrite):
+                return NotAWriter()
+
+        self.spark.dataSource.register(NotAWriterDataSource)
+        with self.sql_conf(self._write_conf()):
+            with self.assertRaises(AnalysisException) as cm:
+                self._write_df().write.format("write_req_not_a_writer").mode("append").save()
+        # Planning asks the writer for its requirements, so it is the first to reject it.
+        self.assertIn("write distribution and ordering", str(cm.exception))
+        self.assertIn("Expected an instance of DataSourceWriter", str(cm.exception))
+
+    def test_write_unknown_column(self):
+        with tempfile.TemporaryDirectory(prefix="write_req_unknown_column") as d:
+            self._register_write_requirements_source(
+                "write_req_unknown_column", d, distribution=ClusteredDistribution((("nosuch",),))
+            )
+            with self.sql_conf(self._write_conf()):
+                with self.assertRaises(AnalysisException) as cm:
+                    self._write_df().write.format("write_req_unknown_column").mode("append").save()
+            self.check_error(
+                exception=cm.exception,
+                errorClass="_LEGACY_ERROR_TEMP_1137",
+                messageParameters={"name": "nosuch", "outputStr": "key,value"},
+            )
 
     def test_data_source_type_mismatch(self):
         class TestDataSource(DataSource):
