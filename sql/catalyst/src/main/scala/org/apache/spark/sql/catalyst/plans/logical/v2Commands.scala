@@ -1566,21 +1566,29 @@ case class Assignment(key: Expression, value: Expression) extends Expression
  * Counts that Spark doesn't know are -1. Each call creates new attributes.
  */
 object V2CommandOutputs {
-  def insertOutput: Seq[Attribute] = Seq(
+  private def commandOutput(output: => Seq[Attribute]): Seq[Attribute] = {
+    if (SQLConf.get.getConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT)) {
+      Nil
+    } else {
+      output
+    }
+  }
+
+  def insertOutput: Seq[Attribute] = commandOutput(Seq(
     AttributeReference("num_affected_rows", LongType, nullable = false)(),
-    AttributeReference("num_inserted_rows", LongType, nullable = false)())
+    AttributeReference("num_inserted_rows", LongType, nullable = false)()))
 
-  def deleteOutput: Seq[Attribute] = Seq(
-    AttributeReference("num_affected_rows", LongType, nullable = false)())
+  def deleteOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)()))
 
-  def updateOutput: Seq[Attribute] = Seq(
-    AttributeReference("num_affected_rows", LongType, nullable = false)())
+  def updateOutput: Seq[Attribute] = commandOutput(Seq(
+    AttributeReference("num_affected_rows", LongType, nullable = false)()))
 
-  def mergeOutput: Seq[Attribute] = Seq(
+  def mergeOutput: Seq[Attribute] = commandOutput(Seq(
     AttributeReference("num_affected_rows", LongType, nullable = false)(),
     AttributeReference("num_updated_rows", LongType, nullable = false)(),
     AttributeReference("num_deleted_rows", LongType, nullable = false)(),
-    AttributeReference("num_inserted_rows", LongType, nullable = false)())
+    AttributeReference("num_inserted_rows", LongType, nullable = false)()))
 }
 
 /**

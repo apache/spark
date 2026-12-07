@@ -1125,6 +1125,46 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("legacy DSv2 command output is empty") {
+    val t = "legacyrow.t"
+    val ctas = "testcat.legacy_ctas"
+    val atomic = "testcat_atomic.legacy_ctas"
+    withSQLConf(
+        SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "true",
+        "spark.sql.catalog.legacyrow" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable(t, ctas, atomic) {
+        def checkCommand(statement: String, table: String, expected: Row*): Unit = {
+          val result = sql(statement)
+          assert(result.schema.isEmpty, statement)
+          checkAnswer(result, Seq.empty[Row])
+          checkAnswer(spark.table(table), expected)
+        }
+
+        checkCommand(s"CREATE TABLE $t AS SELECT 1 AS pk, 'a' AS dep", t, Row(1, "a"))
+        checkCommand(s"INSERT INTO $t VALUES (2, 'b')", t, Row(1, "a"), Row(2, "b"))
+        checkCommand(s"INSERT OVERWRITE $t VALUES (3, 'c'), (4, 'd')",
+          t, Row(3, "c"), Row(4, "d"))
+        checkCommand(s"UPDATE $t SET dep = 'e' WHERE pk = 3", t, Row(3, "e"), Row(4, "d"))
+        checkCommand(s"DELETE FROM $t WHERE pk < 4", t, Row(4, "d"))
+        checkCommand(
+          s"""MERGE INTO $t AS target
+             |USING (SELECT * FROM VALUES (4, 'f'), (5, 'g') AS s(pk, dep)) AS source
+             |ON target.pk = source.pk
+             |WHEN MATCHED THEN UPDATE SET *
+             |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
+          t, Row(4, "f"), Row(5, "g"))
+        checkCommand(s"REPLACE TABLE $t AS SELECT 6 AS pk, 'h' AS dep", t, Row(6, "h"))
+        checkCommand(s"DELETE FROM $t", t)
+
+        checkCommand(s"CREATE TABLE $ctas AS SELECT 1 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $ctas AS SELECT 2 AS id", ctas, Row(1))
+        checkCommand(s"CREATE TABLE $atomic AS SELECT 1 AS id", atomic, Row(1))
+        checkCommand(s"CREATE TABLE IF NOT EXISTS $atomic AS SELECT 2 AS id", atomic, Row(1))
+        checkCommand(s"REPLACE TABLE $atomic AS SELECT 3 AS id", atomic, Row(3))
+      }
+    }
+  }
+
   test("CreateTableAsSelect: use default catalog for v2 sources when default catalog is set") {
     spark.conf.set(SQLConf.DEFAULT_CATALOG.key, "testcat")
 
