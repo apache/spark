@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate.NoOp
 import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
-import org.apache.spark.sql.types.{DateType, LongType}
+import org.apache.spark.sql.types.DateType
 import org.apache.spark.util.ArrayImplicits._
 
 
@@ -767,18 +767,21 @@ final class InterpolateWindowFunctionFrame(
   private[this] val isLinear = functions.map(_.isInstanceOf[InterpolateLinear])
   private[this] val timeIsDate = functions.map(_.order.head.dataType == DateType)
 
-  // For each function, 3 fields. The value, whether the ORDER BY value is NULL, and for LINEAR the
-  // ORDER BY value.
-  private[this] def inputsOf(f: InterpolateFunction): Seq[Expression] = Seq(
-    f.child,
-    IsNull(f.order.head),
-    if (f.isInstanceOf[InterpolateLinear]) f.order.head else Literal.create(null, LongType))
-  /** The field of `inputsOf` that holds the value of the function at `slot`. */
-  private[this] def valueField(slot: Int): Int = 3 * slot
-  /** The field of `inputsOf` that says whether the ORDER BY value at `slot` is NULL. */
-  private[this] def orderIsNullField(slot: Int): Int = 3 * slot + 1
-  /** The field of `inputsOf` that holds the ORDER BY value of the LINEAR function at `slot`. */
-  private[this] def timeField(slot: Int): Int = 3 * slot + 2
+  // For each function, the value and whether the ORDER BY value is NULL. A LINEAR function also
+  // has the ORDER BY value.
+  private[this] def inputsOf(f: InterpolateFunction): Seq[Expression] = {
+    val fields = Seq(f.child, IsNull(f.order.head))
+    if (f.isInstanceOf[InterpolateLinear]) fields :+ f.order.head else fields
+  }
+  // The first field of each function in the row projection. An ahead projection holds one
+  // function, whose fields start at 0.
+  private[this] val rowStart = functions.map(inputsOf(_).length).scanLeft(0)(_ + _).init
+  /** The field that holds the value of the function whose fields start at `start`. */
+  private[this] def valueField(start: Int): Int = start
+  /** The field that says whether the ORDER BY value of that function is NULL. */
+  private[this] def orderIsNullField(start: Int): Int = start + 1
+  /** The field that holds the ORDER BY value of that function, for LINEAR only. */
+  private[this] def timeField(start: Int): Int = start + 2
   private[this] def projection(fs: Seq[InterpolateFunction]): MutableProjection =
     newMutableProjection(fs.flatMap(inputsOf), inputSchema)
   private[this] val rowInputs = projection(functions.toImmutableArraySeq)
@@ -791,13 +794,16 @@ final class InterpolateWindowFunctionFrame(
     }
   }
 
-  /** Whether the row is a source of the function at `slot` in `row`. */
-  private[this] def isSource(row: InternalRow, slot: Int): Boolean =
-    !row.isNullAt(valueField(slot)) && !row.getBoolean(orderIsNullField(slot))
+  /** Whether the row is a source of the function whose fields start at `start` in `row`. */
+  private[this] def isSource(row: InternalRow, start: Int): Boolean =
+    !row.isNullAt(valueField(start)) && !row.getBoolean(orderIsNullField(start))
 
-  /** The ORDER BY value of LINEAR function `i`, at `slot` in `row`, in days or microseconds. */
-  private[this] def time(row: InternalRow, i: Int, slot: Int): Long =
-    if (timeIsDate(i)) row.getInt(timeField(slot)) else row.getLong(timeField(slot))
+  /**
+   * The ORDER BY value of LINEAR function `i`, whose fields start at `start` in `row`, in days or
+   * microseconds.
+   */
+  private[this] def time(row: InternalRow, i: Int, start: Int): Long =
+    if (timeIsDate(i)) row.getInt(timeField(start)) else row.getLong(timeField(start))
 
   /** Rows of the partition currently being processed. */
   private[this] var input: ExternalAppendOnlyUnsafeRowArray = null
@@ -897,13 +903,15 @@ final class InterpolateWindowFunctionFrame(
     val inputs = rowInputs(current)
     var i = 0
     while (i < numFunctions) {
-      val result = if (!inputs.isNullAt(valueField(i)) || inputs.getBoolean(orderIsNullField(i))) {
+      val start = rowStart(i)
+      val result = if (!inputs.isNullAt(valueField(start)) ||
+          inputs.getBoolean(orderIsNullField(start))) {
         // A row with a value or with a NULL ORDER BY value keeps its value.
-        val value = inputs.get(valueField(i), functions(i).dataType)
-        if (!isBfill(i) && isSource(inputs, i)) {
+        val value = inputs.get(valueField(start), functions(i).dataType)
+        if (!isBfill(i) && isSource(inputs, start)) {
           previous(i) = InternalRow.copyValue(value)
           if (isLinear(i)) {
-            previousTime(i) = time(inputs, i, i)
+            previousTime(i) = time(inputs, i, start)
           }
         }
         value
@@ -911,7 +919,7 @@ final class InterpolateWindowFunctionFrame(
         findNext(i, index)
         next(i)
       } else if (isLinear(i)) {
-        line(i, index, time(inputs, i, i))
+        line(i, index, time(inputs, i, start))
       } else {
         previous(i)
       }

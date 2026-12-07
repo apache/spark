@@ -28,7 +28,8 @@ import org.apache.spark.sql.types._
  *
  * For integer and DECIMAL values the result is the exact value, rounded once, half away from
  * zero. It is between `v1` and `v2`, so it fits the type of the values. For FLOAT and DOUBLE
- * values it is `v1 + (v2 - v1) * ((double)(b - t1) / (double)(t2 - t1))` in DOUBLE, and a FLOAT
+ * values it is `v1 + (v2 - v1) * f` in DOUBLE, with `f = (double)(b - t1) / (double)(t2 - t1)`,
+ * or `(1 - f) * v1 + f * v2` when `v1` and `v2` are finite and `v2 - v1` overflows, and a FLOAT
  * rounds once back. At `t1` and `t2` the result is `v1` and `v2`.
  */
 object LinearInterpolation {
@@ -36,7 +37,8 @@ object LinearInterpolation {
   /**
    * The value at time `b` on the line through (`t1`, `v1`) and (`t2`, `v2`). The values are in
    * the internal form of `dataType`. The times are days or microseconds. The time differences do
-   * not overflow, and each one rounds once to DOUBLE.
+   * not overflow. For integer and DECIMAL values they are exact, and for FLOAT and DOUBLE values
+   * each one is exact and then rounds once to DOUBLE.
    */
   def interpolate(dataType: DataType, v1: Any, t1: Long, v2: Any, t2: Long, b: Long): Any = {
     if (t2 < t1) {
@@ -122,15 +124,24 @@ object LinearInterpolation {
     }
   }
 
-  // The ends exactly. At `t2` the formula gives `v1 + (v2 - v1)`, which is 0, not 1, for the values
-  // 1e20 and 1. At `t1` it gives NaN when `v2` is infinite.
+  // Returns the ends exactly. At `t2` the formula gives `v1 + (v2 - v1)`, which is 0, not 1, for
+  // the values 1e20 and 1. At `t1` it gives NaN when `v2` is infinite. Between the ends, when
+  // `v2 - v1` overflows for two finite values, `(1 - f) * v1 + f * v2` is used, whose terms cannot
+  // overflow.
   private def floating(v1: Double, t1: Long, v2: Double, t2: Long, b: Long): Double = {
     if (b == t1) {
       v1
     } else if (b == t2) {
       v2
     } else {
-      v1 + (v2 - v1) * (diffAsDouble(b, t1) / diffAsDouble(t2, t1))
+      val fraction = diffAsDouble(b, t1) / diffAsDouble(t2, t1)
+      val difference = v2 - v1
+      if (difference.isInfinite && java.lang.Double.isFinite(v1) && java.lang.Double.isFinite(v2)) {
+        // Finite values of opposite sign, so the two terms cannot overflow either.
+        (1 - fraction) * v1 + fraction * v2
+      } else {
+        v1 + difference * fraction
+      }
     }
   }
 

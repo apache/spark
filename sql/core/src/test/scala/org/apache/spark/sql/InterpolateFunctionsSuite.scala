@@ -30,7 +30,7 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{call_function, col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, LongType, StructField, StructType}
+import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, LongType, StructField, StructType}
 
 class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
 
@@ -372,11 +372,30 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
         s"last_value($c) IGNORE NULLS OVER ($w ROWS UNBOUNDED PRECEDING)"
       def after(c: String): String =
         s"first_value($c) IGNORE NULLS OVER ($w ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
-      val expected = input.selectExpr("p", "id", before("a"), after("a"), before("b"), after("b"))
-        .collect().toSeq
+      // For LINEAR, the nearest sources before and after the row, with their times.
+      def source(c: String): String =
+        s"IF($c IS NULL, NULL, named_struct('t', unix_micros(ts), 'v', $c))"
+      val expected = input.selectExpr("p", "id", "unix_micros(ts)", "a", "b",
+        before("a"), after("a"), before("b"), after("b"), before(source("a")),
+        after(source("a")), before(source("b")), after(source("b"))).collect().toSeq.map { r =>
+        // The LINEAR fill of the value at `value`, from the sources at `first` and `first + 1`.
+        def line(value: Int, first: Int): Any = {
+          val (earlier, later) = (r.getStruct(first), r.getStruct(first + 1))
+          if (!r.isNullAt(value)) {
+            r.get(value)
+          } else if (earlier == null || later == null) {
+            null
+          } else {
+            LinearInterpolation.interpolate(IntegerType, earlier.get(1), earlier.getLong(0),
+              later.get(1), later.getLong(0), r.getLong(2))
+          }
+        }
+        Row(r(0), r(1), r(5), r(6), r(7), r(8), line(3, 9), line(4, 11))
+      }
       def fills(): DataFrame = input.selectExpr("p", "id",
         s"interpolate_ffill(a) OVER ($w)", s"interpolate_bfill(a) OVER ($w)",
-        s"interpolate_ffill(b) OVER ($w)", s"interpolate_bfill(b) OVER ($w)")
+        s"interpolate_ffill(b) OVER ($w)", s"interpolate_bfill(b) OVER ($w)",
+        s"interpolate_linear(a) OVER ($w)", s"interpolate_linear(b) OVER ($w)")
       checkAnswer(fills(), expected)
       withSQLConf(
           SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
@@ -434,6 +453,17 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
               |  (TIMESTAMP_NTZ '2026-01-01 00:00:01', NULL),
               |  (TIMESTAMP_NTZ '2026-01-01 00:00:02.000001', 1BD) AS t(ts, v)""".stripMargin),
         Seq(Row(BigDecimal(0)), Row(BigDecimal(0)), Row(BigDecimal(1))))
+      // A DECIMAL with more than 18 digits keeps its scale. The middle is a half, which goes away
+      // from zero.
+      val wide = sql(
+        """SELECT interpolate_linear(v) OVER (ORDER BY ts) FROM VALUES
+          |  (TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST(1 AS DECIMAL(38, 10))),
+          |  (TIMESTAMP_NTZ '2026-01-01 00:00:01', NULL),
+          |  (TIMESTAMP_NTZ '2026-01-01 00:00:02', CAST(1.0000000001 AS DECIMAL(38, 10)))
+          |  AS t(ts, v)""".stripMargin)
+      assert(wide.schema.map(_.dataType) == Seq(DecimalType(38, 10)))
+      assert(wide.collect().toSeq.map(_.getDecimal(0)) == Seq("1.0000000000", "1.0000000001",
+        "1.0000000001").map(new java.math.BigDecimal(_)))
       // From the smallest to the largest BIGINT over the widest TIMESTAMP range.
       checkAnswer(
         sql("""SELECT interpolate_linear(v) OVER (ORDER BY ts) FROM VALUES
@@ -455,6 +485,62 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           Map("sqlExpr" -> quoted(call), "paramIndex" -> "first", "inputSql" -> quoted(value),
             "inputType" -> quoted(valueType), "requiredType" -> quoted("NUMERIC")),
           s"$call OVER (ORDER BY ts)")
+      }
+      // A NULL value is a DOUBLE NULL, in both ANSI modes.
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          val df = sql("SELECT interpolate_linear(NULL) OVER (ORDER BY ts) FROM readings")
+          assert(df.schema.map(_.dataType) == Seq(DoubleType), ansi)
+          val rows = df.collect()
+          assert(rows.nonEmpty && rows.forall(_.isNullAt(0)), ansi)
+        }
+      }
+    }
+  }
+
+  test("LINEAR fills a DOUBLE value between ends that differ by more than the largest DOUBLE") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      checkAnswer(
+        sql("""SELECT interpolate_linear(v) OVER (ORDER BY ts) FROM VALUES
+              |  (TIMESTAMP_NTZ '2026-01-01 00:00:00', -1e308D),
+              |  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+              |  (TIMESTAMP_NTZ '2026-01-01 00:20:00', 1e308D)
+              |  AS t(ts, v)""".stripMargin),
+        Seq(Row(-1e308), Row(0.0), Row(1e308)))
+    }
+  }
+
+  test("a LINEAR call before or between FFILL and BFILL calls of one window") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      // Two partitions of 2000 rows, a value every 7 rows and a NULL time every 100 rows. Only
+      // LINEAR calls read the ORDER BY value, so the fields of a call start at another place
+      // when a LINEAR call comes before it.
+      val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
+        "IF(id % 100 = 5, NULL, timestamp_seconds(id)) AS ts",
+        "IF(id % 7 = 0, CAST(id AS INT), NULL) AS v")
+      val w = "PARTITION BY p ORDER BY ts"
+      // Each call computed in its own query, by (p, id).
+      val single = functions.map { f =>
+        f -> input.selectExpr("p", "id", s"$f(v) OVER ($w)").collect()
+          .map(r => (r.get(0), r.get(1)) -> r.get(2)).toMap
+      }.toMap
+      Seq(Seq("interpolate_linear", "interpolate_ffill", "interpolate_bfill"),
+          Seq("interpolate_ffill", "interpolate_linear", "interpolate_bfill")).foreach { order =>
+        def fills(): DataFrame =
+          input.selectExpr(Seq("p", "id") ++ order.map(f => s"$f(v) OVER ($w)"): _*)
+        // All calls are in one window operator, so one frame fills them.
+        assert(fills().queryExecution.analyzed.collect { case w: LogicalWindow => w }.length == 1)
+        val expected = single(order.head).keys.toSeq.map { case (p, id) =>
+          Row.fromSeq(Seq(p, id) ++ order.map(f => single(f)((p, id))))
+        }
+        checkAnswer(fills(), expected)
+        withSQLConf(
+            SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
+            SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+          assertSpilled(sparkContext, s"interpolate in the order ${order.mkString(", ")}") {
+            checkAnswer(fills(), expected)
+          }
+        }
       }
     }
   }

@@ -65,6 +65,23 @@ class LinearInterpolationSuite extends SparkFunSuite {
       Decimal(BigDecimal(-Long.MaxValue)), 30L, 10L) == Decimal(BigDecimal(3074457345618258602L)))
     assert(interpolate(DecimalType(10, 2), Decimal(BigDecimal("1.00"), 10, 2), 0L,
       Decimal(BigDecimal("2.00"), 10, 2), 30L, 10L) == Decimal(BigDecimal("1.33"), 10, 2))
+    // A DECIMAL with more than 18 digits keeps its scale.
+    def decimal(value: String, precision: Int, scale: Int): Decimal =
+      Decimal(BigDecimal(value), precision, scale)
+    assert(interpolate(DecimalType(38, 10), decimal("1.0000000000", 38, 10), 0L,
+      decimal("2.0000000000", 38, 10), 2L, 1L).asInstanceOf[Decimal].toJavaBigDecimal ==
+      new java.math.BigDecimal("1.5000000000"))
+    // The same values give the same fill on both sides of the 18 digit switch. The middle is a
+    // half, which goes away from zero.
+    Seq(18, 19).foreach { precision =>
+      val dataType = DecimalType(precision, 2)
+      assert(interpolate(dataType, decimal("1.00", precision, 2), 0L,
+        decimal("1.01", precision, 2), 2L, 1L).asInstanceOf[Decimal].toJavaBigDecimal ==
+        new java.math.BigDecimal("1.01"), dataType)
+      assert(interpolate(dataType, decimal("-1.00", precision, 2), 0L,
+        decimal("-1.01", precision, 2), 2L, 1L).asInstanceOf[Decimal].toJavaBigDecimal ==
+        new java.math.BigDecimal("-1.01"), dataType)
+    }
     // The ends of a DECIMAL(38, 0) line, which is computed with no 64 bit limit.
     val smallest = Decimal(BigDecimal("-" + "9" * 38))
     val largest = Decimal(BigDecimal("9" * 38))
@@ -84,7 +101,7 @@ class LinearInterpolationSuite extends SparkFunSuite {
     // -0.0 + 0.0 is 0.0.
     assert(java.lang.Double.compare(
       interpolate(DoubleType, -0.0, 0L, -0.0, 2L, 1L).asInstanceOf[Double], 0.0) == 0)
-    // The time difference does not fit in 64 bits, and is rounded once to DOUBLE.
+    // The time difference does not fit in 64 bits and does not wrap around.
     assert(interpolate(DoubleType, 0.0, Long.MinValue, 1.0, Long.MaxValue, 0L) ==
       (BigDecimal(0) - BigDecimal(Long.MinValue)).toDouble /
         (BigDecimal(Long.MaxValue) - BigDecimal(Long.MinValue)).toDouble)
@@ -99,5 +116,26 @@ class LinearInterpolationSuite extends SparkFunSuite {
     assert(interpolate(DoubleType, 1.0, 10L, 1e20, 0L, 10L) == 1.0)
     assert(interpolate(FloatType, 1.0f, 10L, 1e20f, 0L, 10L) == 1.0f)
     assert(interpolate(DoubleType, Double.PositiveInfinity, 10L, 1.0, 0L, 0L) == 1.0)
+    // Above 2^53 microseconds, the exact time differences round once to DOUBLE. Rounding each time
+    // to DOUBLE first would make the step 0.
+    val start = DateTimeUtils.localDateTimeToMicros(
+      LocalDateTime.of(9999, 12, 31, 23, 59, 56, 999999000))
+    assert(interpolate(DoubleType, 0.0, start, 1.0, start + 3000000L, start + 1L) ==
+      1.0 / 3000000.0)
+  }
+
+  test("DOUBLE ends whose difference overflows give a finite line") {
+    // -1e308 and 1e308 differ by more than the largest DOUBLE.
+    assert(interpolate(DoubleType, -1e308, 0L, 1e308, 2L, 1L) == 0.0)
+    val fill = interpolate(DoubleType, -1e308, 0L, 1e308, 10L, 1L).asInstanceOf[Double]
+    assert(fill == (1 - 1.0 / 10.0) * -1e308 + (1.0 / 10.0) * 1e308)
+    assert(fill > -1e308 && fill < 1e308)
+    // Next to an infinite end the results stay the same.
+    assert(interpolate(DoubleType, Double.PositiveInfinity, 0L, Double.PositiveInfinity, 2L, 1L)
+      .asInstanceOf[Double].isNaN)
+    assert(interpolate(DoubleType, Double.NegativeInfinity, 0L, 1.0, 2L, 1L)
+      .asInstanceOf[Double].isNaN)
+    assert(interpolate(DoubleType, 1.0, 0L, Double.PositiveInfinity, 2L, 1L) ==
+      Double.PositiveInfinity)
   }
 }
