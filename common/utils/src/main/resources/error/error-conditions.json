@@ -11135,7 +11135,7 @@
   },
   "WINDOW_FUNCTION_FRAME_NOT_ALLOWED" : {
     "message" : [
-      "The window function <funcName> does not allow this window frame. Remove the frame from its window specification."
+      "The window function <funcName> does not allow a window frame. Remove the frame from its window specification."
     ],
     "sqlState" : "42601"
   },
