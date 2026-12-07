@@ -26,11 +26,11 @@ import com.google.protobuf.ByteString
 import org.scalatest.concurrent.Eventually
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.{SparkContext, SparkException}
+import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.connect.proto
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.connect.SparkConnectServerTest
-import org.apache.spark.sql.connect.config.Connect
+import org.apache.spark.sql.connect.config.{Connect, ConnectPlanCompressionAlgorithm}
 
 class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
 
@@ -396,6 +396,33 @@ class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
         error.getMessage.contains(
           "INVALID_PARAMETER_VALUE.INTERRUPT_TYPE_OPERATION_ID_REQUIRES_ID"))
       assert(error.getMessage.contains("operation_id"))
+    }
+  }
+
+  test("SPARK-62641: Client receives the error of a session that cannot apply server configs") {
+    val key = Connect.CONNECT_PLAN_COMPRESSION_DEFAULT_ALGORITHM.key
+    val serverConf = spark.sharedState.conf
+    try {
+      // A new session fails to build its SQL configs from the invalid server config, and the
+      // error handler must not fail again when it reads the configs of the session.
+      serverConf.set(key, "invalid")
+      withClient(sessionId = UUID.randomUUID().toString) { client =>
+        val error = intercept[SparkIllegalArgumentException] {
+          client.execute(buildPlan("SELECT 1")).toSeq
+        }
+        assert(error.getCause.isInstanceOf[SparkIllegalArgumentException])
+        checkError(
+          exception = error.getCause.asInstanceOf[SparkIllegalArgumentException],
+          condition = "INVALID_CONF_VALUE.OUT_OF_RANGE_OF_OPTIONS",
+          parameters = Map(
+            "confName" -> key,
+            "confValue" -> "INVALID",
+            "confOptions" -> ConnectPlanCompressionAlgorithm.values
+              .map(_.toString)
+              .mkString(", ")))
+      }
+    } finally {
+      serverConf.remove(key)
     }
   }
 
