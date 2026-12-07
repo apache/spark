@@ -599,6 +599,23 @@ class MLSuite extends MLHelper {
     assert(sessionHolder.mlCache.getOffloadingTimeoutMinute === 0)
   }
 
+  test("SPARK-62721: Reject a negative MLCache max in-memory size") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark.newSession())
+    val key = Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE.key
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        sessionHolder.session.conf.set(key, "-1")
+      },
+      condition = "INVALID_CONF_VALUE.REQUIREMENT",
+      parameters = Map(
+        "confName" -> key,
+        "confValue" -> "-1b",
+        "confRequirement" -> "The max in-memory size must be non-negative."))
+    // Zero, which keeps no model in memory, is still allowed.
+    sessionHolder.session.conf.set(key, "0")
+    assert(sessionHolder.mlCache.getStatus.maxInMemorySizeBytes === 0)
+  }
+
   def trainTreeModel(
       sessionHolder: SessionHolder,
       estimator: proto.MlOperator.Builder): String = {
