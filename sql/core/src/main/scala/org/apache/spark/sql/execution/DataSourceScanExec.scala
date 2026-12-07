@@ -1123,4 +1123,12 @@ case class FileSourceScanExec(
 object FileSourceScanExec {
   /** The columnar decision of a [[FileSourceScanExec]]. See `supportsColumnar`. */
   private val SUPPORTS_COLUMNAR = TreeNodeTag[Boolean]("fileSourceScanSupportsColumnar")
+
+  // A columnar operator (including one supplied by a plugin) may forward a reader batch.
+  // A transition from rows creates fresh batches, so the reader's batch cannot cross it.
+  private[execution] def mayForwardNormalizedBatch(plan: SparkPlan): Boolean = plan match {
+    case scan: FileSourceScanExec => scan.normalization.nonEmpty && scan.supportsColumnar
+    case _: RowToColumnarTransition => false
+    case p => p.supportsColumnar && p.children.exists(mayForwardNormalizedBatch)
+  }
 }

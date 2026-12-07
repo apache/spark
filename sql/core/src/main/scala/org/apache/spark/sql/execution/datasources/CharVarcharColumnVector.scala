@@ -18,7 +18,6 @@
 package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
-import org.apache.spark.sql.execution.{FileSourceScanExec, RowToColumnarTransition, SparkPlan}
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
@@ -67,14 +66,6 @@ private[sql] final class CharVarcharColumnVector(
 }
 
 private[sql] object CharVarcharColumnVector {
-  // A columnar operator (including one supplied by a plugin) may forward a reader batch.
-  // A transition from rows creates fresh batches, so the reader's batch cannot cross it.
-  def mayForwardNormalizedBatch(plan: SparkPlan): Boolean = plan match {
-    case scan: FileSourceScanExec => scan.normalization.nonEmpty && scan.supportsColumnar
-    case _: RowToColumnarTransition => false
-    case p => p.supportsColumnar && p.children.exists(mayForwardNormalizedBatch)
-  }
-
   // The view preserves the reader's columns and row indices, not a custom batch's rowIterator
   // or getRow implementation. Only the built-in readers guarantee this dense layout.
   def canWrap(
