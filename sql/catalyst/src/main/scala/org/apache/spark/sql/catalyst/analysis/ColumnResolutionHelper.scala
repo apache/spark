@@ -611,6 +611,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     if (!conf.getConf(SQLConf.PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE)) {
       return selectList.map(resolveColsLastResort)
     }
+    val resolver = conf.resolver
     // The output names of the generators before the current SELECT item, or `None` if one of
     // these generators has output names that are not known yet.
     var precedingGeneratorOutputNames: Option[Seq[String]] = Some(Nil)
@@ -629,7 +630,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
           // Like lateral column alias, only the first name part is used to look up the generator
           // output, as the generator output does not have qualifiers.
           isPrecedingGeneratorOutputRef =
-            Some(u => allNames.exists(name => conf.resolver(name, u.nameParts.head)))
+            Some(u => allNames.exists(name => resolver(name, u.nameParts.head)))
         case (Some(_), None) =>
           // Any column may reference the output of this generator. Keep them all unresolved
           // until the generator is resolved in this analyzer iteration, and its output names are

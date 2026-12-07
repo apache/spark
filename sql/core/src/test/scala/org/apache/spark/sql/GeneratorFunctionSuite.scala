@@ -1005,6 +1005,36 @@ class GeneratorFunctionSuite extends SharedSparkSession {
     }
   }
 
+  test("generator outputs of several generators in the same SELECT list have higher priority " +
+      "than SQL variables") {
+    val twoGenerators = "SELECT explode(array(1, 2)) AS a, explode(array(10, 20)) AS b, a + b"
+    // The output names of a generator without an alias are not known until it is resolved, and
+    // a later generator with an alias does not end the wait for them.
+    val unaliasedThenAliased = "SELECT explode(array('a')), explode(array('x')) AS b, upper(col)"
+    val letterCase = "SELECT explode(array('a')) AS Tag, upper(tag)"
+    withSessionVariable("a", "col", "tag") {
+      sql("DECLARE VARIABLE a INT DEFAULT 100")
+      sql("DECLARE VARIABLE col STRING DEFAULT 'var'")
+      sql("DECLARE VARIABLE tag STRING DEFAULT 'var'")
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkAnswer(
+          sql(twoGenerators),
+          Row(1, 10, 11) :: Row(1, 20, 21) :: Row(2, 10, 12) :: Row(2, 20, 22) :: Nil)
+        checkAnswer(sql(unaliasedThenAliased), Row("a", "x", "A") :: Nil)
+        checkAnswer(sql(letterCase), Row("a", "A") :: Nil)
+
+        withSQLConf(
+          SQLConf.PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE.key -> "false") {
+          checkAnswer(
+            sql(twoGenerators),
+            Row(1, 10, 110) :: Row(1, 20, 120) :: Row(2, 10, 110) :: Row(2, 20, 120) :: Nil)
+          checkAnswer(sql(unaliasedThenAliased), Row("a", "x", "VAR") :: Nil)
+          checkAnswer(sql(letterCase), Row("a", "VAR") :: Nil)
+        }
+      }
+    }
+  }
+
   test("generator output without an alias in the same SELECT list has higher priority than " +
       "outer reference and SQL variable") {
     // Without an alias, the generator output is named after the field names of its element
@@ -1168,6 +1198,26 @@ class GeneratorFunctionSuite extends SharedSparkSession {
               |""".stripMargin)
           checkAnswer(sql("SELECT * FROM words('a b')"), expected)
         }
+      }
+    }
+
+    // In a SELECT list with aggregation, the generator output can not be referenced, so such a
+    // function body fails instead of reading the parameter.
+    val aggregateBody =
+      """
+        |RETURNS TABLE (word STRING, src STRING, n BIGINT)
+        |RETURN SELECT explode(split(col, ' ')), col, count(*)
+        |""".stripMargin
+    withUserDefinedFunction("words_agg" -> true) {
+      val e = intercept[AnalysisException](
+        sql(s"CREATE TEMPORARY FUNCTION words_agg(col STRING) $aggregateBody"))
+      assert(e.getCondition == "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION")
+      withSQLConf(
+        SQLConf.PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE.key -> "false") {
+        sql(s"CREATE TEMPORARY FUNCTION words_agg(col STRING) $aggregateBody")
+        checkAnswer(
+          sql("SELECT * FROM words_agg('a b')"),
+          Row("a", "a b", 1L) :: Row("b", "a b", 1L) :: Nil)
       }
     }
   }
