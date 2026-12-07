@@ -21,18 +21,41 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Alias, AliasHelper, Ascending, Attribute, AttributeMap, AttributeReference, AttributeSet, Cast, EmptyRow, Expression, ExprId, GapFillNeighbors, GapFillRows, Literal, OuterReference, SortOrder, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Cast, EmptyRow, Expression, ExprId, GapFillNeighbors, GapFillRows, Literal, OuterReference}
 import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, ReplaceExpressions, SpecialDatetimeValues}
-import org.apache.spark.sql.catalyst.plans.logical.{GapFillColumn, GapFillMethod, Generate, LogicalPlan, Project, UnresolvedGapFill, Window}
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, DateTimeUtils, MetadataColumnHelper, TypeUtils}
+import org.apache.spark.sql.catalyst.plans.logical.{GapFillColumn, GapFillMethod, LogicalPlan, UnresolvedGapFill, Window}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, DateTimeUtils, TypeUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils
 
 /**
- * GAP FILL validation and plan building for the [[ResolveGapFill]] rule. It is kept apart so
- * that the single-pass analyzer can use it later. Checks that need the whole analyzed query,
+ * The checked clause values of a GAP FILL, from
+ * [[GapFillResolution.validateAndComputeParameters]].
+ *
+ * @param fills each FILL column of the input with its method. A CONSTANT holds its value.
+ * @param binWidth the BIN WIDTH value.
+ * @param alignTo the ALIGN TO value, or the default origin when the clause has none.
+ * @param rangeStart the range_start value, if any.
+ * @param rangeEnd the range_end value, if any.
+ * @param maxGap the MAX GAP value, if any.
+ * @param timeZoneId the session time zone, set only for a TIMESTAMP time column.
+ *
+ * Each value is a literal, or an expression that the optimizer evaluates, see
+ * [[GapFillResolution.evalCurrentTimeValues]].
+ */
+case class ResolvedGapFillParameters(
+    fills: Seq[(Attribute, GapFillMethod)],
+    binWidth: Expression,
+    alignTo: Expression,
+    rangeStart: Option[Expression],
+    rangeEnd: Option[Expression],
+    maxGap: Option[Expression],
+    timeZoneId: Option[String])
+
+/**
+ * GAP FILL validation for the [[ResolveGapFill]] rule. Checks that need the whole analyzed query,
  * such as a correlated or streaming input or a metadata column used after GAP FILL, are in
  * CheckAnalysis.
  */
@@ -44,10 +67,10 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
   /**
    * Resolves the expressions of a GAP FILL with `resolve`, for the ResolveReferences rule. A
    * PARTITION BY, ORDER BY or FILL column must name a column of the input. A column of an outer
-   * query resolves too, so that [[resolve]] can name it in its error. A name that `resolve` turns
-   * into a value that reads no column, such as a session variable or a function such as
-   * current_user, is put back as it was. So it gets UNRESOLVED_COLUMN, as any other name that the
-   * input does not have.
+   * query resolves too, so that [[topLevelInputColumns]] can name it in its error. A name that
+   * `resolve` turns into a value that reads no column, such as a session variable or a function
+   * such as current_user, is put back as it was. So it gets UNRESOLVED_COLUMN, as any other name
+   * that the input does not have.
    *
    * `resolve` puts an alias on a name that is a whole BIN WIDTH, ALIGN TO, range bound or MAX GAP
    * value, such as a session variable or current_date. An alias is never foldable, so it is
@@ -84,38 +107,34 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
   }
 
   /**
-   * Checks a GAP FILL whose child and clause expressions are resolved, and builds a [[Project]]
-   * over a [[Generate]] with [[GapFillRows]] over a [[Window]] with [[GapFillNeighbors]]. The
-   * Window partitions the input by the partition columns and orders each series by the time. Only
-   * the partition columns pass through the Generate. Every other input column becomes a new
-   * nullable column with the name and the table name of the input column, and the Project puts
-   * the columns back in input order.
+   * Checks the resolved clause of a GAP FILL and returns its [[ResolvedGapFillParameters]], from
+   * which [[ResolveGapFill]] builds the plan. `partitionColumns`, `timeColumn` and `fillColumns`
+   * are the input columns that [[topLevelInputColumns]] returns, and `fillMethods` has the method
+   * of each FILL column.
    *
-   * BIN WIDTH, ALIGN TO, the range bounds, MAX GAP and each CONSTANT are evaluated here, and the
-   * generator holds them as literals. A value for which [[evaluatedByOptimizer]] holds, such as
-   * current_date() or CAST('today' AS DATE), gets only its type checks here. The optimizer
-   * evaluates and checks it with [[evalCurrentTimeValues]] after ComputeCurrentTime and
-   * SpecialDatetimeValues, so that it sees the same time as the rest of the query, also when an
-   * analyzed plan is used again.
+   * BIN WIDTH, ALIGN TO, the range bounds, MAX GAP and each CONSTANT are evaluated here, into
+   * literals. A value for which [[evaluatedByOptimizer]] holds, such as current_date() or
+   * CAST('today' AS DATE), gets only its type checks here. The optimizer evaluates and checks it
+   * with [[evalCurrentTimeValues]] after ComputeCurrentTime and SpecialDatetimeValues, so that it
+   * sees the same time as the rest of the query, also when an analyzed plan is used again.
    *
-   * When several errors apply, it raises the first one in this order. Column errors, each kind
-   * for every column in the order PARTITION BY, ORDER BY, FILL. The time column type. The
-   * PARTITION BY and FILL column rules. BIN WIDTH, ALIGN TO, range_start, range_end, MAX GAP and
-   * each CONSTANT. The range. LINEAR. The unsupported cases. The value errors of a value that the
-   * optimizer evaluates come after every analysis error, as the optimizer raises them.
+   * When several errors apply, it raises the first one in this order, after the column errors of
+   * [[topLevelInputColumns]]. The time column type. The PARTITION BY and FILL column rules. BIN
+   * WIDTH, ALIGN TO, range_start, range_end, MAX GAP and each CONSTANT. The range. LINEAR. The
+   * unsupported cases. The value errors of a value that the optimizer evaluates come after every
+   * analysis error, as the optimizer raises them.
    */
-  def resolve(gapFill: UnresolvedGapFill): LogicalPlan = {
-    val child = gapFill.child
-    val columns = topLevelInputColumns(
-      gapFill.partitionColumns.map("PARTITION BY" -> _) ++
-        Seq("ORDER BY" -> gapFill.timeColumn) ++
-        gapFill.fillColumns.map("FILL" -> _.column),
-      child.outputSet)
-    val partitionColumns = columns.take(gapFill.partitionColumns.length)
-    val timeColumn = columns(partitionColumns.length)
-    val fillColumns = columns.drop(partitionColumns.length + 1)
+  def validateAndComputeParameters(
+      partitionColumns: Seq[Attribute],
+      timeColumn: Attribute,
+      fillColumns: Seq[Attribute],
+      fillMethods: Seq[GapFillMethod],
+      binWidthExpr: Expression,
+      originExpr: Option[Expression],
+      rangeStartExpr: Option[Expression],
+      rangeEndExpr: Option[Expression],
+      maxGapExpr: Option[Expression]): ResolvedGapFillParameters = {
     val timeType = timeColumn.dataType
-
     timeType match {
       case TimestampType | TimestampNTZType | DateType | _: AnyTimestampNanoType =>
       case _ =>
@@ -136,15 +155,15 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
       }
     }
 
-    val binWidth = intervalValue("BIN WIDTH", gapFill.binWidthExpr)(
-      binWidthLiteral(_, gapFill.binWidthExpr, timeType))
-    val origin = gapFill.originExpr.map(timeValue("ALIGN TO", _, timeType))
-    val rangeStart = gapFill.rangeStartExpr.map(timeValue("range_start", _, timeType))
-    val rangeEnd = gapFill.rangeEndExpr.map(timeValue("range_end", _, timeType))
-    val maxGap = gapFill.maxGapExpr.map { expr =>
+    val binWidth = intervalValue("BIN WIDTH", binWidthExpr)(
+      binWidthLiteral(_, binWidthExpr, timeType))
+    val origin = originExpr.map(timeValue("ALIGN TO", _, timeType))
+    val rangeStart = rangeStartExpr.map(timeValue("range_start", _, timeType))
+    val rangeEnd = rangeEndExpr.map(timeValue("range_end", _, timeType))
+    val maxGap = maxGapExpr.map { expr =>
       intervalValue("MAX GAP", expr)(intervalLiteral("MAX GAP", _, expr, Long.MaxValue))
     }
-    val fills = fillColumns.zip(gapFill.fillColumns.map(_.method)).map {
+    val fills = fillColumns.zip(fillMethods).map {
       case (column, GapFillMethod.Constant(value)) =>
         column -> GapFillMethod.Constant(constantValue(value, column))
       case other => other
@@ -167,102 +186,21 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
         timeColumn.name, timeType)
     }
 
-    // TODO: Prune the value columns that nothing above GAP FILL reads. Each one is a GapFillRows
-    // child, so ColumnPruning keeps it in the plan down to the scan, also when the query drops it
-    // after GAP FILL.
-    val valueColumns = child.output.filterNot { column =>
-      column.exprId == timeColumn.exprId || partitionSet.contains(column)
-    }.distinct
-    val fillMethods = fills.map { case (column, method) => column.exprId -> method }.toMap
-    val binStart = gapFill.binStart.map { c =>
-      AttributeReference(c.alias.getOrElse("bin_start"), timeType)()
-    }
-    val isGenerated = gapFill.isGenerated.map { c =>
-      AttributeReference(c.alias.getOrElse("is_generated"), BooleanType, nullable = false)()
-    }
-    // The generator holds most clause values as literals, so the analyzed plan no longer shows a
-    // session variable that a value reads. It is recorded as ResolveIdentifierClause records the
-    // variables of an IDENTIFIER clause. So a temporary view stores it, to resolve it when its
-    // text is analyzed again, and a persisted view rejects it.
-    AnalysisContext.get.referredTempVariableNamesUnderIdentifier ++=
-      gapFill.expressions.flatMap(IdentifierResolution.collectTemporaryVariablesInExpressionTree)
-    val methods = valueColumns.map(c => fillMethods.getOrElse(c.exprId, GapFillMethod.Null))
-    val alignTo = origin.getOrElse(defaultOrigin(timeType))
-    val timeZoneId = if (timeType == TimestampType) Some(conf.sessionLocalTimeZone) else None
-    // The window function reads the values of the FFILL, BFILL and LINEAR columns around each
-    // row, in one pass over each series ordered by the time.
-    val neighborColumns = valueColumns.zip(methods).filter {
-      case (_, GapFillMethod.ForwardFill | GapFillMethod.BackwardFill | GapFillMethod.Linear) =>
-        true
-      case _ => false
-    }
-    val order = Seq(SortOrder(timeColumn, Ascending))
-    val function = GapFillNeighbors(
-      timeColumn = timeColumn,
-      valueColumns = neighborColumns.map(_._1),
-      fillMethods = neighborColumns.map(_._2),
+    ResolvedGapFillParameters(
+      fills = fills,
       binWidth = binWidth,
-      alignTo = alignTo,
+      alignTo = origin.getOrElse(defaultOrigin(timeType)),
       rangeStart = rangeStart,
       rangeEnd = rangeEnd,
       maxGap = maxGap,
-      timeZoneId = timeZoneId)
-    val neighbors = Alias(WindowExpression(function,
-      WindowSpecDefinition(partitionColumns, order, function.frame)), "neighbors")()
-    val window = Window(Seq(neighbors), partitionColumns, order, child)
-    val generator = GapFillRows(
-      neighbors = neighbors.toAttribute,
-      timeColumn = timeColumn,
-      valueColumns = valueColumns,
-      fillMethods = methods,
-      binWidth = binWidth,
-      alignTo = alignTo,
-      rangeStart = rangeStart,
-      rangeEnd = rangeEnd,
-      maxGap = maxGap,
-      outputBinStart = binStart.isDefined,
-      outputIsGenerated = isGenerated.isDefined,
-      timeZoneId = timeZoneId)
-    // The clause can spell the time column in another letter case. Its new column is built from
-    // the input column, as the value columns are, so that it keeps the input name. Each new
-    // column takes its type from the generator, which gives a CONSTANT column the type of its
-    // value.
-    val inputTimeColumn = child.output.find(_.exprId == timeColumn.exprId).get
-    val newColumns = (inputTimeColumn +: valueColumns).zip(generator.elementSchema).map {
-      case (column, field) =>
-        column.newInstance().withNullability(true).withDataType(field.dataType)
-    }
-    val generate = Generate(
-      generator = generator,
-      unrequiredChildIndex = window.output.zipWithIndex.collect {
-        case (column, index) if !partitionSet.contains(column) => index
-      },
-      outer = false,
-      qualifier = None,
-      generatorOutput = newColumns ++ binStart ++ isGenerated,
-      child = window)
-    val newColumnFor = AttributeMap((timeColumn +: valueColumns).zip(newColumns))
-    val project = Project(
-      child.output.map(c => newColumnFor.getOrElse(c, c)) ++ binStart ++ isGenerated, generate)
-    // The analyzer copies tags only into a new node without tags, so the tags of GAP FILL, such
-    // as the plan id of a Spark Connect DataFrame, are copied here before the tag below.
-    project.copyTagsFrom(gapFill)
-    // A hidden column such as the right key of a USING join cannot be used above GAP FILL. A
-    // metadata column still resolves, so that CheckAnalysis can name it in its error. The tag is
-    // set only when the input has a hidden column. Without the tag, the metadata columns follow
-    // the input, so they are still right when a later rule replaces a relation of the input.
-    if (child.metadataOutput.exists(_.qualifiedAccessOnly)) {
-      project.setTagValue(
-        Project.hiddenOutputTag, child.metadataOutput.filterNot(_.qualifiedAccessOnly))
-    }
-    project
+      timeZoneId = if (timeType == TimestampType) Some(conf.sessionLocalTimeZone) else None)
   }
 
   /**
-   * Evaluates the clause values that [[resolve]] kept as expressions because the optimizer
-   * evaluates them, with the value checks that [[resolve]] makes on the other values, in the same
-   * order. It runs after ComputeCurrentTime and SpecialDatetimeValues, so such a value now has
-   * the time of the whole query, and its errors show that time.
+   * Evaluates the clause values that [[validateAndComputeParameters]] kept as expressions because
+   * the optimizer evaluates them, with the value checks that it makes on the other values, in the
+   * same order. It runs after ComputeCurrentTime and SpecialDatetimeValues, so such a value now
+   * has the time of the whole query, and its errors show that time.
    */
   def evalCurrentTimeValues(generator: GapFillRows): GapFillRows = {
     val timeType = generator.timeColumn.dataType
@@ -323,7 +261,7 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
    * A column of the outer query is not in the input, also when the clause names a nested field
    * of it, so it gets the error that names the outer column.
    */
-  private def topLevelInputColumns(
+  def topLevelInputColumns(
       columns: Seq[(String, Expression)],
       input: AttributeSet): Seq[Attribute] = {
     columns.foreach {

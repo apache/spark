@@ -44,13 +44,25 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   private val gapFill = "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
 
   /** Runs `f` with GAP FILL on and the temporary view `readings`. */
-  private def withReadings(f: => Unit): Unit =
-    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+  private def withReadings(f: => Unit): Unit = withReadingsAnd()(f)
+
+  // The readings view, with GAP FILL and the other `confs` set.
+  private def withReadingsAnd(confs: (String, String)*)(f: => Unit): Unit =
+    withSQLConf((SQLConf.GAP_FILL_ENABLED.key -> "true") +: confs: _*) {
       withTempView("readings") {
         sql(readings).createOrReplaceTempView("readings")
         f
       }
     }
+
+  // The CHAR and VARCHAR confs at their defaults, with `changes` applied.
+  private def charConfs(changes: (String, String)*): Seq[(String, String)] = {
+    val values = changes.toMap
+    Seq(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO,
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS).map { conf =>
+      conf.key -> values.getOrElse(conf.key, "false")
+    }
+  }
 
   private def generateOf(plan: LogicalPlan): Generate =
     plan.collectFirst { case g @ Generate(_: GapFillRows, _, _, _, _, _) => g }.get
@@ -90,7 +102,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("GAP FILL analyzes, but physical execution is not yet implemented") {
-    withReadings {
+    withReadingsAnd(SQLConf.OPERATOR_PIPE_SYNTAX_ENABLED.key -> "true") {
       Seq(s"SELECT * FROM readings $gapFill", s"FROM readings |> $gapFill").foreach { query =>
         val df = sql(query)
         df.queryExecution.assertAnalyzed()
@@ -458,7 +470,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("GAP FILL keeps the CHAR type and the comment of its input columns") {
-    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+    withSQLConf((SQLConf.GAP_FILL_ENABLED.key -> "true") +: charConfs(): _*) {
       withTable("gap_fill_char") {
         sql("CREATE TABLE gap_fill_char (p STRING, ts TIMESTAMP_NTZ, c CHAR(5), " +
           "w STRING COMMENT 'hello') USING parquet")
@@ -484,7 +496,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       Nil,
       Seq(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true"),
       Seq(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true")).foreach { confs =>
-      withSQLConf((SQLConf.GAP_FILL_ENABLED.key -> "true") +: confs: _*) {
+      withSQLConf((SQLConf.GAP_FILL_ENABLED.key -> "true") +: charConfs(confs: _*): _*) {
         withTable("gap_fill_char_constant") {
           sql(createTable)
           val schema = spark.table("gap_fill_char_constant").schema
@@ -507,7 +519,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     Seq(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS)
       .foreach { conf =>
         withReadings {
-          withSQLConf(conf.key -> "true") {
+          withSQLConf(charConfs(conf.key -> "true"): _*) {
             assert(generatorOf(fill("c CONSTANT 'ab', w CONSTANT 'xy'", castInput)).fillMethods ==
               Seq(
                 GapFillMethod.Constant(Literal.create("ab   ", CharType(5))),
@@ -522,10 +534,10 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       }
     // The legacy conf alone takes the value as a STRING, as an INSERT does. The columns still
     // have CHAR and VARCHAR as their raw types, as the table is made with the default confs.
-    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+    withSQLConf((SQLConf.GAP_FILL_ENABLED.key -> "true") +: charConfs(): _*) {
       withTable("gap_fill_char_constant") {
         sql(createTable)
-        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        withSQLConf(charConfs(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true"): _*) {
           val schema = spark.table("gap_fill_char_constant").schema
           assert(CharVarcharUtils.getRawType(schema("c").metadata).contains(CharType(5)))
           assert(generatorOf(fill("c CONSTANT 'ab'")).fillMethods == Seq(
@@ -710,7 +722,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("a column of a GAP FILL DataFrame resolves by its plan id") {
-    withReadings {
+    withReadingsAnd(SQLConf.OPERATOR_PIPE_SYNTAX_ENABLED.key -> "true") {
       Seq(s"SELECT * FROM readings $gapFill", s"FROM readings |> $gapFill").foreach { query =>
         // Spark Connect puts the plan id of a DataFrame on its parsed plan and on its columns.
         val plan = spark.sessionState.sqlParser.parsePlan(query)
@@ -723,7 +735,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("a column of a GAP FILL DataFrame over a USING join resolves by its plan id") {
-    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.OPERATOR_PIPE_SYNTAX_ENABLED.key -> "true") {
       // The right key of a USING join is a hidden column, so the GAP FILL Project gets the hidden
       // output tag. The analyzer copies tags only into a node without tags, so GAP FILL must copy
       // the plan id itself.
