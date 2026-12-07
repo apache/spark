@@ -866,7 +866,42 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     val shiftedBesideRename = Alias(forward(rtWithWatermark, 10), "rc")()
     val shiftedFromSecond = Alias(forward(rbWithWatermark, 10), "rc")()
     val shiftedInAggregate = Alias(forward(rtWithWatermark, 10), "rc")()
+    // rt, watermarked by an EventTimeWatermark, which a projection above it drops, as column
+    // pruning does when only a key computed from rt reaches the join.
+    val rightWatermark = EventTimeWatermark(UUID.randomUUID(), rightTime,
+      new CalendarInterval(0, 0, MICROS_PER_SECOND),
+      new TestStreamingRelation(Seq(rightKey, rightTime)))
+    val rtBelow = rightWatermark.output(1)
+    def withoutEventTime(name: String, seconds: Int, time: Attribute = rtBelow,
+        below: LogicalPlan = rightWatermark): (String, LogicalPlan, Attribute, Boolean) = {
+      val alias = Alias(forward(time, seconds), "rc")()
+      (name, Project(Seq(rightKey, alias), below), alias.toAttribute, seconds >= 0)
+    }
+    val renamedBelow = Alias(rtBelow, "rtime")()
+    // A second right input like the first, with its own EventTimeWatermark.
+    def otherWithoutEventTime(seconds: Int): LogicalPlan = {
+      val (otherKey, otherTime) = (AttributeReference("rk", IntegerType)(),
+        AttributeReference("rt", TimestampType)())
+      val otherWatermark = EventTimeWatermark(UUID.randomUUID(), otherTime,
+        new CalendarInterval(0, 0, MICROS_PER_SECOND),
+        new TestStreamingRelation(Seq(otherKey, otherTime)))
+      Project(Seq(otherKey, Alias(forward(otherWatermark.output(1), seconds), "rc")()),
+        otherWatermark)
+    }
+    val pruned = withoutEventTime("a forward shift of an event time that is dropped", 10)
     Seq(
+      // The join filters no late right rows, but a right row that can match an evicted left row
+      // is late by rt.
+      pruned,
+      withoutEventTime("a backward shift of an event time that is dropped", -10),
+      withoutEventTime("a forward shift of a renamed event time that is dropped", 10,
+        renamedBelow.toAttribute, Project(Seq(rightKey, renamedBelow), rightWatermark)),
+      // Each child of a Union computes the key from its own event time.
+      pruned.copy(_1 = "a forward shift of an event time that is dropped in each child of a Union",
+        _2 = Union(pruned._2, otherWithoutEventTime(10))),
+      pruned.copy(_1 = "a forward shift of an event time that is dropped in one child of a Union " +
+        "and a backward one in the other", _2 = Union(pruned._2, otherWithoutEventTime(-10)),
+        _4 = false),
       // A node that keeps the values and expression IDs of its child's columns.
       ("a forward shift below a Repartition", Repartition(4, shuffle = true, forwardShift._2),
         forwardShift._3, true),

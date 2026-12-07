@@ -338,15 +338,51 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
 
   // The query reads only the shifted key of the right input, and the residual condition keeps
   // column pruning from preserving the event time, so pruning drops rt before the join, which
-  // then filters no late right rows.
-  test("a key computed from the right event time that the join does not read does not bound " +
-      "the left state") {
-    val (leftInput, _, left, right) = watermarkedInputs()
-    val shifted = right.withColumn("rs", $"rt" + expr("INTERVAL 10 SECONDS"))
-    val joined = left.join(shifted, expr("lk = rk AND lt = rs AND lk + rk > 0"), "left_outer")
-      .select($"lk", $"lt".cast("long"), $"rs".cast("long"))
+  // then filters no late right rows. A right row that can match an evicted left row is late by
+  // rt, so a forward shift still bounds the left state.
+  private def joinOnPrunedEventTime(shift: String, joinType: String)
+      : (MemoryStream[(Int, Int, Int)], MemoryStream[(Int, Int, Int)], DataFrame) = {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val shifted = right.withColumn("rs", expr(s"rt $shift INTERVAL 10 SECONDS"))
+    val joined = left.join(shifted, expr("lk = rk AND lt = rs AND lk + rk > 0"), joinType)
+    (leftInput, rightInput, if (joinType == "left_semi") {
+      joined.select($"lk", $"lt".cast("long"))
+    } else {
+      joined.select($"lk", $"lt".cast("long"), $"rs".cast("long"))
+    })
+  }
+
+  test("a key computed from the right event time that the join does not read bounds the left " +
+      "state of a left outer join") {
+    val (leftInput, rightInput, joined) = joinOnPrunedEventTime("+", "left_outer")
     testStream(joined)(
-      AddData(leftInput, (1, 15, 0)),
+      StreamProgressLockedActions(Seq(AddData(leftInput, (1, 15, 0), (2, 51, 0)),
+        AddData(rightInput, (9, 50, 0)))),
+      // The watermark reaches 40 seconds, so (1, 15) is evicted and output with NULLs.
+      CheckNewAnswer(Row(1, 15L, null)),
+      // (1, 5) is late, and only it could match (1, 15). (2, 41) is not late.
+      AddData(rightInput, (1, 5, 0), (2, 41, 0)),
+      CheckNewAnswer(Row(2, 51L, 51L)))
+  }
+
+  test("a key computed from the right event time that the join does not read bounds the left " +
+      "state of a left semi join") {
+    val (leftInput, rightInput, joined) = joinOnPrunedEventTime("+", "left_semi")
+    testStream(joined)(
+      StreamProgressLockedActions(Seq(AddData(leftInput, (1, 15, 0), (2, 51, 0)),
+        AddData(rightInput, (9, 50, 0)))),
+      CheckNewAnswer(),
+      AddData(rightInput, (1, 5, 0), (2, 41, 0)),
+      CheckNewAnswer((2, 51L)))
+  }
+
+  // A right row at 45 seconds is not late at a watermark of 40 seconds, but its key, 35 seconds,
+  // can equal a left row that eviction already output with NULLs.
+  test("a key shifted backward from the right event time that the join does not read does not " +
+      "bound the left state") {
+    val (leftInput, _, joined) = joinOnPrunedEventTime("-", "left_outer")
+    testStream(joined)(
+      AddData(leftInput, (1, 35, 0)),
       expectRejection(leftStateUnbounded))
   }
 

@@ -2770,9 +2770,12 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
         case _ => Nil
       }
       // Without constraint propagation, no inferred IS NOT NULL filter removes the NULL keys
-      // before the join.
+      // before the join. The watermark direction check rejects an outer join with a right input
+      // without a watermark, so the test runs it as a query restarted from a checkpoint of an
+      // earlier version, which only warns.
       withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
-          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true") {
         testStream(joined)(
           MultiAddData(leftInput, (1, 5), (-1, 5))(rightInput, (1, 5), (-1, 5)),
           CheckNewAnswer(Row(1, 5L, 1, 5L) +: nullRows: _*),

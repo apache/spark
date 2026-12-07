@@ -161,7 +161,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * then it will never consider joining keys that are < state key watermark (i.e. event time
    * watermark). On the other side (i.e. right side), even if there is no watermark defined,
    * there has to be an equivalent column (i.e., timestamp). And any right side data that has the
-   * timestamp < watermark will not match with left side data, as the left side get
+   * timestamp < watermark will not match with left side data, as the left side gets
    * filtered with the explicitly defined watermark. So, the watermark in timestamp column in
    * left side keys effectively causes the timestamp on the right side to have a watermark.
    * We will use the ordinal of the left timestamp in the left keys to find the corresponding
@@ -199,13 +199,18 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * a node that changes a column's values gives it a new expression ID. It stops at an Expand,
    * whose projections can change a column per row under the same ID, except for the windows of a
    * sliding window, and at any other node except a Union, whose children must each compute the
-   * key from the column at the position that late-row filtering compares.
+   * key from the column at the position that late-row filtering compares, or, when the join
+   * filters no late rows of the input, from their own event time.
    *
    * The input is a child of a join in an optimized plan, whose keys eviction uses. So the key has
    * no cast to the type that its input already has, and no interval subtraction, which the
-   * optimizer replaces by an addition of the negated interval. A base column that column pruning
-   * drops before the join is not in the input's output, so a key computed from it is not
-   * bounded. For a key that reads only the end of a window, the optimizer inlines the expression
+   * optimizer replaces by an addition of the negated interval. When column pruning drops every
+   * watermarked column of the input before the join, late-row filtering compares none of them,
+   * so later rows of the input are not filtered. A key computed from the event time of the
+   * input's only EventTimeWatermark, or a column that renames it, still counts: a later row whose
+   * key can equal an evicted state key has that event time at or below the watermark, so it is
+   * late, and watermark semantics do not require a late row to be joined. For a key that reads
+   * only the end of a window, the optimizer inlines the expression
    * that TimeWindowResolution builds for that end, which the lookup recognizes, see [[WindowEnd]].
    */
   def isKeyBoundedByWatermark(key: Expression, input: LogicalPlan): Boolean = {
@@ -243,10 +248,23 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     } else {
       watermarkedColumns.take(1)
     }).map(_.exprId).toSet
+    // The event time of the only EventTimeWatermark of `plan`, and the columns that rename it.
+    def eventTimeAndRenames(plan: LogicalPlan): Set[ExprId] =
+      plan.collect { case w: EventTimeWatermark => w } match {
+        case Seq(watermark) =>
+          val renamesOf = plan.flatMap(_.expressions).flatMap(_.collect {
+            case alias @ Alias(renamed: Attribute, _) => renamed.exprId -> alias.exprId
+          })
+          Iterator.iterate(Set(watermark.eventTime.exprId)) { ids =>
+            ids ++ renamesOf.collect { case (renamed, id) if ids.contains(renamed) => id }
+          }.sliding(2).collectFirst { case Seq(ids, next) if ids == next => ids }.get
+        case _ => Set.empty
+      }
     // The first watermarked column of the output, which late-row filtering compares, and the
-    // columns it renames.
-    val firstAndRenamed =
-      input.output.find(_.metadata.contains(delayKey)).map(renames(_, input)).getOrElse(Set.empty)
+    // columns it renames, or, when column pruning drops every watermarked column, the input's
+    // event time.
+    val firstAndRenamed = watermarkedColumns.headOption.map(renames(_, input))
+      .getOrElse(eventTimeAndRenames(input))
     // A fresh copy, as ConstantFolding makes, keeps the state of a stateful expression unchanged.
     def isNotBackward(shift: Expression): Boolean = shift.foldable &&
       (shift.freshCopyIfContainsStatefulExpression().eval() match {
@@ -300,6 +318,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         case Seq(baseIndex) => union.children.forall { child =>
           val childBases = renames(child.output(baseIndex), child)
           isBounded(child.output(keyIndex), child, childBases, childBases)
+        }
+        // Without late-row filtering, a row of each child that can match an evicted state row is
+        // late by that child's own event time.
+        case Seq() if watermarkedColumns.isEmpty => union.children.forall { child =>
+          val childBases = eventTimeAndRenames(child)
+          childBases.nonEmpty && isBounded(child.output(keyIndex), child, childBases, childBases)
         }
         case _ => false
       }
