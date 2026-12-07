@@ -1178,6 +1178,12 @@ class ColumnExpressionSuite extends SharedSparkSession {
         val df = spark.range(0, 1000, 1, 1).selectExpr(s"$caseOverRand AS v")
         checkAnswer(df.where("v IS NULL"), Nil)
 
+        // The same for an operand that the optimizer replaces, as `nvl` is replaced by `coalesce`.
+        val replaced = spark.range(0, 1000, 1, 1).selectExpr(
+          "CASE nvl(CAST(rand(0) * 3 AS INT), 0) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' " +
+            "END AS v")
+        checkAnswer(replaced.where("v IS NULL"), Nil)
+
         // The optimizer copies the inner CASE into each condition of the outer one, and those
         // copies read the inner operand once between them.
         val nested = spark.range(0, 1000, 1, 1).selectExpr(
