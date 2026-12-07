@@ -93,7 +93,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         other: AttributeSet = AttributeSet(Seq(rightKey, rightTime)))
         : Option[(Expression, Attribute)] =
       StreamingJoinHelper.findComparisonWithRepeatedColumn(
-        AttributeSet(Seq(leftKey, leftTime)), other, Some(condition))
+        AttributeSet(Seq(leftKey, leftTime)), other, Some(condition),
+        seesThroughUnixTimeFunctions = true)
 
     val repeatedLeft = left + left > right
     val repeatedRight = left > right + right
@@ -108,15 +109,47 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(find(left + left > 100) === None)
     assert(find(repeatedLeft, AttributeSet(Seq(rightKey, rightTime.withMetadata(
       new MetadataBuilder().build())))) === None)
-    // Written with each column once, these still give no cutoff: they bound leftTime only from
-    // above, have terms of one column with both signs or a negative watermark term, compare
-    // with a column other than the watermark, or have a term that the solver cannot read.
+    // The search skips these, so the join keeps the generic error: they bound leftTime only from
+    // above (for the BETWEEN, in its repeated half), give leftTime terms of both signs, put the
+    // watermark on the greater side, where the solver's cutoff would fall as the watermark rises,
+    // compare with a column other than the watermark, or have a term that the solver cannot read
+    // or evaluate.
     assert(find(left + left < right + 10) === None)
     assert(find(Between(right, left + left - 10, left + 10)) === None)
     assert(find(left + left - left > right) === None)
     assert(find(left + left + right > 100) === None)
     assert(find(left + left > rightKey + 10) === None)
     assert(find(Abs(left - right) < left + left) === None)
+    // A literal that the solver cannot read under a cast to a number.
+    assert(find(left + left > right + Literal("10").cast(LongType)) === None)
+    assert(find(left + left > right + Literal(null).cast(LongType)) === None)
+    // Two watermarked columns of the other input.
+    val rightTime2 = AttributeReference("rightTime2", TimestampType, metadata = metadata)()
+    assert(find(left + left > right + rightTime2.cast(LongType),
+      AttributeSet(Seq(rightTime, rightTime2))) === None)
+    // The search reports a comparison exactly when its form with each column once gets a cutoff.
+    val timestamp = Literal.create(1767225600000000L, TimestampType).cast(LongType)
+    Seq(
+      (left + left > right + timestamp, left > right + timestamp),
+      (left + left > right + 10, left > right + 10),
+      (left + left < right + 10, left < right + 10)).foreach { case (repeated, once) =>
+      withClue(repeated.sql) {
+        assert(find(repeated).isDefined === StreamingJoinHelper.getStateValueWatermark(
+          AttributeSet(Seq(leftKey, leftTime)), AttributeSet(Seq(rightKey, rightTime)),
+          Some(once), Some(1000000L), inexactTermsAsExact = false,
+          seesThroughUnixTimeFunctions = true).isDefined)
+      }
+    }
+    // Each comparison operator, and each half of BETWEEN.
+    Seq(left + left >= right, right + 10 < left + left, right + 10 <= left + left).foreach { c =>
+      assert(find(c) === Some((c, leftTime)), c.sql)
+    }
+    assert(find(left + left <= right + 10) === None)
+    val upperHalf = Between(right, left - 100, left + left)
+    assert(find(upperHalf) === Some((upperHalf, leftTime)))
+    // The first repeated column, reading the smaller side before the greater one.
+    val bothRepeated = left + left > right + right + 10
+    assert(find(bothRepeated) === Some((bothRepeated, rightTime)))
     // The first comparison that writing each column once makes give a cutoff.
     val boundedFromBelow = left + left > right + 10
     assert(find(left + left < right + 100 && boundedFromBelow) ===

@@ -737,7 +737,8 @@ object UnsupportedOperationChecker extends Logging {
           (join.right.outputSet, join.left.outputSet))
       }
       boundedInputs.iterator.flatMap { case (bounded, other) =>
-        StreamingJoinHelper.findComparisonWithRepeatedColumn(bounded, other, join.condition)
+        StreamingJoinHelper.findComparisonWithRepeatedColumn(
+          bounded, other, join.condition, seesThroughUnixTimeFunctions)
       }.nextOption().foreach { case (comparison, column) =>
         throw new ExtendedAnalysisException(
           QueryCompilationErrors.streamStreamJoinRepeatedTimeColumnError(

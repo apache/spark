@@ -1793,6 +1793,29 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
     }
   }
 
+  test("SPARK-62622: a repeated column next to a literal the solver cannot read keeps the " +
+      "generic error") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val left = leftInput.toDF().toDF("leftKey", "time")
+      .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+      .withWatermark("leftTime", "10 seconds")
+    val right = rightInput.toDF().toDF("rightKey", "time")
+      .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+      .withWatermark("rightTime", "10 seconds")
+    val joined = left.join(right, expr("leftKey = rightKey AND " +
+      "CAST(leftTime AS BIGINT) + CAST(leftTime AS BIGINT) > " +
+      "CAST(rightTime AS BIGINT) + CAST('10' AS BIGINT)"), "left_outer")
+    checkError(
+      exception = intercept[AnalysisException] {
+        joined.writeStream.format("noop").start()
+      },
+      condition = "_LEGACY_ERROR_TEMP_3102",
+      parameters = Map("msg" -> ("Stream-stream LeftOuter join between two streaming " +
+        "DataFrame/Datasets is not supported without a watermark in the join keys, or a " +
+        "watermark on the nullable side and an appropriate range condition")))
+  }
+
   for {
     joinType <- Seq(LeftOuter, RightOuter)
     restartMode <- RestartMode.values

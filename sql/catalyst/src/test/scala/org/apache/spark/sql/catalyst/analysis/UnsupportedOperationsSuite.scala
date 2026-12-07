@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, MonotonicallyIncreasingID, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal, MonotonicallyIncreasingID, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -643,6 +643,36 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
           "joinType" -> "LeftOuter",
           "comparison" -> "\"((a + a) > (b + 10))\"",
           "column" -> "`a`"))
+    }
+
+    // A literal that the solver cannot read under a cast keeps the generic error; reading it
+    // must not fail the check with another error.
+    Seq(Literal("10").cast(IntegerType), Literal(null).cast(IntegerType)).foreach { literal =>
+      test(s"streaming plan - LeftOuter join with a range condition that repeats a column and " +
+          s"adds ${literal.sql}: not supported") {
+        val e = check(streamRelation.join(relationWithWatermark, joinType = LeftOuter,
+          condition = Some(attribute + attribute > timeWithWatermark + literal)))
+        assert(e.getCondition == "_LEGACY_ERROR_TEMP_3102")
+      }
+    }
+
+    // A one-sided join searches only the input it needs bounded. Both inputs are watermarked
+    // here, so a search of the other input would find the repeated column.
+    {
+      def bothWatermarked(joinType: JoinType, condition: Expression): LogicalPlan =
+        TestStreamingRelation(Seq(attributeWithWatermark)).join(relationWithWatermark,
+          joinType = joinType, condition = Some(condition))
+      Seq(
+        (LeftOuter, timeWithWatermark + timeWithWatermark > attributeWithWatermark + 10),
+        (LeftSemi, timeWithWatermark + timeWithWatermark > attributeWithWatermark + 10),
+        (RightOuter, attributeWithWatermark + attributeWithWatermark > timeWithWatermark + 10)
+      ).foreach { case (joinType, condition) =>
+        test(s"streaming plan - $joinType join of two watermarked inputs with a range condition " +
+            "that repeats a column of the input it does not need bounded: not supported") {
+          val e = check(bothWatermarked(joinType, condition))
+          assert(e.getCondition == "_LEGACY_ERROR_TEMP_3102")
+        }
+      }
     }
 
     Seq("event.time" -> "`event.time`", "t`1" -> "`t``1`").foreach { case (name, quoted) =>
