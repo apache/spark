@@ -90,7 +90,7 @@ object NaturalAndUsingJoinResolution extends DataTypeErrorsBase with SQLConfHelp
    * keys). It also passes up everything in `joinHiddenOutput`, the metadata output of the join:
    * the hidden columns of nested NATURAL and USING joins, and the metadata columns of the join
    * inputs, such as the file `_metadata` column. Otherwise this [[Project]] would hide them from
-   * the operators above.
+   * the operators above. 
    */
   def buildUsingJoinProject(
       projectList: Seq[NamedExpression],
