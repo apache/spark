@@ -107,8 +107,9 @@ class StreamingShuffleServerHandler(
       logError(log"Streaming shuffle server handler caught exception.", cause)
       errorNotifier.markError(cause)
     } else {
-      logWarning(log"Streaming shuffle server handler ignored an exception from a connection " +
-        log"that is not a registered shuffle reader. The connection is closed.")
+      logWarning(log"Streaming shuffle server handler ignored an exception in connection from " +
+        log"${MDC(LogKeys.SOCKET_ADDRESS, client.getSocketAddress)}, which is not a registered " +
+        log"shuffle reader. The connection will be closed.")
     }
   }
 
