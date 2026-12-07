@@ -40,7 +40,7 @@ import org.apache.spark.connect.proto.Parse.ParseFormat
 import org.apache.spark.connect.proto.StreamingQueryManagerCommandResult.StreamingQueryInstance
 import org.apache.spark.connect.proto.WriteStreamOperationStart.TriggerCase
 import org.apache.spark.internal.{Logging, LogKeys}
-import org.apache.spark.internal.LogKeys.{DATAFRAME_ID, SESSION_ID}
+import org.apache.spark.internal.LogKeys.{DATAFRAME_ID, PYTHON_EXEC, SESSION_ID}
 import org.apache.spark.resource.{ExecutorResourceRequest, ResourceProfile, TaskResourceProfile, TaskResourceRequest}
 import org.apache.spark.sql.{AnalysisException, Column, Encoders, ForeachWriter, Row}
 import org.apache.spark.sql.catalyst.{expressions, AliasIdentifier, FunctionIdentifier, InternalRow, QueryPlanningTracker}
@@ -74,7 +74,7 @@ import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.execution.command.{CreateViewCommand, ExternalCommandExecutor}
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
 import org.apache.spark.sql.execution.datasources.v2.python.UserDefinedPythonDataSource
-import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
+import org.apache.spark.sql.execution.python.{ArrowOptimizationCheckRunner, PythonWorkerEnvironment, UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.execution.python.streaming.PythonForeachWriter
 import org.apache.spark.sql.execution.stat.StatFunctions
 import org.apache.spark.sql.execution.streaming.operators.stateful.flatmapgroupswithstate.GroupStateImpl.groupStateTimeoutFromString
@@ -2389,10 +2389,64 @@ class SparkConnectPlanner(
       name = fun.getFunctionName,
       func = function,
       dataType = transformDataType(udf.getOutputType),
-      pythonEvalType = udf.getEvalType,
+      pythonEvalType = correctPythonEvalType(udf.getEvalType, function),
       udfDeterministic = fun.getDeterministic,
       // Set only for incremental Python aggregators (see PythonAggregate).
       bufferType = if (udf.hasBufferType) transformDataType(udf.getBufferType) else null)
+  }
+
+  /**
+   * Falls back to a regular Python UDF when the Python that runs an Arrow-optimized one cannot
+   * run it, as a Python client does before it creates the UDF, see `_create_py_udf` in
+   * `pyspark.sql.udf`. A Spark Connect client checks its own Python rather than the one that runs
+   * the UDF, so the server checks again. It checks once per session for each Python executable,
+   * environment and pandas requirement, and keeps the UDF Arrow-optimized if the check cannot
+   * run.
+   */
+  private def correctPythonEvalType(evalType: Int, function: SimplePythonFunction): Int = {
+    if (evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF) {
+      val conf = session.sessionState.conf
+      // The executable and environment that the Python UDF runners launch workers with.
+      val pythonExec = conf.pysparkWorkerPythonExecutable.getOrElse(function.pythonExec)
+      // Arrow-optimized Python UDFs need pandas only with the legacy pandas conversion.
+      val requirePandas = conf.legacyPandasConversionUDF
+      // An invalid environment fails the worker launch with the reason, so it is left to that.
+      val canRunArrow = Try(PythonWorkerEnvironment.mergeValidated(function.envVars, conf))
+        .map(_.asScala.toMap)
+        .toOption
+        .forall { envVars =>
+          sessionHolder.arrowOptimizationChecks.computeIfAbsent(
+            (pythonExec, envVars, requirePandas),
+            _ => canRunArrowOptimization(pythonExec, function, requirePandas))
+        }
+      if (canRunArrow) evalType else PythonEvalType.SQL_BATCHED_UDF
+    } else {
+      evalType
+    }
+  }
+
+  private def canRunArrowOptimization(
+      pythonExec: String,
+      function: SimplePythonFunction,
+      requirePandas: Boolean): Boolean = {
+    // The check needs only how the UDF's Python is launched, not the UDF itself.
+    val check = function.copy(
+      command = Seq.empty,
+      pythonExec = pythonExec,
+      broadcastVars = java.util.Collections.emptyList(),
+      accumulator = null)
+    try {
+      // The session whose conf gave the executable and environment launches the check.
+      session.withActive(new ArrowOptimizationCheckRunner(check, requirePandas).runInPython())
+    } catch {
+      case NonFatal(e) =>
+        logWarning(
+          log"Failed to check whether the server-side Python can run Arrow-optimized UDFs, so " +
+            log"they stay Arrow-optimized. (session ${MDC(SESSION_ID, sessionId)}, " +
+            log"Python ${MDC(PYTHON_EXEC, pythonExec)})",
+          e)
+        true
+    }
   }
 
   private def transformPythonFunction(fun: proto.PythonUDF): SimplePythonFunction = {
