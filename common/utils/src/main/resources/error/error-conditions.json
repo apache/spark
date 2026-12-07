@@ -10092,7 +10092,7 @@
       },
       "INTERPOLATE_TIMESTAMP_NANOS" : {
         "message" : [
-          "The window function <funcName> with ORDER BY expression <orderBy> of type <orderByType>. Cast <orderBy> to TIMESTAMP or TIMESTAMP_NTZ."
+          "The window function <funcName> ordered by <orderBy> of type <orderByType>. Cast <orderBy> to TIMESTAMP or TIMESTAMP_NTZ."
         ]
       },
       "INTERPOLATE_WINDOW_FUNCTION" : {
