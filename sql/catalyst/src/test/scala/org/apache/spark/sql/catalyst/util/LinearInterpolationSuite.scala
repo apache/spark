@@ -100,8 +100,13 @@ class LinearInterpolationSuite extends SparkFunSuite {
     assert(interpolate(FloatType, 1.0f, 0L, 2.0f, 3L, 1L) == (1.0 + 1.0 / 3.0).toFloat)
     // Math in FLOAT would round at every step and give 0.39999998f.
     assert(interpolate(FloatType, 0.1f, 0L, 0.7f, 2L, 1L) == 0.4f)
-    assert(interpolate(DoubleType, Double.PositiveInfinity, 0L, Double.PositiveInfinity, 2L, 1L)
-      .asInstanceOf[Double].isNaN)
+    // Between two equal infinite values the result is that value, as FFILL and BFILL give.
+    assert(interpolate(DoubleType, Double.PositiveInfinity, 0L, Double.PositiveInfinity, 2L, 1L) ==
+      Double.PositiveInfinity)
+    assert(interpolate(DoubleType, Double.NegativeInfinity, 0L, Double.NegativeInfinity, 2L, 1L) ==
+      Double.NegativeInfinity)
+    assert(interpolate(FloatType, Float.PositiveInfinity, 0L, Float.PositiveInfinity, 2L, 1L) ==
+      Float.PositiveInfinity)
     // -0.0 + 0.0 is 0.0.
     assert(java.lang.Double.compare(
       interpolate(DoubleType, -0.0, 0L, -0.0, 2L, 1L).asInstanceOf[Double], 0.0) == 0)
@@ -134,8 +139,9 @@ class LinearInterpolationSuite extends SparkFunSuite {
     val fill = interpolate(DoubleType, -1e308, 0L, 1e308, 10L, 1L).asInstanceOf[Double]
     assert(fill == (1 - 1.0 / 10.0) * -1e308 + (1.0 / 10.0) * 1e308)
     assert(fill > -1e308 && fill < 1e308)
-    // Next to an infinite end the results stay the same.
-    assert(interpolate(DoubleType, Double.PositiveInfinity, 0L, Double.PositiveInfinity, 2L, 1L)
+    // Next to one infinite end, and between two different infinite ends, the results stay the
+    // same.
+    assert(interpolate(DoubleType, Double.PositiveInfinity, 0L, Double.NegativeInfinity, 2L, 1L)
       .asInstanceOf[Double].isNaN)
     assert(interpolate(DoubleType, Double.NegativeInfinity, 0L, 1.0, 2L, 1L)
       .asInstanceOf[Double].isNaN)

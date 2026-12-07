@@ -30,7 +30,8 @@ import org.apache.spark.sql.types._
  * zero. It is between `v1` and `v2`, so it fits the type of the values. For FLOAT and DOUBLE
  * values it is `v1 + (v2 - v1) * f` in DOUBLE, with `f = (double)(b - t1) / (double)(t2 - t1)`,
  * or `(1 - f) * v1 + f * v2` when `v1` and `v2` are finite and `v2 - v1` overflows, and a FLOAT
- * rounds once back. At `t1` and `t2` the result is `v1` and `v2`.
+ * rounds once back. When `v1` and `v2` are the same infinity the result is that value. At `t1`
+ * and `t2` the result is `v1` and `v2`.
  */
 object LinearInterpolation {
 
@@ -145,12 +146,14 @@ object LinearInterpolation {
   // Returns the ends exactly. At `t2` the formula gives `v1 + (v2 - v1)`, which is 0, not 1, for
   // the values 1e20 and 1. At `t1` it gives NaN when `v2` is infinite. Between the ends, when
   // `v2 - v1` overflows for two finite values, `(1 - f) * v1 + f * v2` is used, whose terms cannot
-  // overflow.
+  // overflow. Between two equal infinite values it returns that value, where the formula gives NaN.
   private def floating(v1: Double, t1: Long, v2: Double, t2: Long, b: Long): Double = {
     if (b == t1) {
       v1
     } else if (b == t2) {
       v2
+    } else if (v1.isInfinite && v1 == v2) {
+      v1
     } else {
       val fraction = diffAsDouble(b, t1) / diffAsDouble(t2, t1)
       val difference = v2 - v1

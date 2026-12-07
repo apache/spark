@@ -287,10 +287,12 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
 
   test("a partition that spills the window buffer gives the same fills") {
     withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
-      // Two partitions of 2000 rows, a value every 7 rows and a NULL time every 100 rows.
+      // Two partitions of 2000 rows, a value every 7 rows and a NULL time every 100 rows. The
+      // values are not on one line in time, so a LINEAR fill from other sources than the nearest
+      // ones gives another value.
       val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
         "IF(id % 100 = 5, NULL, timestamp_seconds(id)) AS ts",
-        "IF(id % 7 = 0, CAST(id AS INT), NULL) AS v")
+        "IF(id % 7 = 0, CAST(id * id % 1009 AS INT), NULL) AS v")
       val w = "PARTITION BY p ORDER BY ts"
       // The sources before and after each row from existing window functions, which is exact
       // because the times are unique.
