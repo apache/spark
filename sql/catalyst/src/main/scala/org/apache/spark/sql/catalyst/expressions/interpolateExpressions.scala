@@ -166,9 +166,9 @@ object InterpolateBFillExpressionBuilder extends InterpolateFunctionBuilder {
 // scalastyle:off line.size.limit line.contains.tab
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns `expr` if it is not NULL. Otherwise returns the value at the ORDER BY
-      value of the row on the straight line between the last non-NULL value before the row and
-      the first non-NULL value after it in the window order, or NULL if one of them is missing.
+    _FUNC_(expr) - Returns `expr` if it is not NULL. Otherwise returns the value at the row's
+      ORDER BY value on the straight line through the last non-NULL value before the row and the
+      first non-NULL value after it in the window order, or NULL if one of them is missing.
       For integer and DECIMAL values the result is exact, rounded half away from zero to the type
       of `expr`. FLOAT and DOUBLE values are computed in DOUBLE. The window must have exactly one
       ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame. A row with a

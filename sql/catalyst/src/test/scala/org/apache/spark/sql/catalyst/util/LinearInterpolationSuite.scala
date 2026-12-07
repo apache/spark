@@ -49,6 +49,10 @@ class LinearInterpolationSuite extends SparkFunSuite {
 
   test("BIGINT edge values and DECIMAL(38, 0)") {
     assert(interpolate(LongType, Long.MinValue, 0L, Long.MaxValue, 2L, 1L) == -1L)
+    // The value difference fits in 64 bits, but its product with the half day in microseconds
+    // does not.
+    assert(interpolate(LongType, 0L, 0L, 1000000000L, 86400000000L, 43200000000L) == 500000000L)
+    assert(interpolate(LongType, 0L, 0L, 1000000001L, 86400000000L, 43200000000L) == 500000001L)
     assert(interpolate(LongType, 0L, Long.MinValue, Long.MaxValue, Long.MaxValue, 0L) ==
       Long.MaxValue / 2 + 1)
     // From the smallest to the largest BIGINT over the widest TIMESTAMP range, at 1970-01-01.

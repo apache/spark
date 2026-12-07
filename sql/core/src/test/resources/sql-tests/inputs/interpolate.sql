@@ -33,8 +33,7 @@ SELECT device_id, ts, v,
 FROM readings
 ORDER BY device_id, ts;
 
--- With ORDER BY DESC, FFILL takes the value of the nearest later time. LINEAR gives the same
--- result in both directions.
+-- With ORDER BY DESC, FFILL takes the value of the nearest later time.
 SELECT device_id, ts, v,
   INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS ffill,
   INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill,

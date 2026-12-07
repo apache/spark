@@ -73,28 +73,46 @@ object LinearInterpolation {
    * -2 + round(1.5) would give 0.
    */
   private def integral(v1: Long, t1: Long, v2: Long, t2: Long, b: Long): Long = {
-    try {
-      val product = Math.multiplyExact(Math.subtractExact(v2, v1), Math.subtractExact(b, t1))
-      val span = Math.subtractExact(t2, t1)
-      // The value is whole + remainder / span, with |remainder| < span.
-      val whole = Math.addExact(v1, product / span)
-      val remainder = product % span
-      if (remainder > 0) {
-        // The value is above `whole`. A half goes up only when the value is positive.
-        val up = if (whole >= 0) remainder >= span - remainder else remainder > span - remainder
-        if (up) whole + 1 else whole
-      } else if (remainder < 0) {
-        // The value is below `whole`. A half goes down only when the value is negative.
-        val down = if (whole <= 0) -remainder >= span + remainder else -remainder > span + remainder
-        if (down) whole - 1 else whole
-      } else {
-        whole
+    // A step that does not fit in 64 bits goes to the exact math without an exception, so a long
+    // run of such fills does not pay for one exception per row.
+    val difference = v2 - v1
+    if (((v2 ^ v1) & (v2 ^ difference)) < 0) {
+      // `v2 - v1` does not fit in 64 bits.
+      exactLong(v1, t1, v2, t2, b)
+    } else {
+      try {
+        val elapsed = Math.subtractExact(b, t1)
+        val product = difference * elapsed
+        if (Math.multiplyHigh(difference, elapsed) != (product >> 63)) {
+          // The product does not fit in 64 bits.
+          exactLong(v1, t1, v2, t2, b)
+        } else {
+          val span = Math.subtractExact(t2, t1)
+          // The value is whole + remainder / span, with |remainder| < span.
+          val whole = Math.addExact(v1, product / span)
+          val remainder = product % span
+          if (remainder > 0) {
+            // The value is above `whole`. A half goes up only when the value is positive.
+            val up = if (whole >= 0) remainder >= span - remainder else remainder > span - remainder
+            if (up) whole + 1 else whole
+          } else if (remainder < 0) {
+            // The value is below `whole`. A half goes down only when the value is negative.
+            val down =
+              if (whole <= 0) -remainder >= span + remainder else -remainder > span + remainder
+            if (down) whole - 1 else whole
+          } else {
+            whole
+          }
+        }
+      } catch {
+        // A time difference that does not fit in 64 bits.
+        case _: ArithmeticException => exactLong(v1, t1, v2, t2, b)
       }
-    } catch {
-      case _: ArithmeticException =>
-        exact(BigInteger.valueOf(v1), t1, BigInteger.valueOf(v2), t2, b).longValueExact()
     }
   }
+
+  private def exactLong(v1: Long, t1: Long, v2: Long, t2: Long, b: Long): Long =
+    exact(BigInteger.valueOf(v1), t1, BigInteger.valueOf(v2), t2, b).longValueExact()
 
   // The same value with no overflow, (v1 * (t2 - t1) + (v2 - v1) * (b - t1)) / (t2 - t1).
   private def exact(v1: BigInteger, t1: Long, v2: BigInteger, t2: Long, b: Long): BigInteger = {

@@ -888,13 +888,10 @@ final class InterpolateWindowFunctionFrame(
       findNext(i, index)
       if (next(i) == null) {
         null
-      } else if (previousTime(i) <= nextTime(i)) {
+      } else {
+        // The helper orders the two sources by time, so a DESC window gets the same line.
         LinearInterpolation.interpolate(functions(i).dataType, previous(i), previousTime(i),
           next(i), nextTime(i), time)
-      } else {
-        // The line starts at the earlier time, also when the window order is DESC.
-        LinearInterpolation.interpolate(functions(i).dataType, next(i), nextTime(i),
-          previous(i), previousTime(i), time)
       }
     }
   }

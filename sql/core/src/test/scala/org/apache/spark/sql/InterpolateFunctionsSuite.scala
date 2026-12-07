@@ -148,8 +148,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
       checkAnswer(fills("IF(p = 'p2', NULL, ts)"),
         fills("ts").where("p = 'p1'").collect().toSeq ++ kept.filter(_.getString(0) == "p2"))
       // All rows have the same ORDER BY value, so a NULL value takes the value of a row above or
-      // below it, and LINEAR the value above when there is one below too. Here 90 is the only
-      // value of p1, and p2 has none.
+      // below it. Here 90 is the only value of p1 and p2 has none, so LINEAR, which needs a value
+      // on both sides, is NULL for every NULL value.
       checkAnswer(
         fills("DATE '2026-01-01'", "readings WHERE v IS NULL OR v = 90")
           .selectExpr("p", "ts", "coalesce(f, b)", "l <=> IF(b IS NULL, NULL, f)"),
@@ -427,7 +427,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
 
   test("LINEAR is exact for integer and DECIMAL values, and keeps the type of the value") {
     withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
-      // The middle of each line is a half, which goes away from zero.
+      // The middle of each integer and DECIMAL line is a half, which goes away from zero. FLOAT
+      // and DOUBLE keep 1.5.
       val df = sql(
         """SELECT interpolate_linear(i) OVER w, interpolate_linear(b) OVER w,
           |  interpolate_linear(t) OVER w, interpolate_linear(sm) OVER w,
