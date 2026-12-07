@@ -32,7 +32,8 @@ def _main(infile: IO, outfile: IO) -> None:
     Main method for finding out whether a Python data source class serves lookups.
 
     This process is invoked from `UserDefinedPythonDataSource.lookupSupport` in the JVM, once
-    for a registered data source class, when Spark needs the capabilities of a table of it.
+    for a registered data source class, when Spark plans an external lookup join over a table of
+    it.
 
     The JVM sends the `DataSource` class. This process replies with two flags (1 or 0): whether
     the class overrides `lookupReader()`, and whether it overrides `reader()`. Both are found on

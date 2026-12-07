@@ -508,8 +508,8 @@ To serve lookups, a data source implements :meth:`DataSource.lookupReader`, whic
 it does not create an instance to check. There are two modes:
 
 - **Lookup-only**: the data source implements ``lookupReader()`` but not ``reader()``. Spark
-  reads it by lookups in every supported stream-static join, with no hint, and rejects a batch
-  read of it.
+  reads it by lookups in every supported stream-static join, with no hint. A batch read of it
+  fails, because it has no ``reader()``.
 - **Hint mode**: the data source implements both. Spark reads it by batch reads, and by lookups
   only in a join whose lookup side carries the ``EXTERNAL_LOOKUP`` hint:
 

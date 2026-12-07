@@ -27,13 +27,13 @@ import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LogicalPlan, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
 import org.apache.spark.sql.catalyst.streaming.{StreamingSourceIdentifyingName, Unassigned}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, DEFERRED_LOOKUP_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.{fromAttributes, toAttributes}
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharUtils}
-import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, SupportsRead, Table, TableCapability, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
-import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics, SupportsRuntimeV2Filtering, SupportsStorageFilters}
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, Statistics => V2Statistics, SupportsReportStatistics, SupportsRuntimeV2Filtering, SupportsStorageFilters}
 import org.apache.spark.sql.connector.read.colstats.{ColumnStatistics, Histogram => V2Histogram, HistogramBin => V2HistogramBin}
 import org.apache.spark.sql.connector.read.streaming.{Offset, SparkDataStream}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationTable, SupportsDelta}
@@ -155,7 +155,7 @@ case class DataSourceV2Relation(
   override val nodePatterns: Seq[TreePattern] = Seq(DATA_SOURCE_V2_RELATION)
 
   override protected def getDefaultTreePatternBits: BitSet =
-    ExternalLookupRelations.withLookupOnlyPattern(super.getDefaultTreePatternBits, table)
+    ExternalLookupRelations.withLookupPatterns(super.getDefaultTreePatternBits, table)
 }
 
 /**
@@ -185,7 +185,7 @@ case class ExternalLookupRelation(relation: DataSourceV2Relation)
   override val nodePatterns: Seq[TreePattern] = Seq(DATA_SOURCE_V2_RELATION)
 
   override protected def getDefaultTreePatternBits: BitSet =
-    ExternalLookupRelations.withLookupOnlyPattern(super.getDefaultTreePatternBits, table)
+    ExternalLookupRelations.withLookupPatterns(super.getDefaultTreePatternBits, table)
 }
 
 /** Finds the table that an external lookup join would read. */
@@ -218,12 +218,46 @@ object ExternalLookupRelations {
   def lookupOnlyTable(plan: LogicalPlan): Option[Table] = table(plan).filter(isLookupOnly)
 
   /**
-   * The pattern bits `bits` of a relation of `table`, with [[LOOKUP_ONLY_RELATION]] set when the
-   * table is lookup-only, so that a rule can tell from the bits of a plan, without a walk, whether
-   * the plan reads such a table. A relation computes its bits once, so it asks its table once.
+   * The capabilities of `table` for the planning of an external lookup join. A table with
+   * [[DeferredExternalLookupSupport]] finds out here whether it serves lookups.
    */
-  private[v2] def withLookupOnlyPattern(bits: BitSet, table: Table): BitSet = {
+  def lookupJoinCapabilities(table: Table): java.util.Set[TableCapability] = table match {
+    case deferred: DeferredExternalLookupSupport => deferred.lookupJoinCapabilities()
+    case _ => table.capabilities()
+  }
+
+  /** Whether an external lookup join can read `table`. */
+  def supportsLookupJoin(table: Table): Boolean =
+    lookupJoinCapabilities(table).contains(TableCapability.EXTERNAL_LOOKUP)
+
+  /**
+   * The table of `plan`, the static side of a stream-static join, when only an external lookup
+   * join can read it. Unlike [[lookupOnlyTable]], it asks a table with
+   * [[DeferredExternalLookupSupport]].
+   */
+  def lookupOnlyTableOfStaticSide(plan: LogicalPlan): Option[Table] = table(plan).filter { t =>
+    val capabilities = lookupJoinCapabilities(t)
+    capabilities.contains(TableCapability.EXTERNAL_LOOKUP) &&
+      !capabilities.contains(TableCapability.BATCH_READ)
+  }
+
+  /** The scan builder of the lookup side of an external lookup join that reads `table`. */
+  def newLookupScanBuilder(table: SupportsRead, options: CaseInsensitiveStringMap): ScanBuilder =
+    table match {
+      case deferred: DeferredExternalLookupSupport => deferred.newLookupScanBuilder(options)
+      case _ => table.newScanBuilder(options)
+    }
+
+  /**
+   * The pattern bits `bits` of a relation of `table`, with [[LOOKUP_ONLY_RELATION]] set when the
+   * table is lookup-only, and [[DEFERRED_LOOKUP_RELATION]] set when the table has
+   * [[DeferredExternalLookupSupport]], so that a rule can tell from the bits of a plan, without a
+   * walk, whether the plan reads such a table. A relation computes its bits once, so it asks its
+   * table once.
+   */
+  private[v2] def withLookupPatterns(bits: BitSet, table: Table): BitSet = {
     if (isLookupOnly(table)) bits.set(LOOKUP_ONLY_RELATION.id)
+    if (table.isInstanceOf[DeferredExternalLookupSupport]) bits.set(DEFERRED_LOOKUP_RELATION.id)
     bits
   }
 }

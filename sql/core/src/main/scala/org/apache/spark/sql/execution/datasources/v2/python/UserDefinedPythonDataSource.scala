@@ -64,7 +64,7 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
    * (Driver-side) Which of lookups and batch reads the data source class serves, from a Python
    * process that looks at the class only, once for the registered class. No data source is
    * created, so the data source runs no code before Spark creates it for a read or a write, as
-   * without lookups.
+   * without lookups. Only the planning of an external lookup join asks for it.
    */
   private[python] lazy val lookupSupport: PythonDataSourceLookupSupport =
     new UserDefinedPythonDataSourceLookupSupportRunner(dataSourceCls).runInPython()

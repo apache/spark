@@ -30,10 +30,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, CTERelationDef, CT
   LogicalPlan, NearestByJoin, Project, ResolvedHint, SetOperation, SubqueryAlias, UnaryNode, Union,
   View, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{AS_OF_JOIN, CTE, EXTERNAL_LOOKUP_HINT, JOIN,
-  LATERAL_JOIN, LOOKUP_ONLY_RELATION, NEAREST_BY_JOIN, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{AS_OF_JOIN, CTE, DEFERRED_LOOKUP_RELATION,
+  EXTERNAL_LOOKUP_HINT, JOIN, LATERAL_JOIN, LOOKUP_ONLY_RELATION, NEAREST_BY_JOIN, TreePattern}
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
-import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.execution.datasources.v2.ExternalLookupRelations
 import org.apache.spark.sql.internal.SQLConf
@@ -51,6 +51,10 @@ import org.apache.spark.sql.internal.SQLConf
  * the table directly, or through hints, aliases, views, and projections and filters that it can
  * evaluate on the lookup results, so a join that must be a lookup join either runs as one or fails
  * here, whatever the optimizer later does to its lookup side.
+ *
+ * A table with [[org.apache.spark.sql.execution.datasources.v2.DeferredExternalLookupSupport]] is
+ * asked whether it serves lookups only for the static side of a stream-static join, or the
+ * lookup side of a join with the hint. Elsewhere it is read as a table that serves batch reads.
  */
 object ExternalLookupJoinEligibility extends QueryErrorsBase {
   sealed trait Eligibility
@@ -93,22 +97,30 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
   }
 
   def apply(join: Join): Eligibility = {
-    // Every other outcome needs the hint or a lookup-only relation on an input of the join, and
-    // external lookup joins enabled.
-    if (!join.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION) ||
-        !ExternalLookupRelations.lookupJoinsEnabled) {
+    // Every other outcome needs the hint or a relation that may be lookup-only on an input of the
+    // join, and external lookup joins enabled.
+    if (!mayHaveLookupInput(join) || !ExternalLookupRelations.lookupJoinsEnabled) {
       return NotLookupJoin
     }
     if (lookupHints(join.left).nonEmpty) {
       return Ineligible(QueryCompilationErrors.invalidExternalLookupHintError("NOT_ON_LOOKUP_SIDE"))
     }
+    // A table with deferred lookup support is asked whether it is lookup-only only on the static
+    // side of a stream-static join, so that it pays nothing for any other join.
+    val streamStatic = join.left.isStreaming != join.right.isStreaming
+    def lookupOnlyTable(side: LogicalPlan): Option[Table] =
+      if (streamStatic && !side.isStreaming) {
+        ExternalLookupRelations.lookupOnlyTableOfStaticSide(input(side))
+      } else {
+        ExternalLookupRelations.lookupOnlyTable(input(side))
+      }
     // The lookup-only table must be on the right side; the sides are never swapped.
-    val leftLookupOnlyTable = ExternalLookupRelations.lookupOnlyTable(input(join.left))
+    val leftLookupOnlyTable = lookupOnlyTable(join.left)
     if (leftLookupOnlyTable.isDefined) {
       return ineligible("LOOKUP_TABLE_ON_LEFT", toSQLFreeFormId(leftLookupOnlyTable.get.name()))
     }
     val markers = lookupHints(join.right)
-    val lookupOnly = ExternalLookupRelations.lookupOnlyTable(input(join.right)).isDefined
+    val lookupOnly = lookupOnlyTable(join.right).isDefined
     // A lookup-only table can be read only by a lookup join, and the hint opts a join in. Either
     // way the join must run as an external lookup join, and the checks below apply.
     if (!lookupOnly && markers.isEmpty) return NotLookupJoin
@@ -123,7 +135,7 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
     // Rendered only for an error: Table.name() is free-form, such as the path of the table's
     // files, and need not parse as an identifier.
     lazy val relation = toSQLFreeFormId(table.name())
-    if (!table.capabilities().contains(TableCapability.EXTERNAL_LOOKUP)) {
+    if (!ExternalLookupRelations.supportsLookupJoin(table)) {
       return Ineligible(QueryCompilationErrors.unsupportedExternalLookupJoinError(
         "TABLE", Map("table" -> relation)))
     }
@@ -208,16 +220,23 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
 
   /**
    * Whether `plan` can have a join that must run as an external lookup join: one over a lookup-only
-   * table, whose relation carries LOOKUP_ONLY_RELATION, or under the hint. Classifying the joins of
-   * a plan inlines its CTE references, so a plan without either is left alone. The pattern bits of
-   * a plan include those of its CTE definitions and subquery plans, so they tell this without a
-   * walk, and an ordinary query does not pay for lookup joins. With external lookup joins
-   * disabled, no join is one, even in a plan analyzed while they were enabled.
+   * table, whose relation carries LOOKUP_ONLY_RELATION, or under the hint, or, in a streaming
+   * plan, one over a table with deferred lookup support, whose relation carries
+   * DEFERRED_LOOKUP_RELATION. Classifying the joins of a plan inlines its CTE references, so a plan
+   * without any is left alone. The pattern bits of a plan include those of its CTE definitions and
+   * subquery plans, so they tell this without a walk, and an ordinary query does not pay for lookup
+   * joins. With external lookup joins disabled, no join is one, even in a plan analyzed while they
+   * were enabled.
    */
   def mayHaveLookupJoin(plan: LogicalPlan): Boolean =
-    plan.containsPattern(JOIN) &&
-      plan.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION) &&
+    plan.containsPattern(JOIN) && mayHaveLookupInput(plan) &&
       ExternalLookupRelations.lookupJoinsEnabled
+
+  // Only a stream-static join asks a table with deferred lookup support whether it is
+  // lookup-only, so a batch plan over one needs no walk.
+  private def mayHaveLookupInput(plan: LogicalPlan): Boolean =
+    plan.containsAnyPattern(EXTERNAL_LOOKUP_HINT, LOOKUP_ONLY_RELATION) ||
+      plan.containsPattern(DEFERRED_LOOKUP_RELATION) && plan.isStreaming
 
   /**
    * Classifies `join`, a join of a plan whose CTE definitions are `cteDefs`, and returns the

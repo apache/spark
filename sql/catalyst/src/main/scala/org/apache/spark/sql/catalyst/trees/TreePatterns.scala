@@ -156,6 +156,7 @@ object TreePattern extends Enumeration  {
   val CTE_REUSE: Value = Value
   val DATA_SOURCE_V2_RELATION: Value = Value
   val DATA_SOURCE_V2_SCAN_RELATION: Value = Value
+  val DEFERRED_LOOKUP_RELATION: Value = Value
   val DELETE_FROM_TABLE: Value = Value
   val DESERIALIZE_TO_OBJECT: Value = Value
   val DF_DROP_COLUMNS: Value = Value

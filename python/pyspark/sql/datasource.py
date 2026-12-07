@@ -289,8 +289,8 @@ class DataSource(ABC):
           `EXTERNAL_LOOKUP` hint, such as ``df.hint("EXTERNAL_LOOKUP")``, and by batch reads
           otherwise.
         - A data source that overrides this method but not :meth:`reader` is lookup-only.
-          Spark reads it by lookups in every supported stream-static join, with no hint, and
-          rejects a batch read of it.
+          Spark reads it by lookups in every supported stream-static join, with no hint. A
+          batch read of it fails, because it has no :meth:`reader`.
 
         A supported stream-static join has the stream on the left and this data source on the
         right, and is an inner, left outer, left semi or left anti join. A join of another
