@@ -82,9 +82,10 @@ case class JDBCScanBuilder(
   }
 
   // Compiles under the legacy cast conf value the scan's tasks use.
+  // TODO: the hour, minute or second of a TIMESTAMP is zone-dependent too, but is still pushed.
   private def compile(expr: Expression): Option[String] =
     JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
-      dialect.compileExpression(expr)
+      JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
     }
 
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
@@ -261,9 +262,10 @@ case class JDBCScanBuilder(
 
     // Get left side and right side of join sql query builders and recursively build them when
     // crafting join sql query.
-    val leftSideJdbcSQLBuilder = getJoinPushdownJdbcSQLBuilder(leftSideRequiredColumnsWithAliases)
-    val otherSideJdbcSQLBuilder = otherJdbcScanBuilder
-      .getJoinPushdownJdbcSQLBuilder(rightSideRequiredColumnsWithAliases)
+    val leftSideJdbcSQLBuilder = JdbcUtils.withTimestampPushdown(jdbcOptions)(
+      getJoinPushdownJdbcSQLBuilder(leftSideRequiredColumnsWithAliases))
+    val otherSideJdbcSQLBuilder = JdbcUtils.withTimestampPushdown(otherJdbcScanBuilder.jdbcOptions)(
+      otherJdbcScanBuilder.getJoinPushdownJdbcSQLBuilder(rightSideRequiredColumnsWithAliases))
 
     val joinQuery = dialect
       .getJdbcSQLQueryBuilder(jdbcOptions)

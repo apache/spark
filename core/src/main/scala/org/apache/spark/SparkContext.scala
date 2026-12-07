@@ -3173,7 +3173,8 @@ class SparkContext(config: SparkConf) extends Logging {
    * @param checkSerializable whether or not to immediately check <tt>f</tt> for serializability
    * @throws SparkException if <tt>checkSerializable</tt> is set but <tt>f</tt> is not
    *   serializable
-   * @return the cleaned closure
+   * @return the cleaned closure, which may be a new object rather than <tt>f</tt>. Callers
+   *   must use the returned closure, not <tt>f</tt>.
    */
   private[spark] def clean[F <: AnyRef](f: F, checkSerializable: Boolean = true): F = {
     SparkClosureCleaner.clean(f, checkSerializable)

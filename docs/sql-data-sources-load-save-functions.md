@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Generic Load/Save Functions
-displayTitle: Generic Load/Save Functions
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
