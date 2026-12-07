@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.{ConstraintHelper, LogicalPlan}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PLAN_EXPRESSION, SCALAR_SUBQUERY}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization}
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
@@ -196,29 +196,37 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       normalization: CharVarcharReadNormalization): Seq[Expression] = {
     def onRawColumns(p: Expression): Boolean =
       p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(rawOutput)
-    if (!normalization.isTopLevel) {
-      // Nested normalization stays on the existing row path. In particular, a raw cast that
-      // rejects a row must run before rebuilding a map whose padded keys may collide.
+    // `leading` are guards that FilterExec evaluates first on the same raw values, `rest` the
+    // conjuncts after them that cannot fail, and `remaining` the conjuncts from the first one
+    // after `leading` that can. A guard never drops a row before an earlier conjunct that can
+    // fail or that reads a normalized value.
+    val (leading, rest, remaining) = if (normalization.isTopLevel) {
+      // Leave every potentially throwing predicate with its guards in FilterExec. In particular,
+      // a later comparison can imply an explicitly written IS NOT NULL: treating that check as
+      // inferred must never expose an ANSI cast or division that follows it.
+      val (safePrefix, remaining) = conjuncts.span(ExprUtils.canEvaluateUnconditionally)
+      val (leading, rest) = safePrefix.span(onRawColumns)
+      (leading, rest, remaining)
+    } else {
+      // Nested normalization can fail on its own, for example when rebuilding a map whose padded
+      // keys collide, so the leading raw conjuncts, which FilterExec evaluates first, guard it
+      // even if they can fail themselves, such as a raw cast that rejects the row.
       val (leading, following) = conjuncts.span(onRawColumns)
-      return leading ++ following.filter(p => onRawColumns(p) &&
-        ExprUtils.canEvaluateUnconditionally(p))
+      val (rest, remaining) = following.span(ExprUtils.canEvaluateUnconditionally)
+      (leading, rest, remaining)
     }
-    // Leave every potentially throwing predicate with its guards in FilterExec. In particular,
-    // a later comparison can imply an explicitly written IS NOT NULL: treating that check as
-    // inferred must never expose an ANSI cast or division that follows it.
-    val (safePrefix, remaining) = conjuncts.span(ExprUtils.canEvaluateUnconditionally)
-    val (leading, rest) = safePrefix.span(onRawColumns)
     if (rest.isEmpty && remaining.isEmpty) return leading
 
-    // Stop at the first predicate that needs a checked value. Even a safe filter on another
-    // column cannot run ahead of it: it could hide a length error or an ANSI cast error.
-    // A null check implied by another predicate does not need its column's checked value.
+    // Stop at the first predicate that needs a normalized value. Even a safe filter on another
+    // column cannot run ahead of it: it could hide a length error, an ANSI cast error or a
+    // duplicate map key. A null check implied by another predicate does not need that value,
+    // including one on a field of a nested column, such as IS NOT NULL(s.c) for s.c = 'a'.
     lazy val impliedNotNull = constructIsNotNullConstraints(
       ExpressionSet(conjuncts.filterNot(_.isInstanceOf[IsNotNull])), Nil)
     def isImpliedNullCheck(p: Expression): Boolean =
       p.isInstanceOf[IsNotNull] && impliedNotNull.contains(p)
     val guards = leading ++ rest.takeWhile {
-      case p @ IsNotNull(_: Attribute) => onRawColumns(p) || isImpliedNullCheck(p)
+      case p: IsNotNull => onRawColumns(p) || isImpliedNullCheck(p)
       case p => onRawColumns(p)
     }.filter(onRawColumns)
 
@@ -433,15 +441,15 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
         }
       val normalizationWithoutChecked = normalizationFor(outputWithoutChecked)
 
-      // Top-level padding cannot fail a length check. Nested padding can still fail, for
-      // example when two map keys become equal after padding.
-      val preNormalizationFilters = normalizationWithoutChecked.toSeq
-        .filterNot(norm => norm.mode == CharVarcharReadMode.Padding && norm.isTopLevel)
-        .flatMap { norm =>
-          val rawOutput = AttributeSet(outputWithoutChecked) --
-            norm.columns.map(column => outputWithoutChecked(column.ordinal))
-          preNormalizationGuards(afterScanFilters.toSeq, rawOutput, norm)
-        }
+      // A row scan evaluates these guards on its raw columns before it normalizes, so it does not
+      // normalize the rows they reject. Checks and nested padding can fail, for example when two
+      // map keys become equal after padding. Top-level padding cannot fail, so its guards only
+      // spare a row scan from padding the rows the filter rejects, and a batch scan ignores them.
+      val preNormalizationFilters = normalizationWithoutChecked.toSeq.flatMap { norm =>
+        val rawOutput = AttributeSet(outputWithoutChecked) --
+          norm.columns.map(column => outputWithoutChecked(column.ordinal))
+        preNormalizationGuards(afterScanFilters.toSeq, rawOutput, norm)
+      }
 
       // Storage filters need a batch read. Normalizing nested values or filtering rows before
       // checking their lengths requires a row read (see FileSourceScanExec.supportsColumnar).

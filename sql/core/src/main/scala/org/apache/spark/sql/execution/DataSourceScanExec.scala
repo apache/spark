@@ -312,8 +312,10 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
   def normalization: Option[CharVarcharReadNormalization] = None
 
-  // Post-scan guards evaluated on raw columns before normalization can fail, e.g. on an
-  // overlength string or a duplicate map key. Top-level padding does not need these guards.
+  // Post-scan guards that a scan returning rows evaluates on raw columns before it normalizes,
+  // which can fail, e.g. on an overlength string or a duplicate map key, so that it does not
+  // normalize the rows they reject. A batch scan ignores them; for top-level padding, which
+  // cannot fail, they only spare a row scan from padding those rows.
   def preNormalizationFilters: Seq[Expression] = Nil
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
@@ -590,7 +592,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
         "ReadSideNormalization" ->
           s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
       } ++
-      Option.when(preNormalizationFilters.nonEmpty)(
+      // Only for a scan that returns rows, since a batch scan does not evaluate them.
+      Option.when(preNormalizationFilters.nonEmpty && !supportsColumnar)(
         "PreNormalizationFilters" -> seqToString(preNormalizationFilters))
 
     relation.bucketSpec.map { spec =>
@@ -764,8 +767,10 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  * @param normalization The normalization of the CHAR/VARCHAR values that the scan returns.
  * @param preNormalizationFilters Deterministic conjuncts without subqueries, on columns that
  *                                `normalization` does not normalize, that the scan evaluates on
- *                                the rows it reads before it normalizes them. Only set together
- *                                with `normalization`.
+ *                                the rows it reads before it normalizes them when it returns
+ *                                rows. A scan that returns batches ignores them, which only a
+ *                                scan that pads top-level CHAR values does while it has some.
+ *                                Only set together with `normalization`.
  */
 case class FileSourceScanExec(
     @transient override val relation: HadoopFsRelation,

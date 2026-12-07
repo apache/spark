@@ -157,17 +157,21 @@ private[sql] case class CharVarcharReadNormalization(
    * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
    * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
    * the expressions of [[normalizedExprs]]. A scan that filters rows before checking their
-   * lengths also uses the row path, where it can explicitly apply the filters first.
+   * lengths also uses the row path, where it can explicitly apply the filters first. The filters
+   * of a scan that pads do not require a row read: padding cannot fail, so they only spare a row
+   * scan from padding the rows that the filter above the scan, which still applies them, rejects.
    */
   def supportsColumnar(hasPreNormalizationFilters: Boolean): Boolean = {
-    isTopLevel && !hasPreNormalizationFilters
+    isTopLevel && (mode == CharVarcharReadMode.Padding || !hasPreNormalizationFilters)
   }
 
   /**
-   * The normalization of the values of each column, as pairs of the ordinal of a column and the
-   * function that normalizes one of its values, for the columns where [[supportsColumnar]] holds.
-   * The caller handles nulls. The functions are the ones that the expressions of
-   * [[normalizedExprs]] call on a top-level column, so the batch and the row paths agree.
+   * The normalization of each column to normalize, as pairs of the ordinal of the column and the
+   * function that normalizes one of its non-null values. Every column must be top-level, see
+   * [[isTopLevel]]; otherwise it fails with an IllegalArgumentException. The caller decides with
+   * [[supportsColumnar]] whether the batch path applies, and handles nulls. The functions are the
+   * ones that the expressions of [[normalizedExprs]] call on a top-level column, so the batch and
+   * the row paths agree.
    */
   def columnarFunctions: Seq[(Int, UTF8String => UTF8String)] = {
     require(isTopLevel, s"The columns to normalize are not top-level: $columns")
