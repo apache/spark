@@ -281,6 +281,15 @@ class SqlStatementSplitterSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("BEGIN..END block that uses the VECTOR type is a single statement") {
+    val block = "BEGIN SELECT CAST(NULL AS VECTOR(3, FLOAT)); SELECT 2; END"
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val result = split(block + ";")
+      assert(result.completeStatements == Seq(statement(block)))
+      assert(result.partialStatement.isEmpty)
+    }
+  }
+
   test("BEGIN..END block followed by another statement") {
     val block = "BEGIN SELECT 1; END"
     val result = split(block + "; SELECT 99;")
