@@ -217,3 +217,7 @@ in the online documentation for an overview on how to configure Spark.
 
 Please review the [Contribution to Spark guide](https://spark.apache.org/contributing.html)
 for information on how to get started contributing to the project.
+
+## Related MCP server
+
+- [Kraken Crypto Orderbook MCP](https://mcpstamp.com/free-servers/kraken-crypto-orderbook-mcp/) lets AI agents fetch live crypto tickers, OHLC candles, and orderbook depth with zero API keys.
