@@ -26,7 +26,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetMapValue, GetStructField, Inline, Literal, MonotonicallyIncreasingID, NamedExpression, TimestampAddInterval, TimestampAddYMInterval, TruncTimestamp, UnixMicros}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetMapValue, GetStructField, Inline, Literal, MonotonicallyIncreasingID, NamedExpression, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, TruncTimestamp, UnixMicros}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -1457,6 +1457,92 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  // The key's definition and the event time are followed through the nodes that pass each row's
+  // columns through: a key computed before the watermark, below a repartition or a deduplication,
+  // or from the column that a rename after the watermark aliases. Each one is accepted when it is
+  // never above the event time, and rejected when it is the event time plus a second.
+  test("join output watermark: a join key computed below other nodes or from a renamed time") {
+    val utc = Some("UTC")
+    val rightHour = AttributeReference("rh", TimestampType, metadata = watermarkMetadata)()
+    val right = TestStreamingRelation(Seq(rightKey, rightHour))
+    val raw = AttributeReference("raw", TimestampType)()
+    val second = Literal(1000000L, DayTimeIntervalType())
+    def countLeft(left: LogicalPlan, key: Attribute): LogicalPlan = {
+      val time = left.output.find(_.metadata.contains(EventTimeWatermark.delayKey)).get
+      Aggregate(Seq(time), Seq(time), Join(left, right, Inner,
+        Some(leftKey === rightKey && key === rightHour), JoinHint.NONE))
+    }
+    // Each shape computes the key from the time `t` of its input.
+    val shapes = Seq[(String, (Attribute => Expression) => (LogicalPlan, Attribute))](
+      "before the watermark" -> { keyOf =>
+        val key = Alias(keyOf(raw), "lh")()
+        (EventTimeWatermark(java.util.UUID.randomUUID(), raw, new CalendarInterval(0, 0, 1000000L),
+          Project(Seq(leftKey, raw, key), TestStreamingRelation(Seq(leftKey, raw)))),
+          key.toAttribute)
+      },
+      "below a repartition" -> { keyOf =>
+        val key = Alias(keyOf(leftTime), "lh")()
+        (Repartition(2, shuffle = true, Project(Seq(leftKey, leftTime, key),
+          TestStreamingRelation(Seq(leftKey, leftTime)))), key.toAttribute)
+      },
+      "below a deduplication" -> { keyOf =>
+        val key = Alias(keyOf(leftTime), "lh")()
+        (Deduplicate(Seq(leftKey, leftTime), Project(Seq(leftKey, leftTime, key),
+          TestStreamingRelation(Seq(leftKey, leftTime)))), key.toAttribute)
+      },
+      "from a renamed event time" -> { keyOf =>
+        val key = Alias(keyOf(leftTime), "lh")()
+        (Project(Seq(leftKey, Alias(leftTime, "renamed")(), key),
+          TestStreamingRelation(Seq(leftKey, leftTime))), key.toAttribute)
+      })
+    shapes.foreach { case (name, shape) =>
+      val (accepted, acceptedKey) = shape(t => TruncTimestamp(Literal("MINUTE"), t, utc))
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+        countLeft(accepted, acceptedKey))
+      val (rejected, rejectedKey) = shape(t => TimestampAddInterval(t, second, utc))
+      val e = intercept[AnalysisException](
+        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(
+          countLeft(rejected, rejectedKey)))
+      assert(e.getMessage.contains(
+        "the state of the left input of a stream-stream join has no cutoff"), name)
+    }
+  }
+
+  // timestampadd with a constant quantity that is not positive is never above the time it adds to.
+  test("join output watermark: a join key built with timestampadd") {
+    def countRight(quantity: Int): LogicalPlan = Aggregate(Seq(rightTime), Seq(rightTime),
+      joinOf(Seq(leftKey, leftTime), Seq(rightKey, rightTime), leftKey === rightKey &&
+        leftTime === TimestampAdd("SECOND", Literal(quantity), rightTime, Some("UTC"))))
+    Seq(-1, 0).foreach(q =>
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(countRight(q)))
+    val e = intercept[AnalysisException](
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(countRight(1)))
+    assert(e.getMessage.contains(
+      "the state of the right input of a stream-stream join has no cutoff"))
+  }
+
+  // Below flatMapGroupsWithState without a timeout, which gives no output watermark, a later
+  // operator takes the query's watermark. The trace follows it only when every stream-stream join
+  // below has a watermark in its keys, whose output watermark is that same watermark. Below a join
+  // bounded by a time range, it still gives up.
+  test("join output watermark: flatMapGroupsWithState without a timeout over a key join") {
+    val rightTs = AttributeReference("rs", TimestampType)()
+    val emitted = AttributeReference("ft", TimestampType)()
+    def unionAfter(join: LogicalPlan): LogicalPlan = Aggregate(Seq(otherTime), Seq(otherTime),
+      Union(Seq(TestStreamingRelation(Seq(otherTime)), TestFlatMapGroupsWithState(null, att, att,
+        Seq(att), Seq(att), emitted, null, Append, isMapGroupsWithState = false,
+        GroupStateTimeout.NoTimeout, join.select(leftKey, leftTime)))))
+    UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(unionAfter(
+      joinOf(Seq(leftKey, leftTime), Seq(rightKey, rightTime, rightTs),
+        leftKey === rightKey && leftTime === rightTs && rightTime <= leftTime)))
+    val e = intercept[AnalysisException](
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(unionAfter(oneSidedJoin)))
+    assert(e.getMessage.contains(
+      "the state of the right input of a stream-stream join has no cutoff"))
+    assert(e.getMessage.contains("cannot follow the event time of the later operator through " +
+      "FlatMapGroupsWithState"))
+  }
+
   // An input whose event time is only nested has no late filter of its own, but a key that reaches
   // that event time through struct fields, equal to the other input's only event time, bounds it.
   // A key through an array element bounds only that element, and with two event times on the
@@ -1486,6 +1572,30 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
           "the state of the left input of a stream-stream join has no cutoff"))
         assert(e.getMessage.contains("reached through struct fields only"))
       }
+    }
+  }
+
+  // A nested key bounds only the field it reaches: a key on an unwatermarked field, or on one of
+  // two watermarked fields, does not bound the event time that the later operator reads.
+  test("join output watermark: a nested key on a field that is not the only event time") {
+    def countSecond(structType: StructType): LogicalPlan = {
+      val payload = AttributeReference("payload", structType)()
+      val time = Alias(GetStructField(payload, 1, Some(structType.fieldNames(1))), "t")(
+        explicitMetadata = Some(watermarkMetadata))
+      Aggregate(Seq(time.toAttribute), Seq(time.toAttribute), Project(Seq(time),
+        joinOf(Seq(leftKey, payload), Seq(rightKey, rightTime), leftKey === rightKey &&
+          GetStructField(payload, 0, Some(structType.fieldNames(0))) === rightTime)))
+    }
+    Seq(
+      new StructType().add("other", TimestampType)
+        .add("lt", TimestampType, nullable = true, watermarkMetadata),
+      new StructType().add("lt1", TimestampType, nullable = true, watermarkMetadata)
+        .add("lt2", TimestampType, nullable = true, watermarkMetadata)
+    ).foreach { structType =>
+      val e = intercept[AnalysisException](
+        UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(countSecond(structType)))
+      assert(e.getMessage.contains(
+        "the state of the left input of a stream-stream join has no cutoff"))
     }
   }
 

@@ -156,8 +156,8 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   the join keys or a time range on that input, with the event time as a top-level column; when the
   join keys already have a watermark, use instead a key at that position that is never above the
   input's event time: the event time, the end of its window, the event time minus a constant
-  interval, or a truncation of it with date_trunc. Queries restarted from checkpoints written before
-  Spark 4.5 only log a warning.
+  interval (also with timestampadd), or a truncation of it with date_trunc. Queries restarted from
+  checkpoints written before Spark 4.5 only log a warning.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

@@ -169,13 +169,13 @@ object UnsupportedOperationChecker extends Logging {
    * operators, with `STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED` false.
    */
   def checkStreamStreamJoinOutputWatermark(plan: LogicalPlan): Unit = {
-    // A stream-stream join without an equality predicate fails in planning with its own error.
-    val hasJoinWithoutEquality = plan.exists {
-      case j @ Join(l, r, _, _, _) => l.isStreaming && r.isStreaming &&
-        ExtractEquiJoinKeys.unapply(j).isEmpty
-      case _ => false
+    // Only a stream-stream join can be reported, and one without an equality predicate fails in
+    // planning with its own error.
+    val streamStreamJoins = plan.collect {
+      case j @ Join(l, r, _, _, _) if l.isStreaming && r.isStreaming => j
     }
-    if (hasJoinWithoutEquality) {
+    if (streamStreamJoins.isEmpty ||
+        streamStreamJoins.exists(ExtractEquiJoinKeys.unapply(_).isEmpty)) {
       return
     }
     val failWhenDetected = SQLConf.get.statefulOperatorCorrectnessCheckEnabled &&
@@ -254,8 +254,8 @@ object UnsupportedOperationChecker extends Logging {
           }.getOrElse("Add a watermark in the join keys or a range condition that bounds that " +
             "input by the other input's watermark")
           case (side, input, other, keys) if !input.output.exists(hasEventTimeCol) &&
-              input.output.exists(a => nestsEventTime(a.dataType)) && counts(input) &&
-              !nestedHasCutoff(input, other, keys) => side -> keys.map { k =>
+              input.output.exists(a => nestsEventTime(a.dataType)) &&
+              !nestedHasCutoff(input, other, keys) && counts(input) => side -> keys.map { k =>
             s"Its state is evicted by its join key ${k._1.sql}, as the join keys have a " +
               "watermark, while its event time is only inside a struct, array or map column, so " +
               "join that input there on that event time, reached through struct fields only, or " +
@@ -324,16 +324,20 @@ object UnsupportedOperationChecker extends Logging {
    *    the traced columns, or else, for a node that computes them, such as a typed map or
    *    mapInPandas, into each of its inputs with all of that input's columns, as it computes each
    *    output row only from input rows of the same micro-batch;
+   *  - a stateful operator that gives no output watermark, as [[givesNoOutputWatermark]] lists,
+   *    above stream-stream joins that all have a watermark in their keys: the path goes on into
+   *    each of its inputs with all of that input's columns. A later operator then takes the
+   *    query's watermark, which is what such a join's output watermark is too;
    *  - anything else, which is a stateful operator that does not drop late rows by the traced
-   *    columns, such as flatMapGroupsWithState without an event-time timeout: the trace gives up,
-   *    with [[FromAnyJoinInput]] of that node.
+   *    columns, such as flatMapGroupsWithState without an event-time timeout above a join bounded
+   *    by a range: the trace gives up, with [[FromAnyJoinInput]] of that node.
    */
   private def eventTimeSources(operator: LogicalPlan, join: Join): JoinEventTimeSources = {
     // The nodes, by identity, that hold the join: the join and its ancestors below `operator`.
     val holdsJoin = java.util.Collections.newSetFromMap(
       new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean])
     def markHolders(p: LogicalPlan): Boolean = {
-      val holds = (p eq join) | p.children.map(markHolders).contains(true)
+      val holds = (p eq join) || p.children.map(markHolders).contains(true)
       if (holds) holdsJoin.add(p)
       holds
     }
@@ -387,9 +391,29 @@ object UnsupportedOperationChecker extends Logging {
           case Seq(child) => trace(child, attrs)
           case _ => traceAll(p.children.map(c => c -> c.output))
         }
+      case p if givesNoOutputWatermark(p) && p.collect {
+          case j @ Join(l, r, _, _, _) if l.isStreaming && r.isStreaming => j
+        }.forall(hasWatermarkedEquiJoinKey) =>
+        traceAll(p.children.map(c => c -> c.output))
       case p => FromAnyJoinInput(p)
     }
     traceAll(operator.children.map(c => c -> lateRowColumns(operator, c)))
+  }
+
+  // A stateful operator that drops no late rows and gives no output watermark, so that a later
+  // operator takes its watermark from elsewhere in the query.
+  private def givesNoOutputWatermark(p: LogicalPlan): Boolean = p match {
+    case f: FlatMapGroupsWithState => f.timeout != GroupStateTimeout.EventTimeTimeout
+    case f: FlatMapGroupsInPandasWithState => f.timeout != GroupStateTimeout.EventTimeTimeout
+    case t: TransformWithState => t.timeMode == ProcessingTime
+    case t: TransformWithStateInPySpark => t.timeMode == ProcessingTime
+    case _ => false
+  }
+
+  private def hasWatermarkedEquiJoinKey(join: Join): Boolean = join match {
+    case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
+      StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys).isDefined
+    case _ => false
   }
 
   // The output of transformWithState, whose event-time column `UpdateEventTimeColumnExec` checks

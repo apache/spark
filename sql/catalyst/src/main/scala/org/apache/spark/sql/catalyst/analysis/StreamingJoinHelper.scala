@@ -28,7 +28,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, DeduplicateWithinWatermark, EventTimeWatermark, Filter, LogicalPlan, Project, RebalancePartitions, RepartitionOperation, Sample}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -188,45 +188,65 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * Whether evicting the state rows of `input` once its join key `key` is at or below the
    * watermark keeps every top-level event time of `input` above the watermark, because the key is
    * never above it. The key can be the event time, the field named `end` of its watermarked
-   * window, the event time plus a constant interval with no positive part, a truncation of the
-   * event time, or a column that `input` computes as one of these, followed through its
-   * projections and filters only. Any other key can be above the event time, so the event time
-   * has no cutoff.
+   * window, the event time plus a constant interval or a `timestampadd` quantity with no positive
+   * part, a truncation of the event time, or a column that `input` computes as one of these. Both
+   * the key and the event time are compared as the deterministic expressions that `input`
+   * computes them from, found through [[definition]], so a key computed before the watermark or
+   * from a renamed event time counts too. Any other key can be above the event time, so the event
+   * time has no cutoff.
    */
   def isKeyNeverAboveEventTime(key: Expression, input: LogicalPlan): Boolean = {
     val eventTimes = input.output.filter(_.metadata.contains(delayKey))
-    eventTimes.nonEmpty && eventTimes.forall(neverAbove(key, _, input))
+    val definedKey = expand(key, input)
+    eventTimes.nonEmpty && eventTimes.forall(e => neverAbove(definedKey, expand(e, input)))
   }
 
-  private def neverAbove(expr: Expression, eventTime: Attribute, plan: LogicalPlan): Boolean =
-    expr match {
-      case a: Attribute if a.semanticEquals(eventTime) => true
-      case GetStructField(a: Attribute, ordinal, _) if a.semanticEquals(eventTime) =>
-        a.dataType match {
-          case s: StructType => s.fieldNames.indexOf("end") == ordinal
-          case _ => false
-        }
-      case TimestampAddInterval(start, interval, _) =>
-        hasNoPositivePart(interval) && neverAbove(start, eventTime, plan)
-      case TimestampAddYMInterval(start, interval, _) =>
-        hasNoPositivePart(interval) && neverAbove(start, eventTime, plan)
-      case TruncTimestamp(_, timestamp, _) => neverAbove(timestamp, eventTime, plan)
-      case a: Attribute => definition(a, plan).exists { case (definedBy, child) =>
-        neverAbove(definedBy, eventTime, child)
+  private def neverAbove(expr: Expression, eventTime: Expression): Boolean = expr match {
+    case e if e.semanticEquals(eventTime) => true
+    case GetStructField(struct, ordinal, _) if struct.semanticEquals(eventTime) =>
+      struct.dataType match {
+        case s: StructType => s.fieldNames.indexOf("end") == ordinal
+        case _ => false
       }
-      case _ => false
-    }
+    case TimestampAddInterval(start, interval, _) =>
+      hasNoPositivePart(interval) && neverAbove(start, eventTime)
+    case TimestampAddYMInterval(start, interval, _) =>
+      hasNoPositivePart(interval) && neverAbove(start, eventTime)
+    case TimestampAdd(_, quantity, timestamp, _) =>
+      isNonPositiveConstant(quantity) && neverAbove(timestamp, eventTime)
+    case TruncTimestamp(_, timestamp, _) => neverAbove(timestamp, eventTime)
+    case _ => false
+  }
 
-  // The expression that a projection of `plan` computes `column` from, and that projection's
-  // input, found through projections and filters only.
+  // `expr` with each column that `plan` computes replaced by the expression it is computed from,
+  // as [[definition]] finds it, recursively. Other columns stay as they are.
+  private def expand(expr: Expression, plan: LogicalPlan): Expression = expr.transformUp {
+    case a: Attribute => definition(a, plan).map { case (definedBy, child) =>
+      expand(definedBy, child)
+    }.getOrElse(a)
+  }
+
+  // The deterministic expression that a projection of `plan` computes `column` from, and that
+  // projection's input. It is found through projections and the nodes that pass each row's
+  // columns through unchanged: filters, watermarks, repartitions, deduplications and samples.
   private def definition(
       column: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] = plan match {
     case Project(list, child) => list.find(_.exprId == column.exprId).flatMap {
-      case Alias(definedBy, _) => Some(definedBy -> child)
+      case Alias(definedBy, _) => Some(definedBy -> child).filter(_._1.deterministic)
       case _ => definition(column, child)
     }
-    case Filter(_, child) => definition(column, child)
+    case p @ (_: Filter | _: EventTimeWatermark | _: RepartitionOperation |
+        _: RebalancePartitions | _: Deduplicate | _: DeduplicateWithinWatermark | _: Sample) =>
+      definition(column, p.children.head)
     case _ => None
+  }
+
+  private def isNonPositiveConstant(quantity: Expression): Boolean = quantity.foldable && {
+    quantity.eval() match {
+      case i: Int => i <= 0
+      case l: Long => l <= 0
+      case _ => false
+    }
   }
 
   private def hasNoPositivePart(interval: Expression): Boolean = interval.foldable && {

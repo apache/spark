@@ -191,6 +191,32 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
+  // The left key is the minute of leftTime, computed before withWatermark, and eviction removes a
+  // left row once that minute is at or below the watermark, which keeps every stored leftTime
+  // above it.
+  test("accept a join keyed on a minute computed before the watermark, before a window") {
+    withJoinConf {
+      def minuteOf(side: String, watermarked: String): (MemoryStream[(Int, Long)], DataFrame) = {
+        val stream = MemoryStream[(Int, Long)]
+        (stream, stream.toDF().toDF(s"${side}Key", "seconds")
+          .select(col(s"${side}Key"), timestamp_seconds($"seconds").as(s"${side}Time"))
+          .withColumn(s"${side}Minute", date_trunc("minute", col(s"${side}Time")))
+          .withWatermark(watermarked, "10 seconds"))
+      }
+      val (leftInput, left) = minuteOf("left", "leftTime")
+      val (rightInput, right) = minuteOf("right", "rightMinute")
+      val result = left.join(right, expr("leftKey = rightKey AND leftMinute = rightMinute"))
+        .groupBy(window($"leftTime", "10 seconds")).count()
+        .select($"window.start".cast("long"), $"count")
+      testStream(result)(
+        MultiAddData(leftInput, (1, 65L))(rightInput, (1, 70L)), CheckNewAnswer(),
+        MultiAddData(leftInput, (2, 125L))(rightInput, (2, 130L)), CheckNewAnswer(),
+        AddData(rightInput, (9, 131L)), CheckNewAnswer((60L, 1L)),
+        MultiAddData(leftInput, (3, 245L))(rightInput, (3, 250L)), CheckNewAnswer(),
+        AddData(rightInput, (9, 251L)), CheckNewAnswer((120L, 1L)))
+    }
+  }
+
   // inline generates leftTime only from the left time, so the window gets every joined row,
   // although the other field of the struct reads the right input, which has no cutoff.
   test("a range join bounded on one side only before inline over a struct of both inputs") {
