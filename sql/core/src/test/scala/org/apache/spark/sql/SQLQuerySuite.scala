@@ -42,7 +42,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LogicalPlan, Pro
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, ProjectExec, SortExec, UnionExec}
+import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, SortExec, UnionExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -5366,7 +5366,8 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     withSQLConf(
       SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
       SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
-      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+      SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "true") {
       // The second branch re-aliases `k`, so it is protected. It keeps the inner `id AS id` of
       // its copy of `s` and still matches the first branch's copy, which the first-branch
       // handling keeps.
