@@ -3521,7 +3521,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum stack trace size to display when `spark.sql.pyspark.jvmStacktrace.enabled` is true.</td>
+  <td>Sets the maximum stack trace size to display when <code>spark.sql.pyspark.jvmStacktrace.enabled</code> is true.</td>
   <td>3.5.0</td>
 </tr>
 <tr>
@@ -3561,7 +3561,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in `ErrorInfo`.</td>
+  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in <code>ErrorInfo</code>.</td>
   <td>4.0.0</td>
 </tr>
 <tr>

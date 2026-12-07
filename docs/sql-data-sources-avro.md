@@ -335,7 +335,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>positionalFieldMatching</code></td>
     <td>false</td>
-    <td>This can be used in tandem with the `avroSchema` option to adjust the behavior for matching the fields in the provided Avro schema with those in the SQL schema. By default, the matching will be performed using field names, ignoring their positions. If this option is set to "true", the matching will be based on the position of the fields.</td>
+    <td>This can be used in tandem with the <code>avroSchema</code> option to adjust the behavior for matching the fields in the provided Avro schema with those in the SQL schema. By default, the matching will be performed using field names, ignoring their positions. If this option is set to "true", the matching will be based on the position of the fields.</td>
     <td>read and write</td>
     <td>3.2.0</td>
   </tr>
@@ -349,7 +349,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>stableIdentifierPrefixForUnionType</code></td>
     <td>member_</td>
-    <td>When `enableStableIdentifiersForUnionType` is enabled, the option allows to configure the prefix for fields of Avro Union type.</td>
+    <td>When <code>enableStableIdentifiersForUnionType</code> is enabled, the option allows to configure the prefix for fields of Avro Union type.</td>
     <td>read</td>
     <td>4.0.0</td>
   </tr>
