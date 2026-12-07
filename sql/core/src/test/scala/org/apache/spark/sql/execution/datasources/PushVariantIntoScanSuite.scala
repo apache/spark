@@ -635,7 +635,8 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
 
   test("strict extraction that an aggregate argument does not always evaluate is not hoisted") {
     // Each aggregate argument evaluates a strict extraction only on some rows: in a CASE WHEN or
-    // IF branch, after the first COALESCE argument, under a FILTER clause, or in a lambda function
+    // IF branch, after the first COALESCE argument, past the first operand of a short-circuiting
+    // AND/OR, in an IN list past the first match, under a FILTER clause, or in a lambda function
     // that an empty array never calls. The row it skips holds a string, which fails the cast.
     // Hoisting the extraction below the aggregate would evaluate it on every row and raise
     // INVALID_VARIANT_CAST, so it stays in place and `v` is read whole.
@@ -647,6 +648,11 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
         "max(case when k = 'int' then cast(v as int) end)" -> 1,
         "max(if(k = 'int', variant_get(v, '$', 'int'), null))" -> 1,
         "max(coalesce(n, cast(v as int)))" -> 1,
+        "sum(if(k = 'int' and cast(v as int) > 0, 1, 0))" -> 1,
+        "max(if(k = 'str' or cast(v as int) > 0, 1, 0))" -> 1,
+        "max(case when k = 'int' and variant_get(v, '$', 'int') = 1 then 1 else 0 end)" -> 1,
+        "max(if(k in ('int') and cast(v as int) in (1), 1, 0))" -> 1,
+        "max(if(0 in (n, cast(v as int)), 1, 0))" -> 1,
         "max(cast(v as int)) filter (where k = 'int')" -> 1,
         "max(aggregate(a, 0, (acc, x) -> acc + x + cast(v as int)))" -> 2
       ).foreach { case (agg, expected) =>
@@ -658,16 +664,17 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
   }
 
   test("extraction that cannot fail or is always evaluated is hoisted out of a conditional") {
-    // A `try_variant_get` cannot fail, and the first condition of a CASE WHEN is evaluated on every
-    // row, so hoisting either one below the aggregate keeps the query's result and `v` is shredded
-    // with no full-variant slot.
+    // A `try_variant_get` cannot fail, and the first condition of a CASE WHEN and the first operand
+    // of an AND are evaluated on every row, so hoisting any of them below the aggregate keeps the
+    // query's result and `v` is shredded with no full-variant slot.
     withVariantParquetData(
       "k string, v variant",
       "('a', parse_json('{\"price\": 10}'))",
       "('b', parse_json('{\"price\": 20}'))") {
       Seq(
         "max(case when k = 'a' then try_variant_get(v, '$.price', 'int') end)" -> Row(10),
-        "max(case when variant_get(v, '$.price', 'int') > 15 then k end)" -> Row("b")
+        "max(case when variant_get(v, '$.price', 'int') > 15 then k end)" -> Row("b"),
+        "max(if(variant_get(v, '$.price', 'int') > 15 and k = 'b', 1, 0))" -> Row(1)
       ).foreach { case (agg, expected) =>
         val df = sql(s"select $agg from T")
         checkAnswer(df, expected)
@@ -676,20 +683,24 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     }
   }
 
-  test("strict extraction in a conditional branch above a join is not pushed through the join") {
-    // The projection above the join casts `ss.data` only on the row whose dimension name is 'y';
-    // the other row holds a string, which fails the cast. Pushing the cast through the join to the
-    // SS scan would evaluate it on every SS row and raise INVALID_VARIANT_CAST.
+  test("strict extraction that a projection above a join does not always evaluate stays above it") {
+    // The projection above the join casts `ss.data` only on the row whose dimension name is 'y',
+    // in a CASE WHEN branch or past the first operand of an AND; the other row holds a string,
+    // which fails the cast. Pushing the cast through the join to the SS scan would evaluate it on
+    // every SS row and raise INVALID_VARIANT_CAST.
     withVariantParquetTables(
       VariantTable(
         "SS", "k int, data variant",
         Seq("(1, parse_json('\"hello\"'))", "(2, parse_json('42'))")),
       VariantTable("DIM", "k int, name string", Seq("(1, 'x')", "(2, 'y')"))) {
-      val df = sql(
-        "select ss.k, case when d.name = 'y' then cast(ss.data as int) end as c " +
-          "from SS ss join DIM d on ss.k = d.k")
-      checkAnswer(df, Seq(Row(1, null), Row(2, 42)))
-      assertReadsWholeBlob(scanColumnType(df.queryExecution.optimizedPlan, "data"))
+      Seq(
+        "case when d.name = 'y' then cast(ss.data as int) end" -> Seq(Row(1, null), Row(2, 42)),
+        "d.name = 'y' and cast(ss.data as int) > 0" -> Seq(Row(1, false), Row(2, true))
+      ).foreach { case (projection, expected) =>
+        val df = sql(s"select ss.k, $projection as c from SS ss join DIM d on ss.k = d.k")
+        checkAnswer(df, expected)
+        assertReadsWholeBlob(scanColumnType(df.queryExecution.optimizedPlan, "data"), projection)
+      }
     }
   }
 

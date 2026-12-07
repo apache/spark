@@ -19,8 +19,9 @@ package org.apache.spark.sql.execution.datasources
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Cast,
-  ConditionalExpression, EvalMode, Expression, HigherOrderFunction, NamedExpression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, Cast,
+  ConditionalExpression, EvalMode, Expression, HigherOrderFunction, In, NamedExpression, Or,
+  SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.plans.LeftExistence
@@ -116,9 +117,10 @@ import org.apache.spark.sql.types.VariantType
  * classified as throwable, it crosses a join only when cast-error deferral is enabled.
  *
  * An extraction that can fail is never hoisted from a position that its operator does not always
- * evaluate: a branch of a [[ConditionalExpression]] (`CASE WHEN`, `IF`, `COALESCE`, ...), a lambda
- * function of a [[HigherOrderFunction]], or the function of an aggregate with a `FILTER` clause.
- * The hoisted `Project` evaluates it on every row, so a guard such as
+ * evaluate: a branch of a [[ConditionalExpression]] (`CASE WHEN`, `IF`, `COALESCE`, ...), an
+ * operand of a short-circuiting `AND`/`OR` other than the first, an `IN` list, a lambda function
+ * of a [[HigherOrderFunction]], or the function of an aggregate with a `FILTER` clause. The
+ * hoisted `Project` evaluates it on every row, so a guard such as
  * `max(CASE WHEN k = 'int' THEN cast(v AS int) END)` would no longer protect the rows it skips, and
  * the query would fail on them. Such an extraction stays in place and its variant is read whole.
  */
@@ -195,10 +197,15 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
   }
 
   // The children of `e` that are evaluated whenever `e` is. A conditional expression can skip its
-  // other children, a higher-order function does not call its lambda functions on an empty array,
-  // and an aggregate with a FILTER clause evaluates its function only on the rows that pass it.
+  // other children, and so can a short-circuiting `AND`/`OR` its right operand. `IN` evaluates its
+  // list only until an element matches, and nothing at all when the list is empty. A higher-order
+  // function does not call its lambda functions on an empty array, and an aggregate with a FILTER
+  // clause evaluates its function only on the rows that pass it.
   private def alwaysEvaluatedChildren(e: Expression): Seq[Expression] = e match {
     case c: ConditionalExpression => c.alwaysEvaluatedInputs
+    case and: And => Seq(and.left)
+    case or: Or => Seq(or.left)
+    case in: In => if (in.list.nonEmpty) Seq(in.value) else Nil
     case h: HigherOrderFunction => h.alwaysEvaluatedArguments
     case ae: AggregateExpression if ae.filter.isDefined => ae.filter.toSeq
     case _ => e.children
