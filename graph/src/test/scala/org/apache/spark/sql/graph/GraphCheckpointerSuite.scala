@@ -225,7 +225,8 @@ class GraphCheckpointerSuite
       val partitioned = checkpointer.pushPartitioned(df, "edges", "src", numPartitions = 3)
       val files = dir.listFiles().flatMap(_.listFiles()).filter(_.getName.endsWith(".parquet"))
       assert(files.length == 3)
-      assert(partitioned.queryExecution.optimizedPlan.stats.sizeInBytes == files.map(_.length).sum)
+      assert(
+        partitioned.queryExecution.optimizedPlan.stats.sizeInBytes == files.map(_.length).sum)
     }
   }
 
@@ -260,6 +261,54 @@ class GraphCheckpointerSuite
       withPersist { checkpointer =>
         val data = checkpointer.push(ids(3), "a")
         assert(data.storageLevel.useDisk && !data.storageLevel.useMemory)
+      }
+    }
+  }
+
+  test("checkpointResult: the explicit checkpoint type wins over the configuration") {
+    assert(spark.sparkContext.getCheckpointDir.isEmpty)
+    val df = ids(3)
+    withSQLConf(GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.RELIABLE.toString) {
+      val cut = GraphCheckpointer.checkpointResult(df, useLocalCheckpoint = true)
+      assert(spark.sparkContext.getPersistentRDDs.size == 1)
+      checkAnswer(cut, df)
+      GraphCheckpointer.releaseResult(cut)
+      assert(spark.sparkContext.getPersistentRDDs.isEmpty)
+    }
+    withSQLConf(GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
+      // A reliable checkpoint needs the checkpoint directory, which is not set.
+      checkError(
+        exception = intercept[SparkException] {
+          GraphCheckpointer.checkpointResult(df, useLocalCheckpoint = false)
+        },
+        condition = "CHECKPOINT_DIRECTORY_NOT_SET",
+        parameters = Map.empty)
+    }
+  }
+
+  test("parquet: cutLineage returns its input") {
+    withParquet { (checkpointer, _) =>
+      val df = checkpointer.push(ids(3), "a")
+      assert(checkpointer.cutLineage(df, useLocalCheckpoint = true) eq df)
+      // A reliable checkpoint would fail: the checkpoint directory is not set.
+      assert(checkpointer.cutLineage(df, useLocalCheckpoint = false) eq df)
+    }
+  }
+
+  test("persist: cutLineage checkpoints and close releases the cuts") {
+    val before = spark.sparkContext.getPersistentRDDs.keySet.toSet
+    def numNewRdds: Int = spark.sparkContext.getPersistentRDDs.keySet.count(!before.contains(_))
+    withPersist { checkpointer =>
+      val df = checkpointer.push(ids(3), "a").filter(col("id") > 0)
+      val cut = checkpointer.cutLineage(df, useLocalCheckpoint = true)
+      assert(!(cut eq df))
+      checkAnswer(cut, df)
+      // The checkpoint and the local checkpoint of the cut.
+      assert(numNewRdds == 2)
+      checkpointer.close()
+      assert(numNewRdds == 0)
+      assertInternalError("The checkpointer is closed.") {
+        checkpointer.cutLineage(df, useLocalCheckpoint = true)
       }
     }
   }

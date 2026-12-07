@@ -23,10 +23,13 @@ import org.apache.spark.{SparkEnv, SparkException}
 
 private[spark] object SparkClosureCleaner {
   /**
-   * Clean the given closure in place.
+   * Clean the given closure.
    *
    * More specifically, this renders the given closure serializable as long as it does not
    * explicitly reference unserializable objects.
+   *
+   * The closure may not be cleaned in place: the clone-based closure cleaner returns a new
+   * cleaned closure instead. Callers must use the returned closure, not the given one.
    *
    * @param closure           the closure to clean
    * @param checkSerializable whether to verify that the closure is serializable after cleaning

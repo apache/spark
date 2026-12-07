@@ -9409,6 +9409,92 @@ def factorial(col: "ColumnOrName") -> Column:
 
 
 @_try_remote_functions
+def gcd(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    """
+    Computes the greatest common divisor of the two given values.
+    The result is non-negative, and is 0 when both values are 0.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col1 : :class:`~pyspark.sql.Column` or str
+        the first value.
+        A column that evaluates to an integral.
+    col2 : :class:`~pyspark.sql.Column` or str
+        the second value.
+        A column that evaluates to an integral.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        greatest common divisor of the given values.
+        Returns a column that evaluates to a long.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.lcm`
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(1, 5).select("*", sf.gcd(sf.lit(12), 'id')).show()
+    +---+-----------+
+    | id|gcd(12, id)|
+    +---+-----------+
+    |  1|          1|
+    |  2|          2|
+    |  3|          3|
+    |  4|          4|
+    +---+-----------+
+    """
+    return _invoke_function_over_columns("gcd", col1, col2)
+
+
+@_try_remote_functions
+def lcm(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    """
+    Computes the least common multiple of the two given values.
+    The result is non-negative, and is 0 when either value is 0.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col1 : :class:`~pyspark.sql.Column` or str
+        the first value.
+        A column that evaluates to an integral.
+    col2 : :class:`~pyspark.sql.Column` or str
+        the second value.
+        A column that evaluates to an integral.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        least common multiple of the given values.
+        Returns a column that evaluates to a long.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.gcd`
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(1, 5).select("*", sf.lcm(sf.lit(6), 'id')).show()
+    +---+----------+
+    | id|lcm(6, id)|
+    +---+----------+
+    |  1|         6|
+    |  2|         6|
+    |  3|         6|
+    |  4|        12|
+    +---+----------+
+    """
+    return _invoke_function_over_columns("lcm", col1, col2)
+
+
+@_try_remote_functions
 def lag(col: "ColumnOrName", offset: int = 1, default: Optional[Any] = None) -> Column:
     """
     Window function: returns the value that is `offset` rows before the current row, and
@@ -31430,6 +31516,8 @@ def kll_sketch_get_quantile_bigint(sketch: "ColumnOrName", rank: "ColumnOrName")
     Notes
     -----
     A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_bigint`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
     When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
     the minimum quantile. A NULL-containing array that needs an implicit element cast fails
     analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
@@ -31477,6 +31565,8 @@ def kll_sketch_get_quantile_float(sketch: "ColumnOrName", rank: "ColumnOrName") 
     Notes
     -----
     A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_float`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
     When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
     the minimum quantile. A NULL-containing array that needs an implicit element cast fails
     analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
@@ -31524,6 +31614,8 @@ def kll_sketch_get_quantile_double(sketch: "ColumnOrName", rank: "ColumnOrName")
     Notes
     -----
     A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_double`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
     When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
     the minimum quantile. A NULL-containing array that needs an implicit element cast fails
     analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.

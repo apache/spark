@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ListAgg}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ListAgg, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreeNode
@@ -658,6 +658,12 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case g: GroupingID =>
             if (stagedError.isEmpty) stagedError = Some(() => g.failAnalysis(
               errorClass = "UNSUPPORTED_GROUPING_EXPRESSION", messageParameters = Map.empty))
+          // `ResolveMetricView` replaces each `measure()` that reads a measure of a metric view, so
+          // a remaining one cannot be evaluated. Like `Grouping`, it has a lower priority.
+          case m: Measure =>
+            if (stagedError.isEmpty) stagedError = Some(() => m.failAnalysis(
+              errorClass = "INVALID_MEASURE_FUNCTION_USAGE",
+              messageParameters = Map("sqlExpr" -> toSQLExpr(m))))
 
           case e: Expression if e.children.exists(_.isInstanceOf[WindowFunction]) &&
               !e.isInstanceOf[WindowExpression] && e.resolved =>
@@ -999,6 +1005,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             }
 
           case write: V2WriteCommand if write.resolved =>
+            write match {
+              case rowLevelWrite: RowLevelWrite => rowLevelWrite.checkProjectionOrdinals()
+              case _ =>
+            }
             write.query.schema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
 
           case a: AddCheckConstraint if !a.checkConstraint.deterministic =>
