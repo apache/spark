@@ -390,7 +390,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *
    * @param inputAttributes the output of the input
    * @param otherInputAttributes the output of the other input
-   * @param joinKeyOrdinalForWatermark the ordinal of the watermarked join key of this input
+   * @param joinKeyOrdinalForWatermark the ordinal that findJoinKeyOrdinalForWatermark returns
+   *                                   for both inputs: the equality key whose watermark, on
+   *                                   either input, evicts the state of both inputs, so this
+   *                                   input's key at that ordinal need not have a watermark
    */
   def stateEviction(
       inputAttributes: Seq[Attribute],
@@ -415,6 +418,16 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     joinKeyOrdinalForWatermark.map(ByKey).getOrElse {
       eventTime.flatMap { _ =>
         bounded.map(ByValue(_, conditionBoundsColumn = true)).orElse {
+          // Without the whole-input fallback, as in a new checkpoint, an input that the condition
+          // bounds only through a numeric column, a cast to TIMESTAMP or arithmetic inside a cast
+          // is not evicted, so an inner or left semi join keeps its state and an outer join that
+          // emits its unmatched rows fails.
+          // TODO(SPARK-62044): evict such an input by a cast to TIMESTAMP that eviction can
+          // evaluate.
+          // TODO(SPARK-62696): evict an inner or left semi input bounded only through a numeric
+          // column by that column.
+          // Either change must add a conf that the offset log records and that keeps the current
+          // behavior for checkpoints that lack it, so that their state and order do not change.
           if (rules.wholeInputFallback) wholeInput.map(ByValue(_, conditionBoundsColumn = false))
           else None
         }

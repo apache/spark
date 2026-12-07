@@ -422,10 +422,12 @@ case class StreamingSymmetricHashJoinExec(
    * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input with its own watermark,
    * in the first micro-batch of a run:
    *  - it fails a join that would never emit the unmatched rows of an input, because the
-   *    condition bounds that input, as the analysis requires, but only through a column or
-   *    expression that eviction does not accept;
+   *    condition bounds that input only through a column or expression that eviction does not
+   *    accept;
    *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
    *    without limit;
+   *  - an input that the condition does not bound at all, which the analysis accepts for one
+   *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
    *    time with a cutoff solved through another column, which can miss matches.
    */
@@ -434,14 +436,17 @@ case class StreamingSymmetricHashJoinExec(
       val input = inputsOf(side)._1
       if (input.exists(_.metadata.contains(EventTimeWatermark.delayKey))) {
         stateEviction(side, evictionRules) match {
-          case JoinStateEviction.NotEvicted if emitsUnmatchedRows(side) =>
-            throw new AnalysisException(
-              errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.UNEVALUABLE_BOUND",
-              messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
           // Only the cutoff solved over the whole input can evict it, through another column.
+          // An input that the condition does not bound at all is not evicted either, which the
+          // analysis accepts for one input of a full outer join, so it gets neither case.
           case JoinStateEviction.NotEvicted
               if stateEviction(side, evictionRules.copy(wholeInputFallback = true)) !=
                 JoinStateEviction.NotEvicted =>
+            if (emitsUnmatchedRows(side)) {
+              throw new AnalysisException(
+                errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.UNEVALUABLE_BOUND",
+                messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
+            }
             logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
               log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
               log"without limit: its join condition bounds it only through a column or " +

@@ -1893,7 +1893,9 @@ Some of them are as follows.
     watermark but whose join state is never evicted by that event time: no watermark in the join
     keys and no time range that bounds the input by the other input's watermark, a time range
     that bounds the input only through another TIMESTAMP column, by which the join then evicts
-    it, or a watermark in the join keys while that input's key is not its event time. To run such
+    it, a time range that bounds the input only through a numeric column, a cast to TIMESTAMP or
+    arithmetic inside a cast, by which the join does not evict it, or a watermark in the join
+    keys while that input's key is not its event time. To run such
     a query, bound the event time of that input by the other input's watermark, or join it on its
     event time with a watermark in the join keys. The join can emit old rows of that input,
     which the operator would drop as late. Spark follows the operator's event time

@@ -218,11 +218,16 @@ object OperatorStateMetadataReader {
 }
 
 object OperatorStateMetadataWriter {
+  /**
+   * @param replaceExisting for version 2, replace a record that already exists for the batch
+   *                        instead of keeping it, see [[OperatorStateMetadataV2Writer]]
+   */
   def createWriter(
       stateCheckpointPath: Path,
       hadoopConf: Configuration,
       version: Int,
-      currentBatchId: Option[Long] = None): OperatorStateMetadataWriter = {
+      currentBatchId: Option[Long] = None,
+      replaceExisting: Boolean = false): OperatorStateMetadataWriter = {
     version match {
       case 1 =>
         new OperatorStateMetadataV1Writer(stateCheckpointPath, hadoopConf)
@@ -230,7 +235,8 @@ object OperatorStateMetadataWriter {
         if (currentBatchId.isEmpty) {
           throw new IllegalArgumentException("currentBatchId is required for version 2")
         }
-        new OperatorStateMetadataV2Writer(stateCheckpointPath, hadoopConf, currentBatchId.get)
+        new OperatorStateMetadataV2Writer(
+          stateCheckpointPath, hadoopConf, currentBatchId.get, replaceExisting)
       case _ =>
           throw new IllegalArgumentException(s"Failed to create writer for operator metadata " +
           s"with version=$version")
@@ -300,10 +306,16 @@ class OperatorStateMetadataV1Reader(
   }
 }
 
+/**
+ * Writes the record of a batch once: a record that already exists for the batch is kept, unless
+ * `replaceExisting`, which only the first micro-batch of a run may set, as the record of that
+ * batch can then only come from an earlier attempt that never committed.
+ */
 class OperatorStateMetadataV2Writer(
     stateCheckpointPath: Path,
     hadoopConf: Configuration,
-    currentBatchId: Long) extends OperatorStateMetadataWriter {
+    currentBatchId: Long,
+    replaceExisting: Boolean = false) extends OperatorStateMetadataWriter {
 
   private val metadataFilePath = OperatorStateMetadataV2.metadataFilePath(
     stateCheckpointPath, currentBatchId)
@@ -313,7 +325,11 @@ class OperatorStateMetadataV2Writer(
   override def version: Int = 2
 
   override def write(operatorMetadata: OperatorStateMetadata): Unit = {
-    if (fm.exists(metadataFilePath)) return
+    if (fm.exists(metadataFilePath)) {
+      if (!replaceExisting) return
+      // A checkpoint file manager may keep an existing file when it cannot overwrite it.
+      fm.delete(metadataFilePath)
+    }
 
     fm.mkdirs(metadataFilePath.getParent)
     val outputStream = fm.createAtomic(metadataFilePath, overwriteIfPossible = false)

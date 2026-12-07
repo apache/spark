@@ -345,14 +345,28 @@ class IncrementalExecution(
     }
   }
 
+  /**
+   * Writes the operator metadata of the first micro-batch of a run. A record that already exists
+   * for this batch comes from an earlier attempt of it that never committed, and is kept, as
+   * records are written once. State format version 4 of a stream-stream join records the order of
+   * its state there, and later restarts check their query against it, so the join replaces such a
+   * record: a run that stopped before its first commit must not leave its order behind. If the
+   * driver stops between removing the record and writing the new one, the batch has no record;
+   * that is safe only because the batch has not committed, so the next run writes it again.
+   */
   private def writeStateMetadata(
       stateStoreWriter: StateStoreWriter,
       metadata: OperatorStateMetadata): Unit = {
+    val replaceExisting = stateStoreWriter match {
+      case join: StreamingSymmetricHashJoinExec => join.stateFormatVersion == 4
+      case _ => false
+    }
     val metadataWriter = OperatorStateMetadataWriter.createWriter(
       new Path(checkpointLocation, stateStoreWriter.getStateInfo.operatorId.toString),
       hadoopConf,
       metadata.version,
-      Some(currentBatchId))
+      Some(currentBatchId),
+      replaceExisting)
     metadataWriter.write(metadata)
   }
 

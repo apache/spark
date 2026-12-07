@@ -137,6 +137,25 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     assert(!expiryBounded.conditionBoundsColumn)
   }
 
+  test("state watermark of an input evicted by its event time under each set of rules") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
+    val expiry = AttributeReference("expiry", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = watermark)()
+    val condition = leftTime > TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(10))) &&
+      rightTime <= expiry
+    def stateWatermark(rules: JoinEvictionRules): Option[Long] =
+      StreamingSymmetricHashJoinHelper.getStateWatermark(Seq(leftTime, expiry), Seq(rightTime),
+        Nil, Nil, Some(condition), Some(200000L), rules)._1
+    // The event time's own cutoff, which the join also evicts by.
+    assert(stateWatermark(defaultRules) === Some(210000L))
+    assert(stateWatermark(restoredRules.copy(evictByBoundedColumn = true)) === Some(210000L))
+    // The cutoff over the whole input, as earlier versions reported, while the join keeps
+    // evicting at 210000 ms (see the test above).
+    assert(stateWatermark(restoredRules) === Some(199999L))
+    assert(stateWatermark(JoinEvictionRules.legacy) === Some(199999L))
+  }
+
   // GUARD: the state order that state format version 4 records for each shape, under the rules of
   // earlier versions and under the current default rules. A checkpoint stores its state in this
   // order and fails to restart when a query orders it otherwise, so a change to this table means

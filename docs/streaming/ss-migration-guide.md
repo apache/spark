@@ -170,8 +170,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     arithmetic inside a cast. Earlier versions applied that cutoff to the event time, which could
     evict rows that still match. An inner or left semi join keeps such an input's state and logs a
     warning at its first micro-batch, and an outer join that emits its unmatched rows fails at its
-    first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. Bound the event time of that
-    input, or a TIMESTAMP column of it, by the other input's watermark.
+    first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in which an
+    operator that drops late rows by that input's event time follows the join also fails at its
+    first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
+    column of it, by the other input's watermark.
   - NULL eviction columns: in such a join, and in a time-interval join such as
     `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
     is NULL can never match. An outer join now emits it when it arrives, and no join keeps it in

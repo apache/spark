@@ -170,11 +170,18 @@ object StreamingSymmetricHashJoinHelper extends Logging {
   }
 
   /**
-   * The state watermark of each input: a time at or below which no row of the input that the
-   * join can still emit has its event time, as [[StreamingJoinHelper.stateEviction]] evicts it.
-   * An input evicted by a watermarked join key has the key's watermark, and one evicted by its
-   * event time has that cutoff. An input that is not evicted, or is evicted by another column,
-   * can keep rows of any event time, so it has none.
+   * The state watermark of each input, from how [[StreamingJoinHelper.stateEviction]] evicts it:
+   *  - an input evicted by its event time has that cutoff, so no row of the input that the join
+   *    can still emit has its event time at or below it. Without `evictByBoundedColumn`, as in a
+   *    restored checkpoint that a stateful operator follows, it reports the lower cutoff solved
+   *    over the whole input instead, as earlier versions did, so that a later operator keeps the
+   *    watermark it had before the upgrade and does not drop as late the rows that the join
+   *    evicts between the two cutoffs. It is then below the cutoff that the join evicts by;
+   *  - an input evicted by a watermarked join key has the key's watermark, which bounds the event
+   *    time of its rows only when the key is that event time or the end of its window. The output
+   *    watermark check counts any other such input as having no cutoff on its event time;
+   *  - an input that is not evicted, or is evicted by another column, can keep rows of any event
+   *    time, so it has none.
    */
   def getStateWatermark(
       leftAttributes: Seq[Attribute],
@@ -207,7 +214,10 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         // case 2 in the StreamingSymmetricHashJoinExec docs
         case eviction @ JoinStateEviction.ByValue(column, _)
             if column.metadata.contains(delayKey) =>
-          StreamingJoinHelper.stateValueCutoff(eviction, oneSideInputAttributes,
+          val reported =
+            if (rules.evictByBoundedColumn) eviction
+            else eviction.copy(conditionBoundsColumn = false)
+          StreamingJoinHelper.stateValueCutoff(reported, oneSideInputAttributes,
             otherSideInputAttributes, condition, eventTimeWatermarkForEviction, rules)
         case _ => None
       }
