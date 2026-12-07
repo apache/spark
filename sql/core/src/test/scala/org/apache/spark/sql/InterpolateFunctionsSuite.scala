@@ -25,13 +25,14 @@ import java.time.LocalDateTime
 import org.apache.spark.TestUtils.assertSpilled
 import org.apache.spark.sql.catalyst.expressions.{Attribute, CodegenObjectFactoryMode, InterpolateFunction, Rand, RowFrame, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
+import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{call_function, col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, LongType, StructField, StructType}
 
-class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
+class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with QueryErrorsBase {
 
   // In time order. p1 has a NULL value before its first value, two NULL values between two values
   // and a NULL value after its last value. p2 has a row with a NULL ts, which keeps its value and
@@ -69,12 +70,14 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
   private def checkAnalysisError(
       sqlText: String,
       condition: String,
+      sqlState: String,
       parameters: Map[String, String],
       fragment: String = ""): Unit = {
     val start = sqlText.indexOf(fragment)
     checkError(
       exception = intercept[AnalysisException](sql(sqlText).collect()),
       condition = condition,
+      sqlState = Some(sqlState),
       parameters = parameters,
       queryContext = if (fragment.isEmpty) Array.empty else {
         Array(ExpectedContext(fragment, start, start + fragment.length - 1))
@@ -190,12 +193,21 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
     withReadings {
       withTable("t") {
         sql("CREATE TABLE t USING parquet AS SELECT * FROM readings")
+        // The column name of each unaliased call, which the error names.
+        val names = Seq("interpolate_ffill", "interpolate_bfill").map { f =>
+          f -> s"$f(v) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST$frameSql"
+        }.toMap + ("lag" -> ("lag(v, 1, NULL) OVER (PARTITION BY p ORDER BY ts ASC NULLS FIRST " +
+          "ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)"))
         Seq("interpolate_ffill", "interpolate_bfill", "lag").foreach { f =>
           withView("v1") {
             val call = s"$f(v) OVER (PARTITION BY p ORDER BY ts)"
-            val e = intercept[AnalysisException](
-              sql(s"CREATE VIEW v1 AS SELECT p, ts, $call FROM t"))
-            assert(e.getCondition == "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS", f)
+            checkError(
+              exception = intercept[AnalysisException](
+                sql(s"CREATE VIEW v1 AS SELECT p, ts, $call FROM t")),
+              condition = "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS",
+              sqlState = Some("0A000"),
+              parameters = Map("name" -> toSQLId(Seq("spark_catalog", "default", "v1")),
+                "attr" -> quoted(names(f))))
             sql(s"CREATE VIEW v1 AS SELECT p, ts, $call AS f FROM t")
             checkAnswer(sql("SELECT * FROM v1"), sql(s"SELECT p, ts, $call FROM t"))
           }
@@ -427,22 +439,29 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           "SELECT SYSTEM.BUILTIN.INTERPOLATE_FFILL(v) OVER (ORDER BY ts) FROM readings" ->
             "SYSTEM.BUILTIN.INTERPOLATE_FFILL(v) OVER (ORDER BY ts)").foreach {
           case (query, fragment) =>
-            checkAnalysisError(query, "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
-              Map("funcName" -> "`interpolate_ffill`"), fragment)
+            checkAnalysisError(query, "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION", "0A000",
+              Map("funcName" -> toSQLId("interpolate_ffill")), fragment)
         }
         checkAnalysisError("SELECT interpolate_bfill(v) OVER (ORDER BY ts) FROM readings",
-          "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
-          Map("funcName" -> "`interpolate_bfill`"), "interpolate_bfill(v) OVER (ORDER BY ts)")
+          "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION", "0A000",
+          Map("funcName" -> toSQLId("interpolate_bfill")),
+          "interpolate_bfill(v) OVER (ORDER BY ts)")
         // The DataFrame API.
         val df = spark.table("readings")
-        Seq(() => df.select(expr(call)),
-            () => df.select(
-              call_function("interpolate_ffill", col("v")).over(Window.orderBy("ts"))))
-          .foreach { query =>
-            val e = intercept[AnalysisException](query().collect())
-            assert(e.getCondition == "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION")
-            assert(e.getMessageParameters.get("funcName") == "`interpolate_ffill`")
-          }
+        checkError(
+          exception = intercept[AnalysisException](df.select(expr(call)).collect()),
+          condition = "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+          sqlState = Some("0A000"),
+          parameters = Map("funcName" -> toSQLId("interpolate_ffill")),
+          queryContext = Array(ExpectedContext(call, 0, call.length - 1)))
+        checkError(
+          exception = intercept[AnalysisException](df.select(
+            call_function("interpolate_ffill", col("v")).over(Window.orderBy("ts"))).collect()),
+          condition = "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+          sqlState = Some("0A000"),
+          parameters = Map("funcName" -> toSQLId("interpolate_ffill")),
+          context = ExpectedContext(
+            fragment = "call_function", callSitePattern = getCurrentClassCallSitePattern))
         // A function of the user with the same name in a schema is not the builtin function.
         withUserDefinedFunction("default.interpolate_ffill" -> false) {
           sql("CREATE FUNCTION default.interpolate_ffill(x INT) RETURNS INT RETURN x + 1")
@@ -455,50 +474,50 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
   test("the errors of a call") {
     withReadings {
       Seq("interpolate_ffill", "interpolate_bfill").foreach { f =>
-        val name = Map("funcName" -> s"`$f`")
+        val name = Map("funcName" -> toSQLId(f))
         def call(over: String): String = s"SELECT $f(v) $over FROM readings"
         checkAnalysisError(s"SELECT $f(v) FROM readings", "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE",
-          Map("funcName" -> quoted(s"$f(v)")), s"SELECT $f(v) FROM readings")
+          "42601", Map("funcName" -> quoted(s"$f(v)")), s"SELECT $f(v) FROM readings")
         checkAnalysisError(call("OVER (PARTITION BY p)"), "WINDOW_FUNCTION_FRAME_NOT_ORDERED",
-          Map("wf_name" -> f, "wf_expr" -> s"$f(readings.v)"))
+          "42601", Map("wf_name" -> f, "wf_expr" -> s"$f(readings.v)"))
         // Every written frame, also the default one and the whole partition.
         Seq("ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
             "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING").foreach { frame =>
           checkAnalysisError(call(s"OVER (ORDER BY ts $frame)"),
-            "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", name, s"$f(v) OVER (ORDER BY ts $frame)")
+            "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", "42601", name, s"$f(v) OVER (ORDER BY ts $frame)")
         }
         checkAnalysisError(
           s"SELECT $f(v) OVER w FROM readings WINDOW w AS (ORDER BY ts ROWS CURRENT ROW)",
-          "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", name, s"$f(v) OVER w")
+          "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", "42601", name, s"$f(v) OVER w")
         Seq(s"$f(DISTINCT v)" -> "DISTINCT", s"$f(v) FILTER (WHERE v > 0)" -> "FILTER CLAUSE",
             s"$f(v) IGNORE NULLS" -> "IGNORE NULLS", s"$f(v) RESPECT NULLS" -> "RESPECT NULLS",
             s"$f(v) WITHIN GROUP (ORDER BY v)" -> "WITHIN GROUP (ORDER BY ...)").foreach {
           case (function, syntax) =>
             checkAnalysisError(s"SELECT $function OVER (ORDER BY ts) FROM readings",
-              "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
-              Map("prettyName" -> s"`$f`", "syntax" -> syntax), s"$function OVER (ORDER BY ts)")
+              "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX", "42000",
+              Map("prettyName" -> toSQLId(f), "syntax" -> syntax), s"$function OVER (ORDER BY ts)")
         }
         checkAnalysisError(s"SELECT $f(v, 1) OVER (ORDER BY ts) FROM readings",
-          "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-          Map("functionName" -> s"`$f`", "expectedNum" -> "1", "actualNum" -> "2",
+          "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", "42605",
+          Map("functionName" -> toSQLId(f), "expectedNum" -> "1", "actualNum" -> "2",
             "docroot" -> "https://spark.apache.org/docs/latest"),
           s"$f(v, 1) OVER (ORDER BY ts)")
         // Each error points to the call.
         checkAnalysisError(call("OVER (ORDER BY ts, v)"),
-          "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY", name ++ Map("count" -> "2"),
+          "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY", "42601", name ++ Map("count" -> "2"),
           s"$f(v) OVER (ORDER BY ts, v)")
         Seq("v" -> "INT", "p" -> "STRING", "CAST(v AS DOUBLE)" -> "DOUBLE",
             "CAST(v AS BIGINT)" -> "BIGINT").foreach { case (o, t) =>
           checkAnalysisError(call(s"OVER (ORDER BY $o)"), "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
-            name ++ Map("orderBy" -> quoted(o), "orderByType" -> quoted(t)),
+            "42K09", name ++ Map("orderBy" -> quoted(o), "orderByType" -> toSQLType(t)),
             s"$f(v) OVER (ORDER BY $o)")
         }
         withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
           checkAnalysisError(call("OVER (ORDER BY CAST(ts AS TIMESTAMP_NTZ(9)))"),
-            "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS",
-            name ++ Map("orderBy" -> "\"CAST(ts AS TIMESTAMP_NTZ(9))\"",
-              "orderByType" -> "\"TIMESTAMP_NTZ(9)\""),
+            "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS", "0A000",
+            name ++ Map("orderBy" -> quoted("CAST(ts AS TIMESTAMP_NTZ(9))"),
+              "orderByType" -> toSQLType("TIMESTAMP_NTZ(9)")),
             s"$f(v) OVER (ORDER BY CAST(ts AS TIMESTAMP_NTZ(9)))")
         }
       }
@@ -507,15 +526,10 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
         exception = intercept[AnalysisException](spark.table("readings").select(
           call_function("interpolate_ffill", col("v")).over(Window.orderBy("ts", "v")))),
         condition = "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
-        parameters = Map("funcName" -> "`interpolate_ffill`", "count" -> "2"),
+        sqlState = Some("42601"),
+        parameters = Map("funcName" -> toSQLId("interpolate_ffill"), "count" -> "2"),
         context = ExpectedContext(
           fragment = "over", callSitePattern = getCurrentClassCallSitePattern))
-      // The message lists only the ORDER BY types that the functions accept.
-      val e = intercept[AnalysisException](
-        sql("SELECT interpolate_ffill(v) OVER (ORDER BY v) FROM readings"))
-      assert(e.getMessage.startsWith("[INTERPOLATE_ORDER_BY_TYPE_MISMATCH] The ORDER BY " +
-        "expression of the window function `interpolate_ffill` must be of type TIMESTAMP, " +
-        "TIMESTAMP_NTZ, or DATE. The expression \"v\" has type \"INT\". SQLSTATE: 42K09"))
     }
   }
 
@@ -529,30 +543,40 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
         .selectExpr("k", "timestamp_seconds(s) AS ts", "v")
       def error(call: String): AnalysisException =
         intercept[AnalysisException](input().selectExpr(call))
+      // A call on a streaming input, which is the whole selected expression.
+      def checkCall(call: String, condition: String, sqlState: String,
+          parameters: Map[String, String]): Unit = {
+        checkError(
+          exception = error(call),
+          condition = condition,
+          sqlState = Some(sqlState),
+          parameters = parameters,
+          queryContext = Array(ExpectedContext(call, 0, call.length - 1)))
+      }
       withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "false") {
-        assert(error("interpolate_ffill(v) OVER (ORDER BY ts)").getCondition ==
-          "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION")
+        checkCall("interpolate_ffill(v) OVER (ORDER BY ts)",
+          "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION", "0A000",
+          Map("funcName" -> toSQLId("interpolate_ffill")))
       }
       withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
         Seq("interpolate_ffill", "interpolate_bfill").foreach { f =>
-          val call = s"$f(v) OVER (PARTITION BY k ORDER BY ts)"
-          checkError(
-            exception = error(call),
-            condition = "INTERPOLATE_STREAMING_NOT_SUPPORTED",
-            sqlState = Some("0A000"),
-            parameters = Map("funcName" -> s"`$f`"),
-            queryContext = Array(ExpectedContext(call, 0, call.length - 1)))
+          checkCall(s"$f(v) OVER (PARTITION BY k ORDER BY ts)",
+            "INTERPOLATE_STREAMING_NOT_SUPPORTED", "0A000", Map("funcName" -> toSQLId(f)))
         }
-        assert(error("interpolate_ffill(v) OVER (ORDER BY ts, k)").getCondition ==
-          "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY")
-        assert(error("interpolate_ffill(v) OVER (ORDER BY v)").getCondition ==
-          "INTERPOLATE_ORDER_BY_TYPE_MISMATCH")
+        checkCall("interpolate_ffill(v) OVER (ORDER BY ts, k)",
+          "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY", "42601",
+          Map("funcName" -> toSQLId("interpolate_ffill"), "count" -> "2"))
+        checkCall("interpolate_ffill(v) OVER (ORDER BY v)", "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
+          "42K09", Map("funcName" -> toSQLId("interpolate_ffill"), "orderBy" -> quoted("v"),
+            "orderByType" -> toSQLType("INT")))
         // A stream read in a subquery.
         input().createOrReplaceTempView("stream")
         withTempView("stream") {
-          assert(intercept[AnalysisException](sql(
-            "SELECT * FROM (SELECT interpolate_bfill(v) OVER (ORDER BY ts) FROM stream)"))
-            .getCondition == "INTERPOLATE_STREAMING_NOT_SUPPORTED")
+          checkAnalysisError(
+            "SELECT * FROM (SELECT interpolate_bfill(v) OVER (ORDER BY ts) FROM stream)",
+            "INTERPOLATE_STREAMING_NOT_SUPPORTED", "0A000",
+            Map("funcName" -> toSQLId("interpolate_bfill")),
+            "interpolate_bfill(v) OVER (ORDER BY ts)")
         }
       }
     }
