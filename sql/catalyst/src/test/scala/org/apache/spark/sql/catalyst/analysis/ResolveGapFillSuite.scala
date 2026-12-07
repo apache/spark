@@ -543,28 +543,35 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     // The rules that change these values, in the order of the optimizer's Finish Analysis batch.
     def finishAnalysis(plan: LogicalPlan): LogicalPlan =
       EvalGapFillCurrentTimeValues(SpecialDatetimeValues(ComputeCurrentTime(analyze(plan))))
+    def valuesOf(generator: GapFillRows): Seq[Expression] =
+      Seq(generator.binWidth, generator.alignTo) ++ generator.rangeStart ++
+        generator.rangeEnd ++ generator.maxGap
     def check(plan: LogicalPlan): Unit = {
+      // Analysis leaves every value for the optimizer, so the check below sees each copy.
+      assert(valuesOf(generatorOf(plan)).forall(!_.isInstanceOf[Literal]))
       val optimized = finishAnalysis(plan)
       val generator =
         optimized.collectFirst { case Generate(g: GapFillRows, _, _, _, _, _) => g }.get
       val Seq(neighbors) = optimized.collect { case w: Window =>
         w.windowExpressions.flatMap(_.collect { case n: GapFillNeighbors => n })
       }.flatten
-      val values = Seq(generator.binWidth, generator.alignTo) ++ generator.rangeStart ++
-        generator.rangeEnd ++ generator.maxGap
+      val values = valuesOf(generator)
       assert(values.forall(_.isInstanceOf[Literal]))
       assert(Seq(neighbors.binWidth, neighbors.alignTo) ++ neighbors.rangeStart ++
         neighbors.rangeEnd ++ neighbors.maxGap == values)
     }
+    // The value with a current time function in it, so that the optimizer evaluates it.
+    def later(value: Expression): Expression = If(IsNull(CurrentDate()), value, value)
     withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
       // ComputeCurrentTime leaves the date addition for later rules to fold.
-      check(gapFill(timeColumn = "day", binWidth = Literal(Duration.ofDays(1))).copy(
-        originExpr = Some(DateAdd(CurrentDate(), Literal(1)))))
+      check(gapFill(timeColumn = "day", binWidth = later(Literal(Duration.ofDays(1)))).copy(
+        originExpr = Some(DateAdd(CurrentDate(), Literal(1))),
+        maxGapExpr = Some(later(Literal(Duration.ofDays(2))))))
       // SpecialDatetimeValues reads the clock for each cast of 'now'.
       val now = Cast(Literal("now"), TimestampNTZType)
-      check(gapFill().copy(
+      check(gapFill(binWidth = later(minutes(15))).copy(
         originExpr = Some(now), rangeStartExpr = Some(now), rangeEndExpr = Some(now),
-        maxGapExpr = Some(minutes(60))))
+        maxGapExpr = Some(later(minutes(60)))))
     }
   }
 
