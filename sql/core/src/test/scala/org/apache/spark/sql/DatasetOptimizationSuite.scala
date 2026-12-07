@@ -153,6 +153,9 @@ class DatasetOptimizationSuite extends SharedSparkSession {
       val query = ds.selectExpr("items[0]._2", "ITEMS._2", "iD")
       checkAnswer(query, Row("wanted", Seq("wanted"), 1))
       assert(query.queryExecution.optimizedPlan.output.last.name == "iD")
+
+      val mixed = ds.selectExpr("items[0]._2", "ITEMS._1", "iD")
+      checkAnswer(mixed, Row("wanted", Seq("unused"), 1))
     }
   }
 

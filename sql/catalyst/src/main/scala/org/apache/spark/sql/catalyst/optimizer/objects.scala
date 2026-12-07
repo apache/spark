@@ -225,8 +225,8 @@ object ObjectSerializerPruning extends Rule[LogicalPlan] {
       if (!conf.serializerNestedSchemaPruningEnabled) {
         p.copy(child = SerializeFromObject(prunedSerializer, s.child))
       } else {
-        // Normalize the root name so references such as items and ITEMS do not become
-        // distinct fields in pruneSchema during case-insensitive analysis.
+        // Use the serializer's spelling so pruneSchema merges items and ITEMS into one root.
+        // ProjectionOverSchema also needs the exact name (Items) to remap field ordinals.
         val nameById = s.output.map(a => a.exprId -> a.name).toMap
         val normalizedProjects = p.projectList.map(_.transform {
           case a: AttributeReference if nameById.contains(a.exprId) =>
