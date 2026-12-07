@@ -474,7 +474,9 @@ class StreamingQueryListenerBus:
         the server side listener.
         As a result, the listener handling thread created before
         will return after processing remaining listener events. This function blocks until
-        all events are processed.
+        all events are processed. If an event is being posted while the listener is the last
+        one, it first waits for that event, so a callback that replaces a listener does not
+        get the server side listener removed.
 
         When called from a listener callback, only remove the listener from the bus and return
         at once. If it was the last listener, the server side listener is removed on another
@@ -491,12 +493,19 @@ class StreamingQueryListenerBus:
 
         with self._thread_lock:
             with self._bus_lock:
-                is_present = listener in self._listener_bus
-                if is_present and len(self._listener_bus) > 1:
-                    # Decide and remove at once: a listener callback may remove listeners
-                    # concurrently, and the bus must not be left empty with a handler thread.
-                    self._listener_bus.remove(listener)
-                    return
+                while True:
+                    is_present = listener in self._listener_bus
+                    if is_present and len(self._listener_bus) > 1:
+                        # Decide and remove at once: a listener callback may remove listeners
+                        # concurrently, and the bus must not be left empty with a handler
+                        # thread.
+                        self._listener_bus.remove(listener)
+                        return
+                    if not is_present or self._dispatch_count == 0:
+                        break
+                    # The listener is the last one, but a callback of the event being posted
+                    # may be replacing a listener. Decide once no event is being posted.
+                    self._dispatch_done.wait()
 
             if is_present:
                 try:

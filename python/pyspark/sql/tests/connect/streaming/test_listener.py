@@ -250,6 +250,24 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
         self.assertEqual(self.bus._listener_bus, [])
         self.assertEqual(self.client.execute_command.call_count, removals)
 
+    def assert_waiting_for_the_event(self):
+        # Wait until a thread waits in _dispatch_done.wait() for the event being posted.
+        # _waiters is private to threading.Condition, like the bus state these tests read.
+        @eventually(timeout=self.TIMEOUT, catch_assertions=True)
+        def check():
+            self.assertEqual(len(self.bus._dispatch_done._waiters), 1)
+
+        check()
+
+    def post_event_before_the_server_removal(self):
+        # Like the server, send an event that was in flight when the removal arrived, so that
+        # its callbacks run while remove() joins the handler thread.
+        def post_and_remove(cmd):
+            self.post_event()
+            self.remove_server_listener(cmd)
+
+        self.client.execute_command.side_effect = post_and_remove
+
     def run_with_timeout(self, func):
         thread = threading.Thread(target=func, daemon=True)
         thread.start()
@@ -264,7 +282,7 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
         listener = _CallbackListener(on_event=self.bus.remove)
         self.bus.append(listener)
         handler_thread = self.bus._execution_thread
-        self.assertFalse(handler_thread.requested_daemon)
+        self.assertIs(handler_thread.requested_daemon, False)
 
         self.post_event()
 
@@ -382,6 +400,8 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
                 self.assertEqual(self.bus._listener_bus, [])
 
             check()
+        # Let the sync of the first event see the empty bus before the callback goes on.
+        self.assert_waiting_for_the_event()
         can_add.set()
         self.assert_called(second)
         self.post_event()
@@ -529,9 +549,11 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
 
                 check()
                 if callback_first:
-                    # The removal of the last listener blocks until the handler ends.
+                    # The removal of the last listener waits for the event being posted, then
+                    # blocks until the handler ends.
                     thread = self.start_in_thread(lambda: self.bus.remove(other))
-                    self.assertTrue(self.server_listener_removed.wait(self.TIMEOUT))
+                    self.assert_waiting_for_the_event()
+                    self.assertFalse(self.server_listener_removed.is_set())
                     can_finish.set()
                     self.assert_thread_ends(thread)
                 else:
@@ -541,17 +563,51 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
                 self.assert_called(removing)
                 self.assert_no_listener_left(handler_thread)
 
+    def test_remove_a_listener_from_another_thread_while_a_callback_replaces_another(self):
+        # Another thread removes one listener while the callback of the other one has removed
+        # it but not yet added its replacement. remove() must wait for that event instead of
+        # removing the server side listener.
+        can_add = threading.Event()
+        replacement = _CallbackListener()
+
+        def replace(listener):
+            self.bus.remove(listener)
+            self.assertTrue(can_add.wait(self.TIMEOUT))
+            self.bus.append(replacement)
+
+        replacing = _CallbackListener(on_event=replace)
+        other = _CallbackListener()
+        self.bus.append(replacing)
+        self.bus.append(other)
+        handler_thread = self.bus._execution_thread
+        self.post_event()
+
+        @eventually(timeout=self.TIMEOUT, catch_assertions=True)
+        def check():
+            self.assertEqual(self.bus._listener_bus, [other])
+
+        check()
+        thread = self.start_in_thread(lambda: self.bus.remove(other))
+        self.assert_waiting_for_the_event()
+        can_add.set()
+        self.assert_thread_ends(thread)
+
+        self.assertEqual(self.bus._listener_bus, [replacement])
+        self.assertIs(self.bus._execution_thread, handler_thread)
+        self.client.execute_command.assert_not_called()
+        self.post_event()
+        self.assert_called(replacement)
+
+        self.run_with_timeout(self.bus.close)
+        self.assert_no_listener_left(handler_thread)
+
     def test_remove_a_listener_from_its_callback_while_it_is_being_removed(self):
         # remove() of the last listener holds _thread_lock while it joins the handler thread,
         # which is running a callback that removes the same listener.
-        def remove_after_server_removal(listener):
-            self.assertTrue(self.server_listener_removed.wait(self.TIMEOUT))
-            self.bus.remove(listener)
-
-        listener = _CallbackListener(on_event=remove_after_server_removal)
+        listener = _CallbackListener(on_event=self.bus.remove)
         self.bus.append(listener)
         handler_thread = self.bus._execution_thread
-        self.post_event()
+        self.post_event_before_the_server_removal()
 
         self.run_with_timeout(lambda: self.bus.remove(listener))
 
@@ -560,15 +616,10 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
 
     def test_add_a_listener_from_a_callback_while_the_last_listener_is_being_removed(self):
         added = _CallbackListener()
-
-        def add_after_server_removal(listener):
-            self.assertTrue(self.server_listener_removed.wait(self.TIMEOUT))
-            self.bus.append(added)
-
-        listener = _CallbackListener(on_event=add_after_server_removal)
+        listener = _CallbackListener(on_event=lambda _: self.bus.append(added))
         self.bus.append(listener)
         old_handler_thread = self.bus._execution_thread
-        self.post_event()
+        self.post_event_before_the_server_removal()
 
         self.run_with_timeout(lambda: self.bus.remove(listener))
         self.assert_called(listener)
@@ -581,11 +632,12 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
         new_handler_thread = self.bus._execution_thread
         self.assertIsNotNone(new_handler_thread)
         self.assertIsNot(new_handler_thread, old_handler_thread)
-        self.assertFalse(new_handler_thread.requested_daemon)
+        self.assertIs(new_handler_thread.requested_daemon, False)
         self.post_event()
         self.assert_called(added)
 
         self.client.execute_command.reset_mock()
+        self.client.execute_command.side_effect = self.remove_server_listener
         self.run_with_timeout(self.bus.close)
         self.assert_no_listener_left(new_handler_thread)
 
@@ -593,16 +645,11 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
         # A callback adds a listener while the last listener is being removed, and the new
         # server side listener cannot be registered.
         added = _CallbackListener()
-
-        def add_after_server_removal(listener):
-            self.assertTrue(self.server_listener_removed.wait(self.TIMEOUT))
-            self.bus.append(added)
-
-        listener = _CallbackListener(on_event=add_after_server_removal)
+        listener = _CallbackListener(on_event=lambda _: self.bus.append(added))
         self.bus.append(listener)
         handler_thread = self.bus._execution_thread
         self.client.execute_command_as_iterator.side_effect = RuntimeError("no registration")
-        self.post_event()
+        self.post_event_before_the_server_removal()
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
