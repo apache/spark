@@ -32,8 +32,9 @@ import org.apache.spark.{SparkConf, SparkException, SparkIllegalArgumentExceptio
 import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
-import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalLimit, Offset, Sort}
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
 import org.apache.spark.sql.connector.catalog.functions.{ScalarFunction, UnboundFunction}
@@ -482,6 +483,7 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       .limit(1)
     checkPushedLimits(df, Some(1), Some(1))
     checkSortRemoved(df)
+    checkPushedInfo(df, "PushedTopN: ORDER BY [SALARY ASC NULLS FIRST] LIMIT 1")
     checkLimitRemoved(df, removed = false)
     assert(df.collect().length == 1)
   }
@@ -521,17 +523,17 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         |""".stripMargin)
     checkPushedLimits(df, None, None)
     checkAnswer(df, Seq(Row("alex"), Row("alex")))
+
+    val sibling = spark.table("h2.test.employee").select($"name")
+    checkPushedLimits(df.union(sibling).limit(3), None, None, Some(3))
   }
 
   test("SPARK-58093: push down LIMIT through UNION ALL with a smaller per-branch LIMIT") {
-    // the first branch carries its own tighter LIMIT, which caps the value pushed to its scan
-    val df = sql(
-      """
-        |SELECT name FROM (SELECT name FROM h2.test.employee LIMIT 1)
-        |UNION ALL
-        |SELECT name FROM h2.test.employee
-        |LIMIT 3
-        |""".stripMargin)
+    // A SQL LIMIT also creates a GlobalLimit, which can push its own cap independently.
+    val employees = spark.table("h2.test.employee").select($"name")
+    val branchPlan = LocalLimit(Literal(1), employees.queryExecution.analyzed)
+    val firstBranch = Dataset.ofRows(spark, branchPlan)
+    val df = firstBranch.union(employees).limit(3)
     checkPushedLimits(df, Some(1), Some(3))
     assert(df.collect().length == 3)
   }
@@ -549,6 +551,9 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         |""".stripMargin)
     checkPushedLimits(df, None, None)
     checkAnswer(df, Seq(Row("jen"), Row("amy"), Row("cathy")))
+
+    val sibling = spark.table("h2.test.employee").select($"name")
+    checkPushedLimits(df.union(sibling).limit(4), None, None, Some(4))
   }
 
   test("SPARK-58093: push down LIMIT through UNION ALL with mixed pushdown support") {
