@@ -5515,6 +5515,11 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(
       sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
       Row(null, true))
+    // Coercion may fold a comparison of its fields, here INT < DECIMAL(21, 0) into true.
+    checkAnswer(
+      sql("SELECT (rand(), 1) < (1D, 100000000000000000000), " +
+        "(rand() * 0, 1) >= (0D, 100000000000000000000)"),
+      Row(true, false))
 
     // Aggregates, window functions and scalar subqueries as leading fields.
     checkAnswer(
@@ -5524,6 +5529,24 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(
       sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
       Seq(Row(0), Row(1), Row(2)))
+  }
+
+  test("SPARK-62678: row value comparisons of mixed types resolve in both analyzers") {
+    Seq("false", "true").foreach { singlePass =>
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        // The single-pass analyzer cannot analyze the plan that `checkToRDD` deserializes.
+        QueryTest.checkAnswer(
+          sql("SELECT (1, 2) < (1L, 3L), (1, 2) >= (1L, 3L), " +
+            "(1, CAST(NULL AS INT)) <= (1L, 3L), (1, 2.5D) > (1L, 2), " +
+            "(CAST(1 AS SMALLINT), 2) = (1L, 2L)"),
+          Row(true, false, null, true, true) :: Nil,
+          checkToRDD = false)
+        QueryTest.checkAnswer(
+          sql("SELECT (rand() * 0, 1) < (0L, 2L), (rand() * 0, 1) > (0L, CAST(NULL AS BIGINT))"),
+          Row(true, null) :: Nil,
+          checkToRDD = false)
+      }
+    }
   }
 
   test("SPARK-62678: STRUCT values and the Column API keep struct comparisons") {

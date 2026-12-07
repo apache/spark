@@ -128,7 +128,7 @@ SELECT id, (w, b) = (1, 2), (w, b) <> (1, 2), (w, b) < (1, 3), (w, b) >= (1, 3)
 FROM row_values ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, ((w#x = 1) AND (b#x = 2)) AS ((w = 1) AND (b = 2))#x, NOT ((w#x = 1) AND (b#x = 2)) AS (NOT ((w = 1) AND (b = 2)))#x, ((w#x, b#x) < (1, 3)) AS ((spark_catalog.default.row_values.w, spark_catalog.default.row_values.b) < (1, 3))#x, ((w#x, b#x) >= (1, 3)) AS ((spark_catalog.default.row_values.w, spark_catalog.default.row_values.b) >= (1, 3))#x]
++- Project [id#x, ((w#x = 1) AND (b#x = 2)) AS ((w = 1) AND (b = 2))#x, NOT ((w#x = 1) AND (b#x = 2)) AS (NOT ((w = 1) AND (b = 2)))#x, ((w#x, b#x) < (1, 3)) AS ((w, b) < (1, 3))#x, ((w#x, b#x) >= (1, 3)) AS ((w, b) >= (1, 3))#x]
    +- SubqueryAlias spark_catalog.default.row_values
       +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
@@ -152,6 +152,12 @@ Project [round(1.234, if (((1, 2) < (1, 3))) 2 else 1) AS round(1.234, (IF(((1, 
 
 -- !query
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT)), (rand(0) * 0, 1) < (1, CAST(NULL AS INT))
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT (rand(0), 1) < (1D, 100000000000000000000), (rand(0), 1) < (1L, 3L)
 -- !query analysis
 [Analyzer test output redacted due to nondeterminism]
 

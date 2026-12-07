@@ -31,6 +31,7 @@ SELECT round(1.234D, IF((1, 2) < (1, 3), 2, 1)), round(1.234D, IF((1, NULL) >= (
 
 -- A nondeterministic leading field is compared field by field too.
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT)), (rand(0) * 0, 1) < (1, CAST(NULL AS INT));
+SELECT (rand(0), 1) < (1D, 100000000000000000000), (rand(0), 1) < (1L, 3L);
 
 -- A join on row values does not match NULL keys.
 SELECT l.id, r.id FROM row_values l JOIN row_values r ON (l.w, l.b) = (r.w, r.b) ORDER BY l.id;
