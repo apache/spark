@@ -121,9 +121,9 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     updateCount = 0
 
     JdbcErrorUtils.mapToSQLException {
-      var df = conn.spark.sql(sql)
-      // Commands return their result as a local relation. Check before the limit wraps it.
-      val isCommandResult = df.plan.getRoot.hasLocalRelation
+      var (df, isCommandFlag) = conn.spark.sqlWithCommandFlag(sql)
+      // Older servers do not say; commands return a local relation. Check before the limit.
+      val isCommandResult = isCommandFlag.getOrElse(df.plan.getRoot.hasLocalRelation)
       if (maxRows > 0) {
         df = df.limit(maxRows)
       }

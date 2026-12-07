@@ -157,6 +157,24 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
     }
   }
 
+  test("SQL scripts returning count-like columns are result sets") {
+    withStatement { stmt =>
+      Seq(
+        "BEGIN SELECT 3L AS num_affected_rows; END",
+        "BEGIN SELECT 3L AS num_affected_rows, 1L AS num_inserted_rows; END").foreach { script =>
+        assert(stmt.execute(script), script)
+        assert(stmt.getUpdateCount === -1, script)
+        Using.resource(stmt.getResultSet) { rs =>
+          assert(rs.next(), script)
+          assert(rs.getString(1) === "3", script)
+        }
+        Using.resource(stmt.executeQuery(script)) { rs =>
+          assert(rs.next(), script)
+        }
+      }
+    }
+  }
+
   test("commands that return rows are not update counts") {
     withStatement { stmt =>
       assert(!stmt.execute("CREATE TEMP VIEW v_jdbc_cmds AS SELECT 1 AS id"))
