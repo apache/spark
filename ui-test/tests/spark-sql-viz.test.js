@@ -96,6 +96,22 @@ test('an average metric of 1,000 or more renders its min, med, max and task', fu
     .toEqual(['30,000', '30,000.5', '1,250,000', '3.0', '12']);
 });
 
+test('a V2 custom metric in the size format renders its total, min, med and max', function () {
+  // A Python data source reports its size metrics in the size format under a V2 custom type.
+  document.body.innerHTML = buildMetricsTable([{
+    name: 'data sent to Python workers',
+    value: 'total (min, med, max (stageId: taskId))\n' +
+      '1.2 KiB (300.0 B, 400.0 B, 500.0 B (driver))',
+    type: 'v2Custom_org.apache.spark.sql.execution.datasources.v2.python.PythonCustomMetric'
+  }], false, false);
+
+  const statTable = document.body.querySelector('td table');
+  expect([...statTable.querySelectorAll('th')].map(c => c.textContent))
+    .toEqual(['Total', 'Min', 'Med', 'Max']);
+  expect([...statTable.querySelectorAll('td')].map(c => c.textContent))
+    .toEqual(['1.2 KiB', '300.0 B', '400.0 B', '500.0 B (driver)']);
+});
+
 // postprocessForAdditionalMetrics() runs on every render, including each detailed-mode re-render.
 test('postprocessForAdditionalMetrics does not stack click handlers across renders', function () {
   document.body.innerHTML = '<input type="checkbox" id="stageId-and-taskId-checkbox">';
