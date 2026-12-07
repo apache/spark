@@ -78,6 +78,34 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
     }
   }
 
+  test("SPARK-62512: V2 CREATE VIEW applies CHAR_AS_VARCHAR to a CHAR column with a comment " +
+      "with first-class CHAR/VARCHAR types") {
+    val name = "v2_create_char_comment_first_class"
+    val view = s"$catalog.$namespace.$name"
+    val src = "spark_catalog.default.src_char_comment_first_class"
+    Seq(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key,
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).foreach { firstClassKey =>
+      val firstClassConfs = Map(
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") + (firstClassKey -> "true")
+      withSQLConf((Seq(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_AS_VARCHAR.key -> "false") ++ firstClassConfs): _*) {
+        withTable(src) {
+          sql(s"CREATE TABLE $src (c CHAR(5)) USING parquet")
+          withSQLConf(SQLConf.CHAR_AS_VARCHAR.key -> "true") {
+            sql(s"CREATE OR REPLACE VIEW $view (k COMMENT 'char column', n) " +
+              s"AS SELECT c, c AS c2 FROM $src")
+          }
+          val cols = viewCatalog.getStoredView(Array(namespace), name).columns()
+          assert(cols.map(_.dataType()).toSeq === Seq(VarcharType(5), VarcharType(5)),
+            firstClassKey)
+          assert(cols(0).comment() === "char column")
+        }
+      }
+    }
+  }
+
   test("V2: CREATE VIEW on a non-ViewCatalog catalog fails with MISSING_CATALOG_ABILITY.VIEWS") {
     withSQLConf(
       "spark.sql.catalog.no_view_cat" -> classOf[BasicInMemoryTableCatalog].getName) {

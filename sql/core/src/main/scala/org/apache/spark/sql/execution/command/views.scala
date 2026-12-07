@@ -979,8 +979,9 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
           if (retainMetadata) {
             builder.withMetadata(attr.metadata)
           } else {
-            // A CHAR/VARCHAR column is a string attribute whose declared type is kept only in
-            // this metadata entry, so the comment must not replace it.
+            // Unless CHAR/VARCHAR are first-class types, the declared type of a CHAR/VARCHAR
+            // column is kept only in this entry. In every mode, getRawSchema reads the entry
+            // to apply CHAR_AS_VARCHAR, so the comment must not replace it.
             CharVarcharUtils.getRawTypeString(attr.metadata).foreach { rawType =>
               builder.putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
             }
