@@ -1654,29 +1654,30 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       // keeps its replicated child without inserting a `SinglePartition` shuffle on the re-run.
       val oneKeyOrig = Seq(InternalRow(1))
       val threeSplitsOrig = Seq(InternalRow(1), InternalRow(1), InternalRow(1))
-      val oneKeyLeft = DynamicKeyGroupedDummyPlan(
+      val threeSplitsLeft = DynamicKeyGroupedDummyPlan(
         Seq(a1),
-        KeyGroupedPartitioning(Seq(a1), 1, oneKeyOrig, oneKeyOrig))
-      assert(oneKeyLeft.outputPartitioning.satisfies(AllTuples))
-      val threeSplitsRight = DynamicKeyGroupedDummyPlan(
+        KeyGroupedPartitioning(Seq(a1), 1, oneKeyOrig, threeSplitsOrig))
+      val oneKeyRight = DynamicKeyGroupedDummyPlan(
         Seq(b1),
-        KeyGroupedPartitioning(Seq(b1), 1, oneKeyOrig, threeSplitsOrig))
-      val oneKeyPass1 = EnsureRequirements.apply(
-        SortMergeJoinExec(Seq(a1), Seq(b1), Inner, None, oneKeyLeft, threeSplitsRight))
-      val allTuplesParent = DummySparkPlan(
-        children = Seq(oneKeyPass1.children.head),
+        KeyGroupedPartitioning(Seq(b1), 1, oneKeyOrig, oneKeyOrig))
+      assert(oneKeyRight.outputPartitioning.satisfies(AllTuples))
+      val replicated = EnsureRequirements.apply(
+        SortMergeJoinExec(Seq(a1), Seq(b1), Inner, None, threeSplitsLeft, oneKeyRight)).children(1)
+      assert(replicated.outputPartitioning.numPartitions == 3)
+      val replicatedAllTuplesParent = DummySparkPlan(
+        children = Seq(replicated),
         requiredChildDistribution = Seq(AllTuples),
         requiredChildOrdering = Seq(Nil))
-      assert(EnsureRequirements.apply(allTuplesParent)
+      assert(EnsureRequirements.apply(replicatedAllTuplesParent)
         .collect { case s: ShuffleExchangeExec => s }.isEmpty)
 
       // A `BroadcastDistribution` requirement (which `KeyGroupedPartitioning` cannot satisfy on
       // the first pass) still inserts a `BroadcastExchangeExec`.
       val mode = BroadcastHashJoinExec(
-        Seq(b1), Seq(a1), Inner, BuildRight, None, threeSplitsRight, oneKeyPass1.children.head)
+        Seq(a1), Seq(b1), Inner, BuildRight, None, threeSplitsLeft, replicated)
         .requiredChildDistribution(1).asInstanceOf[BroadcastDistribution].mode
       val bcastParent = DummySparkPlan(
-        children = Seq(oneKeyPass1.children.head),
+        children = Seq(replicated),
         requiredChildDistribution = Seq(BroadcastDistribution(mode)),
         requiredChildOrdering = Seq(Nil))
       EnsureRequirements.apply(bcastParent).children.head match {
