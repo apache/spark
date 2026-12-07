@@ -19,7 +19,6 @@ package org.apache.spark.sql.jdbc.v2.join
 
 import java.sql.Connection
 
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.{DockerJDBCIntegrationSuite, JdbcDialect, PostgresDatabaseOnDocker, PostgresDialect}
 import org.apache.spark.sql.jdbc.v2.JDBCV2JoinPushdownIntegrationSuiteBase
 import org.apache.spark.tags.DockerTest
@@ -46,7 +45,9 @@ class PostgresJoinPushdownIntegrationSuite
     super.dataPreparation()
   }
 
-  test("Join on columns with conflicting collations is not pushed down") {
+  override protected def supportsConflictingCollationJoin: Boolean = true
+
+  override protected def prepareConflictingCollationJoin(): (String, String) = {
     val schema = quoteSchemaName(namespace)
     withConnection { conn =>
       Seq(
@@ -54,7 +55,7 @@ class PostgresJoinPushdownIntegrationSuite
         s"""CREATE TABLE $schema."collation_c" (id INT, name VARCHAR(20) COLLATE "C")""",
         s"""INSERT INTO $schema."collation_posix" VALUES (1, 'a'), (2, 'B'), (3, 'c')""",
         s"""INSERT INTO $schema."collation_c" VALUES (2, 'B'), (3, 'c'), (4, 'd')""",
-        // Postgres reports the conflict while planning only when the tables have statistics.
+        // ANALYZE lets Postgres detect this collation conflict while planning.
         s"""ANALYZE $schema."collation_posix"""",
         s"""ANALYZE $schema."collation_c""""
       ).foreach(conn.prepareStatement(_).executeUpdate())
@@ -64,15 +65,9 @@ class PostgresJoinPushdownIntegrationSuite
          |SELECT a.id, b.id FROM $catalogAndNamespace.collation_posix a
          |JOIN $catalogAndNamespace.collation_c b ON a.name = b.name
          |""".stripMargin
-    val expected = withSQLConf(SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "false") {
-      sql(sqlQuery).collect().toSeq
-    }
-    withSQLConf(
-        SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
-        SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION.key -> "true") {
-      val df = sql(sqlQuery)
-      checkJoinNotPushed(df)
-      checkAnswer(df, expected)
-    }
+    val remoteQuery =
+      s"""SELECT a.id, b.id FROM $schema."collation_posix" a """ +
+        s"""JOIN $schema."collation_c" b ON a.name = b.name"""
+    (sqlQuery, remoteQuery)
   }
 }

@@ -2909,8 +2909,8 @@ object SQLConf {
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .version("4.5.0")
-      .doc("When true, Spark runs each pushed-down JDBC join as a zero-row query first and " +
-        "runs the join in Spark if the remote database rejects it.")
+      .doc("When true, Spark validates pushed-down JDBC joins if the dialect provides a " +
+        "zero-row query. If the remote database rejects it, Spark runs the join instead.")
       .booleanConf
       .createWithDefault(true)
 

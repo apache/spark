@@ -20,7 +20,6 @@ package org.apache.spark.sql.jdbc.v2.join
 import java.sql.Connection
 import java.util.Locale
 
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.{DockerJDBCIntegrationSuite, JdbcDialect, MsSQLServerDatabaseOnDocker, MsSqlServerDialect}
 import org.apache.spark.sql.jdbc.v2.JDBCV2JoinPushdownIntegrationSuiteBase
 import org.apache.spark.tags.DockerTest
@@ -50,7 +49,9 @@ class MsSqlServerJoinPushdownIntegrationSuite
     super.dataPreparation()
   }
 
-  test("Join on columns with conflicting collations is not pushed down") {
+  override protected def supportsConflictingCollationJoin: Boolean = true
+
+  override protected def prepareConflictingCollationJoin(): (String, String) = {
     val schema = quoteSchemaName(namespace)
     withConnection { conn =>
       Seq(
@@ -67,15 +68,9 @@ class MsSqlServerJoinPushdownIntegrationSuite
          |SELECT a.ID, b.ID FROM $catalogAndNamespace.COLLATION_CI a
          |JOIN $catalogAndNamespace.COLLATION_CS b ON a.NAME = b.NAME
          |""".stripMargin
-    val expected = withSQLConf(SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "false") {
-      sql(sqlQuery).collect().toSeq
-    }
-    withSQLConf(
-        SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
-        SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION.key -> "true") {
-      val df = sql(sqlQuery)
-      checkJoinNotPushed(df)
-      checkAnswer(df, expected)
-    }
+    val remoteQuery =
+      s"SELECT a.ID, b.ID FROM $schema.COLLATION_CI a " +
+        s"JOIN $schema.COLLATION_CS b ON a.NAME = b.NAME"
+    (sqlQuery, remoteQuery)
   }
 }

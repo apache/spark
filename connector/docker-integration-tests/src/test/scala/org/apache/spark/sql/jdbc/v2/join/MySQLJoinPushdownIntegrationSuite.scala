@@ -20,7 +20,6 @@ package org.apache.spark.sql.jdbc.v2.join
 import java.sql.Connection
 import java.util.Locale
 
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.{DockerJDBCIntegrationSuite, JdbcDialect, MySQLDatabaseOnDocker, MySQLDialect}
 import org.apache.spark.sql.jdbc.v2.JDBCV2JoinPushdownIntegrationSuiteBase
 import org.apache.spark.tags.DockerTest
@@ -51,7 +50,9 @@ class MySQLJoinPushdownIntegrationSuite
     super.dataPreparation()
   }
 
-  test("Join across databases with conflicting default collations is not pushed down") {
+  override protected def supportsConflictingCollationJoin: Boolean = true
+
+  override protected def prepareConflictingCollationJoin(): (String, String) = {
     withConnection { conn =>
       Seq(
         "CREATE DATABASE COLLATION_UCI DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
@@ -67,15 +68,9 @@ class MySQLJoinPushdownIntegrationSuite
          |SELECT a.ID, b.ID FROM $catalogName.COLLATION_UCI.T a
          |JOIN $catalogName.COLLATION_GCI.T b ON a.NAME = b.NAME
          |""".stripMargin
-    val expected = withSQLConf(SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "false") {
-      sql(sqlQuery).collect().toSeq
-    }
-    withSQLConf(
-        SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
-        SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION.key -> "true") {
-      val df = sql(sqlQuery)
-      checkJoinNotPushed(df)
-      checkAnswer(df, expected)
-    }
+    val remoteQuery =
+      "SELECT a.ID, b.ID FROM COLLATION_UCI.T a " +
+        "JOIN COLLATION_GCI.T b ON a.NAME = b.NAME"
+    (sqlQuery, remoteQuery)
   }
 }

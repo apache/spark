@@ -22,7 +22,6 @@ import java.util.Locale
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.ExplainSuiteHelper
 import org.apache.spark.sql.connector.DataSourcePushdownTestUtils
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.{H2Dialect, JdbcDialect, JdbcDialects}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.DataSourceV2Test
@@ -60,40 +59,7 @@ class JDBCV2JoinPushdownSuite
     super.afterAll()
   }
 
-  test("Join is not pushed down when the remote database rejects the join validation query") {
-    // Stands in for a remote database that rejects the pushed join SQL while planning it.
-    val rejectingDialect = new H2Dialect() {
-      override def getJoinValidationQuery(query: String): String =
-        s"SELECT * FROM $query WHERE NO_SUCH_COLUMN = 1"
-    }
-    val sqlQuery =
-      s"""
-         |SELECT a.id, b.next_id FROM $catalogAndNamespace.$casedJoinTableName1 a
-         |JOIN $catalogAndNamespace.$casedJoinTableName2 b ON a.id = b.id
-         |""".stripMargin
-    val expected = withSQLConf(SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "false") {
-      sql(sqlQuery).collect().toSeq
-    }
-    JdbcDialects.unregisterDialect(H2Dialect())
-    try {
-      JdbcDialects.registerDialect(rejectingDialect)
-      withSQLConf(
-          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
-          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION.key -> "true") {
-        val df = sql(sqlQuery)
-        checkJoinNotPushed(df)
-        checkAnswer(df, expected)
-      }
-      withSQLConf(
-          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
-          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION.key -> "false") {
-        val df = sql(sqlQuery)
-        checkJoinPushed(df)
-        checkAnswer(df, expected)
-      }
-    } finally {
-      JdbcDialects.unregisterDialect(rejectingDialect)
-      JdbcDialects.registerDialect(H2Dialect())
-    }
+  test("H2 defines no join validation query") {
+    assert(jdbcDialect.getJoinValidationQuery("test").isEmpty)
   }
 }

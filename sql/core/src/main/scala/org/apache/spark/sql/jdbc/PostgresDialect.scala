@@ -396,7 +396,9 @@ private case class PostgresDialect()
 
   override def supportsJoin: Boolean = true
 
-  override def getJoinValidationQuery(query: String): String = s"SELECT * FROM $query LIMIT 0"
+  // Postgres may miss collation conflicts during planning if tables lack statistics.
+  override def getJoinValidationQuery(query: String): Option[String] =
+    Some(s"SELECT * FROM $query LIMIT 0")
 
   override def compileTableSample(sample: TableSampleInfo): Option[String] = {
     if (sample.withReplacement) return None

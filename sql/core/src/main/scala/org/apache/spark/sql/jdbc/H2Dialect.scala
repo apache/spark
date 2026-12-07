@@ -325,6 +325,4 @@ private[sql] case class H2Dialect() extends JdbcDialect with NoLegacyJDBCError {
   override def supportsOffset: Boolean = true
 
   override def supportsJoin: Boolean = true
-
-  override def getJoinValidationQuery(query: String): String = s"SELECT * FROM $query LIMIT 0"
 }

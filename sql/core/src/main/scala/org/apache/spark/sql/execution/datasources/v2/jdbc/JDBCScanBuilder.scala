@@ -283,15 +283,18 @@ case class JDBCScanBuilder(
     val newJdbcOptions = new JDBCOptions(newJdbcOptionsMap)
 
     if (session.sessionState.conf.dataSourceV2JoinPushdownValidation) {
-      val validationQuery =
-        newJdbcOptions.prepareQuery + dialect.getJoinValidationQuery(newJdbcOptions.tableOrQuery)
-      try {
-        JDBCRDD.getQueryOutputSchema(validationQuery, newJdbcOptions, dialect)
-      } catch {
-        case NonFatal(e) =>
-          logWarning(log"Remote database rejected the pushed-down join; running it in Spark. " +
-            log"Join query: ${MDC(SQL_TEXT, validationQuery)}", e)
-          return false
+      dialect.getJoinValidationQuery(newJdbcOptions.tableOrQuery) match {
+        case Some(query) =>
+          val validationQuery = newJdbcOptions.prepareQuery + query
+          try {
+            JDBCRDD.getQueryOutputSchema(validationQuery, newJdbcOptions, dialect)
+          } catch {
+            case NonFatal(e) =>
+              logWarning(log"Remote database rejected the pushed-down join; running it in Spark. " +
+                log"Join query: ${MDC(SQL_TEXT, validationQuery)}", e)
+              return false
+          }
+        case None =>
       }
     }
 
