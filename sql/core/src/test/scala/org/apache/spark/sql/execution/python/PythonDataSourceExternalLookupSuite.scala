@@ -22,12 +22,12 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.{AnalysisException, DataFrame, Encoders, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
 import org.apache.spark.sql.catalyst.plans.logical.PreparedExternalLookupJoin
-import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.{SupportsRead, Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
 import org.apache.spark.sql.connector.expressions.FieldReference
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.LookupParameter
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DeferredExternalLookupSupport, ExternalLookupRelation}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, ExternalLookupRelation}
 import org.apache.spark.sql.execution.datasources.v2.python.{PythonExternalLookupReaderFactory, PythonScan, PythonScanBuilder}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
@@ -153,15 +153,10 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
 
   private def table(df: DataFrame): Table = lookupRelation(df).table
 
-  // The capabilities that the planning of an external lookup join sees.
-  private def lookupJoinCapabilities(df: DataFrame): Set[TableCapability] =
-    table(df).asInstanceOf[DeferredExternalLookupSupport].lookupJoinCapabilities().asScala.toSet
-
-  /** The scan builder of a lookup of `df`, as the planning of an external lookup join gets it. */
   private def scanBuilder(df: DataFrame): PythonScanBuilder = {
     val relation = lookupRelation(df)
-    relation.table.asInstanceOf[DeferredExternalLookupSupport]
-      .newLookupScanBuilder(relation.options).asInstanceOf[PythonScanBuilder]
+    relation.table.asInstanceOf[SupportsRead].newScanBuilder(relation.options)
+      .asInstanceOf[PythonScanBuilder]
   }
 
   private def candidate(name: String, column: String, parameter: LookupParameter): Predicate =
@@ -172,12 +167,8 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
     registerLookupSource(lookupSourceScript(batchReader = None))
     withExternalLookup() {
       val lookup = lookupTable()
-      // Only the planning of a lookup join finds out that the data source is lookup-only, so it
-      // is loaded as an ordinary table.
-      assert(lookup.queryExecution.analyzed.isInstanceOf[DataSourceV2Relation])
+      assert(lookup.queryExecution.analyzed.isInstanceOf[ExternalLookupRelation])
       assert(table(lookup).capabilities().asScala ===
-        Set(BATCH_READ, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
-      assert(lookupJoinCapabilities(lookup) ===
         Set(EXTERNAL_LOOKUP, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
 
       val joined = joinWithStream(lookup)
@@ -187,10 +178,11 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       // The default of maxParameterRowsPerRequest() is Spark's own cap.
       assert(prepared.maxParameterRowsPerRequest === 1000)
 
-      // A batch read of a lookup-only data source fails in Python, which has no reader().
-      val error = intercept[AnalysisException] { lookup.collect() }
-      assert(error.getCondition === "PYTHON_DATA_SOURCE_ERROR")
-      assert(error.getMessage.contains("reader is not implemented"))
+      // A batch read of a lookup-only data source fails.
+      checkError(
+        exception = intercept[AnalysisException] { lookup.queryExecution.optimizedPlan },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map("tableName" -> quotedName, "operation" -> "batch scan"))
     }
   }
 
@@ -199,13 +191,68 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
     registerLookupSource(lookupSourceScript())
     withExternalLookup() {
       val lookup = lookupTable()
-      assert(table(lookup).capabilities().asScala ===
-        Set(BATCH_READ, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
-      assert(lookupJoinCapabilities(lookup) === Set(
+      assert(table(lookup).capabilities().asScala === Set(
         BATCH_READ, EXTERNAL_LOOKUP, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
       assert(preparedLookupJoin(joinWithStream(lookup)).isEmpty)
       assert(preparedLookupJoin(joinWithStream(lookup.hint("EXTERNAL_LOOKUP"))).isDefined)
       checkAnswer(lookup, Row(1L, 0, "one"))
+    }
+  }
+
+  test("a lookup-only Python data source on the left side of a stream-static join fails") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      val lookup = lookupTable()
+      val stream = MemoryStream[Long](1)(Encoders.scalaLong, spark.sqlContext).toDF()
+      checkError(
+        exception = intercept[AnalysisException] {
+          lookup.join(stream, lookup("id") === stream("value"))
+        },
+        condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.LOOKUP_TABLE_ON_LEFT",
+        parameters = Map("relation" -> quotedName))
+    }
+  }
+
+  test("a command that reads a lookup-only Python data source outside a lookup join fails " +
+      "before it writes") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      withTable("target") {
+        sql("CREATE TABLE target (id BIGINT, tier INT, name STRING) USING parquet")
+        sql("INSERT INTO target VALUES (7, 0, 'kept')")
+        withTempView("lookup_view") {
+          lookupTable().createOrReplaceTempView("lookup_view")
+          // Both overwrite the target in static mode, which deletes its files before the
+          // query runs.
+          Seq(
+            () => lookupTable().write.mode("overwrite").insertInto("target"),
+            () => sql("INSERT OVERWRITE TABLE target SELECT * FROM lookup_view")).foreach {
+            command =>
+              checkError(
+                exception = intercept[AnalysisException](command()),
+                condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+                parameters = Map("tableName" -> quotedName, "operation" -> "batch scan"))
+              checkAnswer(spark.table("target"), Row(7L, 0, "kept"))
+          }
+        }
+      }
+    }
+  }
+
+  test("a static Python data source keeps the lookup support of its class") {
+    assume(shouldTestPandasUDFs)
+    val manager = spark.sessionState.dataSourceManager
+    val lookupOnly = manager.lookupDataSource(staticLookupOnlySourceName)
+    assert(lookupOnly.implementsLookupReader && !lookupOnly.implementsReader)
+    val plain = manager.lookupDataSource(staticSourceName)
+    assert(!plain.implementsLookupReader && plain.implementsReader)
+    withExternalLookup() {
+      val lookup = spark.read.format(staticLookupOnlySourceName).load()
+      assert(lookup.queryExecution.analyzed.isInstanceOf[ExternalLookupRelation])
+      assert(table(lookup).capabilities().asScala ===
+        Set(EXTERNAL_LOOKUP, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
     }
   }
 
@@ -221,66 +268,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       assert(lookup.queryExecution.analyzed.isInstanceOf[DataSourceV2Relation])
       assert(table(lookup).capabilities().asScala ===
         Set(BATCH_READ, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
-      assert(lookupJoinCapabilities(lookup) ===
-        Set(BATCH_READ, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
       assert(preparedLookupJoin(joinWithStream(lookup)).isEmpty)
-    }
-  }
-
-  test("only a stream-static join asks a Python data source for its lookup support") {
-    assume(shouldTestPandasUDFs)
-    // Spark finds out whether the class serves lookups by reading its `lookupReader`, which this
-    // metaclass fails. Reading the method on an instance, as a lookup does, does not reach it.
-    spark.dataSource.registerPython(dataSourceName, createUserDefinedPythonDataSource(
-      dataSourceName,
-      s"""
-         |from pyspark.sql.datasource import (
-         |    DataSource,
-         |    DataSourceReader,
-         |    DataSourceWriter,
-         |    WriterCommitMessage,
-         |)
-         |
-         |class FailingLookupSupport(type(DataSource)):
-         |    def __getattribute__(cls, name):
-         |        if name == "lookupReader":
-         |            raise RuntimeError("Spark asked for the lookup support")
-         |        return super().__getattribute__(name)
-         |
-         |class TestReader(DataSourceReader):
-         |    def read(self, partition):
-         |        yield (1, 0, "one")
-         |
-         |class TestWriter(DataSourceWriter):
-         |    def write(self, iterator):
-         |        for _ in iterator:
-         |            pass
-         |        return WriterCommitMessage()
-         |
-         |class $dataSourceName(DataSource, metaclass=FailingLookupSupport):
-         |    def schema(self):
-         |        return "id BIGINT, tier INT, name STRING"
-         |
-         |    def reader(self, schema):
-         |        return TestReader()
-         |
-         |    def writer(self, schema, overwrite):
-         |        return TestWriter()
-         |""".stripMargin))
-    withExternalLookup() {
-      val lookup = lookupTable()
-      assert(table(lookup).capabilities().asScala ===
-        Set(BATCH_READ, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
-      checkAnswer(lookup, Row(1L, 0, "one"))
-      checkAnswer(lookup.filter("id = 1"), Row(1L, 0, "one"))
-      checkAnswer(lookup.join(lookupTable(), "id").select("id"), Row(1L))
-      spark.range(2).selectExpr("id", "0 AS tier", "'a' AS name")
-        .write.format(dataSourceName).mode("append").save()
-
-      val error = intercept[Exception] {
-        preparedLookupJoin(joinWithStream(lookup))
-      }
-      assert(error.getMessage.contains("Spark asked for the lookup support"))
     }
   }
 
@@ -309,11 +297,11 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
         0
       }
       withExternalLookup() {
-        // A table with a user-given schema reports its capabilities for lookup joins, which
-        // include lookups, with no data source created, as before lookups existed.
+        // A table with a user-given schema reports its capabilities, which include lookups,
+        // with no data source created, as before lookups existed.
         val lookup = spark.read.format(dataSourceName).schema("id BIGINT, tier INT, name STRING")
           .load()
-        assert(lookupJoinCapabilities(lookup).contains(EXTERNAL_LOOKUP))
+        assert(table(lookup).capabilities().contains(EXTERNAL_LOOKUP))
         assert(created === 0)
         // A write creates the data source once, for the write only.
         spark.range(2).selectExpr("id", "0 AS tier", "'a' AS name")

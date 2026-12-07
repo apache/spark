@@ -282,15 +282,16 @@ class DataSource(ABC):
         the join keys to the reader and joins the rows that it returns, instead of reading the
         whole data source.
 
-        Spark detects lookup support by whether the data source class overrides this method:
+        Spark detects lookup support by whether the data source class overrides this method,
+        when the data source is registered:
 
         - A data source that overrides both :meth:`reader` and this method serves batch reads
           and lookups. Spark reads it by lookups only in a join whose lookup side carries the
           `EXTERNAL_LOOKUP` hint, such as ``df.hint("EXTERNAL_LOOKUP")``, and by batch reads
           otherwise.
         - A data source that overrides this method but not :meth:`reader` is lookup-only.
-          Spark reads it by lookups in every supported stream-static join, with no hint. A
-          batch read of it fails, because it has no :meth:`reader`.
+          Spark reads it by lookups in every supported stream-static join, with no hint, and
+          rejects a batch read of it.
 
         A supported stream-static join has the stream on the left and this data source on the
         right, and is an inner, left outer, left semi or left anti join. A join of another
@@ -2108,6 +2109,22 @@ class WriterCommitMessage:
     ...
 
 
+def _lookup_support(data_source_cls: Type["DataSource"]) -> Tuple[bool, bool]:
+    """
+    Returns whether `data_source_cls` overrides :meth:`DataSource.lookupReader` and whether it
+    overrides :meth:`DataSource.reader`, the lookup support that Spark keeps with a registered data
+    source. Both are read on the class itself: no data source is created, so no code of the data
+    source runs at registration. A class that is not a :class:`DataSource` has neither; Spark
+    reports it when it creates the data source.
+    """
+    if not (isinstance(data_source_cls, type) and issubclass(data_source_cls, DataSource)):
+        return False, False
+    return (
+        data_source_cls.lookupReader is not DataSource.lookupReader,
+        data_source_cls.reader is not DataSource.reader,
+    )
+
+
 class DataSourceRegistration:
     """
     Wrapper for data source registration. This instance can be accessed by
@@ -2133,6 +2150,7 @@ class DataSourceRegistration:
         from pyspark.sql.udf import _wrap_function
 
         name = dataSource.name()
+        implements_lookup_reader, implements_reader = _lookup_support(dataSource)
         sc = self.sparkSession.sparkContext
         # Serialize the data source class.
         wrapped = _wrap_function(sc, dataSource)
@@ -2140,7 +2158,7 @@ class DataSourceRegistration:
         jvm = sc._jvm
         ds = getattr(
             jvm, "org.apache.spark.sql.execution.datasources.v2.python.UserDefinedPythonDataSource"
-        )(wrapped)
+        )(wrapped, implements_lookup_reader, implements_reader)
         self.sparkSession._jsparkSession.dataSource().registerPython(name, ds)
 
 

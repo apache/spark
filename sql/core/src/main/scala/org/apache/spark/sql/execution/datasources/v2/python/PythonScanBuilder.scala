@@ -26,11 +26,10 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 
 /**
- * @param lookupOnly Whether the builder is for a lookup scan of a data source that serves no
- *                   batch reads, so that it never pushes filters into a batch reader.
- * @param servesLookups Whether the builder is for a lookup scan, so that the filter pushdown pass
- *                      plans no batch read that the lookup scan would discard. A builder of a
- *                      batch or micro-batch scan never asks the data source for lookup support.
+ * @param lookupOnly Whether the data source serves lookups but no batch reads, so that the
+ *                   builder never builds a batch scan, only lookup and micro-batch scans.
+ * @param servesLookups Whether the data source serves lookups, so that the filter pushdown pass
+ *                      plans no batch read that a lookup scan would discard.
  */
 class PythonScanBuilder(
     ds: PythonDataSourceV2,
@@ -96,8 +95,9 @@ class PythonScanBuilder(
     }
 
     val dataSource = ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema))
-    // Spark pushes the filters before it tells the builder that the scan is a lookup, so for the
-    // builder of a lookup scan, this pass plans no batch read: the lookup scan would discard it.
+    // Spark pushes the filters before it tells the builder that the scan is a lookup, so for a
+    // table that serves lookups, this pass plans no batch read: a lookup scan would discard it.
+    // A batch scan then plans in `build()`, with the filter replay, as with limit pushdown on.
     ds.source.pushdownFiltersInPython(
       dataSource, outputSchema, filters, planReadInfo = !servesLookups) match {
       case None => filters // No filters are supported.

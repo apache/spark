@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{ExternalLookupFilter, Extern
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_LOOKUP_JOIN, LOOKUP_ONLY_RELATION}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.connector.catalog.SupportsRead
+import org.apache.spark.sql.connector.catalog.{SupportsRead, TableCapability}
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, FieldReference}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => V2Predicate}
 import org.apache.spark.sql.connector.read.{LookupParameter, SupportsExternalLookup,
@@ -107,7 +107,8 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
     val relation = lookupPlan.relation
     val tableName = relation.table.name()
     val supportsRead = relation.table match {
-      case table: SupportsRead if ExternalLookupRelations.supportsLookupJoin(table) => table
+      case table: SupportsRead
+          if table.capabilities().contains(TableCapability.EXTERNAL_LOOKUP) => table
       case _ =>
         throw QueryCompilationErrors.unsupportedExternalLookupJoinError(
           "TABLE", Map("table" -> toSQLFreeFormId(tableName)))
@@ -159,7 +160,7 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
         if (conjuncts.isEmpty) Map.empty else Map("table" -> toSQLFreeFormId(tableName)))
     }
 
-    val scanBuilder = ExternalLookupRelations.newLookupScanBuilder(supportsRead, relation.options)
+    val scanBuilder = supportsRead.newScanBuilder(relation.options)
     val lookupBuilder = scanBuilder match {
       case builder: SupportsExternalLookup => builder
       case _ =>
