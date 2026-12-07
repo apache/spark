@@ -23,15 +23,19 @@ import org.apache.spark.sql.types._
 
 /**
  * The math of INTERPOLATE_LINEAR: the value at time `b` on the line through (`t1`, `v1`) and
- * (`t2`, `v2`), with `b` between `t1` and `t2`. The two rows may come in either order. When
- * `t1` = `t2` the result is `v1`. The LINEAR fill method of GAP FILL must use it too.
+ * (`t2`, `v2`), with `b` between `t1` and `t2`. The two rows may come in either order: the helper
+ * first puts them in time order, so from here on (`t1`, `v1`) is the earlier row and (`t2`, `v2`)
+ * the later one. When the two times are equal the result is the value passed first. The LINEAR
+ * fill method of GAP FILL must use it too.
  *
  * For integer and DECIMAL values the result is the exact value, rounded once, half away from
  * zero. It is between `v1` and `v2`, so it fits the type of the values. For FLOAT and DOUBLE
  * values it is `v1 + (v2 - v1) * f` in DOUBLE, with `f = (double)(b - t1) / (double)(t2 - t1)`,
  * or `(1 - f) * v1 + f * v2` when `v1` and `v2` are finite and `v2 - v1` overflows, and a FLOAT
  * rounds once back. When `v1` and `v2` are the same infinity the result is that value. At `t1`
- * and `t2` the result is `v1` and `v2`.
+ * and `t2` the result is `v1` and `v2`. Strictly between the ends, the result is NaN when the
+ * earlier value is infinite and the later one is not the same infinity, and the later value when
+ * the earlier value is finite and the later one infinite.
  */
 object LinearInterpolation {
 
