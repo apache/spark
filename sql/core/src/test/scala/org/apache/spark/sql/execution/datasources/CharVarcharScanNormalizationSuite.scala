@@ -20,9 +20,9 @@ package org.apache.spark.sql.execution.datasources
 import java.io.File
 import java.nio.file.Files
 
-import org.apache.spark.{SparkConf, SparkRuntimeException}
+import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Divide, EqualTo, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Coalesce, Divide, EqualTo, ExprUtils, Literal, Or}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
@@ -30,6 +30,7 @@ import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -184,6 +185,29 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
           checkAnswer(query, expected)
         }
         assert(expected === Seq(Row("<ab  >")))
+      }
+    }
+  }
+
+  test("a custom file format keeps its row reader when the scan normalizes") {
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        Seq("x").toDF("c").write.parquet(path)
+        withTable("custom") {
+          val format = classOf[CustomBatchParquetFileFormat].getName
+          sql(s"CREATE TABLE custom (c CHAR(3)) USING $format LOCATION '$path'")
+          Seq(scanOff, scanOn).foreach { flag =>
+            withSQLConf(flag) {
+              val df = sql("SELECT c FROM custom")
+              val scan = scanOf(df)
+              assert(scan.relation.fileFormat.getClass == classOf[CustomBatchParquetFileFormat])
+              assert(scan.supportsColumnar === (flag == scanOff), flag)
+              checkAnswer(df, Row("x  "))
+            }
+          }
+        }
       }
     }
   }
@@ -403,16 +427,25 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
   // small one, and runs `f` on it. `bigColumn` is the DDL of the column that the query reads from
   // the big table, and `bigValue` the SQL expression of its values.
   private def withBloomJoin(bigColumn: String, bigValue: String)(f: => Unit): Unit = {
-    withTable("big", "small") {
+    withTable("big") {
       sql(s"CREATE TABLE big (k INT, $bigColumn) USING parquet")
       sql(s"INSERT INTO big SELECT id, $bigValue FROM range(600)")
+      withBloomBuildSide(f)
+    }
+  }
+
+  private def withBloomBuildSide(f: => Unit): Unit = {
+    withTable("small") {
       sql("CREATE TABLE small (k INT, v INT) USING parquet")
       sql("INSERT INTO small SELECT id, id FROM range(30)")
       withSQLConf(
           SQLConf.PARQUET_STORAGE_FILTER_PUSHDOWN_ENABLED.key -> "true",
-          SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1000",
-          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "200",
+          SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+          SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "0",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
           SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
         f
       }
@@ -426,15 +459,65 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     withBloomJoin("c CHAR(5)", "CAST(id AS STRING)") {
       // Control: without the normalization the application-side scan gets the bloom.
       withSQLConf(scanOff) {
-        assert(withBloomJoinScan(query).storageFilters.nonEmpty)
+        assert(bloomJoinScan(sql(query)).storageFilters.nonEmpty)
       }
       // The scan returns batches and normalizes them, and the bloom filter still applies to the
       // key, which the scan does not normalize.
       withSQLConf(scanOn) {
-        val scan = withBloomJoinScan(query)
+        val scan = bloomJoinScan(sql(query))
         assert(scan.supportsColumnar)
         assert(scan.storageFilters.nonEmpty)
         checkAnswer(sql(query), withSQLConf(scanOff) { sql(query).collect().toSeq })
+      }
+    }
+  }
+
+  test("a scan pads the right partition column after the storage filter checked column") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      // Both partition columns are strings on disk. A stale ordinal pads q instead of p.
+      spark.range(0, 600, 1, 1).selectExpr(
+        "CAST(id AS INT) AS k", "CAST(id AS INT) AS payload", "'u' AS q", "'x' AS p")
+        .write.partitionBy("q", "p").parquet(path)
+      withTable("big") {
+        sql("CREATE TABLE big (k INT, payload INT, q STRING, p CHAR(3)) USING parquet " +
+          s"PARTITIONED BY (q, p) LOCATION '$path'")
+        sql("ALTER TABLE big RECOVER PARTITIONS")
+        withBloomBuildSide {
+          Seq(scanOff, scanOn).foreach { flag =>
+            withSQLConf(flag, standardOff) {
+              val df = sql("SELECT big.payload, big.q, big.p FROM big JOIN small " +
+                "ON big.k = small.k WHERE small.v = 5")
+              val scan = bloomJoinScan(df)
+              assert(scan.normalization.isDefined === (flag == scanOn), flag)
+              assert(scan.supportsColumnar && scan.storageFilters.nonEmpty, scan)
+              assert(scan.output.map(_.name).takeRight(3) ===
+                Seq(FileFormat.STORAGE_FILTER_CHECKED_COLUMN_NAME, "q", "p"), scan.output)
+              checkAnswer(df, Row(5, "u", "x  "))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a scan that filters rows before a VARCHAR check is not offered storage filters") {
+    withBloomJoin("c VARCHAR(5)", "CAST(id AS STRING)") {
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(flag, standardOn) {
+          val df = sql("SELECT big.k, big.c FROM big JOIN small ON big.k = small.k " +
+            "WHERE small.v = 5 AND big.k >= 0")
+          val scan = bloomJoinScan(df)
+          if (flag == scanOn) {
+            assert(scan.normalization.exists(_.mode == CharVarcharReadMode.Check), scan)
+            assert(scan.preNormalizationFilters.exists(_.references.exists(_.name == "k")), scan)
+            assert(!scan.supportsColumnar && scan.storageFilters.isEmpty, scan)
+            assert(!scan.output.exists(_.name == FileFormat.STORAGE_FILTER_CHECKED_COLUMN_NAME))
+          } else {
+            assert(scan.supportsColumnar && scan.storageFilters.nonEmpty, scan)
+          }
+          checkAnswer(df, Row(5, "5"))
+        }
       }
     }
   }
@@ -443,10 +526,10 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     val query = "SELECT big.k, big.s.c FROM big JOIN small ON big.k = small.k WHERE small.v = 5"
     withBloomJoin("s STRUCT<c: CHAR(5)>", "named_struct('c', CAST(id AS STRING))") {
       withSQLConf(scanOff) {
-        assert(withBloomJoinScan(query).storageFilters.nonEmpty)
+        assert(bloomJoinScan(sql(query)).storageFilters.nonEmpty)
       }
       withSQLConf(scanOn) {
-        val scan = withBloomJoinScan(query)
+        val scan = bloomJoinScan(sql(query))
         assert(!scan.supportsColumnar)
         assert(scan.storageFilters.isEmpty)
         checkAnswer(sql(query), withSQLConf(scanOff) { sql(query).collect().toSeq })
@@ -455,10 +538,12 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
   }
 
   // The scan of the application side of the query of `withBloomJoin`.
-  private def withBloomJoinScan(query: String): FileSourceScanExec =
-    sql(query).queryExecution.sparkPlan
-      .collect { case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "big") => s }
-      .head
+  private def bloomJoinScan(df: DataFrame): FileSourceScanExec = {
+    val plan = df.queryExecution.sparkPlan
+    plan.collectFirst {
+      case s: FileSourceScanExec if s.tableIdentifier.exists(_.table == "big") => s
+    }.getOrElse(fail(s"no scan of big in:\n$plan"))
+  }
 
   test("a batch scan normalizes CHAR and VARCHAR values as the projection does") {
     for {
@@ -498,6 +583,44 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               assert(scan.supportsColumnar, s"standard=$standardSemantics offHeap=$offHeap")
               assert(scan.normalization.isDefined, s"standard=$standardSemantics")
               checkAnswer(df, expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("LIMIT reads a wide CHAR without padding or checking the rest of the batch") {
+    val numRows = 4096
+    val width = 524288
+    withSQLConf(standardOn,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> numRows.toString) {
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        // One file and one row group. Padding all 4096 values would take 2 GiB. Make the
+        // second row invalid so an eager implementation fails before allocating that memory.
+        spark.range(0, numRows, 1, 1)
+          .selectExpr(s"IF(id = 1, repeat('x', ${width + 1}), 'a') AS c")
+          .write.option("parquet.block.size", 8 * 1024 * 1024).option("compression", "snappy")
+          .parquet(path)
+        val files = new File(path).listFiles().filter(_.getName.endsWith(".parquet"))
+        assert(files.length == 1 && files.head.length() < 1024 * 1024)
+        withTable("wide") {
+          sql(s"CREATE TABLE wide (c CHAR($width)) USING parquet LOCATION '$path'")
+          Seq(scanOff, scanOn).foreach { flag =>
+            withSQLConf(flag) {
+              val df = sql("SELECT length(c) FROM wide LIMIT 1")
+              val scan = scanOf(df)
+              assert(scan.supportsColumnar, scan)
+              assert(scan.normalization.isDefined === (flag == scanOn), flag)
+              assert(df.collect().toSeq === Seq(Row(width)), flag)
+              // Checking is deferred, not skipped: requesting the next row must fail.
+              val e = intercept[SparkRuntimeException] {
+                sql("SELECT length(c) FROM wide LIMIT 2").collect()
+              }
+              assert(e.getCondition === "EXCEED_LIMIT_LENGTH", flag)
             }
           }
         }
@@ -787,33 +910,196 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  test("a normalizing scan evaluates the filters on its other columns before it normalizes") {
-    withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+  gridTest("standard semantics: filtering one normalized column while projecting another")(
+      Seq("no", "long")) { rejectedC2 =>
+    withSQLConf(standardOn, SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTempPath { path =>
+        Seq(("a ", "ok "), ("a", null), ("b", rejectedC2)).toDF("c1", "c2")
+          .coalesce(1).write.parquet(path.toString)
+        withTable("s") {
+          sql(s"CREATE TABLE s (c1 VARCHAR(1), c2 VARCHAR(2)) USING parquet LOCATION '$path'")
+          // Project c2 as a STRING: its trimming or length error must come from the read, not
+          // from a VARCHAR check when the result is decoded.
+          def filtered(key: String): DataFrame =
+            sql(s"SELECT c1, concat('<', c2, '>') FROM s WHERE c1 = '$key'")
+          def checkC2LengthError(df: DataFrame): Unit = {
+            checkError(
+              exception = intercept[SparkRuntimeException](df.collect()),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "2"))
+          }
+
+          for (flag <- Seq(scanOff, scanOn); codegen <- Seq(false, true)) {
+            withSQLConf(flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+              val df = filtered("a")
+              val scan = scanOf(df)
+              assert(scan.normalization.isDefined === (flag == scanOn), scan)
+              assert(scan.supportsColumnar === codegen, scan)
+              // With the flag off the optimizer pushes the filter below the projection. The
+              // batch scan also defers c2 until c1 passes, but the row scan checks both first.
+              if (rejectedC2 == "long" && flag == scanOn && !codegen) {
+                checkC2LengthError(df)
+              } else {
+                checkAnswer(df, Seq(Row("a", "<ok>"), Row("a", null)))
+              }
+              if (rejectedC2 == "long") {
+                checkC2LengthError(filtered("b"))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a top-level scan reports pre-normalization filters only when guarding a length check") {
+    withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false") {
       withTable("pf") {
         sql("CREATE TABLE pf (k INT, c CHAR(5)) USING parquet")
         sql("INSERT INTO pf VALUES (1, 'a'), (1, 'b'), (2, 'a')")
-        val query = "SELECT c FROM pf WHERE k = 1 AND c = 'a'"
-        val expected = withSQLConf(scanOff) {
-          val df = sql(query)
-          val scan = scanOf(df)
-          assert(scan.preNormalizationFilters.isEmpty, scan.preNormalizationFilters)
-          assert(!scan.metadata.contains("PreNormalizationFilters"), scan.metadata)
-          df.collect().toSeq
+        for (standard <- Seq(standardOff, standardOn); flag <- Seq(scanOff, scanOn)) {
+          withSQLConf(standard, flag) {
+            val df = sql("SELECT c FROM pf WHERE k = 1 AND CAST(c AS STRING) = 'a    '")
+            val scan = scanOf(df)
+            assert(scan.normalization.isDefined === (flag == scanOn), scan)
+            val filters = scan.preNormalizationFilters
+            if (standard == standardOn && flag == scanOn) {
+              assert(filters.exists {
+                case Coalesce(Seq(EqualTo(k: Attribute, Literal(1, _)), Literal(true, _))) =>
+                  k.name == "k"
+                case _ => false
+              }, filters)
+              assert(filters.forall(_.references.forall(_.name == "k")), filters)
+              assert(scan.metadata.get("PreNormalizationFilters").exists(_.contains("k#")),
+                scan.metadata)
+            } else {
+              assert(filters.isEmpty, filters)
+              assert(!scan.metadata.contains("PreNormalizationFilters"), scan.metadata)
+            }
+            checkAnswer(df, Row("a    "))
+          }
         }
-        assert(expected === Seq(Row("a    ")))
-        withSQLConf(scanOn) {
-          val df = sql(query)
-          val scan = scanOf(df)
-          assert(scan.normalization.isDefined)
-          val filters = scan.preNormalizationFilters
-          assert(filters.exists {
-            case EqualTo(k: Attribute, Literal(1, _)) => k.name == "k"
-            case _ => false
-          }, filters)
-          assert(filters.forall(_.references.forall(_.name == "k")), filters)
-          assert(scan.metadata.get("PreNormalizationFilters").exists(_.contains("k#")),
-            scan.metadata)
-          checkAnswer(df, expected)
+      }
+    }
+  }
+
+  test("a raw filter does not hide an earlier ANSI cast on a normalized column") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      // One row group so its statistics cannot discard the malformed row for k > 0.
+      Seq(("bad", 0, None), ("1", 1, Some(1))).toDF("c", "k", "nk")
+        .coalesce(1).write.parquet(path)
+      withTable("pf") {
+        sql(s"CREATE TABLE pf (c CHAR(3), k INT, nk INT) USING parquet LOCATION '$path'")
+        for {
+          standard <- Seq(standardOff, standardOn)
+          vectorized <- Seq("false", "true")
+          flag <- Seq(scanOff, scanOn)
+        } {
+          withSQLConf(standard, flag, SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false",
+              SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+            for (key <- Seq("k", "nk")) {
+              val castFirst = sql(s"SELECT c FROM pf WHERE CAST(c AS INT) > 0 AND $key > 0")
+              val scan = scanOf(castFirst)
+              assert(scan.normalization.isDefined === (flag == scanOn), scan)
+              if (standard == standardOff) {
+                assert(scan.supportsColumnar === vectorized.toBoolean, scan)
+              }
+              val e = intercept[SparkNumberFormatException](castFirst.collect())
+              assert(e.getCondition === "CAST_INVALID_INPUT", scan)
+              checkAnswer(sql(s"SELECT c FROM pf WHERE $key > 0 AND CAST(c AS INT) > 0"),
+                Row("1  "))
+            }
+            // On the malformed row this guard is NULL, not FALSE, so the cast must still run.
+            val e = intercept[SparkNumberFormatException] {
+              sql("SELECT c FROM pf WHERE k IN (1, NULL) AND CAST(c AS INT) > 0").collect()
+            }
+            assert(e.getCondition === "CAST_INVALID_INPUT", flag)
+          }
+        }
+      }
+    }
+  }
+
+  test("an explicit null guard stays with a potentially throwing raw predicate") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      Seq((None, "bad", 0, "a"), (Some(1), "1", 1, "a")).toDF("k", "s", "d", "c")
+        .coalesce(1).write.parquet(path)
+      withTable("guarded") {
+        sql("CREATE TABLE guarded (k INT, s STRING, d INT, c CHAR(3)) " +
+          s"USING parquet LOCATION '$path'")
+        for (flag <- Seq(scanOff, scanOn); codegen <- Seq("false", "true")) {
+          withSQLConf(flag, standardOn, SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+              SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "true",
+              SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+            for (p <- Seq("CAST(s AS INT) > 0", "10 / d > 0")) {
+              // The final k > 0 implies the *explicit* null check before p.
+              val df = sql(s"SELECT c FROM guarded WHERE k IS NOT NULL AND $p " +
+                "AND length(c) > 0 AND k > 0")
+              checkAnswer(df, Row("a  "))
+              val guards = scanOf(df).preNormalizationFilters
+              assert(guards.forall(ExprUtils.canEvaluateUnconditionally), guards)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a raw filter guards nested padding that would produce duplicate map keys") {
+    withSQLConf(standardOff, SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+        SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val path = new File(dir, "data").getAbsolutePath
+        Seq(("0", Map("a" -> 1, "a " -> 2)), ("1", Map("z" -> 3))).toDF("k", "m")
+          .coalesce(1).write.parquet(path)
+        withTable("nested_map") {
+          sql("CREATE TABLE nested_map (k STRING, m MAP<CHAR(2), INT>) " +
+            s"USING parquet LOCATION '$path'")
+          Seq(scanOff, scanOn).foreach { flag =>
+            withSQLConf(flag) {
+              for (guard <- Seq("k = '1'", "CAST(k AS INT) > 0")) {
+                checkAnswer(sql(s"SELECT m FROM nested_map WHERE $guard"), Row(Map("z " -> 3)))
+              }
+              val e = intercept[SparkRuntimeException](sql("SELECT m FROM nested_map").collect())
+              assert(e.getCondition === "DUPLICATED_MAP_KEY", flag)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("a raw filter guards only length checks that follow it") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      Seq(("long", 0), ("a", 1)).toDF("c", "k").coalesce(1).write.parquet(path)
+      withTable("pf") {
+        sql(s"CREATE TABLE pf (c CHAR(3), k INT) USING parquet LOCATION '$path'")
+        for (flag <- Seq(scanOff, scanOn); vectorized <- Seq("false", "true")) {
+          withSQLConf(standardOn, flag,
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false") {
+            val e = intercept[SparkRuntimeException] {
+              sql("SELECT c FROM pf WHERE c = 'a  ' AND k > 0").collect()
+            }
+            assert(e.getCondition === "EXCEED_LIMIT_LENGTH", flag)
+            checkAnswer(sql("SELECT c FROM pf WHERE k > 0 AND c = 'a  '"), Row("a  "))
+            // Legacy whole-stage filters stop even at NULL, so this row is never checked.
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+                SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "true") {
+              checkAnswer(sql("SELECT c FROM pf WHERE k IN (1, NULL) AND c = 'a  '"), Row("a  "))
+            }
+          }
         }
       }
     }
@@ -1303,3 +1589,6 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 }
+
+// A format derived from Parquet can return batches with a different layout or row iterator.
+class CustomBatchParquetFileFormat extends ParquetFileFormat

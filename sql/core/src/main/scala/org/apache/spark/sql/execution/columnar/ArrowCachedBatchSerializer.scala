@@ -36,9 +36,12 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatchSerializer}
 import org.apache.spark.sql.errors.ExecutionErrors
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, FileSourceScanExec, SparkPlan, UnionExec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -80,6 +83,46 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
   // only real precondition for columnar input is that the plan can produce columnar output, which
   // InMemoryRelation already checks via cachedPlan.supportsColumnar before calling this.
   override def supportsColumnarInput(schema: Seq[Attribute]): Boolean = true
+
+  override def convertToColumnarPlanIfPossible(plan: SparkPlan): SparkPlan = {
+    // Without the CHAR/VARCHAR projection, a whole reader batch of widened values can reach
+    // the cache. Preserve the batching and statistics of the projected input.
+    def isNormalizingScan(p: SparkPlan): Boolean = p match {
+      case s: FileSourceScanExec => s.normalization.nonEmpty && s.supportsColumnar
+      case _ => false
+    }
+
+    def forwardsNormalizedBatches(p: SparkPlan): Boolean = p match {
+      case u: UnionExec => u.supportsColumnar && u.children.exists(forwardsNormalizedBatches)
+      case _ => isNormalizingScan(p)
+    }
+
+    plan match {
+      case a: AdaptiveSparkPlanExec if a.inputPlan.exists(isNormalizingScan) =>
+        // AQE requested columnar cache output even with the row projection. Retain the row
+        // boundary even for a scan below a join: replanning can eliminate the join and feed
+        // the scan directly into the cache.
+        val toRows = new Rule[SparkPlan] {
+          override def apply(p: SparkPlan): SparkPlan = p match {
+            case scan if isNormalizingScan(scan) =>
+              val rows = ColumnarToRowExec(scan)
+              rows.copyTagsFrom(scan)
+              rows
+            case _: ColumnarToRowTransition => p
+            // AQE preparation can remove a redundant row operator above the scan. Stop at
+            // columnar operators that produce their own batches rather than forwarding them.
+            case _: UnionExec => p.mapChildren(apply)
+            case _ if !p.supportsColumnar => p.mapChildren(apply)
+            case _ => p
+          }
+        }
+        a.copy(inputPlan = toRows(a.inputPlan), preprocessingRules = a.preprocessingRules :+ toRows,
+          supportsColumnar = true)
+      case _ =>
+        val columnar = super.convertToColumnarPlanIfPossible(plan)
+        if (forwardsNormalizedBatches(columnar)) plan else columnar
+    }
+  }
 
   override def convertInternalRowToCachedBatch(
       input: RDD[InternalRow],
