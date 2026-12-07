@@ -25,6 +25,7 @@ import org.apache.logging.log4j.Level
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
@@ -33,7 +34,8 @@ import org.apache.spark.sql.internal.SQLConf
 class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   import testImplicits._
 
-  // The check runs on the first micro-batch, so the query fails there instead of at start.
+  // The check runs when the query starts, before its first micro-batch, and the query is not
+  // ready to take data then, so add the data before StartStream.
   private def expectRejection(messages: String*): StreamAction =
     ExpectFailure[AnalysisException](e => messages.foreach { message =>
       assert(e.getMessage.contains(message), e.getMessage)
@@ -60,11 +62,11 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     val (leftInput, _, joined) = joinWithoutRightWatermark()
     testStream(joined)(
       AddData(leftInput, (1, 5)),
+      StartStream(),
       expectRejection(leftStateUnbounded))
   }
 
-  // An input without data in the first micro-batch of a run is an empty relation in that
-  // micro-batch's plan, which the check does not depend on.
+  // The check does not depend on which input has data.
   Seq(("left_outer", "right"), ("full_outer", "left"), ("full_outer", "right")).foreach {
     case (joinType, inputWithData) =>
       test(s"$joinType join on event time without a right watermark is rejected when only the " +
@@ -77,6 +79,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
         }
         testStream(joined)(
           addData,
+          StartStream(),
           expectRejection("without a watermark on the right input that bounds the state of the " +
             "left input"))
       }
@@ -87,6 +90,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
       testStream(joined)(
         AddData(leftInput, (1, 5)),
+        StartStream(),
         expectRejection(leftStateUnbounded))
     }
   }
@@ -117,23 +121,64 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
         "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE")
     }
 
-  test("a new checkpoint records the watermark direction check, which fails at restart") {
+  // Rewrites every entry of the offset log of `checkpoint`.
+  private def rewriteOffsetLog(checkpoint: File)(rewrite: String => String): Unit = {
+    new File(checkpoint, "offsets").listFiles().foreach { file =>
+      if (file.getName.endsWith(".crc")) {
+        assert(file.delete())
+      } else {
+        Files.writeString(file.toPath, rewrite(Files.readString(file.toPath)))
+      }
+    }
+  }
+
+  // The checkpoint's value counts at a restart, whatever the session sets.
+  test("a checkpoint that records the watermark direction check fails at restart") {
     withTempDir { checkpoint =>
-      // The first micro-batch writes its offsets, which record the conf, before it fails.
       val (leftInput, _, joined) = joinWithoutRightWatermark()
-      testStream(joined)(
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-        AddData(leftInput, (1, 5)),
-        expectRejection(leftStateUnbounded))
-      // The restart runs that micro-batch again, with the conf that its offsets record, over the
-      // same data in a new source.
+      withSQLConf(legacyConf -> "true") {
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(leftInput, (1, 5)),
+          CheckNewAnswer(),
+          StopStream)
+      }
+      // Record false, as a new checkpoint does by default.
+      rewriteOffsetLog(checkpoint)(_.replace(s""""$legacyConf":"true"""",
+        s""""$legacyConf":"false""""))
       withSQLConf(legacyConf -> "true") {
         val (restartedInput, _, restarted) = joinWithoutRightWatermark()
         testStream(restarted)(
-          AddData(restartedInput, (1, 5)),
+          AddData(restartedInput, (1, 5), (2, 6)),
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           expectRejection(leftStateUnbounded))
       }
+    }
+  }
+
+  test("a new query started with the legacy conf records it and only warns at restart") {
+    withTempDir { checkpoint =>
+      val (leftInput, _, joined) = joinWithoutRightWatermark()
+      withSQLConf(legacyConf -> "true") {
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(leftInput, (1, 5)),
+          CheckNewAnswer(),
+          StopStream)
+      }
+      new File(checkpoint, "offsets").listFiles().filterNot(_.getName.endsWith(".crc"))
+        .foreach(file => assert(Files.readString(file.toPath).contains(
+          s""""$legacyConf":"true"""")))
+      // The restart does not set the conf, and keeps the recorded value.
+      val (restartedInput, _, restarted) = joinWithoutRightWatermark()
+      val logAppender = new LogAppender("watermark direction warning at restart")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(restarted)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(restartedInput, (1, 5), (2, 6)),
+          CheckNewAnswer())
+      }
+      assert(hasDirectionWarning(logAppender))
     }
   }
 
@@ -149,16 +194,11 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       }
       // Remove the conf from the offset log, as in a checkpoint written before it existed.
       val key = legacyConf
-      new File(checkpoint, "offsets").listFiles().foreach { file =>
-        if (file.getName.endsWith(".crc")) {
-          assert(file.delete())
-        } else {
-          val content = Files.readString(file.toPath)
-          val updated = content.replace(s""""$key":"true",""", "")
-            .replace(s""","$key":"true"""", "")
-          assert(!updated.contains(key))
-          Files.writeString(file.toPath, updated)
-        }
+      rewriteOffsetLog(checkpoint) { content =>
+        val updated = content.replace(s""""$key":"true",""", "")
+          .replace(s""","$key":"true"""", "")
+        assert(!updated.contains(key))
+        updated
       }
       val (restartedInput, _, restarted) = joinWithoutRightWatermark()
       val logAppender = new LogAppender("watermark direction warning at restart")
@@ -171,6 +211,9 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
           CheckNewAnswer())
       }
       assert(hasDirectionWarning(logAppender))
+      // Changing the join on this checkpoint would match its state by other keys.
+      assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+        "start the changed query from a new checkpoint")))
     }
   }
 
@@ -195,6 +238,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       val joined = left.join(right, expr(s"lk = rk AND $key AND lb = rt"), "left_outer")
       testStream(joined)(
         AddData(leftInput, (1, 5, 5)),
+        StartStream(),
         // The message names the equality that eviction uses, not `lb = rt`.
         expectRejection(leftStateUnbounded, "by the equality \"(lt = ra)\""))
     }
@@ -228,6 +272,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     val (leftInput, _, left, right) = watermarkedInputs()
     testStream(left.join(right, $"lk" === $"rk" && $"lt" === shiftForward($"rt"), "left_outer"))(
       AddData(leftInput, (1, 15, 0)),
+      StartStream(),
       expectRejection(leftStateUnbounded, "compute it in a projection of the right input"))
 
     // Late-row filtering then compares the computed key itself. The watermark moves from rt to
@@ -331,6 +376,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       } else {
         testStream(joined)(
           AddData(leftInput, (1, 15, 0)),
+          StartStream(),
           expectRejection(leftStateUnbounded))
       }
     }
@@ -383,6 +429,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     val (leftInput, _, joined) = joinOnPrunedEventTime("-", "left_outer")
     testStream(joined)(
       AddData(leftInput, (1, 35, 0)),
+      StartStream(),
       expectRejection(leftStateUnbounded))
   }
 
@@ -391,6 +438,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     val joined = left.join(right, expr("lk = rk AND lt = rt - INTERVAL 10 SECONDS"), "left_outer")
     testStream(joined)(
       AddData(leftInput, (1, 5, 0)),
+      StartStream(),
       ExpectFailure[AnalysisException](e => {
         assert(e.getMessage.contains(leftStateUnbounded))
         assert(e.getMessage.contains("optionally shifted forward by a constant"))
@@ -434,6 +482,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       left("lk") === right("rk") && left("lt") === watermarkedCopy("rt"), "left_outer")
     testStream(joined)(
       AddData(leftInput, (1, 5)),
+      StartStream(),
       expectRejection(leftStateUnbounded))
   }
 
@@ -529,6 +578,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       "lt BETWEEN rt - INTERVAL 20 SECONDS AND rt"), "left_outer")
     testStream(joined)(
       AddData(leftInput, (1, 5, 0)),
+      StartStream(),
       expectRejection(leftStateUnbounded, "by the equality"))
   }
 
@@ -571,23 +621,63 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       CheckNewAnswer((1, 15L, 15L)))
   }
 
-  // The check optimizes the query's streaming plan with its static subtrees as placeholders.
+  // The check optimizes the query's streaming plan with its static subtrees as placeholders,
+  // without falling back to the plan of the first micro-batch.
   test("a stream-stream join whose right input joins a static DataFrame is checked") {
-    val (leftInput, rightInput, left, right) = watermarkedInputs()
     val static = Seq((1, "a")).toDF("rk", "name")
-    val joined = left.join(right.join(static, "rk"), expr("lk = rk AND lt = rt"), "left_outer")
-      .select($"lk", $"lt".cast("long"), $"rt".cast("long"), $"name")
-    testStream(joined)(
-      AddData(leftInput, (1, 5, 0)),
-      AddData(rightInput, (1, 5, 0)),
-      CheckNewAnswer((1, 5L, 5L, "a")))
+    val logAppender = new LogAppender("streaming plan optimization with a static subtree")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      val (leftInput, rightInput, left, right) = watermarkedInputs()
+      val joined = left.join(right.join(static, "rk"), expr("lk = rk AND lt = rt"), "left_outer")
+        .select($"lk", $"lt".cast("long"), $"rt".cast("long"), $"name")
+      testStream(joined)(
+        AddData(leftInput, (1, 5, 0)),
+        AddData(rightInput, (1, 5, 0)),
+        CheckNewAnswer((1, 5L, 5L, "a")))
+    }
+    assert(!logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+      "Could not optimize the streaming plan of the query")))
+    // Without a watermark on the right input, the same join is rejected.
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val left = leftInput.toDF().toDF("lk", "t")
+      .select($"lk", timestamp_seconds($"t").as("lt"))
+      .withWatermark("lt", "10 seconds")
+    val right = rightInput.toDF().toDF("rk", "t")
+      .select($"rk", timestamp_seconds($"t").as("rt"))
+      .join(static, "rk")
+    testStream(left.join(right, expr("lk = rk AND lt = rt"), "left_outer"))(
+      AddData(leftInput, (1, 5)),
+      StartStream(),
+      expectRejection(leftStateUnbounded))
   }
 
-  // Fails the optimization of a plan that reads a stream without its offsets: the query's
-  // streaming plan, unlike the plans of its micro-batches.
+  // The window copies rt without the watermark, so the check follows its definition.
+  test("the end of a window that the right input computes before its watermark bounds the " +
+      "left state") {
+    val (leftInput, _, left, _) = watermarkedInputs()
+    val rightInput = MemoryStream[(Int, Int)]
+    val right = rightInput.toDF().toDF("rk", "t")
+      .select($"rk", timestamp_seconds($"t").as("rt"))
+      .withColumn("w", window($"rt", "10 seconds"))
+      .withWatermark("rt", "10 seconds")
+    // The query reads the whole window, so the optimizer does not inline its end.
+    val joined = left.join(right, expr("lk = rk AND lt = w.end"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"w")
+    testStream(joined)(
+      AddData(leftInput, (1, 10, 0)),
+      AddData(rightInput, (1, 5)),
+      CheckNewAnswer(
+        Row(1, 10L, Row(new java.sql.Timestamp(0L), new java.sql.Timestamp(10000L)))))
+  }
+
+  // Fails the optimization of a plan that reads a stream without its offsets: the query's plan
+  // when its execution starts, and its streaming plan at the first micro-batch, unlike the plans
+  // of its micro-batches.
   private object FailOnStreamWithoutOffsets extends Rule[LogicalPlan] {
     override def apply(plan: LogicalPlan): LogicalPlan = {
       if (plan.exists {
+        case _: StreamingRelationV2 => true
         case relation: StreamingDataSourceV2ScanRelation => relation.startOffset.isEmpty
         case _ => false
       }) {
@@ -597,8 +687,8 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     }
   }
 
-  test("the check reads the plan of the first micro-batch when the optimization of the " +
-      "streaming plan fails") {
+  test("the check reads the plan of the first micro-batch when the optimizations of the " +
+      "streaming plan fail") {
     spark.experimental.extraOptimizations = Seq(FailOnStreamWithoutOffsets)
     try {
       val logAppender = new LogAppender("streaming plan optimization failure")
@@ -610,8 +700,11 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
           AddData(rightInput, (1, 5, 0)),
           CheckNewAnswer((1, 5L, 5L)))
       }
-      assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
-        "Could not optimize the streaming plan of the query")))
+      Seq("Could not optimize the streaming query when it starts",
+          "Could not optimize the streaming plan of the query").foreach { warning =>
+        assert(logAppender.loggingEvents.exists(
+          _.getMessage.getFormattedMessage.contains(warning)), warning)
+      }
       // The check still rejects a join that loses matches.
       val (leftInput, _, joined) = joinWithoutRightWatermark()
       testStream(joined)(

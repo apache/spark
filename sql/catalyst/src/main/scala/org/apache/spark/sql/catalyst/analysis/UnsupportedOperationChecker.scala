@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLExpr
+import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLConf, toSQLExpr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
 
@@ -744,12 +744,12 @@ object UnsupportedOperationChecker extends Logging {
    * the row. So the other input's watermark must bound this input's state, through the
    * equality key that eviction uses or through a range condition.
    *
-   * Unlike the checks in [[checkForStreaming]], which run when the query starts, this one runs at
-   * the first micro-batch of each run, on the optimized streaming plan, in which every source is
-   * still its relation, so its join keys and conditions are the ones eviction uses whichever
-   * sources have data. The session has the confs that the checkpoint records, so a query
-   * restarted from a checkpoint written before this check reads its legacy conf as true and only
-   * logs a warning.
+   * Unlike the checks in [[checkForStreaming]], which run when the query is analyzed, this one
+   * runs when the execution of each run starts, or at its first micro-batch if that fails, on the
+   * optimized streaming plan, in which every source is still its relation, so its join keys and
+   * conditions are the ones eviction uses whichever sources have data. The session has the confs
+   * that the checkpoint records, so a query restarted from a checkpoint written before this check
+   * reads its legacy conf as true and only logs a warning.
    */
   def checkStreamStreamJoinWatermarkDirection(plan: LogicalPlan): Unit = {
     val failWhenDetected =
@@ -760,7 +760,12 @@ object UnsupportedOperationChecker extends Logging {
           checkJoinWatermarkDirection(join)
         } catch {
           case e: AnalysisException if !failWhenDetected =>
-            logWarning(log"${MDC(ANALYSIS_ERROR, e.message)};\n${MDC(QUERY_PLAN, join)}", e)
+            // The join's state stores its rows by the values of its keys, so a query changed as
+            // the message says matches stored rows only from a new checkpoint.
+            logWarning(log"${MDC(ANALYSIS_ERROR, e.message)} The query keeps running as in " +
+              log"earlier versions. Changing the join as described changes how it stores and " +
+              log"matches its state, so start the changed query from a new checkpoint.;\n" +
+              log"${MDC(QUERY_PLAN, join)}", e)
         }
       case _ =>
     }
@@ -828,7 +833,9 @@ object UnsupportedOperationChecker extends Logging {
         val (subClass, equality) = keyOrdinal match {
           case Some(ordinal) =>
             ("EQUALITY_KEY",
-              Map("equality" -> toSQLExpr(EqualTo(leftKeys(ordinal), rightKeys(ordinal)))))
+              Map("equality" -> toSQLExpr(EqualTo(leftKeys(ordinal), rightKeys(ordinal))),
+                "acceptConfig" -> toSQLConf(
+                  SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key)))
           case None if !other.output.exists(_.metadata.contains(EventTimeWatermark.delayKey)) =>
             ("OTHER_INPUT_WITHOUT_WATERMARK", Map.empty[String, String])
           case None => ("NO_EVICTION", Map.empty[String, String])

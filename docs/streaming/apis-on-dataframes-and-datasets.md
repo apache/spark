@@ -1383,8 +1383,8 @@ other input's side of the equality must be its event-time column or the end of i
 optionally shifted forward by a constant, or another condition must bound this input's side of
 the equality from below by such a column, as in `leftTime >= rightTime`. Without one, a time range
 condition must bound the input by the other input's event-time column. A full outer join needs
-this for both inputs, so it needs watermarks on both. A query that does not meet this fails in its
-first micro-batch.
+this for both inputs, so it needs watermarks on both. A query that does not meet this fails when it
+starts.
 
 <div class="codetabs">
 

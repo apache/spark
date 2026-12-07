@@ -205,6 +205,10 @@ class MicroBatchExecution(
    * `offsets/` directory during stream startup. Safe to cache: between construction
    * and `initializeExecution`, nothing else writes the offset log on the query thread.
    */
+  // Whether the watermark direction check of stream-stream joins ran when the execution started,
+  // so that the first micro-batch does not need to run it.
+  @volatile private var watermarkDirectionCheckedAtStart = false
+
   private lazy val initialLatestOffsetSeq: Option[(Long, OffsetSeqBase)] =
     offsetLog.getLatest()
 
@@ -321,6 +325,10 @@ class MicroBatchExecution(
     // with no source to stop.
     ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,
       initialLatestOffsetSeq.flatMap(_._2.metadataOpt), triggerClock.getTimeMillis())
+    // Before any source is created, so that a join that the check rejects stops the query at once.
+    watermarkDirectionCheckedAtStart = StreamStreamJoinWatermarkDirectionStartupCheck(
+      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
+      triggerClock.getTimeMillis())
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     lazy val columnsAndFiltersOfSources = StreamingV2ScanPushDown.columnsAndFiltersOfSources(
@@ -1416,6 +1424,7 @@ class MicroBatchExecution(
         isTerminatingTrigger = trigger.isInstanceOf[AvailableNowTrigger.type],
         isRealTimeMode = trigger.isInstanceOf[RealTimeTrigger],
         pushedFilterRewrites = pushedFilterRewrites,
+        watermarkDirectionCheckedAtStart = watermarkDirectionCheckedAtStart,
         streamingPlanForChecks = if (execCtx.previousContext.isEmpty) {
           Some(MicroBatchExecution.withBatchTimestamp(
             logicalPlan, execCtx.offsetSeqMetadata.batchTimestampMs))

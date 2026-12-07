@@ -4751,25 +4751,34 @@ object SQLConf {
 
   val STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION =
     buildConf("spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection")
-      .internal()
-      .doc("Keeps queries restarted from checkpoints written by earlier versions running. A " +
-        "streaming query with a stream-stream left outer, left semi, right outer or full outer " +
-        "join fails in the first micro-batch of each run unless the other input's watermark " +
-        "bounds the state of each input whose unmatched rows the join outputs with NULLs or, " +
-        "in a left semi join, drops (the left input of a left outer or left semi join, the " +
-        "right input of a right outer join, and both inputs of a full outer join). With a " +
-        "watermarked equality key, eviction uses only the equality whose left key is the first " +
-        "watermarked left key, or else whose right key is the first watermarked right key. Its " +
-        "other-input side must be that input's event-time column or the end of its window, " +
-        "optionally shifted forward by a constant, or another condition must bound its " +
+      .doc("When false, a streaming query with a stream-stream left outer, left semi, right " +
+        "outer or full outer join fails when it starts unless, for each input whose unmatched " +
+        "rows the join outputs with NULLs or, in a left semi join, drops, the watermark of the " +
+        "other input bounds that input's state: the left input of a left outer or left semi " +
+        "join, the right input of a right outer join, and both inputs of a full outer join. " +
+        "With a watermarked equality key, eviction uses only the equality whose left key is " +
+        "the first watermarked left key, or else whose right key is the first watermarked right " +
+        "key. Its other-input side must be that input's event-time column or the end of its " +
+        "window, optionally shifted forward by a constant, or another condition must bound its " +
         "own-input side from below by such a column. Without a watermarked equality key, a " +
-        "range condition must bound the input by the other input's watermark. " +
-        "Otherwise, later rows of the other input can match rows that were already evicted, " +
-        "or the join never evicts that input, so its unmatched rows are never output. When " +
-        "true, as in earlier versions, such a query runs, and the check only logs a warning. " +
-        "A streaming query keeps the value recorded in its checkpoint: a new checkpoint " +
-        "records the session's value, false by default, and a checkpoint written by an " +
-        "earlier version restores true.")
+        "range condition must bound the input's event-time column from below by the other " +
+        "input's. Otherwise, a later row of the other input can match a row that the join " +
+        "already evicted, so the join loses that match, or the join never evicts the input, so " +
+        "it never outputs that input's unmatched rows. The check also rejects some correct " +
+        "joins whose keys it cannot prove bounded, such as a key computed by a UDF of the event " +
+        "time, an event time shifted by a column, or a key computed below an Expand other than " +
+        "a sliding window. For such a join, compute the key in a projection of that input " +
+        "before the join, and define the watermark on the computed column instead of on the " +
+        "event-time column, so that late-row filtering bounds the key itself. As a last " +
+        "resort for such a correct join, setting this to true makes the query run, and the " +
+        "check only logs a warning. That is safe only if every later row of the other input " +
+        "that is not late has a key above the watermark; otherwise the join loses matches. It " +
+        "is not meant for a join that never evicts an input, which never outputs that input's " +
+        "unmatched rows whatever this is set to. A streaming query records the value in its " +
+        "checkpoint when it first starts: a new checkpoint records the session's value, false " +
+        "by default, a restart keeps the recorded value whatever the session sets, and a " +
+        "checkpoint written by an earlier version, which has no value, restores true, so such " +
+        "a query keeps running as before.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

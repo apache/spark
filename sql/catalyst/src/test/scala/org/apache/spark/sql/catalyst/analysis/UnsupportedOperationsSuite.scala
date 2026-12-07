@@ -957,7 +957,9 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
           "joinType" -> "LeftOuter",
           "stateSide" -> "left",
           "otherSide" -> "right",
-          "equality" -> "\"(lt = rt)\""))
+          "equality" -> "\"(lt = rt)\"",
+          "acceptConfig" ->
+            "\"spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection\""))
     }
 
     // With a watermarked equality key, eviction uses only the key, so a range condition that
@@ -987,6 +989,67 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         "watermark"),
       condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.NO_EVICTION")
 
+    // A window of rt that the right input computes before its watermark on rt. The window copies
+    // rt without the watermark, so only its definition shows that its end is above rt.
+    def beforeWatermark(window: Expression, below: LogicalPlan = new TestStreamingRelation(
+        Seq(rightKey, rightTime, rightOther))): (LogicalPlan, Attribute) = {
+      val alias = Alias(window, "w")()
+      val watermarked = EventTimeWatermark(UUID.randomUUID(), rightTime,
+        new CalendarInterval(0, 0, MICROS_PER_SECOND),
+        Project(Seq(rightKey, rightTime, alias), below))
+      (watermarked, watermarked.output(2))
+    }
+    def windowOf(end: Expression): Expression =
+      CreateNamedStruct(Seq(Literal("start"), rightTime, Literal("end"), end))
+    def endOf(window: Attribute): Expression = GetStructField(window, 1, Some("end"))
+    val (tumbling, tumblingWindow) = beforeWatermark(windowOf(
+      windowEnd(tenSeconds, tenSeconds, windowTime = rightTime)))
+    val (session, sessionWindow) = beforeWatermark(windowOf(KnownNullable(
+      PreciseTimestampConversion(PreciseTimestampConversion(forward(rightTime, 10),
+        TimestampType, LongType), LongType, TimestampType))))
+    // A sliding window from an Expand, which a projection renames to w.
+    val sliding = AttributeReference("window", windowType)()
+    val (renamedSliding, renamedSlidingWindow) = beforeWatermark(sliding, Expand(
+      Seq(0L, tenSeconds / 2).map { offset =>
+        Seq(windowOf(windowEnd(tenSeconds, tenSeconds / 2, offset, windowTime = rightTime)),
+          rightKey, rightTime, rightOther)
+      }, Seq(sliding, rightKey, rightTime, rightOther),
+      new TestStreamingRelation(Seq(rightKey, rightTime, rightOther))))
+    val (shorter, shorterWindow) = beforeWatermark(windowOf(
+      windowEnd(tenSeconds / 2, tenSeconds, windowTime = rightTime)))
+    val (ofOther, ofOtherWindow) = beforeWatermark(windowOf(
+      windowEnd(tenSeconds, tenSeconds, windowTime = rightOther)))
+    val (backward, backwardWindow) = beforeWatermark(windowOf(forward(rightTime, -10)))
+    val readEnd = Alias(endOf(tumblingWindow), "rc")()
+    val leftWindow = AttributeReference("lw", windowType)().withMetadata(watermarkMetadata)
+    Seq(
+      ("the end of a tumbling window", tumbling, endOf(tumblingWindow), true, Seq(leftKey, lt)),
+      ("the end of a session window", session, endOf(sessionWindow), true, Seq(leftKey, lt)),
+      ("the end of a renamed sliding window", renamedSliding, endOf(renamedSlidingWindow), true,
+        Seq(leftKey, lt)),
+      ("a whole tumbling window", tumbling, tumblingWindow, true, Seq(leftKey, leftWindow)),
+      ("a column that reads the end of a tumbling window after the watermark",
+        Project(Seq(rightKey, readEnd), tumbling), readEnd.toAttribute, true, Seq(leftKey, lt)),
+      ("the end of a window shorter than its slide", shorter, endOf(shorterWindow), false,
+        Seq(leftKey, lt)),
+      ("the end of a window of another column", ofOther, endOf(ofOtherWindow), false,
+        Seq(leftKey, lt)),
+      ("the end of a window shifted backward", backward, endOf(backwardWindow), false,
+        Seq(leftKey, lt))
+    ).foreach { case (name, right, key, supported, leftColumns) =>
+      val plan = new TestStreamingRelation(leftColumns).join(right, joinType = LeftOuter,
+        condition = Some(leftColumns(1) === key))
+      val testName = s"LeftOuter join on a right key from $name that the right input computes " +
+        "before its watermark"
+      if (supported) {
+        assertSupportedInStreamingPlan(testName, plan, OutputMode.Append())
+      } else {
+        assertNotSupportedInStreamingPlan(testName, plan, OutputMode.Append(),
+          Seq("without a watermark on the right input"),
+          condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
+      }
+    }
+
     // With a watermarked equality key, eviction removes a left row when its key lbw is at or below
     // the watermark. A condition that bounds lbw from below by the right watermark keeps every
     // later right row that passes late-row filtering from matching such a row.
@@ -1000,6 +1063,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       ("lb >= rb", LeftOuter, lbw === rd && lbw >= rbw),
       ("lb > rb + 1 second", LeftOuter, lbw === rd && lbw > plusSeconds(rbw, 1)),
       ("rb <= lb", LeftOuter, lbw === rd && rbw <= lbw),
+      ("rb < lb", LeftOuter, lbw === rd && rbw < lbw),
       ("lb between rb and rb + 1 hour", LeftOuter,
         lbw === rd && lbw >= rbw && lbw <= plusSeconds(rbw, 3600)),
       ("lb >= rb", LeftSemi, lbw === rd && lbw >= rbw),
@@ -1014,6 +1078,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       ("lb >= rb - 1 second", lbw === rd && lbw >= plusSeconds(rbw, -1)),
       ("lb >= rd, a column without a watermark", lbw === rd && lbw >= rd),
       ("lb <= rb only", lbw === rd && lbw <= rbw),
+      ("lb < rb only", lbw === rd && lbw < rbw),
       ("lo >= rb, on another column", lbw === rd && lo >= rbw)
     ).foreach { case (bound, condition) =>
       assertNotSupportedInStreamingPlan(

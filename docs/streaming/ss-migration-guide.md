@@ -102,7 +102,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   [SPARK-61382](https://issues.apache.org/jira/browse/SPARK-61382) for more details.)
 
 - Since Spark 4.5, a streaming query with a stream-stream left outer, left semi, right outer or
-  full outer join fails in its first micro-batch unless the watermark of the other input bounds
+  full outer join fails when it starts unless the watermark of the other input bounds
   the state of each input whose unmatched rows the join outputs with NULLs or, in a left semi
   join, drops: the left input of a left outer or left semi join, the right input of a right outer
   join, and both inputs of a full outer join, as the join support table of the programming guide
@@ -114,14 +114,34 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   column. A full outer join needs watermarks on both inputs. To fix such a query, define a
   watermark on the other input, and write the equality that the error message names so that its
   side for that input is the input's event-time column or the end of its window, optionally
-  shifted forward by a constant, for example by moving a backward shift to the other side. For a
-  key computed by a function of that column, compute it in a projection of the other input before
-  the join, and define the watermark on the computed column. With a watermarked equality key,
-  eviction uses only that key, so a range condition counts only when it bounds this input's side
-  of that equality from below by the other input's event-time column, optionally shifted forward,
-  such as `leftTime >= rightTime`; a join without a watermarked equality key can instead bound the
-  state by any range condition between the two inputs' event-time columns. Queries restarted from
-  checkpoints written by earlier versions keep running and only log a warning.
+  shifted forward by a constant, for example by moving a backward shift to the other side. With a
+  watermarked equality key, eviction uses only that key, so a range condition counts only when it
+  bounds this input's side of that equality from below by the other input's event-time column,
+  optionally shifted forward, such as `leftTime >= rightTime`. A join without a watermarked
+  equality key can instead bound the state by a range condition that bounds this input's
+  event-time column from below by the other input's, such as
+  `leftTime >= rightTime - INTERVAL 1 HOUR`, which a full outer join needs for both inputs.
+
+  The check also rejects some correct joins whose keys it cannot prove bounded, such as a key
+  computed by a UDF of the event time, an event time shifted by a column, or a key computed below
+  an Expand other than a sliding window. For such a join, compute the key in a projection of that
+  input before the join, and define the watermark on the computed column instead of on the
+  event-time column, so that late-row filtering bounds the key itself.
+
+  As a last resort for such a correct join, set
+  `spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection` to `true` before the query
+  first starts. The query then runs as in earlier versions, and the check only logs a warning.
+  That is safe only if every later row of the other input that is not late has a key above the
+  watermark; otherwise the join loses matches. The conf is not meant for a join that never evicts
+  an input: such a join never outputs that input's unmatched rows, whatever the conf is set to.
+
+  The checkpoint records the value when the query first starts:
+  - A new checkpoint records the session's value, `false` by default.
+  - A restart keeps the recorded value, whatever the session sets.
+  - A checkpoint written by an earlier version has no value and restores `true`, so queries
+    restarted from it keep running and only log a warning. To fix such a query by changing its
+    join condition, start the fixed query from a new checkpoint, because the join's state stores
+    its rows by the values of the equality's keys.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

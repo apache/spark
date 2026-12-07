@@ -65,6 +65,9 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *                             StatefulOperatorStateInfo on every subsequent batch
  * @param pushedFilterRewrites the rewrites of the pushed filters of the query, which its
  *                             micro-batches share, see StreamingV2ScanPushDown.checkPushedFilters
+ * @param watermarkDirectionCheckedAtStart whether the watermark direction check of stream-stream
+ *                                         joins ran when the execution started, see
+ *                                         StreamStreamJoinWatermarkDirectionStartupCheck
  * @param streamingPlanForChecks the query's streaming plan, in which every source is still its
  *                               relation, for the checks of the first micro-batch of a run
  */
@@ -92,6 +95,7 @@ class IncrementalExecution(
     val isRealTimeMode: Boolean = false,
     pushedFilterRewrites: StreamingV2ScanPushDown.PushedFilterRewrites =
       new StreamingV2ScanPushDown.PushedFilterRewrites,
+    watermarkDirectionCheckedAtStart: Boolean = false,
     streamingPlanForChecks: Option[LogicalPlan] = None)
   extends QueryExecution(sparkSession, logicalPlan, mode = mode,
     shuffleCleanupModeOpt =
@@ -158,12 +162,14 @@ class IncrementalExecution(
     // query started, which the plan must still apply to all the rows that it reads, see
     // StreamingV2ScanPushDown.
     StreamingV2ScanPushDown.checkPushedFilters(sparkSession, optimized, pushedFilterRewrites)
-    // Unlike the other unsupported operation checks, which run when the query starts, this one
-    // runs once the confs of the checkpoint are restored, on the join keys that eviction uses.
-    // It reads the optimized streaming plan, not this micro-batch's: a source without data in
-    // this micro-batch is an empty relation, into which the optimizer folds the columns that the
-    // input computes above it, so the verdict would depend on which sources have data.
-    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled &&
+    // The watermark direction check runs when the execution starts. When the optimization there
+    // fails, it runs here instead, once the confs of the checkpoint are restored, on the join
+    // keys that eviction uses. It reads the optimized streaming plan, not this micro-batch's: a
+    // source without data in this micro-batch is an empty relation, into which the optimizer
+    // folds the columns that the input computes above it, so the verdict would depend on which
+    // sources have data.
+    if (isFirstBatch && !watermarkDirectionCheckedAtStart &&
+        sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled &&
         UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck(
           streamingPlanForChecks.getOrElse(optimized))) {
       val checkedPlan = streamingPlanForChecks.flatMap(optimizeForStartupCheck).getOrElse(optimized)
