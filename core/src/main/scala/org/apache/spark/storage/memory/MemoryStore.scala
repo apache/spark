@@ -382,7 +382,7 @@ private[spark] class MemoryStore(
           this,
           serializerManager,
           blockId,
-          valuesHolder.serializationStream,
+          valuesHolder.serializationStreamForPartialBlock,
           valuesHolder.redirectableStream,
           unrollMemoryUsedByThisBlock,
           memoryMode,
@@ -773,6 +773,24 @@ private class SerializedValuesHolder[T](
       // No holder reaches the caller to clean up, so close the compressed stream here.
       redirectableStream.setOutputStream(OutputStream.nullOutputStream())
       try compressedStream.close() finally bbos.dispose()
+    }
+  }
+
+  // A partial block may need to close the serializer during discard. If the serializer fails to
+  // flush, close the compression stream directly, just as closeOnFailure does for this holder.
+  def serializationStreamForPartialBlock: SerializationStream = new SerializationStream {
+    override def writeObject[U: ClassTag](value: U): SerializationStream = {
+      serializationStream.writeObject(value)
+      this
+    }
+
+    override def flush(): Unit = serializationStream.flush()
+
+    override def close(): Unit = Utils.tryWithSafeFailureCallback {
+      serializationStream.close()
+    } {
+      redirectableStream.setOutputStream(OutputStream.nullOutputStream())
+      compressedStream.close()
     }
   }
 

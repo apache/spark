@@ -761,6 +761,36 @@ class MemoryStoreSuite
     }
   }
 
+  test("SPARK-62048: a killed put closes compression when discarding the serializer fails") {
+    val ser = new KryoSerializer(new SparkConf(false))
+    val (memoryStore, _) = makeMemoryStore(12000, closeTrackingSerializerManager(ser = ser))
+    val tc = TaskContext.empty()
+    TaskContext.setTaskContext(tc)
+    try {
+      // Kryo buffers this value, so the injected write failure occurs during discard's close.
+      val values = Iterator.fill[Any](10) {
+        tc.markInterrupted("test kill")
+        Thread.currentThread().interrupt()
+        CloseTrackingCompressionCodec.failWrites = true
+        new Array[Byte](10)
+      }
+      val e = intercept[TaskKilledException] {
+        memoryStore.putIteratorAsBytes(rdd(0, 0), values, ClassTag.Any, MemoryMode.ON_HEAP)
+      }
+      assert(e.reason === "test kill")
+      assert(e.getSuppressed.length === 1)
+      assert(e.getSuppressed.head.getMessage.contains(
+        CloseTrackingCompressionCodec.writeFailureMessage))
+      assert(CloseTrackingCompressionCodec.opened.get === 1)
+      assert(CloseTrackingCompressionCodec.closed.get === 1)
+      assert(memoryStore.currentUnrollMemoryForThisTask === 0)
+    } finally {
+      CloseTrackingCompressionCodec.failWrites = false
+      Thread.interrupted()
+      TaskContext.unset()
+    }
+  }
+
   test("SPARK-62048: putIteratorAsBytes closes the compression stream when closing the " +
       "serializer fails") {
     // Kryo buffers its output until close, so a write failure surfaces when the serializer is
