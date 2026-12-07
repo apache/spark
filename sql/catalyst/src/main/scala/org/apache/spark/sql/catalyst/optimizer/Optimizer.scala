@@ -1726,6 +1726,9 @@ object ColumnPruning extends Rule[LogicalPlan] {
     // prune unrequired nested fields from `Generate`.
     case GeneratorNestedColumnAliasing(rewrittenPlan) => rewrittenPlan
 
+    // Nothing left to prune: the Generate case above already ran the generic case's check.
+    case p @ Project(_, _: Generate) => p
+
     // Pass through only the columns of the child of a Python UDF evaluation that the parent uses,
     // and prune the child to those and the arguments of the UDFs. The child is pruned here, as
     // the rule does not visit this Project again.
