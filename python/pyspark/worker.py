@@ -115,6 +115,10 @@ def report_init_response(
     payload = json.dumps(response, separators=(",", ":")).encode("utf-8")
     write_int(SpecialLengths.START_OF_INIT_RESPONSE, outfile)
     write_with_length(payload, outfile)
+    # The JVM withholds rows until it reads this response, and the worker reads rows next.
+    # Flush so neither side waits for the other.
+    # The JVM timestamps this response to measure initialization.
+    outfile.flush()
 
 
 def invoke_udf(message_receiver: SparkMessageReceiver, outfile: BinaryIO):
@@ -280,6 +284,7 @@ def invoke_udf(message_receiver: SparkMessageReceiver, outfile: BinaryIO):
 
                 with WorkerSamplingProfiler(
                     sampling_interval=runner_conf.udf_profiler_sampling_interval,
+                    aggregation=runner_conf.udf_profiler_sampling_aggregation,
                     task_context=task_context,
                 ) as profiler:
                     run_process()

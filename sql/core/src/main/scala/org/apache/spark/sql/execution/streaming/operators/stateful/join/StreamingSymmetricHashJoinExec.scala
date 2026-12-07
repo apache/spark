@@ -26,7 +26,8 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, GenericInternalRow, JoinedRow, Literal, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, JoinedRow, Literal, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical._
@@ -221,6 +222,14 @@ case class StreamingSymmetricHashJoinExec(
       .forall(types => DataTypeUtils.sameType(types._1, types._2)),
     "Join keys from two sides should have same length and types")
 
+  // ExtractEquiJoinKeys rewrites both sides of `<=>` at the same ordinal, and both sides have the
+  // same key types, so the left keys give the ordinals of both sides that a NULL makes
+  // unmatchable.
+  private val nullCheckedKeyOrdinals: Seq[Int] = {
+    val alwaysNullKeys = ExtractEquiJoinKeys.nullSafeKeysWithNullDefault(leftKeys)
+    leftKeys.indices.filterNot(alwaysNullKeys.contains)
+  }
+
   private val storeConf = new StateStoreConf(conf)
   private val hadoopConfBcast =
     SerializableConfiguration.broadcast(
@@ -228,6 +237,10 @@ case class StreamingSymmetricHashJoinExec(
       SessionState.newHadoopConf(sparkContext.hadoopConfiguration, conf))
   private val allowMultipleStatefulOperators =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
+  private val inexactCutoffTermsAsExact =
+    conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT)
+  private val seesThroughUnixTimeFunctions =
+    !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
 
   private val useVirtualColumnFamilies = stateFormatVersion >= 3
 
@@ -730,6 +743,16 @@ case class StreamingSymmetricHashJoinExec(
 
     private[this] val keyGenerator = UnsafeProjection.create(joinKeys, inputAttributes)
 
+    // Without the setting, only a NULL watermarked key is skipped, as before Spark 4.5.
+    private[this] val hasNullKey: UnsafeRow => Boolean =
+      if (!conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)) {
+        key => joinKeyOrdinalForWatermark.exists(key.isNullAt)
+      } else if (nullCheckedKeyOrdinals.size == joinKeys.size) {
+        _.anyNull
+      } else {
+        key => nullCheckedKeyOrdinals.exists(key.isNullAt)
+      }
+
     private[this] val stateKeyWatermarkPredicateFunc = stateWatermarkPredicate match {
       case Some(JoinStateKeyWatermarkPredicate(expr, _, _)) =>
         // inputSchema can be empty as expr should only have BoundReferences and does not require
@@ -751,9 +774,23 @@ case class StreamingSymmetricHashJoinExec(
     private[this] val allowMultipleStatefulOperators: Boolean =
       conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
-    // V4 range scan for time-interval joins (SPARK-55147). Extracts constant interval
-    // offsets from the join condition using getStateValueWatermark(eventWatermark=0).
-    // The -1 eviction adjustment widens range by ~1ms/side; postJoinFilter handles exact bounds.
+    // For the right side of a left semi join: whether a cutoff at the late-events watermark that
+    // is exact today shows that no left row passing late filtering can match a key and row.
+    private[this] lazy val noLeftRowCanMatch: (UnsafeRow, UnsafeRow) => Boolean =
+      if (joinType == LeftSemi && joinSide == RightSide) {
+        val (keyCutoff, valueCutoff) = getLeftSemiExactRightCutoffs(left.output, right.output,
+          leftKeys, rightKeys, condition.full, eventTimeWatermarkForLateEvents,
+          useFirstEventTimeColumn = !allowMultipleStatefulOperators)
+        val keyFunc = keyCutoff.map(Predicate.create(_, Seq.empty).eval _)
+        val valueFunc = valueCutoff.map(Predicate.create(_, inputAttributes).eval _)
+        (key, row) => keyFunc.exists(_(key)) || valueFunc.exists(_(row))
+      } else {
+        (_, _) => false
+      }
+
+    // V4 range scan for time-interval joins (SPARK-55147). Takes the offsets of the other side's
+    // event time from the comparisons of the join condition that give them exactly; see
+    // StreamingJoinHelper.getRangeScanOffsets. postJoinFilter handles exact bounds.
     private[this] val scanRangeOffsets: Option[(Long, Long)] = {
       val isV4TimeIntervalJoin = stateFormatVersion >= 4 && (stateWatermarkPredicate match {
         case Some(_: JoinStateValueWatermarkPredicate) => true
@@ -772,19 +809,14 @@ case class StreamingSymmetricHashJoinExec(
         // Bounds on other columns cannot limit this scan. If either event-time bound is
         // missing, scan all rows for the join key.
         val thisEventTime = WatermarkSupport.findEventTimeColumn(
-          thisSideAttrs, !allowMultipleStatefulOperators).toSeq
+          thisSideAttrs, !allowMultipleStatefulOperators)
         val otherEventTime = WatermarkSupport.findEventTimeColumn(
-          otherSideAttrs, !allowMultipleStatefulOperators).toSeq
-        val lowerBoundMs = StreamingJoinHelper.getStateValueWatermark(
-          AttributeSet(otherEventTime), AttributeSet(thisEventTime), condition.full, Some(0L))
-        val upperBoundMs = StreamingJoinHelper.getStateValueWatermark(
-          AttributeSet(thisEventTime), AttributeSet(otherEventTime), condition.full, Some(0L))
-
-        (lowerBoundMs, upperBoundMs) match {
-          case (Some(lower), Some(upper)) =>
-            Some((lower * 1000L, -upper * 1000L)) // ms -> us
-          case _ => None
-        }
+          otherSideAttrs, !allowMultipleStatefulOperators)
+        for {
+          thisTime <- thisEventTime
+          otherTime <- otherEventTime
+          offsets <- StreamingJoinHelper.getRangeScanOffsets(condition.full, thisTime, otherTime)
+        } yield offsets
       }
     }
 
@@ -876,8 +908,16 @@ case class StreamingSymmetricHashJoinExec(
         // condition no matter what other side row it's matched with. This allows us to avoid
         // adding it to the state, and generate an outer join row immediately (or do nothing in
         // the case of inner join).
-        if (preJoinFilter(thisRow)) {
-          val key = keyGenerator(thisRow)
+        val key = if (preJoinFilter(thisRow)) keyGenerator(thisRow) else null
+        // A row whose join key has a NULL can never match, as in a batch join, and eviction by a
+        // NULL watermarked key may never reach it, so it is handled as a row that fails the pre
+        // join filter. Null-safe equality compares keys that are not NULL, except for operands
+        // whose type's default is NULL, whose coalesce keys `hasNullKey` leaves out.
+        // Rows with a NULL watermarked key that a checkpoint already holds stay in state on state
+        // formats V1 to V3, which never evict them, and they are not matched again. V4 evicts
+        // them in the first batch of each run, whose eviction scan starts at the beginning of its
+        // timestamp index.
+        if (key != null && !hasNullKey(key)) {
           // If the join type is Left Semi and this is the right side, we can remove the matched
           // row from the other (left) side's state, since the row won't be produced anymore for
           // the following input rows.
@@ -925,7 +965,18 @@ case class StreamingSymmetricHashJoinExec(
         //   is done at this point. That said, input can be skipped to be added to the state store
         //   if input is going to be evicted in this batch. Though, input should be added to the
         //   state store if it's right outer join or full outer join, as unmatched output is
-        //   handled during state eviction.
+        //   handled during state eviction. A left semi join processes the right side first, so
+        //   the left input of this batch has not probed it yet: an input this batch evicts is
+        //   added, and the eviction at the end of the batch removes it, unless a cutoff at the
+        //   late-events watermark that is exact today shows no left row passing late filtering
+        //   can match it (see getLeftSemiExactRightCutoffs). Those cutoffs use the earlier
+        //   counting, which counts a day as 24 hours and reads truncating casts as exact, so they
+        //   leave out whole days in a time zone with daylight saving time and truncating casts.
+        //   Under either counting, a bound on another right column gives no exact cutoff, since
+        //   the join applies it to the right event time.
+        //   TODO(SPARK-61344): skip such inputs for a bound on another right column too once its
+        //   cutoff is exact. Skipping them for whole days and casts with the lower cutoffs of new
+        //   checkpoints is separate open work.
         val isLeftSemiWithMatch = joinType == LeftSemi && joinSide == LeftSide && iteratorNotEmpty
         val shouldAddToState = if (isLeftSemiWithMatch) {
           false
@@ -939,6 +990,8 @@ case class StreamingSymmetricHashJoinExec(
             !stateKeyWatermarkPredicateFunc(key) && !stateValueWatermarkPredicateFunc(thisRow)
 
           isNotEvictingInThisBatch ||
+            // if a left row of this batch, which probes after this side, can still match it
+            (joinType == LeftSemi && !noLeftRowCanMatch(key, thisRow)) ||
             // if the input is producing "unmatched row" in this batch
             (
               (joinType == RightOuter && !iteratorNotEmpty) ||
@@ -1158,7 +1211,7 @@ case class StreamingSymmetricHashJoinExec(
     val (leftStateWatermark, rightStateWatermark) =
       StreamingSymmetricHashJoinHelper.getStateWatermark(
         left.output, right.output, leftKeys, rightKeys, condition.full, Some(inputWatermarkMs),
-        !allowMultipleStatefulOperators)
+        !allowMultipleStatefulOperators, inexactCutoffTermsAsExact, seesThroughUnixTimeFunctions)
 
     if (joinType == LeftSemi) {
       // Only left columns are output. Without a watermarked left column, the watermark is lost;

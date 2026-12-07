@@ -113,9 +113,11 @@ Mathematical Functions
     expm1
     factorial
     floor
+    gcd
     greatest
     hex
     hypot
+    lcm
     least
     ln
     log
@@ -144,10 +146,12 @@ Mathematical Functions
     tan
     tanh
     truncate
+    try_abs
     try_add
     try_divide
     try_mod
     try_multiply
+    try_negative
     try_subtract
     unhex
     uniform

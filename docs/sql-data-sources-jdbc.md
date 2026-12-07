@@ -1,7 +1,6 @@
 ---
 layout: global
 title: JDBC To Other Databases
-displayTitle: JDBC To Other Databases
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -439,10 +438,6 @@ If the requirements are not met, please consider using the <code>JdbcConnectionP
 
 <div data-lang="java"  markdown="1">
 {% include_example jdbc_dataset java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-{% include_example jdbc_dataset r/RSparkSQLExample.R %}
 </div>
 
 <div data-lang="SQL"  markdown="1">
