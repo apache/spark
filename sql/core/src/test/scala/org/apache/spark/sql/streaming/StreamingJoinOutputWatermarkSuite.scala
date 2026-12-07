@@ -176,6 +176,40 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
+  // The left watermark is on a join key, so eviction removes right rows once rightTime minus a
+  // second is at or below the watermark, which keeps every stored rightTime above it.
+  test("accept a join keyed on its event time minus an interval before a window on that time") {
+    withJoinConf {
+      val (leftInput, rightInput, result) = countJoined(
+        "leftKey = rightKey AND leftTime = rightTime - INTERVAL 1 SECOND", "rightTime")
+      testStream(result)(
+        MultiAddData(leftInput, (1, 4L))(rightInput, (1, 5L)), CheckNewAnswer(),
+        MultiAddData(leftInput, (2, 40L))(rightInput, (2, 41L)), CheckNewAnswer(),
+        AddData(rightInput, (9, 42L)), CheckNewAnswer((0L, 1L)),
+        MultiAddData(leftInput, (3, 100L))(rightInput, (3, 101L)), CheckNewAnswer(),
+        AddData(rightInput, (9, 102L)), CheckNewAnswer((40L, 1L)))
+    }
+  }
+
+  // inline generates leftTime only from the left time, so the window gets every joined row,
+  // although the other field of the struct reads the right input, which has no cutoff.
+  test("a range join bounded on one side only before inline over a struct of both inputs") {
+    withJoinConf {
+      val (leftInput, left) = input("left")
+      val (rightInput, right) = input("right")
+      val result = left.join(right, expr(oneSidedRange))
+        .select(inline(array(struct($"leftTime", $"rightKey"))))
+        .groupBy(window($"leftTime", "10 seconds")).agg(sum($"rightKey").as("keys"))
+        .select($"window.start".cast("long"), $"keys")
+      testStream(result)(
+        MultiAddData(leftInput, (1, 5L))(rightInput, (1, 8L)), CheckNewAnswer(),
+        MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
+        AddData(rightInput, (2, 41L)), CheckNewAnswer((0L, 1L)),
+        MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
+        AddData(rightInput, (3, 101L)), CheckNewAnswer((40L, 4L)))
+    }
+  }
+
   // The left watermark is on a join key, so eviction removes right rows by their key rightTs,
   // which does not bound their event time rightTime.
   test("reject a join with a watermark in its keys before a window on another time") {
@@ -252,7 +286,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // Needs SPARK-61381, which lets eviction solve a range through unix_micros. A right row can only
+  // Needs SPARK-62662, which lets eviction solve a range through unix_micros. A right row can only
   // join a left row with a smaller time, so an old right row such as (2, 3) never joins a new left
   // row, and the window on the right time gets every joined row.
   test("accept a range join bounded through unix_micros before a window on the bounded time") {

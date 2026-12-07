@@ -23,7 +23,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CurrentDate, CurrentTimestampLike, Expression, GetStructField, GroupingSets, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CreateArray, CreateNamedStruct, CurrentDate, CurrentTimestampLike, Expression, GroupingSets, Inline, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
@@ -184,7 +184,7 @@ object UnsupportedOperationChecker extends Logging {
       plan.foreach { subPlan =>
         if (dropsLateRows(subPlan) && !failsWithMultipleEventTimeColumns(subPlan)) {
           subPlan.foreach {
-            case j: Join if j ne subPlan =>
+            case j: Join if (j ne subPlan) && !failsWithMultipleEventTimeColumns(j) =>
               lazy val sources = eventTimeSources(subPlan, j)
               joinInputWithoutStateCutoff(j, input => sources.includes(input)).foreach {
                 case (side, fix) =>
@@ -212,10 +212,13 @@ object UnsupportedOperationChecker extends Logging {
   // An input of a stream-stream join with an event time but no state cutoff on it, as eviction
   // derives it. With a watermark in the join keys, eviction removes the rows of each input by its
   // key at the position that [[StreamingJoinHelper.findJoinKeyOrdinalForWatermark]] finds, so the
-  // input has a cutoff on its event time only when that key is its event-time column, or the end
-  // of its window. Otherwise, a range condition that bounds the input by the watermark of the
-  // other input gives one. Eviction only uses a top-level event-time column, so an input whose
-  // event time is only nested in a struct, array or map has no cutoff. A left semi join only
+  // input has a cutoff on its event time only when that key is never above its event time, as
+  // [[StreamingJoinHelper.isKeyNeverAboveEventTime]] decides; a key that can be above it gives
+  // none. Otherwise, a range condition that bounds the input by the watermark of the other input
+  // gives one. Eviction only uses a top-level event-time column, so an input whose event time is
+  // only nested in a struct, array or map has no cutoff, unless its key reaches that event time
+  // and equals the other input's event time, as
+  // [[StreamingJoinHelper.isNestedKeyBoundedByOtherEventTime]] decides. A left semi join only
   // emits left rows. Returns the side, and how to give it a cutoff.
   private def joinInputWithoutStateCutoff(
       join: Join, counts: LogicalPlan => Boolean): Option[(String, String)] = join match {
@@ -232,42 +235,37 @@ object UnsupportedOperationChecker extends Logging {
       val seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
         SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
       def hasCutoff(input: LogicalPlan, other: LogicalPlan, key: Option[Expression]) = key match {
-        case Some(k) => isEventTimeOrWindowEnd(k, input.output.filter(hasEventTimeCol))
+        case Some(k) => StreamingJoinHelper.isKeyNeverAboveEventTime(k, input)
         case None => StreamingJoinHelper.getStateValueWatermark(input.outputSet, other.outputSet,
           condition, Some(1000000), inexactTermsAsExact, seesThroughUnixTimeFunctions).isDefined
       }
-      Seq(("left", left, right, evictionKeys.map(_._1)),
-        ("right", right, left, evictionKeys.map(_._2)))
+      def nestedHasCutoff(
+          input: LogicalPlan, other: LogicalPlan, keys: Option[(Expression, Expression)]) =
+        keys.exists { case (key, otherKey) =>
+          StreamingJoinHelper.isNestedKeyBoundedByOtherEventTime(key, input, otherKey, other)
+        }
+      Seq(("left", left, right, evictionKeys), ("right", right, left, evictionKeys.map(_.swap)))
         .take(if (joinType == LeftSemi) 1 else 2)
         .collectFirst {
-          case (side, input, other, key) if input.output.exists(hasEventTimeCol) &&
-              !hasCutoff(input, other, key) && counts(input) => side -> key.map { k =>
-            s"Its state is evicted by its join key ${k.sql}, not by its event time, as the " +
-              "join keys have a watermark, so join that input on its event time there"
+          case (side, input, other, keys) if input.output.exists(hasEventTimeCol) &&
+              !hasCutoff(input, other, keys.map(_._1)) && counts(input) => side -> keys.map { k =>
+            s"Its state is evicted by its join key ${k._1.sql}, which can be above its event " +
+              "time, as the join keys have a watermark, so join that input on its event time there"
           }.getOrElse("Add a watermark in the join keys or a range condition that bounds that " +
             "input by the other input's watermark")
-          case (side, input, _, _) if !input.output.exists(hasEventTimeCol) &&
-              input.output.exists(a => nestsEventTime(a.dataType)) && counts(input) =>
-            side -> ("Its event time is only inside a struct, array or map column, which state " +
-              "eviction does not use, so keep it as a top-level column of that input and bound " +
-              "it by a range condition on the other input's watermark, or add a watermark in " +
-              "the join keys")
+          case (side, input, other, keys) if !input.output.exists(hasEventTimeCol) &&
+              input.output.exists(a => nestsEventTime(a.dataType)) && counts(input) &&
+              !nestedHasCutoff(input, other, keys) => side -> keys.map { k =>
+            s"Its state is evicted by its join key ${k._1.sql}, as the join keys have a " +
+              "watermark, while its event time is only inside a struct, array or map column, so " +
+              "join that input there on that event time, reached through struct fields only, or " +
+              "keep that time as a top-level column of that input"
+          }.getOrElse("Its event time is only inside a struct, array or map column, which state " +
+            "eviction does not use, so keep it as a top-level column of that input and bound it " +
+            "by a range condition on the other input's watermark, or add a watermark in the join " +
+            "keys")
         }
     case _ => None
-  }
-
-  // Whether `key` is the event-time column of an input, or the end of its window, so that
-  // evicting by the key bounds that event time. The watermark of a window tracks its end.
-  private def isEventTimeOrWindowEnd(key: Expression, eventTimes: Seq[Attribute]): Boolean = {
-    val column = key match {
-      case a: Attribute => Some(a)
-      case GetStructField(a: Attribute, ordinal, _) => a.dataType match {
-        case s: StructType if s.fieldNames.indexOf("end") == ordinal => Some(a)
-        case _ => None
-      }
-      case _ => None
-    }
-    column.exists(c => eventTimes.nonEmpty && eventTimes.forall(_.semanticEquals(c)))
   }
 
   private def nestsEventTime(dataType: DataType): Boolean = dataType match {
@@ -314,7 +312,8 @@ object UnsupportedOperationChecker extends Logging {
    *  - a node that the path reaches with no traced column, or that does not contain the join: the
    *    path ends at no column;
    *  - a projection, the expansion of a sliding window, or a generator: the path goes on with the
-   *    columns that the traced columns are computed from;
+   *    columns that the traced columns are computed from; for inline over an array of structs
+   *    that it builds, a generated column comes only from the values at its position in them;
    *  - a union: the path goes on into each of its inputs, with the columns at the same positions;
    *  - the event-time column that transformWithState names: the path ends there for that column,
    *    as Spark fails the query when transformWithState emits a row at or below the watermark;
@@ -330,6 +329,15 @@ object UnsupportedOperationChecker extends Logging {
    *    with [[FromAnyJoinInput]] of that node.
    */
   private def eventTimeSources(operator: LogicalPlan, join: Join): JoinEventTimeSources = {
+    // The nodes, by identity, that hold the join: the join and its ancestors below `operator`.
+    val holdsJoin = java.util.Collections.newSetFromMap(
+      new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean])
+    def markHolders(p: LogicalPlan): Boolean = {
+      val holds = (p eq join) | p.children.map(markHolders).contains(true)
+      if (holds) holdsJoin.add(p)
+      holds
+    }
+    markHolders(operator)
     def traceAll(paths: Seq[(LogicalPlan, Seq[Attribute])]): JoinEventTimeSources =
       paths.foldLeft[JoinEventTimeSources](FromJoinColumns(AttributeSet.empty)) {
         case (untraced: FromAnyJoinInput, _) => untraced
@@ -337,7 +345,7 @@ object UnsupportedOperationChecker extends Logging {
       }
     def trace(plan: LogicalPlan, attrs: AttributeSet): JoinEventTimeSources = plan match {
       case p if p eq join => FromJoinColumns(attrs)
-      case p if attrs.isEmpty || !p.exists(_ eq join) => FromJoinColumns(AttributeSet.empty)
+      case p if attrs.isEmpty || !holdsJoin.contains(p) => FromJoinColumns(AttributeSet.empty)
       case Project(list, child) =>
         trace(child, AttributeSet(list.filter(e => attrs.contains(e.toAttribute))
           .flatMap(_.references)))
@@ -345,24 +353,33 @@ object UnsupportedOperationChecker extends Logging {
         trace(child, AttributeSet(output.indices.filter(i => attrs.contains(output(i)))
           .flatMap(i => projections.flatMap(_(i).references))))
       case g: Generate =>
-        val generated = AttributeSet(g.generatorOutput)
-        val read =
-          if (attrs.exists(generated.contains)) g.generator.references else AttributeSet.empty
-        trace(g.child, (attrs -- g.generatorOutput) ++ read)
+        val generated = g.generatorOutput
+        val read = g.generator match {
+          case Inline(CreateArray(elements, _))
+              if elements.forall(_.isInstanceOf[CreateNamedStruct]) =>
+            val structs = elements.collect { case s: CreateNamedStruct => s }
+            AttributeSet(generated.indices.filter(i => attrs.contains(generated(i)))
+              .flatMap(i => structs.flatMap(_.valExprs(i).references)))
+          case generator if generated.exists(attrs.contains) => generator.references
+          case _ => AttributeSet.empty
+        }
+        trace(g.child, (attrs -- generated) ++ read)
       case u: Union =>
         val positions = u.output.indices.filter(i => attrs.contains(u.output(i)))
         traceAll(u.children.map(c => c -> positions.map(c.output)))
       case UpdateEventTimeWatermarkColumn(eventTime, _, child)
           if attrs.contains(eventTime) && isTransformWithStateOutput(child) =>
         trace(child, attrs -- Seq(eventTime))
-      case p if dropsLateRows(p) && attrs.forall { a =>
+      case p if dropsLateRows(p) && {
           val own = AttributeSet(p.children.flatMap(lateRowColumns(p, _)))
-          p match {
-            case agg: Aggregate => agg.aggregateExpressions.exists { e =>
-              e.toAttribute.exprId == a.exprId && e.references.nonEmpty &&
-                e.references.subsetOf(own)
+          attrs.forall { a =>
+            p match {
+              case agg: Aggregate => agg.aggregateExpressions.exists { e =>
+                e.toAttribute.exprId == a.exprId && e.references.nonEmpty &&
+                  e.references.subsetOf(own)
+              }
+              case _ => own.contains(a)
             }
-            case _ => own.contains(a)
           }
         } => FromJoinColumns(AttributeSet.empty)
       case p if !isStatefulOperation(p) =>

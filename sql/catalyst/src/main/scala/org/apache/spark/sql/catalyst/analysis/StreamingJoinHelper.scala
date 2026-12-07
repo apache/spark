@@ -28,7 +28,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -166,7 +166,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * then it will never consider joining keys that are < state key watermark (i.e. event time
    * watermark). On the other side (i.e. right side), even if there is no watermark defined,
    * there has to be an equivalent column (i.e., timestamp). And any right side data that has the
-   * timestamp < watermark will not match with left side data, as the left side get
+   * timestamp < watermark will not match with left side data, as the left side gets
    * filtered with the explicitly defined watermark. So, the watermark in timestamp column in
    * left side keys effectively causes the timestamp on the right side to have a watermark.
    * We will use the ordinal of the left timestamp in the left keys to find the corresponding
@@ -182,6 +182,101 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
       }
     }
+  }
+
+  /**
+   * Whether evicting the state rows of `input` once its join key `key` is at or below the
+   * watermark keeps every top-level event time of `input` above the watermark, because the key is
+   * never above it. The key can be the event time, the field named `end` of its watermarked
+   * window, the event time plus a constant interval with no positive part, a truncation of the
+   * event time, or a column that `input` computes as one of these, followed through its
+   * projections and filters only. Any other key can be above the event time, so the event time
+   * has no cutoff.
+   */
+  def isKeyNeverAboveEventTime(key: Expression, input: LogicalPlan): Boolean = {
+    val eventTimes = input.output.filter(_.metadata.contains(delayKey))
+    eventTimes.nonEmpty && eventTimes.forall(neverAbove(key, _, input))
+  }
+
+  private def neverAbove(expr: Expression, eventTime: Attribute, plan: LogicalPlan): Boolean =
+    expr match {
+      case a: Attribute if a.semanticEquals(eventTime) => true
+      case GetStructField(a: Attribute, ordinal, _) if a.semanticEquals(eventTime) =>
+        a.dataType match {
+          case s: StructType => s.fieldNames.indexOf("end") == ordinal
+          case _ => false
+        }
+      case TimestampAddInterval(start, interval, _) =>
+        hasNoPositivePart(interval) && neverAbove(start, eventTime, plan)
+      case TimestampAddYMInterval(start, interval, _) =>
+        hasNoPositivePart(interval) && neverAbove(start, eventTime, plan)
+      case TruncTimestamp(_, timestamp, _) => neverAbove(timestamp, eventTime, plan)
+      case a: Attribute => definition(a, plan).exists { case (definedBy, child) =>
+        neverAbove(definedBy, eventTime, child)
+      }
+      case _ => false
+    }
+
+  // The expression that a projection of `plan` computes `column` from, and that projection's
+  // input, found through projections and filters only.
+  private def definition(
+      column: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] = plan match {
+    case Project(list, child) => list.find(_.exprId == column.exprId).flatMap {
+      case Alias(definedBy, _) => Some(definedBy -> child)
+      case _ => definition(column, child)
+    }
+    case Filter(_, child) => definition(column, child)
+    case _ => None
+  }
+
+  private def hasNoPositivePart(interval: Expression): Boolean = interval.foldable && {
+    interval.eval() match {
+      case c: CalendarInterval => c.months <= 0 && c.days <= 0 && c.microseconds <= 0
+      case micros: Long => micros <= 0
+      case months: Int => months <= 0
+      case _ => false
+    }
+  }
+
+  /**
+   * Whether evicting the state rows of `input`, whose event time is only nested, by its join key
+   * `key` keeps that event time above the watermark. It does when the key reaches the only nested
+   * event-time field of `input` through struct fields alone, from a top-level column, and the
+   * other input's key at that position, `otherKey`, is the only top-level event-time column of
+   * `other`. The nested event time has no late filter of its own, but in each joined row it equals
+   * that other key, which the other input's late filter and eviction keep above the watermark. A
+   * key through an array element or a map value bounds only that element.
+   */
+  def isNestedKeyBoundedByOtherEventTime(
+      key: Expression, input: LogicalPlan, otherKey: Expression, other: LogicalPlan): Boolean = {
+    val otherEventTimes = other.output.filter(_.metadata.contains(delayKey)).map(_.exprId)
+    def isStructPath(e: Expression): Boolean = e match {
+      case a: Attribute => input.outputSet.contains(a)
+      case GetStructField(child, _, _) => isStructPath(child)
+      case _ => false
+    }
+    val keyIsEventTimeField = key match {
+      case GetStructField(child, ordinal, _) => child.dataType match {
+        case s: StructType => s.fields(ordinal).metadata.contains(delayKey) && isStructPath(child)
+        case _ => false
+      }
+      case _ => false
+    }
+    val otherKeyIsEventTime = otherKey match {
+      case a: Attribute => otherEventTimes.distinct == Seq(a.exprId)
+      case _ => false
+    }
+    keyIsEventTimeField && otherKeyIsEventTime &&
+      input.output.map(a => nestedEventTimeFields(a.dataType)).sum == 1
+  }
+
+  private def nestedEventTimeFields(dataType: DataType): Int = dataType match {
+    case s: StructType => s.fields.map { f =>
+      (if (f.metadata.contains(delayKey)) 1 else 0) + nestedEventTimeFields(f.dataType)
+    }.sum
+    case a: ArrayType => nestedEventTimeFields(a.elementType)
+    case m: MapType => nestedEventTimeFields(m.keyType) + nestedEventTimeFields(m.valueType)
+    case _ => 0
   }
 
   /**

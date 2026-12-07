@@ -4834,7 +4834,8 @@ object SQLConf {
         "operations and these rows can be discarded. Please refer the programming guide doc for " +
         "more details. Once the issue is detected, Spark will throw analysis exception. " +
         "When this config is disabled, Spark will just print warning message for users. " +
-        "Prior to Spark 3.1.0, the behavior is disabling this config.")
+        "Prior to Spark 3.1.0, the behavior is disabling this config. Since Spark 4.5.0, it " +
+        "also covers the check of an operator that drops late rows after a stream-stream join.")
       .version("3.1.0")
       .booleanConf
       .createWithDefault(true)

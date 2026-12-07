@@ -148,13 +148,16 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   aggregation, deduplication or other operator that drops late rows follows a stream-stream join,
   and the operator's event time can come from an input of that join that has a watermark but whose
   join state is never evicted by that event time: no watermark in the join keys and no time range
-  that bounds it by the other input's watermark, or a watermark in the join keys while that
-  input's key is not its event time. Such a query could drop joined rows as late. This applies in append
-  and update modes. An input that has its event time only inside a struct, array or map column
-  counts as never evicted. Add a watermark in the join keys or a time range on that input, with
-  the event time as a top-level column; when the join keys already have a watermark, join that
-  input on its event time, or the end of its window, at that key position instead. Queries
-  restarted from checkpoints written before Spark 4.5 only log a warning.
+  that bounds it by the other input's watermark, or a watermark in the join keys while that input's
+  key can be above its event time. Such a query could drop joined rows as late. This applies in
+  append and update modes. An input that has its event time only inside a struct, array or map
+  column counts as never evicted, unless the join keys have a watermark and that input's key reaches
+  the event time through struct fields and equals the other input's event time. Add a watermark in
+  the join keys or a time range on that input, with the event time as a top-level column; when the
+  join keys already have a watermark, use instead a key at that position that is never above the
+  input's event time: the event time, the end of its window, the event time minus a constant
+  interval, or a truncation of it with date_trunc. Queries restarted from checkpoints written before
+  Spark 4.5 only log a warning.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
