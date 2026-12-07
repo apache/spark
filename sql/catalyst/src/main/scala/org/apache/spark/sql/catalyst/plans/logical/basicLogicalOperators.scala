@@ -2785,7 +2785,9 @@ object LateralJoin {
  *                                  streaming side, or built with
  *                                  spark.sql.legacy.asOfJoin.keepBothUsingColumns, is not
  *                                  marked, and `AsOfJoin.keepBothUsingColumns` clears the mark
- *                                  of each join it restores.
+ *                                  of each join it restores. The canonical form leaves the mark
+ *                                  out, so it is read on the analyzed plan, before a cache
+ *                                  replaces any part of it.
  */
 case class AsOfJoin(
     left: LogicalPlan,
@@ -2812,6 +2814,21 @@ case class AsOfJoin(
     s"Unsupported as-of join type $joinType")
 
   override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
+
+  // The mark changes neither the rows nor the columns of the join, so it does not keep a SQL ASOF
+  // JOIN USING and the same DataFrame join on column names from sharing a cache. Once the match
+  // condition is materialized, `asOfCondition` says whether exact matches count, so the canonical
+  // form leaves out `allowExactMatches` as well; a SQL join keeps it true even for `>` and `<`.
+  // With the sort-merge as-of join off, the batch DataFrame join takes another execution
+  // strategy, so the two still do not share one.
+  override protected def doCanonicalize(): LogicalPlan = {
+    val join = super.doCanonicalize().asInstanceOf[AsOfJoin]
+    val materialized = join.matchLeftOperand.isEmpty && join.matchOperator.isEmpty &&
+      join.matchRightOperand.isEmpty
+    join.copy(
+      fromDataFrameUsingColumns = false,
+      allowExactMatches = materialized || join.allowExactMatches)
+  }
 
   override def output: Seq[Attribute] =
     AsOfJoin.computeOutput(joinType, left.output, right.output)
@@ -2922,8 +2939,8 @@ object AsOfJoin extends PredicateHelper {
    * filter that names hidden right keys of two joins through their DataFrames, since that
    * Project is removed only when all of its joins are restored; a cache entry built from the
    * DataFrame of such a join then no longer matches it either. Every other join keeps its Project
-   * with one column per name and its mark, so a cache entry built from its DataFrame still
-   * matches it. The checks that keep the plan as it is still look at every join of the plan.
+   * with one column per name and its mark, so a cache entry of the same join still matches it.
+   * The checks that keep the plan as it is still look at every join of the plan.
    */
   def keepBothUsingColumns(
       plan: LogicalPlan,
