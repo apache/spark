@@ -397,10 +397,13 @@ class WholeStageCodegenSuite extends SharedSparkSession
       case _ => false
     }
     assert(inCodegenStage == codegenEnabled.toBoolean, plan)
-    // A generated UNNEST starts its stage, so its child runs in another one.
+    // A generated UNNEST starts its stage, and its child is compiled in a stage of its own.
     plan.foreach {
       case g: GenerateExec if inCodegenStage && g.startsCodegenStage =>
-        assert(g.child.isInstanceOf[InputAdapter], plan)
+        g.child match {
+          case InputAdapter(_: WholeStageCodegenExec) =>
+          case _ => fail(s"UNNEST's child is not compiled in a stage of its own:\n$plan")
+        }
       case _ =>
     }
     checkAnswer(df, expected)
