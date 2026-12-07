@@ -77,6 +77,22 @@ SELECT INTERPOLATE_BFILL(v) OVER w
 FROM readings
 WINDOW w AS (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW);
 
+-- The whole partition in RANGE is not allowed.
+SELECT INTERPOLATE_FFILL(v)
+  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM readings;
+
+-- The whole partition in rows is allowed, as LEAD and LAG allow their own frame. It is the frame
+-- that a call gets when it has none.
+SELECT device_id, ts, v,
+  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
+  INTERPOLATE_BFILL(v) OVER w AS bfill
+FROM readings
+WINDOW w AS (PARTITION BY device_id ORDER BY ts
+  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY device_id, ts;
+
 -- LEAD and LAG raise the same error.
 SELECT LEAD(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM readings;
 
