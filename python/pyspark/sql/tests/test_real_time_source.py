@@ -85,7 +85,7 @@ class RealTimeSourceTests(unittest.TestCase):
             reader.mergeOffsets([{"partition": 0, "offset": {"cursor": "opaque"}}]),
             {"0": {"cursor": "opaque"}},
         )
-        # The documented default omits unread partitions rather than inferring their starts.
+        # The helper stays report-only; the driver overlays only its inherited implementation.
         self.assertNotIn("1", reader.mergeOffsets([{"partition": 0, "offset": 18}]))
 
     def test_zero_delay_admits_one_complete_poll(self):
@@ -815,6 +815,346 @@ class RealTimeSourceTests(unittest.TestCase):
                 self.assertEqual(read_int(response), 0)
                 self.assertIsNone(json.loads(response.read(read_int(response))))
                 self.assertEqual(response.read(), b"")
+
+    def test_driver_default_overlay_retains_stable_slots_without_mutating_start(self):
+        reader = self.Reader([])
+        start = b'{"0":{"cursor":5},"1":9,"8":"inactive"}'
+        for reports, expected in [
+            ([{"partition": 0, "offset": 10}], {"0": 10, "1": 9, "8": "inactive"}),
+            ([{"partition": 1, "offset": None}], {"0": {"cursor": 5}, "1": None, "8": "inactive"}),
+            ([{"partition": 1, "offset": 9}], {"0": {"cursor": 5}, "1": 9, "8": "inactive"}),
+        ]:
+            with self.subTest(reports=reports):
+                result = worker._merge_real_time_offsets(reader, reports, start, 2)
+                self.assertEqual(json.loads(result), expected)
+        self.assertEqual(worker._merge_real_time_offsets(reader, [], start, 2), start)
+        self.assertEqual(json.loads(start), {"0": {"cursor": 5}, "1": 9, "8": "inactive"})
+        self.assertEqual(
+            json.loads(
+                worker._merge_real_time_offsets(reader, [{"partition": 2, "offset": 3}], b"{}", 3)
+            ),
+            {"2": 3},
+        )
+
+    def test_custom_merge_and_super_helper_remain_authoritative(self):
+        class Reader(self.Reader):
+            def __init__(self):
+                super().__init__([])
+                self.reports = []
+
+            def mergeOffsets(self, offsets):
+                self.reports.append(offsets)
+                return {"only": super().mergeOffsets(offsets)}
+
+        reader = Reader()
+        reports = [{"partition": 0, "offset": None}]
+        start = b'{"0":5,"1":9}'
+        self.assertEqual(
+            json.loads(worker._merge_real_time_offsets(reader, reports, start, 2)),
+            {"only": {"0": None}},
+        )
+        self.assertEqual(reader.reports, [reports])
+        self.assertIs(reader.reports[0], reports)
+        self.assertEqual(worker._merge_real_time_offsets(reader, [], start, 2), start)
+        self.assertEqual(len(reader.reports), 1)
+        for custom_start in [b'{"shards":{"A":5,"B":9}}', b'{"0":5,"B":9}']:
+            with self.subTest(start=custom_start):
+                self.assertEqual(
+                    json.loads(worker._merge_real_time_offsets(reader, reports, custom_start, 2)),
+                    {"only": {"0": None}},
+                )
+                self.assertIs(reader.reports[-1], reports)
+        self.assertEqual(len(reader.reports), 3)
+
+    def _driver_round_trip(self, data_source, commands):
+        request = self._driver_request(data_source, plan=False)
+        for operation, payload in commands:
+            write_int(operation, request)
+            if payload is not None:
+                write_with_length(json.dumps(payload).encode(), request)
+        write_int(worker.STOP_FUNC_ID, request)
+        write_int(SpecialLengths.END_OF_STREAM, request)
+        request.seek(0)
+        response = io.BytesIO()
+        from pyspark.core.files import SparkFiles
+
+        old_root, old_path = SparkFiles._root_directory, sys.path[:]
+        try:
+            with patch.object(worker, "_WORKER_ROLE", "driver"):
+                worker.main(request, response)
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+        response.seek(0)
+        self.assertEqual([read_int(response), read_int(response)], [0, 0])
+        return response
+
+    def test_driver_plan_snapshot_survives_connector_mutation_merge_latest_and_commit(self):
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def read(self, partition):
+                raise AssertionError("The driver must not read")
+
+            def planInputPartitions(self, start):
+                partitions = [
+                    InputPartition(json.loads(json.dumps(start[key]))) for key in sorted(start)
+                ]
+                start["0"]["cursor"] = -1
+                self.result = start
+                return partitions
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+            def mergeOffsets(self, reports):
+                self.result = {"native": {"position": reports[0]["offset"]}}
+                return self.result
+
+            def commit(self, end):
+                self.result.clear()
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        start = {"0": {"cursor": 5}, "1": 9}
+        second = {"0": {"cursor": 20}}
+        for _ in range(2):
+            response = self._driver_round_trip(
+                Source({}),
+                [
+                    (worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, start),
+                    (worker.LATEST_OFFSET_FUNC_ID, None),
+                    (worker.MERGE_OFFSETS_FUNC_ID, [{"partition": 0, "offset": 10}]),
+                    (worker.COMMIT_FUNC_ID, {"old": "interval"}),
+                    (worker.LATEST_OFFSET_FUNC_ID, None),
+                    (worker.MERGE_OFFSETS_FUNC_ID, []),
+                    (worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, second),
+                    (worker.MERGE_OFFSETS_FUNC_ID, []),
+                ],
+            )
+            self.assertEqual(read_int(response), 2)
+            self.assertEqual(pickleSer._read_with_length(response).value, {"cursor": 5})
+            self.assertEqual(pickleSer._read_with_length(response).value, 9)
+
+            def read_json():
+                return json.loads(response.read(read_int(response)))
+
+            self.assertEqual(read_json(), start)
+            self.assertEqual(read_json(), {"native": {"position": 10}})
+            self.assertEqual(read_int(response), 0)
+            self.assertEqual(read_json(), {"native": {"position": 10}})
+            self.assertEqual(read_json(), start)
+            self.assertEqual(read_int(response), 1)
+            self.assertEqual(pickleSer._read_with_length(response).value, {"cursor": 20})
+            self.assertEqual(read_json(), second)
+            self.assertEqual(read_int(response), 0)
+            self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+
+    def test_source_native_custom_merge_controls_reorder_new_and_retired_shards(self):
+        class Reader(self.Reader):
+            def planInputPartitions(self, start):
+                self.start = json.loads(json.dumps(start))
+                self.order = start["order"]
+                return [InputPartition(start["shards"][key]) for key in self.order]
+
+            def mergeOffsets(self, reports):
+                self.calls.append(reports)
+                result = json.loads(json.dumps(self.start))
+                for report in reports:
+                    result["shards"][self.order[report["partition"]]] = report["offset"]
+                return result
+
+        reader = Reader([])
+        initial = {"version": 2, "order": ["B", "A"], "shards": {"A": 5, "B": 9}}
+        reader.planInputPartitions(initial)
+        reports = [{"partition": 1, "offset": 10}]
+        merged = json.loads(
+            worker._merge_real_time_offsets(reader, reports, json.dumps(initial).encode(), 2)
+        )
+        self.assertEqual(merged["shards"], {"A": 10, "B": 9})
+        self.assertEqual(reader.calls, [reports])
+        next_start = {"version": 2, "order": ["A", "C", "B"], "shards": {"A": 10, "B": 9, "C": 0}}
+        reader.planInputPartitions(next_start)
+        next_reports = [{"partition": 1, "offset": None}]
+        result = json.loads(
+            worker._merge_real_time_offsets(
+                reader, next_reports, json.dumps(next_start).encode(), 3
+            )
+        )
+        self.assertEqual(result["shards"], {"A": 10, "B": 9, "C": None})
+        # Retirement is connector policy; an override may intentionally omit a prior shard.
+        result["order"] = ["C", "A"]
+        del result["shards"]["B"]
+        reader.planInputPartitions(result)
+        self.assertEqual(reader.order, ["C", "A"])
+        self.assertNotIn("B", reader.start["shards"])
+
+    def test_driver_default_repeated_merges_use_the_original_plan_snapshot(self):
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def read(self, partition):
+                raise AssertionError("The driver must not read")
+
+            def planInputPartitions(self, start):
+                return [InputPartition(start.get(str(index))) for index in range(2)]
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        start = {"0": 5, "1": 9}
+        response = self._driver_round_trip(
+            Source({}),
+            [
+                (worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, start),
+                (worker.MERGE_OFFSETS_FUNC_ID, [{"partition": 0, "offset": 10}]),
+                (worker.MERGE_OFFSETS_FUNC_ID, [{"partition": 1, "offset": None}]),
+                (worker.LATEST_OFFSET_FUNC_ID, None),
+                (worker.MERGE_OFFSETS_FUNC_ID, []),
+            ],
+        )
+        self.assertEqual(read_int(response), 2)
+        self.assertEqual(pickleSer._read_with_length(response).value, 5)
+        self.assertEqual(pickleSer._read_with_length(response).value, 9)
+        for expected in [{"0": 10, "1": 9}, {"0": 5, "1": None}, {"0": 5, "1": None}, start]:
+            self.assertEqual(json.loads(response.read(read_int(response))), expected)
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+
+    def test_default_opaque_bootstrap_with_no_reports_or_full_coverage(self):
+        reader = self.Reader([])
+        start = b'{"shards":{"A":5},"version":2}'
+        self.assertEqual(worker._merge_real_time_offsets(reader, [], start, 1), start)
+        self.assertEqual(
+            json.loads(
+                worker._merge_real_time_offsets(reader, [{"partition": 0, "offset": 10}], start, 1)
+            ),
+            {"0": 10},
+        )
+
+    def test_default_partial_reports_require_custom_merge_for_custom_start(self):
+        reader = self.Reader([])
+        reports = [{"partition": 0, "offset": 10}]
+        for start in [
+            b'{"shards":{"A":5,"B":9},"version":2}',
+            b'{"0":5,"B":9}',
+            b'{"01":5}',
+            b'{"-1":5}',
+            b'{"1.0":5}',
+        ]:
+            with self.subTest(start=start):
+                with self.assertRaisesRegex(worker.PySparkException, r"Implement mergeOffsets\(\)"):
+                    worker._merge_real_time_offsets(reader, reports, start, 2)
+                self.assertEqual(worker._merge_real_time_offsets(reader, [], start, 2), start)
+                self.assertEqual(
+                    json.loads(
+                        worker._merge_real_time_offsets(
+                            reader, reports + [{"partition": 1, "offset": None}], start, 2
+                        )
+                    ),
+                    {"0": 10, "1": None},
+                )
+
+    def test_driver_reports_custom_start_partial_merge_error_before_success(self):
+        from pyspark.core.files import SparkFiles
+
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def read(self, partition):
+                raise AssertionError("The driver must not read")
+
+            def planInputPartitions(self, start):
+                return [InputPartition(5), InputPartition(9)]
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        request = self._driver_request(Source({}), plan=False)
+        write_int(worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, request)
+        write_with_length(b'{"shards":{"A":5,"B":9}}', request)
+        write_int(worker.MERGE_OFFSETS_FUNC_ID, request)
+        write_with_length(b'[{"partition":0,"offset":10}]', request)
+        request.seek(0)
+        response = io.BytesIO()
+        old_root, old_path = SparkFiles._root_directory, sys.path[:]
+        try:
+            with patch.object(worker, "_WORKER_ROLE", "driver"):
+                with self.assertRaises(SystemExit):
+                    worker.main(request, response)
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+        response.seek(0)
+        self.assertEqual([read_int(response), read_int(response), read_int(response)], [0, 0, 2])
+        self.assertEqual(pickleSer._read_with_length(response).value, 5)
+        self.assertEqual(pickleSer._read_with_length(response).value, 9)
+        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+        message = response.read(read_int(response)).decode()
+        self.assertIn("Implement mergeOffsets()", message)
+        self.assertEqual(response.read(), b"")
+
+    def test_inherited_default_callback_runs_once_for_real_reports_and_never_for_empty(self):
+        reader = self.Reader([])
+        reports = [{"partition": 0, "offset": 10}]
+        calls = []
+        previous_profile = sys.getprofile()
+
+        def profile(frame, event, arg):
+            if event == "call" and frame.f_code is SupportsRealTimeMode.mergeOffsets.__code__:
+                calls.append(frame.f_locals["offsets"])
+
+        # Observe the real inherited method without replacing its dispatch or implementation.
+        try:
+            sys.setprofile(profile)
+            result = worker._merge_real_time_offsets(reader, reports, b'{"0":5,"1":9}', 2)
+            unchanged = worker._merge_real_time_offsets(reader, [], b'{"0":5,"1":9}', 2)
+        finally:
+            sys.setprofile(previous_profile)
+        self.assertEqual(json.loads(result), {"0": 10, "1": 9})
+        self.assertEqual(json.loads(unchanged), {"0": 5, "1": 9})
+        self.assertEqual(calls, [reports])
+        self.assertIs(calls[0], reports)
+
+    def test_initial_latest_snapshot_does_not_alias_connector_owned_offset(self):
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def read(self, partition):
+                raise AssertionError("The driver must not read")
+
+            def initialOffset(self):
+                self.initial = {"0": {"cursor": 5}}
+                return self.initial
+
+            def planInputPartitions(self, start):
+                return []
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+            def commit(self, end):
+                self.initial["0"]["cursor"] = -1
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        response = self._driver_round_trip(
+            Source({}),
+            [
+                (worker.INITIAL_OFFSET_FUNC_ID, None),
+                (worker.COMMIT_FUNC_ID, {"previous": True}),
+                (worker.LATEST_OFFSET_FUNC_ID, None),
+            ],
+        )
+        self.assertEqual(json.loads(response.read(read_int(response))), {"0": {"cursor": 5}})
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(json.loads(response.read(read_int(response))), {"0": {"cursor": 5}})
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
 
     def _driver_request(self, data_source, plan=True):
         request = io.BytesIO()

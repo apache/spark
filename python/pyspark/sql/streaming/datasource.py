@@ -142,11 +142,11 @@ class SupportsRealTimeMode(ABC):
     If a successful operator finishes reading early, Spark consumes the remaining records from
     the current finite response and records its completed offset. It denies additional polls.
     Completing the admitted finite poll can extend task completion past the trigger deadline.
-    If initialization passes the trigger deadline, the first read still admits one poll with zero
-    timeout. Its records are delivered normally and its offset is reported after the finite
-    response completes. Zero timeout does not interrupt connector code or bound response duration.
-    A reader that is never created sends no report; the default merger omits unreported partitions.
-    If no partition reports, the stream keeps its starting offset.
+    Spark does not grant a new poll once the trigger deadline expires, including the first poll.
+    A reader with no completed poll sends no report. If no partition reports, the stream keeps
+    its starting offset. With the default merger and stable partition ordinals, Spark retains
+    unreported positions from the interval start and replaces only reported positions.
+    A custom merger controls the entire result and must preserve its own unreported positions.
     Failed or canceled attempts can replay records from their last committed offset. If worker
     termination interrupts an open response, the connector's ``close()`` callback may be skipped.
     """
@@ -209,7 +209,20 @@ class SupportsRealTimeMode(ABC):
 
         Entries contain ``partition`` as the task partition index and ``offset`` as the
         completed poll position, including ``None``. Partitions with no completed poll
-        have no entry. The default result contains only reported partitions.
+        have no entry. This method's default result contains only reported partitions. When
+        this implementation is inherited, Spark overlays that result on the interval's starting
+        ordinal map, preserving positions for unreported partitions. A reported ``None`` replaces
+        its previous position. Stable ordinals must continue to identify the same source partitions.
+        A custom starting format requires an override when only part of the plan reports progress.
+        Spark raises an error for that case with the inherited default implementation.
+
+        An override controls the entire stream offset, including when it calls this default
+        implementation as a report-map helper. During ``planInputPartitions``, save the native start
+        and the mapping from returned partition ordinals to source identities. Apply completed
+        reports to that saved state here, retaining or retiring unreported source partitions as
+        appropriate for the source. Spark does not infer that mapping from arbitrary offset data.
+        For example, a plan ordered B, A maps report partition 1 to source A even if the next plan
+        has another order. A custom merger returning only reported shards omits all other shards.
 
         Note: Invoked on the driver at the end of each trigger interval.
         """

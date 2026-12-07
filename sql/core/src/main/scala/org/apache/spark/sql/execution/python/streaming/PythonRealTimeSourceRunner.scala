@@ -77,7 +77,6 @@ class PythonRealTimeSourceRunner(
   private var arrowRows: Option[IncrementalArrowRows] = None
   private var pollFailure: Option[Throwable] = None
   private var pollingStopped = false
-  private var pollStarted = false
   private var currentOffset: Option[String] = None
   private var responseInput: DataInputStream = _
   private val allocator = ArrowUtils.rootAllocator.newChildAllocator(
@@ -179,8 +178,7 @@ class PythonRealTimeSourceRunner(
         return readNextArrowRow()
       }
       val remainingMs = remainingPollBudget(deadlineMs)
-      if (pollingStopped || (remainingMs == 0 && pollStarted)) return None
-      pollStarted = true
+      if (pollingStopped || remainingMs == 0) return None
       dataOut.writeInt(POLL_FUNC_ID)
       dataOut.writeLong(remainingMs)
       dataOut.flush()

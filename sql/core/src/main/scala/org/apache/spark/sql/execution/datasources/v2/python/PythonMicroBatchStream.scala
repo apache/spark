@@ -206,12 +206,12 @@ private[sql] trait PythonMicroBatchStreamWithRealTimeMode extends SupportsRealTi
   override def prepareForRealTimeMode(): Unit = runner.prepareForRealTimeMode()
 
   override def planInputPartitions(start: Offset): Array[InputPartition] = {
-    plannedStart = start
     val partitions: Array[InputPartition] =
       runner.planRealTimePartitions(start.json()).zipWithIndex.map {
         case (partition, index) =>
           PythonRealTimeInputPartition(index, partition)
       }
+    plannedStart = start
     restoredRealTimeOffset = None
     partitions
   }

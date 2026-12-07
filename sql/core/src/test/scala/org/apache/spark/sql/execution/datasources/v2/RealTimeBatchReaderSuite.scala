@@ -67,8 +67,8 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
     }
   }
 
-  Seq(0, 3).foreach { count =>
-    test(s"initial response after deadline delivers every row exactly once - rows=$count") {
+  Seq(false, true).foreach { attemptRead =>
+    test(s"an expired read or early close and retry do not report - read=$attemptRead") {
       withClock { clock =>
         clock.setTime(1000L)
         val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
@@ -76,29 +76,25 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
         val reader = new SupportsRealTimeBatchRead {
           override val partitionIndex: Int = 0
           override def readNext(deadlineMs: Long): Boolean = {
-            assert(deadlineMs == 20L)
             calls += 1
-            assert(calls <= count + 1)
-            calls <= count
+            fail("An expired interval must not read")
           }
-          override def hasPendingRecords: Boolean = calls > 0 && calls <= count
-          override def completedOffset: Option[PartitionOffset] =
-            if (calls == count + 1) Some(Position(count)) else None
+          override def hasPendingRecords: Boolean = false
+          override def completedOffset: Option[PartitionOffset] = None
           override def stopPolling(): Unit = {}
           override def next(): Boolean = fail("Unexpected row-reader call")
-          override def get(): InternalRow = InternalRow(calls)
+          override def get(): InternalRow = fail("No admitted rows")
           override def close(): Unit = {}
         }
-        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
-        try {
-          val rows = Iterator.continually(wrapper.next()).takeWhile(identity)
-            .map(_ => wrapper.get().getInt(0)).toVector
-          assert(rows == (1 to count).toVector)
-          assert(calls == count + 1)
-          assert(reports.value.get(0).partitionOffset == Position(count))
-          assert(!wrapper.next())
-          assert(calls == count + 1)
-        } finally wrapper.close()
+        (1 to 2).foreach { _ =>
+          val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+          try {
+            if (attemptRead) assert(!wrapper.next()) else wrapper.close()
+            assert(!wrapper.next())
+            assert(calls == 0)
+            assert(reports.value.isEmpty)
+          } finally wrapper.close()
+        }
       }
     }
   }

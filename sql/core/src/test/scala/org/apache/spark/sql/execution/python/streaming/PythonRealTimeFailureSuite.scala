@@ -32,7 +32,7 @@ import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.{CollectionAccumulator, ThreadUtils}
+import org.apache.spark.util.{CollectionAccumulator, ManualClock, ThreadUtils}
 
 class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
   private val sourceName = "PythonFailureSource"
@@ -268,10 +268,24 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
             sc.parallelize(Seq(partition), 1).map { p =>
               val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
               val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
-              val wrapper = new RealTimeBatchReaderWrap(reader,
-                if (mode == "late_block") 0L else LowLatencyClock.getTimeMillis() + 1000L,
-                reports)
-              try wrapper.next() finally wrapper.close()
+              val previousClock = LowLatencyClock.getClock
+              if (mode == "late_block") {
+                LowLatencyClock.setClock(new ManualClock(0L) {
+                  private var samples = 0
+                  override def getTimeMillis(): Long = synchronized {
+                    samples += 1
+                    // The wrapper and runner see positive time, then dispatch after expiry.
+                    if (samples == 2) setTime(2000L)
+                    if (samples <= 2) 0L else super.getTimeMillis()
+                  }
+                })
+              }
+              try {
+                val wrapper = new RealTimeBatchReaderWrap(reader,
+                  if (mode == "late_block") 1000L else LowLatencyClock.getTimeMillis() + 1000L,
+                  reports)
+                try wrapper.next() finally wrapper.close()
+              } finally LowLatencyClock.setClock(previousClock)
             }.collect()
           } finally sc.clearJobGroup()
         }
@@ -279,6 +293,10 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
           eventually(timeout(30.seconds)) { assert(marker.exists() && marker.length() > 0) }
           val file = scala.io.Source.fromFile(marker)
           val pid = try file.mkString.toLong finally file.close()
+          assert(!job.isCompleted)
+          val running = ProcessHandle.of(pid)
+          assert(running.isPresent && running.get().isAlive)
+          if (mode == "late_block") assert(LowLatencyClock.getTimeMillis() >= 1000L)
           sc.cancelJobGroup(group)
           intercept[SparkException] { ThreadUtils.awaitResult(job, 30.seconds) }
           eventually(timeout(30.seconds)) {
