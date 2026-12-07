@@ -122,8 +122,7 @@ class PlanRewriter(
             } && (alias.metadata.contains(AUTO_GENERATED_ALIAS) ||
               alias.name == toPrettySQL(alias.child)) =>
           throw new ExplicitlyUnsupportedResolverFeature(
-            "an implicitly named column whose subquery has its outer references changed by " +
-            "the post-resolution rules"
+            ResolutionGap.ImplicitNameOfChangedSubquery
           )
         case _ =>
       })

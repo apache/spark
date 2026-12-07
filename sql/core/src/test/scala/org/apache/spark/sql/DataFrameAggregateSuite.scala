@@ -201,6 +201,20 @@ class DataFrameAggregateSuite extends SharedSparkSession
         Row(null, null, 113000.0, 3) :: Nil)
   }
 
+  test("SPARK-62094: grouping sets of a struct made nullable by an outer join") {
+    val left = Seq((1, 10), (2, 20)).toDF("a", "x")
+    val right = Seq(2).toDF("b")
+    // The field of `struct(right("b"))` is resolved as non-nullable, and becomes nullable after
+    // resolution
+    checkAnswer(
+      left.join(right, left("a") === right("b"), "left_outer")
+        .groupingSets(Seq(Seq(struct(right("b")))), struct(right("b")))
+        .count()
+        .toDF("s", "count")
+        .select($"s.b", $"count"),
+      Row(null, 1) :: Row(2, 1) :: Nil)
+  }
+
   test("grouping and grouping_id") {
     checkAnswer(
       courseSales.cube("course", "year")
@@ -2022,6 +2036,22 @@ class DataFrameAggregateSuite extends SharedSparkSession
       ),
       Row("Java", 2012, 2012) :: Row("dotNET", 2012, 2012) :: Nil
     )
+  }
+
+  test("SPARK-61530: approximate percentiles with NaN across partitions") {
+    val finite = Seq(1.0, 2.0, 3.0, 4.0)
+    val partitions = Seq(finite, Seq(Double.NaN))
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      for (parts <- Seq(partitions, partitions.reverse, Seq(finite :+ Double.NaN))) {
+        val df = spark.sparkContext.parallelize(parts, parts.size).flatMap(_.iterator).toDF("value")
+        val expected = Seq(1.0, 3.0, Double.NaN)
+        checkAnswer(
+          df.selectExpr(
+            "percentile_approx(value, array(0D, 0.5D, 1D), 1000000)",
+            "approx_percentile(value, array(0D, 0.5D, 1D), 1000000)"),
+          Row(expected, expected))
+      }
+    }
   }
 
   test("approx_percentile") {
@@ -4373,6 +4403,149 @@ class DataFrameAggregateSuite extends SharedSparkSession
       kll_sketch_get_rank_double($"sketch", lit(3.0))
     ).collect()(0)(0)
     assert(rank.asInstanceOf[Double] >= 0.0 && rank.asInstanceOf[Double] <= 1.0)
+  }
+
+  Seq("bigint", "float", "double").foreach { valueType =>
+    test(s"kll_sketch $valueType getters with NULL requests") {
+      val sketchDf = spark.range(-10, 20, 10).agg(
+        expr(s"kll_sketch_agg_$valueType(CAST(id AS $valueType))").as("sketch"))
+      Seq(
+        ("quantile", "double", "0.5D", Seq(-10, 0, -10)),
+        ("rank", valueType, s"CAST(10 AS $valueType)", Seq(2.0 / 3.0, 1.0, 2.0 / 3.0))
+      ).foreach { case (getter, requestType, request, expected) =>
+        val function = s"kll_sketch_get_${getter}_$valueType"
+        val nullScalar = s"CAST(NULL AS $requestType)"
+        val nullArray = s"CAST(NULL AS ARRAY<$requestType>)"
+        checkAnswer(
+          sketchDf.selectExpr(
+            s"$function(sketch, array(NULL, $request, NULL))",
+            s"$function(sketch, array($nullScalar, $nullScalar))",
+            s"$function(sketch, $nullScalar)",
+            s"$function(sketch, $nullArray)",
+            s"$function(CAST(NULL AS BINARY), CAST(0 AS $requestType))",
+            s"$function(CAST(NULL AS BINARY), array(CAST(0 AS $requestType)))"),
+          Row(expected, Seq(expected.head, expected.head), null, null, null, null))
+      }
+    }
+
+    test(s"kll_sketch $valueType getters reject NULL arrays requiring implicit casts") {
+      Seq(false, true).foreach { ansiEnabled =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+          val sketchDf = spark.range(-10, 20, 10).agg(
+            expr(s"kll_sketch_agg_$valueType(CAST(id AS $valueType))").as("sketch"))
+          val (rank, nextRank, rankInputType) = if (valueType == "bigint") {
+            ("3", "4", "INT")
+          } else {
+            ("3.0", "4.0", "DECIMAL(2,1)")
+          }
+          Seq(
+            ("quantile", "DOUBLE", "0.5", "0.25", "DECIMAL(1,1)", Seq(0, -10)),
+            ("rank", valueType.toUpperCase(Locale.ROOT), rank, nextRank, rankInputType,
+              Seq(2.0 / 3.0, 2.0 / 3.0))
+          ).foreach { case (getter, requestType, request, nextRequest, inputType, expected) =>
+            val function = s"kll_sketch_get_${getter}_$valueType"
+            val query = s"$function(sketch, array($request, NULL))"
+            checkError(
+              exception = intercept[AnalysisException] {
+                sketchDf.selectExpr(query)
+              },
+              condition = "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+              parameters = Map(
+                "sqlExpr" -> s""""$query"""",
+                "paramIndex" -> "second",
+                "inputSql" -> s""""array($request, NULL)"""",
+                "inputType" -> s""""ARRAY<$inputType>"""",
+                "requiredType" -> s"""("$requestType" or "ARRAY<$requestType>")"""),
+              context = ExpectedContext(fragment = query, start = 0, stop = query.length - 1))
+            checkAnswer(
+              sketchDf.selectExpr(s"$function(sketch, array($request, $nextRequest))"),
+              Row(expected))
+          }
+        }
+      }
+    }
+
+    test(s"kll_sketch_get_quantile_$valueType returns NULL for an empty sketch") {
+      withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+        val function = s"kll_sketch_get_quantile_$valueType"
+        val sketchAgg = s"kll_sketch_agg_$valueType(CAST(v AS $valueType))"
+        // kll_sketch_agg_* returns a valid empty sketch for a group whose values are all NULL.
+        val grouped = Seq(("a", Some(-10L)), ("a", Some(0L)), ("a", Some(10L)), ("b", None))
+          .toDF("k", "v").groupBy("k").agg(expr(sketchAgg).as("sketch"))
+        val quantiles = grouped.selectExpr("k", s"kll_sketch_get_n_$valueType(sketch)",
+          s"$function(sketch, 0.5D)", s"$function(sketch, array(0.0D, 1.0D))",
+          s"$function(sketch, CAST(array() AS ARRAY<DOUBLE>))")
+        checkAnswer(quantiles, Seq(
+          Row("a", 3L, 0, Seq(-10, 10), Seq.empty), Row("b", 0L, null, null, null)))
+        assert(quantiles.schema.drop(2).forall(_.nullable))
+        Seq("1.5D", "array(0.5D, -0.5D)").foreach { rank =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              grouped.where($"k" === "b").selectExpr(s"$function(sketch, $rank)").collect()
+            },
+            condition = "KLL_SKETCH_INVALID_QUANTILE_RANGE",
+            parameters = Map("functionName" -> toSQLId(function)))
+        }
+      }
+    }
+
+    test(s"kll_sketch_get_quantile_$valueType fails on an empty sketch in legacy mode") {
+      withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "true") {
+        val function = s"kll_sketch_get_quantile_$valueType"
+        val sketchAgg = s"kll_sketch_agg_$valueType(CAST(v AS $valueType))"
+        val grouped = Seq(("a", Some(7L)), ("b", None)).toDF("k", "v")
+          .groupBy("k").agg(expr(sketchAgg).as("sketch"))
+        val emptyRankArray = "CAST(array() AS ARRAY<DOUBLE>)"
+        val quantiles = grouped.where($"k" === "a").selectExpr(
+          s"$function(sketch, 0.5D)",
+          s"$function(sketch, array(0.0D, 1.0D))",
+          s"$function(sketch, $emptyRankArray)",
+          s"$function(CAST(NULL AS BINARY), 0.5D)",
+          s"$function(sketch, CAST(NULL AS DOUBLE))")
+        assert(quantiles.schema.map(_.nullable) == Seq(false, false, false, true, true))
+        checkAnswer(quantiles, Row(7L, Seq(7L, 7L), Seq.empty, null, null))
+
+        // The legacy DataSketches path checks emptiness before it checks any rank.
+        val emptySketch = grouped.where($"k" === "b")
+        Seq("0.5D", "array(0.5D)", emptyRankArray, "1.5D", "array(0.5D, -0.5D)").foreach { rank =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              emptySketch.selectExpr(s"$function(sketch, $rank)").collect()
+            },
+            condition = "KLL_INVALID_INPUT_SKETCH_BUFFER",
+            parameters = Map("function" -> toSQLId(function)))
+        }
+      }
+    }
+  }
+
+  test("kll_sketch_get_quantile count excludes empty sketches") {
+    withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+      val grouped = Seq(("a", Some(1L)), ("b", None)).toDF("k", "v")
+        .groupBy("k").agg(kll_sketch_agg_bigint($"v").as("sketch"))
+      // Without nullable metadata, the optimizer replaces these with count(1), returning 2.
+      checkAnswer(grouped.selectExpr(
+        "count(kll_sketch_get_quantile_bigint(sketch, 0.5D))",
+        "count(kll_sketch_get_quantile_bigint(sketch, array(0.5D)))"), Row(1L, 1L))
+    }
+  }
+
+  test("kll_sketch_get_quantile validates inputs for an empty sketch") {
+    withSQLConf(SQLConf.LEGACY_KLL_SKETCH_GET_QUANTILE_FAIL_ON_EMPTY_SKETCH.key -> "false") {
+      val function = "kll_sketch_get_quantile_bigint"
+      val noRows = spark.range(0).agg(kll_sketch_agg_bigint($"id").as("sketch"))
+      checkAnswer(noRows.selectExpr(
+        s"$function(sketch, 0.5D)", s"$function(sketch, array(0.5D, NULL))",
+        s"$function(CAST(NULL AS BINARY), 1.5D)"), Row(null, null, null))
+      Seq("X''", "substr(sketch, 1, 4)").foreach { buffer =>
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            noRows.selectExpr(s"$function($buffer, 1.5D)").collect()
+          },
+          condition = "KLL_INVALID_INPUT_SKETCH_BUFFER",
+          parameters = Map("function" -> toSQLId(function)))
+      }
+    }
   }
 
   test("kll_sketch with null values") {

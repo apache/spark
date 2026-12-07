@@ -265,6 +265,25 @@ class SparkEnv (
 
   private[spark] var driverTmpDir: Option[String] = None
 
+  // Whether globalPythonModulesDirectory was made, so that stop() does not make it.
+  @volatile private var globalPythonModulesDirectoryMade = false
+
+  /**
+   * SPARK-62000: A directory that holds copies of the Python modules that the application was
+   * started with, for the Python workers of the sessions with artifact isolation, if it has
+   * any. These modules do not change while the application runs, so it is made once, when a
+   * worker factory first needs it, and deleted when this env stops.
+   */
+  private[spark] lazy val globalPythonModulesDirectory: Option[File] = {
+    val rootDir = new File(driverTmpDir.getOrElse("."))
+    val modules = PythonWorkerFactory.globalPythonFiles(conf, rootDir)
+      .filter(_.getName.endsWith(".py"))
+    val dir = Option.when(modules.nonEmpty)(
+      PythonWorkerFactory.copyGlobalPythonModules(conf, modules))
+    globalPythonModulesDirectoryMade = true
+    dir
+  }
+
   private[spark] var executorBackend: Option[ExecutorBackend] = None
 
   /**
@@ -291,6 +310,15 @@ class SparkEnv (
     }
     if (shouldStop) {
       pythonWorkers.values.foreach(_.stop())
+      // After the factories, whose workers import from it, have stopped.
+      try {
+        if (globalPythonModulesDirectoryMade) {
+          globalPythonModulesDirectory.foreach(Utils.deleteRecursively)
+        }
+      } catch {
+        case e: Exception =>
+          logWarning("Exception while deleting the copies of the application's Python modules", e)
+      }
       udfDispatcherManager.foreach(_.close())
       mapOutputTracker.stop()
       _streamingShuffleOutputTracker.foreach(_.stop())

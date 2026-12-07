@@ -44,7 +44,7 @@ case class AllColumnFamiliesReaderInfo(
     operatorName: String,
     stateFormatVersion: Option[Int] = None)
 
-private[state] object StatePartitionReaderUtils {
+private[execution] object StatePartitionReaderUtils {
   val v4JoinCFNames: Set[String] =
     SymmetricHashJoinStateManager.allStateStoreNamesV4(LeftSide, RightSide).toSet
 
