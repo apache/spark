@@ -49,6 +49,18 @@ class CsvFunctionsSuite extends SharedSparkSession {
       Row(Row(1)) :: Nil)
   }
 
+  test("SPARK-62697: generated ordering preserves from_csv keys in a sort-merge join") {
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      checkAnswer(
+        sql(
+          """SELECT /*+ MERGE(r) */ l.id, r.id FROM range(0, 2, 1, 1) l
+            |FULL OUTER JOIN range(0, 1, 1, 1) r
+            |ON from_csv(CAST(1L - l.id AS STRING), 'k INT') = named_struct('k', CAST(r.id AS INT))
+            |AND l.id = r.id + 1L""".stripMargin),
+        Seq(Row(0L, null), Row(1L, 0L)))
+    }
+  }
+
   test("SPARK-57164: from_csv with a nanos timestamp DDL schema string") {
     val df = Seq("2020-01-01T00:00:00.123456789").toDF("value")
     // Fix the session timezone so the TIMESTAMP_LTZ expected value is deterministic.
