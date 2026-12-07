@@ -1224,6 +1224,28 @@ class GeneratorFunctionSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-62702: generator over a constant array column keeps the other child columns") {
+    // Plan change validation fails the query if column pruning drops `k` from the Generate.
+    withSQLConf(SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") {
+      val input = "(SELECT array(1, 2) AS arr, id AS k FROM range(2)) t"
+      Seq(
+        s"SELECT item, k FROM $input, LATERAL UNNEST(t.arr) AS u(item)",
+        s"SELECT item, k FROM $input, LATERAL explode(t.arr) AS u(item)",
+        s"SELECT item, k FROM $input LATERAL VIEW explode(t.arr) u AS item"
+      ).foreach { query =>
+        checkAnswer(sql(query), Row(1, 0L) :: Row(2, 0L) :: Row(1, 1L) :: Row(2, 1L) :: Nil)
+      }
+      checkAnswer(
+        sql(
+          """
+            |SELECT a, b, k
+            |FROM (SELECT array(named_struct('a', 1, 'b', 'x')) AS arr, id AS k FROM range(2)) t
+            |LATERAL VIEW inline(t.arr) u AS a, b
+          """.stripMargin),
+        Row(1, "x", 0L) :: Row(1, "x", 1L) :: Nil)
+    }
+  }
 }
 
 case class EmptyGenerator() extends Generator with LeafLike[Expression] {
