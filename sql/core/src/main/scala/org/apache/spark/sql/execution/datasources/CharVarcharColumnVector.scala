@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
+import org.apache.spark.sql.execution.{FileSourceScanExec, RowToColumnarTransition, SparkPlan}
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
@@ -37,16 +38,17 @@ private[sql] final class CharVarcharColumnVector(
   override def isNullAt(rowId: Int): Boolean = source.isNullAt(rowId)
 
   // A new view is created for every batch, even when the reader reuses its constant vector.
-  private def readValue(rowId: Int): UTF8String =
-    if (source.isNullAt(rowId)) null else normalize(source.getUTF8String(rowId))
-  private lazy val constantValue = readValue(0)
+  private val isConstant = source.isInstanceOf[ConstantColumnVector]
+  private var lastRowId = -1
+  private var lastValue: UTF8String = _
 
   override def getUTF8String(rowId: Int): UTF8String = {
-    if (source.isInstanceOf[ConstantColumnVector]) {
-      constantValue
-    } else {
-      readValue(rowId)
+    val index = if (isConstant) 0 else rowId
+    if (index != lastRowId) {
+      lastValue = if (source.isNullAt(index)) null else normalize(source.getUTF8String(index))
+      lastRowId = index
     }
+    lastValue
   }
 
   private def notString: Nothing = throw new UnsupportedOperationException("Not a string access")
@@ -65,6 +67,14 @@ private[sql] final class CharVarcharColumnVector(
 }
 
 private[sql] object CharVarcharColumnVector {
+  // A columnar operator (including one supplied by a plugin) may forward a reader batch.
+  // A transition from rows creates fresh batches, so the reader's batch cannot cross it.
+  def mayForwardNormalizedBatch(plan: SparkPlan): Boolean = plan match {
+    case scan: FileSourceScanExec => scan.normalization.nonEmpty && scan.supportsColumnar
+    case _: RowToColumnarTransition => false
+    case p => p.supportsColumnar && p.children.exists(mayForwardNormalizedBatch)
+  }
+
   // The view preserves the reader's columns and row indices, not a custom batch's rowIterator
   // or getRow implementation. Only the built-in readers guarantee this dense layout.
   def canWrap(

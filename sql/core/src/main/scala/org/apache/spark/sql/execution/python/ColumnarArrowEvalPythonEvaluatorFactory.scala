@@ -49,7 +49,7 @@ import org.apache.spark.util.{CompletionIterator, Utils}
  *
  * 2. '''Row fallback path''' (UDF inputs contain complex expressions):
  *    Rows are extracted via [[MutableProjection]] and sent using
- *    [[BatchedPythonArrowInput]].
+ *    [[BasicPythonArrowInput]].
  *
  * The results of a batch come back from Python after the writer has asked
  * for the next batches, and a producer may overwrite or free the vectors of
@@ -256,7 +256,7 @@ private[python] class ColumnarArrowEvalPythonEvaluatorFactory(
         // maxRecordsPerBatch or maxBytesPerBatch as the joined rows are when they are converted
         // back for a columnar parent. So a parent that takes columnar input, i.e. a stacked
         // evaluation, gets them at that size, as it gets the batches of any other columnar
-        // child. A stacked evaluation can send compatible Arrow input directly at that size.
+        // child. A stacked evaluation does not split its input batches yet either.
         Left(evalPython(nonEmptyIter, context, pyFuncs, argMetas, allInputs.toSeq,
           udfInputSchema, inputColumnIndices, onInputRow = None).map { batch =>
           validateOutputTypes(batch, outputTypes)
@@ -313,20 +313,19 @@ private[python] class ColumnarArrowEvalPythonEvaluatorFactory(
           allInputs, childOutput)
         projection.initialize(context.partitionId())
         // The rows of a batch are written to Python before the writer asks
-        // for the next batch, which releases it. A custom row iterator can skip all the rows
-        // even when numRows is positive. Do not pass an empty iterator to the batched writer.
+        // for the next batch, which releases it.
         val batchIter = new WrittenBatchReleasingIterator(inputIter, _ => true).map { batch =>
           batch.rowIterator().asScala.map { row =>
             onInputRow.foreach(_(row))
             projection(row)
           }
-        }.filter(_.hasNext)
+        }
         val pyRunner = new ArrowPythonWithNamedArgumentRunner(
           pyFuncs, evalType, argMetas, udfInputSchema,
           sessionLocalTimeZone, largeVarTypes, pythonRunnerConf,
           pythonMetrics, jobArtifactUUID, sessionUUID,
           udfs.map(_.elementwiseNestingDepth)
-        ) with BatchedPythonArrowInput
+        ) with BasicPythonArrowInput
         pyRunner.compute(
           batchIter, context.partitionId(), context)
       }

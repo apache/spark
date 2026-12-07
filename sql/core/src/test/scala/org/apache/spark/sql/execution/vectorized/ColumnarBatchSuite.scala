@@ -1352,6 +1352,32 @@ class ColumnarBatchSuite extends SparkFunSuite {
     batch.close()
   }
 
+  testVector("CHAR/VARCHAR batch views reuse only the last normalized row", 3, StringType) {
+    source =>
+      source.putByteArray(0, "a ".getBytes(StandardCharsets.UTF_8))
+      source.putNull(1)
+      source.putByteArray(2, "b ".getBytes(StandardCharsets.UTF_8))
+      val batch = new ColumnarBatch(Array(source), 3)
+      var evaluations = 0
+      val normalize = (s: UTF8String) => {
+        evaluations += 1
+        s.trimRight()
+      }
+      def view(): ColumnVector = CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize))
+        .column(0)
+      val col = view()
+      assert(col.getUTF8String(0).toString == "a")
+      assert(col.getUTF8String(0).toString == "a")
+      assert(evaluations == 1)
+      assert(col.getUTF8String(1) == null)
+      assert(col.getUTF8String(2).toString == "b")
+      assert(col.getUTF8String(0).toString == "a")
+      assert(evaluations == 3)
+      source.putByteArray(0, "c ".getBytes(StandardCharsets.UTF_8))
+      assert(view().getUTF8String(0).toString == "c")
+      assert(evaluations == 4)
+  }
+
   test("ColumnarBatch customization") {
     (MemoryMode.ON_HEAP :: MemoryMode.OFF_HEAP :: Nil).foreach { memMode => {
       val schema = new StructType()
