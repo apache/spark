@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.util.SplittableRandom
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedSeed}
@@ -26,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGe
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, TernaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXPRESSION_WITH_RANDOM_SEED, RUNTIME_REPLACEABLE, TreePattern}
+import org.apache.spark.sql.catalyst.util.UnsignedMath
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -380,8 +383,11 @@ object Uniform {
  * [[UniformIntegralDraw.MaxDoubleDrawRangeSize]], which keeps every offset's share within about
  * 2^-21 of the others, and otherwise the high 64 bits of a 64-bit word times n, redrawing words
  * whose low 64 bits fall below 2^64 mod n so that every offset is equally likely (Lemire's
- * multiply-high reduction, which avoids a division per row). The offset is added to the lower
- * bound with wrapping LONG arithmetic, which stays in range at the BIGINT limits.
+ * multiply-high reduction, which avoids a division per row). The 64-bit words come from a
+ * [[java.util.SplittableRandom]], which returns every 64-bit word once per period:
+ * `XORShiftRandom.nextLong` joins the low halves of two consecutive states and so returns only
+ * 2^61 of them. The offset is added to the lower bound with wrapping LONG arithmetic, which stays
+ * in range at the BIGINT limits.
  */
 case class UniformIntegralDraw(lower: Expression, upper: Expression, seedExpression: Expression)
   extends RDG with TernaryLike[Expression] with Nondeterministic with ExpectsInputTypes {
@@ -405,16 +411,20 @@ case class UniformIntegralDraw(lower: Expression, upper: Expression, seedExpress
   // The number of values in the range, read as unsigned; zero stands for 2^64.
   @transient private var rangeSize: Long = _
   @transient private var rejectBelow: Long = _
+  @transient private var wordRng: SplittableRandom = _
 
   override protected def initializeInternal(partitionIndex: Int): Unit = {
     rng = new XORShiftRandom(seed + partitionIndex)
+    wordRng = new SplittableRandom(seed + partitionIndex)
     boundsRead = false
   }
 
   override protected def evalInternal(input: InternalRow): Any = {
     if (!boundsRead) {
+      // Read the lower bound first and skip the upper one when it is NULL, as the null-intolerant
+      // arithmetic of the legacy formula does.
       val a = lower.eval(input)
-      val b = upper.eval(input)
+      val b = if (a == null) null else upper.eval(input)
       nullRange = a == null || b == null
       if (!nullRange) {
         val (x, y) = (a.asInstanceOf[Long], b.asInstanceOf[Long])
@@ -424,20 +434,27 @@ case class UniformIntegralDraw(lower: Expression, upper: Expression, seedExpress
       }
       boundsRead = true
     }
-    if (nullRange) null else lo + UniformIntegralDraw.drawOffset(rng, rangeSize, rejectBelow)
+    if (nullRange) {
+      null
+    } else {
+      lo + UniformIntegralDraw.drawOffset(rng, wordRng, rangeSize, rejectBelow)
+    }
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val rngClass = classOf[XORShiftRandom].getName
     val drawClass = classOf[UniformIntegralDraw].getName
     val rngTerm = ctx.addMutableState(rngClass, "rng")
+    val wordRngClass = classOf[SplittableRandom].getName
+    val wordRngTerm = ctx.addMutableState(wordRngClass, "wordRng")
     val boundsReadTerm = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "boundsRead")
     val nullRangeTerm = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "nullRange")
     val loTerm = ctx.addMutableState(CodeGenerator.JAVA_LONG, "lo")
     val rangeSizeTerm = ctx.addMutableState(CodeGenerator.JAVA_LONG, "rangeSize")
     val rejectBelowTerm = ctx.addMutableState(CodeGenerator.JAVA_LONG, "rejectBelow")
     ctx.addPartitionInitializationStatement(
-      s"$rngTerm = new $rngClass(${seed}L + partitionIndex); $boundsReadTerm = false;")
+      s"$rngTerm = new $rngClass(${seed}L + partitionIndex); " +
+        s"$wordRngTerm = new $wordRngClass(${seed}L + partitionIndex); $boundsReadTerm = false;")
     // Keep the bookkeeping that runs once per partition out of the per-row method, so that wide
     // projections of many draws stay small enough for the JIT to compile.
     val readBounds = ctx.freshName("readUniformBounds")
@@ -459,14 +476,18 @@ case class UniformIntegralDraw(lower: Expression, upper: Expression, seedExpress
     ev.copy(code = code"""
       if (!$boundsReadTerm) {
         ${lowerGen.code}
-        ${upperGen.code}
-        $readBoundsFunc(${lowerGen.isNull}, ${lowerGen.value}, ${upperGen.isNull},
-          ${upperGen.value});
+        if (${lowerGen.isNull}) {
+          $readBoundsFunc(true, -1L, true, -1L);
+        } else {
+          ${upperGen.code}
+          $readBoundsFunc(false, ${lowerGen.value}, ${upperGen.isNull}, ${upperGen.value});
+        }
       }
       boolean ${ev.isNull} = $nullRangeTerm;
       long ${ev.value} = -1L;
       if (!${ev.isNull}) {
-        ${ev.value} = $loTerm + $drawClass.drawOffset($rngTerm, $rangeSizeTerm, $rejectBelowTerm);
+        ${ev.value} = $loTerm + $drawClass.drawOffset(
+          $rngTerm, $wordRngTerm, $rangeSizeTerm, $rejectBelowTerm);
       }""")
   }
 
@@ -490,25 +511,25 @@ object UniformIntegralDraw {
     if (rangeSize == 0L) 0L else java.lang.Long.remainderUnsigned(-rangeSize, rangeSize)
 
   /** Draws an offset in [0, rangeSize), reading `rangeSize` as unsigned with zero for 2^64. */
-  def drawOffset(rng: XORShiftRandom, rangeSize: Long, rejectBelow: Long): Long = {
+  def drawOffset(
+      rng: XORShiftRandom,
+      wordRng: SplittableRandom,
+      rangeSize: Long,
+      rejectBelow: Long): Long = {
     if (rangeSize != 0L && java.lang.Long.compareUnsigned(rangeSize, MaxDoubleDrawRangeSize) <= 0) {
       (rangeSize.toDouble * rng.nextDouble()).toLong
     } else {
-      var word = rng.nextLong()
+      var word = wordRng.nextLong()
       if (rangeSize == 0L) {
         word
       } else {
         while (java.lang.Long.compareUnsigned(word * rangeSize, rejectBelow) < 0) {
-          word = rng.nextLong()
+          word = wordRng.nextLong()
         }
-        unsignedMultiplyHigh(word, rangeSize)
+        UnsignedMath.multiplyHigh(word, rangeSize)
       }
     }
   }
-
-  // Math.unsignedMultiplyHigh needs Java 18, and branch-4.x still builds with Java 17.
-  private def unsignedMultiplyHigh(x: Long, y: Long): Long =
-    Math.multiplyHigh(x, y) + ((x >> 63) & y) + ((y >> 63) & x)
 }
 
 @ExpressionDescription(

@@ -653,6 +653,10 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       case Project(_, _: Filter) => true
     }.isDefined, projected.queryExecution.optimizedPlan)
     checkAnswer(projected, Row(1L, null))
+    // The NULL bound folds the call before constant folding evaluates the failing bound.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      checkAnswer(sql("SELECT uniform(CAST(NULL AS INT), 1 DIV 0, 0)"), Row(null))
+    }
   }
 
   test("uniform with a bound that overflows fails when the query runs") {

@@ -156,6 +156,39 @@ class RandomSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  /** The rank over GF(2) of `words`, read as 64-bit vectors. */
+  private def bitRank(words: Seq[Long]): Int = {
+    val basis = scala.collection.mutable.ArrayBuffer.empty[Long]
+    words.foreach { w =>
+      var v = w
+      basis.foreach { b => if (java.lang.Long.compareUnsigned(v ^ b, v) < 0) v ^= b }
+      if (v != 0L) basis += v
+    }
+    basis.size
+  }
+
+  test("UniformIntegralDraw draws its 64-bit words from every word") {
+    // XORShiftRandom.nextLong joins the low halves of two consecutive states, whose bits satisfy
+    // three linear relations, so the words it returns span only 61 of 64 dimensions over GF(2)
+    // and it can return only 2^61 of the 2^64 words. Draws whose bit 31 is clear keep the joined
+    // halves apart, so they span 63 dimensions only when the words come from every word.
+    def lowBitClear(bit: Int)(v: Long): Boolean = (v & (1L << bit)) == 0L
+    // The full BIGINT range returns the word itself, offset by Long.MinValue.
+    val fullRange = drawRows(integralDraw(Long.MinValue, Long.MaxValue), 1000)
+      .map(_.asInstanceOf[Long] ^ Long.MinValue).filter(lowBitClear(31))
+    assert(bitRank(fullRange) == 63, s"rank ${bitRank(fullRange)}")
+    // A range of 2^63 values returns the word without its lowest bit.
+    val halfRange = drawRows(integralDraw(0L, Long.MaxValue), 1000)
+      .map(_.asInstanceOf[Long]).filter(lowBitClear(30))
+    assert(bitRank(halfRange) == 62, s"rank ${bitRank(halfRange)}")
+  }
+
+  test("UniformIntegralDraw does not read the upper bound when the lower one is NULL") {
+    val failingBound = IntegralDivide(Literal(1L), Literal(0L), NumericEvalContext(EvalMode.ANSI))
+    val draw = UniformIntegralDraw(Literal.create(null, LongType), failingBound, Literal(0L))
+    assert(drawRows(draw, 2) === Seq(null, null))
+  }
+
   test("UniformIntegralDraw reads a failing bound only when it draws its first row") {
     // A uniform in a branch that never runs must not fail the query, so initializing the draw for
     // a partition must not read its bounds.
