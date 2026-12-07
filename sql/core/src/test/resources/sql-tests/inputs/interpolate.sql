@@ -69,7 +69,7 @@ FROM VALUES
 GROUP BY device_id
 ORDER BY device_id;
 
--- A window frame is not allowed, also in a named window.
+-- A window frame other than the whole partition in rows is not allowed, also in a named window.
 SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
 FROM readings;
 
