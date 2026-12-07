@@ -4405,14 +4405,23 @@ class DataFrameAggregateSuite extends SharedSparkSession
     assert(rank.asInstanceOf[Double] >= 0.0 && rank.asInstanceOf[Double] <= 1.0)
   }
 
-  test("kll_sketch_merge_bigint result has the k of left") {
-    val df = spark.range(10).selectExpr("kll_sketch_agg_bigint(id, 1000) AS big")
-      .crossJoin(spark.range(100000).selectExpr("kll_sketch_agg_bigint(id, 100) AS small"))
-    def kOf(l: String, r: String): String = df.selectExpr(
-      s"regexp_extract(kll_sketch_to_string_bigint(kll_sketch_merge_bigint($l, $r)), " +
-        "'K +: ([0-9]+)', 1)").head().getString(0)
-    assert(kOf("big", "small") == "1000")
-    assert(kOf("small", "big") == "100")
+  Seq("bigint", "float", "double").foreach { valueType =>
+    test(s"kll_sketch_merge_$valueType result has the k of left and the smallest min K") {
+      def agg(n: Int, k: Int, name: String): DataFrame = spark.range(n).selectExpr(
+        s"kll_sketch_agg_$valueType(CAST(id AS $valueType), $k) AS $name")
+      // small is compacted, so merging it into big lowers the min K.
+      val df = agg(10, 1000, "big").crossJoin(agg(100000, 100, "small"))
+      def kAndMinK(l: String, r: String): Seq[String] = {
+        val summary = df.selectExpr(
+          s"kll_sketch_to_string_$valueType(kll_sketch_merge_$valueType($l, $r))")
+          .head().getString(0)
+        Seq("K", "Dynamic min K").map { name =>
+          s"(?m)^ *$name +: ([0-9]+)".r.findFirstMatchIn(summary).get.group(1)
+        }
+      }
+      assert(kAndMinK("big", "small") == Seq("1000", "100"))
+      assert(kAndMinK("small", "big") == Seq("100", "100"))
+    }
   }
 
   Seq("bigint", "float", "double").foreach { valueType =>

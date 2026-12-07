@@ -1079,9 +1079,9 @@ FROM VALUES (1, 6), (2, 7), (3, 8), (4, 9), (5, 10) tab(col1, col2);
 
 **Notes:**
 - The result has the k of `left`. The values of `right` are merged into it.
-- The reported error bound follows the smallest k that `left`, or a compacted `right`, has used, so the result can show a larger k than its accuracy.
+- The reported error bound follows the smallest k that `left`, or a compacted `right`, has used, so the result can report a larger k than the one its accuracy is based on.
 - An empty `right` changes nothing. A NULL input gives NULL. Different k values never cause an error.
-- Use this function when you need to merge exactly two sketches in an scalar context. For merging multiple sketches in an aggregation context, use the aggregate `kll_merge_agg_*` functions instead.
+- Use this function when you need to merge exactly two sketches in a scalar context. For merging multiple sketches in an aggregation context, use the aggregate `kll_merge_agg_*` functions instead.
 
 ---
 
