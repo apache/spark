@@ -128,7 +128,7 @@ class RDDOperationGraphSuite extends SparkFunSuite with PrivateMethodTester {
   test("Scopes that nest in opposite order in different RDDs do not make a cluster cycle") {
     val graph = RDDOperationGraph.makeOperationGraph(
       makeStage(Seq(Some(chain("a", "b")), Some(chain("b", "a")))), 100)
-    assert(shape(graph.rootCluster) === "stage_0[a[b[0],1],b[0]]")
+    assert(shape(graph.rootCluster) === "stage_0[a[b[0],1]]")
     assert(RDDOperationGraph.makeDotFile(graph).contains("subgraph \"cluster_a\""))
   }
 
@@ -139,11 +139,11 @@ class RDDOperationGraphSuite extends SparkFunSuite with PrivateMethodTester {
     assert(RDDOperationGraph.makeDotFile(graph).contains("subgraph \"cluster_a\""))
   }
 
-  test("A nesting that is refused does not depend on other nestings of the same ids") {
+  test("A scope keeps its first parent when later RDDs nest it somewhere else") {
     // (a, b) is allowed, but (b, b) and (a, a) are refused.
     val graph = RDDOperationGraph.makeOperationGraph(
       makeStage(Seq(Some(chain("a", "b")), Some(chain("b", "b")), Some(chain("a", "a")))), 100)
-    assert(shape(graph.rootCluster) === "stage_0[a[b[0,1],2],b[0,1]]")
+    assert(shape(graph.rootCluster) === "stage_0[a[b[0,1],2]]")
   }
 
   test("The ignored scope nesting is logged once per scope id in each graph") {
@@ -157,36 +157,69 @@ class RDDOperationGraphSuite extends SparkFunSuite with PrivateMethodTester {
         .filter(_.contains("Ignoring the nesting of RDD operation scope")).toSeq
     }
     def expected(id: String, stageId: Int): String =
-      s"Ignoring the nesting of RDD operation scope $id in stage $stageId because it would " +
-        "become its own ancestor. Make sure the scope ids set through the spark.rdd.scope " +
-        "local property are unique and avoid the numeric ids Spark generates."
+      s"Ignoring the nesting of RDD operation scope $id in stage $stageId because the scope " +
+        "already has a parent or would become its own ancestor. Make sure that each scope id " +
+        "set through the spark.rdd.scope local property always has the same parent and does " +
+        "not collide with the ids Spark generates."
 
     // Two RDDs with the same repeated id, and a second repeated id in another RDD.
     val twoIds = Seq(Some(chain("x", "x")), Some(chain("x", "x")), Some(chain("y", "y")))
     assert(warnings(7, twoIds) === Seq(expected("x", 7), expected("y", 7)))
     // The same graph built again (e.g. by the next job) warns again.
     assert(warnings(7, twoIds) === Seq(expected("x", 7), expected("y", 7)))
-    // In opposite orders it is the nested scope that would become its own ancestor.
+    // In opposite orders, a is already directly in the stage and so is not nested in b, and b is
+    // already in a and so is not in the stage as well.
     val opposite = Seq(Some(chain("a", "b")), Some(chain("b", "a")))
-    assert(warnings(3, opposite) === Seq(expected("a", 3)))
+    assert(warnings(3, opposite) === Seq(expected("a", 3), expected("b", 3)))
+    // A scope that is nested in one RDD and outermost in another, in both orders.
+    val nestedFirst = Seq(Some(chain("a", "b")), Some(chain("b")))
+    assert(warnings(8, nestedFirst) === Seq(expected("b", 8)))
+    val outermostFirst = Seq(Some(chain("b")), Some(chain("a", "b")))
+    assert(warnings(9, outermostFirst) === Seq(expected("b", 9)))
+    // A scope under two different parents, or under a parent and directly in the stage.
+    val twoParents = Seq(Some(chain("a", "x")), Some(chain("b", "x")))
+    assert(warnings(5, twoParents) === Seq(expected("x", 5)))
+    val stageIdAsParent = Seq(Some(chain("x")), Some(chain("stage_0", "x")))
+    assert(warnings(6, stageIdAsParent) === Seq(expected("x", 6)))
     // An id that comes back after other scopes.
     assert(warnings(4, Seq(Some(chain("a", "b", "c", "a")))) === Seq(expected("a", 4)))
     // Scopes that nest consistently do not warn.
-    assert(warnings(0, Seq(Some(chain("a", "b")), Some(chain("a")))).isEmpty)
+    val consistent = Seq(Some(chain("a", "b")), Some(chain("a", "b")), Some(chain("a")))
+    assert(warnings(0, consistent).isEmpty)
   }
 
-  test("hasDescendant visits each cluster once when a child is attached several times") {
-    // Every level holds its child twice, so a walk that does not remember the clusters it has
-    // seen takes 2^depth steps.
-    val depth = 40
-    val clusters = (0 to depth).map(i => new RDDOperationCluster(s"c$i", false, s"c$i"))
-    clusters.sliding(2).foreach { case Seq(parent, child) =>
-      parent.attachChildCluster(child)
-      parent.attachChildCluster(child)
+  test("The same nesting from several RDDs is attached once") {
+    // Every RDD nests the same 31 scopes. A cluster attached once for each RDD would double the
+    // subtree below it at every level, so walk down level by level instead of printing a shape.
+    val ids = (0 to 30).map(i => s"c$i")
+    val graph = RDDOperationGraph.makeOperationGraph(
+      makeStage(Seq.fill(5)(Some(chain(ids: _*)))), 100)
+    var cluster = graph.rootCluster
+    ids.foreach { id =>
+      assert(cluster.childClusters.map(_.id) === Seq(id))
+      cluster = cluster.childClusters.head
     }
-    val unrelated = new RDDOperationCluster("other", false, "other")
-    assert(clusters.head.hasDescendant(clusters.last))
-    assert(!clusters.head.hasDescendant(unrelated))
-    assert(!clusters.last.hasDescendant(clusters.head))
+    assert(cluster.childClusters.isEmpty)
+    assert(cluster.childNodes.map(_.id) === (0 until 5))
+  }
+
+  test("A scope that already has another parent is not nested again") {
+    val graph = RDDOperationGraph.makeOperationGraph(
+      makeStage(Seq(Some(chain("a", "x")), Some(chain("b", "x")))), 100)
+    assert(shape(graph.rootCluster) === "stage_0[a[x[0,1]],b[]]")
+  }
+
+  test("A scope directly in the stage is not nested again by a later RDD") {
+    val graph = RDDOperationGraph.makeOperationGraph(
+      makeStage(Seq(Some(chain("x")), Some(chain("a", "x")))), 100)
+    assert(shape(graph.rootCluster) === "stage_0[x[0,1],a[]]")
+  }
+
+  test("A scope id that equals the id of the stage cluster is nested normally") {
+    // The stage cluster of stage 0 has the id stage_0.
+    val graph = RDDOperationGraph.makeOperationGraph(
+      makeStage(Seq(Some(chain("stage_0")), Some(chain("stage_0", "q")))), 100)
+    assert(graph.rootCluster.childClusters.map(_.id) === Seq("stage_0"))
+    assert(graph.rootCluster.childClusters.head.childClusters.map(_.id) === Seq("q"))
   }
 }
