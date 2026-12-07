@@ -686,7 +686,7 @@ object ParquetFileFormat extends Logging {
           logWarning(log"Skipped missing file: ${MDC(PATH, currentFile)}", e)
           Seq.empty
         case e: RuntimeException if ignoreCorruptFiles &&
-            DataSourceUtils.shouldIgnoreCorruptFileException(e) =>
+            DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
           logWarning(log"Skipped the footer in the corrupted file: ${MDC(PATH, currentFile)}", e)
           Seq.empty
         // A corrupt archive's failure arrives wrapped, not as a bare RuntimeException; a missing

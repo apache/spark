@@ -203,7 +203,7 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
             Iterator.empty
           case e: FileNotFoundException => throw e
           case e @ (_: RuntimeException | _: IOException) if parsedOptions.ignoreCorruptFiles &&
-              DataSourceUtils.shouldIgnoreCorruptFileException(e) =>
+              DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
             logWarning(log"Skipped the corrupted input: ${MDC(PATH, stream.getPath())}", e)
             Iterator.empty
           case NonFatal(e) =>
