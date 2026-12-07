@@ -126,6 +126,206 @@ struct<pos:int,val:int,(val + 1):int,(pos * 10):int>
 
 
 -- !query
+SELECT id, array_append(arr, id) AS arr2, explode(arr2) AS col FROM t1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "INTERNAL_ERROR",
+  "sqlState" : "XX000",
+  "messageParameters" : {
+    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(lateralAliasReference(arr2)), false, [col#x]\n+- SubqueryAlias spark_catalog.default.t1\n   +- View (`spark_catalog`.`default`.`t1`, [id#x, arr#x])\n      +- Project [cast(col1#x as int) AS id#x, cast(col2#x as array<int>) AS arr#x]\n         +- Project [col1#x, col2#x]\n            +- LocalRelation [col1#x, col2#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 51,
+    "stopIndex" : 54,
+    "fragment" : "arr2"
+  } ]
+}
+
+
+-- !query
+SELECT 1 AS a, explode(array(a, 2)) AS col, col + a AS col2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "INTERNAL_ERROR",
+  "sqlState" : "XX000",
+  "messageParameters" : {
+    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(array(lateralAliasReference(a), 2)), false, [col#x]\n+- OneRowRelation\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 30,
+    "stopIndex" : 30,
+    "fragment" : "a"
+  } ]
+}
+
+
+-- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(1, 2)) AS c
+-- !query schema
+struct<a:int,b:int,c:int>
+-- !query output
+1	2	1
+1	2	2
+
+
+-- !query
+SELECT 1 AS a, explode(array(t1.c1, t2.c1)) AS x, a + 1 AS b
+FROM VALUES (1), (2) AS t1(c1) FULL OUTER JOIN VALUES (2), (3) AS t2(c1) USING (c1)
+-- !query schema
+struct<a:int,x:int,b:int>
+-- !query output
+1	1	2
+1	2	2
+1	2	2
+1	3	2
+1	NULL	2
+1	NULL	2
+
+
+-- !query
+SELECT 1 AS a, explode(array(2)) AS a, a + 1 AS b
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "AMBIGUOUS_LATERAL_COLUMN_ALIAS",
+  "sqlState" : "42702",
+  "messageParameters" : {
+    "n" : "2",
+    "name" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT posexplode(array(1, 2)) AS (x, x), x + 1 AS y
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "AMBIGUOUS_REFERENCE",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "name" : "`x`",
+    "referenceNames" : "[`x`, `x`]"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 43,
+    "stopIndex" : 43,
+    "fragment" : "x"
+  } ]
+}
+
+
+-- !query
+SELECT explode(array(1)) AS a, explode(array(2)) AS a, a + 1 AS b
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "AMBIGUOUS_LATERAL_COLUMN_ALIAS",
+  "sqlState" : "42702",
+  "messageParameters" : {
+    "n" : "2",
+    "name" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT 1 AS a, explode(array(a, 2)) AS x, explode(array(a, 3)) AS y
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "INTERNAL_ERROR",
+  "sqlState" : "XX000",
+  "messageParameters" : {
+    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(array(lateralAliasReference(a), 2)), false, [x#x]\n+- OneRowRelation\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 30,
+    "stopIndex" : 30,
+    "fragment" : "a"
+  } ]
+}
+
+
+-- !query
+SELECT 1 AS a, a + 1 AS b, explode(array(a, b)) AS c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "INTERNAL_ERROR",
+  "sqlState" : "XX000",
+  "messageParameters" : {
+    "message" : "Resolved plan should not contain any LateralColumnAliasReference.\nDebugging information: plan:\nGenerate explode(array(lateralAliasReference(a), lateralAliasReference(b))), false, [c#x]\n+- OneRowRelation\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 42,
+    "stopIndex" : 42,
+    "fragment" : "a"
+  } ]
+}
+
+
+-- !query
+SELECT count(DISTINCT r) AS distinct_values
+FROM (SELECT rand() AS r, r + 1 AS s, explode(array(1, 2)) AS c)
+-- !query schema
+struct<distinct_values:bigint>
+-- !query output
+2
+
+
+-- !query
+SET spark.sql.ansi.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enabled	true
+
+
+-- !query
+SELECT CAST(s AS INT) AS a, a + 1 AS b, explode(CAST(array() AS ARRAY<INT>)) AS c
+FROM VALUES ('x') AS t(s)
+-- !query schema
+struct<a:int,b:int,c:int>
+-- !query output
+
+
+
+-- !query
+RESET spark.sql.ansi.enabled
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP VIEW t1
 -- !query schema
 struct<>
