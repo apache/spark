@@ -25,21 +25,23 @@ import scala.jdk.CollectionConverters._
 import org.apache.arrow.flatbuf.{RecordBatch => FlatBufRecordBatch}
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.{TypeLayout, VectorLoader, VectorSchemaRoot}
-import org.apache.arrow.vector.compression.{CompressionCodec, NoCompressionCodec}
+import org.apache.arrow.vector.compression.NoCompressionCodec
 import org.apache.arrow.vector.ipc.{ReadChannel, WriteChannel}
 import org.apache.arrow.vector.ipc.message.{ArrowBodyCompression, ArrowFieldNode}
 import org.apache.arrow.vector.ipc.message.{ArrowRecordBatch, MessageSerializer}
-import org.apache.arrow.vector.types.pojo.{Field, Schema}
+import org.apache.arrow.vector.types.pojo.Field
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.SQLOrderingUtil
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatchSerializer}
 import org.apache.spark.sql.errors.ExecutionErrors
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, FileSourceScanExec, SparkPlan, UnionExec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -82,6 +84,46 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
   // InMemoryRelation already checks via cachedPlan.supportsColumnar before calling this.
   override def supportsColumnarInput(schema: Seq[Attribute]): Boolean = true
 
+  override def convertToColumnarPlanIfPossible(plan: SparkPlan): SparkPlan = {
+    // Without the CHAR/VARCHAR projection, a whole reader batch of widened values can reach
+    // the cache. Preserve the batching and statistics of the projected input.
+    def isNormalizingScan(p: SparkPlan): Boolean = p match {
+      case s: FileSourceScanExec => s.normalization.nonEmpty && s.supportsColumnar
+      case _ => false
+    }
+
+    def forwardsNormalizedBatches(p: SparkPlan): Boolean = p match {
+      case u: UnionExec => u.supportsColumnar && u.children.exists(forwardsNormalizedBatches)
+      case _ => isNormalizingScan(p)
+    }
+
+    plan match {
+      case a: AdaptiveSparkPlanExec if a.inputPlan.exists(isNormalizingScan) =>
+        // AQE requested columnar cache output even with the row projection. Retain the row
+        // boundary even for a scan below a join: replanning can eliminate the join and feed
+        // the scan directly into the cache.
+        val toRows = new Rule[SparkPlan] {
+          override def apply(p: SparkPlan): SparkPlan = p match {
+            case scan if isNormalizingScan(scan) =>
+              val rows = ColumnarToRowExec(scan)
+              rows.copyTagsFrom(scan)
+              rows
+            case _: ColumnarToRowTransition => p
+            // AQE preparation can remove a redundant row operator above the scan. Stop at
+            // columnar operators that produce their own batches rather than forwarding them.
+            case _: UnionExec => p.mapChildren(apply)
+            case _ if !p.supportsColumnar => p.mapChildren(apply)
+            case _ => p
+          }
+        }
+        a.copy(inputPlan = toRows(a.inputPlan), preprocessingRules = a.preprocessingRules :+ toRows,
+          supportsColumnar = true)
+      case _ =>
+        val columnar = super.convertToColumnarPlanIfPossible(plan)
+        if (forwardsNormalizedBatches(columnar)) plan else columnar
+    }
+  }
+
   override def convertInternalRowToCachedBatch(
       input: RDD[InternalRow],
       schema: Seq[Attribute],
@@ -97,20 +139,15 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
     val compressionLevel = conf.arrowZstdCompressionLevel
 
     input.mapPartitionsInternal { rowIterator =>
-      val arrowSchema = ArrowUtils.toArrowSchema(
-        sparkSchema, timeZoneId, false, false, losslessInternalTypes = true)
-      val codec = ArrowCompressionUtils.createCompressionCodec(
-        compressionCodecName, compressionLevel)
-      val writer = new ArrowCachedBatchWriter(
-        schema, arrowSchema, maxRecordsPerBatch, maxBytesPerBatch, codec, statsFromVectors = false)
-      TaskContext.get().addTaskCompletionListener[Unit](_ => writer.close())
-      new Iterator[ArrowCachedBatch] {
-        override def hasNext: Boolean = rowIterator.hasNext || {
-          writer.close()
-          false
-        }
-        override def next(): ArrowCachedBatch = writer.writeBatch(rowIterator)
-      }
+      new InternalRowToArrowCachedBatchIterator(
+        rowIterator,
+        schema,
+        sparkSchema,
+        maxRecordsPerBatch,
+        maxBytesPerBatch,
+        timeZoneId,
+        compressionCodecName,
+        compressionLevel)
     }
   }
 
@@ -122,8 +159,6 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
     ArrowCachedBatchSerializer.checkSupportedSchema(schema)
     // Capture config values on driver before RDD transformation
     val sparkSchema = DataTypeUtils.fromAttributes(schema)
-    val maxRecordsPerBatch = conf.arrowMaxRecordsPerBatch
-    val maxBytesPerBatch = conf.arrowMaxBytesPerBatch
     val timeZoneId = conf.sessionLocalTimeZone
     val compressionCodecName = conf.arrowCompressionCodec
     val compressionLevel = conf.arrowZstdCompressionLevel
@@ -133,8 +168,6 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         batchIterator,
         schema,
         sparkSchema,
-        maxRecordsPerBatch,
-        maxBytesPerBatch,
         timeZoneId,
         compressionCodecName,
         compressionLevel)
@@ -807,9 +840,18 @@ private object ArrowCachedBatchSerializer {
     (0 until rowCount).foreach { i =>
       if (!vector.isNull(i)) {
         val value = vector.asInstanceOf[org.apache.arrow.vector.Float4Vector].get(i)
-        if (!hasValue || SQLOrderingUtil.compareFloats(value, min) < 0) min = value
-        if (!hasValue || SQLOrderingUtil.compareFloats(value, max) > 0) max = value
-        hasValue = true
+        // Skip NaN: IEEE 754 comparisons with NaN are always false, so NaN never
+        // updates min/max in the row-based path (FloatColumnStats.gatherValueStats).
+        if (!value.isNaN) {
+          if (!hasValue) {
+            min = value
+            max = value
+            hasValue = true
+          } else {
+            if (value < min) min = value
+            if (value > max) max = value
+          }
+        }
       }
     }
 
@@ -826,9 +868,17 @@ private object ArrowCachedBatchSerializer {
     (0 until rowCount).foreach { i =>
       if (!vector.isNull(i)) {
         val value = vector.asInstanceOf[org.apache.arrow.vector.Float8Vector].get(i)
-        if (!hasValue || SQLOrderingUtil.compareDoubles(value, min) < 0) min = value
-        if (!hasValue || SQLOrderingUtil.compareDoubles(value, max) > 0) max = value
-        hasValue = true
+        // Skip NaN to match DoubleColumnStats.gatherValueStats.
+        if (!value.isNaN) {
+          if (!hasValue) {
+            min = value
+            max = value
+            hasValue = true
+          } else {
+            if (value < min) min = value
+            if (value > max) max = value
+          }
+        }
       }
     }
 
@@ -966,33 +1016,58 @@ private object ArrowCachedBatchSerializer {
 }
 
 /**
- * Writes one record- and byte-limited Arrow cache batch at a time from the supplied rows.
+ * Iterator that converts InternalRow to ArrowCachedBatch.
  */
-private class ArrowCachedBatchWriter(
+private class InternalRowToArrowCachedBatchIterator(
+    rowIter: Iterator[InternalRow],
     schema: Seq[Attribute],
-    arrowSchema: Schema,
+    sparkSchema: StructType,
     maxRecordsPerBatch: Long,
     maxBytesPerBatch: Long,
-    compressionCodec: CompressionCodec,
-    statsFromVectors: Boolean) {
+    timeZoneId: String,
+    compressionCodecName: String,
+    compressionLevel: Int) extends Iterator[ArrowCachedBatch] {
+
+  private val compressionCodec = ArrowCompressionUtils.createCompressionCodec(
+    compressionCodecName,
+    compressionLevel)
 
   private val allocator = ArrowUtils.rootAllocator.newChildAllocator(
-    s"ArrowCachedBatchWriter-${TaskContext.get().taskAttemptId()}",
+    s"InternalRowToArrowCachedBatchIterator-${TaskContext.get().taskAttemptId()}",
     0,
     Long.MaxValue)
 
+  private val arrowSchema = ArrowUtils.toArrowSchema(
+    sparkSchema, timeZoneId, false, false, losslessInternalTypes = true)
   private val root = VectorSchemaRoot.create(arrowSchema, allocator)
   private val arrowWriter = ArrowWriter.create(root)
   private val unloader = ArrowCompressionUtils.createVectorUnloader(root, compressionCodec)
-  private var closed = false
 
-  def writeBatch(rowIter: Iterator[InternalRow]): ArrowCachedBatch = {
+  // Create statistics collectors for each column
+  private val statsCollectors: Array[ColumnStats] = schema.map { attr =>
+    ArrowCachedBatchSerializer.createColumnStats(attr.dataType)
+  }.toArray
+
+  // Register cleanup
+  Option(TaskContext.get()).foreach { tc =>
+    tc.addTaskCompletionListener[Unit] { _ =>
+      close()
+    }
+  }
+
+  override def hasNext: Boolean = rowIter.hasNext || {
+    close()
+    false
+  }
+
+  override def next(): ArrowCachedBatch = {
     var rowCount = 0
 
-    val statsCollectors = if (statsFromVectors) {
-      Array.empty[ColumnStats]
-    } else {
-      schema.map(attr => ArrowCachedBatchSerializer.createColumnStats(attr.dataType)).toArray
+    // Reset statistics collectors for new batch
+    var idx = 0
+    while (idx < statsCollectors.length) {
+      statsCollectors(idx) = ArrowCachedBatchSerializer.createColumnStats(schema(idx).dataType)
+      idx += 1
     }
 
     Utils.tryWithSafeFinally {
@@ -1030,13 +1105,9 @@ private class ArrowCachedBatchWriter(
         // Serialize to Arrow IPC format
         val arrowData = ArrowCachedBatchSerializer.serializeBatch(recordBatch)
 
-        // ColumnarArray/ColumnarMap/ColumnarRow views do not expose their size. For columnar
-        // input, use the built Arrow vectors so complex values count towards the cache size.
-        val stats = if (statsFromVectors) {
-          ArrowCachedBatchSerializer.collectStatistics(root, schema)
-        } else {
-          ArrowCachedBatchSerializer.buildStatisticsFromCollectors(statsCollectors, schema)
-        }
+        // Build statistics InternalRow from collected stats
+        val stats = ArrowCachedBatchSerializer.buildStatisticsFromCollectors(
+          statsCollectors, schema)
 
         ArrowCachedBatch(rowCount, arrowData, stats)
       } {
@@ -1047,11 +1118,9 @@ private class ArrowCachedBatchWriter(
     }
   }
 
-  def close(): Unit = {
-    if (!closed) {
-      closed = true
-      Utils.tryWithSafeFinally(root.close())(allocator.close())
-    }
+  private def close(): Unit = {
+    root.close()
+    allocator.close()
   }
 }
 
@@ -1062,8 +1131,6 @@ private class ColumnarBatchToArrowCachedBatchIterator(
     batchIter: Iterator[ColumnarBatch],
     schema: Seq[Attribute],
     sparkSchema: StructType,
-    maxRecordsPerBatch: Long,
-    maxBytesPerBatch: Long,
     timeZoneId: String,
     compressionCodecName: String,
     compressionLevel: Int) extends Iterator[ArrowCachedBatch] {
@@ -1072,52 +1139,37 @@ private class ColumnarBatchToArrowCachedBatchIterator(
     compressionCodecName,
     compressionLevel)
 
+  private val allocator = ArrowUtils.rootAllocator.newChildAllocator(
+    s"ColumnarBatchToArrowCachedBatchIterator-${TaskContext.get().taskAttemptId()}",
+    0,
+    Long.MaxValue)
+
   private val arrowSchema = ArrowUtils.toArrowSchema(
     sparkSchema, timeZoneId, false, false, losslessInternalTypes = true)
 
-  private var rowWriter: ArrowCachedBatchWriter = _
-  private var currentBatch: ColumnarBatch = _
-  private var remainingRows: Iterator[InternalRow] = Iterator.empty
-
-  private def releaseInput(): Unit = {
-    val batch = currentBatch
-    currentBatch = null
-    remainingRows = Iterator.empty
-    if (batch != null) batch.closeIfFreeable()
-  }
-
-  private def closeWriter(): Unit = {
-    if (rowWriter != null) {
-      rowWriter.close()
-      rowWriter = null
+  // Register cleanup
+  Option(TaskContext.get()).foreach { tc =>
+    tc.addTaskCompletionListener[Unit] { _ =>
+      allocator.close()
     }
   }
 
-  // An early stop may leave a partially consumed input. On normal exhaustion release the writer
-  // immediately: a coalesced task can consume many parent partitions before it completes.
-  TaskContext.get().addTaskCompletionListener[Unit] { _ =>
-    Utils.tryWithSafeFinally(releaseInput())(closeWriter())
-  }
-
-  override def hasNext: Boolean = currentBatch != null || batchIter.hasNext || {
-    closeWriter()
-    false
-  }
+  override def hasNext: Boolean = batchIter.hasNext
 
   override def next(): ArrowCachedBatch = {
-    var keepInput = false
+    val batch = batchIter.next()
+    // Release the consumed input batch once converted. This iterator replaces the normal
+    // ColumnarToRow consumer (which calls closeIfFreeable() after each batch), so without this
+    // an Arrow-backed source's fresh off-heap vectors would stay live for every cached batch and
+    // grow executor memory until OOM. Both conversion branches finish synchronously and copy the
+    // data out (VectorUnloader / row conversion), so the input is safe to free here on success or
+    // failure; closeIfFreeable() is a no-op for reusable writable/constant vectors.
+    // One input ColumnarBatch maps to one cached batch: the upstream batch's row count is already
+    // bounded by the source's batch-size config (e.g. spark.sql.parquet.columnarReaderBatchSize),
+    // so no further record/byte splitting is needed here.
     Utils.tryWithSafeFinally {
-      val result = writeNextBatch()
-      keepInput = remainingRows.hasNext
-      result
-    } {
-      if (!keepInput) releaseInput()
-    }
-  }
+      val rowCount = batch.numRows()
 
-  private def writeNextBatch(): ArrowCachedBatch = {
-    if (currentBatch == null) {
-      currentBatch = batchIter.next()
       // Check if batch is already Arrow-based for zero-copy path. The zero-copy path serializes
       // the input vectors' buffers verbatim under the cache's own schema (serializeBatch writes
       // only the record batch; the read path reconstructs the schema from cacheSchema and loads
@@ -1131,7 +1183,7 @@ private class ColumnarBatchToArrowCachedBatchIterator(
       // the row-based conversion instead, which rewrites the values through ArrowWriter under
       // the cache schema.
       val declaredFields = arrowSchema.getFields
-      val vectors = (0 until currentBatch.numCols()).map(currentBatch.column)
+      val vectors = (0 until batch.numCols()).map(batch.column)
       val zeroCopyEligible = vectors.zipWithIndex.forall {
         case (acv: ArrowColumnVector, i) =>
           ArrowUtils.isCompatibleWithDeclaredField(
@@ -1139,22 +1191,21 @@ private class ColumnarBatchToArrowCachedBatchIterator(
         case _ => false
       }
       if (zeroCopyEligible) {
-        return convertArrowBatchZeroCopy(currentBatch.numRows(), vectors)
+        // Fast path: zero-copy extraction of Arrow RecordBatch
+        convertArrowBatchZeroCopy(batch, rowCount, schema, vectors)
+      } else {
+        // Slow path: convert to Arrow via rows
+        convertToArrowBatch(batch, rowCount, schema)
       }
-      // Rewriting the values can widen them (e.g. read-side CHAR padding). Bound the new
-      // Arrow buffers by their actual size, not by the number of rows in the source batch.
-      remainingRows = currentBatch.rowIterator().asScala
-      if (rowWriter == null) {
-        rowWriter = new ArrowCachedBatchWriter(
-          schema, arrowSchema, maxRecordsPerBatch, maxBytesPerBatch, compressionCodec,
-          statsFromVectors = true)
-      }
+    } {
+      batch.closeIfFreeable()
     }
-    rowWriter.writeBatch(remainingRows)
   }
 
   private def convertArrowBatchZeroCopy(
+      batch: ColumnarBatch,
       rowCount: Int,
+      schema: Seq[Attribute],
       vectors: Seq[ColumnVector]): ArrowCachedBatch = {
     // Zero-copy path: extract Arrow vectors directly from ArrowColumnVector. Vectors reaching
     // this path are physically congruent with the cache schema (isCompatibleWithDeclaredField),
@@ -1186,6 +1237,43 @@ private class ColumnarBatchToArrowCachedBatchIterator(
       // already copy everything this method returns (arrowData is a materialized Array[Byte],
       // stats are plain values) out of the vectors before this method returns, so nothing here
       // still references the input's buffers once the caller frees them.
+    }
+  }
+
+  private def convertToArrowBatch(
+      batch: ColumnarBatch,
+      rowCount: Int,
+      schema: Seq[Attribute]): ArrowCachedBatch = {
+    // Convert columnar batch to rows, then to Arrow
+    val root = VectorSchemaRoot.create(arrowSchema, allocator)
+    val arrowWriter = ArrowWriter.create(root)
+    val unloader = ArrowCompressionUtils.createVectorUnloader(root, compressionCodec)
+
+    Utils.tryWithSafeFinally {
+      val rowIterator = batch.rowIterator().asScala
+      while (rowIterator.hasNext) {
+        arrowWriter.write(rowIterator.next())
+      }
+      arrowWriter.finish()
+
+      val recordBatch = unloader.getRecordBatch()
+      Utils.tryWithSafeFinally {
+        val arrowData = ArrowCachedBatchSerializer.serializeBatch(recordBatch)
+        // Derive statistics from the built Arrow vectors rather than the input rows. The input
+        // rows here are ColumnarArray/ColumnarMap/ColumnarRow views (this is the non-Arrow
+        // ColumnarBatch path, e.g. vectorized nested Parquet/ORC), which do not expose a byte
+        // size; collecting row-by-row would record zero bytes for every complex value and make a
+        // complex-only relation report sizeInBytes=0, wrongly eligible for broadcast. Reading
+        // vector.getBufferSize off the finished root accounts for the actual payload, matching the
+        // zero-copy path.
+        val stats = ArrowCachedBatchSerializer.collectStatistics(root, schema)
+        ArrowCachedBatch(rowCount, arrowData, stats)
+      } {
+        recordBatch.close()
+      }
+    } {
+      arrowWriter.reset()
+      root.close()
     }
   }
 }

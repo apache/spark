@@ -910,6 +910,49 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  gridTest("standard semantics: filtering one normalized column while projecting another")(
+      Seq("no", "long")) { rejectedC2 =>
+    withSQLConf(standardOn, SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withTempPath { path =>
+        Seq(("a ", "ok "), ("a", null), ("b", rejectedC2)).toDF("c1", "c2")
+          .coalesce(1).write.parquet(path.toString)
+        withTable("s") {
+          sql(s"CREATE TABLE s (c1 VARCHAR(1), c2 VARCHAR(2)) USING parquet LOCATION '$path'")
+          // Project c2 as a STRING: its trimming or length error must come from the read, not
+          // from a VARCHAR check when the result is decoded.
+          def filtered(key: String): DataFrame =
+            sql(s"SELECT c1, concat('<', c2, '>') FROM s WHERE c1 = '$key'")
+          def checkC2LengthError(df: DataFrame): Unit = {
+            checkError(
+              exception = intercept[SparkRuntimeException](df.collect()),
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "2"))
+          }
+
+          for (flag <- Seq(scanOff, scanOn); codegen <- Seq(false, true)) {
+            withSQLConf(flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+              val df = filtered("a")
+              val scan = scanOf(df)
+              assert(scan.normalization.isDefined === (flag == scanOn), scan)
+              assert(scan.supportsColumnar === codegen, scan)
+              // With the flag off the optimizer pushes the filter below the projection. The
+              // batch scan also defers c2 until c1 passes, but the row scan checks both first.
+              if (rejectedC2 == "long" && flag == scanOn && !codegen) {
+                checkC2LengthError(df)
+              } else {
+                checkAnswer(df, Seq(Row("a", "<ok>"), Row("a", null)))
+              }
+              if (rejectedC2 == "long") {
+                checkC2LengthError(filtered("b"))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("a top-level scan reports pre-normalization filters only when guarding a length check") {
     withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
         SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false") {

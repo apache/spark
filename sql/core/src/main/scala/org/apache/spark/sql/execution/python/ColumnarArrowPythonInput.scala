@@ -29,7 +29,6 @@ import org.apache.arrow.vector.ipc.message.MessageSerializer
 import org.apache.spark.api.python.BasePythonRunner
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
 
@@ -45,7 +44,7 @@ import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
  * rows and writing via [[ArrowWriter]] (same as the existing row-based path).
  */
 private[python] trait ColumnarArrowPythonInput
-    extends PythonArrowInput[ColumnarBatch] {
+    extends PythonArrowInput[ColumnarBatch] with PythonArrowBatchLimits {
   self: BasePythonRunner[ColumnarBatch, _] =>
 
   /**
@@ -59,11 +58,6 @@ private[python] trait ColumnarArrowPythonInput
   private lazy val arrowWriter: ArrowWriter = ArrowWriter.create(root)
   private lazy val unloader: VectorUnloader =
     ArrowCompressionUtils.createVectorUnloader(root, codec)
-  private val maxRecordsPerBatch = {
-    val limit = SQLConf.get.arrowMaxRecordsPerBatch
-    if (limit > 0) limit else Int.MaxValue
-  }
-  private val maxBytesPerBatch = SQLConf.get.arrowMaxBytesPerBatch
   private var pendingRows: Iterator[InternalRow] = Iterator.empty
 
   protected def writeNextBatchToArrowStream(

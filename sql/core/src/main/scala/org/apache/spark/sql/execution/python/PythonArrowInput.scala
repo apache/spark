@@ -132,17 +132,20 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
   }
 }
 
-private[python] trait BasicPythonArrowInput extends PythonArrowInput[Iterator[InternalRow]] {
-  self: BasePythonRunner[Iterator[InternalRow], _] =>
-  protected lazy val arrowWriter: arrow.ArrowWriter = ArrowWriter.create(root)
-  protected lazy val unloader = ArrowCompressionUtils.createVectorUnloader(root, codec)
-
+private[python] trait PythonArrowBatchLimits {
   protected val maxRecordsPerBatch: Int = {
     val v = SQLConf.get.arrowMaxRecordsPerBatch
     if (v > 0) v else Int.MaxValue
   }
 
   protected val maxBytesPerBatch: Long = SQLConf.get.arrowMaxBytesPerBatch
+}
+
+private[python] trait BasicPythonArrowInput
+    extends PythonArrowInput[Iterator[InternalRow]] with PythonArrowBatchLimits {
+  self: BasePythonRunner[Iterator[InternalRow], _] =>
+  protected lazy val arrowWriter: arrow.ArrowWriter = ArrowWriter.create(root)
+  protected lazy val unloader = ArrowCompressionUtils.createVectorUnloader(root, codec)
 
   protected def writeNextBatchToArrowStream(
       root: VectorSchemaRoot,

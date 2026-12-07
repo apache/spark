@@ -148,6 +148,7 @@ private[sql] case class CharVarcharReadNormalization(
     UnsafeProjection.create(normalizedExprs(input))
   }
 
+  /** All columns to normalize are CHAR or VARCHAR, not structs, arrays or maps containing them. */
   def isTopLevel: Boolean =
     columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
 

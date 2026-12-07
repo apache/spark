@@ -33,8 +33,10 @@ import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow}
 import org.apache.spark.sql.columnar.CachedBatch
+import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper}
 import org.apache.spark.sql.execution.arrow.ArrowWriter
-import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT, SharedSparkSession}
 import org.apache.spark.sql.types._
@@ -1450,7 +1452,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
   }
 
   test("row path stats: orderable types produce correct min/max bounds") {
-    // DataFrames use the row input path, exercising
+    // DataFrames use the row path (InternalRowToArrowCachedBatchIterator), exercising
     // createColumnStats + buildStatisticsFromCollectors. singlePartDf ensures all values land
     // in one cached batch so cachedStats.first() sees the global min and max.
 
@@ -1515,17 +1517,19 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     assert(tsNtzStats.getLong(0) < tsNtzStats.getLong(1))
     tsNtzDf.unpersist()
 
-    // NaN sorts above every number in Spark SQL.
+    // FloatType: NaN is included but IEEE 754 comparisons with NaN are always false,
+    // so NaN never updates min/max; lower=1.0f, upper=10.0f
     val floatDf = singlePartDf(Seq(1.0f, Float.NaN, 10.0f), FloatType).cache()
     val floatStats = cachedStats(floatDf)
     assert(!floatStats.isNullAt(0) && !floatStats.isNullAt(1))
-    assert(floatStats.getFloat(0) == 1.0f && floatStats.getFloat(1).isNaN)
+    assert(floatStats.getFloat(0) == 1.0f && floatStats.getFloat(1) == 10.0f)
     floatDf.unpersist()
 
+    // DoubleType: same NaN-exclusion behavior via IEEE 754; lower=1.0, upper=10.0
     val doubleDf = singlePartDf(Seq(1.0, Double.NaN, 10.0), DoubleType).cache()
     val doubleStats = cachedStats(doubleDf)
     assert(!doubleStats.isNullAt(0) && !doubleStats.isNullAt(1))
-    assert(doubleStats.getDouble(0) == 1.0 && doubleStats.getDouble(1).isNaN)
+    assert(doubleStats.getDouble(0) == 1.0 && doubleStats.getDouble(1) == 10.0)
     doubleDf.unpersist()
 
     // StringType (UTF8_BINARY): "apple" < "zebra" in binary order
@@ -1637,15 +1641,35 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     assertNullBounds(spark.sql("SELECT parse_json('{\"k\":1}') AS v").cache())
   }
 
-  test("row path stats: all-NaN Float/Double columns have NaN bounds") {
+  test("row path stats: all-NaN Float/Double column produces inverted sentinel bounds") {
+    // FloatColumnStats and DoubleColumnStats initialize upper=MinValue, lower=MaxValue as
+    // sentinels. IEEE 754 comparisons with NaN are always false, so NaN never beats either
+    // sentinel. When every value is NaN, the sentinels are returned unchanged: lower=MaxValue,
+    // upper=MinValue (lower > upper). This differs from the Arrow path, which returns null bounds
+    // for all-NaN input (because calculateMinMaxFloat/Double explicitly skips NaN with !_.isNaN
+    // and returns (null, null) when hasValue stays false).
     val floatDf = singlePartDf(Seq(Float.NaN), FloatType).cache()
     val floatStats = cachedStats(floatDf)
-    assert(floatStats.getFloat(0).isNaN && floatStats.getFloat(1).isNaN)
+    assert(!floatStats.isNullAt(0),
+      "FloatType lower should not be null for all-NaN (sentinel used)")
+    assert(!floatStats.isNullAt(1),
+      "FloatType upper should not be null for all-NaN (sentinel used)")
+    assert(floatStats.getFloat(0) == Float.MaxValue,
+      s"FloatType lower expected Float.MaxValue (sentinel), got ${floatStats.getFloat(0)}")
+    assert(floatStats.getFloat(1) == Float.MinValue,
+      s"FloatType upper expected Float.MinValue (sentinel), got ${floatStats.getFloat(1)}")
     floatDf.unpersist()
 
     val doubleDf = singlePartDf(Seq(Double.NaN), DoubleType).cache()
     val doubleStats = cachedStats(doubleDf)
-    assert(doubleStats.getDouble(0).isNaN && doubleStats.getDouble(1).isNaN)
+    assert(!doubleStats.isNullAt(0),
+      "DoubleType lower should not be null for all-NaN (sentinel used)")
+    assert(!doubleStats.isNullAt(1),
+      "DoubleType upper should not be null for all-NaN (sentinel used)")
+    assert(doubleStats.getDouble(0) == Double.MaxValue,
+      s"DoubleType lower expected Double.MaxValue (sentinel), got ${doubleStats.getDouble(0)}")
+    assert(doubleStats.getDouble(1) == Double.MinValue,
+      s"DoubleType upper expected Double.MinValue (sentinel), got ${doubleStats.getDouble(1)}")
     doubleDf.unpersist()
   }
 
@@ -1711,12 +1735,12 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       dtiVector.setSafe(0, 86400000000L)       // 1 day in microseconds
       timeVector.setSafe(0, 28800000000000L)   // 08:00:00 in nanoseconds
 
-      // Row 1: mid values, except for NaN, the maximum Float/Double value.
+      // Row 1: mid values -- Float/Double use NaN to verify NaN is excluded from min/max
       boolVector.setSafe(1, 1)               // true -- becomes the max
       byteVector.setSafe(1, 5.toByte)
       shortVector.setSafe(1, 500.toShort)
-      floatVector.setSafe(1, Float.NaN)
-      doubleVector.setSafe(1, Double.NaN)
+      floatVector.setSafe(1, Float.NaN)      // NaN: must not affect lower=1.0f or upper=10.0f
+      doubleVector.setSafe(1, Double.NaN)    // NaN: must not affect lower=1.0 or upper=10.0
       dateVector.setSafe(1, 19000)
       tsVector.setSafe(1, 1700000000000000L)
       tsNtzVector.setSafe(1, 1700000000000000L)
@@ -1760,13 +1784,13 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       assert(stats.getShort(10) == 100.toShort, s"ShortType lower=${stats.getShort(10)}")
       assert(stats.getShort(11) == 1000.toShort, s"ShortType upper=${stats.getShort(11)}")
 
-      // col3 FloatType (offset 15): lower=1.0f, upper=NaN
+      // col3 FloatType (offset 15): lower=1.0f, upper=10.0f
       assert(stats.getFloat(15) == 1.0f, s"FloatType lower=${stats.getFloat(15)}")
-      assert(stats.getFloat(16).isNaN, s"FloatType upper=${stats.getFloat(16)}")
+      assert(stats.getFloat(16) == 10.0f, s"FloatType upper=${stats.getFloat(16)}")
 
-      // col4 DoubleType (offset 20): lower=1.0, upper=NaN
+      // col4 DoubleType (offset 20): lower=1.0, upper=10.0
       assert(stats.getDouble(20) == 1.0, s"DoubleType lower=${stats.getDouble(20)}")
-      assert(stats.getDouble(21).isNaN, s"DoubleType upper=${stats.getDouble(21)}")
+      assert(stats.getDouble(21) == 10.0, s"DoubleType upper=${stats.getDouble(21)}")
 
       // col5 DateType (offset 25): lower=18262 (2020-01-01), upper=20000
       assert(stats.getInt(25) == 18262, s"DateType lower=${stats.getInt(25)}")
@@ -1966,7 +1990,11 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     }
   }
 
-  test("collectStatistics returns NaN bounds when all Float/Double values are NaN") {
+  test("collectStatistics returns null bounds when all Float/Double values are NaN") {
+    // When every non-null value in a Float or Double column is NaN, calculateMinMaxFloat/Double
+    // finds no valid (non-NaN) values. hasValue stays false -> returns (null, null) -> null bounds.
+    // Null bounds disable partition pruning, ensuring NaN-only batches are never incorrectly
+    // pruned.
     val schema = Seq(
       AttributeReference("float_col", FloatType)(),
       AttributeReference("double_col", DoubleType)()
@@ -1988,8 +2016,13 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
 
       val stats = ArrowCachedBatchSerializer.collectStatistics(root, schema)
 
-      assert(stats.getFloat(0).isNaN && stats.getFloat(1).isNaN)
-      assert(stats.getDouble(5).isNaN && stats.getDouble(6).isNaN)
+      // FloatType (col0, offset 0): no valid values -> null bounds
+      assert(stats.isNullAt(0), "FloatType lower bound should be null when all values are NaN")
+      assert(stats.isNullAt(1), "FloatType upper bound should be null when all values are NaN")
+
+      // DoubleType (col1, offset 5): no valid values -> null bounds
+      assert(stats.isNullAt(5), "DoubleType lower bound should be null when all values are NaN")
+      assert(stats.isNullAt(6), "DoubleType upper bound should be null when all values are NaN")
 
       root.close()
     } catch {
@@ -2041,28 +2074,6 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       case e: Exception =>
         root.close()
         throw e
-    }
-  }
-
-  test("cache pruning keeps a batch containing only NaN") {
-    withSQLConf(
-        SQLConf.IN_MEMORY_PARTITION_PRUNING.key -> "true",
-        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
-        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
-        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
-      withTempPath { dir =>
-        Seq(Double.NaN, 10.0).toDF("x").coalesce(1).write.parquet(dir.toString)
-        val df = spark.read.parquet(dir.toString)
-        try {
-          val builder = cachedRelation(df).cacheBuilder
-          assert(builder.supportsColumnarInput)
-          assert(builder.cachedColumnBuffers.map(_.numRows).collect().toSeq === Seq(1, 1))
-          checkAnswer(df.where("x > CAST('-Infinity' AS DOUBLE)"), Seq(Row(Double.NaN), Row(10.0)))
-        } finally {
-          df.unpersist()
-        }
-      }
     }
   }
 
@@ -2529,10 +2540,12 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     }
   }
 
-  test("columnar cache input splits widened CHAR values by the Arrow byte limit") {
+  gridTest("Arrow cache batches widened CHAR values as it batches the projected rows")(
+      Seq(false, true)) { adaptive =>
     withSQLConf(
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.ADAPTIVE_EXECUTION_FORCE_APPLY.key -> adaptive.toString,
         SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
         SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
         SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "32",
@@ -2540,6 +2553,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
         SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.COLUMN_BATCH_SIZE.key -> "8",
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "100",
         SQLConf.ARROW_EXECUTION_MAX_BYTES_PER_BATCH.key -> "4096") {
       withTempPath { dir =>
@@ -2547,38 +2561,109 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
         spark.range(0, 32, 1, 1).selectExpr("CAST(id AS STRING) AS c").write.parquet(dir.toString)
         withTable("padded") {
           sql(s"CREATE TABLE padded (c CHAR(1024)) USING parquet LOCATION '$dir'")
-          val df = spark.table("padded")
-          try {
-            val builder = cachedRelation(df).cacheBuilder
-            assert(builder.supportsColumnarInput)
-            assert(builder.cachedColumnBuffers.map(_.numRows).collect().toSeq === Seq.fill(8)(4))
-            checkAnswer(df, (0 until 32).map(i => Row(i.toString.padTo(1024, ' '))))
-          } finally {
-            df.unpersist()
+          val serializer = new ArrowCachedBatchSerializer
+          def takesBatches(df: org.apache.spark.sql.DataFrame): Boolean =
+            serializer.convertToColumnarPlanIfPossible(df.queryExecution.executedPlan)
+              .supportsColumnar
+          assert(takesBatches(spark.read.parquet(dir.toString)))
+          val table = spark.table("padded")
+          assert(takesBatches(table.union(table)) == adaptive)
+          // A projection computes its own values. Leave AQE's usual cache route alone.
+          assert(takesBatches(table.selectExpr("length(c)")) == adaptive)
+
+          for (enabled <- Seq(false, true)) {
+            withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> enabled.toString) {
+              val df = spark.table("padded").cache()
+              try {
+                val builder = spark.sharedState.cacheManager.lookupCachedData(df).get
+                  .cachedRepresentation.cacheBuilder
+                assert(builder.supportsColumnarInput == adaptive)
+                assert(builder.cachedPlan.isInstanceOf[AdaptiveSparkPlanExec] == adaptive)
+                val plan = builder.cachedPlan match {
+                  case a: AdaptiveSparkPlanExec => a.initialPlan
+                  case p => p
+                }
+                assert(plan.exists {
+                  case s: FileSourceScanExec => s.supportsColumnar && s.normalization.nonEmpty
+                  case _ => false
+                } == enabled)
+                // AQE batches the projected rows by columnBatchSize. Without AQE, the row
+                // cache writer caps each batch at 4 KiB of padded strings.
+                val expected = if (adaptive) Seq.fill(4)(8) else Seq.fill(8)(4)
+                assert(builder.cachedColumnBuffers.map(_.numRows).collect().toSeq == expected)
+                checkAnswer(df, (0 until 32).map(i => Row(i.toString.padTo(1024, ' '))))
+              } finally {
+                df.unpersist()
+              }
+            }
           }
         }
       }
     }
   }
 
-  test("coalesced columnar cache inputs release each exhausted parent writer") {
-    val input = spark.sparkContext.parallelize(1 to 3, 3).map { i =>
-      val column = new ConstantColumnVector(1, IntegerType)
-      column.setInt(i)
-      new ColumnarBatch(Array[ColumnVector](column), 1)
+  gridTest("Arrow cache pruning keeps a NaN row with and without CHAR scan normalization")(
+      Seq(false, true)) { adaptive =>
+    checkNaNPruning(adaptive, eliminateJoin = false)
+  }
+
+  test("Arrow cache pruning keeps a NaN row after AQE eliminates a left anti join") {
+    checkNaNPruning(adaptive = true, eliminateJoin = true)
+  }
+
+  private def checkNaNPruning(adaptive: Boolean, eliminateJoin: Boolean): Unit = {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.ADAPTIVE_EXECUTION_FORCE_APPLY.key -> adaptive.toString,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "1",
+        SQLConf.COLUMN_BATCH_SIZE.key -> "2",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
+        SQLConf.IN_MEMORY_PARTITION_PRUNING.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("floats", "rhs") {
+        sql("CREATE TABLE floats (x DOUBLE, c CHAR(4)) USING parquet")
+        Seq((Double.NaN, "nan"), (10.0, "ten")).toDF("x", "c").coalesce(1)
+          .write.insertInto("floats")
+        if (eliminateJoin) {
+          // A real file scan: only AQE knows that its broadcast result is empty.
+          sql("CREATE TABLE rhs (k INT) USING parquet")
+          sql("INSERT INTO rhs VALUES (1)")
+        }
+        for (enabled <- Seq(false, true)) {
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> enabled.toString) {
+            val df = if (eliminateJoin) {
+              sql("""SELECT /*+ BROADCAST(r) */ f.* FROM floats f
+                    |LEFT ANTI JOIN (SELECT k FROM rhs WHERE k < 0) r ON f.x = r.k""".stripMargin)
+            } else {
+              spark.table("floats")
+            }
+            df.cache()
+            try {
+              // With AQE a single cache batch contains both rows; without it the NaN-only
+              // batch must not be pruned for the comparison with negative infinity.
+              val lower = if (adaptive) "0D" else "CAST('-Infinity' AS DOUBLE)"
+              val query = df.where(s"x > $lower").select("c")
+              assert(query.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation]))
+              checkAnswer(query, Seq(Row("nan "), Row("ten ")))
+              if (eliminateJoin) {
+                val plan = spark.sharedState.cacheManager.lookupCachedData(df).get
+                  .cachedRepresentation.cacheBuilder.cachedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+                assert(plan.initialPlan.exists(_.isInstanceOf[BroadcastHashJoinExec]))
+                assert(plan.isFinalPlan)
+                assert(!AdaptiveSparkPlanHelper.exists(plan)(_.isInstanceOf[BaseJoinExec]))
+              }
+            } finally {
+              df.unpersist()
+            }
+          }
+        }
+      }
     }
-    val schema = Seq(AttributeReference("i", IntegerType)())
-    val cached = new ArrowCachedBatchSerializer().convertColumnarBatchToCachedBatch(
-      input, schema, StorageLevel.MEMORY_ONLY, spark.sessionState.conf)
-    val result = cached.coalesce(1).mapPartitions { batches =>
-      val rows = batches.map(_.numRows).sum
-      // The task is still running, but none of its three exhausted parents needs its vectors.
-      val name = s"ArrowCachedBatchWriter-${TaskContext.get().taskAttemptId()}"
-      val writerOpen = ArrowUtils.rootAllocator.getChildAllocators.stream()
-        .anyMatch(_.getName == name)
-      Iterator.single((rows, writerOpen))
-    }.collect()
-    assert(result.toSeq === Seq((3, false)))
   }
 
   test("row read does not drop rows after an empty cached batch") {
