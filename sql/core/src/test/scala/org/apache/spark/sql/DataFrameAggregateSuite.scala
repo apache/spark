@@ -4406,6 +4406,25 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   Seq("bigint", "float", "double").foreach { valueType =>
+    test(s"kll_sketch_merge_$valueType result has the k of left and the smallest min K") {
+      def agg(n: Int, k: Int, name: String): DataFrame = spark.range(n).selectExpr(
+        s"kll_sketch_agg_$valueType(CAST(id AS $valueType), $k) AS $name")
+      // small is compacted, so merging it into big lowers the min K.
+      val df = agg(10, 1000, "big").crossJoin(agg(100000, 100, "small"))
+      def kAndMinK(l: String, r: String): Seq[String] = {
+        val summary = df.selectExpr(
+          s"kll_sketch_to_string_$valueType(kll_sketch_merge_$valueType($l, $r))")
+          .head().getString(0)
+        Seq("K", "Dynamic min K").map { name =>
+          s"(?m)^ *$name +: ([0-9]+)".r.findFirstMatchIn(summary).get.group(1)
+        }
+      }
+      assert(kAndMinK("big", "small") == Seq("1000", "100"))
+      assert(kAndMinK("small", "big") == Seq("100", "100"))
+    }
+  }
+
+  Seq("bigint", "float", "double").foreach { valueType =>
     test(s"kll_sketch $valueType getters with NULL requests") {
       val sketchDf = spark.range(-10, 20, 10).agg(
         expr(s"kll_sketch_agg_$valueType(CAST(id AS $valueType))").as("sketch"))
