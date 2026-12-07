@@ -27,10 +27,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.connector.catalog.{CatalogManager, LookupCatalog}
-import org.apache.spark.sql.connector.catalog.CatalogManager.{
-  SESSION_NAMESPACE,
-  SYSTEM_CATALOG_NAME
-}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.types.StructType
@@ -62,11 +58,7 @@ private[sql] object SuppliedRelationRegistry
       nameParts: => Seq[String],
       resolver: => ((String, String) => Boolean)): Option[StructType] = {
     get().flatMap { relations =>
-      val name = nameParts
-      val sameAs = resolver
-      relations.collectFirst {
-        case (providedName, schema) if sameName(providedName, name, sameAs) => schema
-      }
+      SuppliedNames.find(relations, nameParts, resolver)
     }
   }
 
@@ -96,18 +88,7 @@ private[sql] object SuppliedRelationRegistry
     case other => other.getTagValue(IDENTITY_TAG).isDefined
   }
 
-  def sessionIdentity(name: String): Seq[String] = {
-    Seq(SYSTEM_CATALOG_NAME, SESSION_NAMESPACE, name)
-  }
-
-  private def sameName(
-      left: Seq[String],
-      right: Seq[String],
-      resolver: (String, String) => Boolean): Boolean = {
-    left.length == right.length && left.zip(right).forall {
-      case (a, b) => resolver(a, b)
-    }
-  }
+  def sessionIdentity(name: String): Seq[String] = SuppliedNames.sessionIdentity(name)
 
   /** Name resolution of `catalogManager`, the one relation resolution uses for a statement. */
   private class StatementNames(override protected val catalogManager: CatalogManager)

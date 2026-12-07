@@ -101,6 +101,7 @@ class SessionCatalog(
     cacheTTL: Long = SQLConf.get.metadataCacheTTL,
     defaultDatabase: String = SQLConf.get.defaultDatabase) extends SQLConfHelper with Logging {
   import SessionCatalog._
+  import CatalogTypes.TablePartitionSpec
 
   /**
    * The session catalog this catalog is a per-call copy of (see parse_sql ANALYZE), or None for
@@ -110,7 +111,6 @@ class SessionCatalog(
    * shares with the session.
    */
   @volatile private[sql] var sessionCatalog: Option[SessionCatalog] = None
-  import CatalogTypes.TablePartitionSpec
 
   private val SESSION_NAMESPACE_TEMPLATE = FunctionIdentifier(
     funcName = "",

@@ -321,8 +321,11 @@ object ParseSqlResult {
       case (Some(path), Some(conf)) => callPathOverride(path, conf, mgr)
       case _ => None
     }
-    val analyzer = state.analyzer.withCatalogManager(
-      new AnalysisCatalogManager(mgr, catalogName, namespace, v1, pathOverride))
+    val analysisMgr = new AnalysisCatalogManager(mgr, catalogName, namespace, v1, pathOverride)
+    // Unqualified function lookups in the per-call v1 catalog follow this call's path, so the
+    // catalog manager is bound to it once both exist.
+    v1.bindCatalogManagerForSessionFunctionKinds(analysisMgr)
+    val analyzer = state.analyzer.withCatalogManager(analysisMgr)
     (analyzer, callConf)
   }
 
@@ -597,12 +600,8 @@ object ParseSqlResult {
      */
     def isSuppliedSessionRelation(name: String): Boolean = {
       val resolver = SQLConf.get.resolver
-      val identity = SuppliedRelationRegistry.sessionIdentity(name)
-      suppliedIdentities.exists { supplied =>
-        supplied.length == identity.length && supplied.zip(identity).forall {
-          case (a, b) => resolver(a, b)
-        }
-      }
+      val identity = SuppliedNames.sessionIdentity(name)
+      suppliedIdentities.exists(SuppliedNames.sameName(_, identity, resolver))
     }
   }
 

@@ -43,9 +43,6 @@ private[sql] class AnalysisCatalogManager(
     // the call's own resolved path.
     pathOverride: Option[Option[Seq[SessionPathEntry]]]) extends CatalogManager {
 
-  // Unqualified function lookups in the per-call v1 catalog follow this call's path.
-  perCallV1.bindCatalogManagerForSessionFunctionKinds(this)
-
   // ---- Underlying state: the call's own catalog, namespace and v1 catalog. ----
   override def defaultSessionCatalog: CatalogPlugin = delegate.defaultSessionCatalog
   override def v1SessionCatalog: SessionCatalog = perCallV1

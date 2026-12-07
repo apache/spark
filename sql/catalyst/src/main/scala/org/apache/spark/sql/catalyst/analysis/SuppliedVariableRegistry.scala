@@ -49,11 +49,7 @@ private[sql] object SuppliedVariableRegistry
       nameParts: => Seq[String],
       resolver: => ((String, String) => Boolean)): Option[DataType] = {
     get().flatMap { variables =>
-      val name = nameParts
-      val sameAs = resolver
-      variables.collectFirst {
-        case (providedName, dataType) if sameName(providedName, name, sameAs) => dataType
-      }
+      SuppliedNames.find(variables, nameParts, resolver)
     }
   }
 
@@ -77,18 +73,7 @@ private[sql] object SuppliedVariableRegistry
     }
   }
 
-  def sessionIdentity(name: String): Seq[String] = {
-    Seq(SYSTEM_CATALOG_NAME, SESSION_NAMESPACE, name)
-  }
-
-  private def sameName(
-      left: Seq[String],
-      right: Seq[String],
-      resolver: (String, String) => Boolean): Boolean = {
-    left.length == right.length && left.zip(right).forall {
-      case (a, b) => resolver(a, b)
-    }
-  }
+  def sessionIdentity(name: String): Seq[String] = SuppliedNames.sessionIdentity(name)
 
   /** The identity a supplied name is stored and matched under. */
   def canonicalize(nameParts: Seq[String]): Seq[String] = {

@@ -27,7 +27,7 @@ import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, SuppliedRelationRegistry}
 import org.apache.spark.sql.connector.catalog.{
-  Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog
+  Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog, Table
 }
 import org.apache.spark.sql.connector.catalog.procedures.{
   BoundProcedure,
@@ -1522,7 +1522,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE resolves injected procedure variables") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       Seq("false", "true").foreach { singlePass =>
@@ -1544,7 +1543,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
-
 
   test("ANALYZE supplied session variables shadow persisted ones without mutating them") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -1575,7 +1573,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
-
 
   test("ANALYZE binds supplied local variables by identity") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -1616,7 +1613,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         JString("spark_catalog"), JString("default"), JString("t"))))))
     }
   }
-
 
   test("ANALYZE one-part overlays eclipse persistent tables; PATH still prefers temp views") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -1669,7 +1665,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE system.session overlay eclipses a temp view as source and INSERT target") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       withTempView("parse_sql_v") {
@@ -1715,7 +1710,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
-
 
   test("ANALYZE binds qualified relation overlays by identity, not session temp names") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -1801,7 +1795,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE reports invalid variable types as JSON") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val json = spark.sql(
@@ -1856,7 +1849,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE binds supplied positional and named parameter markers") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       Seq("false", "true").foreach { singlePass =>
@@ -1896,7 +1888,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE reports invalid parameter marker types as JSON") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val json = spark.sql(
@@ -1914,7 +1905,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT")
     }
   }
-
 
   test("PARSE ignores injected parameter markers") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -1934,7 +1924,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("PARSE ignores injected relations") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val json = spark.sql(
@@ -1952,7 +1941,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE INSERT into an overlay honors a column list") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val results = evalCall(
@@ -1964,7 +1952,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       assert(results.map(_ \ "analyze_success") === List(JBool(true), JBool(true)))
     }
   }
-
 
   test("ANALYZE binds parameter markers in subqueries and CTEs") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -1979,7 +1966,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       assert(results(1) \ "select_list" === typedColumns("v" -> jsonInt))
     }
   }
-
 
   test("ANALYZE reports a supplied global temp relation under the global temp database") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -2192,7 +2178,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE checks a REPLACE WHERE condition against the supplied relation's columns") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val overlay = "relations => array(named_struct('name', 'parse_sql_rw', " +
@@ -2277,7 +2262,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-
   test("ANALYZE names a failing statement's supplied session relation as a session relation") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val overlay = "relations => array(named_struct('name', 'session.parse_sql_ss', " +
@@ -2326,7 +2310,6 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
-
 
   test("ANALYZE rejects time travel on a supplied temp view stand-in as the temp view does") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
@@ -2409,9 +2392,45 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("ANALYZE restores the supplied relations when a failure escapes the call") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      withTable("parse_sql_leak") {
+        sql("CREATE TABLE parse_sql_leak (a INT) USING parquet")
+        sql("INSERT INTO parse_sql_leak VALUES (1)")
+        spark.conf.set("spark.sql.catalog.parse_sql_fail",
+          classOf[ParseSqlAnalyzeSuite.ParseSqlFailingCatalog].getName)
+        try {
+          val overlay = "relations => array(named_struct('name', 'parse_sql_leak', " +
+            "'schema', 'b STRING'))"
+          val failure = intercept[Exception] {
+            spark.sql("SELECT parse_sql('SELECT a FROM parse_sql_fail.ns.t', 'ANALYZE', " +
+              s"$overlay)").collect()
+          }
+          val root = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
+            .toSeq.last
+          assert(root.isInstanceOf[IllegalStateException], failure)
+        } finally {
+          spark.conf.unset("spark.sql.catalog.parse_sql_fail")
+        }
+        // The stand-in must not outlive the call: the real table reads as before.
+        checkAnswer(sql("SELECT a FROM parse_sql_leak"), Row(1))
+      }
+    }
+  }
+
 }
 
 object ParseSqlAnalyzeSuite {
+
+  /**
+   * A catalog whose table loads fail with a plain exception rather than a Spark error, which
+   * [[ParseSql]] ANALYZE does not catch per statement. The test uses it to check that the
+   * supplied objects are restored when such an exception escapes the call.
+   */
+  class ParseSqlFailingCatalog extends InMemoryCatalog {
+    override def loadTable(ident: Identifier): Table =
+      throw new IllegalStateException("parse_sql test: catalog failure")
+  }
   val calls = new AtomicInteger(0)
 
   object UnboundRecord extends UnboundProcedure {

@@ -356,11 +356,16 @@ class RelationResolution(
    * losing it would silently drop the stand-ins.
    */
   private def lookupSuppliedRelation(identity: => Seq[String]): Option[LogicalPlan] = {
-    SuppliedRelationRegistry.lookup(identity, conf.resolver).map { schema =>
+    if (SuppliedRelationRegistry.get().isEmpty) {
+      None
+    } else {
+      // Built once: the same identity is matched and then names the stand-in.
       val name = identity
-      val local = LocalRelation(schema)
-      local.setTagValue(SuppliedRelationRegistry.IDENTITY_TAG, name)
-      SubqueryAlias(name, local)
+      SuppliedRelationRegistry.lookup(name, conf.resolver).map { schema =>
+        val local = LocalRelation(schema)
+        local.setTagValue(SuppliedRelationRegistry.IDENTITY_TAG, name)
+        SubqueryAlias(name, local)
+      }
     }
   }
 
