@@ -1999,9 +1999,10 @@ object SQLConf {
         "before `y + 1 > 0` raises on it in `y + 1 > 0 AND x > 0`. To place the inferred " +
         "predicates, the optimizer computes the constraints of up to every prefix of the " +
         "condition, which grows quadratically with the number of conjuncts, e.g. about 0.1 " +
-        "seconds for 200 conjuncts. A predicate pushed down " +
-        "to a DSv2 data source is still evaluated before the others, by the source or after " +
-        "the scan, while " +
+        "seconds for 200 conjuncts. A predicate fully pushed down " +
+        "to a DSv2 data source is still evaluated by the source before the residual predicates. " +
+        "The post-scan order is controlled by " +
+        "spark.sql.optimizer.preserveQueryFilterOrder.enabled. In contrast, " +
         "after the scan of a DSv1 source, a pushed predicate that the source does not handle " +
         "is evaluated after the ones that cannot be pushed down. When false, with whole-stage " +
         "codegen, a check is evaluated just before the first conjunct that references its " +
@@ -2940,6 +2941,19 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val PRESERVE_QUERY_FILTER_ORDER =
+    buildConf("spark.sql.optimizer.preserveQueryFilterOrder.enabled")
+      .doc("When true, preserves the order and grouping of filters in the query when planning " +
+        "Data Source V2 scans, excluding filters fully evaluated by the data source. Other " +
+        "optimizer rules may still rewrite filters. When false, Spark evaluates post-scan " +
+        "filters in the order returned by filter pushdown and combines them with " +
+        "left-associated ANDs. This can place filters translated for the data source before " +
+        "filters Spark cannot translate.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   // This is used to set the default data source
   val DEFAULT_DATA_SOURCE_NAME = buildConf("spark.sql.sources.default")

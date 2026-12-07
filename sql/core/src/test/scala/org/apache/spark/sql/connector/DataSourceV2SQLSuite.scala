@@ -5215,47 +5215,37 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
-  test("SPARK-40045: Move the post-Scan Filters to the far right") {
-    val t1 = s"${catalogAndNamespace}table"
-    withUserDefinedFunction("udfStrLen" -> true) {
-      withTable(t1) {
-        spark.udf.register("udfStrLen", (str: String) => str.length)
-        sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
-        sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+  gridTest("SPARK-40045: post-scan filter order")(
+      for {
+        preserveOrder <- Seq(false, true)
+        udfFirst <- Seq(false, true)
+      } yield (preserveOrder, udfFirst)) { case (preserveOrder, udfFirst) =>
+    withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val t1 = s"${catalogAndNamespace}table"
+      withUserDefinedFunction("udfStrLen" -> true) {
+        withTable(t1) {
+          spark.udf.register("udfStrLen", (str: String) => str.length)
+          sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
+          sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
-        val filterBefore = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE udfStrLen(data) = 1
-             |and id = 2
-             |""".stripMargin
-        )
-        val conditionBefore =
-          find(filterBefore.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsBefore = splitConjunctivePredicates(conditionBefore)
-        assert(expressionsBefore.length == 3
-          && expressionsBefore(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsBefore(1).toString.trim.startsWith("(id")
-          && expressionsBefore(2).toString.trim.startsWith("(udfStrLen(data"))
-
-        val filterAfter = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE id = 2
-             |and udfStrLen(data) = 1
-             |""".stripMargin
-        )
-        val conditionAfter =
-          find(filterAfter.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsAfter = splitConjunctivePredicates(conditionAfter)
-        assert(expressionsAfter.length == 3
-          && expressionsAfter(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsAfter(1).toString.trim.startsWith("(id")
-          && expressionsAfter(2).toString.trim.startsWith("(udfStrLen(data"))
+          val predicates = if (udfFirst) {
+            Seq("udfStrLen(data) = 1", "id = 2")
+          } else {
+            Seq("id = 2", "udfStrLen(data) = 1")
+          }
+          val df = sql(s"SELECT id, data FROM $t1 WHERE ${predicates.mkString(" AND ")}")
+          val condition = find(df.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
+            .head.asInstanceOf[FilterExec].condition
+          val expressions = splitConjunctivePredicates(condition).map(_.toString.trim)
+          val expected = if (preserveOrder && udfFirst) {
+            Seq("isnotnull(id", "(udfStrLen(data", "(id")
+          } else {
+            Seq("isnotnull(id", "(id", "(udfStrLen(data")
+          }
+          assert(expressions.corresponds(expected)(_.startsWith(_)),
+            s"Unexpected filter order: $expressions")
+          checkAnswer(df, Row(2L, "b"))
+        }
       }
     }
   }
