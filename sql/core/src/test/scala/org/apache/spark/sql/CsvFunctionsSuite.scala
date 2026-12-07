@@ -49,15 +49,11 @@ class CsvFunctionsSuite extends SharedSparkSession {
       Row(Row(1)) :: Nil)
   }
 
-  test("SPARK-62697: generated ordering preserves from_csv keys in a sort-merge join") {
+  test("SPARK-62697: ORDER BY compares distinct from_csv results") {
     withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
       checkAnswer(
-        sql(
-          """SELECT /*+ MERGE(r) */ l.id, r.id FROM range(0, 2, 1, 1) l
-            |FULL OUTER JOIN range(0, 1, 1, 1) r
-            |ON from_csv(CAST(1L - l.id AS STRING), 'k INT') = named_struct('k', CAST(r.id AS INT))
-            |AND l.id = r.id + 1L""".stripMargin),
-        Seq(Row(0L, null), Row(1L, 0L)))
+        sql("SELECT id FROM range(0, 3, 1, 1) ORDER BY from_csv(CAST(2L - id AS STRING), 'k INT')"),
+        Seq(Row(2L), Row(1L), Row(0L)))
     }
   }
 
