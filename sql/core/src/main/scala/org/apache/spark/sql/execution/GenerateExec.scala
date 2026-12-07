@@ -307,14 +307,43 @@ case class GenerateExec(
     // Add a check if the generate outer flag is true.
     val checks = optionalCode(outer, s"($index == -1)")
     val padded = arrays.length > 1
-    // The element reads stay in the per-row method. When they push it past the 8000 bytes HotSpot
-    // JIT-compiles while the interpreted plan stays under, as for a wide UNNEST under a projection
-    // computing each column, the query is slower; spark.sql.codegen.unnest.enabled=false avoids it.
-    val values = arrays.zip(numElements).zip(u.children).map { case ((array, n), c) =>
-      val at = c.dataType.asInstanceOf[ArrayType]
+    val arrayTypes = u.children.map(_.dataType.asInstanceOf[ArrayType])
+    val reads = arrays.zip(numElements).zip(arrayTypes).map { case ((array, n), at) =>
       // With a single array, every index is within it, so only several arrays need the check.
       val pastEnd = optionalCode(padded, s"$index >= $n")
       codeGenAccessor(ctx, array, "col", index, at.elementType, at.containsNull, checks ++ pastEnd)
+    }
+    // Element reads long enough to split, which a wide UNNEST would otherwise push past the 8000
+    // bytes HotSpot JIT-compiles, move into methods that store the elements in fields. The values
+    // passed to `consume` are still local variables.
+    val readsLength = reads.map { r =>
+      CodeFormatter.stripExtraNewLinesAndComments(r.code.toString).length
+    }.sum
+    val (readElements, values) = if (readsLength <= conf.methodSplitThreshold) {
+      ("", reads)
+    } else {
+      val (stores, copies) = reads.zip(arrayTypes).map { case (r, at) =>
+        val javaType = CodeGenerator.javaType(at.elementType)
+        val valueField = ctx.addMutableState(javaType, "unnestElement", forceInline = true)
+        val value = JavaCode.variable(ctx.freshName("col"), at.elementType)
+        if (r.isNull == FalseLiteral) {
+          (s"${r.code}\n$valueField = ${r.value};",
+            ExprCode(code"$javaType $value = $valueField;", FalseLiteral, value))
+        } else {
+          val isNullField = ctx.addMutableState(
+            CodeGenerator.JAVA_BOOLEAN, "unnestElementIsNull", forceInline = true)
+          val isNull = JavaCode.isNullVariable(ctx.freshName("isNull"))
+          val copy =
+            code"""
+               |boolean $isNull = $isNullField;
+               |$javaType $value = $valueField;
+             """.stripMargin
+          (s"${r.code}\n$isNullField = ${r.isNull};\n$valueField = ${r.value};",
+            ExprCode(copy, isNull, value))
+        }
+      }.unzip
+      (ctx.splitExpressions(stores, funcName = "unnestRead", arguments = Seq("int" -> index)),
+        copies)
     }
     // Variables, not expressions of `index`, so that a method a parent operator splits its code
     // into can take them as parameters.
@@ -366,6 +395,7 @@ case class GenerateExec(
        |  int $index = $nextIndex++;
        |  $hasMoreRows = $nextIndex < $numRows;
        |  $numOutput.add(1);
+       |  $readElements
        |  ${consume(ctx, childColumns ++ values ++ ordinality)}
        |  $shouldStopCheckCode
        |}

@@ -495,14 +495,15 @@ class WholeStageCodegenSuite extends SharedSparkSession
         SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "100",
         SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1024") {
       withTempView("t") {
-        // 96 arrays of 0 to 3 elements, a fifth of them NULL.
-        val n = 96
+        // 92 arrays of 0 to 3 elements, a fifth of them NULL.
+        val n = 92
         spark.range(5).selectExpr((0 until n).map { k =>
           s"IF((id + $k) % 5 = 0, NULL, slice(array(${k * 10}, ${k * 10 + 1}, ${k * 10 + 2}), " +
             s"1, CAST((id + $k) % 5 - 1 AS INT))) AS a$k"
         }: _*).createOrReplaceTempView("t")
         val arrays = (0 until n).map(k => s"a$k").mkString(", ")
         val columns = (0 until n).map(k => s"x$k").mkString(", ")
+        val plusOne = (0 until n).map(k => s"x$k + 1").mkString(", ")
         def inStage(node: SparkPlan): Boolean = node match {
           case _: GenerateExec => true
           case _: InputAdapter => false
@@ -510,14 +511,17 @@ class WholeStageCodegenSuite extends SharedSparkSession
         }
         Seq(
           s"SELECT u.* FROM t, LATERAL UNNEST($arrays) AS u($columns)",
-          s"SELECT u.* FROM t, LATERAL UNNEST($arrays) WITH ORDINALITY AS u($columns, o)"
+          s"SELECT u.* FROM t, LATERAL UNNEST($arrays) WITH ORDINALITY AS u($columns, o)",
+          // With the config off, this projection's stage stays under the limit at this width;
+          // unsplit, the element reads put UNNEST's stage past it.
+          s"SELECT $plusOne FROM t, LATERAL UNNEST($arrays) AS u($columns)"
         ).foreach { query =>
           val plan = sql(query).queryExecution.executedPlan
           val stage = plan.collectFirst {
             case s: WholeStageCodegenExec if inStage(s.child) => s
           }
           assert(stage.isDefined, plan)
-          // Unsplit, the 96 array loads put the stage's processNext past this limit.
+          // Unsplit, the 92 array loads put the stage's processNext past this limit.
           val maxMethodSize = CodeGenerator.compile(stage.get.doCodeGen()._2)._2.maxMethodCodeSize
           assert(maxMethodSize <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT, maxMethodSize)
           val expected = withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
@@ -557,6 +561,46 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62412: UNNEST with its element reads split into methods") {
+    withSQLConf(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_UNNEST_CODEGEN.key -> "true") {
+      withTempView("t") {
+        // Arrays of different lengths, NULL arrays and NULL elements.
+        spark.range(4).selectExpr(
+          "id",
+          "CASE id WHEN 0 THEN array(1, NULL, 3) WHEN 1 THEN array(1) END AS xs",
+          "CASE id WHEN 0 THEN array('a') WHEN 2 THEN array('a', NULL) END AS ys")
+          .createOrReplaceTempView("t")
+        val unnest = "FROM t, LATERAL UNNEST(xs, ys) WITH ORDINALITY AS u(x, y, o)"
+        def inStage(node: SparkPlan): Boolean = node match {
+          case _: GenerateExec => true
+          case _: InputAdapter => false
+          case other => other.children.exists(inStage)
+        }
+        // A split threshold of 1 splits the reads of even two arrays. Under the default, they stay
+        // inline in the loop, with no field per element.
+        Seq("1" -> true, "1024" -> false).foreach { case (threshold, split) =>
+          withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> threshold) {
+            Seq(s"SELECT id, x, y, o $unnest", s"SELECT sum(x), count(y), sum(o) $unnest")
+              .foreach { query =>
+                val expected = withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
+                  sql(query).collect().toSeq
+                }
+                assert(expected.nonEmpty)
+                checkGenerateCodegen(sql(query), "true", expected)
+                val code = sql(query).queryExecution.executedPlan.collectFirst {
+                  case s: WholeStageCodegenExec if inStage(s.child) => s.doCodeGen()._2.body
+                }.get
+                assert(code.contains("unnestRead") == split, code)
+                assert(code.contains("unnestElement") == split, code)
+              }
+          }
+        }
+      }
+    }
+  }
+
   testUnnestWithCodegenOnAndOff("SPARK-62412: UNNEST counts its output rows") { _ =>
     // 3 input rows give 1 + 2 + 3 output rows, also when a shorter array is padded.
     Seq("UNNEST(sequence(1, id))", "UNNEST(array(0), sequence(1, id))").foreach { unnest =>
@@ -583,13 +627,18 @@ class WholeStageCodegenSuite extends SharedSparkSession
     val df = classic.Dataset.ofRows(spark, generate)
     // The row for id 3 has no elements in any array, so the outer Generate adds one row of NULLs
     // for it, including the ordinality.
-    checkGenerateCodegen(df, codegenEnabled, Seq(
+    val expected = Seq(
       Row(0L, null, "a", 1L),
       Row(1L, 1L, "a", 1L),
       Row(2L, 1L, null, 1L), Row(2L, 2L, null, 2L),
-      Row(3L, null, null, null)))
+      Row(3L, null, null, null))
+    checkGenerateCodegen(df, codegenEnabled, expected)
     // The NULL row of the outer Generate counts as an output row.
     assert(generateNumOutputRows(classic.Dataset.ofRows(spark, generate)) == 5)
+    // The element reads split into methods.
+    withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+      checkGenerateCodegen(classic.Dataset.ofRows(spark, generate), codegenEnabled, expected)
+    }
 
     // The ordinality read in split aggregate functions.
     withSQLConf(
