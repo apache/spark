@@ -157,12 +157,10 @@ private class ArrowBackedScanBuilder(options: CaseInsensitiveStringMap)
     options.getBoolean("arrowIdColumn", true)
   private val emptyBatches =
     options.getBoolean("emptyBatches", false)
-  private val skipFirstBatchRows =
-    options.getBoolean("skipFirstBatchRows", false)
 
   override def createReaderFactory(): PartitionReaderFactory = {
     new ArrowBackedReaderFactory(
-      columnar, reuseVectors, batchSize, arrowIdColumn, emptyBatches, skipFirstBatchRows,
+      columnar, reuseVectors, batchSize, arrowIdColumn, emptyBatches,
       requiredSchema.fieldNames.map(ArrowBackedDataSourceV2.SCHEMA.fieldIndex))
   }
 }
@@ -183,8 +181,6 @@ private case class ArrowPartition(start: Int, end: Int)
  * @param emptyBatches if true, the reader with fresh vectors also returns
  *   [[ArrowBackedDataSourceV2.NUM_EMPTY_BATCHES]] batches without rows, first, in the middle and
  *   last.
- * @param skipFirstBatchRows if true, the first data batch of the reader with fresh vectors
- *   has a custom row iterator that skips every row.
  * @param columnIndices the indices of the columns of the schema to read
  */
 private class ArrowBackedReaderFactory(
@@ -193,7 +189,6 @@ private class ArrowBackedReaderFactory(
     batchSize: Int,
     arrowIdColumn: Boolean,
     emptyBatches: Boolean,
-    skipFirstBatchRows: Boolean,
     columnIndices: Array[Int])
   extends PartitionReaderFactory {
 
@@ -226,7 +221,7 @@ private class ArrowBackedReaderFactory(
       new ReusingArrowPartitionReader(start, end, batchSize, columnIndices)
     } else {
       new ArrowBackedPartitionReader(
-        start, end, batchSize, columnIndices, arrowIdColumn, emptyBatches, skipFirstBatchRows)
+        start, end, batchSize, columnIndices, arrowIdColumn, emptyBatches)
     }
   }
 }
@@ -307,8 +302,7 @@ private class ArrowBackedPartitionReader(
     batchSize: Int,
     columnIndices: Array[Int],
     arrowIdColumn: Boolean = true,
-    emptyBatches: Boolean = false,
-    skipFirstBatchRows: Boolean = false)
+    emptyBatches: Boolean = false)
   extends PartitionReader[ColumnarBatch] {
 
   private var current = start
@@ -413,13 +407,7 @@ private class ArrowBackedPartitionReader(
       case (i, _) => new ArrowColumnVector(vectors(i))
     }
 
-    currentBatch = if (skipFirstBatchRows && current == start && count > 0) {
-      new ColumnarBatch(columns, count) {
-        override def rowIterator(): util.Iterator[InternalRow] = util.Collections.emptyIterator()
-      }
-    } else {
-      new ColumnarBatch(columns, count)
-    }
+    currentBatch = new ColumnarBatch(columns, count)
     allBatches.synchronized {
       allBatches.add(currentBatch)
       ArrowBackedDataSourceV2.returnedBatches.incrementAndGet()

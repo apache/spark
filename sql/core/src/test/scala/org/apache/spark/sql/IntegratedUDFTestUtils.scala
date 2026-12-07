@@ -273,7 +273,10 @@ object IntegratedUDFTestUtils extends SQLHelper {
     binaryPythonDataSource
   }
 
-  private lazy val pandasFunc: Array[Byte] = if (shouldTestPandasUDFs) {
+  private lazy val pandasFunc = pickleStringPandasFunc("lambda x: x.apply(" +
+    "lambda v: None if v is None else str(v))")
+
+  private def pickleStringPandasFunc(function: String): Array[Byte] = if (shouldTestPandasUDFs) {
     var binaryPandasFunc: Array[Byte] = null
     withTempPath { path =>
       Process(
@@ -283,9 +286,7 @@ object IntegratedUDFTestUtils extends SQLHelper {
           "from pyspark.sql.types import StringType; " +
             "from pyspark.serializers import CloudPickleSerializer; " +
             s"f = open('$path', 'wb');" +
-            "f.write(CloudPickleSerializer().dumps((" +
-            "lambda x: x.apply(" +
-            "lambda v: None if v is None else str(v)), StringType())))"),
+            s"f.write(CloudPickleSerializer().dumps(($function, StringType())))"),
         None,
         "PYTHONPATH" -> s"$pysparkPythonPath:$pythonPath").!!
       binaryPandasFunc = Files.readAllBytes(path.toPath)
@@ -295,6 +296,16 @@ object IntegratedUDFTestUtils extends SQLHelper {
   } else {
     throw new RuntimeException(s"Python executable [$pythonExec] and/or pyspark are unavailable.")
   }
+
+  private def stringPandasFunction(command: Array[Byte]): SimplePythonFunction =
+    SimplePythonFunction(
+      command = command.toImmutableArraySeq,
+      envVars = workerEnv.clone().asInstanceOf[java.util.Map[String, String]],
+      pythonIncludes = List.empty[String].asJava,
+      pythonExec = pythonExec,
+      pythonVer = pythonVer,
+      broadcastVars = List.empty[Broadcast[PythonBroadcast]].asJava,
+      accumulator = null)
 
   private lazy val pandasGroupedAggFunc: Array[Byte] = if (shouldTestPandasUDFs) {
     var binaryPandasFunc: Array[Byte] = null
@@ -1435,14 +1446,7 @@ object IntegratedUDFTestUtils extends SQLHelper {
       returnType: Option[DataType] = None) extends TestUDF {
     private[IntegratedUDFTestUtils] lazy val udf = new UserDefinedPythonFunction(
       name = name,
-      func = SimplePythonFunction(
-        command = pandasFunc.toImmutableArraySeq,
-        envVars = workerEnv.clone().asInstanceOf[java.util.Map[String, String]],
-        pythonIncludes = List.empty[String].asJava,
-        pythonExec = pythonExec,
-        pythonVer = pythonVer,
-        broadcastVars = List.empty[Broadcast[PythonBroadcast]].asJava,
-        accumulator = null),
+      func = stringPandasFunction(pandasFunc),
       dataType = StringType,
       pythonEvalType = PythonEvalType.SQL_SCALAR_PANDAS_UDF,
       udfDeterministic = true) {
@@ -1466,10 +1470,12 @@ object IntegratedUDFTestUtils extends SQLHelper {
     val prettyName: String = "Scalar Pandas UDF"
   }
 
-  /** The identity on string columns, without the input and output casts of TestScalarPandasUDF. */
-  def stringIdentityPandasUDF(name: String): UserDefinedPythonFunction =
-    UserDefinedPythonFunction(name, TestScalarPandasUDF(name).udf.func, StringType,
-      PythonEvalType.SQL_SCALAR_PANDAS_UDF, udfDeterministic = true)
+  /** Expose the input batch size alongside each value without adding a cast to the UDF input. */
+  def batchSizePandasUDF(name: String): UserDefinedPythonFunction = {
+    val func = stringPandasFunction(pickleStringPandasFunc("lambda x: str(len(x)) + ':' + x"))
+    UserDefinedPythonFunction(name, func, StringType,
+      PythonEvalType.SQL_SCALAR_PANDAS_UDF, udfDeterministic = false)
+  }
 
   /**
    * A Grouped Aggregate Pandas UDF that takes one column, executes the

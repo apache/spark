@@ -33,7 +33,7 @@ import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InputAdapter, RowToColumnarExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper}
 import org.apache.spark.sql.execution.arrow.ArrowWriter
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
@@ -2568,6 +2568,23 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
           assert(takesBatches(spark.read.parquet(dir.toString)))
           val table = spark.table("padded")
           assert(takesBatches(table.union(table)) == adaptive)
+          // InputAdapter, like a plugin operator, forwards its child's batches unchanged.
+          val scan = table.queryExecution.sparkPlan.collectFirst {
+            case s: FileSourceScanExec => s
+          }.get
+          val forwarded = InputAdapter(scan)
+          val rows = ColumnarToRowExec(forwarded)
+          if (adaptive) {
+            val aqe = table.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+            val converted =
+              serializer.convertToColumnarPlanIfPossible(aqe.copy(inputPlan = forwarded))
+            assert(converted.asInstanceOf[AdaptiveSparkPlanExec].inputPlan == rows)
+          } else {
+            assert(serializer.convertToColumnarPlanIfPossible(rows) == rows)
+            val freshBatches = RowToColumnarExec(rows)
+            assert(serializer.convertToColumnarPlanIfPossible(ColumnarToRowExec(freshBatches)) ==
+              freshBatches)
+          }
           // A projection computes its own values. Leave AQE's usual cache route alone.
           assert(takesBatches(table.selectExpr("length(c)")) == adaptive)
 

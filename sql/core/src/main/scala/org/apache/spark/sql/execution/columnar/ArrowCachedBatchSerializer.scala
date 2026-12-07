@@ -40,9 +40,10 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatchSerializer}
 import org.apache.spark.sql.errors.ExecutionErrors
-import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, FileSourceScanExec, SparkPlan, UnionExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
+import org.apache.spark.sql.execution.datasources.CharVarcharColumnVector.mayForwardNormalizedBatch
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
@@ -92,11 +93,6 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
       case _ => false
     }
 
-    def forwardsNormalizedBatches(p: SparkPlan): Boolean = p match {
-      case u: UnionExec => u.supportsColumnar && u.children.exists(forwardsNormalizedBatches)
-      case _ => isNormalizingScan(p)
-    }
-
     plan match {
       case a: AdaptiveSparkPlanExec if a.inputPlan.exists(isNormalizingScan) =>
         // AQE requested columnar cache output even with the row projection. Retain the row
@@ -104,14 +100,13 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         // the scan directly into the cache.
         val toRows = new Rule[SparkPlan] {
           override def apply(p: SparkPlan): SparkPlan = p match {
-            case scan if isNormalizingScan(scan) =>
-              val rows = ColumnarToRowExec(scan)
-              rows.copyTagsFrom(scan)
+            case batchPlan if mayForwardNormalizedBatch(batchPlan) =>
+              // Keep a columnar operator's inputs columnar; convert its output instead.
+              val rows = ColumnarToRowExec(batchPlan)
+              rows.copyTagsFrom(batchPlan)
               rows
             case _: ColumnarToRowTransition => p
-            // AQE preparation can remove a redundant row operator above the scan. Stop at
-            // columnar operators that produce their own batches rather than forwarding them.
-            case _: UnionExec => p.mapChildren(apply)
+            // AQE preparation can remove a redundant row operator above the scan.
             case _ if !p.supportsColumnar => p.mapChildren(apply)
             case _ => p
           }
@@ -120,7 +115,7 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
           supportsColumnar = true)
       case _ =>
         val columnar = super.convertToColumnarPlanIfPossible(plan)
-        if (forwardsNormalizedBatches(columnar)) plan else columnar
+        if (mayForwardNormalizedBatch(columnar)) plan else columnar
     }
   }
 
