@@ -1911,11 +1911,10 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(!vector.existsRecursively(_ == FloatType))
   }
 
-  test("VectorDataType defaultSize is dimension times coordinate size, capped at Int.MaxValue") {
+  test("VectorDataType defaultSize is dimension times coordinate size") {
     assert(VectorDataType(FloatType, 768).defaultSize === 3072)
     assert(VectorDataType(DoubleType, 768).defaultSize === 6144)
-    // The size is capped instead of overflowing.
-    assert(VectorDataType(DoubleType, Int.MaxValue).defaultSize === Int.MaxValue)
+    assert(VectorDataType(DoubleType, 16384).defaultSize === 131072)
   }
 
   test("VectorDataType JSON with a missing or an extra key is rejected") {
@@ -1936,14 +1935,14 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("VectorDataType JSON with a non-positive or out-of-range dimension is rejected") {
-    Seq("0", "-1", "2147483648").foreach { dimension =>
+    Seq("0", "-1", "16385", "2147483648").foreach { dimension =>
       checkError(
         exception = intercept[SparkIllegalArgumentException] {
           DataType.fromJson(s"""{"type":"vector","elementType":"float","dimension":$dimension}""")
         },
         condition = "INVALID_VECTOR_TYPE.DIMENSION",
         sqlState = "22023",
-        parameters = Map("dimension" -> dimension))
+        parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"))
     }
   }
 
@@ -1962,15 +1961,23 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("VectorDataType rejects a non-positive dimension") {
-    Seq(0, -1, Int.MinValue).foreach { dimension =>
-      checkError(
-        exception = intercept[SparkIllegalArgumentException] {
-          VectorDataType(FloatType, dimension)
-        },
-        condition = "INVALID_VECTOR_TYPE.DIMENSION",
-        sqlState = "22023",
-        parameters = Map("dimension" -> dimension.toString))
+  test("VectorDataType accepts dimensions from 1 through 16384") {
+    Seq(1, 16384).foreach { dimension =>
+      val vector = VectorDataType(FloatType, dimension)
+      assert(DataTypes.createVectorType(FloatType, dimension) === vector)
+      assert(DataType.fromJson(vector.json) === vector)
+    }
+    Seq(Int.MinValue, -1, 0, 16385, Int.MaxValue).foreach { dimension =>
+      val creators = Seq(
+        () => VectorDataType(FloatType, dimension),
+        () => DataTypes.createVectorType(FloatType, dimension))
+      creators.foreach { create =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] { create() },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> dimension.toString, "maxDimension" -> "16384"))
+      }
     }
   }
 

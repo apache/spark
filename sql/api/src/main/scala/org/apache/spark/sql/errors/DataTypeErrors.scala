@@ -328,7 +328,8 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
   def invalidVectorDimensionError(dimension: String): SparkIllegalArgumentException = {
     new SparkIllegalArgumentException(
       errorClass = "INVALID_VECTOR_TYPE.DIMENSION",
-      messageParameters = Map("dimension" -> dimension))
+      messageParameters =
+        Map("dimension" -> dimension, "maxDimension" -> VectorDataType.MAX_DIMENSION.toString))
   }
 
   def missingVectorCoordinateTypeError(): SparkIllegalArgumentException = {

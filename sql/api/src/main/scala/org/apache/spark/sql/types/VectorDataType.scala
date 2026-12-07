@@ -23,15 +23,15 @@ import org.apache.spark.annotation.Unstable
 import org.apache.spark.sql.errors.DataTypeErrors
 
 /**
- * A fixed-dimension vector of non-null FLOAT or DOUBLE coordinates. The vector itself may be
- * null. Both the coordinate type and the dimension are part of the type.
+ * A fixed-dimension vector of finite, non-null FLOAT or DOUBLE coordinates. The vector itself may
+ * be null. Both the coordinate type and the dimension are part of the type.
  *
  * The SQL form is `VECTOR(dimension, elementType)`.
  *
  * @param elementType
  *   The type of each coordinate, either [[FloatType]] or [[DoubleType]].
  * @param dimension
- *   The number of coordinates, which must be positive.
+ *   The number of coordinates, from 1 through 16,384.
  * @since 4.5.0
  */
 @Unstable
@@ -39,8 +39,7 @@ case class VectorDataType(elementType: DataType, dimension: Int) extends DataTyp
   if (elementType == null) {
     throw DataTypeErrors.missingVectorCoordinateTypeError()
   }
-  // TODO(SPARK-58787): Enforce the upper bound once the maximum dimension is specified.
-  if (dimension <= 0) {
+  if (dimension < 1 || dimension > VectorDataType.MAX_DIMENSION) {
     throw DataTypeErrors.invalidVectorDimensionError(dimension.toString)
   }
   if (!VectorDataType.isSupportedElementType(elementType)) {
@@ -53,8 +52,7 @@ case class VectorDataType(elementType: DataType, dimension: Int) extends DataTyp
 
   override def sql: String = s"VECTOR($dimension, ${elementType.sql})"
 
-  override def defaultSize: Int =
-    math.min(dimension.toLong * elementType.defaultSize, Int.MaxValue.toLong).toInt
+  override def defaultSize: Int = dimension * elementType.defaultSize
 
   override private[sql] def jsonValue =
     ("type" -> typeName) ~ ("elementType" -> elementType.jsonValue) ~ ("dimension" -> dimension)
@@ -70,6 +68,7 @@ case class VectorDataType(elementType: DataType, dimension: Int) extends DataTyp
  */
 @Unstable
 object VectorDataType {
+  val MAX_DIMENSION: Int = 16384
   val SUPPORTED_ELEMENT_TYPES: Seq[DataType] = Seq(FloatType, DoubleType)
 
   def isSupportedElementType(elementType: DataType): Boolean =

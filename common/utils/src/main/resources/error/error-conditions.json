@@ -6374,7 +6374,7 @@
       },
       "DIMENSION" : {
         "message" : [
-          "The dimension <dimension> must be a positive 32-bit integer."
+          "The dimension <dimension> must be an integer between 1 and <maxDimension>, inclusive."
         ]
       }
     },
