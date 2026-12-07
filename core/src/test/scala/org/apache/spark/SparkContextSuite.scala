@@ -37,6 +37,7 @@ import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.must.Matchers._
 
 import org.apache.spark.TestUtils._
+import org.apache.spark.deploy.LocalSparkCluster
 import org.apache.spark.executor.ExecutorExitCode
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests._
@@ -1520,6 +1521,20 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
       .set(MEMORY_OFFHEAP_SIZE, 5L * 1024 * 1024)
     sc = new SparkContext(conf)
     assert(sc.env.memoryManager.maxOffHeapStorageMemory > 0)
+  }
+
+  test("SPARK-62647: Stop the local cluster when the driver memory manager fails to initialize") {
+    val conf = new SparkConf()
+      .setAppName("test")
+      .setMaster("local-cluster[1,1,1024]")
+      .set(EXECUTOR_MEMORY.key, "100m")
+      // Tests skip the minimum memory check unless the reserved memory is set.
+      .set(TEST_RESERVED_MEMORY, 300L * 1024 * 1024)
+    val e = intercept[SparkIllegalArgumentException] {
+      new SparkContext(conf)
+    }
+    assert(e.getCondition === "INVALID_EXECUTOR_MEMORY.CONFIG_MEMORY")
+    assert(LocalSparkCluster.get.isEmpty)
   }
 
   test("SPARK-41246: fail-fast on RDD id overflow") {
