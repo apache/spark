@@ -79,6 +79,17 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
 
+    def test_build_module_selection(self):
+        for filename in (
+            "build/mvn",
+            "project/SparkBuild.scala",
+            ".sbtopts",
+            "dev/test-dependencies.sh",
+            "sql/core/pom.xml",
+        ):
+            with self.subTest(filename=filename):
+                self.assertIn(modules.build, determine_modules_for_files([filename]))
+
     def test_rust_sdk_module_selection(self):
         self.assertIn(
             modules.ShellScriptTestGoal("dev/test-rust-sdk"),
