@@ -187,6 +187,8 @@
 | org.apache.spark.sql.catalyst.expressions.InputFileBlockStart | input_file_block_start | SELECT input_file_block_start() | struct<input_file_block_start():bigint> |
 | org.apache.spark.sql.catalyst.expressions.InputFileName | input_file_name | SELECT input_file_name() | struct<input_file_name():string> |
 | org.apache.spark.sql.catalyst.expressions.IntegralDivide | div | SELECT 3 div 2 | struct<(3 div 2):bigint> |
+| org.apache.spark.sql.catalyst.expressions.InterpolateBFillExpressionBuilder | interpolate_bfill | SELECT ts, interpolate_bfill(v) OVER (ORDER BY ts) FROM VALUES (DATE'2026-01-01', 10), (DATE'2026-01-02', NULL), (DATE'2026-01-03', 30) tab(ts, v) | struct<ts:date,interpolate_bfill(v) OVER (ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING):int> |
+| org.apache.spark.sql.catalyst.expressions.InterpolateFFillExpressionBuilder | interpolate_ffill | SELECT ts, interpolate_ffill(v) OVER (ORDER BY ts) FROM VALUES (DATE'2026-01-01', 10), (DATE'2026-01-02', NULL), (DATE'2026-01-03', 30) tab(ts, v) | struct<ts:date,interpolate_ffill(v) OVER (ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING):int> |
 | org.apache.spark.sql.catalyst.expressions.IsNaN | isnan | SELECT isnan(cast('NaN' as double)) | struct<isnan(CAST(NaN AS DOUBLE)):boolean> |
 | org.apache.spark.sql.catalyst.expressions.IsNotNull | isnotnull | SELECT isnotnull(1) | struct<(1 IS NOT NULL):boolean> |
 | org.apache.spark.sql.catalyst.expressions.IsNull | isnull | SELECT isnull(1) | struct<(1 IS NULL):boolean> |
