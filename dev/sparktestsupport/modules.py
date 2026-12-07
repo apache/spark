@@ -1954,10 +1954,13 @@ build = Module(
     name="build",
     dependencies=[],
     source_file_regexes=[
-        ".*pom.xml",
-        "dev/test-dependencies.sh",
-        # A new sbt version affects every test.
-        r"project/build\.properties$",
+        "build/",
+        "dev/deps/",
+        "project/",
+        r".*pom\.xml$",
+        r"\.mvn/",
+        r"\.sbtopts$",
+        r"dev/test-dependencies\.sh$",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )
