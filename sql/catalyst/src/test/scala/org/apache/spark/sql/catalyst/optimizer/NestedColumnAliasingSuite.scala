@@ -811,6 +811,45 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     }
   }
 
+  test("SPARK-62411: UNNEST is not pruned when a failing struct below can merge with a read") {
+    val a = LocalRelation($"k".int, $"doc".struct(StructType.fromDDL(
+      "a array<struct<s: struct<items: array<int>, z: int>, t: int>>, more array<int>")))
+    val element = ElementAt($"doc".getField("a"), Literal(2))
+    def unnest(items: Expression): Unnest = Unnest(Seq(items), withOrdinality = false)
+    // Later rules merge `f` into a read of two field levels, which they then push whole, below a
+    // join or filter.
+    def plans(below: LogicalPlan): Seq[LogicalPlan] = Seq(
+      below.select($"k", element.as("f"))
+        .generate(unnest($"f".getField("s").getField("items")), outputNames = Seq("item"))
+        .select($"k", $"item"),
+      below.select($"k", element.as("f"))
+        .generate(unnest($"f".getField("s").getField("items")), unrequiredChildIndex = Seq(1),
+          outputNames = Seq("item")),
+      below.select($"k", element.getField("s").as("f"))
+        .generate(unnest($"f".getField("items")), outputNames = Seq("item"))
+        .select($"k", $"item"),
+      below.select($"doc".getField("more").as("m"), element.as("f"))
+        .generate(unnest($"m"), outputNames = Seq("item"))
+        .select($"f".getField("s").getField("z"), $"item")
+    ).map(_.analyze)
+    withSQLConf(SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true") {
+      val join = a.join(LocalRelation($"bk".int), Inner, Some($"k" === $"bk"))
+      (plans(join) ++ plans(a.where($"k" > 0))).foreach { plan =>
+        assert(GeneratorNestedColumnAliasing.unapply(plan).isEmpty, plan)
+      }
+      // With no operator below that drops rows, the merged read runs on the same rows.
+      plans(a).foreach { plan =>
+        assert(GeneratorNestedColumnAliasing.unapply(plan).nonEmpty, plan)
+      }
+      // A single field read over element_at stays split at it.
+      val single = join.select($"doc".getField("more").as("m"), element.as("f"))
+        .generate(unnest($"m"), outputNames = Seq("item"))
+        .select($"f".getField("s"), $"item")
+        .analyze
+      assert(GeneratorNestedColumnAliasing.unapply(single).nonEmpty, single)
+    }
+  }
+
   test("SPARK-62411: UNNEST is not pruned with pruneNestedFieldsThroughUnnest off") {
     val document = LocalRelation(
       $"id".int,

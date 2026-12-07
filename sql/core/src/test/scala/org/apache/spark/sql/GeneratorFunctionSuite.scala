@@ -1069,6 +1069,50 @@ class GeneratorFunctionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62411: UNNEST does not run a failing expression that defines a struct below it") {
+    withSQLConf(
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.PRUNE_NESTED_FIELDS_THROUGH_UNNEST.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("a", "b") {
+        // `element_at(doc.a, 2)` is out of bounds on the row of `a` that the join or filter drops.
+        spark.range(1, 3)
+          .selectExpr("id AS k", "named_struct('a', IF(id = 1, " +
+            "array(named_struct('s', named_struct('items', array(0), 'z', 0)), " +
+            "named_struct('s', named_struct('items', array(7, 8), 'z', 5))), " +
+            "array(named_struct('s', named_struct('items', array(0), 'z', 0)))), " +
+            "'more', array(id * 10)) AS doc")
+          .createOrReplaceTempView("a")
+        spark.range(1, 2).selectExpr("id AS k").createOrReplaceTempView("b")
+        val join = "FROM a JOIN b ON a.k = b.k"
+        val window = "FROM (SELECT doc, sum(k) OVER (ORDER BY k) AS s FROM a) w WHERE w.s = 1"
+        Seq(
+          // Later rules merge the definition of `f` into a read of two field levels.
+          s"SELECT t.k, item FROM (SELECT a.k, element_at(a.doc.a, 2) AS f $join) t, " +
+            "LATERAL UNNEST(t.f.s.items) AS u(item)" -> (Row(1L, 7) :: Row(1L, 8) :: Nil),
+          s"SELECT t.k, item FROM (SELECT a.k, element_at(a.doc.a, 2).s AS f $join) t, " +
+            "LATERAL UNNEST(t.f.items) AS u(item)" -> (Row(1L, 7) :: Row(1L, 8) :: Nil),
+          s"SELECT t.f.s.z, item FROM (SELECT a.doc.more AS m, element_at(a.doc.a, 2) AS f " +
+            s"$join) t, LATERAL UNNEST(t.m) AS u(item)" -> (Row(5, 10L) :: Nil),
+          s"SELECT item FROM (SELECT element_at(w.doc.a, 2) AS f $window) t, " +
+            "LATERAL UNNEST(t.f.s.items) AS u(item)" -> (Row(7) :: Row(8) :: Nil),
+          // With no operator below that drops rows, the UNNEST still prunes.
+          "SELECT t.k, item FROM (SELECT k, element_at(doc.a, 1) AS f FROM a) t, " +
+            "LATERAL UNNEST(t.f.s.items) AS u(item)" -> (Row(1L, 0) :: Row(2L, 0) :: Nil)
+        ).zip(Seq.fill(4)(false) :+ true).foreach { case ((query, expected), pruned) =>
+          val df = sql(query)
+          val input = df.queryExecution.optimizedPlan
+            .collectFirst { case g: Generate if g.generator.isInstanceOf[Unnest] => g.child }
+            .getOrElse(fail(s"No UNNEST in ${df.queryExecution.optimizedPlan}"))
+            .output
+          checkAnswer(df, expected)
+          assert(input.forall(!_.dataType.isInstanceOf[StructType]) == pruned, s"$query: $input")
+        }
+      }
+    }
+  }
+
   test("SPARK-62411: UNNEST runs a nondeterministic extraction once per generated row") {
     val evaluations = spark.sparkContext.longAccumulator("evaluations")
     spark.udf.register("counted", udf { (i: Int) => evaluations.add(1); i }.asNondeterministic())

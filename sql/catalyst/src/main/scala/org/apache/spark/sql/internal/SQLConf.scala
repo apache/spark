@@ -7565,15 +7565,25 @@ object SQLConf {
         "those elements keep all of their fields. A struct is still carried whole when the " +
         "UNNEST and the rest of the query together read all of its fields, or when the UNNEST or " +
         "the query after it reads a field of it through an array index or map lookup whose " +
-        "index or key uses no other column, such as doc.a[1].x or doc.m['k'].x. Other reads do " +
-        "not keep it whole, such as struct field reads, also over arrays of structs, map_keys, " +
-        "map_values, element_at, or an index that uses another column as in doc.a[id].x: only " +
-        "their field reads, such as doc.a, are extracted below the UNNEST, together with a " +
-        "map_keys or map_values that a field read is applied to, as in map_values(doc.m).x, " +
-        "while the index or element_at runs where it did. No struct is pruned through an UNNEST " +
-        "when the plan below it contains any array index or map lookup, so such reads run on " +
-        "the same rows as with this setting off. Pruning through UNNEST writes the extracted " +
-        "fields into a new row for every input row, including rows whose array is empty or NULL, " +
+        "index or key uses no other column, such as doc.a[1].x or doc.m['k'].x, or through two " +
+        "or more field reads, map_keys or map_values applied in a row to another expression " +
+        "that uses only the struct, such as element_at(doc.a, 2).x.y. A single field read " +
+        "applied to such an expression, as in element_at(doc.a, 2).x, or an index that uses " +
+        "another column, as in doc.a[id].x, does not keep it whole: only the field reads inside " +
+        "it, such as doc.a, are extracted below the UNNEST, and the element_at or index runs " +
+        "where it did. Struct field reads, also over arrays of structs, are extracted below the " +
+        "UNNEST, together with a map_keys or map_values that a field read is applied to, as in " +
+        "map_values(doc.m).x. No struct is pruned through an UNNEST when the plan below it " +
+        "contains any array index or map lookup, so such reads run on the same rows as with " +
+        "this setting off. Nor is any struct pruned through an UNNEST when the plan below it " +
+        "has a join, filter, sample, limit, offset, subquery or another generator such as " +
+        "explode, and either applies a field read to a struct that an expression Spark cannot " +
+        "show to be safe on every row computes, as in element_at(doc.a, 2).s, or defines a " +
+        "column by such an expression, as in element_at(doc.a, 2) AS f, while the UNNEST or the " +
+        "query after it reads two or more levels of fields; such an expression then also runs " +
+        "on the same rows as with this setting off. Pruning through " +
+        "UNNEST writes the extracted fields into a new row for every input row, including rows " +
+        "whose array is empty or NULL, " +
         "and when UNNEST runs without whole-stage codegen, the interpreted Generate can also " +
         "copy the columns kept after the UNNEST into another. A " +
         "query can therefore run slower than with this setting off: on sources that do not prune " +
