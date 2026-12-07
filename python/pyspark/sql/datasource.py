@@ -296,12 +296,12 @@ class DataSource(ABC):
         right, and is an inner, left outer, left semi or left anti join. A join of another
         shape over a lookup side fails rather than falling back to a batch read.
 
-        Spark calls this method on the driver each time it plans a lookup, and plans the new
-        reader with :meth:`DataSourceLookupReader.pushFilters`,
+        Spark calls this method on the driver when it plans a lookup in Python, and plans the
+        new reader with :meth:`DataSourceLookupReader.pushFilters`,
         :meth:`DataSourceLookupReader.selectLookupPredicates` and
-        :meth:`DataSourceLookupReader.maxParameterRowsPerRequest`. Spark may also plan a lookup
-        when a streaming query starts, to check that the join can be planned, and discard the
-        result.
+        :meth:`DataSourceLookupReader.maxParameterRowsPerRequest`. The plan made when a
+        streaming query starts, with its reader, can serve its later micro-batches; see
+        :class:`DataSourceLookupReader` for when Spark reuses a plan.
 
         Spark pushes the filters into the scan of a lookup before it tells the scan that it serves
         a lookup. So for a data source that also implements :meth:`reader`, while
@@ -1308,16 +1308,25 @@ class DataSourceLookupReader(ABC):
     A base class for data source lookup readers. A lookup reader serves lookup joins: for each
     batch of stream rows, Spark sends the join keys to it and joins the rows that it returns.
 
-    Each time Spark plans a lookup, on the driver, it creates a reader with
+    When Spark plans a lookup in Python, on the driver, it creates a reader with
     :meth:`DataSource.lookupReader` and calls these methods on it, each at most once, in this
     order: :meth:`pushFilters`, only while Python filter pushdown is on and there is a filter to
     push; :meth:`selectLookupPredicates`; and :meth:`maxParameterRowsPerRequest`, only after a
-    selection that Spark accepts. Spark may plan a lookup more than once for one query, for
-    example when a streaming query starts, each time with a new reader. Spark then pickles the
-    planned reader and, on the executors, calls :meth:`lookup` and :meth:`close` on a copy of it
-    per input partition. So the reader must stay picklable, and changes that the planning
-    methods make to `self` are visible to :meth:`lookup`. Create connections and other resources
-    lazily, in the first :meth:`lookup` call, not in `__init__` or in a planning method.
+    selection that Spark accepts. A plan, with its reader, can serve several plannings, also of
+    several queries; see below for when Spark reuses it. Spark then pickles the planned reader
+    and, on the executors, calls :meth:`lookup` and :meth:`close` on a copy of it per input
+    partition. So the reader must stay picklable, and changes that the planning methods make to
+    `self` are visible to :meth:`lookup`. Create connections and other resources lazily, in the
+    first :meth:`lookup` call, not in `__init__` or in a planning method.
+
+    A streaming query plans its lookups when it starts and in every micro-batch. Spark keeps a
+    plan, with its reader, on the data source of the loaded DataFrame, and reuses it for every
+    planning with the same inputs: the start and the later micro-batches of a query, and also
+    another query over the same DataFrame, such as one started again after a stop. The inputs
+    are the schema, the filters that Spark pushes into the reader, the offered candidates and
+    whether `spark.sql.python.filterPushdown.enabled` is true. Spark may still plan again at any
+    time, for example once it keeps many plans. So do not rely on how often the planning
+    methods run, and get resources that expire, such as a credential, in :meth:`lookup`.
 
     For each parameter row, :meth:`lookup` must return every stored row that matches the
     selected predicates and passes the filters that :meth:`pushFilters` reports as pushed,
@@ -1554,7 +1563,9 @@ class DataSourceLookupReader(ABC):
         return 1000
 
     @abstractmethod
-    def lookup(self, parameters: List[Tuple]) -> Iterator[Tuple[int, Tuple]]:
+    def lookup(
+        self, parameters: List[Tuple]
+    ) -> Union[Iterator[Tuple[int, Tuple]], Iterator["RecordBatch"]]:
         """
         Looks up the stored rows that match each of the given parameter rows.
 
@@ -1587,7 +1598,7 @@ class DataSourceLookupReader(ABC):
 
         Returns
         -------
-        iterator of (int, tuple or :class:`Row`) pairs
+        iterator of (int, tuple or :class:`Row`) pairs, or of PyArrow's `RecordBatch`
             One `(ordinal, row)` pair per result row, in any order. `ordinal` is the position of
             the matched parameter row in `parameters`: an `int` in ``[0, len(parameters))``,
             not a `bool` or `None`. `row` is a tuple in the order of the read schema, or a
@@ -1596,19 +1607,72 @@ class DataSourceLookupReader(ABC):
             matches several parameter rows is returned once per ordinal, and equal stored rows
             are each returned.
 
+            It can also return an iterator of PyArrow's `RecordBatch`, as
+            :meth:`DataSourceReader.read` can: the first column of each batch is the ordinal of
+            each row, of any integer type and with no nulls, and the other columns are those of
+            the read schema, with their names, nullability and the Arrow types that a batch of
+            :meth:`DataSourceReader.read` has. A column that the read schema declares NOT NULL
+            needs a field with `nullable=False`, which `names=` does not give, so build such a
+            batch with `schema=`. The first value that the iterator yields decides the form for
+            the whole call.
+
         Notes
         -----
         Every returned row must carry the stored values of the columns that the selected
         predicates read. A value may be NULL only where both the table and the read schema
-        allow one, and a DECIMAL must fit its precision and scale. The results may omit a row
-        that fails a pushed filter. Do not keep `parameters` after the generator ends.
+        allow one. In the `(ordinal, row)` form, the Python worker rounds a DECIMAL to the scale
+        of its column, half to even, and it must then fit the column's precision. The results may
+        omit a row that fails a pushed filter. Do not keep `parameters` after the generator ends.
+
+        Spark fails the task when this method raises an exception, and when its result breaks
+        this contract, for example with an item that is neither an `(ordinal, row)` pair nor a
+        `RecordBatch` of the ordinal and the read schema (`DATA_SOURCE_INVALID_RETURN_TYPE` or
+        `DATA_SOURCE_RETURN_SCHEMA_MISMATCH`), an ordinal out of range
+        (`DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_INPUT_ORDINAL`), or a NULL in a field that
+        the read schema declares NOT NULL
+        (`DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.NULL_IN_NOT_NULL_FIELD`).
+
+        Spark may stop reading the result early, for example when a semi join has decided every
+        stream row or a limit has its rows. It then closes the generator, so `try`/`finally` and
+        `with` blocks run, or it may end the Python worker instead. So do not rely on those
+        blocks for correctness, as for :meth:`close`. When the task ends before Spark has read
+        the result to its end, Spark waits for the generator to stop for at most
+        `spark.python.task.killTimeout`, or 2 seconds when that is 0 or less, and otherwise ends
+        the Python worker and fails the task. As Python checks for the stop between results,
+        the generator fails the task only when it takes longer than that to stop: to reach its
+        next result and then to run its `finally` and `with` blocks.
+
+        `spark.sql.pyspark.dataSource.profiler` does not profile this method or :meth:`close`.
 
         Examples
         --------
+        Yields `(ordinal, row)` pairs:
+
         >>> def lookup(self, parameters):
         ...     for ordinal, (user_id,) in enumerate(parameters):
         ...         for row in self.backend.get(user_id):
         ...             yield ordinal, row
+
+        Yields PyArrow RecordBatches, with the ordinal as the first column, for the read schema
+        `user_id BIGINT, name STRING`. Each column has the Arrow type of its column in the read
+        schema, also in a batch without rows, so the types are given rather than inferred:
+
+        >>> def lookup(self, parameters):
+        ...     import pyarrow as pa
+        ...     ordinals, user_ids, names = [], [], []
+        ...     for ordinal, (user_id,) in enumerate(parameters):
+        ...         for row in self.backend.get(user_id):
+        ...             ordinals.append(ordinal)
+        ...             user_ids.append(row[0])
+        ...             names.append(row[1])
+        ...     yield pa.RecordBatch.from_arrays(
+        ...         [
+        ...             pa.array(ordinals, pa.int32()),
+        ...             pa.array(user_ids, pa.int64()),
+        ...             pa.array(names, pa.string()),
+        ...         ],
+        ...         names=["ordinal", "user_id", "name"],
+        ...     )
         """
         ...
 
@@ -1619,6 +1683,12 @@ class DataSourceLookupReader(ABC):
         Spark calls this method on an executor at most once on each copy of the reader, after
         its last :meth:`lookup` call, when the task ends. Spark may not call it, for example when
         the task is killed, so do not rely on it for correctness.
+
+        This method must return within `spark.python.task.killTimeout`, or within 2 seconds when
+        that is 0 or less; otherwise, Spark ends the Python worker and fails the task. An
+        exception from this method fails the task too. When the task has failed already, that
+        failure stays the task's error, and the failure of this method is added to it as
+        suppressed.
         """
         ...
 

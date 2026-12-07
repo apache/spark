@@ -1212,12 +1212,12 @@ class Git:
     DryRunGit() for a dry run.
     """
 
-    def run(self, cmd):
+    def run(self, cmd, env=None):
         print(cmd)
         if isinstance(cmd, list):
-            return subprocess.check_output(cmd).decode("utf-8")
+            return subprocess.check_output(cmd, env=env).decode("utf-8")
         else:
-            return subprocess.check_output(cmd.split(" ")).decode("utf-8")
+            return subprocess.check_output(cmd.split(" "), env=env).decode("utf-8")
 
     def push(self, remote, local_ref, remote_ref, force=False):
         """Only a forced push sends a "+" refspec.
@@ -2920,8 +2920,10 @@ def _do_cherry_pick(pr_num, merge_hash, pick_ref, title="", pending_sibling=None
         msg = "Okay, please fix any conflicts and 'git add' conflicting files... Finished?"
         continue_maybe(msg, True)
         if git.run("git rev-parse HEAD").strip() == pick_head:
-            # Important to use `scissors` and `--edit` otherwise git will strip lines starting
-            # with `#` when calling `--continue`. See: https://github.com/apache/spark/pull/58214
+            # `--edit` is required: `--no-edit` forces `--cleanup=strip`, and `scissors` only
+            # applies with an editor, so lines starting with `#` would be lost. GIT_EDITOR=:
+            # (git's no-op editor) keeps the message as-is; stdout is captured, so a terminal
+            # editor can't draw.
             git.run(
                 [
                     "git",
@@ -2930,7 +2932,8 @@ def _do_cherry_pick(pr_num, merge_hash, pick_ref, title="", pending_sibling=None
                     "cherry-pick",
                     "--continue",
                     "--edit",
-                ]
+                ],
+                env=dict(os.environ, GIT_EDITOR=":"),
             )
         else:
             print("Cherry-pick already completed manually; continuing with the backport.")

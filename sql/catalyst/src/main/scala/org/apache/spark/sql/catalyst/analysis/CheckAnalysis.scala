@@ -676,6 +676,13 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
               listAgg.throwDistinctOrderError()
 
+          // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per
+          // micro-batch, because the rows around a value can arrive in a later batch.
+          case w @ WindowExpression(f: InterpolateFunction, _)
+              if operator.children.exists(_.isStreaming) =>
+            throw QueryCompilationErrors.interpolateStreamingNotSupportedError(
+              f.prettyName, w.origin)
+
           case w: WindowExpression =>
             WindowResolution.validateResolvedWindowExpression(w)
 
