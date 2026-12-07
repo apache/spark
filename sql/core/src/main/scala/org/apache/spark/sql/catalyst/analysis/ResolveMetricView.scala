@@ -217,7 +217,7 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
           case mv: MetricViewPlaceholder
             if mv.metadata.identifier == metricView.metadata.identifier =>
             ResolvedMetricView(
-              mv.metadata.identifier,
+              mv.metadata.fullIdent,
               Project(sourceProjList ++ dimensionExprs, mv.child)
             )
         }
@@ -279,7 +279,10 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
     val measuresMap = measures.map(m => m.exprId -> m).toMap
     val newAggExprs = aggregate.aggregateExpressions.map { expr =>
       expr.transform {
-        case AggregateExpression(Measure(a: AttributeReference), _, _, _, _) =>
+        // A `measure()` of a column that is not a measure, e.g. a dimension, is kept, so that
+        // `CheckAnalysis` reports it with INVALID_MEASURE_FUNCTION_USAGE.
+        case AggregateExpression(Measure(a: AttributeReference), _, _, _, _)
+          if measuresMap.contains(a.exprId) =>
           measuresMap(a.exprId).expr
       }.asInstanceOf[NamedExpression]
     }

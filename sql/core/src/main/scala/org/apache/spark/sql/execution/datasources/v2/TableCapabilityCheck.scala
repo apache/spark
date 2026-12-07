@@ -45,9 +45,15 @@ object TableCapabilityCheck extends (LogicalPlan => Unit) {
       // A table that supports external lookup may be read by a lookup join formed later, e.g.
       // when a DataFrame over it is joined. In a plan that is not a command,
       // PrepareExternalLookupJoin rejects it when it remains a plain scan after lookup joins are
-      // prepared. A command is checked here, below.
-      case r: DataSourceV2Relation
-          if !r.table.supports(BATCH_READ) && !r.table.supports(EXTERNAL_LOOKUP) =>
+      // prepared. A command is checked here, below. With external lookup joins disabled, no
+      // lookup join reads it, so it fails here.
+      case r: DataSourceV2Relation if !r.table.supports(BATCH_READ) &&
+          !(r.table.supports(EXTERNAL_LOOKUP) && ExternalLookupRelations.lookupJoinsEnabled) =>
+        throw QueryCompilationErrors.unsupportedBatchReadError(r.table)
+
+      // The placeholder of a lookup-only table in a DataFrame read while external lookup joins
+      // were enabled. With them disabled, no lookup join reads it either.
+      case r: ExternalLookupRelation if !ExternalLookupRelations.lookupJoinsEnabled =>
         throw QueryCompilationErrors.unsupportedBatchReadError(r.table)
 
       case r: StreamingRelationV2 if !r.table.supportsAny(MICRO_BATCH_READ, CONTINUOUS_READ) =>
