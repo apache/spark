@@ -17,6 +17,7 @@
 package org.apache.spark.sql.execution.datasources.xml.util
 
 import java.io.FileNotFoundException
+import java.nio.file.Files
 
 import org.apache.hadoop.fs.Path
 
@@ -38,6 +39,18 @@ class XSDToSchemaSuite extends SharedSparkSession {
             field("key"),
             field("value"))), nullable = false))
     assert(expectedSchema === parsedSchema)
+  }
+
+  test("SPARK-62703: read UTF-8 element names from an XSD file") {
+    val name = "caf\u00e9"
+    withTempPath { file =>
+      Files.writeString(file.toPath,
+        s"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+           |  <xs:element name="$name" type="xs:string"/>
+           |</xs:schema>""".stripMargin)
+      val schema = XSDToSchema.read(new Path(file.toURI))
+      assert(schema.fieldNames.toSeq == Seq(name))
+    }
   }
 
   test("Relative path parsing") {

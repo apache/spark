@@ -16,12 +16,12 @@
  */
 package org.apache.spark.sql.execution.datasources.xml
 
-import java.io.StringReader
+import java.io.{InputStreamReader, StringReader}
+import java.nio.charset.StandardCharsets
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.fs.Path
-import org.apache.hadoop.shaded.org.jline.utils.InputStreamReader
 import org.apache.ws.commons.schema._
 import org.apache.ws.commons.schema.constants.Constants
 
@@ -48,7 +48,7 @@ object XSDToSchema extends Logging{
     val in = ValidatorUtil.openSchemaFile(xsdPath)
     val xmlSchemaCollection = new XmlSchemaCollection()
     xmlSchemaCollection.setBaseUri(xsdPath.toString)
-    val xmlSchema = xmlSchemaCollection.read(new InputStreamReader(in))
+    val xmlSchema = xmlSchemaCollection.read(new InputStreamReader(in, StandardCharsets.UTF_8))
     getStructType(xmlSchema)
   }
 
