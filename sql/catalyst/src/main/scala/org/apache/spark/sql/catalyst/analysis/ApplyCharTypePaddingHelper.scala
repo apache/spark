@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   BinaryComparison,
+  Cast,
   Expression,
   ExprId,
   In,
@@ -36,10 +37,16 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationDef,
   CTERelationRef,
+  Distinct,
+  Filter,
+  GlobalLimit,
+  LocalLimit,
   LogicalPlan,
   OneRowRelation,
   Project,
+  Sort,
   SubqueryAlias,
+  View,
   WithCTE
 }
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY}
@@ -58,6 +65,15 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /** Extracts a string attribute, or an outer reference to one, of char type, and its type. */
+  private object CharAttrOrOuterRef {
+    def unapply(e: Expression): Option[(Attribute, CharType)] = e match {
+      case AttrOrOuterRef(attr) if attr.dataType.isInstanceOf[StringType] =>
+        CharVarcharUtils.getRawType(attr.metadata).collect { case c: CharType => attr -> c }
       case _ => None
     }
   }
@@ -101,7 +117,9 @@ object ApplyCharTypePaddingHelper {
    * subquery returns, e.g. `(SELECT 'a')`, `(SELECT 'a' FROM (SELECT 1) s)`, or
    * `(SELECT v FROM cte)` where `cte` is `SELECT 'a' AS v`. The optimizer replaces such a
    * subquery with its constant, so it has to be padded like the constant. A subquery that returns
-   * a column is compared without padding, like the column.
+   * a table column is compared without padding, as a direct comparison with a STRING column is,
+   * even when that column is of char type. Other subqueries, e.g. a UNION ALL of constants, a
+   * constant over a relation or an aggregate, are not recognized and stay unpadded.
    */
   private[sql] class ConstantString(plan: LogicalPlan) {
     private lazy val cteDefs: Map[Long, LogicalPlan] =
@@ -115,19 +133,57 @@ object ApplyCharTypePaddingHelper {
       case _ => None
     }
 
-    /** Returns the string literal that `query` returns as its only column, on its only row. */
+    /**
+     * Extracts the number of characters of every element of a list whose elements are all
+     * constant strings. A NULL element has no length.
+     */
+    object CharLengths {
+      def unapply(list: Seq[Expression]): Option[Seq[Option[Int]]] = {
+        val constants = list.map {
+          case e if e.dataType.isInstanceOf[StringType] => ConstantString.this.unapply(e)
+          case _ => None
+        }
+        if (constants.forall(_.isDefined)) {
+          Some(constants.map { c =>
+            Option(c.get.eval().asInstanceOf[UTF8String]).map(_.numChars())
+          })
+        } else {
+          None
+        }
+      }
+    }
+
+    /**
+     * Returns the string literal that `query` returns as its only column, on its only row, if it
+     * returns a row at all.
+     */
     def returnedConstant(query: LogicalPlan): Option[Literal] = query.output match {
-      case Seq(output) if isOneRow(query) => constantOutput(query, output.exprId)
+      case Seq(output) if isAtMostOneRow(query) => constantOutput(query, output.exprId)
       case _ => None
     }
 
-    // Whether `plan` returns exactly one row: a chain of projections over a one-row relation.
-    private def isOneRow(plan: LogicalPlan): Boolean = plan match {
+    // The child of an operator that returns some of its child's rows unchanged.
+    private object RowSubset {
+      def unapply(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+        case SubqueryAlias(_, child) => Some(child)
+        case WithCTE(child, _) => Some(child)
+        case v: View => Some(v.child)
+        case Filter(_, child) => Some(child)
+        case s: Sort => Some(s.child)
+        case GlobalLimit(_, child) => Some(child)
+        case LocalLimit(_, child) => Some(child)
+        case Distinct(child) => Some(child)
+        case _ => None
+      }
+    }
+
+    // Whether `plan` returns at most one row: a chain of projections and of operators that
+    // return a subset of their child's rows, over a one-row relation.
+    private def isAtMostOneRow(plan: LogicalPlan): Boolean = plan match {
       case _: OneRowRelation => true
-      case Project(_, child) => isOneRow(child)
-      case SubqueryAlias(_, child) => isOneRow(child)
-      case WithCTE(child, _) => isOneRow(child)
-      case r: CTERelationRef if !r.recursive => cteDefs.get(r.cteId).exists(isOneRow)
+      case Project(_, child) => isAtMostOneRow(child)
+      case r: CTERelationRef if !r.recursive => cteDefs.get(r.cteId).exists(isAtMostOneRow)
+      case RowSubset(child) => isAtMostOneRow(child)
       case _ => false
     }
 
@@ -137,14 +193,21 @@ object ApplyCharTypePaddingHelper {
         projectList.find(_.exprId == id).flatMap {
           case Alias(c, _) if c.foldable && c.dataType.isInstanceOf[StringType] =>
             // A constant that fails to evaluate fails when the query runs, if it is reached at
-            // all, and must not fail the analysis.
-            try Some(Literal(c.eval(), c.dataType)) catch { case NonFatal(_) => None }
+            // all, and must not fail the analysis. The plan may be shared with other queries, so
+            // a stateful expression is evaluated on a copy.
+            try {
+              Some(Literal(c.freshCopyIfContainsStatefulExpression().eval(), c.dataType))
+            } catch {
+              case NonFatal(_) => None
+            }
           case a: Attribute => constantOutput(child, a.exprId)
           case Alias(a: Attribute, _) => constantOutput(child, a.exprId)
+          // A view casts its columns to the types of its schema.
+          case Alias(Cast(a: Attribute, _: StringType, _, _), _)
+              if a.dataType.isInstanceOf[StringType] =>
+            constantOutput(child, a.exprId)
           case _ => None
         }
-      case SubqueryAlias(_, child) => constantOutput(child, id)
-      case WithCTE(child, _) => constantOutput(child, id)
       case r: CTERelationRef if !r.recursive =>
         for {
           defPlan <- cteDefs.get(r.cteId)
@@ -152,6 +215,7 @@ object ApplyCharTypePaddingHelper {
           if index >= 0 && index < defPlan.output.length
           constant <- constantOutput(defPlan, defPlan.output(index).exprId)
         } yield constant
+      case RowSubset(child) => constantOutput(child, id)
       case _ => None
     }
   }
@@ -163,75 +227,61 @@ object ApplyCharTypePaddingHelper {
     expression match {
       // String literal is treated as char type when it's compared to a char type column.
       // We should pad the shorter one to the longer length.
-      case b @ BinaryComparison(e @ AttrOrOuterRef(attr), lit @ constantString(value)) =>
+      case b @ BinaryComparison(e @ CharAttrOrOuterRef(attr, _), lit @ constantString(value)) =>
         padAttrLitCmp(e, attr.metadata, padCharCol, lit, value)
           .map { newChildren =>
             b.withNewChildren(newChildren)
           }
           .getOrElse(b)
 
-      case b @ BinaryComparison(lit @ constantString(value), e @ AttrOrOuterRef(attr)) =>
-        padAttrLitCmp(e, attr.metadata, padCharCol, lit, value)
-          .map { newChildren =>
-            b.withNewChildren(newChildren.reverse)
-          }
-          .getOrElse(b)
-
-      case i @ In(e @ AttrOrOuterRef(attr), list)
-          if i.resolved && attr.dataType.isInstanceOf[StringType] &&
-            list.forall(constantString.unapply(_).isDefined) =>
-        CharVarcharUtils
-          .getRawType(attr.metadata)
-          .flatMap {
-            case c: CharType =>
-              // Compute the length of every list element in place, so that each length stays
-              // aligned with the element it came from. NULL elements have no length: they can
-              // never match, so they are left untouched instead of being padded.
-              val literalCharLengths = list.map { lit =>
-                Option(constantString.unapply(lit).get.eval().asInstanceOf[UTF8String])
-                  .map(_.numChars())
+      // Checks the char type column first, so that a subquery is not walked for nothing.
+      case b @ BinaryComparison(lit, e @ CharAttrOrOuterRef(attr, _))
+          if lit.foldable || lit.isInstanceOf[ScalarSubquery] =>
+        lit match {
+          case constantString(value) =>
+            padAttrLitCmp(e, attr.metadata, padCharCol, lit, value)
+              .map { newChildren =>
+                b.withNewChildren(newChildren.reverse)
               }
-              val targetLen = (c.length +: literalCharLengths.flatten).max
-              Some(
-                i.copy(
-                  value = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
-                  list = list.zip(literalCharLengths).map {
-                    case (lit, Some(charLength)) =>
-                      addPadding(lit, charLength, targetLen, alwaysPad = false)
-                    case (lit, None) => lit
-                  }
-                )
-              )
-            case _ => None
+              .getOrElse(b)
+          case _ => b
+        }
+
+      // Each length stays aligned with the list element it came from. NULL elements have no
+      // length: they can never match, so they are left untouched instead of being padded.
+      case i @ In(e @ CharAttrOrOuterRef(_, c), constantString.CharLengths(literalCharLengths))
+          if i.resolved =>
+        val targetLen = (c.length +: literalCharLengths.flatten).max
+        i.copy(
+          value = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
+          list = i.list.zip(literalCharLengths).map {
+            case (lit, Some(charLength)) =>
+              addPadding(lit, charLength, targetLen, alwaysPad = false)
+            case (lit, None) => lit
           }
-          .getOrElse(i)
+        )
 
       // `value IN (SELECT 'a')` is padded like `value IN ('a')`: pad the value, and the column
       // that the subquery returns, to the longer length.
-      case i @ InSubquery(Seq(e @ AttrOrOuterRef(attr)), query: ListQuery)
+      case i @ InSubquery(Seq(e @ CharAttrOrOuterRef(_, c)), query: ListQuery)
           if i.resolved && !query.isCorrelated && query.joinCond.isEmpty &&
-            query.plan.output.length == 1 && attr.dataType.isInstanceOf[StringType] =>
-        CharVarcharUtils
-          .getRawType(attr.metadata)
-          .collect { case c: CharType => c }
-          .flatMap { c =>
-            constantString.returnedConstant(query.plan)
-              .flatMap(lit => Option(lit.value.asInstanceOf[UTF8String]))
-              .map { str =>
-                val litLen = str.numChars()
-                val targetLen = math.max(c.length, litLen)
-                val newPlan = if (targetLen > litLen) {
-                  val output = query.plan.output.head
-                  Project(
-                    Seq(Alias(createStringRPad(output, Literal(targetLen)), output.name)()),
-                    query.plan)
-                } else {
-                  query.plan
-                }
-                i.copy(
-                  values = Seq(addPadding(e, c.length, targetLen, alwaysPad = padCharCol)),
-                  query = query.copy(plan = newPlan))
-              }
+            query.plan.output.length == 1 =>
+        constantString.returnedConstant(query.plan)
+          .flatMap(lit => Option(lit.value.asInstanceOf[UTF8String]))
+          .map { str =>
+            val litLen = str.numChars()
+            val targetLen = math.max(c.length, litLen)
+            val newPlan = if (targetLen > litLen) {
+              val output = query.plan.output.head
+              Project(
+                Seq(Alias(createStringRPad(output, Literal(targetLen)), output.name)()),
+                query.plan)
+            } else {
+              query.plan
+            }
+            i.copy(
+              values = Seq(addPadding(e, c.length, targetLen, alwaysPad = padCharCol)),
+              query = query.copy(plan = newPlan))
           }
           .getOrElse(i)
 

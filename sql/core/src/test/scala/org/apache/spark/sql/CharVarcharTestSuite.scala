@@ -642,7 +642,16 @@ trait CharVarcharTestSuite extends QueryTest {
         "c = (SELECT 'US' FROM (SELECT 1) s)" -> "c = 'US'",
         "c = (SELECT v FROM (SELECT 'US' AS v, 1 AS x) s)" -> "c = 'US'",
         "c IN ('DE', (SELECT 'US' FROM (SELECT 1) s))" -> "c IN ('DE', 'US')",
-        "c IN (SELECT 'US' AS v FROM (SELECT 1) s)" -> "c IN ('US')"
+        "c IN (SELECT 'US' AS v FROM (SELECT 1) s)" -> "c IN ('US')",
+        "c = (SELECT 'US' LIMIT 1)" -> "c = 'US'",
+        "c = (SELECT 'US' AS v ORDER BY v)" -> "c = 'US'",
+        "c = (SELECT DISTINCT 'US')" -> "c = 'US'",
+        "c = (SELECT 'US' WHERE true)" -> "c = 'US'",
+        "c IN ('DE', (SELECT 'US' LIMIT 1))" -> "c IN ('DE', 'US')",
+        "c IN (SELECT 'US' AS v LIMIT 1)" -> "c IN ('US')",
+        "c = (SELECT regexp_replace('UXS', 'X', ''))" -> "c = 'US'",
+        "c IN ('US', (SELECT CAST(NULL AS STRING)))" -> "c IN ('US', CAST(NULL AS STRING))",
+        "c IN (SELECT CAST(NULL AS STRING))" -> "c IN (CAST(NULL AS STRING))"
       ).foreach { case (cond, literalCond) =>
         withClue(cond) {
           checkAnswer(
@@ -676,6 +685,41 @@ trait CharVarcharTestSuite extends QueryTest {
         sql("WITH k AS (SELECT 'US' AS v) SELECT id FROM t WHERE c NOT IN (SELECT v FROM k)"),
         Row(2))
 
+      // A constant read through a view.
+      Seq("spark_catalog.default.v_us", "tv_us").foreach { view =>
+        Seq(
+          s"c = (SELECT v FROM $view)",
+          s"c IN ('XX', (SELECT v FROM $view))",
+          s"c IN (SELECT v FROM $view)").foreach { cond =>
+          withClue(cond) {
+            checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), Seq(Row(1), Row(3)))
+          }
+        }
+      }
+
+      // The subquery is padded when it runs if the optimizer keeps it.
+      Seq(
+        "c = (SELECT v FROM k)",
+        "c IN ('XX', (SELECT v FROM k))",
+        "c IN (SELECT v FROM k)").foreach { cond =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"WITH k AS MATERIALIZED (SELECT 'US' AS v) SELECT id FROM t WHERE $cond"),
+            Seq(Row(1), Row(3)))
+        }
+      }
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+          "org.apache.spark.sql.catalyst.optimizer.OptimizeOneRowRelationSubquery") {
+        Seq(
+          "c = (SELECT 'US')",
+          "c IN ('XX', (SELECT 'US'))",
+          "c IN (SELECT 'US' AS v)").foreach { cond =>
+          withClue(cond) {
+            checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), Seq(Row(1), Row(3)))
+          }
+        }
+      }
+
       // A subquery that returns a STRING column is compared without padding, like the column.
       Seq(
         "c = (SELECT s FROM t WHERE id = 1)",
@@ -688,12 +732,16 @@ trait CharVarcharTestSuite extends QueryTest {
     }
 
     withTable("t") {
-      sql(s"CREATE TABLE t(id INT, c CHAR(5), s STRING) USING $format")
-      sql("INSERT INTO t VALUES (1, 'US', 'US'), (2, 'DE', 'DE'), (3, 'US', 'US')")
-      checkTable()
-      // Without read-side padding the column is padded in the predicate instead of at scan.
-      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+      withView("spark_catalog.default.v_us", "tv_us") {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5), s STRING) USING $format")
+        sql("INSERT INTO t VALUES (1, 'US', 'US'), (2, 'DE', 'DE'), (3, 'US', 'US')")
+        sql("CREATE VIEW spark_catalog.default.v_us AS SELECT 'US' AS v")
+        sql("CREATE TEMPORARY VIEW tv_us AS SELECT 'US' AS v")
         checkTable()
+        // Without read-side padding the column is padded in the predicate instead of at scan.
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          checkTable()
+        }
       }
     }
   }
@@ -4206,6 +4254,30 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
   override def format: String = "parquet"
   override protected def sparkConf: SparkConf = {
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, "parquet")
+  }
+
+  test("SPARK-62675: char type comparison with a constant subquery over unpadded values") {
+    withTempPath { dir =>
+      withTable("t") {
+        sql("SELECT * FROM VALUES (1, 'US'), (2, 'DE'), (3, 'US') AS v(id, c)")
+          .write.format(format).save(dir.toString)
+        sql(s"CREATE TABLE t (id INT, c CHAR(5)) USING $format LOCATION '$dir'")
+        withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          Seq(
+            "c = (SELECT 'US')" -> "c = 'US'",
+            "c IN ('XX', (SELECT 'US'))" -> "c IN ('XX', 'US')",
+            "c IN (SELECT 'US' AS v)" -> "c IN ('US')",
+            "c NOT IN (SELECT 'US' AS v)" -> "c NOT IN ('US')"
+          ).foreach { case (cond, literalCond) =>
+            withClue(cond) {
+              val expected = sql(s"SELECT id FROM t WHERE $literalCond")
+              checkAnswer(sql(s"SELECT id FROM t WHERE $cond"), expected)
+              assert(expected.count() == (if (cond.contains("NOT IN")) 1 else 2))
+            }
+          }
+        }
+      }
+    }
   }
 
   test("create table w/ location and fit length values") {
