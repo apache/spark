@@ -1,5 +1,3 @@
-#!/usr/bin/env bash
-
 #
 # Licensed to the Apache Software Foundation (ASF) under one or more
 # contributor license agreements.  See the NOTICE file distributed with
@@ -16,20 +14,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import unittest
 
-SPARK_PROFILES=${1:-"-Pkinesis-asl -Pcredential-aws -Pspark-ganglia-lgpl -Pkubernetes -Pyarn -Phive -Phive-thriftserver -Pjvm-profiler"}
-
-# NOTE: echo "q" is needed because SBT prompts the user for input on encountering a build file
-# with failure (either resolution or compilation); the "q" makes SBT quit.
-ERRORS=$(echo -e "q\n" \
-    | build/sbt ${SPARK_PROFILES} checkstyle test:checkstyle \
-    | awk '{if($1~/error/)print}' \
+from pyspark.sql.tests.test_python_datasource_lookup import (
+    BasePythonDataSourceLookupTestsMixin,
 )
+from pyspark.testing.connectutils import ReusedConnectTestCase
+from pyspark.testing.utils import have_pyarrow, pyarrow_requirement_message
 
-if test ! -z "$ERRORS"; then
-    echo -e "Checkstyle failed at following occurrences:\n$ERRORS"
-    exit 1
-else
-    echo -e "Checkstyle checks passed."
-fi
 
+@unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+class PythonDataSourceLookupParityTests(
+    BasePythonDataSourceLookupTestsMixin, ReusedConnectTestCase
+):
+    pass
+
+
+if __name__ == "__main__":
+    from pyspark.testing import main
+
+    main()

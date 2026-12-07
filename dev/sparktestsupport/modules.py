@@ -97,16 +97,11 @@ ignored_file_patterns = (
     "/dev/check_pyspark_custom_errors.py",
     "/dev/check-license",
     "/dev/check-protos.py",
-    "/dev/checkstyle-suppressions.xml",
-    "/dev/checkstyle.xml",
     "/dev/connect-jvm-client-mima-check",
-    "/dev/java-file-header",
-    "/dev/lint-java",
     "/dev/lint-python",
     "/dev/lint-scala",
     "/dev/mima",
     "/dev/reformat-python",
-    "/dev/sbt-checkstyle",
     "/dev/scalafmt",
     "/dev/scalastyle",
     "/dev/structured_logging_style.py",
@@ -122,6 +117,7 @@ ignored_file_patterns = (
     "/dev/merge_spark_pr.py",
     "/dev/next_version_candidates.py",
     "/dev/pr_merge_status.py",
+    "/dev/prmerge/",
     "/dev/protobuf-breaking-changes-check.sh",
     "/dev/py-cleanup",
     "/dev/requirements.txt",  # legacy, replaced in CI by pyproject.toml
@@ -717,7 +713,7 @@ connect = Module(
 
 examples = Module(
     name="examples",
-    dependencies=[graphx, mllib, streaming, hive],
+    dependencies=[graph, graphx, mllib, streaming, hive],
     source_file_regexes=[
         # The Rust examples are tested by the rust-sdk module instead.
         "examples/(?!src/main/rust/)",
@@ -752,6 +748,7 @@ pyspark_core = Module(
         "pyspark.serializers",
         "pyspark.profiler",
         "pyspark.shuffle",
+        "pyspark.storagelevel",
         "pyspark.taskcontext",
         "pyspark.util",
         # unittests
@@ -772,6 +769,7 @@ pyspark_core = Module(
         "pyspark.tests.test_shuffle",
         "pyspark.tests.test_spark_message_receiver",
         "pyspark.tests.test_statcounter",
+        "pyspark.tests.test_storagelevel",
         "pyspark.tests.test_taskcontext",
         "pyspark.tests.test_util",
         "pyspark.tests.test_worker",
@@ -879,6 +877,7 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_zip",
         "pyspark.sql.tests.test_subquery",
         "pyspark.sql.tests.test_types",
+        "pyspark.sql.tests.test_geo_utils",
         "pyspark.sql.tests.test_geographytype",
         "pyspark.sql.tests.test_geometrytype",
         "pyspark.sql.tests.test_python_worker_env",
@@ -963,6 +962,8 @@ pyspark_structured_streaming = Module(
         "python/pyspark/sql/streaming",
         "python/pyspark/sql/pandas",
         "python/pyspark/sql/worker",
+        # Tested by pyspark.sql.tests.test_python_datasource_lookup.
+        "examples/src/main/python/sql/streaming/structured_python_lookup_join.py",
     ],
     python_test_goals=[
         # doctests
@@ -971,6 +972,7 @@ pyspark_structured_streaming = Module(
         "pyspark.sql.streaming.listener",
         # unittests
         "pyspark.sql.tests.test_python_streaming_datasource",
+        "pyspark.sql.tests.test_python_datasource_lookup",
         "pyspark.sql.tests.streaming.test_streaming",
         "pyspark.sql.tests.streaming.test_streaming_foreach",
         "pyspark.sql.tests.streaming.test_streaming_foreach_batch",
@@ -1540,6 +1542,7 @@ pyspark_structured_streaming_connect = Module(
     python_test_goals=[
         # unittests
         "pyspark.sql.tests.connect.test_parity_python_streaming_datasource",
+        "pyspark.sql.tests.connect.test_parity_python_datasource_lookup",
         "pyspark.sql.tests.connect.streaming.test_listener",
         "pyspark.sql.tests.connect.streaming.test_parity_streaming",
         "pyspark.sql.tests.connect.streaming.test_parity_listener",
@@ -1928,15 +1931,22 @@ rust_sdk = Module(
         "sql/native/rust/",
         "examples/src/main/rust/",
         r"sql/core/src/main/resources/org/apache/spark/sql/datasource/spark_datasource\.h",
+        r"dev/test-rust-sdk$",
     ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/test-rust-sdk")],
 )
 
 build = Module(
     name="build",
     dependencies=[],
     source_file_regexes=[
-        ".*pom.xml",
-        "dev/test-dependencies.sh",
+        "build/",
+        "dev/deps/",
+        "project/",
+        r".*pom\.xml$",
+        r"\.mvn/",
+        r"\.sbtopts$",
+        r"dev/test-dependencies\.sh$",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )
@@ -1960,6 +1970,29 @@ lint_js = Module(
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-js")],
+)
+
+lint_java = Module(
+    name="lint-java",
+    dependencies=[],
+    source_file_regexes=[
+        # This rule is broader than what the linter checks so that a `.java` path in any other
+        # directory still selects a module instead of being unclaimed.
+        r".*\.java$",
+        # `dev/lint-java` runs Maven `checkstyle:check`, whose default resource includes also feed
+        # each module's resource `.properties` files to `dev/checkstyle.xml`. This rule is broader
+        # than that, so that we don't have to track which directories checkstyle reads.
+        r".*\.properties$",
+        r"dev/checkstyle\.xml$",
+        r"dev/checkstyle-suppressions\.xml$",
+        r"dev/java-file-header$",
+        r"dev/lint-java$",
+        # Only the root pom.xml drives this linter's behavior.
+        r"pom\.xml$",
+        # The image `dev/lint-java` runs in, which `build/mvn` needs `curl` or `wget` in.
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-java")],
 )
 
 yarn = Module(

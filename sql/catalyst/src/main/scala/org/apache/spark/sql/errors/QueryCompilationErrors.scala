@@ -487,6 +487,55 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "columnType" -> toSQLType(columnType)))
   }
 
+  def interpolateFunctionNotSupportedError(funcName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
+      messageParameters = Map("funcName" -> toSQLId(funcName)))
+  }
+
+  def windowFunctionRequiresSingleOrderByError(
+      funcName: String,
+      count: Int,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY",
+      messageParameters = Map("funcName" -> toSQLId(funcName), "count" -> count.toString),
+      origin = origin)
+  }
+
+  def interpolateOrderByTypeMismatchError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_ORDER_BY_TYPE_MISMATCH",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateTimestampNanosNotSupportedError(
+      funcName: String,
+      orderBy: Expression,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_TIMESTAMP_NANOS",
+      messageParameters = Map(
+        "funcName" -> toSQLId(funcName),
+        "orderBy" -> toSQLExpr(orderBy),
+        "orderByType" -> toSQLType(orderBy.dataType)),
+      origin = origin)
+  }
+
+  def interpolateStreamingNotSupportedError(funcName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INTERPOLATE_STREAMING_NOT_SUPPORTED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
+  }
+
   def restrictedModeFeatureError(feature: String): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.SQL_RESTRICTED_MODE",
@@ -1164,10 +1213,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = aggregateExpr.origin)
   }
 
-  def cannotSpecifyWindowFrameError(prettyName: String): Throwable = {
+  def cannotSpecifyWindowFrameError(funcName: String, origin: Origin): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1035",
-      messageParameters = Map("prettyName" -> prettyName))
+      errorClass = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      origin = origin)
   }
 
   def windowFrameNotMatchRequiredFrameError(
@@ -1289,6 +1339,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("functionName" -> toSQLId(functionName)))
   }
 
+  /**
+   * The documentation root used by the `WRONG_NUM_ARGS.WITHOUT_SUGGESTION` error to point users
+   * at the SQL built-in functions reference (`<docroot>/sql-ref-functions.html`).
+   */
+  def sqlFunctionsDocumentationRoot: String = "https://spark.apache.org/docs/latest"
+
   def wrongNumArgsError(
       name: String,
       validParametersCount: Seq[Any],
@@ -1310,7 +1366,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
           "functionName" -> toSQLId(name),
           "expectedNum" -> expectedNumberOfParameters,
           "actualNum" -> actualNumber.toString,
-          "docroot" -> SPARK_DOC_ROOT))
+          "docroot" -> sqlFunctionsDocumentationRoot))
     } else {
       new AnalysisException(
         errorClass = "WRONG_NUM_ARGS.WITH_SUGGESTION",
@@ -1642,7 +1698,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def tableNotSpecifyDatabaseError(identifier: TableIdentifier): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1080",
+      errorClass = "TABLE_DATABASE_NOT_SPECIFIED",
       messageParameters = Map("identifier" -> identifier.toString))
   }
 
