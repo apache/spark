@@ -206,7 +206,7 @@ section {
 }
 
 .spark-run-now .nav-link:focus,
-.nav-link:hover {
+.spark-run-now .nav-link:hover {
   color: #ffffff;
   border: 1px solid transparent;
 }
@@ -488,6 +488,10 @@ a:hover {
     orphans: 3;
     widows: 3;
     page-break-after: avoid;
+  }
+
+  .navbar {
+    display: none;
   }
 }
 

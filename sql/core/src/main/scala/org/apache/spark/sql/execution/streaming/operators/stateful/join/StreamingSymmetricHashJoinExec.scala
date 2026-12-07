@@ -239,6 +239,8 @@ case class StreamingSymmetricHashJoinExec(
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
   private val inexactCutoffTermsAsExact =
     conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT)
+  private val seesThroughUnixTimeFunctions =
+    !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
 
   private val useVirtualColumnFamilies = stateFormatVersion >= 3
 
@@ -1209,7 +1211,7 @@ case class StreamingSymmetricHashJoinExec(
     val (leftStateWatermark, rightStateWatermark) =
       StreamingSymmetricHashJoinHelper.getStateWatermark(
         left.output, right.output, leftKeys, rightKeys, condition.full, Some(inputWatermarkMs),
-        !allowMultipleStatefulOperators, inexactCutoffTermsAsExact)
+        !allowMultipleStatefulOperators, inexactCutoffTermsAsExact, seesThroughUnixTimeFunctions)
 
     if (joinType == LeftSemi) {
       // Only left columns are output. Without a watermarked left column, the watermark is lost;
