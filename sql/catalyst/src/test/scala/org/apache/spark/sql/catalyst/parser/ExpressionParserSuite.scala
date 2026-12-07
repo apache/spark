@@ -626,8 +626,16 @@ class ExpressionParserSuite extends AnalysisTest {
       CreateStruct(Seq($"a", $"b")) <=> CreateStruct(Seq($"x", $"y")))
     assertEqual("(a, b) = (x, y, z)",
       CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y", $"z")))
-    assertEqual("(t.*, c) = (x, y)",
-      CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c")) === CreateStruct(Seq($"x", $"y")))
+    // A star field is expanded before the degrees are compared.
+    val starRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c"))
+    def compareRows(symbol: String, left: Expression, right: Expression): Expression =
+      UnresolvedFunction(Seq("row_values_compare"), Seq(Literal(symbol), left, right),
+        isDistinct = false, isInternal = true)
+    assertEqual("(t.*, c) = (x, y)", compareRows("=", starRow, CreateStruct(Seq($"x", $"y"))))
+    assertEqual("(x, y) <> (t.*, c)", compareRows("<>", CreateStruct(Seq($"x", $"y")), starRow))
+    assertEqual("(t.*, c) < (x, y, z)",
+      compareRows("<", starRow, CreateStruct(Seq($"x", $"y", $"z"))))
+    assertEqual("(t.*, c) <=> (x, y)", starRow <=> CreateStruct(Seq($"x", $"y")))
     assertEqual("s = (x, y)", $"s" === CreateStruct(Seq($"x", $"y")))
     assertEqual("struct(a, b) < struct(x, y)",
       CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
@@ -642,6 +650,7 @@ class ExpressionParserSuite extends AnalysisTest {
         CreateStruct(Seq($"a", $"b")) === CreateStruct(Seq($"x", $"y")))
       assertEqual("(a, b) < (x, y)",
         CreateStruct(Seq($"a", $"b")) < CreateStruct(Seq($"x", $"y")))
+      assertEqual("(t.*, c) = (x, y)", starRow === CreateStruct(Seq($"x", $"y")))
     }
   }
 
@@ -653,11 +662,15 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("not ((a, b) is null)", !($"a".isNull && $"b".isNull))
     assertEqual("((a, b), c) is null", CreateStruct(Seq($"a", $"b")).isNull && $"c".isNull)
     assertEqual("s is null", $"s".isNull)
-    assertEqual("(t.*, c) is not null",
-      CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c")).isNotNull)
+    val starRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c"))
+    assertEqual("(t.*, c) is not null", UnresolvedFunction(Seq("row_value_is_not_null"),
+      Seq(starRow), isDistinct = false, isInternal = true))
+    assertEqual("(t.*, c) is null", UnresolvedFunction(Seq("row_value_is_null"),
+      Seq(starRow), isDistinct = false, isInternal = true))
     assertEqual("struct(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
 
     withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+      assertEqual("(t.*, c) is null", starRow.isNull)
       assertEqual("(a, b) is null", CreateStruct(Seq($"a", $"b")).isNull)
       assertEqual("(a, b) is not null", CreateStruct(Seq($"a", $"b")).isNotNull)
     }

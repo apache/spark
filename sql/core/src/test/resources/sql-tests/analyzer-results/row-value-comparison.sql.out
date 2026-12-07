@@ -312,13 +312,25 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
+SELECT id, (r.*, 0) IS NOT NULL, (r.*, 0) IS NULL, NOT ((r.*, 0) IS NULL) FROM row_values r
+ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, isnotnull(named_struct(id, id#x, w, w#x, b, b#x, col2, 0)) AS (named_struct(id, id, w, w, b, b, col2, 0) IS NOT NULL)#x]
++- Project [id#x, (((isnotnull(id#x) AND isnotnull(w#x)) AND isnotnull(b#x)) AND isnotnull(0)) AS ((((id IS NOT NULL) AND (w IS NOT NULL)) AND (b IS NOT NULL)) AND (0 IS NOT NULL))#x, (((isnull(id#x) AND isnull(w#x)) AND isnull(b#x)) AND isnull(0)) AS ((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL))#x, NOT (((isnull(id#x) AND isnull(w#x)) AND isnull(b#x)) AND isnull(0)) AS (NOT ((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL)))#x]
    +- SubqueryAlias r
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) IS NOT NULL ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x]
+   +- Filter (((isnotnull(id#x) AND isnotnull(w#x)) AND isnotnull(b#x)) AND isnotnull(0))
+      +- SubqueryAlias r
+         +- SubqueryAlias spark_catalog.default.row_values
+            +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
 
 -- !query
@@ -326,10 +338,99 @@ SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER 
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter (named_struct(id, id#x, w, w#x, b, b#x, col2, 0) = named_struct(col1, 1, col2, 1, col3, cast(null as int), col4, 0))
+   +- Filter ((id#x, w#x, b#x, 0) = (1, 1, cast(null as int), 0))
       +- SubqueryAlias r
          +- SubqueryAlias spark_catalog.default.row_values
             +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
+
+
+-- !query
+SELECT id, (r.*, 0) = (2, 1, 2, 0), (r.*, 0) <> (2, 1, 2, 0), (r.*, 0) < (2, 1, 3, 0),
+  (r.*, 0) >= (1, 1, 5, 0)
+FROM row_values r ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, ((id#x, w#x, b#x, 0) = (2, 1, 2, 0)) AS ((id, w, b, 0) = (2, 1, 2, 0))#x, ((id#x, w#x, b#x, 0) <> (2, 1, 2, 0)) AS ((id, w, b, 0) <> (2, 1, 2, 0))#x, ((id#x, w#x, b#x, 0) < (2, 1, 3, 0)) AS ((id, w, b, 0) < (2, 1, 3, 0))#x, ((id#x, w#x, b#x, 0) >= (1, 1, 5, 0)) AS ((id, w, b, 0) >= (1, 1, 5, 0))#x]
+   +- SubqueryAlias r
+      +- SubqueryAlias spark_catalog.default.row_values
+         +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"STRUCT<id: INT, w: INT, b: INT, col2: INT NOT NULL>\"",
+    "right" : "\"STRUCT<col1: INT NOT NULL, col2: INT NOT NULL>\"",
+    "sqlExpr" : "\"(named_struct(id, id, w, w, b, b, col2, 0) = named_struct(col1, 1, col2, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 35,
+    "stopIndex" : 51,
+    "fragment" : "(r.*, 0) = (1, 2)"
+  } ]
+}
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) < (1, 2)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"STRUCT<id: INT, w: INT, b: INT, col2: INT NOT NULL>\"",
+    "right" : "\"STRUCT<col1: INT NOT NULL, col2: INT NOT NULL>\"",
+    "sqlExpr" : "\"(named_struct(id, id, w, w, b, b, col2, 0) < named_struct(col1, 1, col2, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 35,
+    "stopIndex" : 51,
+    "fragment" : "(r.*, 0) < (1, 2)"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.ansi.enabled=false
+-- !query analysis
+SetCommand (spark.sql.ansi.enabled,Some(false))
+
+
+-- !query
+SET spark.sql.legacy.typeCoercion.datetimeToString.enabled=true
+-- !query analysis
+SetCommand (spark.sql.legacy.typeCoercion.datetimeToString.enabled,Some(true))
+
+
+-- !query
+SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 1) > (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  '2024-01-02' < CAST('2024-01-02' AS TIMESTAMP_LTZ)
+-- !query analysis
+Project [((2024-01-02, 1) < (cast(2024-01-02 as timestamp), 0)) AS ((2024-01-02, 1) < (CAST(2024-01-02 AS TIMESTAMP), 0))#x, ((2024-01-02, 1) > (cast(2024-01-02 as timestamp), 0)) AS ((2024-01-02, 1) > (CAST(2024-01-02 AS TIMESTAMP), 0))#x, (2024-01-02 < cast(cast(2024-01-02 as timestamp) as string)) AS (2024-01-02 < CAST(2024-01-02 AS TIMESTAMP))#x]
++- OneRowRelation
+
+
+-- !query
+RESET spark.sql.legacy.typeCoercion.datetimeToString.enabled
+-- !query analysis
+ResetCommand spark.sql.legacy.typeCoercion.datetimeToString.enabled
+
+
+-- !query
+RESET spark.sql.ansi.enabled
+-- !query analysis
+ResetCommand spark.sql.ansi.enabled
 
 
 -- !query
@@ -392,6 +493,27 @@ Project [isnull(named_struct(col1, null, col2, null)) AS (named_struct(col1, NUL
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT))
 -- !query analysis
 [Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, isnotnull(named_struct(id, id#x, w, w#x, b, b#x, col2, 0)) AS (named_struct(id, id, w, w, b, b, col2, 0) IS NOT NULL)#x]
+   +- SubqueryAlias r
+      +- SubqueryAlias spark_catalog.default.row_values
+         +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x]
+   +- Filter (named_struct(id, id#x, w, w#x, b, b#x, col2, 0) = named_struct(col1, 1, col2, 1, col3, cast(null as int), col4, 0))
+      +- SubqueryAlias r
+         +- SubqueryAlias spark_catalog.default.row_values
+            +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
 
 
 -- !query

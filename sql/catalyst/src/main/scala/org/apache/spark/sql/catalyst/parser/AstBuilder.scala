@@ -3840,14 +3840,24 @@ class AstBuilder extends DataTypeAstBuilder
     val right = expression(ctx.right)
     val operator = ctx.comparisonOperator().getChild(0).asInstanceOf[TerminalNode]
     val rowValues = for {
-      leftFields <- rowValueFields(ctx.left, left)
-      rightFields <- rowValueFields(ctx.right, right)
-      if leftFields.length == rightFields.length &&
-        operator.getSymbol.getType != SqlBaseParser.NSEQ && !isAsOfMatchCondition(ctx)
-    } yield (leftFields, rightFields)
+      leftRow <- rowValue(ctx.left, left)
+      rightRow <- rowValue(ctx.right, right)
+      if operator.getSymbol.getType != SqlBaseParser.NSEQ && !isAsOfMatchCondition(ctx) &&
+        !conf.legacyRowValueComparisonAsStruct
+    } yield (leftRow, rightRow)
     operator.getSymbol.getType match {
-      case op if rowValues.isDefined && !conf.legacyRowValueComparisonAsStruct =>
-        compareRowValues(rowValues.get._1, op, rowValues.get._2)
+      // A star field such as `(t.*, c)` stands for fields that are known only once the analyzer
+      // expands it, so the degrees are compared then.
+      case op if rowValues.exists { case (l, r) => hasStar(l) || hasStar(r) } =>
+        UnresolvedFunction(
+          Seq(RowValueComparison.compareRowsFunctionName),
+          Seq(Literal(comparisonSymbol(op)), rowValues.get._1, rowValues.get._2),
+          isDistinct = false,
+          isInternal = true)
+      case op if rowValues.exists { case (l, r) => l.valExprs.length == r.valExprs.length } =>
+        compareRowValues(
+          RowValueComparison.fields(rowValues.get._1), op,
+          RowValueComparison.fields(rowValues.get._2))
       case SqlBaseParser.EQ =>
         EqualTo(left, right)
       case SqlBaseParser.NSEQ =>
@@ -3866,28 +3876,33 @@ class AstBuilder extends DataTypeAstBuilder
   }
 
   /**
-   * Returns the fields of `e` if `ctx` is a row value constructor such as `(a, b)`, possibly
-   * in redundant parentheses.
+   * Returns `e` if `ctx` is a row value constructor such as `(a, b)`, possibly in redundant
+   * parentheses.
    */
-  private def rowValueFields(ctx: ParserRuleContext, e: Expression): Option[Seq[Expression]] = {
+  private def rowValue(ctx: ParserRuleContext, e: Expression): Option[CreateNamedStruct] = {
     (ctx, e) match {
-      // TODO: a star such as `(t.*, c)` stands for an unknown number of fields until
-      // the analyzer expands it, so such a row value is still compared as a struct.
       case (v: ValueExpressionDefaultContext, struct: CreateNamedStruct)
-          if v.primaryExpression.isInstanceOf[RowConstructorContext] &&
-            !struct.valExprs.exists(_.isInstanceOf[Star]) =>
-        Some(struct.valExprs.map {
-          case a: Alias => a.child
-          case other => other
-        })
+          if v.primaryExpression.isInstanceOf[RowConstructorContext] =>
+        Some(struct)
       case (v: ValueExpressionDefaultContext, _) => v.primaryExpression match {
-        case p: ParenthesizedExpressionContext => rowValueFields(p.expression, e)
+        case p: ParenthesizedExpressionContext => rowValue(p.expression, e)
         case _ => None
       }
-      case (p: PredicatedContext, _) if p.predicate == null => rowValueFields(p.valueExpression, e)
-      case (x: ExpressionContext, _) => rowValueFields(x.booleanExpression, e)
+      case (p: PredicatedContext, _) if p.predicate == null => rowValue(p.valueExpression, e)
+      case (x: ExpressionContext, _) => rowValue(x.booleanExpression, e)
       case _ => None
     }
+  }
+
+  private def hasStar(row: CreateNamedStruct): Boolean = row.valExprs.exists(_.isInstanceOf[Star])
+
+  private def comparisonSymbol(operator: Int): String = operator match {
+    case SqlBaseParser.EQ => "="
+    case SqlBaseParser.NEQ | SqlBaseParser.NEQJ => "<>"
+    case SqlBaseParser.LT => "<"
+    case SqlBaseParser.LTE => "<="
+    case SqlBaseParser.GT => ">"
+    case SqlBaseParser.GTE => ">="
   }
 
   // An ASOF JOIN MATCH_CONDITION orders row values as structs; it is not a row comparison.
@@ -3902,7 +3917,7 @@ class AstBuilder extends DataTypeAstBuilder
   /**
    * Compares row values field by field (ISO/IEC 9075-2 8.2), so that a NULL field makes the
    * result unknown unless another field decides it: `(a, b) = (x, y)` is `a = x AND b = y`, and
-   * `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueOrdering]]).
+   * `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueComparison]]).
    *
    * TODO: the inner fields of nested row values, row value IN lists (SPARK-24395),
    * BETWEEN and `CASE (a, b) WHEN` still compare row values as structs.
@@ -3912,7 +3927,7 @@ class AstBuilder extends DataTypeAstBuilder
       operator: Int,
       right: Seq[Expression]): Expression = {
     def ordering(symbol: String): Expression = UnresolvedFunction(
-      Seq(RowValueOrdering.functionNames(symbol)), left ++ right, isDistinct = false,
+      Seq(RowValueComparison.orderingFunctionNames(symbol)), left ++ right, isDistinct = false,
       isInternal = true)
     operator match {
       case SqlBaseParser.EQ =>
@@ -4080,14 +4095,24 @@ class AstBuilder extends DataTypeAstBuilder
       case SqlBaseParser.NULL =>
         // A row value is NULL if every field is NULL and NOT NULL if no field is NULL
         // (ISO/IEC 9075-2 8.8), so `(1, NULL)` is neither.
-        val isNullOrNot = (f: Expression) => if (withNot != null) IsNotNull(f) else IsNull(f)
-        val rowValue = ctx.getParent match {
+        val isNull = withNot == null
+        val row = ctx.getParent match {
           case p: PredicatedContext if !conf.legacyRowValueComparisonAsStruct =>
-            rowValueFields(p.valueExpression, e)
+            rowValue(p.valueExpression, e)
           case _ => None
         }
-        rowValue.map(_.map(isNullOrNot).reduce[Expression](And(_, _)))
-          .getOrElse(isNullOrNot(e))
+        row match {
+          // The fields of a star are known only once the analyzer expands it.
+          case Some(r) if hasStar(r) =>
+            val name = if (isNull) {
+              RowValueComparison.isNullFunctionName
+            } else {
+              RowValueComparison.isNotNullFunctionName
+            }
+            UnresolvedFunction(Seq(name), Seq(r), isDistinct = false, isInternal = true)
+          case Some(r) => RowValueComparison.nullTest(isNull, r)
+          case None => if (isNull) IsNull(e) else IsNotNull(e)
+        }
       case SqlBaseParser.TRUE => withNot match {
         case null => EqualNullSafe(e, Literal(true))
         case _ => Not(EqualNullSafe(e, Literal(true)))

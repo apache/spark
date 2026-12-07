@@ -44,9 +44,8 @@ SELECT id FROM row_values WHERE (w, b) IS NOT NULL ORDER BY id;
 SELECT id FROM VALUES (1, NULL, NULL), (2, 1, NULL), (3, 1, 2) AS v(id, w, b)
 WHERE (w, b) IS NULL;
 
--- Unchanged: null-safe equality, STRUCT values, IN lists, different degrees, row values with a
--- star field, and the inner fields of nested rows, which compare as structs while the outer row
--- compares field by field.
+-- Unchanged: null-safe equality, STRUCT values, IN lists, different degrees, and the inner fields
+-- of nested rows, which compare as structs while the outer row compares field by field.
 SELECT id, (w, b) <=> (1, CAST(NULL AS INT)) FROM row_values ORDER BY id;
 SELECT id FROM row_values WHERE named_struct('w', w, 'b', b) < named_struct('w', 1, 'b', 3)
 ORDER BY id;
@@ -61,8 +60,26 @@ FROM row_structs ORDER BY id;
 SELECT id FROM row_values WHERE (w, b) IN ((1, 2), (1, CAST(NULL AS INT))) ORDER BY id;
 SELECT id FROM row_values WHERE (w, b) NOT IN ((1, 2)) ORDER BY id;
 SELECT (1, 2) = (1, 2, 3);
-SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id;
+
+-- A star field counts as the fields it expands to; the degrees are compared after the expansion.
+SELECT id, (r.*, 0) IS NOT NULL, (r.*, 0) IS NULL, NOT ((r.*, 0) IS NULL) FROM row_values r
+ORDER BY id;
+SELECT id FROM row_values r WHERE (r.*, 0) IS NOT NULL ORDER BY id;
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id;
+SELECT id, (r.*, 0) = (2, 1, 2, 0), (r.*, 0) <> (2, 1, 2, 0), (r.*, 0) < (2, 1, 3, 0),
+  (r.*, 0) >= (1, 1, 5, 0)
+FROM row_values r ORDER BY id;
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2);
+SELECT id FROM row_values r WHERE (r.*, 0) < (1, 2);
+
+-- The equality of a leading pair is coerced like the ordering, here comparing strings.
+SET spark.sql.ansi.enabled=false;
+SET spark.sql.legacy.typeCoercion.datetimeToString.enabled=true;
+SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 1) > (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  '2024-01-02' < CAST('2024-01-02' AS TIMESTAMP_LTZ);
+RESET spark.sql.legacy.typeCoercion.datetimeToString.enabled;
+RESET spark.sql.ansi.enabled;
 
 -- The legacy configuration compares row values as structs.
 SET spark.sql.legacy.rowValueComparison.asStruct=true;
@@ -72,6 +89,8 @@ SELECT id, (w, b) = (1, 2) FROM row_values ORDER BY id;
 SELECT l.id, r.id FROM row_values l JOIN row_values r ON (l.w, l.b) = (r.w, r.b) ORDER BY l.id;
 SELECT (NULL, NULL) IS NULL, (1, NULL) IS NOT NULL;
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT));
+SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id;
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id;
 SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
   s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
   s = named_struct('w', 1, 'b', CAST(NULL AS INT)), s IS NULL, s IS NOT NULL

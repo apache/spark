@@ -304,14 +304,24 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
+SELECT id, (r.*, 0) IS NOT NULL, (r.*, 0) IS NULL, NOT ((r.*, 0) IS NULL) FROM row_values r
+ORDER BY id
 -- !query schema
-struct<id:int,(named_struct(id, id, w, w, b, b, col2, 0) IS NOT NULL):boolean>
+struct<id:int,((((id IS NOT NULL) AND (w IS NOT NULL)) AND (b IS NOT NULL)) AND (0 IS NOT NULL)):boolean,((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL)):boolean,(NOT ((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL))):boolean>
 -- !query output
-1	true
-2	true
-3	true
-4	true
+1	false	false	true
+2	true	false	true
+3	false	false	true
+4	true	false	true
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) IS NOT NULL ORDER BY id
+-- !query schema
+struct<id:int>
+-- !query output
+2
+4
 
 
 -- !query
@@ -319,7 +329,110 @@ SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER 
 -- !query schema
 struct<id:int>
 -- !query output
-1
+
+
+
+-- !query
+SELECT id, (r.*, 0) = (2, 1, 2, 0), (r.*, 0) <> (2, 1, 2, 0), (r.*, 0) < (2, 1, 3, 0),
+  (r.*, 0) >= (1, 1, 5, 0)
+FROM row_values r ORDER BY id
+-- !query schema
+struct<id:int,((id, w, b, 0) = (2, 1, 2, 0)):boolean,((id, w, b, 0) <> (2, 1, 2, 0)):boolean,((id, w, b, 0) < (2, 1, 3, 0)):boolean,((id, w, b, 0) >= (1, 1, 5, 0)):boolean>
+-- !query output
+1	false	true	true	NULL
+2	true	false	true	true
+3	false	true	false	true
+4	false	true	false	true
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"STRUCT<id: INT, w: INT, b: INT, col2: INT NOT NULL>\"",
+    "right" : "\"STRUCT<col1: INT NOT NULL, col2: INT NOT NULL>\"",
+    "sqlExpr" : "\"(named_struct(id, id, w, w, b, b, col2, 0) = named_struct(col1, 1, col2, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 35,
+    "stopIndex" : 51,
+    "fragment" : "(r.*, 0) = (1, 2)"
+  } ]
+}
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) < (1, 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"STRUCT<id: INT, w: INT, b: INT, col2: INT NOT NULL>\"",
+    "right" : "\"STRUCT<col1: INT NOT NULL, col2: INT NOT NULL>\"",
+    "sqlExpr" : "\"(named_struct(id, id, w, w, b, b, col2, 0) < named_struct(col1, 1, col2, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 35,
+    "stopIndex" : 51,
+    "fragment" : "(r.*, 0) < (1, 2)"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.ansi.enabled=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enabled	false
+
+
+-- !query
+SET spark.sql.legacy.typeCoercion.datetimeToString.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.typeCoercion.datetimeToString.enabled	true
+
+
+-- !query
+SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  ('2024-01-02', 1) > (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0),
+  '2024-01-02' < CAST('2024-01-02' AS TIMESTAMP_LTZ)
+-- !query schema
+struct<((2024-01-02, 1) < (CAST(2024-01-02 AS TIMESTAMP), 0)):boolean,((2024-01-02, 1) > (CAST(2024-01-02 AS TIMESTAMP), 0)):boolean,(2024-01-02 < CAST(2024-01-02 AS TIMESTAMP)):boolean>
+-- !query output
+true	false	true
+
+
+-- !query
+RESET spark.sql.legacy.typeCoercion.datetimeToString.enabled
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+RESET spark.sql.ansi.enabled
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query
@@ -386,6 +499,25 @@ SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT))
 struct<(named_struct(col1, (rand(0) * 0), col2, 1) < named_struct(col1, 0, col2, CAST(NULL AS INT))):boolean>
 -- !query output
 false
+
+
+-- !query
+SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id
+-- !query schema
+struct<id:int,(named_struct(id, id, w, w, b, b, col2, 0) IS NOT NULL):boolean>
+-- !query output
+1	true
+2	true
+3	true
+4	true
+
+
+-- !query
+SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id
+-- !query schema
+struct<id:int>
+-- !query output
+1
 
 
 -- !query

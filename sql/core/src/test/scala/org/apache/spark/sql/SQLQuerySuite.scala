@@ -5545,6 +5545,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           sql("SELECT (rand() * 0, 1) < (0L, 2L), (rand() * 0, 1) > (0L, CAST(NULL AS BIGINT))"),
           Row(true, null) :: Nil,
           checkToRDD = false)
+        // `=` would compare these as timestamps and `<` compares them as strings; a leading pair
+        // is equal only when it is under the ordering, so '2024-01-02' is less.
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "false",
+            SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 1) >= (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "(IF(rand() < 2, '2024-01-02', ''), 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(true, false, true) :: Nil,
+            checkToRDD = false)
+        }
       }
     }
   }
