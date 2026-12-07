@@ -1038,8 +1038,8 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Prefix to use in front of the executor pod names. It must conform the rules defined by the Kubernetes
     <a href="https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#dns-label-names">DNS Label Names</a>.
-    The prefix will be used to generate executor pod names in the form of <code>\$podNamePrefix-exec-\$id</code>, where the `id` is
-    a positive int value, so the length of the `podNamePrefix` needs to be less than or equal to 47(= 63 - 10 - 6).
+    The prefix will be used to generate executor pod names in the form of <code>\$podNamePrefix-exec-\$id</code>, where the <code>id</code> is
+    a positive int value, so the length of the <code>podNamePrefix</code> needs to be less than or equal to 47(= 63 - 10 - 6).
   </td>
   <td>2.3.0</td>
 </tr>
@@ -1530,8 +1530,8 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.scheduler.name</code></td>
   <td>(none)</td>
   <td>
-    Specify the scheduler name for driver and executor pods. If `spark.kubernetes.driver.scheduler.name` or
-    `spark.kubernetes.executor.scheduler.name` is set, will override this.
+    Specify the scheduler name for driver and executor pods. If <code>spark.kubernetes.driver.scheduler.name</code> or
+    <code>spark.kubernetes.executor.scheduler.name</code> is set, will override this.
   </td>
   <td>3.3.0</td>
 </tr>
@@ -1622,7 +1622,7 @@ See the [configuration page](configuration.html) for information on Spark config
     If true, driver pod tries to reuse driver-owned on-demand persistent volume claims
     of the deleted executor pods if exists. This can be useful to reduce executor pod
     creation delay by skipping persistent volume creations. Note that a pod in
-    `Terminating` pod status is not a deleted pod by definition and its resources
+    <code>Terminating</code> pod status is not a deleted pod by definition and its resources
     including persistent volume claims are not reusable yet. Spark will create new
     persistent volume claims when there exists no reusable one. In other words, the total
     number of persistent volume claims can be larger than the number of running executors
@@ -1655,9 +1655,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>(none)</td>
   <td>
     Class names of an extra driver pod feature step implementing
-    `KubernetesFeatureConfigStep`. This is a stable developer API. Comma separated.
+    <code>KubernetesFeatureConfigStep</code>. This is a stable developer API. Comma separated.
     Runs after all of Spark internal feature steps. Since 3.3.0, your driver feature step
-    can implement `KubernetesDriverCustomFeatureConfigStep` where the driver config
+    can implement <code>KubernetesDriverCustomFeatureConfigStep</code> where the driver config
     is also available.
   </td>
   <td>3.2.0</td>
@@ -1676,9 +1676,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>(none)</td>
   <td>
     Class names of an extra executor pod feature step implementing
-    `KubernetesFeatureConfigStep`. This is a stable developer API. Comma separated.
+    <code>KubernetesFeatureConfigStep</code>. This is a stable developer API. Comma separated.
     Runs after all of Spark internal feature steps. Since 3.3.0, your executor feature step
-    can implement `KubernetesExecutorCustomFeatureConfigStep` where the executor config
+    can implement <code>KubernetesExecutorCustomFeatureConfigStep</code> where the executor config
     is also available.
   </td>
   <td>3.2.0</td>
@@ -1721,7 +1721,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Allocator to use for pods. Possible values are <code>direct</code> (the default),
     <code>statefulset</code>, <code>deployment</code>, or a full class name of a class
-    implementing `AbstractPodsAllocator`. Future version may add Job or replicaset. 
+    implementing <code>AbstractPodsAllocator</code>. Future version may add Job or replicaset.
     This is a developer API and may change or be removed at anytime.  
   </td>
   <td>3.3.0</td>
@@ -1749,7 +1749,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.enablePollingWithResourceVersion</code></td>
   <td><code>false</code></td>
   <td>
-    If true, `resourceVersion` is set with `0` during invoking pod listing APIs
+    If true, <code>resourceVersion</code> is set with <code>0</code> during invoking pod listing APIs
     in order to allow API Server-side caching. This should be used carefully.
   </td>
   <td>3.3.0</td>
@@ -1766,7 +1766,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.rollInterval</code></td>
   <td><code>0s</code></td>
   <td>
-    Interval between executor roll operations. It's disabled by default with `0s`.
+    Interval between executor roll operations. It's disabled by default with <code>0s</code>.
   </td>
   <td>3.3.0</td>
 </tr>

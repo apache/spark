@@ -319,7 +319,7 @@ Security options for the Spark History Server are covered more detail in the
       When <code>spark.history.fs.cleaner.enabled=true</code>, specifies the maximum number of files in the event log directory.
       Spark tries to clean up the completed attempt logs to maintain the log directory under this limit.
       This should be smaller than the underlying file system limit like
-      `dfs.namenode.fs-limits.max-directory-items` in HDFS.
+      <code>dfs.namenode.fs-limits.max-directory-items</code> in HDFS.
       When multiple log directories are configured, this limit applies to the total number of
       files across all directories. The oldest completed attempts are deleted first regardless
       of which directory they belong to.
