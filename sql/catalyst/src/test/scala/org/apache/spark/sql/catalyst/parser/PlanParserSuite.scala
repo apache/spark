@@ -1252,6 +1252,23 @@ class PlanParserSuite extends AnalysisTest {
             Some($"t.c" === $"u.c" && $"t.d" === $"u.d"),
             Inner).select(star()))
       }
+      // Row values anywhere in the match condition's operands keep struct semantics too, and
+      // the ON clause still checks every field.
+      assertEqual(
+        "select * from t asof join u " +
+          "match_condition (if((t.a, t.b) is null and (t.c, t.d) < (1, 2), t.k + 2, t.k) >= u.k) " +
+          "on (t.c, t.d) is not null",
+        AsOfJoin.fromMatchCondition(
+          table("t"),
+          table("u"),
+          $"if".function(
+            CreateStruct(Seq($"t.a", $"t.b")).isNull &&
+              CreateStruct(Seq($"t.c", $"t.d")) < CreateStruct(Seq(Literal(1), Literal(2))),
+            $"t.k" + 2, $"t.k"),
+          GreaterThanOrEqualOp,
+          $"u.k",
+          Some($"t.c".isNotNull && $"t.d".isNotNull),
+          Inner).select(star()))
     }
   }
 

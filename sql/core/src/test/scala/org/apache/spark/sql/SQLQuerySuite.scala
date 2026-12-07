@@ -5561,6 +5561,25 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-62678: an ASOF JOIN match condition keeps struct semantics for row values") {
+    withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
+      // (NULL, NULL) IS NULL is false as a struct, so the left row keeps k = 0 and has no
+      // match; the ON clause still tests every field, so (NULL, NULL) IS NULL there is true.
+      val query = "SELECT l.id, r.id FROM " +
+        "VALUES (1, CAST(NULL AS INT), CAST(NULL AS INT), 0) AS l(id, a, b, k) " +
+        "LEFT ASOF JOIN VALUES (10, 1) AS r(id, k) " +
+        "MATCH_CONDITION (IF((l.a, l.b) IS NULL, l.k + 2, l.k) >= r.k) "
+      checkAnswer(sql(query), Row(1, null))
+      checkAnswer(sql(query + "ON (l.a, l.b) IS NULL"), Row(1, null))
+      checkAnswer(
+        sql("SELECT l.id, r.id FROM " +
+          "VALUES (1, CAST(NULL AS INT), CAST(NULL AS INT), 2) AS l(id, a, b, k) " +
+          "LEFT ASOF JOIN VALUES (10, 1) AS r(id, k) " +
+          "MATCH_CONDITION (l.k >= r.k) ON (l.a, l.b) IS NULL"),
+        Row(1, 10))
+    }
+  }
+
   test("SPARK-62678: STRUCT values and the Column API keep struct comparisons") {
     import org.apache.spark.sql.functions.{lit, struct}
     val df = Seq[(Int, Integer, Integer)]((1, 1, null), (2, 1, 2), (3, null, 1), (4, 2, 0))

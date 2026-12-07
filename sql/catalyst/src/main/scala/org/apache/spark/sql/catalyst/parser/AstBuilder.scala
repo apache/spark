@@ -3842,7 +3842,7 @@ class AstBuilder extends DataTypeAstBuilder
     val rowValues = for {
       leftRow <- rowValue(ctx.left, left)
       rightRow <- rowValue(ctx.right, right)
-      if operator.getSymbol.getType != SqlBaseParser.NSEQ && !isAsOfMatchCondition(ctx) &&
+      if operator.getSymbol.getType != SqlBaseParser.NSEQ && !isInAsOfMatchCondition(ctx) &&
         !conf.legacyRowValueComparisonAsStruct
     } yield (leftRow, rightRow)
     operator.getSymbol.getType match {
@@ -3905,13 +3905,24 @@ class AstBuilder extends DataTypeAstBuilder
     case SqlBaseParser.GTE => ">="
   }
 
-  // An ASOF JOIN MATCH_CONDITION orders row values as structs; it is not a row comparison.
-  private def isAsOfMatchCondition(ctx: ParserRuleContext): Boolean = ctx.getParent match {
-    case criteria: AsofJoinCriteriaContext => criteria.matchExpr eq ctx
-    case p: PredicatedContext if p.predicate == null => isAsOfMatchCondition(p)
-    case p @ (_: ExpressionContext | _: ParenthesizedExpressionContext |
-        _: ValueExpressionDefaultContext) => isAsOfMatchCondition(p)
-    case _ => false
+  /**
+   * Whether `ctx` is in the MATCH_CONDITION of an ASOF JOIN, which orders its operands as structs,
+   * so row values anywhere in it keep the struct comparison and null test. A subquery in it is a
+   * query of its own, and its ON clause compares row values field by field.
+   */
+  private def isInAsOfMatchCondition(ctx: ParserRuleContext): Boolean = {
+    var child: ParserRuleContext = ctx
+    var parent = ctx.getParent
+    while (parent != null) {
+      parent match {
+        case criteria: AsofJoinCriteriaContext => return criteria.matchExpr eq child
+        case _: QueryContext => return false
+        case _ =>
+      }
+      child = parent
+      parent = parent.getParent
+    }
+    false
   }
 
   /**
@@ -4097,7 +4108,8 @@ class AstBuilder extends DataTypeAstBuilder
         // (ISO/IEC 9075-2 8.8), so `(1, NULL)` is neither.
         val isNull = withNot == null
         val row = ctx.getParent match {
-          case p: PredicatedContext if !conf.legacyRowValueComparisonAsStruct =>
+          case p: PredicatedContext
+              if !conf.legacyRowValueComparisonAsStruct && !isInAsOfMatchCondition(p) =>
             rowValue(p.valueExpression, e)
           case _ => None
         }
