@@ -300,9 +300,8 @@ case class GenerateExec(
     // literal in them, such as the 5 in sequence(1, id + 5), compile a class each, once per JVM.
     val evaluatedArrays = u.children.map(_.genCode(ctx))
     ctx.INPUT_ROW = row
-    val childColumns = requiredChildOutput.map { attr =>
-      BindReferences.bindReference(attr: Expression, child.output).genCode(ctx)
-    }
+    val childColumns = BindReferences.bindReferences[Expression](requiredChildOutput, child.output)
+      .map(_.genCode(ctx))
 
     val index = ctx.freshName("index")
     // Add a check if the generate outer flag is true.
