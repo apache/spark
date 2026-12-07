@@ -112,6 +112,125 @@ private[this] object SharedFactory {
     .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
     .enable(JsonReadFeature.ALLOW_SINGLE_QUOTES)
     .build()
+
+  val TRUE_UTF8: UTF8String = UTF8String.fromString("true")
+  val FALSE_UTF8: UTF8String = UTF8String.fromString("false")
+  val NULL_UTF8: UTF8String = UTF8String.fromString("null")
+  val EMPTY_QUOTED_UTF8: UTF8String = UTF8String.fromString("\"\"")
+
+  /**
+   * Encodes a `VALUE_NUMBER_INT` token directly without creating a `JsonGenerator`. Since
+   * `ALLOW_NUMERIC_LEADING_ZEROS` is not enabled on `jsonFactory`, every integer token is already
+   * canonical ASCII except `-0`, which Jackson normalizes to `0`.
+   */
+  def intTokenToUTF8String(parser: JsonParser): UTF8String = {
+    if (parser.hasTextCharacters) {
+      val chars = parser.getTextCharacters
+      val offset = parser.getTextOffset
+      val len = parser.getTextLength
+      if ((len == 1 && chars(offset) == '0') ||
+          (len == 2 && chars(offset) == '-' && chars(offset + 1) == '0')) {
+        UTF8String.ZERO_UTF8
+      } else {
+        val bytes = new Array[Byte](len)
+        var i = 0
+        while (i < len) {
+          bytes(i) = chars(offset + i).toByte
+          i += 1
+        }
+        UTF8String.fromBytes(bytes)
+      }
+    } else {
+      val text = parser.getText
+      if (text == "0" || text == "-0") UTF8String.ZERO_UTF8 else UTF8String.fromString(text)
+    }
+  }
+
+  /**
+   * Encodes a `VALUE_STRING` token as unquoted UTF-8 without a `JsonGenerator`. Returns `null` if
+   * the string contains an unpaired UTF-16 surrogate (or lacks direct char access), so the caller
+   * falls back to `JsonGenerator.writeRaw`, which throws `JsonGenerationException`.
+   */
+  def unquotedStringToUTF8String(parser: JsonParser): UTF8String = {
+    if (!parser.hasTextCharacters) {
+      return null
+    }
+    val chars = parser.getTextCharacters
+    val offset = parser.getTextOffset
+    val len = parser.getTextLength
+    if (len == 0) {
+      return UTF8String.EMPTY_UTF8
+    }
+    val bytes = new Array[Byte](len)
+    var i = 0
+    while (i < len) {
+      val c = chars(offset + i)
+      if (c < 0x80) {
+        bytes(i) = c.toByte
+        i += 1
+      } else {
+        return if (hasUnpairedSurrogate(chars, offset, len, i)) {
+          null
+        } else {
+          UTF8String.fromString(new String(chars, offset, len))
+        }
+      }
+    }
+    UTF8String.fromBytes(bytes)
+  }
+
+  /**
+   * Encodes a printable-ASCII `VALUE_STRING` token (with no `"`, `\`, or control chars) as a
+   * quoted JSON string without a `JsonGenerator`. Returns `null` if escaping or UTF-8 encoding is
+   * needed, so the caller falls back to `JsonGenerator`.
+   */
+  def quotedAsciiStringToUTF8String(parser: JsonParser): UTF8String = {
+    if (!parser.hasTextCharacters) {
+      return null
+    }
+    val chars = parser.getTextCharacters
+    val offset = parser.getTextOffset
+    val len = parser.getTextLength
+    if (len == 0) {
+      return EMPTY_QUOTED_UTF8
+    }
+    val bytes = new Array[Byte](len + 2)
+    bytes(0) = '"'.toByte
+    var i = 0
+    while (i < len) {
+      val c = chars(offset + i)
+      if (c >= 0x20 && c < 0x7F && c != '"' && c != '\\') {
+        bytes(i + 1) = c.toByte
+        i += 1
+      } else {
+        return null
+      }
+    }
+    bytes(len + 1) = '"'.toByte
+    UTF8String.fromBytes(bytes)
+  }
+
+  private def hasUnpairedSurrogate(
+      chars: Array[Char],
+      offset: Int,
+      len: Int,
+      startIdx: Int): Boolean = {
+    var i = startIdx
+    while (i < len) {
+      val c = chars(offset + i)
+      if (Character.isHighSurrogate(c)) {
+        if (i + 1 >= len || !Character.isLowSurrogate(chars(offset + i + 1))) {
+          return true
+        }
+        i += 2
+      } else if (Character.isLowSurrogate(c)) {
+        return true
+      } else {
+        i += 1
+      }
+    }
+    false
+  }
 }
 
 case class JsonToStructsEvaluator(
@@ -444,15 +563,9 @@ case class JsonTupleEvaluator(foldableFieldNames: Array[Option[String]]) {
         var idx = fieldNames.indexOf(jsonField)
         if (idx >= 0) {
           // It is, copy the child tree to the correct location in the output row.
-          outputBuffer.reset()
-
-          // Write the output directly to UTF8 encoded byte array.
-          if (parser.nextToken() != JsonToken.VALUE_NULL) {
-            Utils.tryWithResource(jsonFactory.createGenerator(outputBuffer, JsonEncoding.UTF8)) {
-              generator => copyCurrentStructure(generator, parser)
-            }
-
-            val jsonValue = UTF8String.fromBytes(outputBuffer.toByteArray)
+          val token = parser.nextToken()
+          if (token != JsonToken.VALUE_NULL) {
+            val jsonValue = extractCurrentValue(parser, token)
 
             // SPARK-21804: json_tuple returns null values within repeated columns
             // except the first one; so that we need to check the remaining fields.
@@ -468,6 +581,26 @@ case class JsonTupleEvaluator(foldableFieldNames: Array[Option[String]]) {
       parser.skipChildren()
     }
     new GenericInternalRow(row) :: Nil
+  }
+
+  private def extractCurrentValue(parser: JsonParser, token: JsonToken): UTF8String = token match {
+    case JsonToken.VALUE_TRUE => TRUE_UTF8
+    case JsonToken.VALUE_FALSE => FALSE_UTF8
+    case JsonToken.VALUE_NUMBER_INT => intTokenToUTF8String(parser)
+    case JsonToken.VALUE_STRING =>
+      val direct = unquotedStringToUTF8String(parser)
+      if (direct != null) direct else serializeWithGenerator(parser)
+    case _ =>
+      serializeWithGenerator(parser)
+  }
+
+  private def serializeWithGenerator(parser: JsonParser): UTF8String = {
+    outputBuffer.reset()
+    // Write the output directly to UTF8 encoded byte array.
+    Utils.tryWithResource(jsonFactory.createGenerator(outputBuffer, JsonEncoding.UTF8)) {
+      generator => copyCurrentStructure(generator, parser)
+    }
+    UTF8String.fromBytes(outputBuffer.toByteArray)
   }
 
   private def copyCurrentStructure(generator: JsonGenerator, parser: JsonParser): Unit = {
@@ -1186,6 +1319,20 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
    * via [[JsonTableEvaluator.unquotedString]].
    */
   private def serializeCurrentValue(parser: JsonParser): UTF8String = {
+    parser.currentToken match {
+      case JsonToken.VALUE_NULL => NULL_UTF8
+      case JsonToken.VALUE_TRUE => TRUE_UTF8
+      case JsonToken.VALUE_FALSE => FALSE_UTF8
+      case JsonToken.VALUE_NUMBER_INT => intTokenToUTF8String(parser)
+      case JsonToken.VALUE_STRING =>
+        val direct = quotedAsciiStringToUTF8String(parser)
+        if (direct != null) direct else serializeWithGenerator(parser)
+      case _ =>
+        serializeWithGenerator(parser)
+    }
+  }
+
+  private def serializeWithGenerator(parser: JsonParser): UTF8String = {
     outputBuffer.reset()
     Utils.tryWithResource(jsonFactory.createGenerator(outputBuffer, JsonEncoding.UTF8)) {
       // `copyCurrentStructureExact` preserves floating-point tokens byte-for-byte; the plain

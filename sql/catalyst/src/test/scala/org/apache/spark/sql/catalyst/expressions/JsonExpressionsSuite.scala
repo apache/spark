@@ -1150,4 +1150,63 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       checkExceptionInExpression[ArithmeticException](expr, create_row("{}"), "DIVIDE_BY_ZERO")
     }
   }
+
+  test("SPARK-59617: JsonTupleEvaluator and JsonTableEvaluator buffer reuse and scalar paths") {
+    import org.apache.spark.sql.catalyst.expressions.json.{
+      JsonPathParser, JsonQueryLookup, JsonTableEvaluator, JsonTupleEvaluator
+    }
+    import org.apache.spark.unsafe.types.UTF8String
+
+    // JsonTupleEvaluator reused across rows: shrinking nested structures + scalar tokens.
+    val fieldNames: Array[Option[String]] = Array("a", "b", "c", "d", "e").map(Option(_))
+    val fieldsUtf8 = Array("a", "b", "c", "d", "e").map(UTF8String.fromString)
+    val tupleEval = JsonTupleEvaluator(fieldNames)
+
+    def evalTuple(json: String): Seq[String] = {
+      val rows = tupleEval.evaluate(UTF8String.fromString(json), fieldsUtf8).iterator.toSeq
+      assert(rows.size === 1)
+      (0 until 5).map(i => Option(rows.head.getUTF8String(i)).map(_.toString).orNull)
+    }
+
+    // Long nested value followed by short nested value verifies outputBuffer.reset().
+    val longVal = "x" * 100
+    assert(evalTuple(s"""{"a":{"k":"$longVal"},"b":"hello","c":true,"d":-0,"e":1e2}""") ===
+      Seq(s"""{"k":"$longVal"}""", "hello", "true", "0", "100.0"))
+    val shortJson = """{"a":{"k":"y"},"b":"","c":false,"d":1234567890123456789012345,"e":null}"""
+    assert(evalTuple(shortJson) ===
+      Seq("""{"k":"y"}""", "", "false", "1234567890123456789012345", null))
+    // Escaped quotes, backslashes, valid surrogate pair (emoji), and non-ASCII.
+    val validEmojiJson = "{\"a\":\"a\\\"b\\\\c\",\"b\":\"\\uD83D\\uDE00\",\"c\":\"\\u00E9\"}"
+    val eAcute = 0x00E9.toChar.toString
+    assert(evalTuple(validEmojiJson).take(3) ===
+      Seq("a\"b\\c", new String(Character.toChars(0x1F600)), eAcute))
+    // Unpaired lone surrogates must still fail like JsonGenerator.writeRaw (returning nullRow).
+    val loneHighJson = "{\"a\":\"\\uD800\"}"
+    val loneLowJson = "{\"a\":\"\\uDC00\"}"
+    assert(evalTuple(loneHighJson) === Seq(null, null, null, null, null))
+    assert(evalTuple(loneLowJson) === Seq(null, null, null, null, null))
+
+    // JsonTableEvaluator reused across rows via queryLookup: scalars, quoting, shrinking objects.
+    val path = JsonPathParser.parse("$.a").get
+    val tableEval = JsonTableEvaluator(path, explodeRoot = false)
+    def queryRaw(json: String): String = {
+      tableEval.queryLookup(UTF8String.fromString(json), omitQuotes = false).get match {
+        case f: JsonQueryLookup.Found => f.raw.toString
+        case other => fail(s"expected Found, got $other")
+      }
+    }
+
+    assert(queryRaw(s"""{"a":{"k":"$longVal"}}""") === s"""{"k":"$longVal"}""")
+    assert(queryRaw("""{"a":{"k":"z"}}""") === """{"k":"z"}""")
+    assert(queryRaw("""{"a":null}""") === "null")
+    assert(queryRaw("""{"a":true}""") === "true")
+    assert(queryRaw("""{"a":false}""") === "false")
+    assert(queryRaw("""{"a":0}""") === "0")
+    assert(queryRaw("""{"a":-0}""") === "0")
+    assert(queryRaw("""{"a":1234567890123456789012345}""") === "1234567890123456789012345")
+    assert(queryRaw("""{"a":""}""") === "\"\"")
+    assert(queryRaw("""{"a":"plain ascii 123"}""") === "\"plain ascii 123\"")
+    assert(queryRaw("""{"a":"quote\"and\\slash\n"}""") === "\"quote\\\"and\\\\slash\\n\"")
+    assert(queryRaw("{\"a\":\"\\u00E9\"}") === s""""$eAcute"""")
+  }
 }
