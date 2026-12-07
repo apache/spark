@@ -27,7 +27,7 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
-  RelationCacheIneligible, Resolver, VectorTypeCheck}
+  RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
@@ -643,26 +643,14 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private[sql] def useCachedData(
       plan: LogicalPlan,
       canUse: CachedData => Boolean = _ => true): LogicalPlan =
-    useCachedEntries(plan, canUse, cachedData, checkVector = !SQLConf.get.isVectorTypeEnabled)
-
-  private[execution] def useCachedData(
-      plan: LogicalPlan,
-      txn: Option[Transaction],
-      checkVector: Boolean): LogicalPlan = {
-    val canUse: CachedData => Boolean = txn match {
-      case Some(t) => validateCachedEntryForTransaction(_, t)
-      case None => _ => true
-    }
-    useCachedEntries(plan, canUse, cachedData, checkVector)
-  }
+    useCachedEntries(plan, canUse, cachedData)
 
   // `entries` is one read of the cache list, which another thread may replace meanwhile, so that
   // an entry that is used is also one that the lookup sides were protected from.
   private def useCachedEntries(
       plan: LogicalPlan,
       canUse: CachedData => Boolean,
-      entries: IndexedSeq[CachedData],
-      checkVector: Boolean): LogicalPlan = {
+      entries: IndexedSeq[CachedData]): LogicalPlan = {
     // An external lookup join reads its lookup side by lookups. If cached data replaced that side
     // or a CTE definition that it reads, the join would silently read the cached data instead, or
     // fail.
@@ -670,21 +658,11 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     //   that a lookup side reads keep using cached data. Today the whole definition is skipped.
     val lookupSidePlans =
       if (entries.isEmpty) Nil else ExternalLookupJoinEligibility.lookupSidePlans(plan)
-    // Cache substitution skips lookup sides entirely. They still belong to the input query.
-    if (checkVector) lookupSidePlans.foreach(VectorTypeCheck.checkPlan)
     val newPlan = plan.transformDownWithPruning(node => !lookupSidePlans.exists(_ eq node)) {
-      case command: Command =>
-        if (checkVector) VectorTypeCheck.checkOperator(command)
-        command
+      case command: Command => command
 
       case currentFragment =>
-        if (checkVector) VectorTypeCheck.checkOperator(currentFragment)
         lookupCachedDataInternal(currentFragment, canUse, entries).map { cached =>
-          // A cache hit replaces the subtree before the traversal sees its children or subqueries.
-          if (checkVector) {
-            currentFragment.children.foreach(VectorTypeCheck.checkPlan)
-            currentFragment.subqueries.foreach(VectorTypeCheck.checkPlan)
-          }
           // After cache lookup, we should still keep the hints from the input plan.
           val hints = EliminateResolvedHint.extractHintsFromPlan(currentFragment)._2
           val cachedPlan = cached.cachedRepresentation.withOutput(currentFragment.output)
@@ -697,8 +675,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     }
 
     val result = newPlan.transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
-      case s: SubqueryExpression =>
-        s.withNewPlan(useCachedEntries(s.plan, canUse, entries, checkVector))
+      case s: SubqueryExpression => s.withNewPlan(useCachedEntries(s.plan, canUse, entries))
     }
 
     if (result.fastEquals(plan)) {
@@ -716,7 +693,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
   /** Transaction-aware variant of [[useCachedData]]. */
   private[sql] def useCachedData(plan: LogicalPlan, txn: Transaction): LogicalPlan =
-    useCachedData(plan, Some(txn), checkVector = !SQLConf.get.isVectorTypeEnabled)
+    useCachedData(plan, validateCachedEntryForTransaction(_, txn))
 
   /**
    * Tries to re-cache all the cache entries that contain `resourcePath` in one or more

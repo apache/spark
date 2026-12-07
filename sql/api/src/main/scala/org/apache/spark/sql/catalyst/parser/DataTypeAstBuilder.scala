@@ -591,7 +591,11 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
             case _: NumberFormatException =>
               throw DataTypeErrors.invalidVectorDimensionError(ctx.dimension.getText)
           }
-        VectorDataType(typedVisit[DataType](ctx.dataType(0)), dimension)
+        val vector = VectorDataType(typedVisit[DataType](ctx.dataType(0)), dimension)
+        if (!SqlApiConf.get.isVectorTypeEnabled) {
+          throw DataTypeErrors.vectorTypeNotEnabledError()
+        }
+        vector
     }
   }
 
