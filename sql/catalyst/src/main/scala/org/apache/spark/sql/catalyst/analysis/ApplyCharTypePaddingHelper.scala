@@ -111,41 +111,24 @@ object ApplyCharTypePaddingHelper {
       // elements of each IN on its own. `InWithMixedPadding` describes how the list is split, and
       // the TODO in `inElementPadding` lists the elements that are not padded yet.
       case i @ InWithMixedPadding(groups) =>
-        val newIns = groups.map { group =>
-          singleNodePaddingForStringComparison(i.copy(list = group), padCharCol)
+        val newIns = groups.map { case (padding, group) =>
+          val in = i.copy(list = group)
+          padding match {
+            case PaddedLiteral => padInWithLiterals(in, padCharCol)
+            case _: PaddedColumn => padInWithColumns(in, padCharCol)
+            case NotPadded => in
+          }
         }
         // Keep the IN as it is if none of the split INs pads anything, neither the value nor an
         // element.
-        val padded = newIns.zip(groups).exists { case (newIn, group) =>
+        val padded = newIns.zip(groups).exists { case (newIn, (_, group)) =>
           !newIn.fastEquals(i.copy(list = group))
         }
         if (padded) newIns.reduceLeft[Expression](Or(_, _)) else i
 
-      case i @ In(e @ AttrOrOuterRef(attr), list)
+      case i @ In(AttrOrOuterRef(attr), list)
           if i.resolved && attr.dataType.isInstanceOf[StringType] && list.forall(_.foldable) =>
-        CharVarcharUtils
-          .getRawType(attr.metadata)
-          .flatMap {
-            case c: CharType =>
-              // Compute the length of every list element in place, so that each length stays
-              // aligned with the element it came from. NULL elements, and elements that fail to
-              // evaluate, have no length: they can never match, so they are left untouched
-              // instead of being padded.
-              val literalCharLengths = list.map(literalCharLength)
-              val targetLen = (c.length +: literalCharLengths.flatten).max
-              Some(
-                i.copy(
-                  value = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
-                  list = list.zip(literalCharLengths).map {
-                    case (lit, Some(charLength)) =>
-                      addPadding(lit, charLength, targetLen, alwaysPad = false)
-                    case (lit, None) => lit
-                  }
-                )
-              )
-            case _ => None
-          }
-          .getOrElse(i)
+        padInWithLiterals(i, padCharCol)
 
       // For char type column or inner field comparison, pad the shorter one to the longer length.
       case b @ BinaryComparison(e1 @ AttrOrOuterRef(left), e2 @ AttrOrOuterRef(right))
@@ -167,21 +150,63 @@ object ApplyCharTypePaddingHelper {
           b.withNewChildren(newChildren)
         }
 
-      case i @ In(e @ AttrOrOuterRef(attr), list) if list.forall(_.isInstanceOf[Attribute]) =>
-        val newChildren = CharVarcharUtils.addPaddingInStringComparison(
-          attr +: list.map(_.asInstanceOf[Attribute]),
-          padCharCol
-        )
-        if (e.isInstanceOf[OuterReference]) {
-          i.copy(value = newChildren.head.transform {
-            case a: Attribute if a.semanticEquals(attr) => OuterReference(a)
-          }, list = newChildren.tail)
-        } else {
-          i.copy(value = newChildren.head, list = newChildren.tail)
-        }
+      case i @ In(AttrOrOuterRef(_), list) if list.forall(_.isInstanceOf[Attribute]) =>
+        padInWithColumns(i, padCharCol)
 
       case other => other
     }
+
+  /**
+   * Pads `value IN (list)` whose value is a CHAR column and whose elements are all foldable, as
+   * the comparisons of the value with string literals pad it.
+   */
+  private def padInWithLiterals(i: In, padCharCol: Boolean): Expression = i.value match {
+    case e @ AttrOrOuterRef(attr) =>
+      CharVarcharUtils
+        .getRawType(attr.metadata)
+        .flatMap {
+          case c: CharType =>
+            // Compute the length of every list element in place, so that each length stays
+            // aligned with the element it came from. NULL elements, and elements that fail to
+            // evaluate, have no length: they can never match, so they are left untouched
+            // instead of being padded.
+            val literalCharLengths = i.list.map(literalCharLength)
+            val targetLen = (c.length +: literalCharLengths.flatten).max
+            Some(
+              i.copy(
+                value = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
+                list = i.list.zip(literalCharLengths).map {
+                  case (lit, Some(charLength)) =>
+                    addPadding(lit, charLength, targetLen, alwaysPad = false)
+                  case (lit, None) => lit
+                }
+              )
+            )
+          case _ => None
+        }
+        .getOrElse(i)
+    case _ => i
+  }
+
+  /**
+   * Pads `value IN (list)` whose value and elements are all columns, or fields of them, to the
+   * common CHAR length of the value and the elements.
+   */
+  private def padInWithColumns(i: In, padCharCol: Boolean): Expression = i.value match {
+    case e @ AttrOrOuterRef(attr) =>
+      val newChildren = CharVarcharUtils.addPaddingInStringComparison(
+        attr +: i.list.map(_.asInstanceOf[Attribute]),
+        padCharCol
+      )
+      if (e.isInstanceOf[OuterReference]) {
+        i.copy(value = newChildren.head.transform {
+          case a: Attribute if a.semanticEquals(attr) => OuterReference(a)
+        }, list = newChildren.tail)
+      } else {
+        i.copy(value = newChildren.head, list = newChildren.tail)
+      }
+    case _ => i
+  }
 
   // How an element of `value IN (list)` is padded in its comparison with the value.
   private sealed trait InElementPadding
@@ -214,7 +239,7 @@ object ApplyCharTypePaddingHelper {
   /**
    * Matches `value IN (list)` whose elements are padded in different ways in their comparisons
    * with the value, and returns the lists of the INs to split it into, such that the elements of
-   * each list are padded the same way.
+   * each list are padded the same way, each with how its elements are padded.
    *
    * The INs are combined with OR, which evaluates them in order, and each IN evaluates its
    * elements in order until one matches. If every element can be evaluated on any row, the
@@ -224,7 +249,7 @@ object ApplyCharTypePaddingHelper {
    * consecutive elements that are padded the same way, in the order written.
    */
   private object InWithMixedPadding {
-    def unapply(in: In): Option[Seq[Seq[Expression]]] = in.value match {
+    def unapply(in: In): Option[Seq[(InElementPadding, Seq[Expression])]] = in.value match {
       // A list of only constants is padded the same way, so do not parse any raw type for it.
       case AttrOrOuterRef(attr) if in.resolved && !in.list.forall(_.foldable) =>
         // Parse the raw type of the value once, not once per element.
@@ -236,7 +261,7 @@ object ApplyCharTypePaddingHelper {
             None
           } else if (in.list.forall(ExprUtils.canEvaluateUnconditionally)) {
             Some(distinctPaddings.map { padding =>
-              in.list.zip(paddings).collect { case (element, p) if p == padding => element }
+              padding -> in.list.zip(paddings).collect { case (e, p) if p == padding => e }
             })
           } else {
             val runs = in.list.zip(paddings)
@@ -245,7 +270,7 @@ object ApplyCharTypePaddingHelper {
                   (p, element :: run) :: rest
                 case ((element, padding), rest) => (padding, element :: Nil) :: rest
               }
-            Some(runs.map(_._2))
+            Some(runs)
           }
         }
       case _ => None
@@ -255,10 +280,10 @@ object ApplyCharTypePaddingHelper {
   /**
    * Returns the length of a foldable string expression compared with a CHAR column, or `None` if
    * it is NULL or fails to evaluate. A foldable expression that fails, such as
-   * `element_at(array('a'), 10)` with ANSI mode on, is only evaluated when the query reaches it,
-   * e.g. not in a conditional branch that is not taken, or not after an element of an IN list
-   * that matches, so evaluating it here must not fail the analysis. Such an expression can
-   * never match, so it does not need to be padded.
+   * `element_at(array('a'), 10)` with ANSI mode on, must not fail the analysis: constant folding
+   * raises its error outside a conditional branch, but leaves it to execution inside one, which
+   * may never be taken, and an operation that only analyzes the query never evaluates it. Such an
+   * expression can never match, so it does not need to be padded.
    */
   private def literalCharLength(lit: Expression): Option[Int] = {
     try {

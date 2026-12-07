@@ -733,6 +733,20 @@ trait CharVarcharTestSuite extends QueryTest {
           Row(1))
       }
     }
+
+    // Struct columns whose CHAR fields have different shapes are padded in separate INs.
+    withTable("t") {
+      sql(s"CREATE TABLE t(c STRUCT<f: CHAR(2), g: CHAR(2)>, x STRUCT<f: CHAR(5), g: STRING>, " +
+        s"y STRUCT<f: CHAR(5), g: CHAR(5)>) USING $format")
+      sql("INSERT INTO t VALUES (named_struct('f', 'a', 'g', 'b'), " +
+        "named_struct('f', 'z', 'g', 'z'), named_struct('f', 'a', 'g', 'b'))")
+      testConditions(spark.table("t"), Seq(
+        ("c = x", false),
+        ("c = y", true),
+        ("c IN (x, y)", true),
+        ("c IN (y, x)", true),
+        ("c NOT IN (x, y)", false)))
+    }
   }
 
   test("char type comparison: IN list keeps the order of elements that can fail") {
@@ -764,8 +778,8 @@ trait CharVarcharTestSuite extends QueryTest {
             "c NOT IN (s, c5, CAST(NULL AS STRING), element_at(arr, 1)) FROM t"),
           Row(null, null))
 
-        // A constant that fails is only evaluated when the query reaches it, so the analysis must
-        // not evaluate it to pad it.
+        // Constant folding leaves a constant that fails to execution inside a conditional branch,
+        // which may never be taken, so the analysis must not evaluate it to pad it.
         checkAnswer(
           sql("SELECT CASE WHEN i > 0 THEN c IN (c2, element_at(array('a'), 10)) END FROM t"),
           Row(true))
@@ -776,6 +790,13 @@ trait CharVarcharTestSuite extends QueryTest {
           sql("SELECT CASE WHEN i < 0 THEN c = element_at(array('a'), 10) END FROM t"),
           Row(null))
         assert(sql("SELECT c IN (c5, element_at(array('a'), 10)) FROM t").schema.length == 1)
+        // A constant that fails and that the query reaches still fails: it is only left unpadded.
+        Seq(
+          "c IN (c5, element_at(array('a'), 10))",
+          "c = element_at(array('a'), 10)").foreach { cond =>
+          val e = intercept[SparkThrowable](sql(s"SELECT $cond FROM t").collect())
+          assert(e.getCondition == "INVALID_ARRAY_INDEX_IN_ELEMENT_AT", cond)
+        }
         // A constant that can fail but does not is padded like a string literal.
         testConditions(spark.table("t"), Seq(("c IN (c5, element_at(array('a'), 1))", true)))
 
