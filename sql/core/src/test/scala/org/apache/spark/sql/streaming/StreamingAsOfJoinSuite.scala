@@ -20,12 +20,14 @@ package org.apache.spark.sql.streaming
 import java.io.File
 import java.sql.Timestamp
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.{classic, AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
-import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, MicroBatchExecution}
 import org.apache.spark.sql.functions.{lit, timestamp_seconds}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
@@ -387,6 +389,7 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
         batchTradeWithQuote().toDF(names: _*)
       },
       condition = "ASSIGNMENT_ARITY_MISMATCH",
+      sqlState = "42802",
       parameters = Map("numTarget" -> "5", "numExpr" -> "6"))
     withTempDir { checkpoint =>
       copyCheckpoint(batchJoinInStreamCheckpoint, checkpoint)
@@ -448,22 +451,40 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
   }
 
   // A union of the join with a plan of one-key width cannot get both key columns back: the two
-  // sides of the union would then differ in width. The state of this query has no column of the
-  // join, so it needs no restore. Fails if the query does not start, or loses rows.
+  // sides of the union would then differ in width. The deduplication makes the start and the
+  // restart try, and the union check keeps the plan, so the state has one key column. Fails if
+  // the query does not start or restart, loses rows, or if another check keeps the plan.
   test("batch DataFrame ASOF join with using columns in a union with a plan of one-key width " +
-      "in a stream starts with the legacy config") {
+      "in a stream, then dropDuplicates(), keeps one key column with the legacy config") {
     withTempDir { checkpoint =>
       val input = MemoryStream[Int]
       val sameWidth = Seq(("B", 1, 1, 1, 1)).toDF("a", "b", "c", "d", "e")
-      val df = input.toDF().crossJoin(batchTradeWithQuote().union(sameWidth))
-        .groupBy("value").count()
-      withSQLConf(keepBothUsingColumns -> "true") {
-        testStream(df, OutputMode.Update())(
+      val df = dedupWithBatchJoin(input, batchTradeWithQuote().union(sameWidth))
+      val logs = new LogAppender("the restore of a batch as-of join under a union")
+      withLogAppender(logs,
+          loggerNames = Seq(classOf[MicroBatchExecution].getName),
+          level = Some(Level.WARN)) {
+        withSQLConf(keepBothUsingColumns -> "true") {
+          testStream(df)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(input, 1),
+            CheckNewAnswer(Row(1, "A", 5, 1, 2, 100), Row(1, "B", 1, 1, 1, 1)),
+            assertKeepBothUsingColumnsInOffsetLog("true"),
+            StopStream)
+        }
+        testStream(df)(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(input, 1),
-          CheckNewAnswer(Row(1, 2)),
+          // The restored state drops 1, seen before the restart.
+          AddData(input, 1, 3),
+          CheckNewAnswer(Row(3, "A", 5, 1, 2, 100), Row(3, "B", 1, 1, 1, 1)),
           StopStream)
       }
+      val reasons = logs.loggingEvents.map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("cannot get the key column of both sides back"))
+      assert(reasons.length == 2, reasons)
+      assert(reasons.forall(_.contains(
+        "a join is under a union, INTERSECT, EXCEPT or CTE, which match columns by position")),
+        reasons)
     }
   }
 
@@ -725,6 +746,7 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
       checkError(
         e.getCause.asInstanceOf[SparkUnsupportedOperationException],
         condition = "STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE",
+        sqlState = Some("XXKST"),
         parameters = Map("storedKeySchema" -> ".*", "newKeySchema" -> ".*"),
         matchPVals = true)
     }
@@ -756,6 +778,7 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
       checkError(
         e.getCause.asInstanceOf[SparkUnsupportedOperationException],
         condition = "STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE",
+        sqlState = Some("XXKST"),
         parameters = Map("storedKeySchema" -> ".*", "newKeySchema" -> ".*"),
         matchPVals = true)
       val withConfig = withSQLConf(keepBothUsingColumns -> "true") { query() }
@@ -795,6 +818,7 @@ class StreamingAsOfJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
       checkError(
         e.getCause.asInstanceOf[SparkUnsupportedOperationException],
         condition = "STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE",
+        sqlState = Some("XXKST"),
         parameters = Map("storedKeySchema" -> ".*", "newKeySchema" -> ".*"),
         matchPVals = true)
       val withConfig = withSQLConf(keepBothUsingColumns -> "true") { query() }

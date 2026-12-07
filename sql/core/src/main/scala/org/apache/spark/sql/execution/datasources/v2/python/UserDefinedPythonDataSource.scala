@@ -156,10 +156,12 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
   }
 
   /**
-   * (Driver-side) Run Python process to plan a lookup: create the lookup reader, push the
-   * `filters` down to it, select the lookup predicates among the `candidates` and get the maximum
-   * number of parameter rows per request, in the order in which Spark calls a Scala connector.
-   * Returns the planned reader, pickled for the executors, and the planning decisions.
+   * (Driver-side) The runner of a Python process that plans a lookup: it creates the lookup
+   * reader, pushes the `filters` down to it, selects the lookup predicates among the `candidates`
+   * and gets the maximum number of parameter rows per request, in the order in which Spark calls a
+   * Scala connector. It returns the planned reader, pickled for the executors, and the planning
+   * decisions. [[PythonDataSourceV2.getOrCreateLookupPlan]] runs it, or reuses the plan of an
+   * earlier call whose `cacheKey` is the same.
    *
    * `filters` are the filters that [[PythonScanBuilder.pushFilters]] received, empty when filter
    * pushdown is disabled. `candidates` are the predicates that Spark offers to
@@ -167,18 +169,18 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
    * A broken contract of the lookup API that Python finds is reported with the error that Spark
    * raises for a Scala connector, for the table `tableName`.
    */
-  def planLookupInPython(
+  private[python] def lookupPlanner(
       tableName: String,
       pythonResult: PythonDataSourceCreationResult,
       schema: StructType,
       filters: Array[Filter],
-      candidates: Array[V2Predicate]): PythonDataSourceLookupPlan = {
+      candidates: Array[V2Predicate]): UserDefinedPythonDataSourceLookupPlanRunner = {
     new UserDefinedPythonDataSourceLookupPlanRunner(
       tableName,
       createPythonFunction(pythonResult.dataSource),
       schema,
       filters.toImmutableArraySeq,
-      candidates.toImmutableArraySeq).runInPython()
+      candidates.toImmutableArraySeq)
   }
 
   /**
@@ -499,6 +501,24 @@ case class PythonFilterPushdownResult(
 )
 
 /**
+ * The inputs of a lookup planning call in Python, which decide its result: the schema, the
+ * filters and the candidate lookup predicates, serialized as the worker receives them, and the
+ * filter pushdown configuration, the only pushdown configuration that the worker receives.
+ */
+private[python] case class PythonLookupPlanKey(
+    schema: String,
+    filters: SerializedFilters,
+    candidates: String,
+    filterPushdown: Boolean)
+
+/**
+ * Filters as a planning worker receives them: the JSON of the ones that Python supports, their
+ * positions among all the filters, to which the worker's answer refers, and the number of all
+ * the filters.
+ */
+private[python] case class SerializedFilters(json: String, positions: Seq[Int], numFilters: Int)
+
+/**
  * Push down filters and optionally a limit to a Python data source.
  *
  * @param dataSource
@@ -704,6 +724,10 @@ private[python] class PythonDataSourceFilters(
 
   def toJson: String = mapper.writeValueAsString(serialized)
 
+  /** The filters as the worker receives them, with the positions that its answer refers to. */
+  def key: SerializedFilters =
+    SerializedFilters(toJson, serialized.map(_.index).toSeq, filters.length)
+
   /** The position in `filters` of the `i`-th serialized filter. */
   def filterIndex(i: Int): Int = serialized(i).index
 }
@@ -743,7 +767,7 @@ class PythonDataSourceLookupPlan(
  * @param filters the filters to push down to the lookup reader
  * @param candidates the lookup predicates that Spark offers
  */
-private class UserDefinedPythonDataSourceLookupPlanRunner(
+private[python] class UserDefinedPythonDataSourceLookupPlanRunner(
     tableName: String,
     dataSource: PythonFunction,
     schema: StructType,
@@ -771,6 +795,13 @@ private class UserDefinedPythonDataSourceLookupPlanRunner(
 
   // See the logic in `pyspark.sql.worker.plan_data_source_lookup.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_lookup"
+
+  /** The inputs of the planning call, which decide its result. */
+  def cacheKey: PythonLookupPlanKey = PythonLookupPlanKey(
+    schema.json,
+    serializedFilters.key,
+    mapper.writeValueAsString(serializedCandidates),
+    filterPushdown = SQLConf.get.pythonFilterPushDown)
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>

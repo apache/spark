@@ -30,7 +30,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{CLASS_NAME, QUERY_ID, RUN_ID}
 import org.apache.spark.sql.catalyst.analysis.SetOperationCharPadding
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.plans.logical.{Except, Intersect, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.logical.{Except, Intersect, Join, LogicalPlan, Union}
 import org.apache.spark.sql.catalyst.streaming.{WriteToStream, WriteToStreamStatement}
 import org.apache.spark.sql.connector.catalog.{Identifier, SupportsWrite, Table, TableCatalog}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -293,10 +294,17 @@ class StreamingQueryManager private[sql] (
       catalogTable)
 
     // Unsupported-operation checks run during this initial analysis, before the normal offset-log
-    // configuration restoration. Read the compatibility value early for existing queries that
-    // contain a streaming EXCEPT so that upgrading does not change whether the query is accepted.
+    // configuration restoration. Read the compatibility values early for existing queries: for a
+    // streaming EXCEPT, so that upgrading does not change whether the query is accepted, and for
+    // an outer or left semi stream-stream join, whose watermark check depends on the cutoff rules,
+    // so that it applies the rules the run uses.
     def hasExceptWithStreamingLeft: Boolean = analyzedPlan.exists {
       case Except(left, _, _) if left.isStreaming => true
+      case _ => false
+    }
+    def hasCheckedStreamStreamJoin: Boolean = analyzedPlan.exists {
+      case Join(left, right, LeftOuter | RightOuter | FullOuter | LeftSemi, _, _) =>
+        left.isStreaming && right.isStreaming
       case _ => false
     }
 
@@ -312,7 +320,7 @@ class StreamingQueryManager private[sql] (
       case _: ContinuousTrigger => (sparkSession, dataStreamWritePlan)
       case _ if recoverFromCheckpointLocation &&
           hasPersistentCheckpointLocation &&
-          (hasExceptWithStreamingLeft || changesCharPadding) =>
+          (hasExceptWithStreamingLeft || hasCheckedStreamStreamJoin || changesCharPadding) =>
         val (resolvedCheckpointRoot, _) = sparkSession.withActive {
           ResolveWriteToStream.resolveCheckpointLocation(dataStreamWritePlan)
         }
@@ -324,28 +332,35 @@ class StreamingQueryManager private[sql] (
         checkpointMetadata.offsetLog.getLatest()
           .flatMap(_._2.metadataOpt)
           .map { metadata =>
-            val allowStreamingExcept = OffsetSeqMetadata.readValue(
-              metadata, SQLConf.ALLOW_EXCEPT_ON_STREAMING_DATAFRAME).toBoolean
-            val noCharWidening = OffsetSeqMetadata.readValue(
-              metadata, SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS).toBoolean
             val newSession = sparkSession.cloneSession()
-            newSession.conf.set(
-              SQLConf.ALLOW_EXCEPT_ON_STREAMING_DATAFRAME, allowStreamingExcept)
-            newSession.conf.set(
-              SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS, noCharWidening)
-            val sessionNoCharWidening = sparkSession.sessionState.conf.getConf(
-              SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS)
-            val writePlan = if (noCharWidening == sessionNoCharWidening || !changesCharPadding) {
+            val restoredEntries = Seq(
+              hasExceptWithStreamingLeft -> SQLConf.ALLOW_EXCEPT_ON_STREAMING_DATAFRAME,
+              hasCheckedStreamStreamJoin ->
+                SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS,
+              changesCharPadding -> SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS
+            ).collect { case (true, entry) => entry }
+            restoredEntries.foreach { entry =>
+              newSession.conf.set(entry, OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+            }
+            val writePlan = if (!changesCharPadding) {
               resolvedDataStreamWritePlan
-            } else if (hasUnanalyzedSetOperations(df.queryExecution.logical)) {
-              // Such as a query written as one SQL statement, or sent as a Spark Connect plan.
-              resolvedDataStreamWritePlan.copy(
-                inputQuery = newSession.sessionState.executePlan(df.queryExecution.logical)
-                  .analyzed)
             } else {
-              // The set operations of a Classic DataFrame were analyzed when it was built.
-              throw QueryCompilationErrors.streamingSetOperationCharPaddingChangedError(
-                SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS.key, noCharWidening)
+              val noCharWidening = newSession.sessionState.conf.getConf(
+                SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS)
+              val sessionNoCharWidening = sparkSession.sessionState.conf.getConf(
+                SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS)
+              if (noCharWidening == sessionNoCharWidening) {
+                resolvedDataStreamWritePlan
+              } else if (hasUnanalyzedSetOperations(df.queryExecution.logical)) {
+                // Such as a query written as one SQL statement, or sent as a Spark Connect plan.
+                resolvedDataStreamWritePlan.copy(
+                  inputQuery = newSession.sessionState.executePlan(df.queryExecution.logical)
+                    .analyzed)
+              } else {
+                // The set operations of a Classic DataFrame were analyzed when it was built.
+                throw QueryCompilationErrors.streamingSetOperationCharPaddingChangedError(
+                  SQLConf.LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS.key, noCharWidening)
+              }
             }
             (newSession, writePlan)
           }
