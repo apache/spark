@@ -28,7 +28,8 @@ import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DoubleType, MetadataBuilder, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, MetadataBuilder, StringType, StructType,
+  TimestampType}
 
 class ColumnPruningSuite extends PlanTest {
 
@@ -134,6 +135,32 @@ class ColumnPruningSuite extends PlanTest {
         .analyze
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62702: Recompute Generate.unrequiredChildIndex when pruning a column " +
+      "the generator no longer reads") {
+    // `arr` is unrequired but no longer read by the generator, e.g. after FoldablePropagation
+    val generator = Explode(CreateArray(Seq(Literal(1), Literal(2))))
+    Seq(
+      LocalRelation($"arr".array(IntegerType), $"k".long) -> Seq(0),
+      LocalRelation($"k".long, $"arr".array(IntegerType)) -> Seq(1)
+    ).foreach { case (input, unrequiredChildIndex) =>
+      val query =
+        input
+          .generate(generator, unrequiredChildIndex, outputNames = "explode" :: Nil)
+          .select($"explode", $"k")
+          .analyze
+
+      val correctAnswer =
+        input
+          .select($"k")
+          .generate(generator, outputNames = "explode" :: Nil)
+          .select($"explode", $"k")
+          .analyze
+
+      // Apply the rule once, as the next run would recompute a stale index
+      comparePlans(ColumnPruning(query), correctAnswer)
+    }
   }
 
   test("Nested column pruning for Generate") {
