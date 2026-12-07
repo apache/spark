@@ -19,6 +19,8 @@ package org.apache.spark.sql.catalyst.parser
 
 import java.util.Locale
 
+import scala.jdk.CollectionConverters._
+
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{
   ExpressionWithUnresolvedIdentifier,
@@ -307,10 +309,9 @@ class OptionalReferencesParserSuite extends PlanTest {
     }
   }
 
-  test("optional references are enabled by default") {
-    assert(SQLConf.get.optionalReferencesEnabled)
-    assertMultipartName(parseExpression("x?"), Seq("x"), Set(0))
-    checkUnexpectedMarker("SELECT a, b ? FROM t", position = 12)(CatalystSqlParser.parsePlan)
+  test("optional references are disabled by default") {
+    assert(!SQLConf.get.optionalReferencesEnabled)
+    checkUnexpectedMarker("x?", position = 1)(parseExpression)
   }
 
   test("a ? after STRUCT<> is marked as the statement is lexed") {
@@ -383,7 +384,7 @@ class OptionalReferencesParserSuite extends PlanTest {
         "SELECT trim(BOTH? FROM s) FROM t" -> 1,
         "SELECT a?, count(DISTINCT?) FROM t" -> 1,
         // Where the grammar would prefer the reference, the keyword is in
-        // `AbstractParser.KEYWORDS_BEFORE_PARAMETER_MARKERS`, see the next test.
+        // `SqlBaseLexer.KEYWORDS_BEFORE_PARAMETER_MARKERS`, see the next test.
         "SELECT a? FROM t WHERE b IN (SELECT?) AND c IN (VALUES?, ?)" -> 3,
         "SELECT a?, first(DISTINCT?) FROM t WHERE NOT HAVING?" -> 2
       ).foreach {
@@ -395,7 +396,7 @@ class OptionalReferencesParserSuite extends PlanTest {
   }
 
   test("each keyword that keeps a ? after it a positional parameter marker") {
-    // For each keyword of `AbstractParser.KEYWORDS_BEFORE_PARAMETER_MARKERS`, a statement that is
+    // For each keyword of `SqlBaseLexer.KEYWORDS_BEFORE_PARAMETER_MARKERS`, a statement that is
     // valid without optional references, and whose `?` directly after the keyword would be an
     // optional reference to a column with the name of the keyword if the keyword were not in it.
     val statements = Map(
@@ -421,7 +422,8 @@ class OptionalReferencesParserSuite extends PlanTest {
       "WHEN" -> "SELECT CASE WHEN WHEN ? THEN ? END FROM t",
       "WHERE" -> "SELECT * FROM t JOIN u ON NOT WHERE ?")
     assert(
-      AbstractParser.KEYWORDS_BEFORE_PARAMETER_MARKERS.map(SqlBaseParser.VOCABULARY.getSymbolicName)
+      SqlBaseLexer.KEYWORDS_BEFORE_PARAMETER_MARKERS.asScala
+        .map(keyword => SqlBaseLexer.VOCABULARY.getSymbolicName(keyword)).toSet
         == statements.keySet)
     statements.values.toSeq.sorted
       .flatMap(sqlText => Seq(sqlText, withoutWhitespaceBeforeMarkers(sqlText)))

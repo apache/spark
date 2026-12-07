@@ -4210,10 +4210,17 @@ struct<>
 -- !query
 SELECT id? FROM people
 -- !query schema
-struct<id:int>
+struct<>
 -- !query output
-1
-2
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "error" : "'?'",
+    "hint" : ""
+  }
+}
 
 
 -- !query

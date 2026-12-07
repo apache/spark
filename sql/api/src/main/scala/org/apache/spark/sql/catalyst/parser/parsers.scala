@@ -23,7 +23,7 @@ import scala.jdk.CollectionConverters._
 import org.antlr.v4.runtime._
 import org.antlr.v4.runtime.atn.{ATN, ParserATNSimulator, PredictionContextCache, PredictionMode}
 import org.antlr.v4.runtime.dfa.DFA
-import org.antlr.v4.runtime.misc.{Interval, Pair, ParseCancellationException}
+import org.antlr.v4.runtime.misc.{Interval, ParseCancellationException}
 import org.antlr.v4.runtime.tree.TerminalNodeImpl
 
 import org.apache.spark.{QueryContext, SparkException, SparkThrowable, SparkThrowableHelper}
@@ -527,7 +527,19 @@ object AbstractParser extends Logging {
     parser.legacy_identifier_clause_only = conf.legacyIdentifierClauseOnly
     parser.single_character_pipe_operator_enabled = conf.singleCharacterPipeOperatorEnabled
     parser.file_type_enabled = conf.isFileTypeEnabled
-    parser.optional_references_enabled = conf.optionalReferencesEnabled
+    tokenStream.getTokenSource match {
+      case lexer: SqlBaseLexer => configureLexer(lexer, conf)
+      case _ =>
+    }
+  }
+
+  /**
+   * Configures the settings of `lexer` that decide which tokens it creates. Call it before the
+   * lexer creates a token after the first one.
+   */
+  def configureLexer(lexer: SqlBaseLexer, conf: SqlApiConf): Unit = {
+    lexer.optional_references_enabled = conf.optionalReferencesEnabled
+    lexer.double_quoted_identifiers = conf.doubleQuotedIdentifiers
   }
 
   /**
@@ -547,7 +559,6 @@ object AbstractParser extends Logging {
       parser: SqlBaseParser,
       tokenStream: CommonTokenStream,
       parseOperation: SqlBaseParser => T): T = {
-    markOptionalReferenceMarkers(parser, tokenStream)
     try {
       // First attempt: SLL mode with bail error strategy.
       parser.setErrorHandler(new SparkParserBailErrorStrategy())
@@ -562,160 +573,6 @@ object AbstractParser extends Logging {
         parser.getInterpreter.setPredictionMode(PredictionMode.LL)
         parseOperation(parser)
     }
-  }
-
-  /**
-   * If optional references (`x?`) are enabled, turns each `?` of the statement of `tokenStream`
-   * that directly follows a name, without whitespace or a comment in between, into a
-   * QUESTION_WITH_OPTIONAL_REFERENCES token. Where the grammar reads a reference before it, such
-   * a `?` marks the name as optional, as in `x?`, `s.f?`, `:p?` and `IDENTIFIER(e)?`. Elsewhere,
-   * as in `CASE?`, it is a positional parameter marker. Any other `?` stays a QUESTION token,
-   * which is a positional parameter marker as it is without optional references, so `x ?` is not
-   * an optional reference.
-   *
-   * A `?` directly after a keyword can be read both ways where a positional parameter marker can
-   * follow the keyword and a column can have its name. Mostly the grammar prefers the keyword, so
-   * that `SELECT DISTINCT?` and `trim(BOTH? FROM s)` keep a positional parameter marker. For the
-   * keywords of [[KEYWORDS_BEFORE_PARAMETER_MARKERS]] it would prefer the reference, so a `?`
-   * after them stays a QUESTION token, unless the keyword is the name of a field (`s.distinct?`)
-   * or of a named parameter marker (`:distinct?`). Either way, a column with the name of a
-   * keyword is quoted to be optional: `` `distinct`? ``.
-   */
-  private[parser] def markOptionalReferenceMarkers(
-      parser: SqlBaseParser,
-      tokenStream: CommonTokenStream): Unit = {
-    if (parser.optional_references_enabled) {
-      val tokens = tokenStream.getTokens
-      var index = 1
-      while (index < tokens.size) {
-        markIfOptionalReferenceMarker(parser, tokens, index - 1, tokens.get(index))
-        index += 1
-      }
-      // The tokens that are not lexed yet are marked as the lexer creates them, because the
-      // parser changes the state of the lexer as it goes (see `complex_type_level_counter`), so
-      // that lexing the whole statement first could give other tokens.
-      tokenStream.getTokenSource match {
-        case lexer: Lexer =>
-          lexer.setTokenFactory(new CommonTokenFactory {
-            override def create(
-                source: Pair[TokenSource, CharStream],
-                tokenType: Int,
-                text: String,
-                channel: Int,
-                start: Int,
-                stop: Int,
-                line: Int,
-                charPositionInLine: Int): CommonToken = {
-              val token =
-                super
-                  .create(source, tokenType, text, channel, start, stop, line, charPositionInLine)
-              // The stream buffers each token before it asks the lexer for the next one.
-              if (!tokens.isEmpty) {
-                markIfOptionalReferenceMarker(parser, tokens, tokens.size - 1, token)
-              }
-              token
-            }
-          })
-        case _ =>
-          tokenStream.fill()
-          while (index < tokens.size) {
-            markIfOptionalReferenceMarker(parser, tokens, index - 1, tokens.get(index))
-            index += 1
-          }
-      }
-    }
-  }
-
-  /** Marks `token` if it is a `?` directly after the name that ends at `tokens(previous)`. */
-  private def markIfOptionalReferenceMarker(
-      parser: SqlBaseParser,
-      tokens: java.util.List[Token],
-      previous: Int,
-      token: Token): Unit = {
-    if (token.getType == SqlBaseParser.QUESTION &&
-      tokens.get(previous).getStopIndex + 1 == token.getStartIndex &&
-      isNameBeforeOptionalMarker(parser, tokens, previous)) {
-      token
-        .asInstanceOf[WritableToken]
-        .setType(SqlBaseParser.QUESTION_WITH_OPTIONAL_REFERENCES)
-    }
-  }
-
-  /**
-   * The keywords after which a `?` stays a positional parameter marker, see
-   * [[markOptionalReferenceMarkers]]. A positional parameter marker can follow each of them, and
-   * a `?` directly after it could also mark an optional reference to a column with its name,
-   * which the grammar would prefer. They start a part of a statement that can follow a word that
-   * is also a column, or start one where a column can be:
-   *   - the set quantifiers: `first(DISTINCT?)`, `last(ALL?)`;
-   *   - a subquery: `c IN (SELECT?)`, `c IN (VALUES?)`;
-   *   - the source of EXTRACT, which a function call with a set quantifier also matches:
-   *     `EXTRACT(ALL FROM?)`;
-   *   - the branches of CASE, after a column named `when` or `not`: `CASE WHEN WHEN? THEN? END`,
-   *     `CASE WHEN WHEN THEN THEN? END`, `CASE WHEN a THEN NOT ELSE? END`;
-   *   - the binary operators and the clauses that can follow a column named `not`: `NOT AND?`,
-   *     `NOT LIKE?`, `WHERE NOT HAVING?`, `ON NOT WHERE?`, `EXECUTE IMMEDIATE NOT USING?`.
-   * `OptionalReferencesParserSuite` has a statement for each of them.
-   */
-  private[parser] val KEYWORDS_BEFORE_PARAMETER_MARKERS: Set[Int] = Set(
-    SqlBaseParser.ALL,
-    SqlBaseParser.AND,
-    SqlBaseParser.BETWEEN,
-    SqlBaseParser.DISTINCT,
-    SqlBaseParser.DIV,
-    SqlBaseParser.ELSE,
-    SqlBaseParser.FROM,
-    SqlBaseParser.HAVING,
-    SqlBaseParser.ILIKE,
-    SqlBaseParser.LIKE,
-    SqlBaseParser.LIMIT,
-    SqlBaseParser.OFFSET,
-    SqlBaseParser.OR,
-    SqlBaseParser.QUALIFY,
-    SqlBaseParser.RLIKE,
-    SqlBaseParser.SELECT,
-    SqlBaseParser.THEN,
-    SqlBaseParser.USING,
-    SqlBaseParser.VALUES,
-    SqlBaseParser.WHEN,
-    SqlBaseParser.WHERE)
-
-  /**
-   * Returns true if `tokens(index)` can end the name that an optional `?` follows: an identifier,
-   * a double-quoted identifier if they are enabled, a `)`, which can close an IDENTIFIER clause,
-   * or a keyword, which can be a non-reserved identifier. A keyword of
-   * [[KEYWORDS_BEFORE_PARAMETER_MARKERS]] is such a name only after a `.` or a `:`.
-   */
-  private def isNameBeforeOptionalMarker(
-      parser: SqlBaseParser,
-      tokens: java.util.List[Token],
-      index: Int): Boolean = {
-    val token = tokens.get(index)
-    token.getType match {
-      case SqlBaseParser.IDENTIFIER | SqlBaseParser.BACKQUOTED_IDENTIFIER |
-          SqlBaseParser.RIGHT_PAREN =>
-        true
-      case SqlBaseParser.DOUBLEQUOTED_STRING =>
-        parser.double_quoted_identifiers
-      case keyword if isKeyword(token) =>
-        !KEYWORDS_BEFORE_PARAMETER_MARKERS.contains(keyword) || {
-          var previous = index - 1
-          while (previous >= 0 && tokens.get(previous).getChannel != Token.DEFAULT_CHANNEL) {
-            previous -= 1
-          }
-          previous >= 0 && (tokens.get(previous).getType == SqlBaseParser.DOT ||
-            tokens.get(previous).getType == SqlBaseParser.COLON)
-        }
-      case _ =>
-        false
-    }
-  }
-
-  /** Returns true if the text of `token`, which is not an identifier, is a keyword. */
-  private def isKeyword(token: Token): Boolean = {
-    val text = token.getText
-    text.nonEmpty && Character.isLetter(text.charAt(0)) &&
-    text.forall(c => Character.isLetterOrDigit(c) || c == '_')
   }
 
   private case class AntlrCaches(atn: ATN) {
