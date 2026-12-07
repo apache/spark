@@ -9514,7 +9514,7 @@ object SQLConf {
         "from [min, max) toward zero. This never returns a positive max or a negative min and " +
         "returns zero twice as often as other values when the range spans zero. When false, " +
         "each integer in the closed range [min, max] is equally likely.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)

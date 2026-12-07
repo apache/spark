@@ -26,10 +26,10 @@ import scala.util.Random
 import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, Expression, Literal, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, Expression, Literal, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.WholeStageCodegenExec
@@ -555,12 +555,13 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     def stats(): DataFrame = spark.range(1000)
       .select(uniform(lit(-1), lit(1), lit(0)).alias("x"))
       .selectExpr("min(x)", "max(x)", "count(DISTINCT x)")
-    val closed = stats()
-    val legacy = withSQLConf(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key -> "true") {
-      stats()
-    }
-    // The flag is captured when the DataFrame is analyzed, not when it runs.
+    // The flag is captured when the DataFrame is analyzed, not when it runs. Build both
+    // DataFrames in each pass, so that each pass optimizes them under its own flag value.
     Seq("false", "true").foreach { flag =>
+      val closed = stats()
+      val legacy = withSQLConf(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key -> "true") {
+        stats()
+      }
       withSQLConf(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key -> flag) {
         checkAnswer(closed, Row(-1, 1, 3))
         checkAnswer(legacy, Row(0, 0, 1))
@@ -577,6 +578,27 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         }
       }
     }
+  }
+
+  test("uniform with a typed NULL bound folds to NULL") {
+    def draws(df: DataFrame): Int = df.queryExecution.optimizedPlan.flatMap { p =>
+      p.expressions.flatMap(_.collect { case _: UniformIntegralDraw => 1 })
+    }.sum
+    // A filter on the NULL draw prunes the scan.
+    val filtered = sql("SELECT * FROM range(10) WHERE uniform(CAST(NULL AS INT), 10, 0) > 5")
+    assert(draws(filtered) == 0)
+    assert(filtered.queryExecution.optimizedPlan.isInstanceOf[LocalRelation],
+      filtered.queryExecution.optimizedPlan)
+    checkAnswer(filtered, Seq.empty)
+    // A projection of the NULL draw is deterministic, so a filter above it is pushed below it.
+    val projected = sql(
+      "SELECT * FROM (SELECT id, uniform(CAST(NULL AS INT), 10, 0) AS u FROM range(10)) " +
+        "WHERE id = 1")
+    assert(draws(projected) == 0)
+    assert(projected.queryExecution.optimizedPlan.collectFirst {
+      case Project(_, _: Filter) => true
+    }.isDefined, projected.queryExecution.optimizedPlan)
+    checkAnswer(projected, Row(1L, null))
   }
 
   test("uniform with a bound that overflows fails when the query runs") {

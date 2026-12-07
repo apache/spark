@@ -214,8 +214,11 @@ object Randn {
       The provided numbers specifying the minimum and maximum values of the range must be constant.
       If both of these numbers have integral types, then the result will be an integer drawn from
       the closed range between them, given in either order, with each integer equally likely.
-      Otherwise the result lies between them and, after floating-point or decimal rounding, can
-      equal max; a DOUBLE result is not finite when the difference of the bounds overflows.
+      Otherwise the bounds are converted to DOUBLE and a value drawn between them is cast to
+      the result type, so rounding can make the result equal max or fall outside a bound that
+      DOUBLE or the result type cannot represent, a DECIMAL result type too narrow for the
+      value overflows as a cast to it does, and a DOUBLE result is not finite when the
+      difference of the bounds overflows.
   """,
   arguments = """
     Arguments:
@@ -252,6 +255,9 @@ case class Uniform(
     this(min, max, seedExpression, hideSeed = false)
 
   final override lazy val deterministic: Boolean = false
+  // RDG declares random values non-nullable, but a NULL bound or an overflowing cast to a DECIMAL
+  // result type makes uniform NULL. Building the replacement needs a resolved, constant seed.
+  override def nullable: Boolean = !resolved || replacement.nullable
   override def nodePatternsInternal(): Seq[TreePattern] =
     Seq(RUNTIME_REPLACEABLE, EXPRESSION_WITH_RANDOM_SEED)
 
@@ -372,8 +378,9 @@ object Uniform {
  * the partition is initialized, so that a draw in a branch that never runs cannot fail the query.
  * A range of n values takes `floor(n * nextDouble())` when n is at most
  * [[UniformIntegralDraw.MaxDoubleDrawRangeSize]], which keeps every offset's share within about
- * 2^-21 of the others, and otherwise the unsigned remainder by n of a 64-bit word, redrawing words
- * below 2^64 mod n so that every remainder is equally likely. The offset is added to the lower
+ * 2^-21 of the others, and otherwise the high 64 bits of a 64-bit word times n, redrawing words
+ * whose low 64 bits fall below 2^64 mod n so that every offset is equally likely (Lemire's
+ * multiply-high reduction, which avoids a division per row). The offset is added to the lower
  * bound with wrapping LONG arithmetic, which stays in range at the BIGINT limits.
  */
 case class UniformIntegralDraw(lower: Expression, upper: Expression, seedExpression: Expression)
@@ -385,6 +392,9 @@ case class UniformIntegralDraw(lower: Expression, upper: Expression, seedExpress
 
   override def dataType: DataType = LongType
   override def nullable: Boolean = lower.nullable || upper.nullable
+  // NULL exactly when a bound is NULL (the seed never is), so NullPropagation can fold a draw
+  // whose bound folded to NULL.
+  override def nullIntolerant: Boolean = true
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(LongType, LongType, TypeCollection(IntegerType, LongType))
@@ -428,19 +438,30 @@ case class UniformIntegralDraw(lower: Expression, upper: Expression, seedExpress
     val rejectBelowTerm = ctx.addMutableState(CodeGenerator.JAVA_LONG, "rejectBelow")
     ctx.addPartitionInitializationStatement(
       s"$rngTerm = new $rngClass(${seed}L + partitionIndex); $boundsReadTerm = false;")
+    // Keep the bookkeeping that runs once per partition out of the per-row method, so that wide
+    // projections of many draws stay small enough for the JIT to compile.
+    val readBounds = ctx.freshName("readUniformBounds")
+    val readBoundsFunc = ctx.addNewFunction(readBounds,
+      s"""
+         |private void $readBounds(boolean lowerIsNull, long lower, boolean upperIsNull,
+         |    long upper) {
+         |  $nullRangeTerm = lowerIsNull || upperIsNull;
+         |  if (!$nullRangeTerm) {
+         |    $loTerm = java.lang.Math.min(lower, upper);
+         |    $rangeSizeTerm = java.lang.Math.max(lower, upper) - $loTerm + 1L;
+         |    $rejectBelowTerm = $drawClass.rejectionThreshold($rangeSizeTerm);
+         |  }
+         |  $boundsReadTerm = true;
+         |}
+       """.stripMargin)
     val lowerGen = lower.genCode(ctx)
     val upperGen = upper.genCode(ctx)
     ev.copy(code = code"""
       if (!$boundsReadTerm) {
         ${lowerGen.code}
         ${upperGen.code}
-        $nullRangeTerm = ${lowerGen.isNull} || ${upperGen.isNull};
-        if (!$nullRangeTerm) {
-          $loTerm = java.lang.Math.min(${lowerGen.value}, ${upperGen.value});
-          $rangeSizeTerm = java.lang.Math.max(${lowerGen.value}, ${upperGen.value}) - $loTerm + 1L;
-          $rejectBelowTerm = $drawClass.rejectionThreshold($rangeSizeTerm);
-        }
-        $boundsReadTerm = true;
+        $readBoundsFunc(${lowerGen.isNull}, ${lowerGen.value}, ${upperGen.isNull},
+          ${upperGen.value});
       }
       boolean ${ev.isNull} = $nullRangeTerm;
       long ${ev.value} = -1L;
@@ -464,7 +485,7 @@ object UniformIntegralDraw {
   /** The largest range, in values, that takes one DOUBLE draw instead of a 64-bit draw. */
   val MaxDoubleDrawRangeSize: Long = 1L << 32
 
-  /** Unsigned 2^64 mod `rangeSize`: words below it would bias the unsigned remainder. */
+  /** Unsigned 2^64 mod `rangeSize`: words whose low product bits fall below it are redrawn. */
   def rejectionThreshold(rangeSize: Long): Long =
     if (rangeSize == 0L) 0L else java.lang.Long.remainderUnsigned(-rangeSize, rangeSize)
 
@@ -477,13 +498,17 @@ object UniformIntegralDraw {
       if (rangeSize == 0L) {
         word
       } else {
-        while (java.lang.Long.compareUnsigned(word, rejectBelow) < 0) {
+        while (java.lang.Long.compareUnsigned(word * rangeSize, rejectBelow) < 0) {
           word = rng.nextLong()
         }
-        java.lang.Long.remainderUnsigned(word, rangeSize)
+        unsignedMultiplyHigh(word, rangeSize)
       }
     }
   }
+
+  // Math.unsignedMultiplyHigh needs Java 18, and branch-4.x still builds with Java 17.
+  private def unsignedMultiplyHigh(x: Long, y: Long): Long =
+    Math.multiplyHigh(x, y) + ((x >> 63) & y) + ((y >> 63) & x)
 }
 
 @ExpressionDescription(

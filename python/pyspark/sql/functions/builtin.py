@@ -18613,9 +18613,11 @@ def uniform(
     specified range of numbers. The random seed is optional. The provided numbers specifying the
     minimum and maximum values of the range must be constant. If both of these numbers have
     integral types, then the result will be an integer drawn from the closed range between them,
-    given in either order, with each integer equally likely. Otherwise the result lies between
-    them and, after floating-point or decimal rounding, can equal max; a DOUBLE result is not
-    finite when the difference of the bounds overflows.
+    given in either order, with each integer equally likely. Otherwise the bounds are converted
+    to DOUBLE and a value drawn between them is cast to the result type, so rounding can make the
+    result equal max or fall outside a bound that DOUBLE or the result type cannot represent, a
+    DECIMAL result type too narrow for the value overflows as a cast to it does, and a DOUBLE
+    result is not finite when the difference of the bounds overflows.
 
     .. versionadded:: 4.0.0
 

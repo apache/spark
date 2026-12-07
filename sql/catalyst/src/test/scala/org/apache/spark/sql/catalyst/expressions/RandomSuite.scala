@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkArithmeticException, SparkFunSuite}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, LongType}
@@ -106,10 +106,16 @@ class RandomSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("UniformIntegralDraw rejects the words that would bias the 64-bit draw") {
     // A range of 3 * 2^62 + 1 values rejects about a quarter of all words. Without the rejection,
-    // the lowest 2^62 values would each be twice as likely and would take about half the results.
-    val values = drawRows(integralDraw(Long.MinValue, 1L << 62), 10000)
-    val share = values.count(_.asInstanceOf[Long] < Long.MinValue + (1L << 62)) / 10000.0
-    assert(share > 0.31 && share < 0.36, s"share $share is not about 1/3")
+    // the multiply-high reduction makes one offset in four twice as likely, which moves the shares
+    // of the residues mod 3 to 0.375, 0.3125 and 0.3125.
+    val rows = 30000
+    val values = drawRows(integralDraw(Long.MinValue, 1L << 62), rows).map(_.asInstanceOf[Long])
+    val share = values.count(_ < Long.MinValue + (1L << 62)) / rows.toDouble
+    assert(share > 0.32 && share < 0.347, s"share $share is not about 1/3")
+    val residueShares = values.groupBy(v => java.lang.Long.remainderUnsigned(v, 3L))
+      .map { case (k, vs) => k -> vs.size / rows.toDouble }
+    assert(residueShares.size == 3 && residueShares.values.forall(s => s > 0.32 && s < 0.347),
+      s"$residueShares")
   }
 
   test("UniformIntegralDraw takes the 64-bit draw above 2^32 values") {
@@ -147,6 +153,22 @@ class RandomSuite extends SparkFunSuite with ExpressionEvalHelper {
       Uniform(Literal(0), mapSize, Literal(0)) -> classOf[CreateMap]).foreach {
       case (uniform, boundClass) =>
         assert(uniform.replacement.exists(boundClass.isInstance), uniform.replacement)
+    }
+  }
+
+  test("UniformIntegralDraw reads a failing bound only when it draws its first row") {
+    // A uniform in a branch that never runs must not fail the query, so initializing the draw for
+    // a partition must not read its bounds.
+    val failingBound = IntegralDivide(Literal(1L), Literal(0L), NumericEvalContext(EvalMode.ANSI))
+    val draw = UniformIntegralDraw(Literal(0L), failingBound, Literal(0L))
+    val modes = Seq(CodegenObjectFactoryMode.NO_CODEGEN, CodegenObjectFactoryMode.CODEGEN_ONLY)
+    modes.foreach { mode =>
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString) {
+        val projection = MutableProjection.create(Seq(draw))
+        projection.initialize(0)
+        val e = intercept[SparkArithmeticException](projection(EmptyRow))
+        assert(e.getCondition == "DIVIDE_BY_ZERO", s"$mode: ${e.getMessage}")
+      }
     }
   }
 

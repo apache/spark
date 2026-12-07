@@ -77,7 +77,7 @@ SELECT bool_and(x BETWEEN unix_micros(now()) - 1000000 AND unix_micros(now())) A
 SELECT uniform(0, datediff(CAST('today' AS DATE), DATE'2020-01-01'), 0) IS NOT NULL AS result;
 SELECT uniform(0, datediff(try_cast('today' AS DATE), DATE'2020-01-01'), 0) IS NOT NULL AS result;
 SELECT min(x), max(x) FROM (SELECT uniform(0, size(map(1, 2, 3, 4)), 0) AS x FROM range(1000));
--- A bound that fails to evaluate fails only when a row draws from it.
+-- A bound that fails to evaluate does not fail the query in a branch that never runs.
 SELECT CASE WHEN id < 0 THEN uniform(0, 1 div 0, 0) END AS result FROM range(1);
 SELECT uniform(0, 2147483647 + 1, 0) AS result;
 SELECT uniform(NULL, 1, 0) AS result;
