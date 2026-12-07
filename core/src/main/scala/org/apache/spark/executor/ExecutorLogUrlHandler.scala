@@ -32,7 +32,8 @@ private[spark] class ExecutorLogUrlHandler(logUrlPattern: Option[String]) extend
   def applyPattern(
       logUrls: Map[String, String],
       attributes: Map[String, String]): Map[String, String] = {
-    logUrlPattern match {
+    // An empty pattern is treated as None, so an empty config value disables the custom log url.
+    logUrlPattern.filter(_.nonEmpty) match {
       case Some(pattern) => doApplyPattern(logUrls, attributes, pattern)
       case None => logUrls
     }
