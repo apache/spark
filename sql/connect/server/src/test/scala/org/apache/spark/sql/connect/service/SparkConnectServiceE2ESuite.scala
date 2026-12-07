@@ -21,9 +21,10 @@ import java.util.UUID
 import org.scalatest.concurrent.Eventually
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.connect.SparkConnectServerTest
 import org.apache.spark.sql.connect.config.Connect
+import org.apache.spark.sql.internal.SQLConf
 
 class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
 
@@ -308,6 +309,25 @@ class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
         }
         assert(error.getMessage.contains("IllegalStateException"))
       }
+    }
+  }
+
+  test("SPARK-62641: Client receives the error of a session that cannot apply server configs") {
+    val key = SQLConf.SHUFFLE_PARTITIONS.key
+    val serverConf = spark.sharedState.conf
+    try {
+      // A new session fails to build its SQL configs from the invalid server config, and the
+      // error handler must not fail again when it reads the configs of the session.
+      serverConf.set(key, "0")
+      withClient(sessionId = UUID.randomUUID().toString) { client =>
+        val error = intercept[SparkIllegalArgumentException] {
+          client.execute(buildPlan("SELECT 1")).toSeq
+        }
+        assert(error.getCause.isInstanceOf[SparkIllegalArgumentException])
+        assert(error.getCause.getMessage.contains(s"'0' in $key is invalid."))
+      }
+    } finally {
+      serverConf.remove(key)
     }
   }
 }
