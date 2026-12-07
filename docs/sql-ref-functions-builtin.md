@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Built-in Functions
-displayTitle: Built-in Functions
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -140,3 +139,8 @@ user-defined function that may share the same name.
 {% include_api_gen generated-st-funcs-table.html %}
 #### Examples
 {% include_api_gen generated-st-funcs-examples.html %}
+
+### Vector Functions
+{% include_api_gen generated-vector-funcs-table.html %}
+#### Examples
+{% include_api_gen generated-vector-funcs-examples.html %}

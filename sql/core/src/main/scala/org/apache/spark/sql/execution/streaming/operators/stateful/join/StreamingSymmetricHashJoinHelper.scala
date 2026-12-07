@@ -23,12 +23,16 @@ import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.{RDD, ZippedPartitionsBaseRDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.analysis.StreamingJoinHelper
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, BoundReference, Expression, NamedExpression, PredicateHelper}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Between, BinaryComparison, BoundReference, Cast, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, NamedExpression, PredicateHelper, TimestampAddInterval}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_DAY
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
 import org.apache.spark.sql.execution.streaming.state.{StateStoreCheckpointInfo, StateStoreCoordinatorRef, StateStoreProviderId}
+import org.apache.spark.sql.types.{CalendarIntervalType, DayTimeIntervalType, TimestampType}
+import org.apache.spark.unsafe.types.CalendarInterval
 
 
 /**
@@ -50,16 +54,19 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    *
    * @param stateWatermark Current batch's eviction watermark. Entries with timestamp
    *                       at or below this value are eligible for eviction in this batch.
-   * @param prevStateWatermark Previous batch's eviction watermark, i.e. the watermark
-   *                           used for filtering late events in the current batch.
-   *                           Entries with timestamp at or below this value were already
-   *                           evicted in prior batches, so the effective range of entries
-   *                           to evict in this batch is `(prevStateWatermark, stateWatermark]`.
-   *                           State manager implementations can leverage this lower bound
-   *                           to optimize eviction (e.g. narrowing the scan range to skip
-   *                           already-evicted entries). `None` means we do not have a known
-   *                           lower bound (e.g. the first batch after restart), in which
-   *                           case eviction must consider all entries up to `stateWatermark`.
+   * @param prevStateWatermark Safe exclusive lower bound in the same timestamp domain as
+   *                           `stateWatermark`. It is derived from a prior eviction cutoff
+   *                           only when prior eviction and late-input filtering prove that
+   *                           the skipped range is empty: entries at or below this value
+   *                           were already evicted, and newly admitted rows cannot land
+   *                           there. The effective range of entries to evict in this batch
+   *                           is `(prevStateWatermark, stateWatermark]`. State manager
+   *                           implementations can leverage this lower bound to optimize
+   *                           eviction (e.g. narrowing the scan range to skip already-evicted
+   *                           entries). `None` means we do not have a known lower bound, or
+   *                           cannot prove that late-input filtering excludes newly admitted
+   *                           rows at or below it. In that case eviction must consider all
+   *                           entries up to `stateWatermark`.
    */
   case class JoinStateKeyWatermarkPredicate(
       expr: Expression,
@@ -162,7 +169,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
-      allowMultipleEventTimeColumns: Boolean): (Option[Long], Option[Long]) = {
+      allowMultipleEventTimeColumns: Boolean,
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): (Option[Long], Option[Long]) = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -189,7 +198,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
-          eventTimeWatermarkForEviction)
+          eventTimeWatermarkForEviction,
+          inexactTermsAsExact,
+          seesThroughUnixTimeFunctions)
       } else {
         None
       }
@@ -210,7 +221,9 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
-      useFirstEventTimeColumn: Boolean): JoinStateWatermarkPredicates = {
+      useFirstEventTimeColumn: Boolean,
+      inexactTermsAsExact: Boolean,
+      seesThroughUnixTimeFunctions: Boolean): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -238,25 +251,45 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           oneSideJoinKeys(joinKeyOrdinalForWatermark.get).nullable)
         val expr = watermarkExpression(Some(keyExprWithWatermark), eventTimeWatermarkForEviction)
         expr.map { e =>
+          // V4 can skip keys at or below the previous watermark only if late-input filtering
+          // rejects new rows in that range on this same key. A watermark on the other input's
+          // equality key can drive eviction even when this input has no watermark, or has one
+          // on a different column. New rows can then pass late-input filtering with keys
+          // already eligible for eviction. V4 must scan from the beginning to find them;
+          // otherwise, outer joins can fail to emit null rows for these unmatched inputs.
+          val prevStateKeyWatermark =
+            if (oneSideInputAttributes.find(_.metadata.contains(delayKey))
+              .exists(oneSideJoinKeys(joinKeyOrdinalForWatermark.get).semanticEquals)) {
+              eventTimeWatermarkForLateEvents
+            } else {
+              None
+            }
           // watermarkExpression only provides the expression when eventTimeWatermarkForEviction
-          // is defined
+          // is defined.
           JoinStateKeyWatermarkPredicate(
             e,
             eventTimeWatermarkForEviction.get,
-            eventTimeWatermarkForLateEvents)
+            prevStateKeyWatermark)
         }
       } else if (isWatermarkDefinedOnInput) { // case 2 in the StreamingSymmetricHashJoinExec docs
         val stateValueWatermark = StreamingJoinHelper.getStateValueWatermark(
           attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
           attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
           condition,
-          eventTimeWatermarkForEviction)
-        val prevStateValueWatermark = eventTimeWatermarkForLateEvents.flatMap { _ =>
+          eventTimeWatermarkForEviction,
+          inexactTermsAsExact,
+          seesThroughUnixTimeFunctions)
+        // A row can pass late-input filtering but already be eligible for eviction in this batch.
+        // When the previous join-derived state cutoff is ahead of the late-input watermark, a new
+        // row can fall at or below that cutoff. V4 must scan from the beginning to find such rows.
+        val prevStateValueWatermark = eventTimeWatermarkForLateEvents.flatMap { lateWatermark =>
           StreamingJoinHelper.getStateValueWatermark(
             attributesToFindStateWatermarkFor = AttributeSet(oneSideInputAttributes),
             attributesWithEventWatermark = AttributeSet(otherSideInputAttributes),
             condition,
-            eventTimeWatermarkForLateEvents)
+            eventTimeWatermarkForLateEvents,
+            inexactTermsAsExact,
+            seesThroughUnixTimeFunctions).filter(_ <= lateWatermark)
         }
         val inputAttributeWithWatermark = oneSideInputAttributes.find(_.metadata.contains(delayKey))
         val expr = watermarkExpression(inputAttributeWithWatermark, stateValueWatermark)
@@ -275,6 +308,95 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     val rightStateWatermarkPredicate =
       getOneSideStateWatermarkPredicate(rightAttributes, rightKeys, leftAttributes)
     JoinStateWatermarkPredicates(leftStateWatermarkPredicate, rightStateWatermarkPredicate)
+  }
+
+  /**
+   * For the right input of a left semi join, cutoffs at the late-events watermark that are exact
+   * today: no left row that passes late filtering can match a right row at or below them. Returns
+   * a predicate on the right join key and a predicate on the right input row, either of which
+   * can be absent.
+   *
+   * The key cutoff applies when the left input's late-filtered column is the left join key at an
+   * ordinal: the right key at that ordinal must then be above the late-events watermark. The
+   * value cutoff is on the right event time, solved only from conjuncts that compare it with the
+   * left input's late-filtered column, each shifted only by literal intervals without a month
+   * part, and with no cast other than one from timestamp to timestamp. A day part counts only in
+   * a time zone with a fixed offset, such as UTC, where Spark adds a day as 24 hours. These
+   * cutoffs use the earlier counting, which counts every day as 24 hours and reads a truncating
+   * cast as exact, so an interval with whole days in a time zone with daylight saving time, or a
+   * truncating cast, gives none here. Under either counting, a bound on another right column
+   * gives none either, since the join applies it to the right event time.
+   * TODO(SPARK-61344): derive an exact cutoff from a bound on another right column. Using the
+   * lower cutoffs of new checkpoints for whole days and casts here is separate open work.
+   */
+  def getLeftSemiExactRightCutoffs(
+      leftAttributes: Seq[Attribute],
+      rightAttributes: Seq[Attribute],
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression],
+      condition: Option[Expression],
+      eventTimeWatermarkForLateEvents: Option[Long],
+      useFirstEventTimeColumn: Boolean): (Option[Expression], Option[Expression]) = {
+    // The column the left input's late filter compares with the late-events watermark.
+    val leftLateFiltered = WatermarkSupport.findEventTimeColumn(leftAttributes,
+      allowMultipleEventTimeColumns = useFirstEventTimeColumn)
+    val rightEventTime = WatermarkSupport.findEventTimeColumn(rightAttributes,
+      allowMultipleEventTimeColumns = useFirstEventTimeColumn)
+
+    val keyCutoff = leftLateFiltered.flatMap { column =>
+      leftKeys.indexWhere(_.semanticEquals(column)) match {
+        case ordinal if ordinal >= 0 =>
+          val rightKey = BoundReference(
+            ordinal, rightKeys(ordinal).dataType, rightKeys(ordinal).nullable)
+          watermarkExpression(Some(rightKey), eventTimeWatermarkForLateEvents)
+        case _ => None
+      }
+    }
+
+    // Whether the expression is the column shifted only by literal intervals that the solver
+    // counts exactly: no months, and whole days only where the zone that the shift adds them in
+    // has a fixed offset. Elsewhere a day can be 23 or 25 hours, but the solver counts 24.
+    def addsDaysExactly(shift: TimestampAddInterval): Boolean =
+      shift.timeZoneId.exists(zone => DateTimeUtils.getZoneId(zone).getRules.isFixedOffset)
+    def isExactShiftOf(e: Expression, column: Attribute): Boolean = e match {
+      case a: Attribute => a.semanticEquals(column)
+      case Cast(child, TimestampType, _, _) if child.dataType == TimestampType =>
+        isExactShiftOf(child, column)
+      case s @ TimestampAddInterval(start, Literal(micros: Long, _: DayTimeIntervalType), _) =>
+        (-MICROS_PER_DAY < micros && micros < MICROS_PER_DAY || addsDaysExactly(s)) &&
+          isExactShiftOf(start, column)
+      case s @ TimestampAddInterval(start, Literal(i: CalendarInterval, CalendarIntervalType), _) =>
+        i.months == 0 && (i.days == 0 || addsDaysExactly(s)) && isExactShiftOf(start, column)
+      case _ => false
+    }
+    def conjuncts(e: Expression): Seq[Expression] = e match {
+      case And(left, right) => conjuncts(left) ++ conjuncts(right)
+      case Between(input, lower, upper, _) =>
+        Seq(GreaterThanOrEqual(input, lower), LessThanOrEqual(input, upper))
+      case other => Seq(other)
+    }
+    val valueCutoff = for {
+      left <- leftLateFiltered
+      right <- rightEventTime
+      watermark <- eventTimeWatermarkForLateEvents
+      cutoff <- condition.toSeq.flatMap(conjuncts).filter {
+        case c: BinaryComparison =>
+          isExactShiftOf(c.left, right) && isExactShiftOf(c.right, left) ||
+            isExactShiftOf(c.left, left) && isExactShiftOf(c.right, right)
+        case _ => false
+      }.flatMap { conjunct =>
+        // These conjuncts shift a column only by literal intervals without months, add whole
+        // days only in a zone with a fixed offset, where a day is 24 hours, and cast only from
+        // TIMESTAMP to TIMESTAMP, so the earlier counting is exact for them. They go through
+        // no unix time function.
+        StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(right)),
+          AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true,
+          seesThroughUnixTimeFunctions = false)
+      }.maxOption
+      expr <- watermarkExpression(Some(right), Some(cutoff))
+    } yield expr
+
+    (keyCutoff, valueCutoff)
   }
 
   private[join] def findJoinKeyOrdinalForWatermark(

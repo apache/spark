@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Sketch-Based Approximate Functions
-displayTitle: Sketch-Based Approximate Functions
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -1115,11 +1114,25 @@ SELECT kll_sketch_get_quantile_bigint(
   ARRAY(0.25, 0.5, 0.75, 0.95))
 FROM VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10) tab(col);
 -- Result: Array of values at 25th, 50th, 75th, and 95th percentiles
+
+-- An empty sketch, here of a group whose values are all NULL, returns NULL
+SELECT kll_sketch_get_quantile_bigint(kll_sketch_agg_bigint(col), 0.5)
+FROM VALUES (CAST(NULL AS BIGINT)) tab(col);
+-- Result: NULL
 ```
 
 **Errors:**
-- Throws an error if rank values are outside [0.0, 1.0].
-- Returns NULL if the input sketch is NULL.
+- Throws an error if rank values are outside [0.0, 1.0], also for an empty sketch.
+
+**Notes:**
+- A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+- An empty sketch returns NULL, for a scalar rank or a rank array. `kll_sketch_agg_*` returns an
+  empty sketch when it has no non-NULL input values, such as for a group whose values are all
+  NULL or for no input rows.
+- NULL elements in a rank array already typed as ARRAY&lt;DOUBLE&gt; are treated as 0.0,
+  requesting the minimum quantile. For example, `ARRAY(0.5D, NULL)` is accepted.
+  A NULL-containing array that needs an implicit element cast, such as `ARRAY(0.5, NULL)`,
+  fails analysis.
 
 ---
 
@@ -1137,9 +1150,11 @@ kll_sketch_get_rank_double(sketch, value)
 | Argument | Type | Description |
 |----------|------|-------------|
 | `sketch` | BINARY | A KLL sketch of the corresponding type |
-| `value` | Corresponding type (BIGINT, FLOAT, or DOUBLE) | The value to find the rank for |
+| `value` | Corresponding type (BIGINT, FLOAT, or DOUBLE), or ARRAY of that type | Value(s) to find the rank for |
 
-Returns a DOUBLE representing the normalized rank between 0.0 and 1.0.
+Returns normalized ranks between 0.0 and 1.0:
+- If `value` is a scalar: Returns DOUBLE
+- If `value` is an array: Returns ARRAY&lt;DOUBLE&gt; of the same length
 
 **Examples:**
 ```sql
@@ -1148,6 +1163,14 @@ SELECT kll_sketch_get_rank_bigint(kll_sketch_agg_bigint(col), 3)
 FROM VALUES (1), (2), (3), (4), (5), (6), (7) tab(col);
 -- Result: approximately 0.43 (3 is around the 43rd percentile)
 ```
+
+**Notes:**
+- A NULL sketch, scalar NULL value, or NULL value array returns NULL.
+- NULL elements in a value array already typed with the matching element type (BIGINT, FLOAT,
+  or DOUBLE) are treated as zero, returning the rank of zero. For example, `ARRAY(3L, NULL)`
+  is accepted by `kll_sketch_get_rank_bigint`.
+  A NULL-containing array that needs an implicit element cast fails analysis: `ARRAY(3, NULL)`
+  for the bigint getter, or `ARRAY(3.0, NULL)` for the float and double getters.
 
 ---
 

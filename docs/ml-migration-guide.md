@@ -1,7 +1,6 @@
 ---
 layout: global
 title: "Migration Guide: MLlib (Machine Learning)"
-displayTitle: "Migration Guide: MLlib (Machine Learning)"
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -77,7 +76,7 @@ There are no deprecations.
 **Deprecations**
 
 * [SPARK-11215](https://issues.apache.org/jira/browse/SPARK-11215):
-`labels` in `StringIndexerModel` is deprecated and will be removed in 3.1.0. Use `labelsArray` instead.
+`labels` in `StringIndexerModel` is deprecated. Use `labelsArray` instead.
 * [SPARK-25758](https://issues.apache.org/jira/browse/SPARK-25758):
 `computeCost` in `BisectingKMeansModel` is deprecated and will be removed in future versions. Use `ClusteringEvaluator` instead.
 
