@@ -27,8 +27,9 @@ import scala.util.Random
 
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, ExpressionEvalHelper, Literal}
-import org.apache.spark.sql.catalyst.expressions.variant.{VariantExpressionEvalUtils, VariantGet}
+import org.apache.spark.sql.catalyst.expressions.variant.{VariantExplode, VariantExpressionEvalUtils, VariantGet}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.errors.QueryExecutionErrors.toSQLId
 import org.apache.spark.sql.execution.WholeStageCodegenExec
 import org.apache.spark.sql.functions._
@@ -212,6 +213,15 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
       sql("SELECT to_json(variant_delete(parse_json('[1, 2, 3]'), '$[1]'))"),
       rows("[1,3]"))
 
+    Seq(false, true).foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+        val input = Seq("""{"a\nb":1,"a\\nb":2}""").toDF("json")
+        checkAnswer(
+          input.selectExpr("""to_json(variant_delete(parse_json(json), r"$['a\nb']"))"""),
+          rows(if (legacy) """{"a\nb":1}""" else """{"a\\nb":2}"""))
+      }
+    }
+
     checkAnswer(
       sql("SELECT to_json(variant_delete(CAST(NULL AS VARIANT), '$.a'))"),
       rows(null))
@@ -228,11 +238,12 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         sql("SELECT variant_delete(parse_json('{}'))").collect()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("variant_delete"),
         "expectedNum" -> "> 1",
         "actualNum" -> "1",
-        "docroot" -> "https://spark.apache.org/docs/latest"))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("non-literal variant_delete") {
@@ -776,6 +787,15 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
       sql("SELECT to_json(variant_pick(parse_json('{\"a\": 1}'), '$'))"),
       rows("""{"a":1}"""))
 
+    Seq(false, true).foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+        val input = Seq("""{"a\nb":1,"a\\nb":2}""").toDF("json")
+        checkAnswer(
+          input.selectExpr("""to_json(variant_pick(parse_json(json), r"$['a\nb']"))"""),
+          rows(if (legacy) """{"a\\nb":2}""" else """{"a\nb":1}"""))
+      }
+    }
+
     // The String* DataFrame-API overload compiles each path to a literal.
     val df = Seq("""{"a": 1, "b": 2, "c": 3}""").toDF("json")
     checkAnswer(
@@ -807,11 +827,12 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         sql("SELECT variant_pick(parse_json('{}'))").collect()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("variant_pick"),
         "expectedNum" -> "> 1",
         "actualNum" -> "1",
-        "docroot" -> "https://spark.apache.org/docs/latest"))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("variant_pick with dynamic paths") {
@@ -1208,6 +1229,15 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     )
   }
 
+  test("recursive variant_explode reuses its iterator") {
+    val input = VariantExpressionEvalUtils.parseJson(UTF8String.fromString("[1,2]"))
+    val output = VariantExplode.variantExplodeRecursive(input, isNull = false)
+    val iterator = output.iterator
+    assert(!iterator.isEmpty)
+    assert(output.iterator eq iterator)
+    assert(iterator.size == 2)
+  }
+
   test("variant_explode") {
     def check(input: String, expected: Seq[Row]): Unit = {
       withView("v") {
@@ -1228,6 +1258,185 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         check("""{"a": [1, 2, 3], "b": true}""", Seq(Row(0, "a", "[1,2,3]"), Row(1, "b", "true")))
         check("""[null, "hello", {}]""",
           Seq(Row(0, null, "null"), Row(1, null, "\"hello\""), Row(2, null, "{}")))
+
+        val nonRecursive = sql(
+          """SELECT * FROM variant_explode(parse_json('{"a": [1]}'), false)""")
+        assert(nonRecursive.schema.fieldNames.toSeq == Seq("pos", "key", "value"))
+        checkAnswer(
+          nonRecursive.selectExpr("pos", "key", "to_json(value)"),
+          Seq(Row(0, "a", "[1]")))
+
+        val recursiveExpected = Seq(
+          Row("$.a", 0, "a", """[1,{"b":2}]"""),
+          Row("$.a[0]", 0, null, "1"),
+          Row("$.a[1]", 1, null, """{"b":2}"""),
+          Row("$.a[1].b", 0, "b", "2"),
+          Row("$.c", 1, "c", """{"d":[3]}"""),
+          Row("$.c.d", 0, "d", "[3]"),
+          Row("$.c.d[0]", 0, null, "3"))
+        Seq("variant_explode", "variant_explode_outer").foreach { function =>
+          checkAnswer(
+            sql(s"""
+              |SELECT path, pos, key, to_json(value)
+              |FROM $function(
+              |  parse_json('{"a": [1, {"b": 2}], "c": {"d": [3]}}'),
+              |  recursive => true)
+              |""".stripMargin),
+            recursiveExpected)
+        }
+
+        checkAnswer(
+          sql("""
+            |SELECT path, pos, key, to_json(value)
+            |FROM variant_explode(parse_json('[{"a": 1}, 2]'), true)
+            |""".stripMargin),
+          Seq(
+            Row("$[0]", 0, null, """{"a":1}"""),
+            Row("$[0].a", 0, "a", "1"),
+            Row("$[1]", 1, null, "2")))
+
+        // Keys that are not dot-safe use bracket notation.
+        checkAnswer(
+          sql("""
+            |SELECT path, key, to_json(value)
+            |FROM variant_explode(to_variant_object(
+            |  map('a.b', 1, 'a[b', 2, 'a."b', 3, '', 4)), true)
+            |""".stripMargin),
+          Seq(
+            Row("""$['a.b']""", "a.b", "1"),
+            Row("""$['a[b']""", "a[b", "2"),
+            Row("""$['a."b']""", """a."b""", "3"),
+            Row("""$['']""", "", "4")))
+
+        // Bracketed keys escape `\` and `'`; `"` is left literal.
+        checkAnswer(
+          sql("""SELECT path, key FROM variant_explode(
+            |  to_variant_object(map('a''b', 1)), true)""".stripMargin),
+          Seq(Row("""$['a\'b']""", "a'b")))
+        checkAnswer(
+          sql("""SELECT path, key FROM variant_explode(
+            |  to_variant_object(map('a"''b', 1)), true)""".stripMargin),
+          Seq(Row("""$['a"\'b']""", """a"'b""")))
+        checkAnswer(
+          sql("""SELECT path, key FROM variant_explode(
+            |  to_variant_object(map('a\\b', 1)), true)""".stripMargin),
+          Seq(Row("""$['a\\b']""", """a\b""")))
+        checkAnswer(
+          sql("""SELECT path, key FROM variant_explode(
+            |  to_variant_object(map('0', 1)), true)""".stripMargin),
+          Seq(Row("""$['0']""", "0")))
+
+        // Short control escapes (`\b \t \n \f \r`). The keys hold real control chars, injected
+        // into the map so no SQL/JSON escape layer intervenes.
+        val (bsp, tabc, lfc, ffc, crc) = ("\b", "\t", "\n", "\f", "\r")
+        checkAnswer(
+          sql(s"SELECT path FROM variant_explode(to_variant_object(map(" +
+            s"'a${bsp}b', 1, 'a${tabc}c', 2, 'a${lfc}d', 3, 'a${ffc}e', 4, 'a${crc}g', 5)), true)"),
+          Seq(
+            Row("""$['a\bb']"""),
+            Row("""$['a\tc']"""),
+            Row("""$['a\nd']"""),
+            Row("""$['a\fe']"""),
+            Row("""$['a\rg']""")))
+
+        // Other controls use `\uXXXX` (vertical tab U+000B, injected as a real char); the expected
+        // path is split around `\u` so Scala leaves it literal.
+        val vtab = 11.toChar
+        checkAnswer(
+          sql(s"SELECT path FROM variant_explode(to_variant_object(map('a${vtab}b', 1)), true)"),
+          Seq(Row("$['a\\" + "u000bb']")))
+
+        withView("variant_explode_round_trip") {
+          Seq(Map(
+            "a'\"b" -> Seq(1),
+            "a\\nb" -> Seq(2),
+            "a\b\f\n\r\tb" -> Seq(3),
+            s"a${vtab}b" -> Seq(4),
+            "" -> Seq(5),
+            "a.b" -> Seq(6))).toDF("input")
+            .selectExpr("to_variant_object(input) AS v")
+            .createOrReplaceTempView("variant_explode_round_trip")
+          Seq("variant_explode", "variant_explode_outer").foreach { function =>
+            checkAnswer(
+              sql(s"""
+                |SELECT to_json(value), to_json(variant_get(v, path, 'variant'))
+                |FROM variant_explode_round_trip, LATERAL $function(v, true)
+                |""".stripMargin),
+              (1 to 6).flatMap { value =>
+                Seq(Row(s"[$value]", s"[$value]"), Row(value.toString, value.toString))
+              })
+          }
+        }
+
+        // scalastyle:off nonascii
+        checkAnswer(
+          sql("""
+            |SELECT path, key, to_json(value)
+            |FROM variant_explode(parse_json('{"你好": 5}'), true)
+            |""".stripMargin),
+          Seq(Row("$.你好", "你好", "5")))
+
+        checkAnswer(
+          sql("""
+            |SELECT path, key, to_json(value)
+            |FROM variant_explode(parse_json('{"键.名": 5}'), true)
+            |""".stripMargin),
+          Seq(Row("""$['键.名']""", "键.名", "5")))
+        // scalastyle:on nonascii
+
+        // A single path can mix representations per segment: dot for dot-safe keys, bracket for
+        // the rest, and `[i]` for array indices.
+        checkAnswer(
+          sql("""
+            |SELECT path, to_json(value)
+            |FROM variant_explode(parse_json('{"a": {"b c": [{"d.e": 1}]}}'), true)
+            |""".stripMargin),
+          Seq(
+            Row("$.a", """{"b c":[{"d.e":1}]}"""),
+            Row("""$.a['b c']""", """[{"d.e":1}]"""),
+            Row("""$.a['b c'][0]""", """{"d.e":1}"""),
+            Row("""$.a['b c'][0]['d.e']""", "1")))
+
+        checkAnswer(
+          sql("""
+            |SELECT path, to_json(value)
+            |FROM variant_explode(parse_json('{"a": {"b''c": {"d e": [1]}}}'), true)
+            |""".stripMargin),
+          Seq(
+            Row("$.a", """{"b'c":{"d e":[1]}}"""),
+            Row("""$.a['b\'c']""", """{"d e":[1]}"""),
+            Row("""$.a['b\'c']['d e']""", "[1]"),
+            Row("""$.a['b\'c']['d e'][0]""", "1")))
+
+        checkAnswer(
+          sql("SELECT * FROM variant_explode(parse_json('[]'), true)"),
+          Nil)
+        Seq(
+          "parse_json('[]')",
+          "CAST(NULL AS VARIANT)",
+          "parse_json('null')",
+          "parse_json('1')").foreach { input =>
+          checkAnswer(
+            sql(s"SELECT * FROM variant_explode_outer($input, true)"),
+            Seq(Row(null, null, null, null)))
+        }
+
+        val nonFoldable = intercept[AnalysisException] {
+          sql("""
+            |SELECT *
+            |FROM VALUES (true) AS t(recursive),
+            |LATERAL variant_explode(parse_json('[1]'), recursive)
+            |""".stripMargin)
+        }
+        assert(nonFoldable.getCondition == "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT")
+
+        val nullRecursive = intercept[AnalysisException] {
+          sql("""
+            |SELECT *
+            |FROM variant_explode(parse_json('[1]'), CAST(NULL AS BOOLEAN))
+            |""".stripMargin)
+        }
+        assert(nullRecursive.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_NULL")
       }
     }
   }
@@ -1543,6 +1752,158 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     for (expr <- Seq("schema_of_variant", "schema_of_variant_agg")) {
       val q = s"""select $expr(parse_json('{"STRUCT": {"!special!": true}}'))"""
       checkAnswer(sql(q), Row("""OBJECT<STRUCT: OBJECT<`!special!`: BOOLEAN>>"""))
+    }
+  }
+
+  private def withVariantEvents(f: => Unit): Unit = withTempView("events") {
+    sql("""SELECT event_id, parse_json(j) AS payload FROM VALUES
+          |  (1, '{"user_id": 42, "country": "US"}'),
+          |  (2, '{"user_id": null, "country": "DE"}'),
+          |  (3, '{"country": "FR"}'),
+          |  (4, '{"user_id": 0, "country": "JP"}') AS t(event_id, j)""".stripMargin)
+      .createOrReplaceTempView("events")
+    f
+  }
+
+  private val notNullUserIdQuery =
+    """SELECT event_id, p.user_id, p.user_id IS NULL FROM (
+      |  SELECT DISTINCT event_id, payload::STRUCT<user_id: BIGINT NOT NULL, country: STRING> AS p
+      |  FROM events)""".stripMargin
+
+  test("SPARK-61831: cast from variant to a type with a non-nullable nested slot fails analysis") {
+    withVariantEvents {
+      def assertRejected(
+          df: => DataFrame,
+          condition: String = "DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET"): Unit = {
+        val e = intercept[AnalysisException](df.collect())
+        assert(e.getCondition == condition, e.getMessage)
+        if (condition.endsWith("CAST_VARIANT_TO_NON_NULLABLE_TARGET")) {
+          assert(e.getMessageParameters.get("config") ==
+            s"\"${SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key}\"")
+        } else {
+          assert(!e.getMessage.contains(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key),
+            e.getMessage)
+        }
+      }
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          // The JSON null (row 2) and the missing key (row 3) would put NULL in user_id.
+          assertRejected(sql(notNullUserIdQuery))
+          Seq("CAST", "TRY_CAST").foreach { castFn =>
+            Seq(
+              "STRUCT<user_id: BIGINT NOT NULL, country: STRING>",
+              "STRUCT<user_id: BIGINT, c: STRUCT<x: INT NOT NULL>>",
+              "ARRAY<STRUCT<user_id: BIGINT NOT NULL>>",
+              "MAP<STRING, STRUCT<user_id: BIGINT NOT NULL>>",
+              // A nullable FILE field is a valid target, so the other field selects this error.
+              "STRUCT<f: FILE, user_id: BIGINT NOT NULL>",
+              // A missing key leaves even a VARIANT field NULL.
+              "STRUCT<user_id: VARIANT NOT NULL>").foreach { t =>
+              assertRejected(sql(s"SELECT $castFn(payload AS $t) FROM events"))
+            }
+            // A VARIANT nested in a struct goes through the same check. Its cast can fail for other
+            // reasons as well, so it reports the generic error.
+            assertRejected(sql(s"SELECT $castFn(named_struct('v', payload) AS " +
+              "STRUCT<v: STRUCT<user_id: BIGINT NOT NULL>>) FROM events"),
+              "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+            // VARIANT cannot be cast to a map with an INT key at all, so a non-nullable slot does
+            // not select the dedicated error and the legacy conf is not named.
+            assertRejected(sql(s"SELECT $castFn(payload AS STRUCT<m: MAP<INT, BIGINT> NOT NULL>) " +
+              "FROM events"), "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+            // The legacy conf does not allow a FILE in a non-nullable slot, so it is not named.
+            Seq("STRUCT<f: FILE NOT NULL>", "STRUCT<f: FILE NOT NULL, user_id: BIGINT NOT NULL>")
+              .foreach { t =>
+                assertRejected(sql(s"SELECT $castFn(payload AS $t) FROM events"),
+                  "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+              }
+          }
+          val intKeyMap = MapType(IntegerType, LongType, valueContainsNull = false)
+          Seq(intKeyMap, StructType(Seq(StructField("m", intKeyMap)))).foreach { t =>
+            assertRejected(sql("SELECT payload FROM events").select(col("payload").cast(t)),
+              "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+          }
+          // Non-nullable array elements and map values: [1, null] and {"a": null}.
+          val arrayDf = sql("SELECT parse_json('[1, null]') AS v")
+          val mapDf = sql("""SELECT parse_json('{"a": null}') AS v""")
+          assertRejected(arrayDf.select(col("v").cast(ArrayType(LongType, containsNull = false))))
+          assertRejected(
+            mapDf.select(col("v").cast(MapType(StringType, LongType, valueContainsNull = false))))
+          // An element that is an array is NULL for a JSON null, even if its elements are VARIANT.
+          assertRejected(sql("SELECT parse_json('[[1], null]') AS v").select(col("v").cast(
+            ArrayType(ArrayType(VariantType, containsNull = false), containsNull = false))))
+
+          // A non-nullable VARIANT element or value holds a variant null for a JSON null, so
+          // these casts are accepted.
+          checkAnswer(arrayDf.select(col("v").cast(ArrayType(VariantType, containsNull = false))
+            .as("a")).selectExpr("transform(a, x -> to_json(x))"), Row(Seq("1", "null")))
+          checkAnswer(mapDf.select(col("v")
+            .cast(MapType(StringType, VariantType, valueContainsNull = false)).as("m"))
+            .selectExpr("to_json(m['a'])", "m['a'] IS NULL"), Row("null", false))
+          val nestedVariantArray = StructType(Seq(
+            StructField("a", ArrayType(VariantType, containsNull = false))))
+          checkAnswer(sql("""SELECT parse_json('{"a": [1, null]}') AS v""")
+            .select(col("v").cast(nestedVariantArray).as("s"))
+            .selectExpr("transform(s.a, x -> to_json(x))"), Row(Seq("1", "null")))
+
+          // Nullable targets are still accepted, keep the NULLs and keep the genuine 0 (row 4).
+          val expected =
+            Seq(Row(1, 42L, false), Row(2, null, true), Row(3, null, true), Row(4, 0L, false))
+          checkAnswer(sql(notNullUserIdQuery.replace("BIGINT NOT NULL", "BIGINT")), expected)
+          checkAnswer(sql(
+            """SELECT event_id, p.user_id, p.user_id IS NULL FROM (
+              |  SELECT DISTINCT event_id, variant_get(payload, '$',
+              |    'STRUCT<user_id: BIGINT NOT NULL, country: STRING>') AS p
+              |  FROM events)""".stripMargin), expected)
+          checkAnswer(sql("SELECT parse_json('[1, null]')::ARRAY<BIGINT>"), Row(Seq(1L, null)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-61831: the dedicated error names the variant source and the full target type") {
+    val config = s"\"${SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key}\""
+    withVariantEvents {
+      val structTarget = "STRUCT<user_id: BIGINT NOT NULL, country: STRING>"
+      val castExpr = s"CAST(payload AS $structTarget)"
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT $castExpr FROM events").collect()
+        },
+        condition = "DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+        sqlState = "42K09",
+        parameters = Map(
+          "sqlExpr" -> "\"payload\"",
+          "srcType" -> "\"VARIANT\"",
+          "targetType" -> s"\"${structTarget}\"",
+          "config" -> config),
+        context = ExpectedContext(fragment = castExpr, start = 7, stop = 6 + castExpr.length))
+    }
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT parse_json('[1, null]') AS v")
+          .select(col("v").cast(ArrayType(LongType, containsNull = false))).collect()
+      },
+      condition = "DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+      sqlState = "42K09",
+      parameters = Map(
+        "sqlExpr" -> "\"v\"",
+        "srcType" -> "\"VARIANT\"",
+        "targetType" -> "\"ARRAY<BIGINT>\"",
+        "config" -> config),
+      context =
+        ExpectedContext(fragment = "cast", callSitePattern = getCurrentClassCallSitePattern))
+  }
+
+  test("SPARK-61831: with the legacy conf, a cast from variant to a non-nullable nested slot " +
+      "reads a missing value as 0") {
+    withVariantEvents {
+      withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // The NULL user_id of rows 2 and 3 is read as 0 and IS NULL is false, the same as the
+        // genuine 0 of row 4.
+        checkAnswer(sql(notNullUserIdQuery),
+          Seq(Row(1, 42L, false), Row(2, 0L, false), Row(3, 0L, false), Row(4, 0L, false)))
+      }
     }
   }
 }

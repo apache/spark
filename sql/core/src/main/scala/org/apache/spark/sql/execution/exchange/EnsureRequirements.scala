@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
+import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -47,10 +48,13 @@ import org.apache.spark.sql.internal.SQLConf
  *                               repartition shuffles in the plan.
  * @param requiredDistribution The root required distribution we should ensure. This value is used
  *                             in AQE in case we change final stage output partitioning.
+ * @param pushDownShuffleThroughUnionEnabled Whether this AQE preparation enables union shuffle
+ *                                           push-down, requiring records of elided user layouts.
  */
 case class EnsureRequirements(
     optimizeOutRepartition: Boolean = true,
-    requiredDistribution: Option[Distribution] = None)
+    requiredDistribution: Option[Distribution] = None,
+    pushDownShuffleThroughUnionEnabled: Boolean = false)
   extends Rule[SparkPlan] {
 
   /**
@@ -136,26 +140,28 @@ case class EnsureRequirements(
         case Some(resolution) =>
           (distribution, resolution) match {
             case (o: OrderedDistribution, _) =>
-              // OrderedDistribution requires grouped KeyedPartitioning with sorted keys
-              // according to the distribution's ordering.
+              // OrderedDistribution requires a KeyedPartitioning with keys sorted according to
+              // the distribution's ordering.
               val satisfyingKeyedPartitioning = resolution.fold(identity, _._1)
-              // The single-column invariant in KeyedPartitioning.supportsExpressions guarantees
-              // one attribute per partition expression.
-              val attrs = satisfyingKeyedPartitioning.expressions.flatMap(_.references)
-              val keyRowOrdering = RowOrdering.create(o.ordering, attrs)
-              val keyOrdering = keyRowOrdering.on((t: InternalRowComparableWrapper) => t.row)
-              val keys = satisfyingKeyedPartitioning.partitionKeys
-              // An empty zip is vacuously sorted, which is the answer for a single key.
-              if (keys.zip(keys.drop(1)).forall { case (k1, k2) => keyOrdering.lteq(k1, k2) }) {
+              // A key row holds the values of the partition expressions. `keysSatisfy` admits a
+              // partitioning here only when those expressions are the ordering's, position by
+              // position, so each sort order reads its position of the key row. The expression
+              // need not be a bare column. A join can report the other side's join key, e.g.
+              // `100 - b`.
+              assert(o.areAllClusterKeysMatched(satisfyingKeyedPartitioning.expressions),
+                "the partition expressions must be the ordering's, position by position")
+              if (satisfyingKeyedPartitioning.keysSortedFor(o)) {
                 child
               } else {
-                // Use distributePartitions to spread splits across expected partitions
-                val sortedGroupedKeys = keys
+                // Spread the splits across the expected partitions, in the ordering's sequence
+                val sortedGroupedKeys = satisfyingKeyedPartitioning.partitionKeys
                   .groupBy(identity).view.mapValues(_.size)
-                  .toSeq.sortBy(_._1)(keyOrdering)
+                  .toSeq.sortBy(_._1)(satisfyingKeyedPartitioning.keyOrderingFor(o))
                 GroupPartitionsExec(child,
                   expectedPartitionKeys = Some(sortedGroupedKeys),
-                  distributePartitions = true
+                  // The keys stay ungrouped so that the ordering the operator reads is the one
+                  // derived from them, which is no side of a pairing.
+                  ungroupingOrigin = Some(SPLIT_FOR_ORDERING)
                 )
               }
 
@@ -319,7 +325,9 @@ case class EnsureRequirements(
         }
 
         child match {
-          case s: ShuffleExchangeExec =>
+          // A CTE-reuse shuffle is immutable: don't rewrite its partitioning in place,
+          // wrap it in a new shuffle so the shared exchange stays canonically equal.
+          case s: ShuffleExchangeExec if !s.isCreatedForSubplanReuse =>
             s.copy(outputPartitioning = newPartitioning)
           case gpe: GroupPartitionsExec =>
             // Strip every grouping this rule inserted (they can stack on a re-run): a
@@ -336,7 +344,9 @@ case class EnsureRequirements(
    * when no child can serve, and then they all take a shuffle.
    *
    * Find out the shuffle spec that gives better parallelism. A child with no `ShuffleExchangeLike`
-   * node comes first, and the largest number of partitions decides among those.
+   * node comes first, and the largest number of partitions decides among those. A child that is a
+   * CTE reuse shuffle (`isCreatedForSubplanReuse`) ranks like one with no exchange, since it
+   * cannot be re-partitioned in place.
    *
    * NOTE: this is not optimal for the case when there are more than 2 children. Consider:
    *   (10, 10, 11)
@@ -349,57 +359,89 @@ case class EnsureRequirements(
   private def pickCoPartitionTarget(
       children: Seq[SparkPlan],
       specs: Seq[Option[ShuffleSpec]]): Option[CoPartitionTarget] = {
-    // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
-    // during shuffle. To achieve a good trade-off between parallelism and shuffle cost, we only
-    // consider the minimum parallelism iff ALL children need to be re-shuffled.
+    // A member of a child serves as the layout when it can create a partitioning, and either Spark
+    // can evaluate that partitioning or no child has to be shuffled onto it: every other
+    // co-partitioned child pairs with it as it stands, which evaluates nothing. One that cannot
+    // serve does not keep its child from being re-shuffled, so it counts towards neither the
+    // parallelism guard nor the ranking below.
     //
-    // A child needs to be re-shuffled iff either of the following is true:
-    //   1. It can't create partitioning by itself, i.e., `canCreatePartitioning` returns false
-    //      (as for the case of `RangePartitioning`), therefore it needs to be re-shuffled
-    //      according to another child's shuffle spec.
-    //   2. It already has `ShuffleExchangeLike`, so we can re-use existing shuffle without
-    //      introducing extra shuffle.
-    //
-    // On the other hand, in scenarios such as:
-    //   HashPartitioning(5) <-> HashPartitioning(6)
-    // while `spark.sql.shuffle.partitions` is 10, we'll only re-shuffle the left side and make it
-    // HashPartitioning(6).
-    val shouldConsiderMinParallelism = children.zip(specs).forall { case (child, spec) =>
-      spec.forall(!_.canCreatePartitioning) || child.isInstanceOf[ShuffleExchangeLike]
-    }
-    // Choose all the specs that can be used to shuffle other children
-    val candidateSpecs = children.zip(specs).collect {
-      case (child, Some(spec)) if spec.canCreatePartitioning &&
-          (!shouldConsiderMinParallelism ||
-            child.outputPartitioning.numPartitions >= conf.defaultNumShufflePartitions) =>
-        child -> spec
-    }
-    // Rank on two things at once. A child with no `ShuffleExchangeLike` node comes first, since
-    // keeping it costs nothing. For instance, if we have:
-    //   A: (No_Exchange, 100) <---> B: (Exchange, 120)
-    // it's better to pick A and change B to (Exchange, 100) instead of picking B and insert a
-    // new shuffle for A. Then the best parallelism decides, and for a collection that is the best
-    // any member offers, since a collection has no count of its own.
-    //
-    // What the winner contributes is its members, the alternatives the layout is picked from below.
-    // Empty when no child can serve as the layout.
-    val bestMembers: Seq[LeafShuffleSpec] = candidateSpecs.maxByOption { case (child, spec) =>
-      (!child.isInstanceOf[ShuffleExchangeLike], spec.flatten.map(_.numPartitions).max)
-    }.toSeq.flatMap(_._2.flatten)
-
     // A `ShuffleSpecCollection` answers `isCompatibleWith` if *any* of its members does, so the
     // winner alone does not say which member the sides agreed on. The projection pushed into a
     // paired child and the partitioning built for a re-shuffled child both have to come from one
     // member, otherwise the sides end up grouped on different keys, or on a key set the child does
     // not even have. So what is picked here is the pairing, not a member per side.
     //
-    // Per member of the winner, the member each child pairs with it, in child order.
+    // Per child, each member of its spec with the member each child pairs with it, in child order.
+    // The pairing compares partition keys, so it is worked out when first asked for, and once: for
+    // a member that cannot be evaluated by `canServe`, and for the winner's members below.
     val childMembers: Seq[Seq[LeafShuffleSpec]] = specs.map(_.toSeq.flatMap(_.flatten))
-    val pairings: Seq[(LeafShuffleSpec, Seq[Option[LeafShuffleSpec]])] = bestMembers.map { member =>
-      member -> childMembers.map(_.find(member.isCompatibleWith))
+    final class Pairing(val member: LeafShuffleSpec, index: Int) {
+      lazy val paired: Seq[Option[LeafShuffleSpec]] =
+        childMembers.map(_.find(member.isCompatibleWith))
+      // `canEvaluatePartitioning` first: it is kept by the spec, while the pairing compares keys.
+      lazy val canServe: Boolean =
+        member.canCreatePartitioning && (member.canEvaluatePartitioning ||
+          paired.zip(specs).zipWithIndex.forall { case ((pairedMember, spec), j) =>
+            j == index || spec.isEmpty || pairedMember.isDefined
+          })
     }
-    // Which children the winner reaches at all, over all of its members.
-    val reached: Seq[Boolean] = pairings.map(_._2).transpose.map(_.exists(_.isDefined))
+    val pairings: Seq[Seq[Pairing]] = childMembers.zipWithIndex.map { case (members, index) =>
+      members.map(new Pairing(_, index))
+    }
+    // Whether the child's own shuffle can be re-partitioned in place, so that re-shuffling it adds
+    // no shuffle. A CTE reuse shuffle cannot: `shuffleToCoPartition` wraps it in a new shuffle to
+    // keep the shared exchange canonically equal, so keeping its layout is as free as keeping that
+    // of a child with no exchange, which is how the AQE plan ranks the same CTE reference.
+    def hasReshufflableExchange(child: SparkPlan): Boolean = child match {
+      case s: ShuffleExchangeLike => !s.isCreatedForSubplanReuse
+      case _ => false
+    }
+    // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
+    // during shuffle. To achieve a good trade-off between parallelism and shuffle cost, we only
+    // consider the minimum parallelism iff ALL children need to be re-shuffled.
+    //
+    // A child needs to be re-shuffled iff either of the following is true:
+    //   1. It can't create partitioning by itself, i.e., no member of its spec can serve as the
+    //      layout (`canServe` above, as for the case of `RangePartitioning`), therefore it needs
+    //      to be re-shuffled according to another child's shuffle spec.
+    //   2. It already has `ShuffleExchangeLike`, so we can re-use existing shuffle without
+    //      introducing extra shuffle. A CTE reuse shuffle is the exception: re-shuffling it adds
+    //      a shuffle on top (see `hasReshufflableExchange`).
+    //
+    // On the other hand, in scenarios such as:
+    //   HashPartitioning(5) <-> HashPartitioning(6)
+    // while `spark.sql.shuffle.partitions` is 10, we'll only re-shuffle the left side and make it
+    // HashPartitioning(6).
+    val shouldConsiderMinParallelism = children.zip(pairings).forall { case (child, members) =>
+      !members.exists(_.canServe) || hasReshufflableExchange(child)
+    }
+    // Choose all the children whose spec can be used to shuffle other children, each with the
+    // members that can serve as the layout. Any other member would build a partitioning its own
+    // child is not laid out on, or is turned away by a co-partition key requirement to avoid skew,
+    // or cannot place the rows of a child shuffled onto it.
+    val candidateSpecs = children.zip(pairings).flatMap {
+      case (child, childPairings) if !shouldConsiderMinParallelism ||
+          child.outputPartitioning.numPartitions >= conf.defaultNumShufflePartitions =>
+        val members = childPairings.filter(_.canServe)
+        if (members.nonEmpty) Some(child -> members) else None
+      case _ => None
+    }
+    // Rank on two things at once. A child with no `ShuffleExchangeLike` node comes first, since
+    // keeping it costs nothing, and so does a child that is a CTE reuse shuffle, which cannot be
+    // re-shuffled without adding a shuffle. For instance, if we have:
+    //   A: (No_Exchange, 100) <---> B: (Exchange, 120)
+    // it's better to pick A and change B to (Exchange, 100) instead of picking B and insert a
+    // new shuffle for A. Then the best parallelism decides, and for a collection that is the best
+    // any serving member offers, since a collection has no count of its own.
+    //
+    // What the winner contributes is its members, the alternatives the layout is picked from below,
+    // each with the member every child pairs with it. Empty when no child can serve as the layout.
+    val bestPairings: Seq[Pairing] = candidateSpecs.maxByOption { case (child, members) =>
+      (!hasReshufflableExchange(child), members.map(_.member.numPartitions).max)
+    }.toSeq.flatMap(_._2)
+
+    // Which children the winner reaches at all, over all of its serving members.
+    val reached: Seq[Boolean] = bestPairings.map(_.paired).transpose.map(_.exists(_.isDefined))
     // The member picked has to pair with every child the winner reaches. A child it does not
     // reach, and a child that is not in the decision, are shuffled whichever member wins, so
     // neither asks for anything here. None surviving means there is no layout to align them on, so
@@ -407,14 +449,14 @@ case class EnsureRequirements(
     // two the member that reported the match serves both, and no operator has three today.
     //
     // Ranked by parallelism, preferring the finest.
-    pairings
-      .filter { case (_, paired) =>
-        paired.zip(reached).forall { case (pairedMember, isReached) =>
+    bestPairings
+      .filter { pairing =>
+        pairing.paired.zip(reached).forall { case (pairedMember, isReached) =>
           pairedMember.isDefined || !isReached
         }
       }
-      .maxByOption { case (member, _) => member.numPartitions }
-      .map { case (member, paired) => CoPartitionTarget(member, paired) }
+      .maxByOption(_.member.numPartitions)
+      .map(pairing => CoPartitionTarget(pairing.member, pairing.paired))
   }
 
   private def hasKeyedPartitioning(p: Partitioning): Boolean = p match {
@@ -527,15 +569,17 @@ case class EnsureRequirements(
           .orElse(reorderJoinKeysRecursively(
             leftKeys, rightKeys, leftPartitioning, None))
       case (Some(kp: KeyedPartitioning), _) =>
-        // The single-column invariant in KeyedPartitioning.supportsExpressions guarantees one
-        // attribute per partition expression.
+        // A scan reports one column per partition expression. A side a join laid out on another
+        // side's keys can report an expression over several, e.g. `b + c`. `reorder` then sees
+        // more columns than keys and gives up.
         val leafExprs = kp.expressions.flatMap(_.references)
         reorder(leftKeys.toIndexedSeq, rightKeys.toIndexedSeq, leafExprs, leftKeys)
             .orElse(reorderJoinKeysRecursively(
               leftKeys, rightKeys, None, rightPartitioning))
       case (_, Some(kp: KeyedPartitioning)) =>
-        // The single-column invariant in KeyedPartitioning.supportsExpressions guarantees one
-        // attribute per partition expression.
+        // A scan reports one column per partition expression. A side a join laid out on another
+        // side's keys can report an expression over several, e.g. `b + c`. `reorder` then sees
+        // more columns than keys and gives up.
         val leafExprs = kp.expressions.flatMap(_.references)
         reorder(leftKeys.toIndexedSeq, rightKeys.toIndexedSeq, leafExprs, rightKeys)
             .orElse(reorderJoinKeysRecursively(
@@ -592,6 +636,9 @@ case class EnsureRequirements(
       right: SparkPlan,
       rightRequired: ClusteredDistribution): Option[Seq[SparkPlan]] = {
     parent match {
+      // A keyed alignment is planned for these two operators only. A `SortMergeAsOfJoinExec` is
+      // a `ShuffledJoin` and gets none: its matches are read in the order within a partition,
+      // which neither a spread side nor a repeating one preserves.
       case smj: SortMergeJoinExec =>
         checkKeyGroupCompatible(left, leftRequired, right, rightRequired, smj.joinType)
       case sj: ShuffledHashJoinExec =>
@@ -646,18 +693,13 @@ case class EnsureRequirements(
       l.joinKeyPositions.isEmpty && r.joinKeyPositions.isEmpty
 
     // Whether the merged key list below may be narrowed to what the join type allows. Not when
-    // either side is marked. Narrowing drops groups that side holds, so its regrouping stops being
-    // the identity, and `GroupPartitionsExec` gives up a marked claim it does not regroup
-    // identically. That costs the pair its join at the gate at the end of this method, which is a
-    // poor trade for pruning a few groups.
+    // either side is marked. Narrowing drops groups that side holds, and `GroupPartitionsExec`
+    // gives up the marked claim on an alignment that prunes. That costs the pair its join at the
+    // final gate, a poor trade for pruning a few groups.
     //
     // Narrowing is the only thing here that can shrink the list below a marked side's own keys: the
     // merging arms take the union, and `KeyedShuffleSpec.areKeysCompatible` pairs a marked layout
     // only with one whose keys are a subset of its own.
-    //
-    // Sorting is the other way a regrouping stops being the identity, and this does not address it.
-    // `mergeAndDedupPartitions` sorts, so a marked side whose declared order is not the sorted one
-    // is relabelled even where the key set is unchanged.
     val partitionFilter = conf.getConf(SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED)
     def filtersKeys(l: KeyedPartitioning, r: KeyedPartitioning): Boolean =
       partitionFilter && !l.mayContainUnknownPartitionKeys && !r.mayContainUnknownPartitionKeys
@@ -718,7 +760,8 @@ case class EnsureRequirements(
     // Entering the push branch is not the same as taking it. The keys agree for this pair by
     // construction, since `agreeingPairs` filtered on exactly that and an empty result returned
     // above, so what the branch pushes always applies to the pair it was chosen for. The gate at
-    // the end can still discard the result, when a node it builds gives up its keyed claim.
+    // the end can still discard the result, when a node it builds gives up its keyed claim or two
+    // marked sides lose their routing.
     val pushCommonValues =
       (!compatibleAsIs || conf.v2BucketingPartiallyClusteredDistributionEnabled) &&
         (conf.v2BucketingPushPartValuesEnabled ||
@@ -790,6 +833,18 @@ case class EnsureRequirements(
         mergeAndDedupPartitions(leftReducedKeys, rightReducedKeys, joinType, reducedKeyOrdering,
           filterPartitions = filtersKeys(leftPartitioning, rightPartitioning))
           .map((_, 1))
+      // A marked side's spec holds every merged key, because `filtersKeys` keeps the merge from
+      // narrowing it and its partner's keys are a subset of its own. So the merge can take the
+      // order that spec reports instead of the sorted one, and the sizes alone say it applies.
+      // That order is as deterministic as the sorted one (SPARK-41471), since the side's producer
+      // fixed it. For a grouped marked child it is the declared order, which makes its alignment
+      // the identity. So a routed (`HASH_ROUTING`) child keeps its hash routing, and it can still
+      // be the shuffle template of a later join. The spec of an ungrouped child is grouped and
+      // sorted already, and a marked partner declares the same order.
+      Seq((leftPartitioning, leftReducers), (rightPartitioning, rightReducers)).collectFirst {
+        case (p, None) if p.mayContainUnknownPartitionKeys &&
+            p.numPartitions == mergedPartitionKeys.size => p.partitionKeys
+      }.foreach(keys => mergedPartitionKeys = keys.map((_, 1)))
 
       logInfo(log"After merging, there are " +
         log"${MDC(LogKeys.NUM_PARTITIONS, mergedPartitionKeys.size)} partitions")
@@ -797,6 +852,7 @@ case class EnsureRequirements(
       var replicateLeftSide = false
       var replicateRightSide = false
       var applyPartialClustering = false
+      var replicateSideChosen = false
 
       // This means we allow partitions that are not clustered on their values,
       // that is, multiple partitions with the same partition value. In the
@@ -819,6 +875,7 @@ case class EnsureRequirements(
           logInfo(log"Skipping partially clustered distribution as it cannot be applied for " +
             log"join type '${MDC(LogKeys.JOIN_TYPE, joinType)}'")
         } else {
+          replicateSideChosen = true
           // The statistics and the original partition keys come from the pre-alignment plans,
           // which is what both sides already are here.
           val leftLink = rawLeft.logicalLink
@@ -903,21 +960,60 @@ case class EnsureRequirements(
         }
       }
 
-      // Now we need to push-down the common partition information to the `GroupPartitionsExec`s.
-      (
-        GroupPartitionsExec(rawLeft, leftSpec.joinKeyPositions,
-          Some(mergedPartitionKeys), leftReducers,
-          distributePartitions = applyPartialClustering && !replicateLeftSide),
-        GroupPartitionsExec(rawRight, rightSpec.joinKeyPositions,
-          Some(mergedPartitionKeys), rightReducers,
-          distributePartitions = applyPartialClustering && !replicateRightSide))
+      // Push the common partition information to the sides that need it. An identity alignment
+      // whose leaves are shuffle stages can keep its child instead (see `regroupOrIdentity` below).
+      //
+      // Where `applyPartialClustering` holds, exactly one side repeats: `replicateRightSide` is
+      // the negation of `replicateLeftSide`, and the branch above is taken only when the side it
+      // picked may replicate for the join type. That split is the whole of the pairing's
+      // soundness: for a key, a partition holding part of it on the spread side holds all of it
+      // on the repeating side, so pairing the two index by index loses no match, and
+      // `ValidateRequirements` cannot tell such a pair from two sides that split the key between
+      // them. Each side stamps why it is left ungrouped (`UngroupingOrigin`), so a reader of the
+      // finished plan judges the pair on the layouts it holds; the stamp also decides the node's
+      // routing (`GroupPartitionsExec.distributePartitions`).
+
+      def canSkipIdentityGroup(gpe: GroupPartitionsExec): Boolean = {
+        val child = gpe.child
+        // Keep both nodes when a replicate side is chosen, including when the join type declines
+        // it, so a re-run can peel the local sorts and reproduce the choice. This also guards a
+        // plan with existing keyed shuffle stages: the planner does not create keyed shuffles when
+        // partially clustered distribution is enabled.
+        // Shuffle stages report their exchanges' fixed partitioning. Keep the node when any leaf
+        // is not a stage: if a scan is rebuilt with different partitioning after alignment, the
+        // node checks its child against the planned partitioning and fails instead of letting the
+        // join silently pair mismatched partitions and produce incorrect results.
+        !replicateSideChosen &&
+          child.collectLeaves().forall(_.isInstanceOf[ShuffleQueryStageExec]) &&
+          gpe.outputPartitioning == child.outputPartitioning
+      }
+
+      def regroupOrIdentity(
+          child: SparkPlan,
+          spec: KeyedShuffleSpec,
+          reducers: Option[Seq[Option[KeyReducer]]],
+          replicates: Boolean): SparkPlan = {
+        val gpe = GroupPartitionsExec(child, spec.joinKeyPositions,
+          Some(mergedPartitionKeys), reducers,
+          ungroupingOrigin = Option.when(applyPartialClustering)(
+            if (replicates) REPLICATED_FOR_JOIN else SPLIT_FOR_JOIN))
+        if (canSkipIdentityGroup(gpe)) {
+          child
+        } else {
+          gpe
+        }
+      }
+      (regroupOrIdentity(rawLeft, leftSpec, leftReducers, replicateLeftSide),
+        regroupOrIdentity(rawRight, rightSpec, rightReducers, replicateRightSide))
     }
 
     // The pairing is only worth committing to if both children still declare the same aligned key
-    // sequence once the grouping has been pushed into them. A `GroupPartitionsExec` gives up its
-    // keyed claim when it turns out to regroup a layout that pins undeclared rows to
-    // `hash(key) % numPartitions` (see `KeyLayout.mayContainUnknownPartitionKeys`), and only the
-    // node knows the permutation it performs, so that answer arrives after the pairing was chosen.
+    // sequence once the grouping has been pushed into them. A `GroupPartitionsExec` gives up a
+    // marked layout's keyed claim for some groupings (see
+    // `GroupPartitionsExec.computeOutputPartitioning`), and only the node knows what its grouping
+    // does, so that answer arrives after the pairing was chosen. Such a grouping reaches a marked
+    // side, for example, when a cached plan carries the layout into a join under partial
+    // clustering, which can replicate it.
     // Asking before returning is what keeps the join from skipping both shuffles for a child that
     // no longer satisfies its distribution, which is a plan `ValidateRequirements` rejects and
     // every AQE rule that needs a valid plan then refuses to touch.
@@ -929,26 +1025,32 @@ case class EnsureRequirements(
     // `KeyLayout.describesSameKeys` asks exactly that, and it compares the key types as well as
     // the rows.
     //
-    // Both routes to `newLeft`/`newRight` build, so both are asked. On the base this was the push
-    // branch's question alone, because the other route left the children exactly as the pairing
-    // read them. Here `groupIfNeeded` can wrap a side that is not grouped, and that node gives up
-    // the claim for the same reason the pushed one does.
+    // Two marked sides were paired because both route their undeclared rows by the hash
+    // (`KeyLayout.routesUndeclaredRowsWith`, which `KeyedShuffleSpec.areKeysCompatible` asks too).
+    // An alignment that moves partitions keeps a marked claim but not its routing, so such a pair
+    // declines once either side lost it. No alignment reaches here with one today, since the
+    // merge keeps a routed side's declared order, and the shapes that would move it give the claim
+    // up. This is defense in depth.
+    //
+    // Check both pushed alignment and plain grouping.
     val (newLeft, newRight) =
       pushed.getOrElse((groupIfNeeded(rawLeft), groupIfNeeded(rawRight)))
     def declaredLayout(plan: SparkPlan): Option[KeyLayout] =
       PartitioningCollection.representativeOf(plan.outputPartitioning).map(_.layout)
     val committed = (declaredLayout(newLeft), declaredLayout(newRight)) match {
-      case (Some(left), Some(right)) => left.describesSameKeys(right)
+      case (Some(left), Some(right)) =>
+        left.describesSameKeys(right) && left.routesUndeclaredRowsWith(right)
       case _ => false
     }
     // Announced here rather than where the branch runs, since the gate can still discard what it
     // built, and a log that names a pushdown should name one that happens.
     if (pushCommonValues) {
-      if (committed) {
+      if (!committed) {
+        logInfo("Not storage-partitioning this join after all: once regrouped onto the merged " +
+          "partition values, the two sides no longer declare the same partition keys, or two " +
+          "marked sides no longer route their undeclared rows alike")
+      } else if ((newLeft ne rawLeft) || (newRight ne rawRight)) {
         logInfo("Pushing common partition values for storage-partitioned join")
-      } else {
-        logInfo("Not storage-partitioning this join after all: the two sides no longer declare " +
-          "the same partition keys once regrouped onto the merged partition values")
       }
     }
     Option.when(committed)(Seq(newLeft, newRight))
@@ -960,9 +1062,9 @@ case class EnsureRequirements(
    *
    * Close to what `ValidateRequirements` asks of a finished plan, but not the same question, and
    * the difference is deliberate. This goes through `createKeyedShuffleSpecs`, so it also applies
-   * `REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION`, admits a member on `keysMaySatisfy`, and looks at
-   * keyed members only. The per-side half is the validator's: `satisfies`, which is strict, so a
-   * child that still needs a node answers no.
+   * `V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION`, admits a member on `keysMaySatisfy`,
+   * and looks at keyed members only. The per-side half is the validator's: `satisfies`, which is
+   * strict, so a child that still needs a node answers no.
    *
    * Both sides also have to answer with an unprojected spec. A projected one describes the layout a
    * [[GroupPartitionsExec]] would emit rather than the one the child has, so two sides can agree
@@ -1064,8 +1166,8 @@ case class EnsureRequirements(
         // reads an expression's reference. And a re-run reads the positions off a report an
         // earlier pass already projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
-        val newGroupPartitions =
-          GroupPartitionsExec(g.child, Some(composed), enableSortedMerge = g.enableSortedMerge)
+        val newGroupPartitions = GroupPartitionsExec(
+          g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)
         newGroupPartitions.copyTagsFrom(g)
         newGroupPartitions
       // Everything else is wrapped, an aligned grouping included. `positions` index what `plan`
@@ -1111,25 +1213,22 @@ case class EnsureRequirements(
    * The spec is built from `toGrouped` for the same reason, but only for a source that is not
    * grouped: the join is then planned against the layout the node will emit, one partition per
    * distinct key, in the order `GroupPartitionsExec` sorts them. A grouped source gets no node, so
-   * its spec keeps its own key order.
+   * its spec keeps its own key order. A later alignment in `checkKeyGroupCompatible` can still lay
+   * the keys out in a marked side's declared order, see `KeyedPartitioning.groupedKeyRowOrdering`.
    */
   private def createKeyedShuffleSpecs(
       partitioning: Partitioning,
       distribution: ClusteredDistribution): Seq[KeyedShuffleSpec] = {
     def tryCreate(partitioning: KeyedPartitioning): Option[KeyedShuffleSpec] = {
-      // The config requires all the cluster keys to be covered by the partition keys, to avoid
-      // the skew of joining on keys that are coarser than the join keys. Key order and duplicated
-      // cluster keys don't matter.
-      def allClusterKeysCovered: Boolean =
-        // The single-column invariant in KeyedPartitioning.supportsExpressions guarantees one
-        // attribute per partition expression.
-        distribution.allClusterKeysAmong(partitioning.expressions.flatMap(_.references))
-
+      // The V2 co-partition key requirement asks for all the cluster keys to be covered by the
+      // partition keys, to avoid the skew of joining on keys that are coarser than the join keys.
+      // Key order and duplicated cluster keys don't matter.
+      //
       // The coverage requirement is a comparison of expressions, while `keysMaySatisfy` can end in
       // a projection of the partition keys, so the cheap question is asked first. The requirement
       // is on by default and turns most members away.
-      if ((!SQLConf.get.getConf(SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION) ||
-            allClusterKeysCovered) && partitioning.keysMaySatisfy(distribution)) {
+      if (partitioning.meetsCoPartitionKeyRequirement(distribution) &&
+          partitioning.keysMaySatisfy(distribution)) {
         // `toGrouped` both dedups and sorts, and only a `GroupPartitionsExec` performs either. A
         // source that already reports one partition per key gets no node, so its own key order is
         // what the join will see and claiming the sorted one would be a lie. This is the whole
@@ -1402,15 +1501,10 @@ case class EnsureRequirements(
       case operator @ ShuffleExchangeExec(upper: HashPartitioning, child, shuffleOrigin, _, _)
           if optimizeOutRepartition &&
             (shuffleOrigin == REPARTITION_BY_COL || shuffleOrigin == REPARTITION_BY_NUM) =>
-        def hasSemanticEqualPartitioning(partitioning: Partitioning): Boolean = {
-          partitioning match {
-            case lower: HashPartitioning if upper.semanticEquals(lower) => true
-            case lower: PartitioningCollection =>
-              lower.partitionings.exists(hasSemanticEqualPartitioning)
-            case _ => false
+        if (PartitioningOrigin.matchesHashLayout(child.outputPartitioning, upper)) {
+          if (pushDownShuffleThroughUnionEnabled) {
+            PartitioningOrigin.record(child, upper, shuffleOrigin)
           }
-        }
-        if (hasSemanticEqualPartitioning(child.outputPartitioning)) {
           child
         } else {
           operator

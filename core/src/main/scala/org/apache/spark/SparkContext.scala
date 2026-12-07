@@ -437,6 +437,7 @@ class SparkContext(config: SparkConf) extends Logging {
       }
       setLogLevel(level)
     }
+    Utils.setLoggerLevels(_conf)
     _conf.validateSettings()
     _conf.set("spark.app.startTime", startTime.toString)
 
@@ -3144,6 +3145,9 @@ class SparkContext(config: SparkConf) extends Logging {
    * Kill and reschedule the given task attempt. Task ids can be obtained from the Spark UI
    * or through SparkListener.onTaskStart.
    *
+   * A task of a pipelined group (see [[PipelinedShuffleDependency]]) is not rescheduled: killing
+   * it fails its job, as any other failure of such a task does.
+   *
    * @param taskId the task ID to kill. This id uniquely identifies the task attempt.
    * @param interruptThread whether to interrupt the thread running the task.
    * @param reason the reason for killing the task, which should be a short string. If a task
@@ -3169,7 +3173,8 @@ class SparkContext(config: SparkConf) extends Logging {
    * @param checkSerializable whether or not to immediately check <tt>f</tt> for serializability
    * @throws SparkException if <tt>checkSerializable</tt> is set but <tt>f</tt> is not
    *   serializable
-   * @return the cleaned closure
+   * @return the cleaned closure, which may be a new object rather than <tt>f</tt>. Callers
+   *   must use the returned closure, not <tt>f</tt>.
    */
   private[spark] def clean[F <: AnyRef](f: F, checkSerializable: Boolean = true): F = {
     SparkClosureCleaner.clean(f, checkSerializable)
