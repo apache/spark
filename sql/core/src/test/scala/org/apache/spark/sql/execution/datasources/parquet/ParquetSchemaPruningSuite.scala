@@ -160,6 +160,52 @@ abstract class ParquetSchemaPruningSuite extends SchemaPruningSuite with Adaptiv
       }
     }
   }
+
+  test("SPARK-60788: match fields by ID when reading a child for struct nullness") {
+    for (withIds <- Seq(true, false)) {
+      withTempPath { file =>
+        def fieldId(id: Int): String = if (withIds) s" = $id" else ""
+        val fileSchema = MessageTypeParser.parseMessageType(
+          s"""message m {
+             |  optional group record {
+             |    optional group items (LIST)${fieldId(5)} {
+             |      repeated group entries { optional int32 x; optional int32 y; }
+             |    }
+             |  }
+             |  optional group s { optional int32 a${fieldId(7)}; }
+             |}""".stripMargin)
+        val writer = ExampleParquetWriter.builder(new Path(file.toURI))
+          .withConf(spark.sessionState.newHadoopConf()).withType(fileSchema).build()
+        val factory = new SimpleGroupFactory(fileSchema)
+        try {
+          val row = factory.newGroup()
+          row.addGroup("record").addGroup("items").addGroup("entries").append("x", 1)
+          row.addGroup("s").append("a", 42)
+          writer.write(row)
+          writer.write(factory.newGroup())
+        } finally {
+          writer.close()
+        }
+        // Neither physical child matches ID 6. Only its levels are needed for the parent.
+        val missing = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 6).build()
+        for (vectorized <- Seq("true", "false")) {
+          withSQLConf(
+            vectorizedReaderEnabledKey -> vectorized,
+            SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key -> "true",
+            SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key -> (!withIds).toString) {
+            def check(parent: String, child: String, dt: DataType): Unit = {
+              val nested = new StructType().add(child, dt, nullable = true, metadata = missing)
+              val schema = new StructType().add(parent, nested)
+              val data = spark.read.schema(schema).parquet(file.getCanonicalPath)
+              checkAnswer(data, Seq(Row(Row(null)), Row(null)))
+            }
+            check("record", "items", ArrayType(IntegerType))
+            check("s", "a", StringType)
+          }
+        }
+      }
+    }
+  }
 }
 
 @ExtendedSQLTest
@@ -202,12 +248,15 @@ class ParquetV2SchemaPruningSuite extends ParquetSchemaPruningSuite {
         new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, id).build()
       val path = dir.getCanonicalPath
       spark.range(1).select(col("id").as("x", fieldId(1))).write.parquet(path)
-      val schema = new StructType().add("x", LongType, nullable = true, metadata = fieldId(2))
+      // The physical column matches x by name and y by ID.
+      val schema = new StructType()
+        .add("x", LongType, nullable = true, metadata = fieldId(2))
+        .add("y", LongType, nullable = true, metadata = fieldId(1))
       val key = SQLConf.PARQUET_FIELD_ID_READ_ENABLED.key
       for (useIds <- Seq(true, false)) {
         withSQLConf(vectorizedReaderEnabledKey -> "false", key -> (!useIds).toString) {
           val data = spark.read.option(key, useIds).schema(schema).parquet(path)
-          checkAnswer(data, if (useIds) Row(null) else Row(0L))
+          checkAnswer(data, if (useIds) Row(null, 0L) else Row(0L, null))
         }
       }
     }

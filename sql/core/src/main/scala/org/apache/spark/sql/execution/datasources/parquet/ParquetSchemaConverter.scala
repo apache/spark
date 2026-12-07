@@ -152,7 +152,11 @@ class ParquetToSparkSchemaConverter(
     val converted = (0 until groupColumn.getChildrenCount).map { i =>
       val field = groupColumn.getChild(i)
       val fieldFromReadSchema = schemaMapOpt.flatMap { schemaMap =>
-        schemaMap.get(normalizeFieldName(field.getName))
+        // As in clipParquetGroupFields, match requested fields with IDs only by ID.
+        // A same-named field may have been added just to read the parent struct's levels.
+        schemaMap.get(normalizeFieldName(field.getName)).filterNot { f =>
+          useFieldId && ParquetUtils.hasFieldId(f)
+        }
       }.orElse {
         val parquetFieldId = Option(field.getType.getId).map(_.intValue())
         (parquetFieldId, schemaIdMapOpt) match {
