@@ -1752,6 +1752,28 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
     assert(!sc.zeroExecutorRequirementAndDrain(failing))
     verify(failing).decommissionExecutors(any(), meq(false), meq(false))
   }
+
+  test("SPARK-62701: setCheckpointDir is cleaned up on stop") {
+    withTempDir { tmpDir =>
+      sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local"))
+      
+      val checkpointDir = new File(tmpDir, "checkpointDir")
+      assert(!checkpointDir.exists)
+
+      // creates nested dir with random UUID as name
+      sc.setCheckpointDir(checkpointDir.toPath.toString)
+      assert(checkpointDir.exists)
+      assert(checkpointDir.list().length == 1)
+
+      sc.stop()
+      // removes nested dir
+      assert(checkpointDir.exists)
+      assert(checkpointDir.list().length == 0)
+
+      // missing checkpointDir does no lead fo failures
+      sc.stop()
+    }
+  }
 }
 
 object SparkContextSuite {
