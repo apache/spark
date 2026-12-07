@@ -489,6 +489,14 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     testHandlingExecutorLogUrl(conf, expected, isCompletedApp = false)
   }
 
+  test("SPARK-62643: empty custom log url is not applied") {
+    val conf = createTestConf()
+      .set(CUSTOM_EXECUTOR_LOG_URL, "")
+    val execInfo = createTestExecutorInfo("app1", "user1", 1)
+
+    testHandlingExecutorLogUrl(conf, Map(execInfo -> execInfo.logUrlMap))
+  }
+
   private def getCustomExecutorLogUrl(includeFileName: Boolean): String = {
     val baseUrl = "http://newhost:9999/logs/clusters/{{CLUSTER_ID}}/users/{{USER}}/containers/" +
       "{{CONTAINER_ID}}"
