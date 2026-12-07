@@ -40,6 +40,14 @@ class LinearInterpolationSuite extends SparkFunSuite {
     // The times may go down.
     assert(interpolate(IntegerType, 15, 30L, 10, 0L, 15L) == 13)
     assert(interpolate(IntegerType, -15, 30L, -10, 0L, 15L) == -13)
+    // Fills that are not a half go to the nearest integer, on a falling line above zero, a rising
+    // line below zero and a falling line below zero.
+    assert(interpolate(IntegerType, 15, 0L, 10, 30L, 10L) == 13)
+    assert(interpolate(IntegerType, 15, 0L, 10, 30L, 25L) == 11)
+    assert(interpolate(IntegerType, -10, 0L, -5, 30L, 10L) == -8)
+    assert(interpolate(IntegerType, -10, 0L, -5, 30L, 25L) == -6)
+    assert(interpolate(IntegerType, -5, 0L, -10, 30L, 10L) == -7)
+    assert(interpolate(IntegerType, -5, 0L, -10, 30L, 25L) == -9)
     // The ends are the two values, also when the times go down.
     assert(interpolate(IntegerType, 3, 0L, 9, 30L, 0L) == 3)
     assert(interpolate(IntegerType, 3, 0L, 9, 30L, 30L) == 9)
@@ -139,8 +147,10 @@ class LinearInterpolationSuite extends SparkFunSuite {
     val fill = interpolate(DoubleType, -1e308, 0L, 1e308, 10L, 1L).asInstanceOf[Double]
     assert(fill == (1 - 1.0 / 10.0) * -1e308 + (1.0 / 10.0) * 1e308)
     assert(fill > -1e308 && fill < 1e308)
-    // Next to one infinite end, and between two different infinite ends, the results stay the
-    // same.
+    // Next to one infinite end, and between two different infinite ends, the overflow fallback
+    // does not apply, so a fill strictly between the ends is v1 + (v2 - v1) * f: NaN when the
+    // earlier end in time is infinite, and the later end's infinity when only the later end is
+    // infinite.
     assert(interpolate(DoubleType, Double.PositiveInfinity, 0L, Double.NegativeInfinity, 2L, 1L)
       .asInstanceOf[Double].isNaN)
     assert(interpolate(DoubleType, Double.NegativeInfinity, 0L, 1.0, 2L, 1L)
