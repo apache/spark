@@ -1991,7 +1991,7 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     val bm = BlockManagerId("1", "1.example.com", 42)
     listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
       new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
-    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 87L, Some(43L), Some(44L)))
     val level = StorageLevel.MEMORY_AND_DISK
     val rddBlock1 = RddBlock(1, 1, 1L, 2L)
     val rddBlock2 = RddBlock(1, 2, 3L, 4L)
@@ -2006,17 +2006,24 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     val broadcast = BroadcastBlockId(1L, "piece0")
     listener.onBlockUpdated(SparkListenerBlockUpdated(
       BlockUpdatedInfo(bm, broadcast, level, 5L, 6L)))
+    val offHeapBroadcast = BroadcastBlockId(2L, "piece0")
+    listener.onBlockUpdated(SparkListenerBlockUpdated(
+      BlockUpdatedInfo(bm, offHeapBroadcast, StorageLevel.OFF_HEAP, 7L, 0L)))
     // BlockManager reports a removed block with its sizes and with replication 0, which keeps
-    // the memory and disk flags of its storage level.
+    // the memory, disk and off-heap flags of its storage level.
     val removedLevel = StorageLevel(level.toInt, 0)
     listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
       bm, rddBlock1.blockId, removedLevel, rddBlock1.memSize, rddBlock1.diskSize)))
     listener.onBlockUpdated(SparkListenerBlockUpdated(
       BlockUpdatedInfo(bm, broadcast, removedLevel, 5L, 6L)))
+    listener.onBlockUpdated(SparkListenerBlockUpdated(BlockUpdatedInfo(
+      bm, offHeapBroadcast, StorageLevel(StorageLevel.OFF_HEAP.toInt, 0), 7L, 0L)))
 
     check[ExecutorSummaryWrapper](bm.executorId) { exec =>
       assert(exec.info.memoryUsed == rddBlock2.memSize)
       assert(exec.info.diskUsed == rddBlock2.diskSize)
+      assert(exec.info.memoryMetrics.get.usedOnHeapStorageMemory == rddBlock2.memSize)
+      assert(exec.info.memoryMetrics.get.usedOffHeapStorageMemory == 0)
     }
     check[RDDStorageInfoWrapper](rddBlock1.rddId) { wrapper =>
       assert(wrapper.info.memoryUsed == rddBlock2.memSize)
