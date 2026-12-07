@@ -688,6 +688,8 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
       Seq(
         "VECTOR(768, FLOAT)" -> VectorDataType(FloatType, 768),
+        "VECTOR(1, FLOAT)" -> VectorDataType(FloatType, 1),
+        "VECTOR(16384, DOUBLE)" -> VectorDataType(DoubleType, 16384),
         "vector(4, real)" -> VectorDataType(FloatType, 4),
         "Vector(3, Double)" -> VectorDataType(DoubleType, 3),
         "VECTOR(4, DOUBLE)" -> VectorDataType(DoubleType, 4),
@@ -706,14 +708,14 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
 
   test("VECTOR DDL with a zero or an out-of-range dimension fails with DIMENSION") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
-      Seq("0", "99999999999").foreach { dimension =>
+      Seq("0", "16385", "99999999999").foreach { dimension =>
         checkError(
           exception = intercept[SparkIllegalArgumentException] {
             CatalystSqlParser.parseDataType(s"VECTOR($dimension, FLOAT)")
           },
           condition = "INVALID_VECTOR_TYPE.DIMENSION",
           sqlState = "22023",
-          parameters = Map("dimension" -> dimension))
+          parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"))
       }
     }
   }
