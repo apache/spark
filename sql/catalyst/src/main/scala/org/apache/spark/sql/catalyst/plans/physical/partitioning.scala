@@ -1063,7 +1063,7 @@ case class KeyedPartitioning(
    * rebuilds the expression over the other side's clustering with
    * `rebuiltOver(te, clustering(positionSet.head))`. Handing it the second form above would
    * rebuild a `years(ts)` clustered on `years(ts)` as `years(years(ts))`; an identity-form
-   * position takes the other child's key instead (`identityTemplatePosition`).
+   * position takes the other child's key instead (`templateFor`).
    * The two coincide exactly where every expression has a single reference and no expression is
    * itself a cluster key. Where they diverge, `createShuffleSpec` projects onto both forms.
    */
@@ -1259,7 +1259,7 @@ case class KeyedPartitioning(
       // either. An expression that *is* a cluster key is the identity form: it pairs as it stands
       // through `isKeyCompatible`'s identity clause, unless it is a transform `canPairAsItsKey`
       // refuses, and it serves as a template by taking the other child's key at that position (see
-      // `identityTemplatePosition`).
+      // `templateFor`).
       // `projectedOnto` never projects a layout that may hold undeclared rows. It returns `None`,
       // or this spec itself when the positions keep every index in order.
       result.projectedOnto(joinKeyPositions).getOrElse(result)
@@ -2945,16 +2945,10 @@ case class KeyedShuffleSpec(
       // The sibling laid out here routes its undeclared rows by `hash % numPartitions`, so it
       // lands where this side's own undeclared rows sit only while this layout still does too.
       partitioning.unknownKeysRouted &&
-      // Every partition expression must be placeable by one of the two templates. The reference
-      // template rebuilds a transform over the other child's key, which drops whatever surrounds
-      // it (the `+ 1` of `bucket(4, b + 1)`, the `.a` of `bucket(4, s.a)`), so it needs bare
-      // columns. The identity template takes the other child's key as it stands. This also keeps
-      // the unprojected spec returned by `createShuffleSpec` for a marked narrowing projection
-      // from being chosen as the best spec.
-      partitioning.expressions.indices.forall { i =>
-        val e = partitioning.expressions(i)
-        referenceTemplateRebuild(e, i) || identityTemplatePosition(i).isDefined
-      } &&
+      // Every partition expression must be placeable by one of the two templates, which
+      // `templateFor` decides. This also keeps the unprojected spec returned by `createShuffleSpec`
+      // for a marked narrowing projection from being chosen as the best spec.
+      templates.forall(_.isDefined) &&
       // A child lined up on these keys is co-partitioned only on the cluster keys they cover. So
       // the V2 co-partition key requirement applies here too. It uses a coverage rule, not the
       // positional match of `HashShuffleSpec`.
@@ -2964,64 +2958,84 @@ case class KeyedShuffleSpec(
       partitioning.expressionsDescribeKeys
 
   /**
-   * The clustering position the identity template lays position `i` out on, or `None` when it does
-   * not. The identity template takes the other child's key at that position as it stands: the
-   * expression is one of this layout's cluster keys, so matching rows have equal keys there.
+   * How `createPartitioning` lays one position out on the other child. The identity template
+   * takes the other child's key at `clusteringPosition` as it stands; the reference template
+   * rebuilds the position's transform over that key.
+   */
+  private sealed trait ShuffleTemplate
+  private case class IdentityTemplate(clusteringPosition: Int) extends ShuffleTemplate
+  private case class ReferenceTemplate(clusteringPosition: Int) extends ShuffleTemplate
+
+  /**
+   * How this layout lays position `i` out on another child, or `None` when no template places it.
    *
-   * A transform that `canPairAsItsKey` refuses is no template either, although it is a cluster
-   * key: the pair `ValidateRequirements` judges afterwards needs the identity clause too
-   * (SPARK-62615).
+   * The identity template is preferred where it places the position: the expression is one of this
+   * layout's cluster keys, so matching rows have equal keys there, and taking the other child's key
+   * as it stands neither re-applies nor evaluates that transform. A transform that
+   * `canPairAsItsKey` refuses is no identity template either, since the pair
+   * `ValidateRequirements` judges afterwards needs the identity clause too (SPARK-62615).
+   *
+   * The reference template rebuilds only where the identity template does not place the position.
+   * It needs a reference mapping and bare-column arguments, because the rebuild replaces the
+   * transform's arguments with the other child's key; anything around them (the `+ 1` of
+   * `bucket(4, b + 1)`, the `.a` of `bucket(4, s.a)`) would be dropped.
    */
-  private def identityTemplatePosition(i: Int): Option[Int] = partitioning.expressions(i) match {
-    case t: TransformExpression if !canPairAsItsKey(t) => None
-    case _ => identityPositions(i).headOption
+  private def templateFor(i: Int): Option[ShuffleTemplate] = {
+    val e = partitioning.expressions(i)
+    // The identity form, gated by the pairing.
+    val identity = e match {
+      case t: TransformExpression if !canPairAsItsKey(t) => None
+      case _ => identityPositions(i).headOption
+    }
+    // The reference form, a rebuild over a bare-column reference mapping. By-name at the `orElse`
+    // below, so it is computed only where the identity form does not place the position.
+    def reference: Option[Int] = e match {
+      case t: TransformExpression if keyPositions(i).nonEmpty && argumentsAreColumns(t) =>
+        keyPositions(i).headOption
+      case _ => None
+    }
+    identity.map(IdentityTemplate).orElse(reference.map(ReferenceTemplate))
   }
 
-  /**
-   * Whether `createPartitioning` lays position `i` out for the reference template, by rebuilding
-   * its transform over the other child's cluster key. It needs a reference mapping and bare-column
-   * arguments; the identity template is `identityTemplatePosition`.
-   */
-  private def referenceTemplateRebuild(e: Expression, i: Int): Boolean = e match {
-    case t: TransformExpression => keyPositions(i).nonEmpty && argumentsAreColumns(t)
-    case _ => false
-  }
+  /** The decision for every position, made once: the partitioning and distribution are fixed. */
+  private lazy val templates: IndexedSeq[Option[ShuffleTemplate]] =
+    partitioning.expressions.indices.map(templateFor).toIndexedSeq
 
   /**
-   * Whether Spark can evaluate what [[createPartitioning]] builds. Only a reference-template
-   * transform is evaluated; an identity-template position is the other child's key. A consumer
-   * that lays children out on this layout's own expressions, such as
+   * Whether Spark can evaluate what [[createPartitioning]] builds. Only a position the reference
+   * template rebuilds is evaluated; a position the identity template places takes the other
+   * child's key. A consumer that lays children out on this layout's own expressions, such as
    * `PushDownShuffleExchangeThroughUnion`, has to ask that itself.
    */
   override lazy val canEvaluatePartitioning: Boolean =
-    partitioning.expressions.indices.forall { i =>
-      partitioning.expressions(i) match {
-        case t: TransformExpression if referenceTemplateRebuild(t, i) => canEvaluate(t)
-        case _ => true
-      }
+    partitioning.expressions.zip(templates).forall {
+      case (e, Some(ReferenceTemplate(_))) => canEvaluate(e)
+      case _ => true
     }
 
   override def createPartitioning(clustering: Seq[Expression]): Partitioning = {
     assert(clustering.size == distribution.clustering.size,
       "Required distributions of join legs should be the same size.")
-    val newExpressions = partitioning.expressions.zipWithIndex.map {
-      case (te: TransformExpression, i) if referenceTemplateRebuild(te, i) =>
-        // `canCreatePartitioning` admits only a template over bare columns, see there. A key of
-        // another type than the column, which the check below requires to be stored as it is,
-        // goes to the function by storage, see `storedKey`. A join's key has the column's type,
-        // so its transform stays equal to the layout's, which e.g. `UnionExec` compares.
-        val key = clustering(keyPositions(i).head)
-        rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
-          key.dataType, te.references.head.dataType, ignoreNullability = true))
-      // The identity template: the other child's key at that position, which equals this
-      // side's key for matching rows. `canCreatePartitioning` guarantees the position is
-      // placeable, so the fallback is unreachable. The key's type is not checked against this
-      // layout's column type, which only a cogroup that does not coerce its keys can tell apart
-      // (SPARK-60782).
-      case (_, i) => clustering(identityTemplatePosition(i).getOrElse {
-        throw SparkException.internalError(
-          s"Cannot lay a child out for ${partitioning.expressions(i)}: no clustering key places it")
-      })
+    val newExpressions = partitioning.expressions.indices.map { i =>
+      (partitioning.expressions(i), templates(i)) match {
+        case (te: TransformExpression, Some(ReferenceTemplate(position))) =>
+          // `canCreatePartitioning` admits only a template over bare columns, see there. A key of
+          // another type than the column, which the check below requires to be stored as it is,
+          // goes to the function by storage, see `storedKey`. A join's key has the column's type,
+          // so its transform stays equal to the layout's, which e.g. `UnionExec` compares.
+          val key = clustering(position)
+          rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
+            key.dataType, te.references.head.dataType, ignoreNullability = true))
+        // The identity template: the other child's key at that position, which equals this
+        // side's key for matching rows. `canCreatePartitioning` guarantees the position is
+        // placeable, so the fallback is unreachable. The key's type is not checked against this
+        // layout's column type, which only a cogroup that does not coerce its keys can tell apart
+        // (SPARK-60782).
+        case (_, Some(IdentityTemplate(position))) => clustering(position)
+        case _ =>
+          throw SparkException.internalError(
+            s"Cannot lay a child out for ${partitioning.expressions(i)}: no key places it")
+      }
     }
     // The child shuffled onto this layout is placed by evaluating what is built here, which would
     // fail on an executor. A caller has to ask `canEvaluatePartitioning` first, so a caller that
@@ -3046,8 +3060,8 @@ case class KeyedShuffleSpec(
     // call over a key it takes is asked without logging, see `isEvaluableQuietly`, and what
     // resolving it throws is the error's cause.
     partitioning.expressions.indices.foreach { i =>
-      (partitioning.expressions(i), newExpressions(i)) match {
-        case (te: TransformExpression, t: TransformExpression) if referenceTemplateRebuild(te, i) =>
+      (partitioning.expressions(i), templates(i), newExpressions(i)) match {
+        case (te: TransformExpression, Some(ReferenceTemplate(_)), t: TransformExpression) =>
           val columnType = te.references.head.dataType
           keyPositions(i).iterator.map(clustering)
             .find(key => !TransformExpression.keysStoredAlike(key.dataType, columnType))

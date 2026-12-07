@@ -3764,6 +3764,42 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62614: the identity template is preferred over a rebuilt transform") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val k = AttributeReference("k", IntegerType)()
+    val transform = TransformExpression(NonScalarBucketFunction, Seq(a), Some(4))
+    // The keyed side is partitioned on `bucket(4, a)`, which is both its own key and a function of
+    // the second join key `a`. The other side reports nothing, so the layout must serve as the
+    // target and take its own key `k` at the identity position, without evaluating `bucket`.
+    val left = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning = KeyedPartitioning(Seq(transform), Seq(InternalRow(1), InternalRow(2))))
+    val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(3))
+    val parent = DummySparkPlan(
+      children = Seq(left, right),
+      requiredChildDistribution = Seq(
+        ClusteredDistribution(Seq(transform, a)), ClusteredDistribution(Seq(k, b))),
+      requiredChildOrdering = Seq(Nil, Nil))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val planned = EnsureRequirements.apply(parent)
+      val reported = planned.children.head.outputPartitioning.asInstanceOf[Expression]
+        .collectFirst { case kp: KeyedPartitioning => kp.expressions }
+      assert(reported.contains(Seq(transform)), s"the left keeps its layout, got $reported")
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+      assert(shuffles.size == 1, s"only the right side is shuffled, got $shuffles")
+      val rightKey = shuffles.head.asInstanceOf[KeyedPartitioning].expressions
+      assert(rightKey == Seq(k), s"the right side is laid out on its own key k, got $rightKey")
+      assert(ValidateRequirements.validate(planned),
+        s"the planned tree has to satisfy its requirements, got " +
+          s"${planned.children.map(_.outputPartitioning)}")
+    }
+  }
+
   test("SPARK-59289: pushed positions compose with the ones a node already carries") {
     val aL = AttributeReference("aL", IntegerType)()
     val cL = AttributeReference("cL", IntegerType)()
