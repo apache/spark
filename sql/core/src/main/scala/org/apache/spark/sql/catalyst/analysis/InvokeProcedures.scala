@@ -51,6 +51,7 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
       val procedure = c.procedure match {
         case ResolvedBoundProcedure(_, _, p) => p
       }
+      if (!conf.isVectorTypeEnabled) VectorTypeCheck.checkPlan(c)
       session.sessionState.optimizer.execute(c) match {
         case Call(_: ResolvedBoundProcedure, args, _) =>
           invoke(procedure, args, c)

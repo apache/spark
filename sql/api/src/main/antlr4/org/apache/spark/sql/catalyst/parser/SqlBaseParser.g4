@@ -2132,8 +2132,8 @@ dataType
     : complex=ARRAY (LT dataType GT)?                           #complexDataType
     | complex=MAP (LT dataType COMMA dataType GT)?              #complexDataType
     | complex=STRUCT ((LT complexColTypeList? GT) | NEQ {((SqlBaseLexer) getTokenStream().getTokenSource()).decComplexTypeLevelCounter();})?       #complexDataType
-    | {vector_type_enabled}? VECTOR LEFT_PAREN dimension=integerValue COMMA
-        elementType=dataType RIGHT_PAREN                        #vectorDataType
+    | {vector_type_enabled}? complex=VECTOR LEFT_PAREN dimension=integerValue
+        COMMA dataType RIGHT_PAREN                              #complexDataType
     | primitiveType                                             #primitiveDataType
     ;
 

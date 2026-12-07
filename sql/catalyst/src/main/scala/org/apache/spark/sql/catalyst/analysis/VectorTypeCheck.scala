@@ -15,19 +15,14 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.catalyst.optimizer
+package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.analysis.AnalysisErrorAt
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Expression, Literal, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.types.{DataType, VectorDataType}
 
-/**
- * Checks programmatically constructed schemas and expressions before optimization can prune them.
- * This also covers DataFrames analyzed while VECTOR was enabled and optimized after disabling it.
- */
-object CheckVectorTypeEnabled extends Rule[LogicalPlan] {
+/** Checks resolved operators before cache substitution or optimization can hide a VECTOR. */
+private[sql] object VectorTypeCheck {
   private def containsVector(dataType: DataType): Boolean =
     dataType.existsRecursively(_.isInstanceOf[VectorDataType])
 
@@ -39,13 +34,12 @@ object CheckVectorTypeEnabled extends Rule[LogicalPlan] {
     case _ => false
   }
 
-  override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.isVectorTypeEnabled) {
-      plan.collectFirstWithSubqueries {
-        case node if node.output.exists(a => a.resolved && containsVector(a.dataType)) ||
-            node.expressions.exists(_.exists(usesVector)) => node
-      }.foreach(_.failAnalysis("UNSUPPORTED_DATATYPE", Map("typeName" -> "\"VECTOR\"")))
+  def checkOperator(node: LogicalPlan): Unit = {
+    if (node.output.exists(a => a.resolved && containsVector(a.dataType)) ||
+        node.expressions.exists(_.exists(usesVector))) {
+      node.failAnalysis("UNSUPPORTED_DATATYPE", Map("typeName" -> "\"VECTOR\""))
     }
-    plan
   }
+
+  def checkPlan(plan: LogicalPlan): Unit = plan.foreachWithSubqueries(checkOperator)
 }

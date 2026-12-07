@@ -19,11 +19,11 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Literal}
-import org.apache.spark.sql.catalyst.optimizer.CheckVectorTypeEnabled
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.classic.{Dataset => ClassicDataset, ExpressionColumnNode}
 import org.apache.spark.sql.errors.QueryErrorsBase
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, lit, row_number, udf}
@@ -32,7 +32,7 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, DataType, FloatType, IntegerType, MapType, StringType, StructType, VectorDataType}
 
 /**
- * Tests for [[CheckVectorTypeEnabled]]. Most plans are built from a `LocalRelation`, so they get
+ * Tests for the VECTOR type gate. Most plans are built from a `LocalRelation`, so they get
  * a VECTOR column without the SQL parser, which the flag gates separately.
  */
 class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryErrorsBase {
@@ -109,8 +109,11 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
       val cached = ids.cache()
       try {
         cached.collect()
+        val alreadySubstituted = ids
+        assert(alreadySubstituted.queryExecution.withCachedData.isInstanceOf[InMemoryRelation])
         withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
           assertRejected(ids)
+          assertRejected(alreadySubstituted)
         }
       } finally {
         cached.unpersist()
@@ -191,11 +194,26 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
     }
   }
 
-  test("the check cannot be excluded with spark.sql.optimizer.excludedRules") {
-    withSQLConf(
-      SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
-      SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> CheckVectorTypeEnabled.ruleName) {
-      assertRejected(dataFrameWith(vector))
+  test("a disabled VECTOR is rejected before any optimizer rule runs") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          dataFrameWith(vector).queryExecution.withCachedData
+        },
+        condition = "UNSUPPORTED_DATATYPE",
+        sqlState = "0A000",
+        parameters = Map("typeName" -> "\"VECTOR\""))
+    }
+  }
+
+  test("a VECTOR parameter is checked before SQL parameter substitution") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val parameter = new Column(ExpressionColumnNode(Literal(null, vector)))
+      checkError(
+        exception = intercept[AnalysisException](spark.sql("SELECT 1", Map("v" -> parameter))),
+        condition = "UNSUPPORTED_DATATYPE",
+        sqlState = "0A000",
+        parameters = Map("typeName" -> "\"VECTOR\""))
     }
   }
 
