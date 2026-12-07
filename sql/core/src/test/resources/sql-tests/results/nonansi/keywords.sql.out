@@ -459,6 +459,7 @@ VAR	false
 VARCHAR	false
 VARIABLE	false
 VARIANT	false
+VECTOR	false
 VERSION	false
 VIEW	false
 VIEWS	false

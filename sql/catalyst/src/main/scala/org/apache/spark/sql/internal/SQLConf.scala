@@ -896,6 +896,16 @@ object SQLConf {
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
 
+  val VECTOR_TYPE_ENABLED =
+    buildConf("spark.sql.vectorType.enabled")
+      .internal()
+      .doc("Enables the VECTOR SQL type syntax and permits query plans with VECTOR columns. " +
+        "JSON schemas can describe VECTOR columns regardless of this setting.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +
       " org.apache.spark.sql.ExtendedExplainGenerator trait. If provided, Spark will print" +
@@ -10580,6 +10590,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def timestampNanosTypesEnabled: Boolean = getConf(TIMESTAMP_NANOS_TYPES_ENABLED)
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
+
+  override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
 
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 

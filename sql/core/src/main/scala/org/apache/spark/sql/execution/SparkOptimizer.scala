@@ -76,6 +76,7 @@ class SparkOptimizer(
     val finishAnalysis = superBatches.indexWhere(_.name == "Finish Analysis")
     assert(finishAnalysis >= 0, "Finish Analysis batch is missing")
     flattenBatches(Seq(
+      Batch("Check VECTOR Type Enabled", Once, CheckVectorTypeEnabled),
       // Must run before Finish Analysis and operator optimization, which eliminate hints, push
       // predicates into joins and prune columns: it converts joins in the shapes that analysis
       // validated.
@@ -150,6 +151,7 @@ class SparkOptimizer(
 
   override def nonExcludableRules: Seq[String] = super.nonExcludableRules ++
     Seq(
+      CheckVectorTypeEnabled.ruleName,
       // ANALYZE needs the driver session; do not leave it to ConstantFolding.
       EvaluateParseSql.ruleName,
       // The placeholder of a per-partition runtime bloom filter cannot be evaluated.

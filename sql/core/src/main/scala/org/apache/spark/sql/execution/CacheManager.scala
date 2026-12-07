@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
   RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
-import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
+import org.apache.spark.sql.catalyst.optimizer.{CheckVectorTypeEnabled, EliminateResolvedHint}
 import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, ResolvedHint, SubqueryAlias, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.catalyst.util.sideBySide
@@ -663,6 +663,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
 
       case currentFragment =>
         lookupCachedDataInternal(currentFragment, canUse, entries).map { cached =>
+          // A cached projection can hide a VECTOR column from the optimizer's type check.
+          CheckVectorTypeEnabled(currentFragment)
           // After cache lookup, we should still keep the hints from the input plan.
           val hints = EliminateResolvedHint.extractHintsFromPlan(currentFragment)._2
           val cachedPlan = cached.cachedRepresentation.withOutput(currentFragment.output)

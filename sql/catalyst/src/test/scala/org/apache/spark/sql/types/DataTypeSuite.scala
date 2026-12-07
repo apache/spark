@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, UninitializedPhysicalType}
 import org.apache.spark.sql.catalyst.util.{CollationFactory, StringConcat}
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
 
@@ -1849,6 +1850,184 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(JsonMethods.compact(JsonMethods.render(schema("f").jsonValue)) ===
       "{\"name\":\"f\",\"type\":\"file\",\"nullable\":true," +
         "\"metadata\":{\"k\":{\"f\":\"v\"}}}")
+  }
+
+  private val supportedVectorTypes =
+    VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => DataTypeErrors.toSQLType(t)).mkString(", ")
+
+  test("VectorDataType JSON round-trips for every coordinate type in any key order") {
+    Seq(
+      VectorDataType(FloatType, 768) ->
+        """{"type":"vector","elementType":"float","dimension":768}""",
+      VectorDataType(DoubleType, 3) -> """{"type":"vector","elementType":"double","dimension":3}"""
+    ).foreach { case (dataType, json) =>
+      assert(dataType.json === json)
+      assert(DataType.fromJson(json) === dataType)
+    }
+    // The order of the keys does not matter on read.
+    assert(DataType.fromJson("""{"dimension":4,"type":"vector","elementType":"double"}""") ===
+      VectorDataType(DoubleType, 4))
+  }
+
+  test("VectorDataType nested in a struct, an array and a map round-trips through JSON") {
+    val vector = VectorDataType(FloatType, 4)
+    Seq(
+      new StructType().add("v", vector),
+      ArrayType(vector),
+      MapType(StringType, vector),
+      new StructType().add("s", new StructType().add("v", vector, nullable = false))
+    ).foreach { dataType =>
+      assert(DataType.fromJson(dataType.json) === dataType)
+    }
+  }
+
+  test("VectorDataType equality depends on the dimension and the coordinate type") {
+    assert(VectorDataType(FloatType, 768) === VectorDataType(FloatType, 768))
+    assert(VectorDataType(FloatType, 768).hashCode === VectorDataType(FloatType, 768).hashCode)
+    assert(VectorDataType(FloatType, 768) !== VectorDataType(FloatType, 1536))
+    assert(VectorDataType(FloatType, 768) !== VectorDataType(DoubleType, 768))
+    assert(VectorDataType(FloatType, 768) !== ArrayType(FloatType, containsNull = false))
+    assert(DataTypes.createVectorType(FloatType, 768) === VectorDataType(FloatType, 768))
+  }
+
+  test("VectorDataType string forms put the dimension before the coordinate type") {
+    val vector = VectorDataType(FloatType, 768)
+    assert(vector.typeName === "vector")
+    assert(vector.simpleString === "vector(768,float)")
+    assert(vector.catalogString === "vector(768,float)")
+    assert(vector.sql === "VECTOR(768, FLOAT)")
+    assert(VectorDataType(DoubleType, 3).sql === "VECTOR(3, DOUBLE)")
+  }
+
+  test("VectorDataType asNullable returns the same type, since coordinates are never null") {
+    val vector = VectorDataType(DoubleType, 3)
+    assert(vector.asNullable eq vector)
+  }
+
+  test("VectorDataType existsRecursively visits the vector and its coordinate type") {
+    val vector = VectorDataType(DoubleType, 3)
+    assert(vector.existsRecursively(_ == vector))
+    assert(vector.existsRecursively(_ == DoubleType))
+    assert(!vector.existsRecursively(_ == FloatType))
+  }
+
+  test("VectorDataType defaultSize is dimension times coordinate size, capped at Int.MaxValue") {
+    assert(VectorDataType(FloatType, 768).defaultSize === 3072)
+    assert(VectorDataType(DoubleType, 768).defaultSize === 6144)
+    // The size is capped instead of overflowing.
+    assert(VectorDataType(DoubleType, Int.MaxValue).defaultSize === Int.MaxValue)
+  }
+
+  test("VectorDataType JSON with a missing or an extra key is rejected") {
+    Seq(
+      """{"type":"vector","elementType":"float"}""",
+      """{"type":"vector","dimension":3}""",
+      """{"type":"vector","elementType":"float","dimension":3,"containsNull":false}""",
+      """{"type":"vector","elementType":"float","dimension":3.0}"""
+    ).foreach { json =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          DataType.fromJson(json)
+        },
+        condition = "INVALID_JSON_DATA_TYPE",
+        sqlState = "2203G",
+        parameters = Map("invalidType" -> json))
+    }
+  }
+
+  test("VectorDataType JSON with a non-positive or out-of-range dimension is rejected") {
+    Seq("0", "-1", "2147483648").foreach { dimension =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          DataType.fromJson(s"""{"type":"vector","elementType":"float","dimension":$dimension}""")
+        },
+        condition = "INVALID_VECTOR_TYPE.DIMENSION",
+        sqlState = "22023",
+        parameters = Map("dimension" -> dimension))
+    }
+  }
+
+  test("VectorDataType JSON with an unsupported coordinate type is rejected") {
+    Seq(StringType, IntegerType, LongType).foreach { elementType =>
+      val json = s"""{"type":"vector","elementType":"${elementType.typeName}","dimension":3}"""
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          DataType.fromJson(json)
+        },
+        condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+        sqlState = "22023",
+        parameters = Map(
+          "coordinateType" -> DataTypeErrors.toSQLType(elementType),
+          "supportedTypes" -> supportedVectorTypes))
+    }
+  }
+
+  test("VectorDataType rejects a non-positive dimension") {
+    Seq(0, -1, Int.MinValue).foreach { dimension =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          VectorDataType(FloatType, dimension)
+        },
+        condition = "INVALID_VECTOR_TYPE.DIMENSION",
+        sqlState = "22023",
+        parameters = Map("dimension" -> dimension.toString))
+    }
+  }
+
+  test("VectorDataType rejects a missing coordinate type") {
+    val creators = Seq(() => VectorDataType(null, 3), () => DataTypes.createVectorType(null, 3))
+    creators.foreach { create =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          create()
+        },
+        condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE_MISSING",
+        sqlState = "22023",
+        parameters = Map.empty[String, String])
+    }
+  }
+
+  test("VectorDataType coordinates are FLOAT or DOUBLE only") {
+    assert(VectorDataType.SUPPORTED_ELEMENT_TYPES === Seq(FloatType, DoubleType))
+    // Pins the rendered message parameter, which the other tests build with toSQLType.
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        VectorDataType(IntegerType, 3)
+      },
+      condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+      sqlState = "22023",
+      parameters = Map(
+        "coordinateType" -> "\"INT\"",
+        "supportedTypes" -> "\"FLOAT\", \"DOUBLE\""))
+  }
+
+  test("VectorDataType and DataTypes.createVectorType reject an unsupported coordinate type") {
+    Seq(
+      IntegerType,
+      LongType,
+      StringType,
+      BooleanType,
+      ByteType,
+      ShortType,
+      DecimalType(10, 2),
+      ArrayType(FloatType),
+      VectorDataType(FloatType, 2)
+    ).foreach { elementType =>
+      val creators = Seq(
+        () => VectorDataType(elementType, 3),
+        () => DataTypes.createVectorType(elementType, 3))
+      creators.foreach { create =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            create()
+          },
+          condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+          sqlState = "22023",
+          parameters = Map(
+            "coordinateType" -> DataTypeErrors.toSQLType(elementType),
+            "supportedTypes" -> supportedVectorTypes))
+      }
+    }
   }
 
   test("singleton DataType equality after deserialization") {

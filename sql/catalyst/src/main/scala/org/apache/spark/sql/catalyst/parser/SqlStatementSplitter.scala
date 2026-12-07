@@ -466,6 +466,7 @@ object SqlStatementSplitter {
     parser.legacy_identifier_clause_only = conf.legacyIdentifierClauseOnly
     parser.single_character_pipe_operator_enabled = conf.singleCharacterPipeOperatorEnabled
     parser.file_type_enabled = conf.isFileTypeEnabled
+    parser.vector_type_enabled = conf.isVectorTypeEnabled
     parser.optional_references_enabled = conf.optionalReferencesEnabled
 
     parser.removeErrorListeners()
