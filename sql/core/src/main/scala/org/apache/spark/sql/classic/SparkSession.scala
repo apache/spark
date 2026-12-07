@@ -43,7 +43,7 @@ import org.apache.spark.sql.{AnalysisException, Artifact, DataSourceRegistration
 import org.apache.spark.sql.api.python.PythonSQLUtils
 import org.apache.spark.sql.artifact.ArtifactManager
 import org.apache.spark.sql.catalyst._
-import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, NameParameterizedQuery, OptionalReferences, ParameterizedQueryArgumentsValidator, PosParameterizedQuery, UnresolvedRelation, VectorTypeCheck}
+import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, NameParameterizedQuery, OptionalReferences, ParameterizedQueryArgumentsValidator, PosParameterizedQuery, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.encoders._
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal}
 import org.apache.spark.sql.catalyst.parser.{HybridParameterContext, NamedParameterContext, ParserInterface, PositionalParameterContext}
@@ -519,7 +519,6 @@ class SparkSession private(
 
     // Optimize to constant-fold expressions. After optimization, all allowed expressions
     // should be folded to Literals.
-    if (!sessionState.conf.isVectorTypeEnabled) VectorTypeCheck.checkOperator(analyzed)
     val optimized = sessionState.optimizer.execute(analyzed)
 
     // Extract the resolved literals from the project list

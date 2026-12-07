@@ -65,9 +65,6 @@ options { tokenVocab = SqlBaseLexer; }
    */
   public boolean file_type_enabled = false;
 
-  /** When true, recognize the VECTOR data type. */
-  public boolean vector_type_enabled = false;
-
   /**
    * When true, optional references (`x?`) are enabled: the parser gets a
    * QUESTION_WITH_OPTIONAL_REFERENCES token for a `?` that directly follows a name, see
@@ -2100,8 +2097,7 @@ dataType
     : complex=ARRAY (LT dataType GT)?                           #complexDataType
     | complex=MAP (LT dataType COMMA dataType GT)?              #complexDataType
     | complex=STRUCT ((LT complexColTypeList? GT) | NEQ {((SqlBaseLexer) getTokenStream().getTokenSource()).decComplexTypeLevelCounter();})?       #complexDataType
-    | {vector_type_enabled}? complex=VECTOR LEFT_PAREN dimension=integerValue
-        COMMA dataType RIGHT_PAREN                              #complexDataType
+    | complex=VECTOR LEFT_PAREN dimension=integerValue COMMA dataType RIGHT_PAREN  #complexDataType
     | primitiveType                                             #primitiveDataType
     ;
 

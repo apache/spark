@@ -1855,6 +1855,17 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
   private val supportedVectorTypes =
     VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => DataTypeErrors.toSQLType(t)).mkString(", ")
 
+  test("JSON restores a persisted VECTOR schema when the feature is disabled") {
+    val schema = withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      DataType.fromDDL("STRUCT<v: ARRAY<VECTOR(3, FLOAT)>>")
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      assert(DataType.fromJson(schema.json) === schema)
+      assert(new StructType().add("v", ArrayType(DataTypes.createVectorType(FloatType, 3))) ===
+        schema)
+    }
+  }
+
   test("VectorDataType JSON round-trips for every coordinate type in any key order") {
     Seq(
       VectorDataType(FloatType, 768) ->

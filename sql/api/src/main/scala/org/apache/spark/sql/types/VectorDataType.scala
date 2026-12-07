@@ -26,7 +26,7 @@ import org.apache.spark.sql.errors.DataTypeErrors
  * A fixed-dimension vector of finite, non-null FLOAT or DOUBLE coordinates. The vector itself may
  * be null. Both the coordinate type and the dimension are part of the type.
  *
- * The SQL form is `VECTOR(dimension, elementType)`.
+ * The SQL form is `VECTOR(dimension, elementType)` and requires `spark.sql.vectorType.enabled`.
  *
  * @param elementType
  *   The type of each coordinate, either [[FloatType]] or [[DoubleType]].

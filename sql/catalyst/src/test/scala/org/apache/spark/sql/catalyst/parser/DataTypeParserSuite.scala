@@ -767,12 +767,18 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("VECTOR parse is gated by spark.sql.vectorType.enabled") {
-    // With the flag off, the {vector_type_enabled}? predicate blocks the vector alternative, and
-    // `VECTOR(3, FLOAT)` does not fit the unknown-type form either, so no alternative matches.
+  test("VECTOR DDL reports the feature flag when disabled") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
       Seq("VECTOR(3, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>").foreach {
-        ddl => checkVectorSyntaxError(ddl, "'VECTOR'")
+        ddl =>
+          checkError(
+            exception = intercept[SparkException](DataType.fromDDL(ddl)),
+            condition = "FEATURE_NOT_ENABLED",
+            sqlState = "56038",
+            parameters = Map(
+              "featureName" -> "VECTOR data type",
+              "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
+              "configValue" -> "true"))
       }
     }
   }
