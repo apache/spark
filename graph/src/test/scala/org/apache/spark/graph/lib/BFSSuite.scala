@@ -19,16 +19,20 @@ package org.apache.spark.graph.lib
 
 import java.io.File
 
+import scala.collection.mutable
+
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.SparkIllegalArgumentException
+import org.apache.spark.{SparkContext, SparkIllegalArgumentException}
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerStageCompleted}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.functions.{array, col, lit, raise_error, when}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
 import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
+import org.apache.spark.storage.StorageLevel
 
 class BFSSuite extends QueryTest with GraphFrameTestBase {
 
@@ -108,18 +112,18 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("unmatched queries should return nothing") {
-    withPaths(g.bfs.fromExpr(col("id") === "howdy").toExpr(col("id") === "a")) { badStart =>
+    withPaths(g.bfs.setFromExpr(col("id") === "howdy").setToExpr(col("id") === "a")) { badStart =>
       assert(badStart.count() === 0)
       assert(badStart.schema === pathSchema)
     }
-    withPaths(g.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "howdy")) { badEnd =>
+    withPaths(g.bfs.setFromExpr(col("id") === "a").setToExpr(col("id") === "howdy")) { badEnd =>
       assert(badEnd.count() === 0)
       assert(badEnd.schema === pathSchema)
     }
   }
 
   test("0 hops, aka from=to") {
-    withPaths(g.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "a")) { paths =>
+    withPaths(g.bfs.setFromExpr(col("id") === "a").setToExpr(col("id") === "a")) { paths =>
       assert(paths.count() === 1)
       assert(paths.columns === Seq("from", "to"))
       assert(paths.select("from.id").head().getString(0) === "a")
@@ -128,7 +132,7 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("1 hop, aka single edge paths") {
-    withPaths(g.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "b")) { paths =>
+    withPaths(g.bfs.setFromExpr(col("id") === "a").setToExpr(col("id") === "b")) { paths =>
       assert(paths.count() === 1)
       assert(paths.columns === Seq("from", "e0", "to"))
       assert(paths.select("from.id", "to.id").head() === Row("a", "b"))
@@ -138,7 +142,7 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("ties") {
-    withPaths(g.bfs.fromExpr(col("id") === "e").toExpr(col("id") === "b")) { paths =>
+    withPaths(g.bfs.setFromExpr(col("id") === "e").setToExpr(col("id") === "b")) { paths =>
       assert(paths.count() === 2)
       assert(paths.columns === Seq("from", "e0", "v1", "e1", "v2", "e2", "to"))
       paths.select("to.id").collect().foreach {
@@ -153,19 +157,23 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("maxPathLength: length 1") {
-    withPaths(g.bfs.fromExpr(col("id") === "e").toExpr(col("id") === "f").maxPathLength(1)) {
+    withPaths(
+      g.bfs.setFromExpr(col("id") === "e").setToExpr(col("id") === "f").setMaxPathLength(1)) {
       paths => assert(paths.count() === 1)
     }
-    withPaths(g.bfs.fromExpr(col("id") === "e").toExpr(col("id") === "f").maxPathLength(0)) {
+    withPaths(
+      g.bfs.setFromExpr(col("id") === "e").setToExpr(col("id") === "f").setMaxPathLength(0)) {
       paths0 => assert(paths0.count() === 0)
     }
   }
 
   test("maxPathLength: length > 1") {
-    withPaths(g.bfs.fromExpr(col("id") === "e").toExpr(col("id") === "b").maxPathLength(3)) {
+    withPaths(
+      g.bfs.setFromExpr(col("id") === "e").setToExpr(col("id") === "b").setMaxPathLength(3)) {
       paths => assert(paths.count() === 2)
     }
-    withPaths(g.bfs.fromExpr(col("id") === "e").toExpr(col("id") === "b").maxPathLength(2)) {
+    withPaths(
+      g.bfs.setFromExpr(col("id") === "e").setToExpr(col("id") === "b").setMaxPathLength(2)) {
       paths0 =>
         assert(paths0.count() === 0)
         assert(paths0.schema === pathSchema)
@@ -174,16 +182,16 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
 
   test("maxPathLength must not be negative") {
     intercept[IllegalArgumentException] {
-      g.bfs.maxPathLength(-1)
+      g.bfs.setMaxPathLength(-1)
     }
   }
 
   test("edge filter") {
     withPaths(
       g.bfs
-        .fromExpr(col("id") === "e")
-        .toExpr(col("id") === "b")
-        .edgeFilter(col("src") =!= "d")) { paths1 =>
+        .setFromExpr(col("id") === "e")
+        .setToExpr(col("id") === "b")
+        .setEdgeFilter(col("src") =!= "d")) { paths1 =>
       assert(paths1.count() === 1)
       paths1.select("e0.dst").collect().foreach {
         case Row(id: String) =>
@@ -193,9 +201,9 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
     }
     withPaths(
       g.bfs
-        .fromExpr(col("id") === "e")
-        .toExpr(col("id") === "b")
-        .edgeFilter(col("relationship") === "friend")) { paths2 =>
+        .setFromExpr(col("id") === "e")
+        .setToExpr(col("id") === "b")
+        .setEdgeFilter(col("relationship") === "friend")) { paths2 =>
       assert(paths2.count() === 1)
       paths2.select("e0.dst").collect().foreach {
         case Row(id: String) =>
@@ -206,54 +214,59 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("string expressions") {
-    withPaths(g.bfs.fromExpr("id = 'e'").toExpr("id = 'b'").edgeFilter("src != 'd'")) { paths1 =>
-      assert(paths1.count() === 1)
-      paths1.select("e0.dst").collect().foreach {
-        case Row(id: String) =>
-          assert(id === "f")
-        case row => fail(s"Unexpected row: $row")
-      }
+    withPaths(g.bfs.setFromExpr("id = 'e'").setToExpr("id = 'b'").setEdgeFilter("src != 'd'")) {
+      paths1 =>
+        assert(paths1.count() === 1)
+        paths1.select("e0.dst").collect().foreach {
+          case Row(id: String) =>
+            assert(id === "f")
+          case row => fail(s"Unexpected row: $row")
+        }
     }
   }
 
-  test("fromExpr and toExpr are required") {
+  test("setFromExpr and setToExpr are required") {
     intercept[IllegalArgumentException] {
       g.bfs.run()
     }
     intercept[IllegalArgumentException] {
-      g.bfs.fromExpr("id = 'e'").run()
+      g.bfs.setFromExpr("id = 'e'").run()
     }
     intercept[IllegalArgumentException] {
-      g.bfs.toExpr("id = 'b'").run()
+      g.bfs.setToExpr("id = 'b'").run()
     }
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
-        g.bfs.toExpr("id = 'b'").run()
+        g.bfs.setToExpr("id = 'b'").run()
       },
       condition = "GRAPH_MISSING_PARAMETER",
-      parameters =
-        Map("operation" -> "bfs", "parameter" -> "a start condition", "methods" -> "`fromExpr`"))
+      parameters = Map(
+        "operation" -> "bfs",
+        "parameter" -> "a start condition",
+        "methods" -> "`setFromExpr`"))
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
-        g.bfs.fromExpr("id = 'e'").run()
+        g.bfs.setFromExpr("id = 'e'").run()
       },
       condition = "GRAPH_MISSING_PARAMETER",
-      parameters =
-        Map("operation" -> "bfs", "parameter" -> "a target condition", "methods" -> "`toExpr`"))
+      parameters = Map(
+        "operation" -> "bfs",
+        "parameter" -> "a target condition",
+        "methods" -> "`setToExpr`"))
   }
 
   test("long IDs") {
-    withPaths(g2.bfs.fromExpr(col("id") === 0L).toExpr(col("id") === 3L)) { paths =>
+    withPaths(g2.bfs.setFromExpr(col("id") === 0L).setToExpr(col("id") === 3L)) { paths =>
       checkAnswer(vertexIds(paths, 3), Row(Seq(0L, 1L, 2L, 3L)))
     }
     // The search ends before maxPathLength: vertex 3 has no outgoing edges.
-    withPaths(g2.bfs.fromExpr(col("id") === 3L).toExpr(col("id") === 0L)) { paths =>
+    withPaths(g2.bfs.setFromExpr(col("id") === 3L).setToExpr(col("id") === 0L)) { paths =>
       assert(paths.isEmpty)
     }
   }
 
   test("all the shortest paths on a graph with cycles") {
-    withPaths(grid.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 8L)) { paths =>
+    withPaths(grid.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L)) { paths =>
       checkAnswer(
         vertexIds(paths, 4),
         Seq(
@@ -268,10 +281,11 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
 
   test("several start and target vertices") {
     // 1 -> 5 (two ties) and 0 -> 6 have length 2; 0 -> 5 and 1 -> 6 are longer and not returned.
-    withPaths(grid.bfs.fromExpr(col(ID).isin(0L, 1L)).toExpr(col(ID).isin(5L, 6L))) { paths =>
-      checkAnswer(
-        vertexIds(paths, 2),
-        Seq(Row(Seq(1L, 2L, 5L)), Row(Seq(1L, 4L, 5L)), Row(Seq(0L, 3L, 6L))))
+    withPaths(grid.bfs.setFromExpr(col(ID).isin(0L, 1L)).setToExpr(col(ID).isin(5L, 6L))) {
+      paths =>
+        checkAnswer(
+          vertexIds(paths, 2),
+          Seq(Row(Seq(1L, 2L, 5L)), Row(Seq(1L, 4L, 5L)), Row(Seq(0L, 3L, 6L))))
     }
   }
 
@@ -279,10 +293,10 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
     // 0 -> 1 -> ... -> 11.
     val line =
       GraphFrame((0L to 11L).toDF(ID), (0L until 11L).map(i => (i, i + 1)).toDF(SRC, DST))
-    withPaths(line.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 10L)) { paths =>
+    withPaths(line.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 10L)) { paths =>
       checkAnswer(vertexIds(paths, 10), Row((0L to 10L).toSeq))
     }
-    withPaths(line.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 11L)) { paths =>
+    withPaths(line.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 11L)) { paths =>
       assert(paths.isEmpty)
     }
   }
@@ -291,15 +305,15 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
     val multi = GraphFrame(
       Seq("a", "b", "c").toDF("id"),
       Seq(("a", "b", "x"), ("a", "b", "y"), ("b", "c", "z")).toDF("src", "dst", "label"))
-    withPaths(multi.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "c")) { paths =>
+    withPaths(multi.bfs.setFromExpr(col("id") === "a").setToExpr(col("id") === "c")) { paths =>
       checkAnswer(paths.select("e0.label", "e1.label"), Seq(Row("x", "z"), Row("y", "z")))
     }
     // The edge filter removes one of the parallel edges.
     withPaths(
       multi.bfs
-        .fromExpr(col("id") === "a")
-        .toExpr(col("id") === "c")
-        .edgeFilter(col("label") =!= "x")) { paths =>
+        .setFromExpr(col("id") === "a")
+        .setToExpr(col("id") === "c")
+        .setEdgeFilter(col("label") =!= "x")) { paths =>
       checkAnswer(paths.select("e0.label", "e1.label"), Row("y", "z"))
     }
   }
@@ -309,7 +323,7 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
     val dangling = GraphFrame(
       Seq("a", "b", "c").toDF("id"),
       Seq(("a", "z"), ("z", "c"), ("a", "b"), ("b", "c")).toDF("src", "dst"))
-    withPaths(dangling.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "c")) { paths =>
+    withPaths(dangling.bfs.setFromExpr(col("id") === "a").setToExpr(col("id") === "c")) { paths =>
       checkAnswer(vertexIds(paths, 2), Row(Seq("a", "b", "c")))
     }
   }
@@ -321,36 +335,36 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
         .toDF("id", "kind"),
       Seq[(String, String, Integer)](("a", "c", null), ("a", "b", 1), ("b", "d", 1))
         .toDF("src", "dst", "weight"))
-    withPaths(nulls.bfs.fromExpr(col("kind") === "start").toExpr(col("kind") === "end")) {
+    withPaths(nulls.bfs.setFromExpr(col("kind") === "start").setToExpr(col("kind") === "end")) {
       paths => checkAnswer(vertexIds(paths, 1), Row(Seq("a", "c")))
     }
     // a -> c is not used, and "b", with a NULL target condition, is not a target.
     withPaths(
       nulls.bfs
-        .fromExpr(col("kind") === "start")
-        .toExpr(col("kind") === "end")
-        .edgeFilter(col("weight") > 0)) { paths =>
+        .setFromExpr(col("kind") === "start")
+        .setToExpr(col("kind") === "end")
+        .setEdgeFilter(col("weight") > 0)) { paths =>
       checkAnswer(vertexIds(paths, 2), Row(Seq("a", "b", "d")))
     }
     // "b", with a NULL start condition, is not a start: b -> d would be shorter.
     withPaths(
       nulls.bfs
-        .fromExpr(col("kind") =!= "end")
-        .toExpr(col("kind") === "end")
-        .edgeFilter(col("weight") > 0)) { paths =>
+        .setFromExpr(col("kind") =!= "end")
+        .setToExpr(col("kind") === "end")
+        .setEdgeFilter(col("weight") > 0)) { paths =>
       checkAnswer(vertexIds(paths, 2), Row(Seq("a", "b", "d")))
     }
   }
 
   test("unresolved columns fail also when there is nothing to search") {
     Seq(
-      g.bfs.fromExpr(col("unknown") === 1).toExpr(col("id") === "b"),
-      g.bfs.fromExpr(col("id") === "a").toExpr(col("unknown") === 1),
+      g.bfs.setFromExpr(col("unknown") === 1).setToExpr(col("id") === "b"),
+      g.bfs.setFromExpr(col("id") === "a").setToExpr(col("unknown") === 1),
       // No start vertex: the search would stop before it reads the edges.
       g.bfs
-        .fromExpr(col("id") === "none")
-        .toExpr(col("id") === "b")
-        .edgeFilter(col("unknown") === 1)).foreach { bfs =>
+        .setFromExpr(col("id") === "none")
+        .setToExpr(col("id") === "b")
+        .setEdgeFilter(col("unknown") === 1)).foreach { bfs =>
       val e = intercept[AnalysisException](bfs.run())
       assert(e.getCondition.startsWith("UNRESOLVED_COLUMN"), e.getMessage)
     }
@@ -370,15 +384,16 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
         GraphConf.STATIC_DATA_MODE.key -> staticDataMode.toString,
         GraphConf.CHECKPOINT_MODE.key -> checkpointMode.toString) {
         // Reads the result after all the intermediate data is released.
-        withPaths(grid.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 8L)) { paths =>
+        withPaths(grid.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L)) { paths =>
           assert(paths.count() === 6)
           assert(paths.columns === Seq("from", "e0", "v1", "e1", "v2", "e2", "v3", "e3", "to"))
           assert(workDirs.isEmpty)
         }
-        withPaths(g.bfs.fromExpr(col("id") === "a").toExpr(col("id") === "a")) { paths =>
+        withPaths(g.bfs.setFromExpr(col("id") === "a").setToExpr(col("id") === "a")) { paths =>
           assert(paths.count() === 1)
         }
-        withPaths(g.bfs.fromExpr(col("id") === "e").toExpr(col("id") === "b").maxPathLength(2)) {
+        withPaths(
+          g.bfs.setFromExpr(col("id") === "e").setToExpr(col("id") === "b").setMaxPathLength(2)) {
           paths => assert(paths.isEmpty)
         }
         // Fails in the final join, which is the only step that reads all the vertex columns: the
@@ -390,7 +405,7 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
           grid.edges)
         assertNoPersistedDataLeak {
           val e = intercept[Exception] {
-            failing.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 8L).run()
+            failing.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L).run()
           }
           assert(
             Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists { t =>
@@ -403,6 +418,163 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
     }
   }
 
+  test("setWorkDir takes precedence over spark.graph.workDir") {
+    withTempDir { dir =>
+      // A file cannot contain the run directory, so a run that uses it fails.
+      val file = new File(dir, "file")
+      assert(file.createNewFile())
+      val (valid, invalid) = (dir.getCanonicalPath, file.getCanonicalPath)
+      def search: BFS = grid.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L)
+      withSQLConf(
+        GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString,
+        GraphConf.WORK_DIR.key -> invalid) {
+        withPaths(search.setWorkDir(valid)) { paths =>
+          assert(paths.count() === 6)
+        }
+        assert(dir.list().toSeq === Seq("file"))
+      }
+      withSQLConf(
+        GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString,
+        GraphConf.WORK_DIR.key -> valid) {
+        intercept[Exception](search.setWorkDir(invalid).run())
+      }
+    }
+    intercept[IllegalArgumentException](grid.bfs.setWorkDir(""))
+  }
+
+  test("getWorkDir falls back to spark.graph.workDir and the checkpoint directory") {
+    assert(grid.bfs.getWorkDir === spark.sparkContext.getCheckpointDir)
+    withSQLConf(GraphConf.WORK_DIR.key -> "/conf") {
+      assert(grid.bfs.getWorkDir === Some("/conf"))
+      assert(grid.bfs.setWorkDir("/given").getWorkDir === Some("/given"))
+    }
+  }
+
+  // The descriptions of the jobs that `body` starts, "null" for a job without a description.
+  private def jobDescriptions(body: => Unit): Seq[String] = {
+    val descriptions = mutable.ArrayBuffer.empty[String]
+    val listener = new SparkListener {
+      override def onJobStart(event: SparkListenerJobStart): Unit = descriptions.synchronized {
+        descriptions += String.valueOf(
+          Option(event.properties).map(_.getProperty(SparkContext.SPARK_JOB_DESCRIPTION)).orNull)
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      body
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    descriptions.synchronized(descriptions.toSeq)
+  }
+
+  test("job descriptions") {
+    val descriptions = jobDescriptions {
+      release(grid.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L).run())
+    }
+    // The paths have 4 edges, and every job has a description.
+    assert(
+      descriptions.toSet === Set(
+        "BFS: initialization",
+        "BFS: iteration 1 / 10",
+        "BFS: iteration 2 / 10",
+        "BFS: iteration 3 / 10",
+        "BFS: iteration 4 / 10",
+        "BFS: materializing final result"))
+
+    // A 0-hop path: no iteration.
+    val custom = jobDescriptions {
+      release(
+        g.bfs
+          .setFromExpr(col("id") === "a")
+          .setToExpr(col("id") === "a")
+          .setJobDescriptionPrefix("my run")
+          .run())
+    }
+    assert(custom.toSet === Set("my run: initialization", "my run: materializing final result"))
+  }
+
+  test("the job description of the caller is restored") {
+    val sc = spark.sparkContext
+    sc.setJobDescription("caller")
+    try {
+      release(g.bfs.setFromExpr(col("id") === "e").setToExpr(col("id") === "b").run())
+      assert(sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION) === "caller")
+      intercept[AnalysisException] {
+        g.bfs.setFromExpr(col("id") === "e").setToExpr(col("unknown") === 1).run()
+      }
+      assert(sc.getLocalProperty(SparkContext.SPARK_JOB_DESCRIPTION) === "caller")
+    } finally {
+      sc.setJobDescription(null)
+    }
+  }
+
+  test("the checkpoint type of the setter is used for the result") {
+    val checkpointDir = new File(new Path(spark.sparkContext.getCheckpointDir.get).toUri)
+    def numFiles: Int = Option(checkpointDir.list()).map(_.length).getOrElse(0)
+
+    // The number of new persisted RDDs and of new checkpoint files that the result keeps. The
+    // paths of every hop follow the configuration, and they are released by `run()`.
+    def resultStorage(mode: GraphConf.CheckpointMode.Value, useLocal: Boolean): (Int, Int) = {
+      withSQLConf(GraphConf.CHECKPOINT_MODE.key -> mode.toString) {
+        val rddsBefore = spark.sparkContext.getPersistentRDDs.keySet.toSet
+        val filesBefore = numFiles
+        val paths = grid.bfs
+          .setFromExpr(col(ID) === 0L)
+          .setToExpr(col(ID) === 8L)
+          .setUseLocalCheckpoints(useLocal)
+          .run()
+        try {
+          assert(paths.count() === 6)
+          (
+            spark.sparkContext.getPersistentRDDs.keySet.count(!rddsBefore.contains(_)),
+            numFiles - filesBefore)
+        } finally {
+          release(paths)
+        }
+      }
+    }
+
+    assert(resultStorage(GraphConf.CheckpointMode.RELIABLE, useLocal = true) === ((1, 0)))
+    assert(resultStorage(GraphConf.CheckpointMode.LOCAL, useLocal = false) === ((0, 1)))
+  }
+
+  test("the storage level of the setter is used for the result only") {
+    withSQLConf(
+      GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString,
+      // Local checkpoints add the disk to the storage level, so it has the disk already.
+      GraphConf.STORAGE_LEVEL.key -> "MEMORY_AND_DISK_SER") {
+      val levels = mutable.Set.empty[StorageLevel]
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
+          levels.synchronized(
+            event.stageInfo.rddInfos.foreach(info => levels += info.storageLevel))
+      }
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        val paths = grid.bfs
+          .setFromExpr(col(ID) === 0L)
+          .setToExpr(col(ID) === 8L)
+          .setIntermediateStorageLevel(StorageLevel.DISK_ONLY)
+          .run()
+        try {
+          val rdd = paths.queryExecution.analyzed.asInstanceOf[LogicalRDD].rdd
+          assert(rdd.getStorageLevel === StorageLevel.DISK_ONLY)
+        } finally {
+          release(paths)
+        }
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+      // The local checkpoints of the paths of every hop use the configuration.
+      assert(
+        levels.synchronized(levels.toSet) - StorageLevel.NONE ===
+          Set(StorageLevel.MEMORY_AND_DISK_SER, StorageLevel.DISK_ONLY))
+    }
+  }
+
   for (interval <- Seq(0, 100)) {
     test(s"long paths with MEMORY static data and checkpoint interval $interval") {
       // 0 <-> 1 <-> ... <-> 8: a path of 8 hops, and every hop can go back.
@@ -412,7 +584,7 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
       withSQLConf(
         GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.MEMORY.toString,
         GraphConf.CHECKPOINT_INTERVAL.key -> interval.toString) {
-        withPaths(line.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 8L)) { paths =>
+        withPaths(line.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L)) { paths =>
           checkAnswer(vertexIds(paths, 8), Row((0L to 8L).toSeq))
         }
       }
@@ -424,7 +596,7 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
     val named = GraphFrame(
       Seq((1L, "x", "y"), (2L, "z", "w")).toDF(ID, "from", "to"),
       Seq((1L, 2L, 7L)).toDF(SRC, DST, ID))
-    withPaths(named.bfs.fromExpr(col("from") === "x").toExpr(col("to") === "w")) { paths =>
+    withPaths(named.bfs.setFromExpr(col("from") === "x").setToExpr(col("to") === "w")) { paths =>
       def fields(schema: StructType): Seq[(String, DataType)] =
         schema.fields.map(f => f.name -> f.dataType).toSeq
       def structFields(column: String): Seq[(String, DataType)] =

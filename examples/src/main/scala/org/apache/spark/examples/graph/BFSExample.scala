@@ -84,8 +84,8 @@ object BFSExample {
 
     // All the connections with the fewest flights. They have the same number of flights.
     val fewestFlights = network.bfs
-      .fromExpr(col("id") === "LIS")
-      .toExpr(col("country") === "Japan")
+      .setFromExpr(col("id") === "LIS")
+      .setToExpr(col("country") === "Japan")
       .run()
     routes(fewestFlights).show(truncate = false)
     // +-----------------+----------------------------------+
@@ -102,9 +102,9 @@ object BFSExample {
     // longer now.
     val oneworld = Seq("Iberia", "Finnair", "Japan Airlines", "Qatar Airways")
     val oneworldOnly = network.bfs
-      .fromExpr(col("id") === "LIS")
-      .toExpr(col("country") === "Japan")
-      .edgeFilter(col("airline").isin(oneworld: _*))
+      .setFromExpr(col("id") === "LIS")
+      .setToExpr(col("country") === "Japan")
+      .setEdgeFilter(col("airline").isin(oneworld: _*))
       .run()
     routes(oneworldOnly).show(truncate = false)
     // +------------------------+------------------------------------+

@@ -21,22 +21,24 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.annotation.Experimental
-import org.apache.spark.graph.{GraphErrors, GraphFrame}
+import org.apache.spark.graph.{GraphErrors, GraphFrame, GraphUtils}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
 import org.apache.spark.sql.functions.{array, coalesce, col, explode, expr, inline, lit, max, struct}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpointer, PersistCheckpointer}
+import org.apache.spark.storage.StorageLevel
 
 /**
  * :: Experimental :: Breadth-first search (BFS).
  *
- * This method returns a DataFrame of valid shortest paths from vertices matching `fromExpr` to
- * vertices matching `toExpr`. If multiple paths are valid and have the same length, the DataFrame
- * will return one Row for each path. If no paths are valid, the DataFrame will be empty. Note:
- * "Shortest" means globally shortest path, over all the pairs of matching vertices. I.e., if the
- * shortest of these paths has 5 edges, then all paths returned by BFS will have 5 edges, and the
- * pairs that are connected only by longer paths are not in the result.
+ * This method returns a DataFrame of valid shortest paths from vertices matching the start
+ * condition (`setFromExpr`) to vertices matching the target condition (`setToExpr`). If multiple
+ * paths are valid and have the same length, the DataFrame will return one Row for each path. If
+ * no paths are valid, the DataFrame will be empty. Note: "Shortest" means globally shortest path,
+ * over all the pairs of matching vertices. I.e., if the shortest of these paths has 5 edges, then
+ * all paths returned by BFS will have 5 edges, and the pairs that are connected only by longer
+ * paths are not in the result.
  *
  * The returned DataFrame will have the following columns:
  *   - `from` start vertex of path
@@ -50,7 +52,7 @@ import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpoi
  * "job", and the edges DataFrame of g has columns "src", "dst", and "relation".
  * {{{
  *   // Search from vertex "Joe" to find the closest vertices with attribute job = CEO.
- *   g.bfs.fromExpr(col("id") === "Joe").toExpr(col("job") === "CEO").run()
+ *   g.bfs.setFromExpr(col("id") === "Joe").setToExpr(col("job") === "CEO").run()
  * }}}
  * If we found a path of 3 edges, each row would have columns:
  * {{{from | e0 | v1 | e1 | v2 | e2 | to}}} In the above row, each vertex column (from, v1, v2,
@@ -63,18 +65,19 @@ import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpoi
  * If one or more vertices match both the from and to conditions, then there is a 0-hop path. The
  * returned DataFrame will have the "from" and "to" columns (as above); however, the "from" and
  * "to" columns will be exactly the same. There will be one row for each vertex in
- * `GraphFrame.vertices` matching both `fromExpr` and `toExpr`. If no path is found, the returned
- * DataFrame is empty and has only the "from" and "to" columns as well.
+ * `GraphFrame.vertices` matching both the start and the target conditions. If no path is found,
+ * the returned DataFrame is empty and has only the "from" and "to" columns as well.
  *
  * Paths follow the direction of the edges, from "src" to "dst". To search in both directions, use
  * `GraphFrame.asUndirected()` first. A path visits every vertex at most once, and only its last
- * vertex matches `toExpr`. Self-loops are never part of a path, and edges whose "src" or "dst" is
- * not in `GraphFrame.vertices` are ignored.
+ * vertex matches the target condition. Self-loops are never part of a path, and edges whose "src"
+ * or "dst" is not in `GraphFrame.vertices` are ignored.
  *
- * NULL values: a vertex for which `fromExpr` or `toExpr` evaluates to NULL is neither a start nor
- * a target vertex, and an edge for which `edgeFilter` evaluates to NULL is not used, exactly as
- * for false. NULL IDs make the graph invalid, which is not checked (see `GraphFrame`): vertices
- * and edges with NULL IDs are never part of a path of one or more edges.
+ * NULL values: a vertex for which the start or the target condition evaluates to NULL is neither
+ * a start nor a target vertex, and an edge for which the edge filter (`setEdgeFilter`) evaluates
+ * to NULL is not used, exactly as for false. NULL IDs make the graph invalid, which is not
+ * checked (see `GraphFrame`): vertices and edges with NULL IDs are never part of a path of one or
+ * more edges.
  *
  * The search runs one hop per iteration and keeps only the vertex IDs of the paths between the
  * hops. A vertex that a previous hop has already reached is not reached again: such a path cannot
@@ -84,11 +87,14 @@ import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpoi
  * grow exponentially with their length, for example on grid-like graphs, and each of them is a
  * Row of the result.
  *
- * The edges used by the search are stored once, as configured by "spark.graph.staticDataMode".
- * The paths of every hop and the result are checkpointed as configured by
- * "spark.graph.checkpointMode". "spark.graph.checkpointInterval" does not apply: every hop reads
- * both the paths and the visited vertices of the previous hop, so every hop is checkpointed. The
- * intermediate data is released before `run()` returns, and the result does not depend on it.
+ * The edges used by the search are stored once, as configured by "spark.graph.staticDataMode", in
+ * the working directory of `setWorkDir` in the DISK mode. The paths of every hop are checkpointed
+ * as configured by "spark.graph.checkpointMode" and "spark.graph.storageLevel".
+ * "spark.graph.checkpointInterval" does not apply: every hop reads both the paths and the visited
+ * vertices of the previous hop, so every hop is checkpointed. The intermediate data is released
+ * before `run()` returns, and the result does not depend on it. The result is checkpointed as set
+ * with `setUseLocalCheckpoints` and `setIntermediateStorageLevel`, which apply only to the
+ * result.
  *
  * The result is a checkpoint that the caller owns. A local checkpoint keeps its blocks on the
  * executors until the result is garbage collected; it is lost together with the executors that
@@ -96,8 +102,8 @@ import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpoi
  * checkpoint directory of the `SparkContext`, after the result is garbage collected as well,
  * unless "spark.cleaner.referenceTracking.cleanCheckpoints" is true.
  *
- * `fromExpr`, `toExpr` and `edgeFilter` are evaluated more than once, so they must be
- * deterministic: with `rand()`, for example, the result is undefined.
+ * The start and the target conditions and the edge filter are evaluated more than once, so they
+ * must be deterministic: with `rand()`, for example, the result is undefined.
  *
  * @since 4.5.0
  */
@@ -114,6 +120,14 @@ class BFS private[graph] (private val graph: GraphFrame) {
 
   private var edgeCondition: Option[Column] = None
 
+  private var workDir: Option[String] = None
+
+  private var useLocalCheckpoints: Option[Boolean] = None
+
+  private var intermediateStorageLevel: Option[StorageLevel] = None
+
+  private var jobDescriptionPrefix: Option[String] = None
+
   /**
    * Sets the condition that selects the start vertices of the paths. It is required. The
    * condition is matched against each vertex's ID and attributes: to start from a specific
@@ -127,7 +141,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *
    * @since 4.5.0
    */
-  def fromExpr(value: Column): this.type = {
+  def setFromExpr(value: Column): this.type = {
     fromCondition = Some(value)
     this
   }
@@ -143,12 +157,12 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *
    * @since 4.5.0
    */
-  def fromExpr(value: String): this.type = fromExpr(expr(value))
+  def setFromExpr(value: String): this.type = setFromExpr(expr(value))
 
   /**
    * Sets the condition that selects the target vertices of the paths. It is required. The
-   * condition is matched against each vertex's ID and attributes, like `fromExpr`. A vertex for
-   * which it evaluates to NULL is not a target vertex.
+   * condition is matched against each vertex's ID and attributes, like `setFromExpr`. A vertex
+   * for which it evaluates to NULL is not a target vertex.
    *
    * @param value
    *   a boolean expression over the vertex columns that selects the target vertices
@@ -157,7 +171,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *
    * @since 4.5.0
    */
-  def toExpr(value: Column): this.type = {
+  def setToExpr(value: Column): this.type = {
     toCondition = Some(value)
     this
   }
@@ -173,13 +187,13 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *
    * @since 4.5.0
    */
-  def toExpr(value: String): this.type = toExpr(expr(value))
+  def setToExpr(value: String): this.type = setToExpr(expr(value))
 
   /**
    * Sets the limit on the length of the paths, in edges. The default is 10. If no valid path of
    * at most this length is found, then the search is terminated and the result is empty. With 0,
-   * only the vertices that match both `fromExpr` and `toExpr` are returned. Each hop runs at
-   * least one join and a few Spark jobs.
+   * only the vertices that match both the start and the target conditions are returned. Each hop
+   * runs at least one join and a few Spark jobs.
    *
    * @param value
    *   the maximum number of edges in a path, not negative
@@ -190,7 +204,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *
    * @since 4.5.0
    */
-  def maxPathLength(value: Int): this.type = {
+  def setMaxPathLength(value: Int): this.type = {
     require(value >= 0, s"maxPathLength must not be negative, but got $value.")
     maxLength = value
     this
@@ -211,7 +225,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *
    * @since 4.5.0
    */
-  def edgeFilter(value: Column): this.type = {
+  def setEdgeFilter(value: Column): this.type = {
     edgeCondition = Some(value)
     this
   }
@@ -228,15 +242,145 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *
    * @since 4.5.0
    */
-  def edgeFilter(value: String): this.type = edgeFilter(expr(value))
+  def setEdgeFilter(value: String): this.type = setEdgeFilter(expr(value))
 
   /**
-   * Runs the search. See the class documentation for the result and the costs.
+   * Sets the working directory for the files of the DISK mode of "spark.graph.staticDataMode".
+   * When it is not set, "spark.graph.workDir" is used and, if that is not set either, the
+   * checkpoint directory of the `SparkContext`. Each run uses its own subdirectory and deletes it
+   * before it returns. Reliable checkpoints of "spark.graph.checkpointMode" are not affected:
+   * they always use the checkpoint directory of the `SparkContext`.
    *
-   * Directories: in the RELIABLE mode of "spark.graph.checkpointMode", every run needs the
-   * checkpoint directory of the `SparkContext`, because the result is always checkpointed. In the
-   * DISK mode of "spark.graph.staticDataMode", the default, a run that searches for paths of one
-   * or more edges needs "spark.graph.workDir" or the checkpoint directory of the `SparkContext`.
+   * @param value
+   *   a directory path, for example on a distributed file system, not empty
+   * @return
+   *   this instance, for chaining
+   * @throws java.lang.IllegalArgumentException
+   *   if `value` is null or empty
+   *
+   * @since 4.5.0
+   */
+  def setWorkDir(value: String): this.type = {
+    require(value != null && value.nonEmpty, "workDir must not be null or empty.")
+    workDir = Some(value)
+    this
+  }
+
+  /**
+   * Gets the working directory for the files of the DISK mode of "spark.graph.staticDataMode".
+   *
+   * @return
+   *   the first that is set of: the directory set with `setWorkDir`, "spark.graph.workDir" and
+   *   the checkpoint directory of the `SparkContext`; `None` if none of them is set
+   *
+   * @since 4.5.0
+   */
+  def getWorkDir: Option[String] =
+    ParquetCheckpointer.workDir(graph.vertices.sparkSession, workDir)
+
+  /**
+   * Sets whether the result is a local checkpoint instead of a reliable checkpoint (default: true
+   * if the "spark.graph.checkpointMode" configuration is LOCAL). It applies only to the result:
+   * the paths of every hop follow the configuration. A local checkpoint is faster and does not
+   * need the checkpoint directory of the `SparkContext`, but it is less reliable: the result is
+   * lost together with the executors that store it, for example on executor failure or
+   * preemption, and reading it fails after that.
+   *
+   * @param value
+   *   true for a local checkpoint, false for a reliable checkpoint
+   * @return
+   *   this instance, for chaining
+   *
+   * @since 4.5.0
+   */
+  def setUseLocalCheckpoints(value: Boolean): this.type = {
+    useLocalCheckpoints = Some(value)
+    this
+  }
+
+  /**
+   * Gets whether the result is a local checkpoint instead of a reliable checkpoint.
+   *
+   * @return
+   *   the value set with `setUseLocalCheckpoints`, or the default from the configuration if it is
+   *   not set
+   *
+   * @since 4.5.0
+   */
+  def getUseLocalCheckpoints: Boolean = useLocalCheckpoints.getOrElse(
+    GraphConf.checkpointMode(graph.vertices.sparkSession) == GraphConf.CheckpointMode.LOCAL)
+
+  /**
+   * Sets the storage level of the result when it is a local checkpoint (default: the
+   * "spark.graph.storageLevel" configuration or, if it is not set, the
+   * "spark.sql.defaultCacheStorageLevel" configuration). It applies only to the result: the paths
+   * of every hop follow the configuration.
+   *
+   * @param value
+   *   the storage level
+   * @return
+   *   this instance, for chaining
+   *
+   * @since 4.5.0
+   */
+  def setIntermediateStorageLevel(value: StorageLevel): this.type = {
+    intermediateStorageLevel = Some(value)
+    this
+  }
+
+  /**
+   * Gets the storage level of the result when it is a local checkpoint.
+   *
+   * @return
+   *   the storage level set with `setIntermediateStorageLevel`, or the default from the
+   *   configuration if it is not set
+   *
+   * @since 4.5.0
+   */
+  def getIntermediateStorageLevel: StorageLevel =
+    intermediateStorageLevel.getOrElse(GraphConf.storageLevel(graph.vertices.sparkSession))
+
+  /**
+   * Sets the prefix of the Spark job descriptions of this algorithm (default: "BFS"). The
+   * descriptions are shown in the Jobs and Stages pages of the Spark UI, so the progress of a
+   * long run is visible without reading the driver logs. Distinct prefixes tell apart concurrent
+   * runs in the same Spark application.
+   *
+   * @param value
+   *   the prefix
+   * @return
+   *   this instance, for chaining
+   *
+   * @since 4.5.0
+   */
+  def setJobDescriptionPrefix(value: String): this.type = {
+    jobDescriptionPrefix = Some(value)
+    this
+  }
+
+  /**
+   * Gets the prefix of the Spark job descriptions of this algorithm.
+   *
+   * @return
+   *   the prefix set with `setJobDescriptionPrefix`, or "BFS" if it is not set
+   *
+   * @since 4.5.0
+   */
+  def getJobDescriptionPrefix: String =
+    jobDescriptionPrefix.getOrElse(DEFAULT_JOB_DESCRIPTION_PREFIX)
+
+  /**
+   * Runs the search. See the class documentation for the result and the costs. The Spark jobs
+   * have descriptions such as "BFS: iteration 2 / 10" in the Spark UI, with the prefix from
+   * `getJobDescriptionPrefix`. The job description of the caller is restored when the method
+   * returns or throws.
+   *
+   * Directories: a reliable checkpoint needs the checkpoint directory of the `SparkContext`.
+   * Every run needs it if `getUseLocalCheckpoints` is false, because the result is always
+   * checkpointed, and a run that searches for paths of one or more edges needs it in the RELIABLE
+   * mode of "spark.graph.checkpointMode". In the DISK mode of "spark.graph.staticDataMode", the
+   * default, a run that searches for paths of one or more edges also needs a working directory:
+   * see `setWorkDir`.
    *
    * Be aware that result is checkpointed DataFrame!
    *
@@ -244,14 +388,14 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *   the checkpointed shortest paths, in the form "| from | e0 | v1 | ... | to |", or "| from |
    *   to |" for 0-hop paths and for an empty result
    * @throws org.apache.spark.SparkIllegalArgumentException
-   *   if `fromExpr` or `toExpr` is not set
+   *   if the start or the target condition is not set
    * @throws org.apache.spark.sql.AnalysisException
-   *   if `fromExpr` or `toExpr` cannot be resolved against the vertex columns, or `edgeFilter`
-   *   against the edge columns
+   *   if the start or the target condition cannot be resolved against the vertex columns, or the
+   *   edge filter against the edge columns
    * @throws org.apache.spark.SparkException
-   *   `CHECKPOINT_DIRECTORY_NOT_SET` if the checkpoint directory of the `SparkContext` is not set
-   *   in the RELIABLE mode, or neither it nor "spark.graph.workDir" is set when the DISK mode
-   *   stores the edges
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` if a reliable checkpoint is needed and the checkpoint
+   *   directory of the `SparkContext` is not set, or no working directory is set when the DISK
+   *   mode stores the edges
    *
    * @since 4.5.0
    */
@@ -259,14 +403,16 @@ class BFS private[graph] (private val graph: GraphFrame) {
   @throws[SparkException]
   def run(): DataFrame = {
     val from = fromCondition.getOrElse(
-      throw GraphErrors.missingParameterError(OPERATION, "a start condition", Seq("fromExpr")))
+      throw GraphErrors.missingParameterError(OPERATION, "a start condition", Seq("setFromExpr")))
     val to = toCondition.getOrElse(
-      throw GraphErrors.missingParameterError(OPERATION, "a target condition", Seq("toExpr")))
-    search(graph.vertices.sparkSession, from, to)
+      throw GraphErrors.missingParameterError(OPERATION, "a target condition", Seq("setToExpr")))
+    val spark = graph.vertices.sparkSession
+    GraphUtils.withRestoredJobDescription(spark)(search(spark, from, to))
   }
 
   /** The shortest paths, checkpointed. */
   private def search(spark: SparkSession, from: Column, to: Column): DataFrame = {
+    GraphUtils.setJobDescription(spark, getJobDescriptionPrefix, "initialization")
     val vertices = graph.vertices
     val starts = vertices.filter(from)
     val sameVertex = starts.filter(to)
@@ -274,11 +420,11 @@ class BFS private[graph] (private val graph: GraphFrame) {
     val edges = edgeCondition.fold(graph.edges)(graph.edges.filter)
     // Two cheap jobs that can save the whole search.
     if (starts.isEmpty || vertices.filter(to).isEmpty) {
-      GraphCheckpointer.checkpointResult(zeroLengthPaths(vertices.where(lit(false))))
+      checkpointResult(zeroLengthPaths(vertices.where(lit(false))))
     } else if (!sameVertex.isEmpty) {
-      GraphCheckpointer.checkpointResult(zeroLengthPaths(sameVertex))
+      checkpointResult(zeroLengthPaths(sameVertex))
     } else if (maxLength == 0) {
-      GraphCheckpointer.checkpointResult(zeroLengthPaths(vertices.where(lit(false))))
+      checkpointResult(zeroLengthPaths(vertices.where(lit(false))))
     } else {
       val storage = newCheckpointer(spark, GraphConf.staticDataMode(spark))
       // The paths and the visited vertices of the current hop, checkpointed.
@@ -311,6 +457,8 @@ class BFS private[graph] (private val graph: GraphFrame) {
       edges: DataFrame,
       to: Column): DataFrame = {
     val vertices = graph.vertices
+    val spark = vertices.sparkSession
+    val prefix = getJobDescriptionPrefix
     // The links between distinct vertices: parallel edges give the same vertex sequence, and the
     // edges are joined back to the found paths at the end. A self-loop never leads to a vertex
     // that is not visited yet. The inner join drops the edges to vertices that do not exist.
@@ -343,6 +491,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
     var exhausted = false
     while (found.isEmpty && !exhausted && length < maxLength) {
       length += 1
+      GraphUtils.setJobDescription(spark, prefix, s"iteration $length / $maxLength")
       val next = checkpoint(nextHop(paths, storedLinks, visited, length))
       // NULL if there is no path left, true if a path reached a target.
       val reachedTarget = next.agg(max(col(IS_TARGET))).head()
@@ -361,11 +510,23 @@ class BFS private[graph] (private val graph: GraphFrame) {
       }
     }
 
+    // The joins of the attributes run before the checkpoint of the result.
+    GraphUtils.setJobDescription(spark, prefix, "materializing final result")
     val result = found match {
       case Some(targetPaths) => withAttributes(storage, targetPaths, length, edges)
       case None => zeroLengthPaths(vertices.where(lit(false)))
     }
-    GraphCheckpointer.checkpointResult(result)
+    checkpointResult(result)
+  }
+
+  /** Checkpoints the result as set with `setUseLocalCheckpoints` and the storage level setter. */
+  private def checkpointResult(result: DataFrame): DataFrame = {
+    val spark = graph.vertices.sparkSession
+    GraphUtils.setJobDescription(spark, getJobDescriptionPrefix, "materializing final result")
+    GraphCheckpointer.checkpointResult(
+      result,
+      getUseLocalCheckpoints,
+      getIntermediateStorageLevel)
   }
 
   /**
@@ -457,7 +618,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
   private def newCheckpointer(
       spark: SparkSession,
       mode: GraphConf.StaticDataMode.Value): GraphCheckpointer = mode match {
-    case GraphConf.StaticDataMode.DISK => ParquetCheckpointer(spark, "bfs")
+    case GraphConf.StaticDataMode.DISK => ParquetCheckpointer(spark, "bfs", workDir)
     case GraphConf.StaticDataMode.MEMORY => PersistCheckpointer(spark)
   }
 }
@@ -465,6 +626,8 @@ class BFS private[graph] (private val graph: GraphFrame) {
 private object BFS {
 
   private val OPERATION: String = "bfs"
+
+  private val DEFAULT_JOB_DESCRIPTION_PREFIX: String = "BFS"
 
   private val FROM: String = "from"
 
