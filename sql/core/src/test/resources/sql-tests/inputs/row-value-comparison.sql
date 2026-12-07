@@ -72,6 +72,20 @@ FROM row_values r ORDER BY id;
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2);
 SELECT id FROM row_values r WHERE (r.*, 0) < (1, 2);
 
+-- After EXCEPT a star can expand to one field, compared and tested on its own, or to none, which
+-- the SQL standard does not have and which compares and tests as an empty struct.
+CREATE TABLE row_value_one (a INT) USING parquet;
+INSERT INTO row_value_one VALUES (NULL), (1);
+SELECT a, (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a), (t.* EXCEPT (a), a) <> (t.* EXCEPT (a), 1),
+  (t.* EXCEPT (a), a) < (t.* EXCEPT (a), 2), (t.* EXCEPT (a), a) >= (t.* EXCEPT (a), 1),
+  (t.* EXCEPT (a), a) IS NULL, (t.* EXCEPT (a), a) IS NOT NULL
+FROM row_value_one t ORDER BY a;
+SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a;
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NULL, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NOT NULL,
+  (t.* EXCEPT (a), t.* EXCEPT (a)) = (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) < (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a;
+
 -- The equality of a leading pair is coerced like the ordering, here comparing strings.
 SET spark.sql.ansi.enabled=false;
 SET spark.sql.legacy.typeCoercion.datetimeToString.enabled=true;
@@ -91,11 +105,13 @@ SELECT (NULL, NULL) IS NULL, (1, NULL) IS NOT NULL;
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT));
 SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id;
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id;
+SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a;
 SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
   s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
   s = named_struct('w', 1, 'b', CAST(NULL AS INT)), s IS NULL, s IS NOT NULL
 FROM row_structs ORDER BY id;
 SET spark.sql.legacy.rowValueComparison.asStruct=false;
 
+DROP TABLE row_value_one;
 DROP TABLE row_structs;
 DROP TABLE row_values;

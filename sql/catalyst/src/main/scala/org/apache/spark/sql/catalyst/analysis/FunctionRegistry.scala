@@ -1284,10 +1284,7 @@ object FunctionRegistry {
         builder)
     }
     RowValueComparison.orderingFunctionNames.foreach { case (symbol, name) =>
-      register(name, fields => {
-        val (left, right) = fields.splitAt((fields.length + 1) / 2)
-        RowValueComparison(symbol, left, right)
-      })
+      register(name, fields => RowValueComparison.fromFunctionArguments(symbol, fields))
     }
     import RowValueComparison._
     register(compareRowsFunctionName, {

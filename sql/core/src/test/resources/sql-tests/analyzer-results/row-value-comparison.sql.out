@@ -401,6 +401,57 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+CREATE TABLE row_value_one (a INT) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`row_value_one`, false
+
+
+-- !query
+INSERT INTO row_value_one VALUES (NULL), (1)
+-- !query analysis
+InsertIntoHadoopFsRelationCommand file:[not included in comparison]/{warehouse_dir}/row_value_one, false, Parquet, [path=file:[not included in comparison]/{warehouse_dir}/row_value_one], Append, `spark_catalog`.`default`.`row_value_one`, org.apache.spark.sql.execution.datasources.InMemoryFileIndex(file:[not included in comparison]/{warehouse_dir}/row_value_one), [a]
++- Project [col1#x AS a#x]
+   +- LocalRelation [col1#x]
+
+
+-- !query
+SELECT a, (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a), (t.* EXCEPT (a), a) <> (t.* EXCEPT (a), 1),
+  (t.* EXCEPT (a), a) < (t.* EXCEPT (a), 2), (t.* EXCEPT (a), a) >= (t.* EXCEPT (a), 1),
+  (t.* EXCEPT (a), a) IS NULL, (t.* EXCEPT (a), a) IS NOT NULL
+FROM row_value_one t ORDER BY a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Project [a#x, ((a#x) = (a#x)) AS ((a) = (a))#x, ((a#x) <> (1)) AS ((a) <> (1))#x, ((a#x) < (2)) AS ((a) < (2))#x, ((a#x) >= (1)) AS ((a) >= (1))#x, isnull(a#x) AS (a IS NULL)#x, isnotnull(a#x) AS (a IS NOT NULL)#x]
+   +- SubqueryAlias t
+      +- SubqueryAlias spark_catalog.default.row_value_one
+         +- Relation spark_catalog.default.row_value_one[a#x] parquet
+
+
+-- !query
+SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Project [a#x]
+   +- Filter ((a#x) = (a#x))
+      +- SubqueryAlias t
+         +- SubqueryAlias spark_catalog.default.row_value_one
+            +- Relation spark_catalog.default.row_value_one[a#x] parquet
+
+
+-- !query
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NULL, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NOT NULL,
+  (t.* EXCEPT (a), t.* EXCEPT (a)) = (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) < (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Project [a#x, isnull(named_struct()) AS (named_struct() IS NULL)#x, isnotnull(named_struct()) AS (named_struct() IS NOT NULL)#x, (named_struct() = named_struct()) AS (named_struct() = named_struct())#x, (named_struct() < named_struct()) AS (named_struct() < named_struct())#x]
+   +- SubqueryAlias t
+      +- SubqueryAlias spark_catalog.default.row_value_one
+         +- Relation spark_catalog.default.row_value_one[a#x] parquet
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query analysis
 SetCommand (spark.sql.ansi.enabled,Some(false))
@@ -517,6 +568,17 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Project [a#x]
+   +- Filter (named_struct(a, a#x) = named_struct(a, a#x))
+      +- SubqueryAlias t
+         +- SubqueryAlias spark_catalog.default.row_value_one
+            +- Relation spark_catalog.default.row_value_one[a#x] parquet
+
+
+-- !query
 SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
   s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
   s = named_struct('w', 1, 'b', CAST(NULL AS INT)), s IS NULL, s IS NOT NULL
@@ -532,6 +594,13 @@ Sort [id#x ASC NULLS FIRST], true
 SET spark.sql.legacy.rowValueComparison.asStruct=false
 -- !query analysis
 SetCommand (spark.sql.legacy.rowValueComparison.asStruct,Some(false))
+
+
+-- !query
+DROP TABLE row_value_one
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.row_value_one
 
 
 -- !query

@@ -394,6 +394,54 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+CREATE TABLE row_value_one (a INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+INSERT INTO row_value_one VALUES (NULL), (1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a), (t.* EXCEPT (a), a) <> (t.* EXCEPT (a), 1),
+  (t.* EXCEPT (a), a) < (t.* EXCEPT (a), 2), (t.* EXCEPT (a), a) >= (t.* EXCEPT (a), 1),
+  (t.* EXCEPT (a), a) IS NULL, (t.* EXCEPT (a), a) IS NOT NULL
+FROM row_value_one t ORDER BY a
+-- !query schema
+struct<a:int,((a) = (a)):boolean,((a) <> (1)):boolean,((a) < (2)):boolean,((a) >= (1)):boolean,(a IS NULL):boolean,(a IS NOT NULL):boolean>
+-- !query output
+NULL	NULL	NULL	NULL	NULL	true	false
+1	true	false	true	true	false	true
+
+
+-- !query
+SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+
+
+-- !query
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NULL, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NOT NULL,
+  (t.* EXCEPT (a), t.* EXCEPT (a)) = (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) < (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a
+-- !query schema
+struct<a:int,(named_struct() IS NULL):boolean,(named_struct() IS NOT NULL):boolean,(named_struct() = named_struct()):boolean,(named_struct() < named_struct()):boolean>
+-- !query output
+NULL	false	true	true	false
+1	false	true	true	false
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query schema
 struct<key:string,value:string>
@@ -521,6 +569,15 @@ struct<id:int>
 
 
 -- !query
+SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a
+-- !query schema
+struct<a:int>
+-- !query output
+NULL
+1
+
+
+-- !query
 SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
   s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
   s = named_struct('w', 1, 'b', CAST(NULL AS INT)), s IS NULL, s IS NOT NULL
@@ -540,6 +597,14 @@ SET spark.sql.legacy.rowValueComparison.asStruct=false
 struct<key:string,value:string>
 -- !query output
 spark.sql.legacy.rowValueComparison.asStruct	false
+
+
+-- !query
+DROP TABLE row_value_one
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query

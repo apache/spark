@@ -98,11 +98,20 @@ object RowValueComparison {
 
   val symbols: Set[String] = Set("=", "<>") ++ orderingFunctionNames.keySet
 
-  def apply(symbol: String, left: Seq[Expression], right: Seq[Expression]): RowValueComparison = {
-    if (left.length < 2 || left.length != right.length) {
+  /** Builds `row_value_lt` and its siblings, whose arguments are the fields of both rows. */
+  def fromFunctionArguments(symbol: String, fields: Seq[Expression]): RowValueComparison = {
+    if (fields.length < 4 || fields.length % 2 != 0) {
       throw QueryCompilationErrors.wrongNumArgsError(
-        orderingFunctionNames.getOrElse(symbol, compareRowsFunctionName),
-        Seq("an even number of at least 4"), left.length + right.length)
+        orderingFunctionNames(symbol), Seq("an even number of at least 4"), fields.length)
+    }
+    val (left, right) = fields.splitAt(fields.length / 2)
+    RowValueComparison(symbol, left, right)
+  }
+
+  def apply(symbol: String, left: Seq[Expression], right: Seq[Expression]): RowValueComparison = {
+    if (left.isEmpty || left.length != right.length) {
+      throw SparkException.internalError(
+        s"Row value comparison needs two rows of one degree, got $left and $right.")
     }
     def equal(leftFields: Seq[Expression], rightFields: Seq[Expression]): Expression =
       leftFields.zip(rightFields).map { case (l, r) => EqualTo(l, r) }.reduce[Expression](And(_, _))
@@ -148,13 +157,15 @@ object RowValueComparison {
 
   /**
    * Compares two row values whose star fields the analyzer has expanded, field by field when
-   * they have the same degree. Otherwise they are compared as structs, which fails analysis for
-   * rows of different degrees as a comparison of row values without a star does.
+   * they have the same degree, which can be 1 after `t.* EXCEPT (...)`. Otherwise they are
+   * compared as structs, which fails analysis for rows of different degrees as a comparison of
+   * row values without a star does. Rows of degree 0, which the SQL standard does not have, are
+   * compared as empty structs too: they are equal, as with no fields to tell them apart.
    */
   def compareRows(symbol: String, left: Expression, right: Expression): Expression = {
     (left, right) match {
       case (l: CreateNamedStruct, r: CreateNamedStruct)
-          if l.valExprs.length == r.valExprs.length && l.valExprs.length >= 2 =>
+          if l.valExprs.length == r.valExprs.length && l.valExprs.nonEmpty =>
         RowValueComparison(symbol, fields(l), fields(r))
       case _ => symbol match {
         case "=" => EqualTo(left, right)
@@ -169,12 +180,15 @@ object RowValueComparison {
 
   /**
    * `row IS NULL` (`isNull`) or `row IS NOT NULL` of a row value whose star fields the analyzer
-   * has expanded: true when every field is NULL, or when no field is (ISO/IEC 9075-2 8.8).
+   * has expanded: true when every field is NULL, or when no field is (ISO/IEC 9075-2 8.8). A row
+   * of degree 0, which the SQL standard does not have, is tested as an empty struct, which is
+   * never NULL.
    */
   def nullTest(isNull: Boolean, row: Expression): Expression = {
     val test = (e: Expression) => if (isNull) IsNull(e) else IsNotNull(e)
     row match {
-      case r: CreateNamedStruct => fields(r).map(test).reduce[Expression](And(_, _))
+      case r: CreateNamedStruct if r.valExprs.nonEmpty =>
+        fields(r).map(test).reduce[Expression](And(_, _))
       case other => test(other)
     }
   }
