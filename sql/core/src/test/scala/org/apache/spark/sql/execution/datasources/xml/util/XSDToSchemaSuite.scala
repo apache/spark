@@ -42,7 +42,9 @@ class XSDToSchemaSuite extends SharedSparkSession {
   }
 
   test("SPARK-62703: read UTF-8 element names from an XSD file") {
-    val name = "caf\u00e9"
+    // scalastyle:off nonascii
+    val name = "café"
+    // scalastyle:on nonascii
     withTempPath { file =>
       Files.writeString(file.toPath,
         s"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
