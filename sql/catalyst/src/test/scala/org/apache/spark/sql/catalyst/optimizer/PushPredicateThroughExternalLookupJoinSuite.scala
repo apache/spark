@@ -31,11 +31,26 @@ import org.apache.spark.sql.catalyst.plans.logical.{ExternalLookupJoin, Join, Jo
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DoubleType, IntegerType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.udf.worker.UDFWorkerSpecification
 
 class PushPredicateThroughExternalLookupJoinSuite extends PlanTest {
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    SQLConf.get.setConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED, true)
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      SQLConf.get.unsetConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED)
+    } finally {
+      super.afterAll()
+    }
+  }
+
   private object Optimize extends RuleExecutor[LogicalPlan] {
     val batches = Batch("Push down predicates", FixedPoint(10), PushDownPredicates) :: Nil
   }

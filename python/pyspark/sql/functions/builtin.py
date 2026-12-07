@@ -31060,8 +31060,10 @@ def kll_merge_agg_bigint(
     """
     Aggregate function: merges binary KllLongsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31105,8 +31107,10 @@ def kll_merge_agg_float(
     """
     Aggregate function: merges binary KllFloatsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31150,8 +31154,10 @@ def kll_merge_agg_double(
     """
     Aggregate function: merges binary KllDoublesSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31391,7 +31397,7 @@ def kll_sketch_get_n_double(col: "ColumnOrName") -> Column:
 @_try_remote_functions
 def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL bigint sketch buffers together into one.
+    Merges two KLL bigint sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31426,7 +31432,7 @@ def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Colu
 @_try_remote_functions
 def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL float sketch buffers together into one.
+    Merges two KLL float sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31461,7 +31467,7 @@ def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Colum
 @_try_remote_functions
 def kll_sketch_merge_double(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL double sketch buffers together into one.
+    Merges two KLL double sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31520,6 +31526,8 @@ def kll_sketch_get_quantile_bigint(sketch: "ColumnOrName", rank: "ColumnOrName")
     Notes
     -----
     A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_bigint`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
     When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
     the minimum quantile. A NULL-containing array that needs an implicit element cast fails
     analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
@@ -31567,6 +31575,8 @@ def kll_sketch_get_quantile_float(sketch: "ColumnOrName", rank: "ColumnOrName") 
     Notes
     -----
     A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_float`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
     When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
     the minimum quantile. A NULL-containing array that needs an implicit element cast fails
     analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
@@ -31614,6 +31624,8 @@ def kll_sketch_get_quantile_double(sketch: "ColumnOrName", rank: "ColumnOrName")
     Notes
     -----
     A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_double`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
     When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
     the minimum quantile. A NULL-containing array that needs an implicit element cast fails
     analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.

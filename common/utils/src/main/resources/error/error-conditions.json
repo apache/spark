@@ -2071,6 +2071,11 @@
           "Cannot drop all fields in struct."
         ]
       },
+      "CAST_VARIANT_TO_NON_NULLABLE_TARGET" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType>, because the target type has a non-nullable struct field, or a non-nullable array element or map value of a type other than \"VARIANT\", and the cast returns NULL there for a missing key or a JSON null. Make that field, element or value nullable in the target type. To restore the previous behavior, set <config> to \"true\"."
+        ]
+      },
       "CAST_WITHOUT_SUGGESTION" : {
         "message" : [
           "cannot cast <srcType> to <targetType>."
@@ -2476,6 +2481,11 @@
       "INVALID_INPUT_ORDINAL" : {
         "message" : [
           "The lookup result cursor returned the input ordinal <ordinal>, but the request had <numParameterRows> parameter rows."
+        ]
+      },
+      "INVALID_RESULT_TYPE" : {
+        "message" : [
+          "`<method>` returned a value of the type <type>, but it must return <expected>."
         ]
       },
       "INVALID_SELECTED_PREDICATE_POSITION" : {
@@ -3458,6 +3468,35 @@
     },
     "sqlState" : "23000"
   },
+  "GRAPH_INVALID_ACCUMULATOR_NAME" : {
+    "message" : [
+      "The accumulator name <accumulatorName> cannot be used."
+    ],
+    "subClass" : {
+      "DUPLICATE" : {
+        "message" : [
+          "Another accumulator has the same name."
+        ]
+      },
+      "RESERVED" : {
+        "message" : [
+          "The name is reserved for internal columns of <operation>. Reserved names: <reservedNames>."
+        ]
+      },
+      "VERTEX_COLUMN" : {
+        "message" : [
+          "The vertices DataFrame has a column with the same name. Rename the accumulator or the vertex column."
+        ]
+      }
+    },
+    "sqlState" : "42711"
+  },
+  "GRAPH_MISSING_PARAMETER" : {
+    "message" : [
+      "<operation> requires <parameter>. Set it with <methods>."
+    ],
+    "sqlState" : "42601"
+  },
   "GRAPH_NO_MESSAGES" : {
     "message" : [
       "<operation> needs at least one message. Set messages with <methods>."
@@ -4132,6 +4171,18 @@
       "<message>"
     ],
     "sqlState" : "XX000"
+  },
+  "INTERPOLATE_ORDER_BY_TYPE_MISMATCH" : {
+    "message" : [
+      "The ORDER BY expression of the window function <funcName> must be of type TIMESTAMP, TIMESTAMP_NTZ, or DATE. The expression <orderBy> has type <orderByType>."
+    ],
+    "sqlState" : "42K09"
+  },
+  "INTERPOLATE_STREAMING_NOT_SUPPORTED" : {
+    "message" : [
+      "The window function <funcName> is not supported on streaming input."
+    ],
+    "sqlState" : "0A000"
   },
   "INTERVAL_ARITHMETIC_OVERFLOW" : {
     "message" : [
@@ -5286,6 +5337,12 @@
       }
     },
     "sqlState" : "KD002"
+  },
+  "INVALID_MEASURE_FUNCTION_USAGE" : {
+    "message" : [
+      "The MEASURE function can only be applied to a measure column of a metric view in an aggregation over the metric view, but found <sqlExpr>."
+    ],
+    "sqlState" : "42K0E"
   },
   "INVALID_METRIC_VIEW_YAML" : {
     "message" : [
@@ -10033,6 +10090,16 @@
           "INSERT INTO <tableName> with IF NOT EXISTS in the PARTITION spec."
         ]
       },
+      "INTERPOLATE_TIMESTAMP_NANOS" : {
+        "message" : [
+          "The window function <funcName> with ORDER BY expression <orderBy> of type <orderByType>. It supports timestamps with at most microsecond precision. Cast the ORDER BY expression to TIMESTAMP or TIMESTAMP_NTZ."
+        ]
+      },
+      "INTERPOLATE_WINDOW_FUNCTION" : {
+        "message" : [
+          "The window function <funcName>."
+        ]
+      },
       "INTERRUPT_TYPE" : {
         "message" : [
           "Unsupported interrupt type: <interruptType>."
@@ -11066,6 +11133,12 @@
     ],
     "sqlState" : "42K0E"
   },
+  "WINDOW_FUNCTION_FRAME_NOT_ALLOWED" : {
+    "message" : [
+      "The window function <funcName> does not allow a window frame. Remove the frame from its window specification."
+    ],
+    "sqlState" : "42601"
+  },
   "WINDOW_FUNCTION_FRAME_NOT_ORDERED" : {
     "message" : [
       "Window function <wf_name> requires the window to be ordered. You need to add an ORDER BY clause. For example: SELECT <wf_expr> OVER (PARTITION BY window_partition ORDER BY window_ordering) FROM table."
@@ -11083,6 +11156,12 @@
       "Cannot evaluate the window function because the window partition has <numRows> rows, which exceeds the maximum of 2,147,483,647 (2^31 - 1) rows that at least one of its window functions supports per partition. Reduce the partition size, for example by adding more expressions to the PARTITION BY clause."
     ],
     "sqlState" : "54000"
+  },
+  "WINDOW_FUNCTION_REQUIRES_SINGLE_ORDER_BY" : {
+    "message" : [
+      "The window function <funcName> requires exactly one ORDER BY expression in its window specification, but it has <count>."
+    ],
+    "sqlState" : "42601"
   },
   "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE" : {
     "message" : [
@@ -11225,11 +11304,6 @@
     "message" : [
       "<expr> has multiple Window Specifications (<distinctWindowSpec>).",
       "Please file a bug report with this error message, stack trace, and the query."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1035" : {
-    "message" : [
-      "Cannot specify window frame for <prettyName> function."
     ]
   },
   "_LEGACY_ERROR_TEMP_1036" : {
