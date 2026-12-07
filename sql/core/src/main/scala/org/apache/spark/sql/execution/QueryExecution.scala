@@ -31,7 +31,7 @@ import org.apache.spark.internal.LogKeys.EXTENDED_EXPLAIN_GENERATOR
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, ExtendedExplainGenerator, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
-import org.apache.spark.sql.catalyst.analysis.{Analyzer, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
+import org.apache.spark.sql.catalyst.analysis.{Analyzer, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker, VectorTypeCheck}
 import org.apache.spark.sql.catalyst.expressions.codegen.ByteCodeStats
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
@@ -321,15 +321,19 @@ class QueryExecution(
       // analyzing, optimizing and planning.
       val planToRewrite = normalized.clone()
       val cacheManager = sparkSession.sharedState.cacheManager
-      transactionOpt match {
-        case Some(txn) => cacheManager.useCachedData(planToRewrite, txn)
-        case None => cacheManager.useCachedData(planToRewrite)
-      }
+      val vectorTypeEnabled = sparkSession.sessionState.conf.isVectorTypeEnabled
+      val cachedPlan = cacheManager.useCachedData(planToRewrite, transactionOpt, !vectorTypeEnabled)
+      (cachedPlan, vectorTypeEnabled)
     }
   }
 
   def withCachedData: LogicalPlan = withAbortTransactionOnFailure {
-    lazyWithCachedData.get
+    val (cachedPlan, vectorTypeWasEnabled) = lazyWithCachedData.get
+    // Cache lookup can be materialized separately, while VECTOR is still enabled.
+    if (vectorTypeWasEnabled && !sparkSession.sessionState.conf.isVectorTypeEnabled) {
+      VectorTypeCheck.checkPlan(normalized)
+    }
+    cachedPlan
   }
 
   def assertCommandExecuted(): Unit = commandExecuted

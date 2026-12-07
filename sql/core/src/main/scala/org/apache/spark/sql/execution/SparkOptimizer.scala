@@ -86,7 +86,6 @@ class SparkOptimizer(
     val finishAnalysis = superBatches.indexWhere(_.name == "Finish Analysis")
     assert(finishAnalysis >= 0, "Finish Analysis batch is missing")
     flattenBatches(Seq(
-      Batch("Check VECTOR Type Enabled", Once, CheckVectorTypeEnabled),
       // Decide before rewriting consumers, including CTEs, subqueries and external functions.
       Batch("Prepare Hive Scan Read", Once, prepareHiveScanRead),
       Batch("Prepare V2 Scan Read", Once, prepareV2ScanRead),
@@ -164,7 +163,6 @@ class SparkOptimizer(
 
   override def nonExcludableRules: Seq[String] = super.nonExcludableRules ++
     Seq(
-      CheckVectorTypeEnabled.ruleName,
       prepareHiveScanRead.ruleName,
       prepareV2ScanRead.ruleName,
       // ANALYZE needs the driver session; do not leave it to ConstantFolding.
