@@ -115,9 +115,16 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
     // update the scan builder with filter push down and return a new plan with filter pushed
     case Filter(condition, sHolder: ScanBuilderHolder) =>
-      val filters = splitConjunctivePredicates(condition)
-      val normalizedFilters =
-        DataSourceStrategy.normalizeExprs(filters, sHolder.relation.output)
+      val normalizedFilters = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
+        // Normalize before splitting to retain grouping and nondeterministic occurrence identity.
+        val normalizedCondition =
+          DataSourceStrategy.normalizeExprs(Seq(condition), sHolder.relation.output).head
+        sHolder.originalFilterCondition = Some(normalizedCondition)
+        splitConjunctivePredicates(normalizedCondition)
+      } else {
+        DataSourceStrategy.normalizeExprs(
+          splitConjunctivePredicates(condition), sHolder.relation.output)
+      }
       val (normalizedFiltersWithSubquery, normalizedFiltersWithoutSubquery) =
         normalizedFilters.partition(SubqueryExpression.hasSubquery)
 
@@ -1011,13 +1018,9 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         Alias(realAttr, expectedAttr.name)(expectedAttr.exprId)
       }
 
-      // Rewrite filter expressions using the variant transformation
-      val rewrittenFilters = if (filters.nonEmpty) {
-        val rewrittenFilterExprs = filters.map(variants.rewriteExpr(_, attributeMap))
-        Some(rewrittenFilterExprs.reduce(And))
-      } else {
-        None
-      }
+      val filterCondition = getOriginalCondition(holder, filters)
+        .orElse(filters.reduceLeftOption(And))
+      val rewrittenFilters = filterCondition.map(variants.rewriteExpr(_, attributeMap))
 
       // Rewrite project list expressions using the variant transformation
       val rewrittenProjectList = projectList.map { e =>
@@ -1065,13 +1068,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
       // Remap inferred filters to the pruned output and drop filters whose references are no
       // longer available.
-      val remappedInferredFilters = sHolder.inferredFilterExpressions.flatMap { filter =>
-        try Some(projectionFunc(filter))
-        catch {
-          case e: SparkIllegalArgumentException if e.getCondition == "FIELD_NOT_FOUND" =>
-            None
-        }
-      }.filter(_.references.subsetOf(AttributeSet(output)))
+      val remapFilter = remapToOutput(AttributeSet(output), projectionFunc) _
+      val remappedInferredFilters = sHolder.inferredFilterExpressions.flatMap(remapFilter)
 
       // Record the fully-pushed filter expressions on the scan relation, keeping their references
       // to the relation's (pre-pruning) output. These include filters on columns that were pruned
@@ -1094,7 +1092,17 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         } else {
           Nil
         }
-      val finalFilters = inferredAdjustmentFilters ++ normalizedFilters.map(projectionFunc)
+      val originalCondition = getOriginalCondition(sHolder, filtersPushDown).flatMap(remapFilter)
+      val inferredConditions = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
+        inferredAdjustmentFilters.reduceLeftOption(And).toSeq
+      } else {
+        inferredAdjustmentFilters
+      }
+      // A rejected candidate falls back to the current residuals, including source rewrites.
+      val finalFilters = inferredConditions ++ originalCondition.map { condition =>
+        // Keep each stay-up filter as a separate level above the restored pushed condition.
+        Seq(condition) ++ normalizedFilters.takeRight(filtersStayUp.length).map(projectionFunc)
+      }.getOrElse(normalizedFilters.map(projectionFunc))
       // bottom-most filters are put in the left of the list.
       val withFilter = finalFilters.foldLeft[LogicalPlan](scanRelation)((plan, cond) => {
         Filter(cond, plan)
@@ -1313,6 +1321,63 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       sHolder.joinedRelationsPushedDownOperators, optRelationName)
   }
 
+  // Remap a filter to the pruned output, or return None if its columns or nested fields did not
+  // survive pruning.
+  private def remapToOutput(
+      outputSet: AttributeSet,
+      projectionFunc: Expression => Expression)(
+      filter: Expression): Option[Expression] = {
+    try {
+      Some(projectionFunc(filter)).filter(_.references.subsetOf(outputSet))
+    } catch {
+      case e: SparkIllegalArgumentException if e.getCondition == "FIELD_NOT_FOUND" => None
+    }
+  }
+
+  // Restore user order and grouping after removing fully pushed conjuncts.
+  private def getOriginalCondition(
+      sHolder: ScanBuilderHolder,
+      filtersPushDown: Seq[Expression]): Option[Expression] = {
+    if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
+      sHolder.originalFilterCondition.flatMap { condition =>
+        removeFullyPushedFilters(condition, ExpressionSet(sHolder.pushedFilterExpressions))
+      }.filter { condition =>
+        // Reject the candidate if pushdown rewrote filters or another rule added residuals.
+        val (deterministic, nonDeterministic) =
+          splitConjunctivePredicates(condition).partition(_.deterministic)
+        val (currentDeterministic, currentNonDeterministic) =
+          filtersPushDown.partition(_.deterministic)
+        // Restore written order even when the source returned deterministic residuals out of order.
+        // Non-deterministic occurrences must match by identity and count in pushdown order,
+        // which puts subquery predicates last.
+        val (nonDeterministicWithSubquery, nonDeterministicWithoutSubquery) =
+          nonDeterministic.partition(SubqueryExpression.hasSubquery)
+        ExpressionSet(deterministic) == ExpressionSet(currentDeterministic) &&
+          (nonDeterministicWithoutSubquery ++ nonDeterministicWithSubquery)
+            .corresponds(currentNonDeterministic)(_ eq _)
+      }
+    } else {
+      None
+    }
+  }
+
+  // Remove only AND conjuncts; matching predicates inside OR must remain intact.
+  private def removeFullyPushedFilters(
+      condition: Expression,
+      pushedFilters: ExpressionSet): Option[Expression] = condition match {
+    case And(left, right) =>
+      // Prune branches independently to retain the original grouping of surviving conjuncts.
+      val remainingLeft = removeFullyPushedFilters(left, pushedFilters)
+      val remainingRight = removeFullyPushedFilters(right, pushedFilters)
+      // Collapse an AND only when an entire branch was removed.
+      (remainingLeft, remainingRight) match {
+        case (Some(l), Some(r)) => Some(And(l, r))
+        case _ => remainingLeft.orElse(remainingRight)
+      }
+    case predicate if predicate.deterministic && pushedFilters.contains(predicate) => None
+    case predicate => Some(predicate)
+  }
+
   private def withPostPushdownAdjustmentFilters(
       plan: LogicalPlan,
       pushedFilters: Seq[Expression]): LogicalPlan = {
@@ -1460,6 +1525,8 @@ case class ScanBuilderHolder(
   var pushedFilterExpressions: Seq[Expression] = Seq.empty
 
   var inferredFilterExpressions: Seq[Expression] = Seq.empty
+
+  private[v2] var originalFilterCondition: Option[Expression] = None
 }
 
 // A wrapper for v1 scan to carry the translated filters and the handled ones, along with
