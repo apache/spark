@@ -62,6 +62,29 @@ class ExternalAppendOnlyMapSuite extends SparkFunSuite
     conf
   }
 
+  test("disk spill write time accumulates across spill files") {
+    val conf = createSparkConf(loadDefaults = false)
+      .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 10)
+      .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, Long.MaxValue)
+      .set(SHUFFLE_SPILL_BATCH_SIZE, 2L)
+    sc = new SparkContext("local", "test", conf)
+    val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+    val map = new ExternalAppendOnlyMap[Int, Int, Int](
+      identity, _ + _, _ + _, context = context)
+    assert(context.taskMetrics().diskSpillWriteTime == 0L)
+    map.insertAll((1 to 30).iterator.map(i => (i, i)))
+    // The spill writes through a DiskBlockObjectWriter, whose close flushes at least once to
+    // the time tracking stream, so a real write is always observed for a non-empty spill.
+    assert(map.diskBytesSpilled > 0L)
+    val firstWriteTime = context.taskMetrics().diskSpillWriteTime
+    assert(firstWriteTime > 0L)
+    map.insertAll((31 to 60).iterator.map(i => (i, i)))
+    val finalWriteTime = context.taskMetrics().diskSpillWriteTime
+    assert(finalWriteTime > firstWriteTime)
+    assert(map.iterator.toMap == (1 to 60).map(i => (i, i)).toMap)
+    assert(context.taskMetrics().diskSpillWriteTime == finalWriteTime)
+  }
+
   test("single insert") {
     val conf = createSparkConf(loadDefaults = false)
     sc = new SparkContext("local", "test", conf)

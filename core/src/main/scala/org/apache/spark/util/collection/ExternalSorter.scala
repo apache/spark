@@ -340,6 +340,7 @@ private[spark] class ExternalSorter[K, V, C](
       }
     }
 
+    context.taskMetrics().incDiskSpillWriteTime(spillMetrics.writeTime)
     SpilledFile(file, blockId, batchSizes.toArray, elementsPerPartition)
   }
 

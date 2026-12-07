@@ -107,9 +107,6 @@ class ExternalAppendOnlyMap[K, V, C](
   // Use getSizeAsKb (not bytes) to maintain backwards compatibility if no units are provided
   private val fileBufferSize = sparkConf.get(config.SHUFFLE_FILE_BUFFER_SIZE).toInt * 1024
 
-  // Write metrics
-  private val writeMetrics: ShuffleWriteMetrics = new ShuffleWriteMetrics()
-
   // Peak size of the in-memory map observed so far, in bytes
   private var _peakMemoryUsedBytes: Long = 0L
   def peakMemoryUsedBytes: Long = _peakMemoryUsedBytes
@@ -215,7 +212,9 @@ class ExternalAppendOnlyMap[K, V, C](
   private[this] def spillMemoryIteratorToDisk(inMemoryIterator: Iterator[(K, C)])
       : DiskMapIterator = {
     val (blockId, file) = diskBlockManager.createTempLocalBlock()
-    val writer = blockManager.getDiskWriter(blockId, file, ser, fileBufferSize, writeMetrics)
+    // Use fresh metrics for each spill so that the reported write time covers this spill only.
+    val spillMetrics = new ShuffleWriteMetrics
+    val writer = blockManager.getDiskWriter(blockId, file, ser, fileBufferSize, spillMetrics)
     var objectsWritten = 0
 
     // List of batch sizes (bytes) in the order they are written to disk
@@ -255,6 +254,7 @@ class ExternalAppendOnlyMap[K, V, C](
       }
     }
 
+    context.taskMetrics().incDiskSpillWriteTime(spillMetrics.writeTime)
     new DiskMapIterator(file, blockId, batchSizes)
   }
 

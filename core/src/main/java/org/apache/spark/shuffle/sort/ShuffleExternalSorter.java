@@ -281,9 +281,10 @@ final class ShuffleExternalSorter extends MemoryConsumer implements ShuffleCheck
       // metrics to the true write metrics here. The reason for performing this copying is so that
       // we can avoid reporting spilled bytes as shuffle write bytes.
       //
-      // Note that we intentionally ignore the value of `writeMetricsToUse.shuffleWriteTime()`.
-      // Consistent with ExternalSorter, we do not count this IO towards shuffle write time.
-      // SPARK-3577 tracks the spill time separately.
+      // Note that we intentionally ignore the value of `writeMetricsToUse.writeTime()` for the
+      // shuffle write metrics: consistent with ExternalSorter, we do not count this IO towards
+      // shuffle write time. It is reported as `diskSpillWriteTime` instead (SPARK-62700, which
+      // tracks SPARK-3577), separately from writes to the final shuffle output.
 
       // This is guaranteed to be a ShuffleWriteMetrics based on the if check in the beginning
       // of this method.
@@ -291,6 +292,8 @@ final class ShuffleExternalSorter extends MemoryConsumer implements ShuffleCheck
         ((ShuffleWriteMetrics)writeMetricsToUse).recordsWritten());
       taskContext.taskMetrics().incDiskBytesSpilled(
         ((ShuffleWriteMetrics)writeMetricsToUse).bytesWritten());
+      taskContext.taskMetrics().incDiskSpillWriteTime(
+        ((ShuffleWriteMetrics)writeMetricsToUse).writeTime());
     }
   }
 
