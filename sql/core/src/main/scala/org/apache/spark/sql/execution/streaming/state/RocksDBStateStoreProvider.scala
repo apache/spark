@@ -173,7 +173,10 @@ private[sql] class RocksDBStateStoreProvider
     }
 
     Option(TaskContext.get()).foreach { ctxt =>
-      ctxt.addTaskCompletionListener[Unit](ctx => {
+      // The open scans of the task are closed before the lease is released.
+      ctxt.addTaskCompletionListener[Unit](ctx => Utils.tryWithSafeFinally {
+        rocksDB.closeScanIterators(ctx)
+      } {
         try {
           if (state == UPDATING) {
             if (readOnly) {
