@@ -299,6 +299,27 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
     assert(insertOutput === Seq(Seq(3L, 3L)))
     assert(mergeOutput === Seq(Seq(3L, 0L, 0L, 3L)))
   }
+
+  test("V1 fallback writers treat declared but unreported metrics as zero") {
+    def writeWith(reported: CustomTaskMetric*): V1Write = new V1Write {
+      override def toInsertableRelation: InsertableRelation = (_, _) => ()
+
+      override def supportedCustomMetrics(): Array[CustomMetric] = Array(
+        SupportedV1WriteMetric("numOutputRows", "Number of output rows"),
+        SupportedV1WriteMetric("numCopiedRows", "Number of copied rows"))
+
+      override def reportDriverMetrics(): Array[CustomTaskMetric] = reported.toArray
+    }
+
+    val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(writeWith())
+    assert(insertOutput === Seq(Seq(0L, 0L)))
+    assert(mergeOutput === Seq(Seq(0L, 0L, 0L, 0L)))
+
+    val (insertOutput2, mergeOutput2) =
+      v1FallbackCommandOutputs(writeWith(ReportedV1WriteMetric("numOutputRows", 5L)))
+    assert(insertOutput2 === Seq(Seq(5L, 5L)))
+    assert(mergeOutput2 === Seq(Seq(5L, 0L, 0L, 5L)))
+  }
 }
 
 @DataSourceV2Test

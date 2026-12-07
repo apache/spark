@@ -105,7 +105,7 @@ sealed trait V1FallbackWriters
     } else {
       // A connector that rewrites existing rows may count them in numOutputRows and report them as
       // numCopiedRows, so subtract numCopiedRows when available. V1 fallback writers need not
-      // report either metric; use -1 if numOutputRows is unknown.
+      // report either metric; use -1 if numOutputRows is not a supported metric.
       val outputRowsMetric = metrics.get("numOutputRows")
       val copiedRowsMetric = metrics.get("numCopiedRows")
       val numInsertedRows = (outputRowsMetric, copiedRowsMetric) match {

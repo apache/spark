@@ -76,6 +76,15 @@ object StagingInMemoryTableCatalogWithMetrics {
     TestCustomTaskMetric("numOutputBytes", 1339))
 }
 
+// Declares numOutputRows, but the staged tables report no driver metrics.
+class StagingInMemoryTableCatalogWithDeclaredMetrics extends StagingInMemoryTableCatalog {
+
+  case class DeclaredCustomMetric(name: String, description: String) extends CustomSumMetric
+
+  override def supportedCustomMetrics(): Array[CustomMetric] =
+    Array(DeclaredCustomMetric("numOutputRows", "number of output rows"))
+}
+
 @DataSourceV2Test
 class DataSourceV2MetricsSuite extends DatasourceV2SQLBase {
 
@@ -154,6 +163,18 @@ class DataSourceV2MetricsSuite extends DatasourceV2SQLBase {
         s"AS SELECT * FROM $existingTable").collect().toSeq === expected)
       assert(sql(s"REPLACE TABLE $atomicTestCatalog.$nonExistingTable " +
         s"AS SELECT * FROM $existingTable").collect().toSeq === expected)
+    }
+  }
+
+  test("CTAS and RTAS return rows Spark wrote when numOutputRows is declared but not reported") {
+    registerCatalog(atomicTestCatalog, classOf[StagingInMemoryTableCatalogWithDeclaredMetrics])
+    withTable(s"$atomicTestCatalog.$existingTable", s"$atomicTestCatalog.$nonExistingTable") {
+      sql(s"CREATE TABLE $atomicTestCatalog.$existingTable (id bigint, data string)")
+      val expected = Seq(Row(3L, 3L))
+      assert(sql(s"CREATE TABLE $atomicTestCatalog.$nonExistingTable " +
+        s"AS SELECT * FROM source").collect().toSeq === expected)
+      assert(sql(s"REPLACE TABLE $atomicTestCatalog.$existingTable " +
+        s"AS SELECT * FROM source").collect().toSeq === expected)
     }
   }
 }

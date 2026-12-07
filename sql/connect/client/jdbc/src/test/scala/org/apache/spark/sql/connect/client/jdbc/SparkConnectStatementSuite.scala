@@ -23,6 +23,7 @@ import scala.util.Using
 
 import org.apache.spark.sql.connect.client.jdbc.test.JdbcHelper
 import org.apache.spark.sql.connect.test.{ConnectFunSuite, RemoteSparkSession, SQLHelper}
+import org.apache.spark.sql.types.StructType
 
 class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
   with JdbcHelper with SQLHelper {
@@ -98,6 +99,15 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
         }
         assert(se.getMessage === "The query does not produce a ResultSet.")
 
+        // a max rows limit does not change the update count of a DSv2 INSERT
+        Using.resource(conn.createStatement()) { limitedStmt =>
+          limitedStmt.setMaxRows(5)
+          assert(limitedStmt.executeUpdate(
+            "INSERT INTO testcat.t VALUES (10, 'hr'), (11, 'hr'), (12, 'it')") === 3)
+          assert(limitedStmt.getUpdateCount === 3)
+          assert(limitedStmt.getResultSet === null)
+        }
+
         assert(stmt.executeUpdate("UPDATE testcat.t SET dep = 'it' WHERE pk <= 2") === 2)
         assert(stmt.getUpdateCount === 2)
 
@@ -117,7 +127,7 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
         assert(stmt.executeUpdate("INSERT OVERWRITE testcat.t VALUES (6, 'hr')") === 1)
         assert(stmt.executeUpdate("CREATE TABLE testcat.t2 AS SELECT * FROM testcat.t") === 1)
 
-        // a DELETE without a condition runs as a truncate and returns -1, which JDBC reports as 0
+        // a DELETE without a condition is a metadata-only delete, which returns -1, reported as 0
         assert(spark.sql("DELETE FROM testcat.t2").collect().map(_.getLong(0)).toSeq === Seq(-1L))
         assert(stmt.executeUpdate("DELETE FROM testcat.t") === 0)
         assert(stmt.getUpdateCount === 0)
@@ -144,6 +154,48 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
           assert(rs.next(), query)
         }
       }
+    }
+  }
+
+  test("commands that return rows are not update counts") {
+    withStatement { stmt =>
+      assert(!stmt.execute("CREATE TEMP VIEW v_jdbc_cmds AS SELECT 1 AS id"))
+
+      // SET returns a (key, value) row
+      assert(stmt.execute("SET spark.sql.shuffle.partitions = 4"))
+      assert(stmt.getUpdateCount === -1)
+      Using.resource(stmt.getResultSet) { rs =>
+        assert(rs.next())
+        assert(rs.getString(1) === "spark.sql.shuffle.partitions")
+        assert(rs.getString(2) === "4")
+      }
+
+      // SHOW TABLES lists the temp view
+      assert(stmt.execute("SHOW TABLES"))
+      assert(stmt.getUpdateCount === -1)
+      Using.resource(stmt.getResultSet) { rs =>
+        val tableNames = Iterator
+          .continually(rs.next())
+          .takeWhile(identity)
+          .map(_ => rs.getString(2))
+          .toSeq
+        assert(tableNames.contains("v_jdbc_cmds"), tableNames)
+      }
+
+      assert(!stmt.execute("DROP VIEW v_jdbc_cmds"))
+
+      // only the all-BIGINT count schemas are recognized as update counts
+      Seq(
+        "num_affected_rows BIGINT",
+        "num_affected_rows BIGINT, num_inserted_rows BIGINT",
+        "num_affected_rows BIGINT, num_updated_rows BIGINT, num_deleted_rows BIGINT, " +
+          "num_inserted_rows BIGINT").foreach { schema =>
+        assert(SparkConnectStatement.isUpdateCountSchema(StructType.fromDDL(schema)), schema)
+      }
+      assert(!SparkConnectStatement.isUpdateCountSchema(
+        StructType.fromDDL("num_affected_rows INT")))
+      assert(!SparkConnectStatement.isUpdateCountSchema(
+        StructType.fromDDL("num_affected_rows BIGINT, other BIGINT")))
     }
   }
 
