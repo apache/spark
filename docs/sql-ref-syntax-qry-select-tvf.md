@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Table-valued Functions (TVF)
-displayTitle: Table-valued Functions (TVF)
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

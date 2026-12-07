@@ -21,8 +21,9 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, LeafNode, LogicalPlan, Statistics, StreamSourceAwareLogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.sources.BaseRelation
 
@@ -41,7 +42,11 @@ case class LogicalRelation(
     output: Seq[AttributeReference],
     catalogTable: Option[CatalogTable],
     override val isStreaming: Boolean,
-    @transient stream: Option[SparkDataStream])
+    @transient stream: Option[SparkDataStream],
+    // The read-side CHAR/VARCHAR mode of a file scan that normalizes the values it returns. It is
+    // part of the plan, so plans that normalize differently are not the same plan, and it is shown
+    // in the plan as there is no projection above the scan.
+    charVarcharReadMode: Option[CharVarcharReadMode])
   extends LeafNode
   with StreamSourceAwareLogicalPlan
   with MultiInstanceRelation
@@ -54,9 +59,11 @@ case class LogicalRelation(
     catalogTable = None)
 
   override def computeStats(): Statistics = {
-    catalogTable
+    val stats = catalogTable
       .flatMap(_.stats.map(_.toPlanStats(output, conf.cboEnabled || conf.planStatsEnabled)))
       .getOrElse(Statistics(sizeInBytes = relation.sizeInBytes))
+    // The scan returns padded values, as the projection above the relation did.
+    if (charVarcharReadMode.isEmpty) stats else EstimationUtils.padCharColumnStats(stats, output)
   }
 
   /** Used to lookup original attribute capitalization */
@@ -79,7 +86,8 @@ case class LogicalRelation(
 
   override def simpleString(maxFields: Int): String = {
     s"Relation ${catalogTable.map(_.identifier.unquotedString).getOrElse("")}" +
-      s"[${truncatedString(output, ",", maxFields)}] $relation"
+      s"[${truncatedString(output, ",", maxFields)}] $relation" +
+      charVarcharReadMode.fold("")(mode => s" ReadMode: $mode")
   }
 
   override lazy val metadataOutput: Seq[AttributeReference] = relation match {
@@ -116,14 +124,14 @@ object LogicalRelation {
     // The v1 source may return schema containing char/varchar type. We replace char/varchar
     // with "annotated" string type here as the query engine doesn't support char/varchar yet.
     val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(relation.schema)
-    LogicalRelation(relation, toAttributes(schema), None, isStreaming, None)
+    LogicalRelation(relation, toAttributes(schema), None, isStreaming, None, None)
   }
 
   def apply(relation: BaseRelation, table: CatalogTable): LogicalRelation = {
     // The v1 source may return schema containing char/varchar type. We replace char/varchar
     // with "annotated" string type here as the query engine doesn't support char/varchar yet.
     val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(relation.schema)
-    LogicalRelation(relation, toAttributes(schema), Some(table), false, None)
+    LogicalRelation(relation, toAttributes(schema), Some(table), false, None, None)
   }
 }
 
