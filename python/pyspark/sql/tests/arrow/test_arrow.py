@@ -893,6 +893,34 @@ class ArrowTestsMixin:
             ):
                 self.spark.createDataFrame(np.array(0))
 
+    def test_createDataFrame_with_empty_ndarray(self):
+        import numpy as np
+
+        for arr, expected in [
+            (np.empty((0, 2)), [("_1", "double"), ("_2", "double")]),
+            (np.empty((0, 1), dtype=np.float32), [("value", "float")]),
+            (np.array([], dtype=np.int32), [("value", "int")]),
+        ]:
+            with self.subTest(shape=arr.shape, dtype=arr.dtype):
+                df = self.spark.createDataFrame(arr)
+                self.assertEqual(df.dtypes, expected)
+                self.assertEqual(df.collect(), [])
+
+        df = self.spark.createDataFrame(np.empty((0, 2)), ["a", "b"])
+        self.assertEqual(df.dtypes, [("a", "double"), ("b", "double")])
+        self.assertEqual(df.collect(), [])
+
+    def test_createDataFrame_with_empty_arrow_table(self):
+        t = pa.table({"a": pa.array([], pa.int64()), "b": pa.array([], pa.string())})
+
+        df = self.spark.createDataFrame(t)
+        self.assertEqual(df.dtypes, [("a", "bigint"), ("b", "string")])
+        self.assertEqual(df.collect(), [])
+
+        df = self.spark.createDataFrame(t, ["x", "y"])
+        self.assertEqual(df.dtypes, [("x", "bigint"), ("y", "string")])
+        self.assertEqual(df.collect(), [])
+
     def test_createDataFrame_pandas_with_array_type(self):
         for arrow_enabled in [True, False]:
             with self.subTest(arrow_enabled=arrow_enabled):
@@ -1893,6 +1921,15 @@ class ArrowTestsMixin:
                     t = df.toArrow()
                     self.assertEqual(t.num_rows, 10000)
                     self.assertEqual(t.column_names, ["id", "str_col", "mod_col"])
+
+    def test_toArrow_with_compression_codec_empty_data_buffers(self):
+        # SPARK-60816: All strings are null, so the data buffer of the column is empty.
+        df = self.spark.range(3).selectExpr("CAST(NULL AS STRING) AS s")
+
+        for codec in ["none", "zstd", "lz4"]:
+            with self.subTest(compressionCodec=codec):
+                with self.sql_conf({"spark.sql.execution.arrow.compression.codec": codec}):
+                    self.assertEqual(df.toArrow().to_pydict(), {"s": [None] * 3})
 
     def test_toPandas_double_nested_array_empty_outer(self):
         schema = StructType([StructField("data", ArrayType(ArrayType(StringType())))])

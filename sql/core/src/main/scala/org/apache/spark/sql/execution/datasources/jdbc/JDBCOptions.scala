@@ -266,11 +266,28 @@ class JDBCOptions(
       .map(_.toBoolean)
       .getOrElse(false)
 
+  private lazy val dialectTimestampNTZAsWallClock: Boolean =
+    JdbcDialects.get(url).timestampNTZAsWallClock
+
+  // Reads and writes TimestampNTZType values as java.time.LocalDateTime.
   val timestampNTZAsWallClock: Boolean =
     parameters
       .get(JDBC_TIMESTAMP_NTZ_WALL_CLOCK)
       .map(_.toBoolean)
-      .getOrElse(JdbcDialects.get(url).timestampNTZAsWallClock)
+      .getOrElse(dialectTimestampNTZAsWallClock)
+
+  // Infers zoneless timestamp types as TimestampNTZType. Only honored by OracleDialect for now.
+  val zonelessTimestampAsNTZ: Boolean =
+    parameters
+      .get(JDBC_ZONELESS_TIMESTAMP_AS_NTZ)
+      .map(_.toBoolean)
+      .getOrElse(dialectTimestampNTZAsWallClock)
+
+  // Resolved once, so tasks compile pushed predicates under the value pushdown used.
+  val legacyIntegralCastPushdown: Boolean = SQLConf.get.legacyJdbcRoundIntegralCastPushdown
+  // Resolved once, so tasks compile pushed TIMESTAMP literals and casts as pushdown did.
+  val legacySessionZoneTimestampLiteral: Boolean = JdbcUtils.legacySessionZoneTimestampLiteral
+  val wallClockToTimestampCastPushdown: Boolean = JdbcUtils.wallClockToTimestampCastPushdown
 
   val hint = parameters.get(JDBC_HINT_STRING).map(value => {
     require(value.matches("(?s)^/\\*\\+ .* \\*/$"),
@@ -289,11 +306,21 @@ class JDBCOptions(
   }
 
   def getRedactUrl(): String = JDBCOptions.redactUrl(url, SQLConf.get.stringRedactionPattern)
+
+  /**
+   * Whether `other` opens a connection to the same database, with the same driver, connection
+   * provider and connection properties as these options.
+   */
+  def opensSameConnection(other: JDBCOptions): Boolean =
+    url == other.url &&
+      driverClass == other.driverClass &&
+      connectionProviderName == other.connectionProviderName &&
+      asConnectionProperties == other.asConnectionProperties
 }
 
 class JdbcOptionsInWrite(
     override val parameters: CaseInsensitiveMap[String])
-  extends JDBCOptions(parameters) {
+  extends JDBCOptions(JdbcOptionsInWrite.checkTableName(parameters)) {
 
   import JDBCOptions._
 
@@ -305,12 +332,19 @@ class JdbcOptionsInWrite(
       JDBCOptions.JDBC_TABLE_NAME -> table)))
   }
 
-  require(
-    parameters.get(JDBC_TABLE_NAME).isDefined,
-    s"Option '$JDBC_TABLE_NAME' is required. " +
-      s"Option '$JDBC_QUERY_STRING' is not applicable while writing.")
-
   val table = parameters(JDBC_TABLE_NAME)
+}
+
+object JdbcOptionsInWrite {
+  // Runs before the JDBCOptions constructor, whose (dbtable, query) check would otherwise reject a
+  // write with neither option with the read-oriented "'dbtable' or 'query' is required" error.
+  private def checkTableName(
+      parameters: CaseInsensitiveMap[String]): CaseInsensitiveMap[String] = {
+    if (!parameters.contains(JDBCOptions.JDBC_TABLE_NAME)) {
+      throw QueryExecutionErrors.jdbcWriteTableOptionMissingError(JDBCOptions.JDBC_TABLE_NAME)
+    }
+    parameters
+  }
 }
 
 object JDBCOptions {
@@ -386,5 +420,6 @@ object JDBCOptions {
   val JDBC_PREFER_TIMESTAMP_NTZ = newOption("preferTimestampNTZ")
   val JDBC_PREFER_TIMESTAMP_NANOS = newOption("preferTimestampNanos")
   val JDBC_HINT_STRING = newOption("hint")
-  val JDBC_TIMESTAMP_NTZ_WALL_CLOCK = newOption("__timestampNTZAsWallClock")
+  val JDBC_TIMESTAMP_NTZ_WALL_CLOCK = newOption("timestampNTZAsWallClock")
+  val JDBC_ZONELESS_TIMESTAMP_AS_NTZ = newOption("zonelessTimestampAsNTZ")
 }

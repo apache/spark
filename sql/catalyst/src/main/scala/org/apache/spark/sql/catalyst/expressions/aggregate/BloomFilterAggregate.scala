@@ -37,13 +37,16 @@ import org.apache.spark.util.sketch.BloomFilter
  * @param child                     Child expression of Long values for creating a Bloom filter.
  * @param estimatedNumItemsExpression The number of estimated distinct items (optional).
  * @param numBitsExpression         The number of bits to use (optional).
+ * @param capped                    Whether the max numbers of items and bits of runtime bloom
+ *                                  filters cap the filter.
  */
 case class BloomFilterAggregate(
     child: Expression,
     estimatedNumItemsExpression: Expression,
     numBitsExpression: Expression,
     override val mutableAggBufferOffset: Int,
-    override val inputAggBufferOffset: Int)
+    override val inputAggBufferOffset: Int,
+    capped: Boolean = true)
   extends TypedImperativeAggregate[BloomFilter] with TernaryLike[Expression] {
 
   def this(child: Expression, estimatedNumItemsExpression: Expression,
@@ -116,9 +119,9 @@ case class BloomFilterAggregate(
             )
           )
         } else {
-          require(estimatedNumItems <=
+          require(!capped || estimatedNumItems <=
             SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
-          require(numBits <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+          require(!capped || numBits <= SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
           TypeCheckSuccess
         }
       case _ =>
@@ -140,15 +143,20 @@ case class BloomFilterAggregate(
 
   override def prettyName: String = "bloom_filter_agg"
 
+  // `capped` is not a user argument; keep it out of EXPLAIN output.
+  override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
+
   // Mark as lazy so that `estimatedNumItems` is not evaluated during tree transformation.
-  private lazy val estimatedNumItems: Long =
-    Math.min(estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue,
-      SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS))
+  private lazy val estimatedNumItems: Long = {
+    val n = estimatedNumItemsExpression.eval().asInstanceOf[Number].longValue
+    if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS)) else n
+  }
 
   // Mark as lazy so that `numBits` is not evaluated during tree transformation.
-  private lazy val numBits: Long =
-    Math.min(numBitsExpression.eval().asInstanceOf[Number].longValue,
-      SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+  private lazy val numBits: Long = {
+    val n = numBitsExpression.eval().asInstanceOf[Number].longValue
+    if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)) else n
+  }
 
   // Mark as lazy so that `updater` is not evaluated during tree transformation.
   private lazy val updater: BloomFilterUpdater = child.dataType match {
@@ -173,8 +181,13 @@ case class BloomFilterAggregate(
       numBitsExpression = newNumBitsExpression)
   }
 
+  // Mark as lazy so that the conf is read where the buffers are created.
+  private lazy val version: BloomFilter.Version = BloomFilter.Version.valueOf(
+    "V" + SQLConf.get.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION))
+
   override def createAggregationBuffer(): BloomFilter = {
-    BloomFilter.create(estimatedNumItems, numBits)
+    // The seed `BloomFilter.create` uses without one.
+    BloomFilter.create(version, estimatedNumItems, numBits, 0)
   }
 
   override def update(buffer: BloomFilter, inputRow: InternalRow): BloomFilter = {
@@ -216,9 +229,9 @@ case class BloomFilterAggregate(
 
 object BloomFilterAggregate {
   final def serialize(obj: BloomFilter): Array[Byte] = {
-    // BloomFilterImpl.writeTo() writes 2 integers (version number and num hash functions), hence
-    // the +8
-    val size = (obj.bitSize() / 8) + 8
+    // V2 and V3 write 4 integers before the words (the version number, the number of hash
+    // functions, the seed and the number of words), hence the +16. V1 writes no seed.
+    val size = (obj.bitSize() / 8) + 16
     require(size <= Integer.MAX_VALUE, s"actual number of bits is too large $size")
     val out = new ByteArrayOutputStream(size.intValue())
     obj.writeTo(out)
@@ -227,6 +240,22 @@ object BloomFilterAggregate {
   }
 
   final def deserialize(bytes: Array[Byte]): BloomFilter = BloomFilter.readFrom(bytes)
+
+  /**
+   * A bloom filter aggregate of `child` that expects `numItems` items. With `fpp`, it gets the
+   * number of bits those items need for that false positive probability, and 1 at least. Without
+   * it, it gets `numBits`, or the number of bits that `BloomFilter.optimalNumOfBits` gives those
+   * items under the max number of items and bits.
+   */
+  def sized(
+      child: Expression,
+      numItems: Long,
+      numBits: Option[Long],
+      fpp: Option[Double]): BloomFilterAggregate =
+    fpp.map(BloomFilter.optimalNumOfBits(numItems, _).max(1L)).orElse(numBits)
+      .fold(new BloomFilterAggregate(child, numItems)) { bits =>
+        new BloomFilterAggregate(child, Literal(numItems), Literal(bits))
+      }
 }
 
 private trait BloomFilterUpdater {

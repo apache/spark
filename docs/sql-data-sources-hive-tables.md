@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Hive Tables
-displayTitle: Hive Tables
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -56,14 +55,6 @@ You may need to grant write privilege to the user who starts the Spark applicati
 {% include_example spark_hive java/org/apache/spark/examples/sql/hive/JavaSparkHiveExample.java %}
 </div>
 
-<div data-lang="r"  markdown="1">
-
-When working with Hive one must instantiate `SparkSession` with Hive support. This
-adds support for finding tables in the MetaStore and writing queries using HiveQL.
-
-{% include_example spark_hive r/RSparkSQLExample.R %}
-
-</div>
 </div>
 
 ### Specifying storage format for Hive tables
@@ -131,7 +122,6 @@ The following options can be used to configure the version of Hive that is used 
     <td>
       Version of the Hive metastore. Available
       options are <code>2.0.0</code> through <code>2.3.10</code>, <code>3.0.0</code> through <code>3.1.3</code>, and <code>4.0.0</code> through <code>4.2.0</code>.
-      Note: Hive 4.2 requires Java 21 or later.
     </td>
     <td>1.4.0</td>
   </tr>
