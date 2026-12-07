@@ -88,9 +88,13 @@ import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf, ParquetCheckpoi
  * The paths of every hop and the result are checkpointed as configured by
  * "spark.graph.checkpointMode". "spark.graph.checkpointInterval" does not apply: every hop reads
  * both the paths and the visited vertices of the previous hop, so every hop is checkpointed. The
- * intermediate data is released before `run()` returns, the result does not depend on it, and the
- * caller does not need to release anything. A local checkpoint is lost together with the
- * executors that store it, and reading the result fails after that.
+ * intermediate data is released before `run()` returns, and the result does not depend on it.
+ *
+ * The result is a checkpoint that the caller owns. A local checkpoint keeps its blocks on the
+ * executors until the result is garbage collected; it is lost together with the executors that
+ * store it, and reading the result fails after that. A reliable checkpoint keeps its files in the
+ * checkpoint directory of the `SparkContext`, after the result is garbage collected as well,
+ * unless "spark.cleaner.referenceTracking.cleanCheckpoints" is true.
  *
  * `fromExpr`, `toExpr` and `edgeFilter` are evaluated more than once, so they must be
  * deterministic: with `rand()`, for example, the result is undefined.
@@ -229,10 +233,10 @@ class BFS private[graph] (private val graph: GraphFrame) {
   /**
    * Runs the search. See the class documentation for the result and the costs.
    *
-   * The search needs a directory in the default configuration: "spark.graph.workDir" or the
-   * checkpoint directory of the `SparkContext` for the DISK mode of "spark.graph.staticDataMode",
-   * and the checkpoint directory of the `SparkContext` for the RELIABLE mode of
-   * "spark.graph.checkpointMode".
+   * Directories: in the RELIABLE mode of "spark.graph.checkpointMode", every run needs the
+   * checkpoint directory of the `SparkContext`, because the result is always checkpointed. In the
+   * DISK mode of "spark.graph.staticDataMode", the default, a run that searches for paths of one
+   * or more edges needs "spark.graph.workDir" or the checkpoint directory of the `SparkContext`.
    *
    * Be aware that result is checkpointed DataFrame!
    *
@@ -245,7 +249,9 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *   if `fromExpr` or `toExpr` cannot be resolved against the vertex columns, or `edgeFilter`
    *   against the edge columns
    * @throws org.apache.spark.SparkException
-   *   `CHECKPOINT_DIRECTORY_NOT_SET` if a directory is needed and not set
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` if the checkpoint directory of the `SparkContext` is not set
+   *   in the RELIABLE mode, or neither it nor "spark.graph.workDir" is set when the DISK mode
+   *   stores the edges
    *
    * @since 4.5.0
    */
@@ -344,7 +350,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
         exhausted = true
       } else if (reachedTarget.getBoolean(0)) {
         found = Some(next.filter(col(IS_TARGET)))
-      } else {
+      } else if (length < maxLength) {
         // The new vertices are not visited yet, but several paths can reach the same one.
         val reached = next.select(col(vertexId(length)).as(VISITED_ID)).distinct()
         val nextVisited = checkpoint(visited.union(reached))

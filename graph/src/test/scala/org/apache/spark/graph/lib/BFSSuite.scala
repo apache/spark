@@ -26,9 +26,9 @@ import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.LogicalRDD
-import org.apache.spark.sql.functions.{array, col}
+import org.apache.spark.sql.functions.{array, col, lit, raise_error, when}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
-import org.apache.spark.sql.types.{StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 
 class BFSSuite extends QueryTest with GraphFrameTestBase {
 
@@ -267,9 +267,23 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("several start and target vertices") {
-    // The shortest paths over all the pairs: 1 -> 2 and 3 -> 2 (length 1), not 0 -> 2.
-    withPaths(grid.bfs.fromExpr(col(ID).isin(0L, 1L, 3L)).toExpr(col(ID).isin(2L, 8L))) { paths =>
-      checkAnswer(vertexIds(paths, 1), Seq(Row(Seq(1L, 2L))))
+    // 1 -> 5 (two ties) and 0 -> 6 have length 2; 0 -> 5 and 1 -> 6 are longer and not returned.
+    withPaths(grid.bfs.fromExpr(col(ID).isin(0L, 1L)).toExpr(col(ID).isin(5L, 6L))) { paths =>
+      checkAnswer(
+        vertexIds(paths, 2),
+        Seq(Row(Seq(1L, 2L, 5L)), Row(Seq(1L, 4L, 5L)), Row(Seq(0L, 3L, 6L))))
+    }
+  }
+
+  test("the default maxPathLength is 10") {
+    // 0 -> 1 -> ... -> 11.
+    val line =
+      GraphFrame((0L to 11L).toDF(ID), (0L until 11L).map(i => (i, i + 1)).toDF(SRC, DST))
+    withPaths(line.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 10L)) { paths =>
+      checkAnswer(vertexIds(paths, 10), Row((0L to 10L).toSeq))
+    }
+    withPaths(line.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 11L)) { paths =>
+      assert(paths.isEmpty)
     }
   }
 
@@ -348,8 +362,10 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
   } {
     test(s"no leaks with $staticDataMode static data and $checkpointMode checkpoints") {
       val checkpointDir = new File(new Path(spark.sparkContext.getCheckpointDir.get).toUri)
-      def workDirs: Seq[String] =
-        Option(checkpointDir.list()).toSeq.flatten.filter(_.startsWith("bfs-"))
+      // The work directories of the DISK mode and the files of reliable checkpoints.
+      def entries: Set[String] = Option(checkpointDir.list()).toSet.flatten
+      def workDirs: Set[String] = entries.filter(_.startsWith("bfs-"))
+      val entriesBefore = entries
       withSQLConf(
         GraphConf.STATIC_DATA_MODE.key -> staticDataMode.toString,
         GraphConf.CHECKPOINT_MODE.key -> checkpointMode.toString) {
@@ -365,8 +381,25 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
         withPaths(g.bfs.fromExpr(col("id") === "e").toExpr(col("id") === "b").maxPathLength(2)) {
           paths => assert(paths.isEmpty)
         }
+        // Fails in the final join, which is the only step that reads all the vertex columns: the
+        // edges, the paths of the last hop and the found paths are stored at that point.
+        val failing = GraphFrame(
+          grid.vertices.withColumn(
+            "boom",
+            when(col(ID).isNotNull, raise_error(lit("boom"))).otherwise(lit(1))),
+          grid.edges)
+        assertNoPersistedDataLeak {
+          val e = intercept[Exception] {
+            failing.bfs.fromExpr(col(ID) === 0L).toExpr(col(ID) === 8L).run()
+          }
+          assert(
+            Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists { t =>
+              Option(t.getMessage).exists(_.contains("boom"))
+            },
+            e)
+        }
       }
-      assert(workDirs.isEmpty)
+      assert(entries === entriesBefore)
     }
   }
 
@@ -392,6 +425,14 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
       Seq((1L, "x", "y"), (2L, "z", "w")).toDF(ID, "from", "to"),
       Seq((1L, 2L, 7L)).toDF(SRC, DST, ID))
     withPaths(named.bfs.fromExpr(col("from") === "x").toExpr(col("to") === "w")) { paths =>
+      def fields(schema: StructType): Seq[(String, DataType)] =
+        schema.fields.map(f => f.name -> f.dataType).toSeq
+      def structFields(column: String): Seq[(String, DataType)] =
+        fields(paths.schema(column).dataType.asInstanceOf[StructType])
+      assert(paths.columns === Seq("from", "e0", "to"))
+      assert(structFields("from") === fields(named.vertices.schema))
+      assert(structFields("to") === fields(named.vertices.schema))
+      assert(structFields("e0") === fields(named.edges.schema))
       checkAnswer(paths, Row(Row(1L, "x", "y"), Row(1L, 2L, 7L), Row(2L, "z", "w")))
     }
   }
