@@ -950,6 +950,8 @@ pyspark_structured_streaming = Module(
         "python/pyspark/sql/streaming",
         "python/pyspark/sql/pandas",
         "python/pyspark/sql/worker",
+        # Tested by pyspark.sql.tests.test_python_datasource_lookup.
+        "examples/src/main/python/sql/streaming/structured_python_lookup_join.py",
     ],
     python_test_goals=[
         # doctests
@@ -958,6 +960,7 @@ pyspark_structured_streaming = Module(
         "pyspark.sql.streaming.listener",
         # unittests
         "pyspark.sql.tests.test_python_streaming_datasource",
+        "pyspark.sql.tests.test_python_datasource_lookup",
         "pyspark.sql.tests.streaming.test_streaming",
         "pyspark.sql.tests.streaming.test_streaming_foreach",
         "pyspark.sql.tests.streaming.test_streaming_foreach_batch",
@@ -1527,6 +1530,7 @@ pyspark_structured_streaming_connect = Module(
     python_test_goals=[
         # unittests
         "pyspark.sql.tests.connect.test_parity_python_streaming_datasource",
+        "pyspark.sql.tests.connect.test_parity_python_datasource_lookup",
         "pyspark.sql.tests.connect.streaming.test_listener",
         "pyspark.sql.tests.connect.streaming.test_parity_streaming",
         "pyspark.sql.tests.connect.streaming.test_parity_listener",
@@ -1915,15 +1919,22 @@ rust_sdk = Module(
         "sql/native/rust/",
         "examples/src/main/rust/",
         r"sql/core/src/main/resources/org/apache/spark/sql/datasource/spark_datasource\.h",
+        r"dev/test-rust-sdk$",
     ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/test-rust-sdk")],
 )
 
 build = Module(
     name="build",
     dependencies=[],
     source_file_regexes=[
-        ".*pom.xml",
-        "dev/test-dependencies.sh",
+        "build/",
+        "dev/deps/",
+        "project/",
+        r".*pom\.xml$",
+        r"\.mvn/",
+        r"\.sbtopts$",
+        r"dev/test-dependencies\.sh$",
         # The test infrastructure itself. A bug here can break or silently skip tests in
         # every job, and only a full run exercises it. These are listed explicitly because
         # lint-python also claims the .py files, so they would no longer fall through to root.
@@ -1931,8 +1942,6 @@ build = Module(
         r"dev/is-changed\.py$",
         # The unit tests in tests/ run in every `precondition` job, so they do not need build.
         r"dev/sparktestsupport/(?!tests/)",
-        # A new sbt version affects every test.
-        r"project/build\.properties$",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )

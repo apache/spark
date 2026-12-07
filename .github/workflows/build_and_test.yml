@@ -1362,10 +1362,6 @@ jobs:
     name: Run Rust SDK tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      # The rust-version of the workspace. A fixed toolchain also keeps the new lints of a later
-      # clippy or rustdoc from failing a change that does not touch Rust, such as one to the header.
-      RUSTUP_TOOLCHAIN: '1.85'
     steps:
     - name: Bootstrap composite actions
       uses: actions/checkout@v7
@@ -1373,15 +1369,8 @@ jobs:
       uses: ./.github/actions/checkout-and-sync
       with:
         ref: ${{ needs.precondition.outputs.head_sha }}
-    - name: Install Rust
-      run: |
-        rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
-          --component clippy,rustfmt
     - name: Build, test, and lint the SDK and its examples
-      working-directory: sql/native/rust
-      run: |
-        cargo build --workspace --locked
-        cargo test --workspace --locked
-        cargo clippy --workspace --all-targets --locked -- -D warnings
-        cargo fmt --all -- --check
-        RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules rust-sdk

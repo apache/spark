@@ -17,13 +17,22 @@
 
 package org.apache.spark.util.collection.unsafe.sort;
 
+import java.io.Closeable;
 import java.io.File;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
+import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.UUID;
 
+import scala.Option$;
 import scala.Tuple2$;
 
 import org.junit.jupiter.api.AfterEach;
@@ -34,6 +43,7 @@ import org.mockito.MockitoAnnotations;
 
 import org.apache.spark.SparkConf;
 import org.apache.spark.TaskContext;
+import org.apache.spark.TaskContext$;
 import org.apache.spark.executor.ShuffleWriteMetrics;
 import org.apache.spark.executor.TaskMetrics;
 import org.apache.spark.internal.config.package$;
@@ -161,10 +171,14 @@ public class UnsafeExternalSorterSuite {
   }
 
   private UnsafeExternalSorter newSorter() throws IOException {
+    return newSorter(serializerManager);
+  }
+
+  private UnsafeExternalSorter newSorter(SerializerManager manager) throws IOException {
     return UnsafeExternalSorter.create(
       taskMemoryManager,
       blockManager,
-      serializerManager,
+      manager,
       taskContext,
       () -> recordComparator,
       prefixComparator,
@@ -590,6 +604,354 @@ public class UnsafeExternalSorterSuite {
   }
 
   @Test
+  public void testGetIteratorOpensOneSpillReaderAtATime() throws Exception {
+    final CountingSerializerManager countingSerializerManager = new CountingSerializerManager(
+      conf.clone().set(package$.MODULE$.SHUFFLE_SPILL_COMPRESS(), false));
+    final UnsafeExternalSorter sorter = UnsafeExternalSorter.create(
+      taskMemoryManager,
+      blockManager,
+      countingSerializerManager,
+      taskContext,
+      () -> recordComparator,
+      prefixComparator,
+      /* initialSize */ 1024,
+      pageSizeBytes,
+      spillElementsThreshold,
+      spillSizeThreshold,
+      /* spillMergeFactor */ -1,
+      shouldUseRadixSort());
+    try {
+      // Four spill files of 10 records each, then 5 records in memory.
+      for (int i = 0; i < 45; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      for (int startIndex = 0; startIndex <= 45; startIndex++) {
+        countingSerializerManager.reset();
+        final UnsafeSorterIterator iter = sorter.getIterator(startIndex);
+        verifyIntIterator(iter, startIndex, 45);
+        assertFalse(iter.hasNext());
+        // Each spill file from the one that holds startIndex is opened once, never two at a time.
+        final int filesRead = Math.max(0, 4 - startIndex / 10);
+        assertEquals(filesRead, countingSerializerManager.openedStreams);
+        assertEquals(Math.min(filesRead, 1), countingSerializerManager.maxOpenStreams);
+        assertEquals(0, countingSerializerManager.openStreams);
+      }
+
+      // Closing the iterator in the middle closes the open file, and the later files stay unread.
+      countingSerializerManager.reset();
+      final UnsafeSorterIterator iter = sorter.getIterator(5);
+      verifyIntIterator(iter, 5, 15);
+      ((Closeable) iter).close();
+      assertEquals(2, countingSerializerManager.openedStreams);
+      assertEquals(0, countingSerializerManager.openStreams);
+    } finally {
+      sorter.cleanupResources();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorReleasesClosedSpillReaders() throws Exception {
+    // A real task context keeps a completion listener of every spill reader until the task ends.
+    TaskContext$.MODULE$.setTaskContext(TaskContext$.MODULE$.empty());
+    final UnsafeExternalSorter sorter = newSorter();
+    try {
+      // Four spill files of 10 records each, and no records in memory.
+      for (int i = 0; i < 40; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      final UnsafeSorterIterator iter = sorter.getIterator(0);
+      final List<WeakReference<Object>> buffers = readAndTrackSpillBuffers(iter, 40, 40);
+      assertEquals(4, buffers.size());
+      ((Closeable) iter).close();
+      // The caller still holds the closed iterator, and the iterator still holds its last spill
+      // reader, so only close() dropping the record buffer lets that buffer be freed.
+      for (int i = 0; i < 10 && buffers.stream().anyMatch(b -> b.get() != null); i++) {
+        System.gc();
+        Thread.sleep(10);
+      }
+      assertEquals(0, buffers.stream().filter(b -> b.get() != null).count(),
+        "Closed spill readers that still hold their record buffer");
+      Reference.reachabilityFence(iter);
+    } finally {
+      sorter.cleanupResources();
+      TaskContext$.MODULE$.unset();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorReleasesSpillReadersWithoutInMemoryRecords() throws Exception {
+    // With no records in memory, the last spill reader is never followed by another part, so the
+    // iterator does not close it. Once the caller drops the finished iterator, the completion
+    // listener of the task must not keep that reader's record buffer.
+    TaskContext$.MODULE$.setTaskContext(TaskContext$.MODULE$.empty());
+    final UnsafeExternalSorter sorter = newSorter();
+    try {
+      // Four spill files of 10 records each, and no records in memory.
+      for (int i = 0; i < 40; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      final List<WeakReference<Object>> buffers =
+        readAndTrackSpillBuffers(sorter.getIterator(0), 40, 40);
+      assertEquals(4, buffers.size());
+      for (int i = 0; i < 10 && buffers.stream().anyMatch(b -> b.get() != null); i++) {
+        System.gc();
+        Thread.sleep(10);
+      }
+      assertEquals(0, buffers.stream().filter(b -> b.get() != null).count(),
+        "Spill readers of a dropped iterator that still hold their record buffer");
+    } finally {
+      sorter.cleanupResources();
+      TaskContext$.MODULE$.unset();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testSpillReaderFailsAfterItsTaskCompletes() throws Exception {
+    // The task completion listener closes the files of the spill readers. A thread that the task
+    // does not wait for can still read after that, and it must fail instead of reading the closed
+    // stream.
+    final CountingSerializerManager countingSerializerManager = new CountingSerializerManager(
+      conf.clone().set(package$.MODULE$.SHUFFLE_SPILL_COMPRESS(), false));
+    final UnsafeExternalSorter sorter = newSorter(countingSerializerManager);
+    try {
+      // Three spill files of 10 records each, and no records in memory.
+      for (int i = 0; i < 30; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      // After 5 records the task completes in the middle of the first file. After 10 records the
+      // next record is in the second file, which the iterator opens after the task completed.
+      for (int read : new int[] {5, 10}) {
+        final TaskContext task = TaskContext$.MODULE$.empty();
+        TaskContext$.MODULE$.setTaskContext(task);
+        try {
+          countingSerializerManager.reset();
+          final UnsafeSorterIterator iter = sorter.getIterator(0);
+          verifyIntIterator(iter, 0, read);
+          task.markTaskCompleted(Option$.MODULE$.empty());
+          final IOException e = assertThrows(IOException.class, () -> {
+            assertTrue(iter.hasNext());
+            iter.loadNext();
+          });
+          assertEquals("The spill reader is closed.", e.getMessage());
+          assertEquals(0, countingSerializerManager.readsAfterClose);
+          ((Closeable) iter).close();
+        } finally {
+          TaskContext$.MODULE$.unset();
+        }
+      }
+    } finally {
+      sorter.cleanupResources();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorFailsAfterClose() throws Exception {
+    final CountingSerializerManager countingSerializerManager = new CountingSerializerManager(
+      conf.clone().set(package$.MODULE$.SHUFFLE_SPILL_COMPRESS(), false));
+    final UnsafeExternalSorter sorter = newSorter(countingSerializerManager);
+    try {
+      // Three spill files of 10 records each, then 5 records in memory.
+      for (int i = 0; i < 35; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      // Closed in the middle of the second file, the iteration fails before it returns another
+      // record, instead of skipping to the records in memory.
+      final UnsafeSorterIterator iter = sorter.getIterator(0);
+      verifyIntIterator(iter, 0, 15);
+      ((Closeable) iter).close();
+      final List<Integer> readAfterClose = new ArrayList<>();
+      assertThrows(IOException.class, () -> {
+        while (iter.hasNext()) {
+          iter.loadNext();
+          readAfterClose.add(Platform.getInt(iter.getBaseObject(), iter.getBaseOffset()));
+        }
+      });
+      assertEquals(List.of(), readAfterClose);
+
+      // Closed right after the last record of the first file, the iteration fails when it reaches
+      // the second file, and it does not open that file.
+      countingSerializerManager.reset();
+      final UnsafeSorterIterator iter2 = sorter.getIterator(0);
+      verifyIntIterator(iter2, 0, 10);
+      ((Closeable) iter2).close();
+      assertThrows(IllegalStateException.class, iter2::hasNext);
+      assertEquals(1, countingSerializerManager.openedStreams);
+    } finally {
+      sorter.cleanupResources();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorFailsOnEachReadAfterOpenFails() throws Exception {
+    final UnsafeExternalSorter sorter = newSorter();
+    try {
+      // Three spill files of 10 records each, then 5 records in memory.
+      for (int i = 0; i < 35; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      // The second file is cut to one byte, so its reader fails with an IOException when it reads
+      // the record count. A deleted file would fail the file length assert of the reader instead.
+      Files.write(spillFilesCreated.get(1).toPath(), new byte[] {0});
+      final UnsafeSorterIterator iter = sorter.getIterator(0);
+      verifyIntIterator(iter, 0, 10);
+      // A caller that retries gets the same error, not the records after the second file.
+      assertEachReadFails(iter, IOException.class, 3);
+      ((Closeable) iter).close();
+    } finally {
+      sorter.cleanupResources();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  @Test
+  public void testGetIteratorFailsOnEachReadAfterClose() throws Exception {
+    final UnsafeExternalSorter sorter = newSorter();
+    try {
+      // Three spill files of 10 records each, then 5 records in memory.
+      for (int i = 0; i < 35; i++) {
+        insertNumber(sorter, i);
+        if (i % 10 == 9) {
+          sorter.spill();
+        }
+      }
+      // Closed right after the last record of the first file, the iteration fails each time it
+      // reaches the second file, instead of skipping the closed files to the records in memory.
+      final UnsafeSorterIterator iter = sorter.getIterator(0);
+      verifyIntIterator(iter, 0, 10);
+      ((Closeable) iter).close();
+      assertEachReadFails(iter, IllegalStateException.class, 3);
+    } finally {
+      sorter.cleanupResources();
+      assertSpillFilesWereCleanedUp();
+    }
+  }
+
+  /**
+   * Reads `iter` to its end `reads` times, and checks that each read fails with `expected` before
+   * it returns a record.
+   */
+  private static void assertEachReadFails(
+      UnsafeSorterIterator iter, Class<? extends Throwable> expected, int reads) {
+    final List<Integer> records = new ArrayList<>();
+    for (int i = 1; i <= reads; i++) {
+      final int read = i;
+      assertThrows(expected, () -> {
+        while (iter.hasNext()) {
+          iter.loadNext();
+          records.add(Platform.getInt(iter.getBaseObject(), iter.getBaseOffset()));
+        }
+      }, () -> "Read " + read + " returned " + records);
+      assertEquals(List.of(), records, "Records returned by read " + read);
+    }
+  }
+
+  /**
+   * Reads all `numRecords` records of `iter` and checks them, also the last record of each spill
+   * file, which is read after its reader closed the file. Returns weak references to the record
+   * buffers of the first `numSpilledRecords` records.
+   */
+  private static List<WeakReference<Object>> readAndTrackSpillBuffers(
+      UnsafeSorterIterator iter, int numRecords, int numSpilledRecords) throws IOException {
+    final List<WeakReference<Object>> buffers = new ArrayList<>();
+    Object lastBuffer = null;
+    for (int i = 0; i < numRecords; i++) {
+      assertTrue(iter.hasNext());
+      iter.loadNext();
+      assertNotNull(iter.getBaseObject());
+      assertEquals(i, Platform.getInt(iter.getBaseObject(), iter.getBaseOffset()));
+      if (i < numSpilledRecords && iter.getBaseObject() != lastBuffer) {
+        lastBuffer = iter.getBaseObject();
+        buffers.add(new WeakReference<>(lastBuffer));
+      }
+    }
+    assertFalse(iter.hasNext());
+    return buffers;
+  }
+
+  /**
+   * A SerializerManager that counts the spill file streams that it wraps for reading and that are
+   * not closed yet. It reads and writes like the suite's serializerManager.
+   */
+  private static final class CountingSerializerManager extends SerializerManager {
+    int openStreams = 0;
+    int maxOpenStreams = 0;
+    int openedStreams = 0;
+    // Reads of a stream after its close. Such a read fails without reaching the file.
+    int readsAfterClose = 0;
+
+    CountingSerializerManager(SparkConf conf) {
+      super(new JavaSerializer(conf), conf);
+    }
+
+    void reset() {
+      openedStreams = 0;
+      maxOpenStreams = openStreams;
+      readsAfterClose = 0;
+    }
+
+    @Override
+    public InputStream wrapStream(BlockId blockId, InputStream s) {
+      openedStreams++;
+      openStreams++;
+      maxOpenStreams = Math.max(maxOpenStreams, openStreams);
+      return new FilterInputStream(super.wrapStream(blockId, s)) {
+        private boolean closed = false;
+
+        @Override
+        public int read() throws IOException {
+          checkOpen();
+          return super.read();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+          checkOpen();
+          return super.read(b, off, len);
+        }
+
+        private void checkOpen() throws IOException {
+          if (closed) {
+            readsAfterClose++;
+            throw new IOException("Read after close");
+          }
+        }
+
+        @Override
+        public void close() throws IOException {
+          if (!closed) {
+            closed = true;
+            openStreams--;
+          }
+          super.close();
+        }
+      };
+    }
+  }
+
+  @Test
   public void testGetIteratorWithMoreThanIntMaxSpilledRecords() throws Exception {
     // Writing more than Integer.MAX_VALUE records is infeasible in a unit test, so simulate two
     // spill files whose record counts add up past it. With an `int` running count the total
@@ -607,12 +969,14 @@ public class UnsafeExternalSorterSuite {
 
       final UnsafeSorterIterator iter = sorter.getIterator(0);
       verify(largeSpill).getReader(any());
-      verify(smallSpill).getReader(any());
+      // The second spill file is opened only when the iteration reaches it.
+      verify(smallSpill, never()).getReader(any());
       assertEquals((long) Integer.MAX_VALUE + 10 + 5, iter.getNumRecords());
       // The mocked spill readers are empty, so the iterator reaches the in-memory tail, which
       // must start at its first record rather than be advanced.
       verifyIntIterator(iter, 0, 5);
       assertFalse(iter.hasNext());
+      verify(smallSpill).getReader(any());
     } finally {
       sorter.cleanupResources();
       assertSpillFilesWereCleanedUp();
