@@ -43,6 +43,9 @@ import org.apache.spark.annotation.Unstable
  *
  * Its external value is [[FileRef]], which has no getter for the inline bytes.
  *
+ * Parquet stores a FILE as a group of these fields, which a reader that does not know FILE reads
+ * as a struct. The other file formats cannot store a FILE.
+ *
  * FileType may be EXTERNAL (simple references, lifecycle independent of the table) or UNKNOWN
  * (mode not yet determined, such as the result of a cast or of a UDF). Mode is part of type
  * identity - files with different modes are distinct under `equals`.
@@ -51,12 +54,18 @@ import org.apache.spark.annotation.Unstable
  * what equality of two files should mean. These uses of a FILE fail at analysis: a join,
  * grouping, sort or window key, `DISTINCT`, `INTERSECT`, `EXCEPT` and `UNION` without `ALL`, the
  * keys of `dropDuplicates`, a repartition or `REBALANCE` key, hash functions such as `hash` and
- * `xxhash64`, the key of a map built in a query or of a map in the return type of a function, and
- * a partition, bucket, clustering or write-ordering column of a table. Aggregates that
- * deduplicate or hash their input, such as `count(DISTINCT f)`, `collect_set`,
- * `approx_count_distinct` and `mode`, are not rejected yet. Accessing the fields of a FILE in
- * SQL, such as `uri`, is planned. A FILE casts only to a FILE of unknown mode: a cast to STRING
- * or BINARY, which reads the referenced bytes, is planned as well. A FILE of any mode can be
+ * `xxhash64`, the key of a map built in a query, also by a cast, or of a map in the return type
+ * of a function, and a partition, bucket, clustering or write-ordering column of a table.
+ * Aggregates that deduplicate or hash their input, such as `count(DISTINCT f)`, `collect_set`,
+ * `approx_count_distinct` and `mode`, are not rejected yet.
+ *
+ * The fields other than `inline` can be accessed by name, as in `f.uri`, and an absent field is
+ * NULL. A FILE casts only to a FILE of unknown mode: a cast to STRING or BINARY, which reads the
+ * referenced bytes, is planned. A struct of the fields other than `inline`, in their order, or a
+ * variant object casts to a FILE of unknown mode; the value must have a uri. The keys of a
+ * variant object name the FILE fields case-insensitively, unlike a cast to a struct: the names of
+ * the FILE fields are fixed, so a key such as `URI` can only mean `uri`, and the JSON of file
+ * references that other systems write does not always use their case. A FILE of any mode can be
  * written to a FILE EXTERNAL column of a table, as the file is external to the table that stores
  * it.
  *
