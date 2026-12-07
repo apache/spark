@@ -1038,7 +1038,7 @@ object SQLConf {
         "The number of per-partition bloom filters has a limit of its own, the value of " +
         s"${RUNTIME_FILTER_NUMBER_THRESHOLD.key}. Once the other runtime filters reach that " +
         "limit, no per-partition one is added either.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -1133,7 +1133,7 @@ object SQLConf {
         s"${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key} items, and lower for fewer items. " +
         "Per-partition bloom filters take this value too, unless " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp is set.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
       .checkValue(p => p > 0 && p < 1, "The false positive probability must be in (0, 1).")
@@ -1149,7 +1149,7 @@ object SQLConf {
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems and " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.numBits. So raising it also gives " +
         "each per-partition bloom filter fewer expected items and bits.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
 
@@ -1158,7 +1158,7 @@ object SQLConf {
       .doc("The expected number of items of a creation side with no row count, for each " +
         s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
         "per-partition bloom filters share them evenly.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS)
 
@@ -1168,7 +1168,7 @@ object SQLConf {
         s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
         "per-partition bloom filter gets the number of bits its share of the expected items " +
         s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
 
@@ -1178,7 +1178,7 @@ object SQLConf {
         s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
         "per-partition bloom filters share them evenly. Not used when " +
         s"${RUNTIME_BLOOM_FILTER_FPP.key} or ${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key} is set.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_NUM_BITS)
 
@@ -2383,7 +2383,7 @@ object SQLConf {
         "The scan's metrics count the row groups each of these happens to, by cause. While it " +
         "holds a buffer, the task is one of those sharing on-heap execution memory, as with any " +
         "operator that reserves it.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "must be positive")
@@ -2409,7 +2409,7 @@ object SQLConf {
         "while it is read, up to " +
         s"${PARQUET_STORAGE_FILTER_PUSHDOWN_MAX_SPLICED_ROW_GROUP_BYTES.key}, and counted " +
         "against the task's execution memory, except key values held in off-heap column vectors.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -3280,7 +3280,7 @@ object SQLConf {
         "does not change. A per-partition runtime bloom filter is not kept there, since the " +
         "join above the scan implies it. " +
         s"${PARQUET_STORAGE_FILTER_PUSHDOWN_ENABLED.key} is the V1 Parquet file source's own conf.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
