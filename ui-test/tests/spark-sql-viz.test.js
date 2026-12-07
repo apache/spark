@@ -80,6 +80,22 @@ test('filterMetricRows restores all rows when the query is cleared', function ()
     .forEach(r => expect(r.style.display).toBe(''));
 });
 
+test('an average metric of 1,000 or more renders its min, med, max and task', function () {
+  // The stage link needs these globals of the page.
+  window.uiRoot = '';
+  window.appBasePath = '';
+  document.body.innerHTML = buildMetricsTable([{
+    name: 'avg hash probes per key',
+    value: '(min, med, max (stageId: taskId)):\n' +
+      '(30,000, 30,000.5, 1,250,000 (stage 3.0: task 12))',
+    type: 'average'
+  }], true, false);
+
+  const statRow = document.body.querySelector('td table tbody tr');
+  expect([...statRow.cells].map(c => c.textContent))
+    .toEqual(['30,000', '30,000.5', '1,250,000', '3.0', '12']);
+});
+
 // postprocessForAdditionalMetrics() runs on every render, including each detailed-mode re-render.
 test('postprocessForAdditionalMetrics does not stack click handlers across renders', function () {
   document.body.innerHTML = '<input type="checkbox" id="stageId-and-taskId-checkbox">';
