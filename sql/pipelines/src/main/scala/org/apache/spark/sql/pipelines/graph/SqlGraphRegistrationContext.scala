@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AutoCdcInto, CreateFlowComma
 import org.apache.spark.sql.catalyst.util.StringUtils
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.execution.command.{CreateViewCommand, SetCatalogCommand, SetCommand, SetNamespaceCommand}
-import org.apache.spark.sql.pipelines.Language
+import org.apache.spark.sql.pipelines.Language.Sql
 import org.apache.spark.sql.pipelines.autocdc.{ChangeArgs, ColumnSelection, ScdType, UnqualifiedColumnName}
 import org.apache.spark.sql.types.StructType
 
@@ -910,17 +910,21 @@ object SqlGraphRegistrationContext {
       // The actual start position of the SQL query in this sqlText string. Within sqlText it's
       // possible that whitespace or comments precede the start of the query, and is accounted for
       // in the parsed logical plan's origin.
-      val sqlStatementStartIdxInString = logicalPlanFromSqlQuery.origin.startIndex.getOrElse(
-        throw new SparkRuntimeException(
-          errorClass = "INTERNAL_ERROR",
-          messageParameters = Map(
-            "message" ->
-              s"""Unable to retrieve start index of logical plan parsed by the following
-                 |SQL text:
-                 |
-                 |$rawSqlStatementText""".stripMargin)
+      val sqlStatementStartIdxInString = {
+        val startCp = logicalPlanFromSqlQuery.origin.startIndex.getOrElse(
+          throw new SparkRuntimeException(
+            errorClass = "INTERNAL_ERROR",
+            messageParameters = Map(
+              "message" ->
+                s"""Unable to retrieve start index of logical plan parsed by the following
+                   |SQL text:
+                   |
+                   |$rawSqlStatementText""".stripMargin)
+          )
         )
-      )
+        rawSqlStatementText.offsetByCodePoints(
+          0, math.min(startCp, rawSqlStatementText.codePointCount(0, rawSqlStatementText.length)))
+      }
 
       // The actual start position of the SQL query in the entire file.
       val sqlStatementStartIndexInFile = currentCharIndexInFile + sqlStatementStartIdxInString
@@ -938,7 +942,7 @@ object SqlGraphRegistrationContext {
       SqlQueryPlanWithOrigin(
         plan = logicalPlanFromSqlQuery,
         queryOrigin = QueryOrigin(
-          language = Option(Language.Sql()),
+          language = Some(Sql),
           filePath = Option(sqlFilePath),
           // Raw SQL text, after stripping away preceding whitespace
           sqlText = Option(rawSqlStatementText.substring(sqlStatementStartIdxInString)),

@@ -19,21 +19,28 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Expression, ExpressionSet, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeSet, Expression, ExpressionSet, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, PartitionReaderFactory, Scan}
-import org.apache.spark.sql.execution.{ExplainUtils, LeafExecNode, SafeForKWayMerge}
+import org.apache.spark.sql.execution.{ExplainUtils, SafeForKWayMerge, SparkPlan}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.connector.SupportsMetadata
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.Utils
 
+/**
+ * A scan of a data source v2. The streaming scans are leaves. A [[BatchScanExec]] has the aggregate
+ * of its per-partition bloom filter as its child, when it has one.
+ */
 trait DataSourceV2ScanExecBase
-  extends LeafExecNode
+  extends SparkPlan
   with SafeForKWayMerge
   with SupportsCustomDriverMetrics {
+
+  // The scan reads its columns, which no child gives it.
+  override def producedAttributes: AttributeSet = outputSet
 
   override lazy val customMetrics: Map[String, SQLMetric] =
     createCustomMetrics(scan.supportedCustomMetrics())
@@ -45,8 +52,15 @@ trait DataSourceV2ScanExecBase
 
   def readerFactory: PartitionReaderFactory
 
-  /** Optional partitioning expressions provided by the V2 data sources, through
-   * `SupportsReportPartitioning` */
+  /**
+   * Optional partitioning expressions provided by the V2 data sources, through
+   * `SupportsReportPartitioning`. `None` means the source reported no key,
+   * `V2ScanPartitioningAndOrdering` dropped it (a key it cannot resolve, or none left after
+   * pruning), or storage-partitioned join is off for this scan: the planner gates it on
+   * `spark.sql.sources.v2.bucketing.enabled` when the scan is built (see `DataSourceV2Strategy`),
+   * so a copy of the planned node (such as the one `PlanAdaptiveDynamicPruningFilters` makes at
+   * stage creation) keeps that decision instead of reading the config again (SPARK-60260).
+   */
   def keyGroupedPartitioning: Option[Seq[Expression]]
 
   /** Optional ordering expressions provided by the V2 data sources, through
@@ -93,8 +107,9 @@ trait DataSourceV2ScanExecBase
    * The partitioning as the source reported it: one key per input partition, holding every
    * reported key position, with the partitions in the order those full keys sort into. It is built
    * from the raw, full-width `HasPartitionKey.partitionKey()` rows, so a consumer of those rows
-   * (`filteredPartitions`) must take the keys, the key types and the order from here, not from the
-   * possibly-projected `outputPartitioning`.
+   * (`filteredPartitions`, or the split keys of a per-partition bloom filter in `BatchScanExec`)
+   * must take the keys, the key types and the order from here, not from the possibly-projected
+   * `outputPartitioning`.
    *
    * A `lazy val` because this is the expensive half: it sorts every partition key, wraps each one
    * and runs a `distinct` over them, and both `outputPartitioning` and `filteredPartitions` ask
@@ -102,7 +117,7 @@ trait DataSourceV2ScanExecBase
    */
   @transient protected lazy val reportedKeyedPartitioning: Option[KeyedPartitioning] = {
     keyGroupedPartitioning match {
-      case Some(exprs) if conf.v2BucketingEnabled && KeyedPartitioning.supportsExpressions(exprs) &&
+      case Some(exprs) if KeyedPartitioning.supportsExpressions(exprs) &&
           inputPartitions.nonEmpty && inputPartitions.forall(_.isInstanceOf[HasPartitionKey]) =>
         // A data source reports its splits in its own order, and a keyed side and a side
         // re-shuffled onto it have to agree on the order or

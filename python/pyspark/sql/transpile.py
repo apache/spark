@@ -39,6 +39,14 @@ all-numeric and all-string variants.
 Other ``len`` arguments (numbers, lists, ...) stay interpreted Python.
 ``len(None)`` raises (via ``raise_error`` on NULL), matching CPython.
 
+``s.upper()``, ``s.lower()``, ``s.startswith(p)`` and ``s.endswith(p)`` lower to
+the Catalyst function of the same name when every operand is a string
+(SPARK-59816). With ``spark.sql.icu.caseMappings.enabled`` (the default) both
+sides apply full Unicode case mappings, so a sharp s uppercases to ``"SS"`` in
+each. A NULL operand raises, as the method call would on ``None`` in Python.
+Other methods, and the optional ``start``/``end`` arguments, stay interpreted
+Python.
+
 A lambda is lowered only when its source names it directly and alone: bind it
 to a name (``f = lambda x: x + 1``, annotated if you like) and give it a line
 of its own. Passed straight to ``udf(...)``, wrapped in another call, returned
@@ -111,12 +119,16 @@ from pyspark.sql.functions import (
     coalesce,
     col,
     concat,
+    endswith,
     isnan,
     length,
     lit,
+    lower,
     pmod,
     raise_error,
     repeat,
+    startswith,
+    upper,
     when,
 )
 from pyspark.sql.types import (
@@ -203,6 +215,9 @@ def _is_definitely_basic_type(node: ast.AST) -> bool:
             return _is_definitely_basic_type(operand)
         case ast.Name():
             return True
+        case ast.Call(func=ast.Name(id="len"), args=[_], keywords=[]):
+            # len() always returns an int: CPython raises if __len__ returns anything else.
+            return True
         case _:
             return False
 
@@ -213,7 +228,7 @@ def _is_definitely_boolean(node: ast.AST) -> bool:
 
     Used to gate ``if``/ternary lowering: we only allow the test expression
     into Catalyst's ``when(coalesce(test, false), ...)`` form when it provably
-    produces a boolean. Everything else (bare Name, arithmetic, function calls,
+    produces a boolean. Everything else (bare Name, arithmetic, other calls,
     subscript, ...) must force a fallback to interpreted Python instead of
     silently diverging.
     """
@@ -231,6 +246,9 @@ def _is_definitely_boolean(node: ast.AST) -> bool:
         case ast.IfExp(body=body, orelse=orelse):
             # Ternary is boolean only if both branches are.
             return _is_definitely_boolean(body) and _is_definitely_boolean(orelse)
+        case ast.Call(func=ast.Attribute(attr=method)) if method in _STRING_METHODS:
+            # `s.startswith(p)` / `s.endswith(p)` produce bool (SPARK-59816).
+            return _STRING_METHODS[method][2] == "bool"
         case _:
             return False
 
@@ -256,14 +274,73 @@ def _truthiness_col(cat: Optional[str], c: Column) -> Optional[Column]:
     return None
 
 
+def _null_narrowed(params: List[str], test_node: ast.AST) -> Tuple[frozenset, frozenset]:
+    """Return ``(body_nonnull, else_nonnull)`` — frozensets of parameter names
+    that are proven non-null in the true branch and the false branch
+    respectively of an ``if``/ternary with this test.
+
+    Recognised patterns (``p`` must be in ``params``):
+      ``p is not None``          → body: {p}
+      ``p is None``              → else: {p}
+      ``None is not p``          → body: {p}
+      ``None is p``              → else: {p}
+      ``A and B and …``          → body: union of each clause's body set
+    All other nodes yield empty sets (conservative; no narrowing assumed).
+    """
+    match test_node:
+        case (
+            ast.Compare(
+                left=ast.Name(id=name),
+                ops=[op],
+                comparators=[ast.Constant(value=None)],
+            )
+            | ast.Compare(
+                left=ast.Constant(value=None),
+                ops=[op],
+                comparators=[ast.Name(id=name)],
+            )
+        ) if name in params:
+            if isinstance(op, ast.IsNot):
+                return frozenset({name}), frozenset()
+            if isinstance(op, ast.Is):
+                return frozenset(), frozenset({name})
+        case ast.BoolOp(op=ast.And(), values=values):
+            # x is not None and y is not None and … → body: union, else: {}
+            body_nonnull: frozenset = frozenset()
+            for v in values:
+                bn, _ = _null_narrowed(params, v)
+                body_nonnull |= bn
+            return body_nonnull, frozenset()
+    return frozenset(), frozenset()
+
+
+# ``str`` method -> (Catalyst function, argument count, result category).
+_STRING_METHODS: dict[str, Tuple[Callable[..., Column], int, str]] = {
+    "upper": (upper, 0, "string"),
+    "lower": (lower, 0, "string"),
+    "startswith": (startswith, 1, "bool"),
+    "endswith": (endswith, 1, "bool"),
+}
+
+
 class CatalystTranspiler(AbstractTranspiler):
     """Transpiler that attempts to convert a Python UDF into native Spark SQL expressions."""
 
     variety = "catalyst"
 
     def __init__(self) -> None:
+        from pyspark.sql import SparkSession
+
+        session = SparkSession.getActiveSession()
+        self._null_strictness = (
+            session.conf.get("spark.sql.experimental.optimizer.transpileNullStrictness", "strict")
+            if session is not None
+            else None
+        ) or "strict"
         self._param_categories: dict[int, str] = {}
         self._category_cache: dict[int, str] = {}
+        self._nonnull_params: frozenset = frozenset()
+        self._null_guard_emitted: bool = False
 
     # TODO (SPARK-55218): handle implicit-None return bodies like
     # ``def f(x): x + x`` -- no return statement means return None;
@@ -283,6 +360,24 @@ class CatalystTranspiler(AbstractTranspiler):
         if len(statements) == 0:
             return lit(None)
         return self._convert_chunk(params, statements[0])
+
+    def _is_nonnull_node(self, params: List[str], node: ast.AST) -> bool:
+        """Return True when ``node`` is statically known to produce a non-null value.
+
+        A non-None literal constant is always non-null. A parameter name is
+        non-null when proven so by an enclosing ``is not None`` guard recorded
+        in ``self._nonnull_params``. ``len(x)`` is non-null when ``x`` is non-null
+        because ``length`` of a non-null string always returns a non-null integer.
+        """
+        match node:
+            case ast.Constant(value=v):
+                return v is not None
+            case ast.Name(id=name) if name in params:
+                return name in self._nonnull_params
+            case ast.Call(func=ast.Name(id="len"), args=[arg], keywords=[]):
+                return self._is_nonnull_node(params, arg)
+            case _:
+                return False
 
     def _safe_category(self, params: List[str], node: Optional[ast.AST]) -> Optional[str]:
         """Best-effort input-type category for an if/else branch, or ``None`` when
@@ -490,6 +585,12 @@ class CatalystTranspiler(AbstractTranspiler):
         value info, so it is documented, not guarded): Spark orders ``NaN``
         as greater than every value, whereas Python's ``NaN`` comparisons
         are all ``False``.
+
+        ``spark.sql.experimental.optimizer.transpileNullStrictness`` controls
+        this guard. Under ``strict`` (the default) a NULL operand raises,
+        matching Python's TypeError. Under ``loose`` the guard is skipped and
+        NULL propagates as NULL, allowing more UDFs to transpile at the cost of
+        that semantic difference on NULL inputs.
         """
         lc = self._category(params, left_node)
         rc = self._category(params, right_node)
@@ -501,12 +602,17 @@ class CatalystTranspiler(AbstractTranspiler):
             )
         left_col = self._convert_chunk(params, left_node)
         right_col = self._convert_chunk(params, right_node)
+        if self._is_nonnull_node(params, left_node) and self._is_nonnull_node(params, right_node):
+            return op(left_col, right_col)
+        if self._null_strictness == "loose":
+            return op(left_col, right_col)
         null_guard = left_col.isNull() | right_col.isNull()
         err = lit(
             "Python UDF transpiler: cannot compare NULL with operator "
             f"`{op_repr}`; Python would raise TypeError here. Add an "
             "`is not None` guard or filter NULLs upstream."
         )
+        self._null_guard_emitted = True
         return when(null_guard, raise_error(err)).otherwise(op(left_col, right_col))
 
     def _category(self, params: List[str], node: ast.AST) -> str:
@@ -592,6 +698,17 @@ class CatalystTranspiler(AbstractTranspiler):
                         "types fall back to interpreted Python"
                     )
                 return "numeric"
+            case ast.Call(
+                func=ast.Attribute(value=receiver, attr=method), args=args, keywords=[]
+            ) if method in _STRING_METHODS and len(args) == _STRING_METHODS[method][1]:
+                # Only ``str`` receivers and arguments are lowered (SPARK-59816);
+                # any other category raises so this variant is dropped.
+                if any(self._category(params, n) != "string" for n in [receiver, *args]):
+                    raise UnsupportedOperationException(
+                        f"`{method}` is only lowered for string operands; other "
+                        "types fall back to interpreted Python"
+                    )
+                return _STRING_METHODS[method][2]
             case ast.Return(value=value) if value is not None:
                 return self._category(params, value)
             case ast.IfExp(body=if_body, orelse=if_orelse):
@@ -732,21 +849,31 @@ class CatalystTranspiler(AbstractTranspiler):
             case ast.IfExp(test=test, body=body_expr, orelse=orelse_expr):
                 # Ternary `body if test else orelse` -- shares the
                 # NULL-as-falsy lowering with the if-statement case.
+                test_col = self._convert_chunk(params, test)
+                body_nonnull, else_nonnull = _null_narrowed(params, test)
+                saved_nonnull = self._nonnull_params
+                self._nonnull_params = saved_nonnull | body_nonnull
+                body_col = self._convert_chunk(params, body_expr)
+                self._nonnull_params = saved_nonnull | else_nonnull
+                else_col = self._convert_chunk(params, orelse_expr)
+                self._nonnull_params = saved_nonnull
                 return self._convert_if_like(
-                    params,
-                    self._convert_chunk(params, test),
-                    self._convert_chunk(params, body_expr),
-                    self._convert_chunk(params, orelse_expr),
-                    test,
-                    body_expr,
-                    orelse_expr,
+                    params, test_col, body_col, else_col, test, body_expr, orelse_expr
                 )
             case ast.If(test, success, orelse):
+                test_col = self._convert_chunk(params, test)
+                body_nonnull, else_nonnull = _null_narrowed(params, test)
+                saved_nonnull = self._nonnull_params
+                self._nonnull_params = saved_nonnull | body_nonnull
+                body_col = self._convert_branch(params, success, "body")
+                self._nonnull_params = saved_nonnull | else_nonnull
+                else_col = self._convert_branch(params, orelse, "else body")
+                self._nonnull_params = saved_nonnull
                 return self._convert_if_like(
                     params,
-                    self._convert_chunk(params, test),
-                    self._convert_branch(params, success, "body"),
-                    self._convert_branch(params, orelse, "else body"),
+                    test_col,
+                    body_col,
+                    else_col,
                     test,
                     success[0] if success else None,
                     orelse[0] if orelse else None,
@@ -908,12 +1035,36 @@ class CatalystTranspiler(AbstractTranspiler):
                         "types fall back to interpreted Python"
                     )
                 arg_col = self._convert_chunk(params, arg)
+                if self._is_nonnull_node(params, arg):
+                    return length(arg_col)
                 err = lit(
                     "Python UDF transpiler: cannot call len() on NULL; "
                     "Python would raise TypeError here. Add an "
                     "`is not None` guard or filter NULLs upstream."
                 )
+                self._null_guard_emitted = True
                 return when(arg_col.isNull(), raise_error(err)).otherwise(length(arg_col))
+            case ast.Call(
+                func=ast.Attribute(value=receiver, attr=method), args=args, keywords=[]
+            ) if method in _STRING_METHODS and len(args) == _STRING_METHODS[method][1]:
+                # SPARK-59816: Python raises on a ``None`` receiver or argument,
+                # while the Catalyst function returns NULL, so guard like ``len``.
+                self._category(params, body)  # raises for a non-string operand
+                operands = [receiver, *args]
+                cols = [self._convert_chunk(params, n) for n in operands]
+                func = _STRING_METHODS[method][0]
+                if all(self._is_nonnull_node(params, n) for n in operands):
+                    return func(*cols)
+                null_guard = cols[0].isNull()
+                for c in cols[1:]:
+                    null_guard = null_guard | c.isNull()
+                err = lit(
+                    f"Python UDF transpiler: cannot call str.{method}() with a NULL "
+                    "operand; Python would raise here. Add an `is not None` guard "
+                    "or filter NULLs upstream."
+                )
+                self._null_guard_emitted = True
+                return when(null_guard, raise_error(err)).otherwise(func(*cols))
             case _:
                 raise UnsupportedOperationException(
                     f"AST node {type(body).__name__} is not supported by the "
@@ -938,7 +1089,20 @@ class CatalystTranspiler(AbstractTranspiler):
         # Category inference depends on the per-variant assumptions above. Cache
         # each AST node only for this lowering so recursive conversion stays linear.
         self._category_cache = {}
+        # Reset per-transpilation null-narrowing state.
+        self._nonnull_params = frozenset()
+        self._null_guard_emitted = False
         function_body = function_ast.body
+        # Normalize `if <test>: return y\nreturn body` (2-stmt early-return)
+        # into a single if/else so null narrowing can apply to the main body.
+        match function_body:
+            case [
+                ast.If(test=test, body=[ast.Return() as early_ret], orelse=[]) as if_node,
+                ast.Return() as main_ret,
+            ]:
+                synthesized = ast.If(test=test, body=[early_ret], orelse=[main_ret])
+                ast.fix_missing_locations(ast.copy_location(synthesized, if_node))
+                function_body = [synthesized]
         if len(function_body) != 1:
             raise UnsupportedOperationException(
                 "functions with more than one top-level statement are not "
@@ -991,6 +1155,15 @@ class CatalystTranspiler(AbstractTranspiler):
                     "interpreted Python"
                 )
         converted = self._convert_chunk(params, function_body[0])
+        if self._null_guard_emitted:
+            warnings.warn(
+                "Python UDF transpiler: the transpiled UDF includes a NULL guard "
+                "that raises at runtime when a NULL input is encountered. Add an "
+                "`if x is not None` guard around comparisons, or filter NULLs "
+                "upstream, to avoid this.",
+                UserWarning,
+                stacklevel=2,
+            )
         # Cast to the declared return type so the rewritten plan reports a
         # known data type to the optimizer's plan validator (otherwise it
         # sees an UnresolvedFunction tree and reports VOID, which fails
@@ -1007,6 +1180,13 @@ def _get_transpilers(session: "SparkSession") -> List[AbstractTranspiler]:
     if not configured_transpilers:
         return []
     transpiler_names = configured_transpilers.split(",")
+    unknown_names = [name for name in transpiler_names if name not in AbstractTranspiler.varieties]
+    if unknown_names:
+        warnings.warn(
+            f"Ignoring unknown transpilers {unknown_names} in "
+            "spark.sql.experimental.optimizer.pyTranspilers; registered transpilers are "
+            f"{sorted(AbstractTranspiler.varieties)}"
+        )
     return [
         AbstractTranspiler.varieties[name]()
         for name in transpiler_names
