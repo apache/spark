@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, RuntimeReplaceable, UnaryExpression, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringType, StructType, VarcharType}
 
@@ -58,6 +58,28 @@ private[sql] object CharVarcharReadMode {
       None
     }
   }
+}
+
+/**
+ * The read-side CHAR/VARCHAR check of `rawType` on `child`, a column that a view WITH SCHEMA TYPE
+ * EVOLUTION returns as it is. The type of the column is only known once it is resolved, so the
+ * check applies only if it is the view's type `stringType`, the STRING that records `rawType`;
+ * any other type is returned as it is, for the schema sync of the view to see.
+ */
+private[sql] case class ViewColumnCharVarcharCheck(
+    child: Expression,
+    rawType: DataType,
+    stringType: DataType) extends UnaryExpression with RuntimeReplaceable {
+
+  override lazy val replacement: Expression = if (child.dataType == stringType) {
+    CharVarcharUtils.addPaddingForScan(
+      child, rawType, CharVarcharReadMode.Check, firstClassTypes = false)
+  } else {
+    child
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): ViewColumnCharVarcharCheck =
+    copy(child = newChild)
 }
 
 /**

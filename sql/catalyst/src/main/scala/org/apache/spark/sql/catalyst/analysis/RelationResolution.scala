@@ -350,6 +350,13 @@ class RelationResolution(
         //
         // The cache key includes the options, so a hit means the options already match and each
         // reference's own bag is honored without re-applying it here.
+        //
+        // TODO: a later reference to a non-session v2 view reuses the relation the first
+        // reference built, so it keeps that reference's CHAR/VARCHAR typing even when it
+        // resolves under other first-class CHAR/VARCHAR settings or another value of
+        // `spark.sql.legacy.keepCharVarcharTypesInV2Views`. Re-type such a reuse with the typing
+        // rules of the View case in `createRelation`, including evolution views, which are typed
+        // under their captured configs.
         val cached = if (writePrivileges == null) relationCache.get(key) else None
         cached
           .map(adaptCachedRelation(_, planId))
@@ -509,7 +516,9 @@ class RelationResolution(
       options: CaseInsensitiveStringMap,
       isStreaming: Boolean,
       timeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    def createDataSourceV1Scan(v1Table: CatalogTable): LogicalPlan = {
+    def createDataSourceV1Scan(
+        v1Table: CatalogTable,
+        applyCharVarcharLength: Boolean = false): LogicalPlan = {
       if (isStreaming) {
         if (v1Table.isViewLike) {
           throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
@@ -521,7 +530,7 @@ class RelationResolution(
           UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
         )
       } else {
-        v1SessionCatalog.getRelation(v1Table, options)
+        v1SessionCatalog.getRelation(v1Table, options, applyCharVarcharLength)
       }
     }
 
@@ -529,33 +538,41 @@ class RelationResolution(
       // A view is interpreted via v1: project it to a `CatalogTable` and run the v1 scan path,
       // which expands the view text.
       case v: View =>
-        // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo` or
-        // `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not support
-        // them, so expose such view columns as "annotated" strings, as
-        // `SessionCatalog.getTableMetadata` does for a v1 view.
         val viewTable = V1Table.toCatalogTable(catalog, ident, v)
-        // `viewSchemaMode` throws for the UNSUPPORTED mode that some v2 views store, such as
-        // metric views, so check the stored mode directly.
-        val evolves = conf.viewSchemaBindingEnabled &&
-          viewTable.properties.get(CatalogTable.VIEW_SCHEMA_MODE).exists { mode =>
-            mode == SchemaEvolution.toString || mode == SchemaTypeEvolution.toString
-          }
-        // An evolution view returns the columns of its body, and the schema sync compares its
-        // schema with the body's output, so type it under the configs the body resolves under.
-        val typingConf = if (evolves) {
-          LogicalView.effectiveSQLConf(
-            viewTable.viewSQLConfigs, isTempView = false, viewTable.createVersion)
+        if (!CharVarcharUtils.hasCharVarchar(viewTable.schema)) {
+          createDataSourceV1Scan(viewTable)
         } else {
-          conf
-        }
-        val schema = if (typingConf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
-          viewTable.schema
-        } else {
-          SQLConf.withExistingConf(typingConf) {
-            CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
+          // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo`
+          // or `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not
+          // support them, so expose such view columns as "annotated" strings, as
+          // `SessionCatalog.getTableMetadata` does for a v1 view.
+          // `viewSchemaMode` throws for the UNSUPPORTED mode that some v2 views store, such as
+          // metric views, so check the stored mode directly.
+          val evolves = conf.viewSchemaBindingEnabled &&
+            viewTable.properties.get(CatalogTable.VIEW_SCHEMA_MODE).exists { mode =>
+              mode == SchemaEvolution.toString || mode == SchemaTypeEvolution.toString
+            }
+          // An evolution view returns the columns of its body, and the schema sync compares its
+          // schema with the body's output, so type it under the configs the body resolves under.
+          val typingConf = if (evolves) {
+            LogicalView.effectiveSQLConf(
+              viewTable.viewSQLConfigs, isTempView = false, viewTable.createVersion)
+          } else {
+            conf
           }
+          val schema =
+            if (typingConf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
+              viewTable.schema
+            } else {
+              SQLConf.withExistingConf(typingConf) {
+                CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
+              }
+            }
+          // Comparisons against an annotated string assume the length it records, which the
+          // values of the view's body need not have.
+          createDataSourceV1Scan(viewTable.copy(schema = schema),
+            applyCharVarcharLength = CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf))
         }
-        createDataSourceV1Scan(viewTable.copy(schema = schema))
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,
       // either it must be session catalog, or tracksPartitionsInCatalog

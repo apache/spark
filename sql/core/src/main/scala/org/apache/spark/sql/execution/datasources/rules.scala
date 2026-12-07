@@ -27,11 +27,11 @@ import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog._
-import org.apache.spark.sql.catalyst.expressions.{Expression, InputFileBlockLength, InputFileBlockStart, InputFileName}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, InputFileBlockLength, InputFileBlockStart, InputFileName, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.FileTypeColumnUsage
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage, ViewColumnCharVarcharCheck}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.InsertableRelation
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, StructField, StructType}
 import org.apache.spark.sql.util.PartitioningUtils.normalizePartitionSpec
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -629,10 +629,24 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         val redoSignature =
           viewSchemaMode == SchemaEvolution && viewFields.length != viewQueryFields.length
         val fieldNames = viewQuery.schema.fieldNames
+        // The projection of a TYPE EVOLUTION view gives each column the stored metadata, so the
+        // body's own metadata is that of the projected column.
+        val bodyMetadata: Int => Metadata = viewQuery match {
+          case Project(projectList, _)
+              if viewSchemaMode == SchemaTypeEvolution &&
+                projectList.length == viewQueryFields.length =>
+            index => projectList(index) match {
+              case Alias(ViewColumnCharVarcharCheck(child: NamedExpression, _, _), _) =>
+                child.metadata
+              case Alias(child: NamedExpression, _) => child.metadata
+              case other => other.metadata
+            }
+          case _ => index => viewQueryFields(index).metadata
+        }
 
         val redo = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
           val planField = viewQueryFields(index)
-          (field.dataType != planField.dataType ||
+          (!sameType(field, planField.dataType, bodyMetadata(index)) ||
             field.nullable != planField.nullable ||
             (viewSchemaMode == SchemaEvolution && (
               field.getComment() != planField.getComment() ||
@@ -683,5 +697,28 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         }
       case _ => // OK
     }
+  }
+
+  // The type that a field declares: its own type if that has a CHAR/VARCHAR type, else the
+  // CHAR/VARCHAR type that its metadata records for a STRING, else its own type.
+  private def declaredType(dataType: DataType, metadata: Metadata): String = {
+    if (CharVarcharUtils.hasCharVarchar(dataType)) {
+      dataType.catalogString
+    } else {
+      CharVarcharUtils.getRawTypeString(metadata).getOrElse(dataType.catalogString)
+    }
+  }
+
+  // A CHAR/VARCHAR type and a STRING that records it are the same type here: which of the two a
+  // relation has depends on the configs it was typed under, which the per-query relation cache
+  // does not tell apart, so a view's body can get either.
+  private def sameType(
+      stored: StructField,
+      bodyType: DataType,
+      bodyMetadata: Metadata): Boolean = {
+    stored.dataType == bodyType || (
+      CharVarcharUtils.replaceCharVarcharWithStringAlways(stored.dataType) ==
+        CharVarcharUtils.replaceCharVarcharWithStringAlways(bodyType) &&
+      declaredType(stored.dataType, stored.metadata) == declaredType(bodyType, bodyMetadata))
   }
 }
