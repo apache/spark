@@ -35,18 +35,6 @@ object ParameterExpectation extends Enumeration {
 }
 
 /**
- * The result of a parameter substitution.
- *
- * @param sqlText The SQL text with the values of the parameter markers.
- * @param consumedPositionalParams The number of positional values that were substituted.
- * @param positionMapper Maps the positions in `sqlText` back to the original SQL text.
- */
-case class ParameterSubstitution(
-    sqlText: String,
-    consumedPositionalParams: Int,
-    positionMapper: PositionMapper)
-
-/**
  * A parameter substitution parser that replaces parameter markers in SQL text with their values.
  * This parser finds parameter markers and substitutes them with provided values to produce
  * a modified SQL string ready for execution.
@@ -60,8 +48,8 @@ class SubstituteParamsParser extends Logging {
    * @param sqlText          The original SQL text containing parameter markers
    * @param namedParams      Map of named parameter values (paramName -> value)
    * @param positionalParams List of positional parameter values in order
-   * @return The SQL text with the parameters substituted, the number of consumed positional
-   *   parameters, and the position mapper, see [[ParameterSubstitution]]
+   * @return A tuple of (modified SQL string with parameters substituted,
+   *                   number of consumed positional parameters)
    */
   def substitute(
       sqlText: String,
@@ -70,16 +58,16 @@ class SubstituteParamsParser extends Logging {
       expectationType: ParameterExpectation.Value = ParameterExpectation.Unknown,
       allParametersAreNamed: Boolean = true,
       originalArgs: Seq[Any] = Seq.empty,
-      originalParamNames: Seq[String] = Seq.empty): ParameterSubstitution = {
+      originalParamNames: Seq[String] = Seq.empty): (String, Int, PositionMapper) = {
 
     // Quick pre-check: if there are no parameter markers in the text, skip parsing entirely
     if (!sqlText.contains("?") && !sqlText.contains(":")) {
-      return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
+      return (sqlText, 0, PositionMapper.identity(sqlText))
     }
     // The characters can also be in literals, comments, quoted identifiers, `::` casts and URIs,
     // so check the tokens before the more costly parse.
     if (!SubstituteParamsParser.hasParameterMarkerTokens(sqlText)) {
-      return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
+      return (sqlText, 0, PositionMapper.identity(sqlText))
     }
 
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
@@ -131,7 +119,7 @@ class SubstituteParamsParser extends Logging {
     // Create position mapper for error context translation.
     val positionMapper = PositionMapper(sqlText, substitutedSql, appliedSubstitutions)
 
-    ParameterSubstitution(substitutedSql, consumedPositionalParams, positionMapper)
+    (substitutedSql, consumedPositionalParams, positionMapper)
   }
 
   private def resolveConditionalNamedParameters(
@@ -320,6 +308,6 @@ object SubstituteParamsParser {
   def substitute(
       sqlText: String,
       namedParams: Map[String, String] = Map.empty,
-      positionalParams: List[String] = List.empty): ParameterSubstitution =
+      positionalParams: List[String] = List.empty): (String, Int, PositionMapper) =
     instance.substitute(sqlText, namedParams, positionalParams)
 }

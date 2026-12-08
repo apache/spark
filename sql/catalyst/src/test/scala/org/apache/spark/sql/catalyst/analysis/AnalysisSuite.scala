@@ -2320,9 +2320,10 @@ case class PreprocessedNamedQuery(sql: String, args: Map[String, Literal]) {
       name -> literal.sql
     }
 
-    paramSubstitutor.substitute(
+    val (substituted, _, _) = paramSubstitutor.substitute(
       sql,
-      namedParams = namedParams).sqlText
+      namedParams = namedParams)
+    substituted
   }
 }
 
@@ -2344,8 +2345,9 @@ case class PreprocessedPositionalQuery(sql: String, args: Seq[Literal]) {
     // Convert Literal args to String values for substitution
     val positionalParams = args.map(_.sql).toList
 
-    paramSubstitutor.substitute(
+    val (substituted, _, _) = paramSubstitutor.substitute(
       sql,
-      positionalParams = positionalParams).sqlText
+      positionalParams = positionalParams)
+    substituted
   }
 }

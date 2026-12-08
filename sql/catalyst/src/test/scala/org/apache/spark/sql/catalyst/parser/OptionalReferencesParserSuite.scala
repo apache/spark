@@ -431,7 +431,7 @@ class OptionalReferencesParserSuite extends PlanTest {
           withOptionalReferences(enabled) {
             substituted = new SubstituteParamsParser()
               .substitute(sqlText, positionalParams = parameters)
-              .sqlText
+              ._1
           }
           substituted
         }
@@ -491,11 +491,11 @@ class OptionalReferencesParserSuite extends PlanTest {
       val substitutor = new SubstituteParamsParser()
       assert(
         substitutor.substitute("SET VAR v = coalesce(a?, ?)", positionalParams = List("1"))
-          .sqlText == "SET VAR v = coalesce(a?, 1)"
+          ._1 == "SET VAR v = coalesce(a?, 1)"
       )
       // As before, a `?` in free text is not a parameter marker.
       assert(
-        substitutor.substitute("SET spark.a.b=c?d", positionalParams = List("1")).sqlText ==
+        substitutor.substitute("SET spark.a.b=c?d", positionalParams = List("1"))._1 ==
         "SET spark.a.b=c?d"
       )
     }
@@ -639,7 +639,7 @@ class OptionalReferencesParserSuite extends PlanTest {
       // The marker of the cursor query is bound when the cursor is opened.
       val script = "BEGIN DECLARE c CURSOR FOR SELECT first(DISTINCT ?) FROM t; SELECT :x; END"
       val substitution = new SubstituteParamsParser().substitute(script, Map("x" -> "3"))
-      assert(substitution.sqlText == script.replace(":x", "3"))
+      assert(substitution._1 == script.replace(":x", "3"))
     }
   }
 

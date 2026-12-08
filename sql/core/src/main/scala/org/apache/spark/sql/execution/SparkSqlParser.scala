@@ -161,10 +161,10 @@ class SparkSqlParser extends AbstractSqlParser {
           (variableSubstituted, PositionMapper.identity(variableSubstituted), contextHasParams)
         } else {
           // Modern mode: Perform parameter substitution during parsing.
-          val substitution =
+          val (substituted, mapper) =
             ParameterHandler.substituteParameters(variableSubstituted, context)
           // Only set hasParameters if the context actually contains parameters.
-          (substitution.sqlText, substitution.positionMapper, contextHasParams)
+          (substituted, mapper, contextHasParams)
         }
       case None =>
         // No parameter context provided; skip parameter substitution.

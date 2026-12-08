@@ -41,7 +41,7 @@ import org.apache.spark.sql.util.SchemaUtils
  * {{{
  * val context = NamedParameterContext(Map("param1" -> Literal(42)))
  * val result = ParameterHandler.substituteParameters("SELECT :param1", context)
- * // result.sqlText: "SELECT 42"
+ * // result: "SELECT 42"
  * }}}
  *
  * @see [[SubstituteParamsParser]] for the underlying parameter substitution logic
@@ -64,20 +64,19 @@ object ParameterHandler {
   private def performSubstitution(
       sqlText: String,
       namedParams: Map[String, String] = Map.empty,
-      positionalParams: List[String] = List.empty): ParameterSubstitution = {
+      positionalParams: List[String] = List.empty): (String, PositionMapper) = {
 
     // Optimize: Skip parsing if no parameter markers are present in the SQL text.
     if (!parameterMarkerPattern.matcher(sqlText).find()) {
-      return noSubstitution(sqlText)
+      return (sqlText, PositionMapper.identity(sqlText))
     }
 
     val substitutor = new SubstituteParamsParser()
-    substitutor.substitute(sqlText,
+    val (substituted, _, positionMapper) = substitutor.substitute(sqlText,
       namedParams = namedParams, positionalParams = positionalParams)
-  }
 
-  private def noSubstitution(sqlText: String): ParameterSubstitution =
-    ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
+    (substituted, positionMapper)
+  }
 
   /**
    * Converts a value to an Expression, handling different input types safely.
@@ -147,16 +146,16 @@ object ParameterHandler {
 
   /**
    * Substitutes parameters in SQL text based on the parameter context.
+   * Returns both the substituted SQL and the position mapper for error reporting.
    *
    * @param sqlText The SQL text containing parameter markers
    * @param context The parameter context (named or positional)
-   * @return The substituted SQL, with the position mapper for error reporting, see
-   *   [[ParameterSubstitution]]
+   * @return A tuple of (substituted SQL, position mapper)
    * @throws IllegalArgumentException if context is null
    */
   def substituteParameters(
       sqlText: String,
-      context: ParameterContext): ParameterSubstitution = {
+      context: ParameterContext): (String, PositionMapper) = {
     require(context != null, "Parameter context cannot be null")
 
     context match {
@@ -187,11 +186,11 @@ object ParameterHandler {
   private def handleHybridParameters(
       sqlText: String,
       args: Seq[Any],
-      paramNames: Seq[String]): ParameterSubstitution = {
+      paramNames: Seq[String]): (String, PositionMapper) = {
 
     // Optimize: Skip parsing if no parameter markers are present in the SQL text.
     if (!parameterMarkerPattern.matcher(sqlText).find()) {
-      return noSubstitution(sqlText)
+      return (sqlText, PositionMapper.identity(sqlText))
     }
 
     // Prepare parameters for both types.
@@ -206,9 +205,11 @@ object ParameterHandler {
 
     // Perform substitution; the substitutor validates parameter consistency internally.
     val substitutor = new SubstituteParamsParser()
-    substitutor.substitute(
+    val (substitutedSql, _, positionMapper) = substitutor.substitute(
       sqlText, namedParams, positionalParams, ParameterExpectation.Unknown,
       hasOnlyNamedParams, args, paramNames)
+
+    (substitutedSql, positionMapper)
   }
 
   /**
@@ -217,16 +218,19 @@ object ParameterHandler {
    *
    * @param sqlText The SQL text containing parameter markers
    * @param paramMap Map of parameter names to expressions
-   * @return See [[substituteParameters]]
+   * @return A tuple of (substituted SQL, position mapper)
    */
   def substituteNamedParameters(
       sqlText: String,
-      paramMap: Map[String, Expression]): ParameterSubstitution = {
-    if (paramMap.isEmpty) return noSubstitution(sqlText)
+      paramMap: Map[String, Expression]): (String, PositionMapper) = {
+    if (paramMap.isEmpty) return (sqlText, PositionMapper.identity(sqlText))
 
     val namedParams = paramMap.map { case (name, expr) => (name, convertToSql(expr)) }
     val substitutor = new SubstituteParamsParser()
-    substitutor.substitute(sqlText, namedParams, List.empty, ParameterExpectation.Named)
+    val (substitutedSql, _, positionMapper) = substitutor.substitute(
+      sqlText, namedParams, List.empty, ParameterExpectation.Named)
+
+    (substitutedSql, positionMapper)
   }
 
   /**
@@ -235,15 +239,18 @@ object ParameterHandler {
    *
    * @param sqlText The SQL text containing parameter markers
    * @param paramList Sequence of parameter expressions
-   * @return See [[substituteParameters]]
+   * @return A tuple of (substituted SQL, position mapper)
    */
   def substitutePositionalParameters(
       sqlText: String,
-      paramList: Seq[Expression]): ParameterSubstitution = {
-    if (paramList.isEmpty) return noSubstitution(sqlText)
+      paramList: Seq[Expression]): (String, PositionMapper) = {
+    if (paramList.isEmpty) return (sqlText, PositionMapper.identity(sqlText))
 
     val positionalParams = paramList.map(convertToSql).toList
     val substitutor = new SubstituteParamsParser()
-    substitutor.substitute(sqlText, Map.empty, positionalParams, ParameterExpectation.Positional)
+    val (substitutedSql, _, positionMapper) = substitutor.substitute(
+      sqlText, Map.empty, positionalParams, ParameterExpectation.Positional)
+
+    (substitutedSql, positionMapper)
   }
 }
