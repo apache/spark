@@ -44,8 +44,8 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Relations from the active transaction's catalog are left unchanged: analysis has already
-   * rebound them through that catalog to pin their state. Tables with time travel specifications
+   * Relations from the active transaction's catalog are left unchanged because their tables are
+   * pinned and tracked by the transaction. Tables with time travel specifications
    * and changelogs with an explicit ending bound are also skipped. For other catalogs,
    * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *
@@ -76,8 +76,8 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Relations from the active transaction's catalog are left unchanged: analysis has already
-   * rebound them through that catalog to pin their state. Tables with time travel specifications
+   * Relations from the active transaction's catalog are left unchanged because their tables are
+   * pinned and tracked by the transaction. Tables with time travel specifications
    * and changelogs with an explicit ending bound are also skipped. For other catalogs,
    * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *

@@ -487,12 +487,8 @@ class RelationResolution(
       ident: Identifier,
       table: Table,
       stateOptions: CaseInsensitiveStringMap): Option[DataSourceV2Relation] = {
-    // A shared cache match only proves that the catalog, identifier, table ID and state options
-    // are equal. It does not prove that the cached table is the snapshot the transaction pinned,
-    // or that it carries the transaction's state. Keep the table loaded through the transaction
-    // catalog instead. Cached data can still be reused during subsequent logical cache
-    // substitution, before optimization and physical planning, when the connector accepts
-    // the cached scans through `Transaction.registerScans`.
+    // Tables managed by the active transaction's catalog must bypass the shared relation cache
+    // because reusing a cached relation would circumvent the transactional catalog.
     if (catalogManager.transaction.exists(_.catalog.name == catalog.name)) {
       None
     } else {
