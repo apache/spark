@@ -339,6 +339,13 @@ case class StructsToJsonEvaluator(
  * name then the value -- a raw (`FORMAT JSON`) value spliced verbatim (validated first when it is
  * arbitrary user text), a null written as JSON `null` or dropped under ABSENT ON NULL, any other
  * value rendered through the shared generator's type writer.
+ *
+ * With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in a member's value
+ * type, it keeps no buffer as large as the largest value, as `StructsToJsonEvaluator` does: it
+ * writes into a `BoundedCharArrayWriter`, and a row after one that failed part-way starts on a new
+ * generator. Text of more than 4096 chars that lies mostly outside variants takes somewhat longer
+ * than with a buffer kept at the largest value's size. Otherwise it writes into a
+ * `CharArrayWriter` it keeps, through one generator, as before.
  */
 case class JsonObjectEvaluator(
     valueTypes: Seq[DataType],
@@ -349,7 +356,12 @@ case class JsonObjectEvaluator(
     timeZoneId: String,
     funcName: String) {
 
-  @transient private lazy val writer = new CharArrayWriter()
+  @transient private lazy val incremental: Boolean =
+    valueTypes.exists(_.existsRecursively(_.isInstanceOf[VariantType])) &&
+      SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+
+  @transient private lazy val writer: CharArrayWriter =
+    if (incremental) new BoundedCharArrayWriter() else new CharArrayWriter()
 
   // Schema the generator is initialized with: alternating non-null string keys and the members'
   // value types. Only the per-type value writers and the member-write primitives are used; the
@@ -365,11 +377,36 @@ case class JsonObjectEvaluator(
     StructType(fields.result())
   }
 
-  @transient private lazy val gen =
-    new JacksonGenerator(carrierSchema, writer, new JSONOptions(Map.empty, timeZoneId))
+  @transient private var generator: JacksonGenerator = _
 
-  @transient private lazy val valueWriters: Array[(SpecializedGetters, Int) => Unit] =
-    valueTypes.map(gen.makeValueWriter).toArray
+  // Built from `generator`, whose output each of them writes to, so rebuilt with it.
+  @transient private var valueWriters: Array[(SpecializedGetters, Int) => Unit] = _
+
+  // Whether a row is being written. It is still set when the next row starts if writing the
+  // previous one failed.
+  @transient private var writing = false
+
+  private def gen: JacksonGenerator = {
+    if (generator == null) {
+      generator =
+        new JacksonGenerator(carrierSchema, writer, new JSONOptions(Map.empty, timeZoneId))
+      valueWriters = valueTypes.map(generator.makeValueWriter).toArray
+    }
+    generator
+  }
+
+  // A row that failed part-way, such as on a malformed variant or one past the size limit, leaves
+  // part of its text in the generator and the writer, and the generator inside the object it was
+  // writing. With `incremental`, the next row starts on a new generator: dropping the old one
+  // without closing it, which would write the closing brackets of its open object, discards both.
+  // Otherwise the writer and generator are kept as before.
+  private def startRow(): Unit = {
+    if (writing && incremental) {
+      generator = null
+      writer.reset()
+    }
+    writing = true
+  }
 
   @transient private lazy val numMembers: Int = valueTypes.length
 
@@ -444,27 +481,30 @@ case class JsonObjectEvaluator(
       }
       i += 1
     }
-    gen.writeStartObject()
+    startRow()
+    val g = gen
+    g.writeStartObject()
     i = 0
     while (i < numMembers) {
       val valOrd = i * 2 + 1
       val isNull = row.isNullAt(valOrd)
       if (!isNull || keepNullMembers) {
-        gen.writeFieldName(row.getUTF8String(i * 2).toString)
+        g.writeFieldName(row.getUTF8String(i * 2).toString)
         if (isNull) {
-          gen.writeNull()
+          g.writeNull()
         } else if (rawJsonArr(i)) {
-          gen.writeRawValue(rawTexts(i))
+          g.writeRawValue(rawTexts(i))
         } else {
           valueWriters(i).apply(row, valOrd)
         }
       }
       i += 1
     }
-    gen.writeEndObject()
-    gen.flush()
+    g.writeEndObject()
+    g.flush()
     val json = writer.toString
     writer.reset()
+    writing = false
     UTF8String.fromString(json)
   }
 }

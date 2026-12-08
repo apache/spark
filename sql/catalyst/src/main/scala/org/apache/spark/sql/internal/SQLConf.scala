@@ -8194,15 +8194,19 @@ object SQLConf {
     buildConf("spark.sql.variant.incrementalJsonWriter.enabled")
       .internal()
       .doc("When true, Spark writes VARIANT values as JSON text without first building each " +
-        "value's whole text as a String. JSON generators (to_json, JSON_ARRAY, JSON file " +
-        "writes, Dataset.toJSON) write variants directly into their output, and to_json and " +
-        "JSON_ARRAY of a value that contains a variant keep no buffer as large as the largest " +
-        "value. Casts of variants to strings (including variant_get, reads of shredded Parquet " +
-        "variants, casts of arrays, structs and maps that hold variants, Dataset.show and the " +
-        "spark-sql CLI output) write variant objects, arrays, strings and binary with a writer " +
-        "that each thread reuses. The JSON text is the same either way, but text past the JVM's " +
-        "array size limit fails with JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an " +
-        "OutOfMemoryError. to_json and JSON_ARRAY values of more than 4096 chars whose text " +
+        "value's whole text as a String. JSON generators (to_json, JSON_ARRAY, JSON_OBJECT, " +
+        "JSON file writes, Dataset.toJSON) write variants directly into their output, and " +
+        "to_json, JSON_ARRAY and JSON_OBJECT of a value that contains a variant keep no buffer " +
+        "as large as the largest value. Casts of variants to strings (including variant_get, " +
+        "reads of shredded Parquet variants, casts of arrays, structs and maps that hold " +
+        "variants, Dataset.show and the spark-sql CLI output) write non-empty variant objects " +
+        "and arrays, strings and binary with a writer that each thread reuses. The JSON text is " +
+        "the same either way. With this on, to_json, JSON_ARRAY, JSON_OBJECT and casts of " +
+        "variants to strings fail with JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an " +
+        "OutOfMemoryError when their text would pass the JVM's array size limit, and JSON " +
+        "generators fail with it when one variant's text would pass Int.MaxValue chars; " +
+        "Dataset.toJSON and the spark-sql CLI output still fail with an OutOfMemoryError as " +
+        "before. to_json, JSON_ARRAY and JSON_OBJECT values of more than 4096 chars whose text " +
         "lies mostly outside variants can take somewhat longer, because their buffer does not " +
         "stay as large as the largest value.")
       .version("4.5.0")

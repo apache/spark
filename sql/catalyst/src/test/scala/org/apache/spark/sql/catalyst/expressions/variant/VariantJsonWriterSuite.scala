@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{ZoneId, ZoneOffset}
 import java.util.{ArrayList, Arrays, UUID}
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters._
 import scala.util.{Random, Try}
@@ -33,6 +34,7 @@ import com.sun.management.ThreadMXBean
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.expressions.json.{BoundedCharArrayWriter, StructsToJsonEvaluator}
 import org.apache.spark.sql.catalyst.json.{JacksonGenerator, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
@@ -109,6 +111,10 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   private def jsonArray(e: Expression): Expression =
     JsonArray(Seq(e), Seq(false), Seq(false), JsonConstructorNullBehavior.Null, StringType)
+
+  private def jsonObject(members: (String, Expression)*): Expression = JsonObjectExpr(
+    members.map { case (k, v) => (Literal(k): Expression, v) }, members.map(_ => false),
+    members.map(_ => false))
 
   // {"a": <100000 chars>, "b": 1} whose second key id is out of the dictionary: writing it fails
   // after the first field, which is far longer than the generators' buffers, so part of it has
@@ -245,8 +251,11 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
     val random = new Random(7)
     var failures = 0
+    // The last document's empty objects and arrays, once mutated, reach the casts' check for an
+    // empty container with malformed headers and counts.
     Seq(document(5, nonLatin1 = true), document(5, nonLatin1 = false),
-      """{"a":{"b":[1,2,{"c":null}]},"d":"x"}""").foreach { json =>
+      """{"a":{"b":[1,2,{"c":null}]},"d":"x"}""", """{"e":{},"f":[],"g":[{},[[]]]}""")
+      .foreach { json =>
       val base = parse(json)
       (0 until 20000).foreach { _ =>
         val value = base.getValue.clone()
@@ -269,6 +278,13 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
             reusedWriter.write(v, ZoneOffset.UTC, out)
             out.toString
           } == expected)
+          // So do the casts' helpers, which choose between toJson and the thread's writer.
+          Seq(true, false).foreach { enabled =>
+            assert(outcome(
+              VariantGet.toJsonUTF8String(v, ZoneOffset.UTC, enabled).toString) == expected)
+            assert(outcome(VariantGet.toJsonString(
+              new VariantVal(value, metadata), ZoneOffset.UTC, enabled)) == expected)
+          }
         }
       }
     }
@@ -505,6 +521,59 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("casts of empty variant objects and arrays are written by toJson, not the thread's writer") {
+    val metadata = parse("{}").getMetadata
+    // An empty object and an empty array whose element count takes 4 bytes (the large-size bit).
+    val largeObject = new Variant(
+      Array[Byte](((0x10 << 2) | VariantUtil.OBJECT).toByte, 0, 0, 0, 0, 0), metadata)
+    val largeArray = new Variant(
+      Array[Byte](((0x4 << 2) | VariantUtil.ARRAY).toByte, 0, 0, 0, 0, 0), metadata)
+    val nested = parse("""{"a":{},"b":[],"c":[{}]}""")
+    val empties = Seq(parse("{}"), parse("[]"), largeObject, largeArray,
+      nested.getFieldByKey("a"), nested.getFieldByKey("b"),
+      nested.getFieldByKey("c").getElementAtIndex(0))
+    empties.zipWithIndex.foreach { case (v, i) =>
+      assert(VariantJsonWriter.isEmptyContainer(v), s"empty container $i")
+    }
+    // A header whose element count lies past the end of the value is not empty, without an error.
+    val truncated = new Variant(Array(parse("{}").getValue.head), metadata)
+    val truncatedLarge = new Variant(largeArray.getValue.take(3), metadata)
+    val others = Seq(parse("[1]"), parse("""{"a":1}"""), parse("""{"a":{}}"""), parse("[[]]"),
+      scalar(_.appendLong(0)), scalar(_.appendString("")), truncated, truncatedLarge)
+    others.zipWithIndex.foreach { case (v, i) =>
+      assert(!VariantJsonWriter.isEmptyContainer(v), s"other value $i")
+    }
+    for (v <- empties; enabled <- Seq(true, false); zone <- zones) {
+      val expected = v.toJson(zone)
+      assert(VariantGet.toJsonUTF8String(v, zone, enabled) == UTF8String.fromString(expected))
+      assert(VariantGet.toJsonString(new VariantVal(v.getValue, v.getMetadata), zone, enabled) ==
+        expected)
+    }
+    // The thread's writer creates its generator and UTF-8 writer on its first value, so on a new
+    // thread they stay unset while it casts only empty containers, and are set once it casts
+    // [1]. Its private fields are read by reflection, because the writer exposes neither.
+    def writerState(): Seq[AnyRef] = Seq("gen", "utf8").map { name =>
+      val field = classOf[VariantJsonWriter].getDeclaredField(name)
+      field.setAccessible(true)
+      field.get(VariantJsonWriter.forCurrentThread())
+    }
+    val states = new AtomicReference[Try[(Seq[AnyRef], Seq[AnyRef])]]()
+    val thread = new Thread(() => states.set(Try {
+      empties.foreach { v =>
+        VariantGet.toJsonUTF8String(v, ZoneOffset.UTC, true)
+        VariantGet.toJsonString(new VariantVal(v.getValue, v.getMetadata), ZoneOffset.UTC, true)
+      }
+      val afterEmpties = writerState()
+      VariantGet.toJsonUTF8String(parse("[1]"), ZoneOffset.UTC, true)
+      (afterEmpties, writerState())
+    }))
+    thread.start()
+    thread.join()
+    val (afterEmpties, afterArray) = states.get.get
+    assert(afterEmpties.forall(_ == null), "empty containers went through the thread's writer")
+    assert(afterArray.forall(_ != null), "[1] did not go through the thread's writer")
+  }
+
   private def variants: Seq[VariantVal] = {
     val fromJson = Seq(
       "{\"a\":1,\"b\":\"x\u00e9\\\"\\n\",\"c\":[1,2,{\"d\":null}],\"e\":1.5e10," +
@@ -547,7 +616,10 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
       ToPrettyString(CreateArray(Seq(lit))),
       // JSON_ARRAY of the variant, and of a struct whose text past 4096 chars lies outside it.
       jsonArray(lit),
-      jsonArray(CreateNamedStruct(Seq(Literal("s"), Literal(longText), Literal("v"), lit))))
+      jsonArray(CreateNamedStruct(Seq(Literal("s"), Literal(longText), Literal("v"), lit))),
+      // JSON_OBJECT of the variant, and with text past 4096 chars outside it.
+      jsonObject("k" -> lit),
+      jsonObject("s" -> Literal(longText), "v" -> lit, "a" -> CreateArray(Seq(lit))))
   }
 
   private val longText = "x\u00e9\u20ac" * 2000 + new String(Character.toChars(0x1F600))
@@ -634,18 +706,19 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("to_json and JSON_ARRAY start a new generator after a variant fails in a container") {
-    // A variant that fails part-way inside an array, struct or map leaves the generator inside
-    // that container. The next row must not start there: without a new generator, an array's
-    // next row would start with a comma, and a struct's or map's would fail. With the flag off the
-    // generator is kept as before.
+  test("to_json, JSON_ARRAY and JSON_OBJECT start a new generator after a variant fails") {
+    // A variant that fails part-way inside an array, struct, map or JSON_OBJECT leaves the
+    // generator inside that container. The next row must not start there: without a new
+    // generator, an array's next row would start with a comma, and an object's would fail. With
+    // the flag off the generator is kept as before.
     val next = parse("""{"c":2}""")
     val ref = BoundReference(0, VariantType, nullable = true)
     val cases = Seq(
       StructsToJson(Map.empty, CreateArray(Seq(ref))) -> """[{"c":2}]""",
       StructsToJson(Map.empty, CreateNamedStruct(Seq(Literal("v"), ref))) -> """{"v":{"c":2}}""",
       StructsToJson(Map.empty, CreateMap(Seq(Literal("k"), ref))) -> """{"k":{"c":2}}""",
-      jsonArray(ref) -> """[{"c":2}]""")
+      jsonArray(ref) -> """[{"c":2}]""",
+      jsonObject("k" -> ref) -> """{"k":{"c":2}}""")
     withSQLConf(flag -> "true") {
       cases.foreach { case (e, expected) =>
         val expr = prepareEvaluation(e)
@@ -697,17 +770,26 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     val lit = Literal(new VariantVal(v.getValue, v.getMetadata), VariantType)
     val jsonBytes = v.toJson(ZoneOffset.UTC).getBytes(UTF_8).length
     val exprs = Seq(StructsToJson(Map.empty, lit), StructsToJson(Map.empty, CreateArray(Seq(lit))),
-      Cast(lit, StringType), VariantGet(lit, Literal("$"), StringType, failOnError = true))
-    exprs.foreach { e =>
+      Cast(lit, StringType), VariantGet(lit, Literal("$"), StringType, failOnError = true),
+      // ToStringBase's variant case: a cast of an array that holds a variant, and Dataset.show.
+      Cast(CreateArray(Seq(lit)), StringType), ToPrettyString(lit))
+    for (e <- exprs; codegen <- Seq(false, true)) {
       def bytesPerJsonByte(enabled: Boolean): Double = withSQLConf(flag -> enabled.toString) {
         val expr = prepareEvaluation(e)
-        expr.eval()
-        allocatedBytes(expr.eval()).toDouble / jsonBytes
+        val eval: () => Any = if (codegen) {
+          val projection = GenerateUnsafeProjection.generate(Seq(expr))
+          () => projection(EmptyRow)
+        } else {
+          () => expr.eval()
+        }
+        eval()
+        allocatedBytes(eval()).toDouble / jsonBytes
       }
       val on = bytesPerJsonByte(enabled = true)
       val off = bytesPerJsonByte(enabled = false)
-      assert(on < 20, s"$e allocated $on bytes per JSON byte with the flag on")
-      assert(off > 2 * on, s"$e allocated $off bytes per JSON byte with the flag off, $on on")
+      val clue = s"$e${if (codegen) " in generated code" else ""}"
+      assert(on < 20, s"$clue allocated $on bytes per JSON byte with the flag on")
+      assert(off > 2 * on, s"$clue allocated $off bytes per JSON byte with the flag off, $on on")
     }
   }
 
@@ -854,6 +936,14 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     val arrayOff = perExpression(array, enabled = false)
     assert(arrayOff > 160000, s"JSON_ARRAY keeps $arrayOff bytes per expression with the flag off")
     assert(arrayOn < 40000, s"JSON_ARRAY keeps $arrayOn bytes per expression with the flag on")
+    // And for JSON_OBJECT's writer, the same bounded char buffer.
+    val obj = () => JsonObjectExpr(Seq((Literal("k"), lit)), Seq(false), Seq(false),
+      timeZoneId = Some("UTC"))
+    val objectOn = perExpression(obj, enabled = true)
+    val objectOff = perExpression(obj, enabled = false)
+    assert(objectOff > 160000,
+      s"JSON_OBJECT keeps $objectOff bytes per expression with the flag off")
+    assert(objectOn < 40000, s"JSON_OBJECT keeps $objectOn bytes per expression with the flag on")
   }
 }
 // scalastyle:on nonascii

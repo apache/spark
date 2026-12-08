@@ -134,6 +134,35 @@ public final class VariantJsonWriter {
     return typeInfo != LONG_STR && typeInfo != BINARY;
   }
 
+  /**
+   * Whether {@code v} is an object or array with no elements, whose JSON {@code Variant.toJson}
+   * writes in two chars without a Jackson generator. Reads only the value's header and element
+   * count, as {@code VariantUtil.handleObject} and {@code handleArray} read them, and returns false
+   * instead of throwing when they lie outside the value.
+   */
+  public static boolean isEmptyContainer(Variant v) {
+    byte[] value = v.value;
+    int pos = v.pos;
+    if (pos < 0 || pos >= value.length) return false;
+    int header = value[pos];
+    int basicType = header & BASIC_TYPE_MASK;
+    int typeInfo = (header >> BASIC_TYPE_BITS) & TYPE_INFO_MASK;
+    boolean largeSize;
+    if (basicType == OBJECT) {
+      largeSize = ((typeInfo >> 4) & 0x1) != 0;
+    } else if (basicType == ARRAY) {
+      largeSize = ((typeInfo >> 2) & 0x1) != 0;
+    } else {
+      return false;
+    }
+    int sizeBytes = largeSize ? U32_SIZE : 1;
+    if (sizeBytes > value.length - pos - 1) return false;
+    for (int i = 1; i <= sizeBytes; ++i) {
+      if (value[pos + i] != 0) return false;
+    }
+    return true;
+  }
+
   /** Returns the same bytes as {@code v.toJson(zoneId).getBytes(StandardCharsets.UTF_8)}. */
   public byte[] toJsonUtf8(Variant v, ZoneId zoneId) {
     boolean done = false;

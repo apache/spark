@@ -693,15 +693,21 @@ case object VariantGet {
     targetType.existsRecursively(_.isInstanceOf[StringType]) &&
       SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
 
+  // Whether `v`'s JSON is written by this thread's `VariantJsonWriter`: with `incremental`, every
+  // value except empty objects and arrays and scalars other than strings and binary, whose few
+  // chars `Variant.toJson` writes for less.
+  private def useThreadWriter(v: Variant, incremental: Boolean): Boolean =
+    incremental && !VariantJsonWriter.isShortScalar(v) && !VariantJsonWriter.isEmptyContainer(v)
+
   /**
    * Returns the same text as `UTF8String.fromString(v.toJson(zoneId))`. With `incremental`
-   * (`spark.sql.variant.incrementalJsonWriter.enabled`), objects, arrays, strings and binary are
-   * written by this thread's `VariantJsonWriter`, which keeps only bounded scratch between values,
-   * so that an expression keeps no JSON buffer. Other scalars still use `Variant.toJson`, which
-   * writes their few chars for less.
+   * (`spark.sql.variant.incrementalJsonWriter.enabled`), non-empty objects and arrays, strings and
+   * binary are written by this thread's `VariantJsonWriter`, which keeps only bounded scratch
+   * between values, so that an expression keeps no JSON buffer. Other scalars and empty objects
+   * and arrays still use `Variant.toJson`, which writes their few chars for less.
    */
   def toJsonUTF8String(v: Variant, zoneId: ZoneId, incremental: Boolean): UTF8String = {
-    if (incremental && !VariantJsonWriter.isShortScalar(v)) {
+    if (useThreadWriter(v, incremental)) {
       UTF8String.fromBytes(VariantJsonWriter.forCurrentThread().toJsonUtf8(v, zoneId))
     } else {
       UTF8String.fromString(v.toJson(zoneId))
@@ -715,10 +721,14 @@ case object VariantGet {
   def toJsonUTF8String(v: VariantVal, zoneId: ZoneId, incremental: Boolean): UTF8String =
     toJsonUTF8String(new Variant(v.getValue, v.getMetadata), zoneId, incremental)
 
-  /** Returns the same `String` as `v.toJson(zoneId)`, written as `toJsonUTF8String` writes it. */
+  /**
+   * Returns the same `String` as `v.toJson(zoneId)`. With `incremental`, non-empty objects and
+   * arrays, strings and binary are written by this thread's `VariantJsonWriter` into a
+   * `StringWriter`, which has no size limit of its own.
+   */
   def toJsonString(v: VariantVal, zoneId: ZoneId, incremental: Boolean): String = {
     val variant = new Variant(v.getValue, v.getMetadata)
-    if (incremental && !VariantJsonWriter.isShortScalar(variant)) {
+    if (useThreadWriter(variant, incremental)) {
       VariantJsonWriter.forCurrentThread().toJsonString(variant, zoneId)
     } else {
       variant.toJson(zoneId)
