@@ -27,15 +27,15 @@ import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, Spark
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.expressions.{
-  Alias, ArrayJoin, Attribute, Concat, EqualTo, Expression, GreaterThan, InSet, Literal,
-  ScalarSubquery, StringRPad, StringToMap, Upper
+  Alias, ArrayJoin, Attribute, AttributeReference, Concat, EqualTo, Expression, GreaterThan, InSet,
+  KnownNotNull, Literal, ScalarSubquery, StringRPad, StringToMap, Upper
 }
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate, Filter, LogicalPlan, OneRowRelation, Project
 }
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
 import org.apache.spark.sql.connector.catalog.{
@@ -4466,6 +4466,63 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
               limit = 2)
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-61579: reads through a rebuilt struct keep field metadata, pruning and pushdown") {
+    // The same table declared without the nested NOT NULL is read as before the change.
+    def columns(notNull: String): String = s"i INT, s STRUCT<c: CHAR(2), " +
+      s"z: STRING $notNull COMMENT 'zip', p: STRUCT<q: STRING, r: STRING> $notNull>"
+    withTable("t", "t_nullable") {
+      sql(s"CREATE TABLE t(${columns("NOT NULL")}) USING $format")
+      sql(s"CREATE TABLE t_nullable(${columns("")}) USING $format")
+      Seq("t", "t_nullable").foreach { name =>
+        sql(s"""INSERT INTO $name VALUES
+          |(1, named_struct('c', 'a', 'z', 'x', 'p', named_struct('q', 'q', 'r', 'r'))),
+          |(2, NULL)""".stripMargin)
+      }
+      val z = spark.table("t").schema("s").dataType.asInstanceOf[StructType]("z")
+      assert(!z.nullable)
+      assert(z.getComment() === Some("zip"))
+
+      def readSchema(df: DataFrame): String = df.queryExecution.optimizedPlan.collectFirst {
+        case r: DataSourceV2ScanRelation => r.scan.readSchema().catalogString
+      }.get
+      // The expressions above the scan, apart from the tags, and the predicates translated for a
+      // data source.
+      def evaluated(df: DataFrame): Seq[(String, Option[String])] = {
+        df.queryExecution.optimizedPlan.flatMap(_.expressions).map { e =>
+          val untagged = e.transform {
+            case KnownNotNull(child) => child
+            case a: AttributeReference => a.withQualifier(Nil)
+          }
+          untagged.sql -> new V2ExpressionBuilder(e, isPredicate = true).build().map(_.describe())
+        }
+      }
+      // The names, types and field metadata of the output, without nullability.
+      def output(plan: LogicalPlan): Seq[(String, String, Seq[Metadata])] = {
+        def metadata(dt: DataType): Seq[Metadata] = dt match {
+          case st: StructType => st.fields.toSeq.flatMap(f => f.metadata +: metadata(f.dataType))
+          case _ => Nil
+        }
+        plan.output.map(a => (a.name, a.dataType.catalogString, a.metadata +: metadata(a.dataType)))
+      }
+      Seq(
+        "SELECT s FROM %s",
+        "SELECT s.p, s.z FROM %s",
+        "SELECT s.p.q FROM %s",
+        "SELECT s.z FROM %s",
+        "SELECT i FROM %s WHERE s.z = 'x'",
+        "SELECT i FROM %s WHERE s.p.q = 'q'").foreach { query =>
+        val df = sql(query.format("t"))
+        val base = sql(query.format("t_nullable"))
+        checkAnswer(df, base)
+        assert(output(df.queryExecution.analyzed) === output(base.queryExecution.analyzed), query)
+        assert(output(df.queryExecution.optimizedPlan) ===
+          output(base.queryExecution.optimizedPlan), query)
+        assert(readSchema(df) === readSchema(base), query)
+        assert(evaluated(df) === evaluated(base), query)
       }
     }
   }

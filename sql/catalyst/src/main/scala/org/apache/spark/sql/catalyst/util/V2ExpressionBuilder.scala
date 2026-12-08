@@ -169,6 +169,10 @@ class V2ExpressionBuilder(
       } else {
         Some(ref)
       }
+    // The tag only says that the column or field is not NULL where it is evaluated, which does
+    // not change its value there.
+    case KnownNotNull(col @ ColumnOrField(_)) =>
+      generateExpression(col, isPredicate)
     case InSet(child, hset) =>
       generateCharPadInSet(child, hset).orElse {
         generateExpression(child).map { v =>

@@ -834,4 +834,26 @@ class ComplexTypesSuite extends PlanTest with ExpressionEvalHelper {
 
     checkRule(query, expected)
   }
+
+  test("SPARK-61579: extract a field through a NOT NULL tag of a column or nested field") {
+    val innerType = StructType.fromDDL("q STRING, r STRING NOT NULL")
+    val s = $"s".struct(StructType(Seq(
+      StructField("p", innerType, nullable = false), StructField("y", StringType))))
+    val rel = LocalRelation(s)
+    val p = GetStructField(s, 0, Some("p"))
+    val other = KnownNotNull(If(IsNull(s), Literal.create(null, innerType), p))
+    val query = rel.select(
+      GetStructField(KnownNotNull(p), 0, Some("q")) as "q",
+      GetStructField(KnownNotNull(p), 1, Some("r")) as "r",
+      GetStructField(KnownNotNull(s), 1, Some("y")) as "y",
+      GetStructField(other, 1, Some("r")) as "o").analyze
+    val optimized = SimplifyExtractValueOps(query)
+    val expected = rel.select(
+      GetStructField(p, 0, Some("q")) as "q",
+      KnownNotNull(GetStructField(p, 1, Some("r"))) as "r",
+      GetStructField(s, 1, Some("y")) as "y",
+      GetStructField(other, 1, Some("r")) as "o").analyze
+    comparePlans(optimized, expected)
+    assert(optimized.schema === query.schema)
+  }
 }
