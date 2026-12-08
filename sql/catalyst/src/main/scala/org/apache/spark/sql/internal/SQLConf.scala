@@ -9109,13 +9109,14 @@ object SQLConf {
   val LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS =
     buildConf("spark.sql.legacy.keepCharVarcharTypesInV2Views")
       .internal()
-      .doc("When true, a view in a catalog other than the session catalog exposes the CHAR and " +
-        s"VARCHAR types of its columns even when '${PRESERVE_CHAR_VARCHAR_TYPE_INFO.key}' and " +
-        s"'${CHAR_VARCHAR_STANDARD_SEMANTICS.key}' are false, as in Spark 4.4 and earlier. " +
-        "Collecting such a column through the Scala or Java Dataset API then fails, as does " +
-        "every query on such a view created WITH SCHEMA BINDING, EVOLUTION or TYPE EVOLUTION " +
-        "over a table's CHAR or VARCHAR columns, but a streaming query that stored its type " +
-        "in its state can restart from a checkpoint written by those versions.")
+      .doc("When true, a view loaded from a ViewCatalog keeps the CHAR and VARCHAR types " +
+        s"stored for its columns even when '${PRESERVE_CHAR_VARCHAR_TYPE_INFO.key}' and " +
+        s"'${CHAR_VARCHAR_STANDARD_SEMANTICS.key}' are false, as in Spark 4.4 and earlier, " +
+        "while a view created WITH SCHEMA EVOLUTION or TYPE EVOLUTION returns the columns " +
+        "of its query. Collecting a CHAR or VARCHAR column through the Scala or Java Dataset " +
+        "API then fails, as does every query on a view created WITH SCHEMA BINDING over a " +
+        "table's CHAR or VARCHAR columns, but a streaming query that stored such a type in " +
+        "its state can restart from a checkpoint written by those versions.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

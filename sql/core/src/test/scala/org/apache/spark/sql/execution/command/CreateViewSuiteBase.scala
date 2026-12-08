@@ -112,7 +112,9 @@ trait CreateViewSuiteBase extends QueryTest with DDLCommandTestUtils {
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
-        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "false",
+        SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
       withTable(src) {
         sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
         sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
@@ -168,7 +170,9 @@ trait CreateViewSuiteBase extends QueryTest with DDLCommandTestUtils {
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
-        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "false",
+        SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
       Seq(
         "preserve" -> SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key,
         "standard" -> SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).foreach { case (mode, key) =>

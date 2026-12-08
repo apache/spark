@@ -101,7 +101,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     StructType(st.map { field =>
       if (hasCharVarchar(field.dataType)) {
         val metadata = new MetadataBuilder().withMetadata(field.metadata)
-          .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawTypeString(field.dataType)).build()
+          .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, field.dataType.catalogString).build()
         field.copy(dataType = replace(field.dataType), metadata = metadata)
       } else {
         field
@@ -183,7 +183,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       output.map { a =>
         charVarcharColumns.find(c => conf.resolver(c.name(), a.name)).fold(a) { c =>
           a.withMetadata(new MetadataBuilder().withMetadata(a.metadata)
-            .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawTypeString(c.dataType()))
+            .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, c.dataType().catalogString)
             .build())
         }
       }
@@ -198,10 +198,6 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
-  // catalogString does not quote struct field names. Keep its format (including collations)
-  // but escape identifiers so every consumer can parse the recorded declaration.
-  private def rawTypeString(dt: DataType): String = quoteRawFieldNames(dt, dt.catalogString)
-
   /**
    * Re-construct the original data type from the type string in the given metadata.
    * This is needed when dealing with char/varchar columns/fields.
@@ -210,7 +206,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     getRawTypeString(metadata).map(CatalystSqlParser.parseDataType)
   }
 
-  // When the physical type is available, it also disambiguates field names in legacy annotations.
+  // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
+  // schema to quote field names that need escaping before parsing the annotation.
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       CatalystSqlParser.parseDataType(quoteRawFieldNames(dataType, raw))
@@ -250,9 +247,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     restore(dataType, getRawType(dataType, metadata))
   }
 
-  // Older annotations used verbatim field names, e.g. struct<a.b:char(5)>. Only rewrite an
-  // exact catalogString-shaped declaration: the physical schema supplies the field boundaries,
-  // even if a name itself contains commas, colons or backticks. Already quoted SQL is left alone.
+  // Annotations record `catalogString` with unquoted struct field names, e.g. struct<a.b:char(5)>.
+  // Only rewrite an exact catalogString-shaped declaration: the physical schema supplies the field
+  // boundaries, even if a name itself contains commas, colons or backticks. Already quoted SQL is
+  // left alone.
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
     if (!raw.contains("struct<")) return raw
     val dt = dataType

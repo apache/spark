@@ -21,7 +21,6 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
-import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
@@ -100,9 +99,7 @@ object ViewResolution {
   private[analysis] def withV2ViewColumnTypes(
       desc: CatalogTable,
       query: LogicalPlan): LogicalPlan = query match {
-    case p: Project
-        if desc.identifier.catalog.exists(!_.equalsIgnoreCase(SESSION_CATALOG_NAME)) &&
-          p.resolved =>
+    case p: Project if desc.multipartIdentifier.isDefined && p.resolved =>
       desc.viewSchemaMode match {
         case SchemaEvolution | SchemaTypeEvolution => p
         case _ =>

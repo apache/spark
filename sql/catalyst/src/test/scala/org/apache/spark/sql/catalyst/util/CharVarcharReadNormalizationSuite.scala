@@ -51,9 +51,9 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
 
   private def utf8(s: String): UTF8String = UTF8String.fromString(s)
 
-  test("SPARK-62436: round-trip quoted nested CHAR fields and read legacy raw annotations") {
+  test("SPARK-62436: parse nested CHAR annotations with special struct field names") {
     val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
-    // In the old catalogString the single key field "a:int,b" looks like two valid SQL fields.
+    // In catalogString the single key field "a:int,b" looks like two valid SQL fields.
     val mapKey = StructType(Seq(StructField("a:int,b", CharType(5), nullable = false)))
     val legacyKey = attr("k", mapKey)
     assert(CharVarcharUtils.restoreCharVarcharTypes(legacyKey.dataType, legacyKey.metadata) ===
@@ -67,10 +67,13 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     val field = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
       StructType(Seq(StructField("m", declared)))).head
 
-    val parsed = CharVarcharUtils.getRawType(field.metadata).get
-    assert(DataType.equalsIgnoreNullability(parsed, declared))
-    val legacy = new MetadataBuilder().putString(key, declared.catalogString).build()
-    Seq(field.metadata, legacy).foreach { md =>
+    // Keep the unquoted catalogString format (as Hive expects) and quote only when parsing.
+    assert(CharVarcharUtils.getRawTypeString(field.metadata) === Some(declared.catalogString))
+    val quoted = new MetadataBuilder()
+      .putString(key, "map<struct<`a:int,b`:char(5)>,array<struct<```literal```:varchar(7)," +
+        "`a.b`:decimal(9,2),`i``d`:string>>>")
+      .build()
+    Seq(field.metadata, quoted).foreach { md =>
       assert(CharVarcharUtils.restoreCharVarcharTypes(field.dataType, md) === declared)
       val schema = CharVarcharUtils.getRawSchema(StructType(Seq(field.copy(metadata = md))))
       assert(DataType.equalsIgnoreNullability(schema.head.dataType, declared))
@@ -81,7 +84,7 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
 
     // A changed physical nullability must not be hidden by either annotation format.
     val nullable = field.dataType.asInstanceOf[MapType].copy(valueContainsNull = true)
-    assert(CharVarcharUtils.restoreCharVarcharTypes(nullable, legacy) ===
+    assert(CharVarcharUtils.restoreCharVarcharTypes(nullable, field.metadata) ===
       declared.copy(valueContainsNull = true))
   }
 

@@ -87,7 +87,9 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
-        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+        SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true") {
       withTable(src) {
         sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
         sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
@@ -366,18 +368,25 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
   test("SPARK-62436: streaming read of a V2 view created with view schema binding disabled") {
     val name = "v2_stream_no_schema_binding"
     val view = s"$catalog.$namespace.$name"
-    withSQLConf(SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "false") {
-      sql(s"CREATE VIEW $view AS SELECT 1 AS c")
-    }
-    assert(viewCatalog.getStoredView(Array(namespace), name).schemaMode() ===
-      SchemaUnsupported.toString)
-    withSQLConf(SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
-      checkError(
-        exception = intercept[AnalysisException] {
-          spark.readStream.table(view)
-        },
-        condition = "_LEGACY_ERROR_TEMP_1018",
-        parameters = Map("quoted" -> s"$namespace.$name"))
+    val src = "spark_catalog.default.src_stream_no_schema_binding"
+    withSQLConf(defaultCharVarcharConfs: _*) {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(5)) USING parquet")
+        withSQLConf(SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "false") {
+          sql(s"CREATE VIEW $view AS SELECT c FROM $src")
+        }
+        val stored = viewCatalog.getStoredView(Array(namespace), name)
+        assert(stored.schemaMode() === SchemaUnsupported.toString)
+        assert(stored.columns().map(_.dataType()).toSeq === Seq(CharType(5)))
+        withSQLConf(SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
+          checkError(
+            exception = intercept[AnalysisException] {
+              spark.readStream.table(view)
+            },
+            condition = "_LEGACY_ERROR_TEMP_1018",
+            parameters = Map("quoted" -> s"$namespace.$name"))
+        }
+      }
     }
   }
 }

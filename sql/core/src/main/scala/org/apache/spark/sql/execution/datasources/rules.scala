@@ -634,7 +634,8 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           case Project(projectList, _)
               if viewSchemaMode == SchemaTypeEvolution &&
                 projectList.length == viewQueryFields.length =>
-            index => projectList(index) match {
+            lazy val indexedProjectList = projectList.toIndexedSeq
+            index => indexedProjectList(index) match {
               case Alias(child: NamedExpression, _) => child.metadata
               case other => other.metadata
             }
