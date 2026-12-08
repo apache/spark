@@ -56,8 +56,8 @@ trait SparkDateTimeUtils {
    * The two rules are applied in order, so the minute rule operates on the hour-padded value.
    * Inputs that need no padding -- well-formed offsets, named zones and `Z` -- are returned
    * unchanged (the same instance), so the method allocates only when it rewrites a value. Digit
-   * positions accept only the ASCII digits `0`-`9`, like the regex `\d` this replaces;
-   * validating the resulting zone is left to `ZoneId.of`.
+   * positions accept only the ASCII digits `0`-`9`, like the regex `\d` this replaces; validating
+   * the resulting zone is left to `ZoneId.of`.
    *
    * @param zoneId
    *   the time-zone string to normalize
