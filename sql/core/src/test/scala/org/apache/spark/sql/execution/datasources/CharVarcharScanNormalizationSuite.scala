@@ -20,9 +20,9 @@ package org.apache.spark.sql.execution.datasources
 import java.io.File
 import java.nio.file.Files
 
-import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Coalesce, Divide, EqualTo, ExprUtils, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Cast, Divide, EqualTo, ExprUtils, IsNotNull, Literal, Or, Upper}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
@@ -903,6 +903,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
           withSQLConf(scanOn) {
             val df = sql(query)
             assert(scanOf(df).supportsColumnar)
+            assert(scanOf(df).normalization.isDefined)
             checkAnswer(df, expected)
           }
         }
@@ -926,6 +927,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         withSQLConf(scanOn) {
           val df = sql(query)
           assert(scanOf(df).supportsColumnar)
+          assert(scanOf(df).normalization.isDefined)
           checkAnswer(df, expected)
         }
       }
@@ -952,6 +954,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
             other.conf.set(SQLConf.COLUMN_VECTOR_OFFHEAP_ENABLED.key, offHeapB)
             val df = other.sql("SELECT id, c FROM global_temp.gv")
             assert(scanOf(df).supportsColumnar, s"$offHeapA $offHeapB")
+            assert(scanOf(df).normalization.isDefined, s"$offHeapA $offHeapB")
             checkAnswer(df, expected)
           } finally {
             spark.catalog.dropGlobalTempView("gv")
@@ -1057,14 +1060,17 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
             assert(scan.normalization.isDefined === (flag == scanOn), clue)
             val filters = scan.preNormalizationFilters
             if (flag == scanOn) {
-              // Both a check and the padding get the guard on k. Only a check, which the guard
-              // runs before, needs a row read.
-              assert(filters.exists {
-                case Coalesce(Seq(EqualTo(k: Attribute, Literal(1, _)), Literal(true, _))) =>
-                  k.name == "k"
+              // Both a check and the padding get the guard on k, and the null checks that the
+              // filter evaluates before reading c. Only a check, which the guard runs before,
+              // needs a row read.
+              assert(filters.exists(_.exists {
+                case EqualTo(k: Attribute, Literal(1, _)) => k.name == "k"
                 case _ => false
+              }), filters)
+              assert(filters.forall {
+                case IsNotNull(_: Attribute) => true
+                case f => f.references.forall(_.name == "k")
               }, filters)
-              assert(filters.forall(_.references.forall(_.name == "k")), filters)
               val returnsRows = vectorized == "false" || standard == standardOn
               assert(scan.supportsColumnar === !returnsRows, clue)
               assert(scan.metadata.get("PreNormalizationFilters").exists(_.contains("k#")) ===
@@ -1174,8 +1180,14 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               val df = sql(s"SELECT c FROM guarded WHERE k IS NOT NULL AND $p " +
                 "AND length(c) > 0 AND k > 0")
               checkAnswer(df, Row("a  "))
+              // The scan may evaluate p, which the filter evaluates first, but only after the
+              // explicit null check, as the filter does.
               val guards = scanOf(df).preNormalizationFilters
-              assert(guards.forall(ExprUtils.canEvaluateUnconditionally), guards)
+              val raising = guards.indexWhere(!ExprUtils.canEvaluateUnconditionally(_))
+              assert(raising == -1 || guards.take(raising).exists {
+                case IsNotNull(k: Attribute) => k.name == "k"
+                case _ => false
+              }, guards)
             }
           }
         }
@@ -1315,6 +1327,206 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
             checkAnswer(df, Row("a  "))
           }
         }
+      }
+    }
+  }
+
+  // Writes the rows of `df` to one file of `format`, in one row group for Parquet so that its
+  // statistics cannot discard a row, and reads them through a table `t` with the columns `ddl`.
+  private def withRawFileTable(df: => DataFrame, ddl: String, format: String = "parquet")(
+      f: => Unit): Unit = {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      df.coalesce(1).write.format(format).save(path)
+      withTable("t") {
+        sql(s"CREATE TABLE t ($ddl) USING $format LOCATION '$path'")
+        f
+      }
+    }
+  }
+
+  // The rows a query returns, or the condition of the error it fails with.
+  private def outcomeOf(query: String): Either[String, Seq[Row]] = {
+    try {
+      Right(sql(query).collect().toSeq)
+    } catch {
+      case e: SparkThrowable if e.getCondition != null => Left(e.getCondition)
+    }
+  }
+
+  test("a nested scan evaluates an explicit null check where the filter above it does") {
+    // The filter evaluates the IS NOT NULL on k before the cast on s with whole-stage codegen off
+    // or with the null checks in order, and otherwise defers it to k > 0, after the cast.
+    withRawFileTable(
+        Seq((None, "bad", "a"), (Some(1), "1", "a")).toDF("k", "s", "c")
+          .selectExpr("k", "s", "named_struct('c', c) AS n"),
+        "k INT, s STRING, n STRUCT<c: CHAR(3)>") {
+      val query = "SELECT n FROM t WHERE k IS NOT NULL AND CAST(s AS INT) > 0 AND n.c = 'a  ' " +
+        "AND k > 0"
+      for (codegen <- Seq("false", "true"); inOrder <- Seq("false", "true")) {
+        withSQLConf(standardOff, SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false",
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+            SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder) {
+          val clue = s"codegen=$codegen inOrder=$inOrder"
+          val expected = withSQLConf(scanOff) { outcomeOf(query) }
+          if (codegen == "false" || inOrder == "true") {
+            assert(expected === Right(Seq(Row(Row("a  ")))), clue)
+          } else {
+            assert(expected === Left("CAST_INVALID_INPUT"), clue)
+          }
+          withSQLConf(scanOn) {
+            assert(scanOf(sql(query)).normalization.exists(!_.isTopLevel), clue)
+            assert(outcomeOf(query) === expected, clue)
+          }
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a scan evaluates an explicit null check where the filter does") {
+    withRawFileTable(Seq((None, "long"), (Some(1), "a")).toDF("k", "c"), "k INT, c CHAR(3)") {
+      val query = "SELECT c FROM t WHERE k IS NOT NULL AND c = 'a  ' AND k > 0"
+      for (codegen <- Seq("false", "true"); inOrder <- Seq("false", "true")) {
+        withSQLConf(standardOn, SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false",
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+            SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder) {
+          val clue = s"codegen=$codegen inOrder=$inOrder"
+          val expected = withSQLConf(scanOff) { outcomeOf(query) }
+          if (codegen == "false" || inOrder == "true") {
+            assert(expected === Right(Seq(Row("a  "))), clue)
+          } else {
+            assert(expected === Left("EXCEED_LIMIT_LENGTH"), clue)
+          }
+          withSQLConf(scanOn) {
+            assert(!scanOf(sql(query)).supportsColumnar, clue)
+            assert(outcomeOf(query) === expected, clue)
+          }
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a scan applies a leading raw filter that can fail before checking") {
+    withSQLConf(standardOn, SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+      withRawFileTable(Seq((1, "-1", "toolong"), (2, "5", "abc")).toDF("k", "s", "c"),
+          "k INT, s STRING, c CHAR(3)") {
+        val query = "SELECT c FROM t WHERE k > 0 AND CAST(s AS INT) > 0"
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            if (flag == scanOn) {
+              val guards = scanOf(sql(query)).preNormalizationFilters
+              assert(guards.exists(_.exists(_.isInstanceOf[Cast])), guards)
+            }
+            checkAnswer(sql(query), Row("abc"))
+          }
+        }
+      }
+      withRawFileTable(Seq(("2", "toolong"), ("1", "abc")).toDF("k", "c"), "k STRING, c CHAR(3)",
+          "csv") {
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            checkAnswer(sql("SELECT c FROM t WHERE CAST(k AS INT) = 1"), Row("abc"))
+          }
+        }
+      }
+    }
+  }
+
+  test("a row scan that pads applies a leading raw filter that does not declare itself total") {
+    withRawFileTable(Seq(("x", "a"), ("y", "b")).toDF("k", "c"), "k STRING, c CHAR(3)") {
+      withSQLConf(standardOff, scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+        val df = sql("SELECT c FROM t WHERE upper(k) = 'X'")
+        val scan = scanOf(df)
+        assert(!scan.supportsColumnar, scan)
+        assert(scan.preNormalizationFilters.exists(_.exists(_.isInstanceOf[Upper])),
+          scan.preNormalizationFilters)
+        assert(scan.metadata.get("PreNormalizationFilters").exists(_.contains("upper(")),
+          scan.metadata)
+        checkAnswer(df, Row("a  "))
+      }
+    }
+  }
+
+  test("standard semantics: the legacy NULL short circuit applies only to a compiled filter") {
+    withRawFileTable(Seq(("long", 0), ("a", 1)).toDF("c", "k"), "c CHAR(3), k INT") {
+      val query = "SELECT c FROM t WHERE k IN (1, NULL) AND c = 'a  '"
+      for (codegen <- Seq("false", "true"); flag <- Seq(scanOff, scanOn)) {
+        withSQLConf(standardOn, flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "true",
+            SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false") {
+          if (codegen == "true") {
+            // The compiled filter drops the row at the NULL conjunct, before reading c.
+            checkAnswer(sql(query), Row("a  "))
+          } else {
+            assert(outcomeOf(query) === Left("EXCEED_LIMIT_LENGTH"), flag)
+          }
+        }
+      }
+      // A filter with more fields than whole-stage codegen takes is not compiled either.
+      withSQLConf(standardOn, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1",
+          SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "true",
+          SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false") {
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            assert(outcomeOf("SELECT * FROM t WHERE k IN (1, NULL) AND c = 'a  '") ===
+              Left("EXCEED_LIMIT_LENGTH"), flag)
+          }
+        }
+      }
+    }
+  }
+
+  test("under the legacy NULL short circuit, a scan stops its guards at a NULL one") {
+    // The compiled filter drops the row at k IN (1, NULL) without evaluating the cast on 'bad'.
+    withRawFileTable(Seq((0, "bad", "a"), (1, "1", "a")).toDF("k", "s", "c"),
+        "k INT, s STRING, c CHAR(3)") {
+      for (standard <- Seq(standardOff, standardOn); flag <- Seq(scanOff, scanOn)) {
+        withSQLConf(standard, flag, SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "true",
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+            SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false") {
+          checkAnswer(sql("SELECT c FROM t WHERE k IN (1, NULL) AND CAST(s AS INT) > 0"),
+            Row("a  "))
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a scan drops a row on which its whole filter is NULL") {
+    withRawFileTable(Seq((0, "long"), (1, "a")).toDF("k", "c"), "k INT, c CHAR(3)") {
+      Seq(scanOff, scanOn).foreach { flag =>
+        withSQLConf(standardOn, flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+            SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false") {
+          checkAnswer(sql("SELECT c FROM t WHERE k IN (1, NULL)"), Row("a  "))
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a raw filter that can fail does not keep a scan from batches") {
+    withRawFileTable(Seq(("1", "a"), ("2", "b")).toDF("k", "c"), "k STRING, c CHAR(3)") {
+      withSQLConf(standardOn, scanOn, SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+        val df = sql("SELECT c FROM t WHERE CAST(k AS INT) = 1")
+        val scan = scanOf(df)
+        assert(scan.supportsColumnar, scan)
+        // A row scan would evaluate the cast first; the batch scan ignores it.
+        assert(scan.preNormalizationFilters.exists(_.exists(_.isInstanceOf[Cast])),
+          scan.preNormalizationFilters)
+        assert(!scan.metadata.contains("PreNormalizationFilters"), scan.metadata)
+        checkAnswer(df, Row("a  "))
       }
     }
   }

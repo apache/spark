@@ -315,7 +315,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // Post-scan guards that a scan returning rows evaluates on raw columns before it normalizes,
   // which can fail, e.g. on an overlength string or a duplicate map key, so that it does not
   // normalize the rows they reject. A batch scan ignores them; for top-level padding, which
-  // cannot fail, they only spare a row scan from padding those rows.
+  // cannot fail, they only spare a row scan from padding those rows. Whether a scan returns
+  // batches does not depend on them.
   def preNormalizationFilters: Seq[Expression] = Nil
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
@@ -765,12 +766,16 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  *                       value-column IO pruning based on key-column evaluation. May contain
  *                       subqueries, which `preparedStorageFilters` materializes on the driver.
  * @param normalization The normalization of the CHAR/VARCHAR values that the scan returns.
- * @param preNormalizationFilters Deterministic conjuncts without subqueries, on columns that
- *                                `normalization` does not normalize, that the scan evaluates on
- *                                the rows it reads before it normalizes them when it returns
- *                                rows. A scan that returns batches ignores them, which only a
- *                                scan that pads top-level CHAR values does while it has some.
- *                                Only set together with `normalization`.
+ * @param preNormalizationFilters Deterministic conjuncts without subqueries, and null checks,
+ *                                that the filter above the scan evaluates first, which the scan
+ *                                evaluates on the raw values of the rows it reads before it
+ *                                normalizes them when it returns rows. A scan that returns
+ *                                batches ignores them. Only set together with `normalization`.
+ * @param filtersBeforeChecks Whether the filter above the scan has conjuncts that cannot fail
+ *                            on columns that `normalization` does not normalize before the
+ *                            first one that reads a checked value, so that a scan that checks
+ *                            top-level values returns rows, see
+ *                            `CharVarcharReadNormalization.supportsColumnar`.
  */
 case class FileSourceScanExec(
     @transient override val relation: HadoopFsRelation,
@@ -786,7 +791,8 @@ case class FileSourceScanExec(
     override val markedForSingleTaskExecution: Boolean = false,
     override val storageFilters: Seq[Expression] = Nil,
     override val normalization: Option[CharVarcharReadNormalization] = None,
-    override val preNormalizationFilters: Seq[Expression] = Nil)
+    override val preNormalizationFilters: Seq[Expression] = Nil,
+    filtersBeforeChecks: Boolean = false)
   extends FileSourceScanLike {
 
   override def normalizedAttributeIds: Set[ExprId] =
@@ -814,8 +820,8 @@ case class FileSourceScanExec(
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
       val decision = requiredWholeStageCodegenSettings &&
-        normalization.forall(CharVarcharColumnVector.canWrap(
-          relation.fileFormat, _, preNormalizationFilters.nonEmpty)) &&
+        normalization.forall(
+          CharVarcharColumnVector.canWrap(relation.fileFormat, _, filtersBeforeChecks)) &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
       decision
@@ -1114,7 +1120,8 @@ case class FileSourceScanExec(
       markedForSingleTaskExecution,
       QueryPlan.normalizePredicates(storageFilters, output),
       normalization,
-      QueryPlan.normalizePredicates(preNormalizationFilters, output))
+      QueryPlan.normalizePredicates(preNormalizationFilters, output),
+      filtersBeforeChecks)
   }
 
   override def getStream: Option[SparkDataStream] = stream

@@ -71,9 +71,9 @@ private[sql] object CharVarcharColumnVector {
   def canWrap(
       format: FileFormat,
       normalization: CharVarcharReadNormalization,
-      hasPreNormalizationFilters: Boolean): Boolean = {
+      filtersBeforeChecks: Boolean): Boolean = {
     (format.getClass == classOf[ParquetFileFormat] || format.getClass == classOf[OrcFileFormat]) &&
-      normalization.supportsColumnar(hasPreNormalizationFilters)
+      normalization.supportsColumnar(filtersBeforeChecks)
   }
 
   def wrapBatch(
