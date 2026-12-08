@@ -27,12 +27,12 @@ import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentExcep
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.{AnalysisException, Column, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.functions.{coalesce, col, element_at, last, lit, make_interval, max, min, raise_error, sum, when}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
 import org.apache.spark.sql.internal.SQLConf
@@ -431,7 +431,8 @@ class PregelSuite extends QueryTest with GraphFrameTestBase with AdaptiveSparkPl
           case DataWritingCommandExec(c: InsertIntoHadoopFsRelationCommand, child) =>
             (c.outputPath.getName, c.outputColumnNames, child)
         }.foreach {
-          case (state(i), columns, child) => writes.synchronized(writes(i.toInt) = (columns, child))
+          case (state(i), columns, child) =>
+            writes.synchronized(writes(i.toInt) = (columns, child))
           case _ =>
         }
       override def onFailure(funcName: String, qe: QueryExecution, error: Exception): Unit = ()
