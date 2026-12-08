@@ -294,6 +294,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       clonedSpark.conf.set(SQLConf.COALESCE_PARTITIONS_ENABLED.key, false)
       // parse_sql examples require the experimental feature flag.
       clonedSpark.conf.set(SQLConf.PARSE_SQL_ENABLED.key, true)
+      // The INTERPOLATE examples require their feature flag.
+      clonedSpark.conf.set(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key, true)
       val info = clonedSpark.sessionState.catalog.lookupFunctionInfo(funcId)
       val className = info.getClassName
       if (!ignoreSet.contains(className)) {
