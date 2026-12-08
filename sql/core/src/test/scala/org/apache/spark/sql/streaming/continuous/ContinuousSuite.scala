@@ -22,13 +22,20 @@ import java.sql.Timestamp
 import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql._
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder}
+import org.apache.spark.sql.execution.datasources.v2.ContinuousScanExec
 import org.apache.spark.sql.execution.streaming.continuous._
 import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.sources.ContinuousMemoryStream
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{CONTINUOUS_STREAMING_EPOCH_BACKLOG_QUEUE_SIZE, MIN_BATCHES_TO_RETAIN}
 import org.apache.spark.sql.streaming.{StreamTest, Trigger}
 import org.apache.spark.sql.test.TestSparkSession
+import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.SlowSQLTest
 
 class ContinuousSuiteBase extends StreamTest {
@@ -120,6 +127,53 @@ class ContinuousSuite extends ContinuousSuiteBase {
     testStream(input2.toDF())(
       AddData(input2, ("0", timestamp), ("1", timestamp)),
       CheckAnswer(("0", timestamp), ("1", timestamp)))
+  }
+
+  for ((inScan, standard) <- Seq((false, false), (true, false), (true, true))) {
+    test("SPARK-62533: read CHAR across continuous epochs and recovery " +
+        s"(inScan=$inScan, standard=$standard)") {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        val input = ContinuousMemoryStream.singlePartition[(Long, String)]
+        // The table declares CHAR, while its memory reader returns unpadded strings.
+        val table = new MemoryStreamTable(input) {
+          override def schema(): StructType = StructType.fromDDL("_1 BIGINT, _2 CHAR(3)")
+
+          // A connector's shared Scan can advertise columnar support for other modes.
+          override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+            new MemoryStreamScanBuilder(input) {
+              override def columnarSupportMode(): Scan.ColumnarSupportMode =
+                Scan.ColumnarSupportMode.SUPPORTED
+            }
+        }
+        val df = Dataset.ofRows(spark, StreamingRelationV2.create(None, "memory", table,
+          CaseInsensitiveStringMap.empty(), None, None, None))
+          .selectExpr("IF(_1 < 0, 'skip', hex(CAST(_2 AS BINARY)))")
+        val a = if (inScan) "612020" else "61"
+        val bc = if (standard) "626320" else "62632020"
+        val empty = if (inScan) "202020" else ""
+        testStream(df)(
+          StartStream(),
+          Execute { q =>
+            val scans = q.lastExecution.executedPlan.collect { case s: ContinuousScanExec => s }
+            assert(scans.map(_.supportsColumnar) === Seq(false))
+            assert(scans.head.charVarcharReadNormalization.isDefined === (inScan && !standard))
+          },
+          // A standard check belongs in the IF's live branch; the skipped CHAR is invalid.
+          AddData(input, (-1L, "too long"), (1L, "a")),
+          CheckAnswer("skip", a),
+          AddData(input, (2L, "bc  ")),
+          CheckAnswer("skip", a, bc),
+          StopStream,
+          AddData(input, (3L, "")),
+          StartStream(),
+          CheckAnswer("skip", a, bc, empty))
+      }
+    }
   }
 
   test("map") {

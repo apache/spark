@@ -267,6 +267,9 @@ case class Alias(child: Expression, name: String)(
 // Singleton tree pattern BitSet for all AttributeReference instances.
 object AttributeReferenceTreeBits {
   val bits: BitSet = new ImmutableBitSet(TreePattern.maxId, ATTRIBUTE_REFERENCE.id)
+  private[sql] val capturedChar = TreeNodeTag[Unit]("capturedCharAttribute")
+  private[expressions] val capturedCharBits: BitSet =
+    new ImmutableBitSet(TreePattern.maxId, ATTRIBUTE_REFERENCE.id, CAPTURED_CHAR_ATTRIBUTE.id)
 }
 
 /**
@@ -291,7 +294,12 @@ case class AttributeReference(
     val qualifier: Seq[String] = Seq.empty[String])
   extends Attribute with Unevaluable {
 
-  override lazy val treePatternBits: BitSet = AttributeReferenceTreeBits.bits
+  override lazy val treePatternBits: BitSet =
+    if (containsTag(AttributeReferenceTreeBits.capturedChar)) {
+      AttributeReferenceTreeBits.capturedCharBits
+    } else {
+      AttributeReferenceTreeBits.bits
+    }
 
   /**
    * Returns true iff the expression id is the same for both attributes.
@@ -466,8 +474,11 @@ case class OuterReference(e: NamedExpression)
   // Forward only the raw CHAR/VARCHAR type when aliased. Other keys are not forwarded; some,
   // such as the SQL UDF parameter and auto-generated alias markers, must not leak.
   override lazy val metadata: Metadata = CharVarcharUtils.getRawTypeString(e.metadata) match {
-    case Some(rawType) => new MetadataBuilder()
-      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType).build()
+    case Some(rawType) =>
+      val raw = new MetadataBuilder()
+        .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType).build()
+      val padding = CharVarcharUtils.StreamingCharPadding
+      padding.get(e.metadata).fold(raw)(padding.mark(raw, _))
     case None => Metadata.empty
   }
   override def prettyName: String = "outer"

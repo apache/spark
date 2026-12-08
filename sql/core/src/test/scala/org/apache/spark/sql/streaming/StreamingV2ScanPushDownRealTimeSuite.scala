@@ -21,7 +21,7 @@ import java.util
 import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.spark.{SparkConf, SparkException}
-import org.apache.spark.sql.{DataFrame, Encoder, Encoders}
+import org.apache.spark.sql.{DataFrame, Encoder, Encoders, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, StructFilters}
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, Predicate => CatalystPredicate}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic.{Dataset, ExpressionUtils, SparkSession}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability}
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns}
+import org.apache.spark.sql.connector.read.Scan.ColumnarSupportMode
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, PartitionOffset, SupportsRealTimeRead}
 import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
 import org.apache.spark.sql.execution.datasources.v2.{RealTimeStreamScanExec, StreamingDataSourceV2ScanRelation}
@@ -36,6 +37,7 @@ import org.apache.spark.sql.execution.streaming.sources.{ContinuousMemorySink, L
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.Filter
+import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
@@ -72,6 +74,47 @@ class StreamingV2ScanPushDownRealTimeSuite extends StreamRealTimeModeSuiteBase {
       },
       AddData(input, (4L, "d", 5), (5L, "e", 50)),
       CheckAnswer("b", "c", "e"))
+  }
+
+  for ((inScan, standard) <- Seq((false, false), (true, false), (true, true))) {
+    test("SPARK-62533: read CHAR with real-time offsets and trigger time " +
+        s"(inScan=$inScan, standard=$standard)") {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        val input = new PruningLowLatencyStream(spark)
+        val table = new PruningRealTimeTable(input, columnarMode = ColumnarSupportMode.SUPPORTED) {
+          override def schema(): StructType = StructType.fromDDL("_1 BIGINT, _2 CHAR(3), _3 INT")
+        }
+        val df = readTable(table).selectExpr(
+          "IF(extra < 0, 'skip', hex(CAST(data AS BINARY)))", "unix_millis(current_timestamp())")
+        val end = input.addData((-1L, "too long", -1), (1L, "a", 10), (2L, "bc  ", 20))
+        // Only the query's trigger clock is fixed. The reader still times out on the real clock
+        // and must report its final partition offset when the batch ends.
+        val triggerTime = 123456L
+        testStream(df, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+          StartStream(triggerClock = new StreamManualClock(triggerTime)),
+          CheckAnswerWithTimeout(streamingTimeout.toMillis,
+            Row("skip", triggerTime),
+            Row(if (inScan) "612020" else "61", triggerTime),
+            Row(if (standard) "626320" else "62632020", triggerTime)),
+          Execute { q =>
+            eventually(timeout(streamingTimeout)) {
+              assert(q.committedOffsets.get(input).contains(end))
+            }
+            val scans = q.lastExecution.executedPlan.collect {
+              case scan: RealTimeStreamScanExec => scan
+            }
+            assert(scans.map(_.output.map(_.name)) === Seq(Seq("_2", "_3")))
+            assert(!scans.head.supportsColumnar)
+            assert(scans.head.charVarcharReadNormalization.isDefined === (inScan && !standard))
+          },
+          StopStream)
+      }
+    }
   }
 
   test("push down the filters of a real-time query") {
@@ -162,7 +205,10 @@ private object PruningLowLatencyStream {
  * With `takesFilters`, it declares STREAMING_FILTER_PUSHDOWN, and its scan builder takes all the
  * filters, which it records, and its streams drop the rows that fail them.
  */
-private class PruningRealTimeTable(input: PruningLowLatencyStream, takesFilters: Boolean = false)
+private class PruningRealTimeTable(
+    input: PruningLowLatencyStream,
+    takesFilters: Boolean = false,
+    columnarMode: ColumnarSupportMode = ColumnarSupportMode.PARTITION_DEFINED)
   extends Table with SupportsRead {
   @volatile var pushed: Seq[String] = Nil
 
@@ -200,6 +246,8 @@ private class PruningRealTimeTable(input: PruningLowLatencyStream, takesFilters:
 
       override def build(): Scan = new Scan {
         override def readSchema(): StructType = columns
+
+        override def columnarSupportMode(): ColumnarSupportMode = columnarMode
 
         override def toMicroBatchStream(checkpointLocation: String): MicroBatchStream = {
           input.columns = Some(columns.fieldNames.map(schema().fieldIndex) -> columns)

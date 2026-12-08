@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NamedRelat
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, Expression, ExpressionSet, Literal, ProjectionOverSchema, SortOrder, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LogicalPlan, Project, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LeafNodeWithFailableOutput, LogicalPlan, Project, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
 import org.apache.spark.sql.catalyst.streaming.{StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_NORMALIZED_READ, DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
@@ -696,7 +696,8 @@ case class StreamingDataSourceV2Relation(
     options: CaseInsensitiveStringMap,
     metadataPath: String,
     realTimeModeDuration: Option[Long] = None,
-    sourceIdentifyingName: StreamingSourceIdentifyingName = Unassigned)
+    sourceIdentifyingName: StreamingSourceIdentifyingName = Unassigned,
+    charVarcharReadMode: Option[CharVarcharReadMode] = None)
   extends DataSourceV2RelationBase(table, output, catalog, identifier, options) {
 
   override def isStreaming: Boolean = true
@@ -730,9 +731,15 @@ case class StreamingDataSourceV2ScanRelation(
     endOffset: Option[Offset] = None,
     scanOutput: Option[Seq[AttributeReference]] = None,
     pushedFilters: Seq[Expression] = Nil)
-  extends LeafNode with MultiInstanceRelation with NamedRelation  {
+  extends LeafNodeWithFailableOutput with MultiInstanceRelation with NamedRelation {
 
   val (catalog, identifier) = (relation.catalog, relation.identifier)
+
+  private lazy val readNormalization = CharVarcharReadNormalization.ofRelation(
+    relation.charVarcharReadMode, output)
+
+  override def failableOutputAttributes: AttributeSet =
+    AttributeSet(readNormalization.toSeq.flatMap(_.failableColumns).map(c => output(c.ordinal)))
 
   override def name: String = relation.table.name()
 

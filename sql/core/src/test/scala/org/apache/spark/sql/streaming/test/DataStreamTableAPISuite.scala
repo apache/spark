@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.{FakeV2Provider, FakeV2ProviderWithCustomSchema, InMemoryTableSessionCatalog}
 import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTable, InMemoryTableCatalog, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability, TableInfo, V2TableWithV1Fallback}
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, FieldReference, Transform}
@@ -196,6 +197,73 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
         val exists = spark.readStream.option("path", tempDir.getCanonicalPath).table(tblName)
           .queryExecution.analyzed.exists(_.isInstanceOf[StreamingRelationV2])
         assert(!exists)
+      }
+    }
+  }
+
+  for ((scanEnabled, standard, padding) <- Seq(
+      (true, true, true), (true, false, true), (true, false, false), (false, false, false))) {
+    test("SPARK-62533: CHAR/VARCHAR values from a V2 stream with file fallback " +
+        s"(scanEnabled=$scanEnabled, standard=$standard, padding=$padding)") {
+      withTempDir { dir =>
+        val input = new File(dir, "input")
+        val checkpoint = new File(dir, "checkpoint")
+        val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+          StructType.fromDDL("id INT, c CHAR(3), v VARCHAR(2)"))
+
+        // Check both ways a file batch can apply its own stricter checks: in its scan, or in a
+        // projection. On restart only the new file should be read, under the same analyzed policy.
+        val startInScan = if (!standard && padding) Seq(true, false) else Seq(true)
+        startInScan.zipWithIndex.foreach { case (inScan, id) =>
+          Seq((id, "a", "xy  ")).toDF("id", "c", "v").write.mode("append")
+            .parquet(input.getCanonicalPath)
+          val session = spark.newSession()
+          session.conf.set("spark.sql.catalog.teststream",
+            classOf[InMemoryStreamTableCatalog].getName)
+          session.sessionState.catalogManager.catalog("teststream")
+            .asInstanceOf[InMemoryStreamTableCatalog].registerFileFallback(input, "parquet", schema)
+          session.conf.set(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key, scanEnabled)
+          session.conf.set(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key, standard)
+          session.conf.set(SQLConf.READ_SIDE_CHAR_PADDING.key, padding)
+          session.conf.set(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key, false)
+          session.conf.set(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key, false)
+          val df = session.readStream.table("teststream.char_fallback")
+            .selectExpr("id", "hex(c)", "hex(v)")
+          assert(df.queryExecution.analyzed.exists(_.isInstanceOf[StreamingRelationV2]))
+          // With the switch off at analysis the V1 file reader keeps its stream-start semantics.
+          val standardAtStart = !standard
+          val check = if (scanEnabled) standard else standardAtStart
+          testStream(df)(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath, additionalConfs = Map(
+              SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+              SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardAtStart.toString,
+              SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")),
+            ProcessAllAvailable(),
+            CheckAnswer(Row(id, if (check || padding) "612020" else "61",
+              if (check) "7879" else "78792020")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62533: a CSV fallback reads first-class CHAR fields with a matching schema") {
+    withTempPath { input =>
+      Seq("1,abc", "2,a").toDF().coalesce(1).write.text(input.getCanonicalPath)
+      val schema = StructType.fromDDL("id INT, c CHAR(3)")
+      spark.sessionState.catalogManager.catalog("teststream")
+        .asInstanceOf[InMemoryStreamTableCatalog].registerFileFallback(input, "csv", schema)
+      for (scanEnabled <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> scanEnabled.toString,
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          val df = spark.readStream.table("teststream.char_fallback").selectExpr("octet_length(c)")
+          // A legacy CSV reader pads CHAR while parsing. The analyzed V2 raw read must not.
+          testStream(df)(ProcessAllAvailable(),
+            CheckAnswer(Row(3), Row(if (scanEnabled) 1 else 3)))
+        }
       }
     }
   }
@@ -1013,6 +1081,21 @@ class NonStreamV2Table(override val name: String)
 
 class InMemoryStreamTableCatalog extends InMemoryTableCatalog {
   import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+
+  def registerFileFallback(input: File, format: String, fileSchema: StructType): Unit = {
+    val ident = Identifier.of(Array.empty, "char_fallback")
+    tables.put(ident, new NonStreamV2Table(ident.name()) {
+      override def schema(): StructType = fileSchema
+      // A micro-batch must use the V1 file source, but analysis sees the V2 declaration.
+      override def capabilities(): util.Set[TableCapability] =
+        util.EnumSet.of(TableCapability.CONTINUOUS_READ)
+      override def v1Table: CatalogTable = super.v1Table.copy(
+        identifier = TableIdentifier(ident.name(), Some("default")),
+        schema = fileSchema,
+        provider = Some(format),
+        storage = CatalogStorageFormat.empty.copy(locationUri = Some(input.toURI)))
+    })
+  }
 
   override def createTable(
       ident: Identifier,

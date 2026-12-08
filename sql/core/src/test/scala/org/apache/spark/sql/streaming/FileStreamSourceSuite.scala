@@ -196,8 +196,7 @@ abstract class FileStreamSourceTest extends StreamTest with PrivateMethodTester 
 
   protected def getSourcesFromStreamingQuery(query: StreamExecution): Seq[FileStreamSource] = {
     query.logicalPlan.collect {
-      case StreamingExecutionRelation(source, _, _, _) if source.isInstanceOf[FileStreamSource] =>
-        source.asInstanceOf[FileStreamSource]
+      case StreamingExecutionRelation(source: FileStreamSource, _, _, _, _) => source
     }
   }
 

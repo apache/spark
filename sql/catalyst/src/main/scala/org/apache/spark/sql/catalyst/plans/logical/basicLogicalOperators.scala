@@ -508,12 +508,21 @@ object Union {
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
     childOutputs.transpose.map { attrs =>
       val firstAttr = attrs.head
+      val padding = CharVarcharUtils.StreamingCharPadding
       val nullable = attrs.exists(_.nullable)
-      val newDt = attrs.map(_.dataType).reduce(StructType.unionLikeMerge)
-      if (firstAttr.dataType == newDt) {
+      val metadata = attrs.iterator.map(_.metadata).reduce(padding.merge)
+      var changedField = false
+      val dt = attrs.iterator.map(_.dataType).reduce { (l, r) =>
+        val common = StructType.unionLikeMerge(l, r)
+        val annotated = padding.forAlternatives(common, l, r)
+        changedField ||= annotated ne common
+        annotated
+      }
+      // Runtime metadata does not participate in data type equality.
+      if (!changedField && (metadata eq firstAttr.metadata) && firstAttr.dataType == dt) {
         firstAttr.withNullability(nullable)
       } else {
-        AttributeReference(firstAttr.name, newDt, nullable, firstAttr.metadata)(
+        AttributeReference(firstAttr.name, dt, nullable, metadata)(
           firstAttr.exprId, firstAttr.qualifier)
       }
     }

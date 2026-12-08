@@ -9288,7 +9288,7 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, eligible V1, Hive and Data Source V2 batch scans pad CHAR values or " +
+      .doc("When true, eligible V1, Hive and Data Source V2 scans pad CHAR values or " +
         "check CHAR/VARCHAR lengths as they read. Other reads keep the projection above the " +
         "scan. For V1 sources, whether an invalid value on a filtered-out row raises an error " +
         "depends on when the reader accesses it.")

@@ -245,8 +245,9 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
         throw QueryCompilationErrors.queryNameNotSpecifiedForMemorySinkError()
       }
       val sink = new MemorySink()
-      val resultDf = Dataset.ofRows(ds.sparkSession,
-        MemoryPlan(sink, DataTypeUtils.toAttributes(ds.schema)))
+      val resultPlan = MemoryPlan(sink, DataTypeUtils.toAttributes(ds.schema))
+      resultPlan.setAnalyzed()
+      val resultDf = Dataset.ofRows(ds.sparkSession, resultPlan)
       val recoverFromCheckpoint = outputMode == OutputMode.Complete()
       val query = startQuery(sink, extraOptions, recoverFromCheckpoint = recoverFromCheckpoint,
         catalogTable = catalogTable)

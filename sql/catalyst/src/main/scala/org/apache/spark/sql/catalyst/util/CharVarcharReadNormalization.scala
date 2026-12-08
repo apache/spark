@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringHelper, StringType, StructType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -117,9 +117,11 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *    in source order. Local scans and V1 fallback can pad; only native row-only batch scans run
  *    length checks in the scan. In padding mode, V2 batch readers may be offered filters with
  *    explicit padding on top-level CHAR columns analyzed without first-class CHAR/VARCHAR types.
+ *  - V2 streaming scans keep the mode captured at analysis. Filters on normalized values stay
+ *    in Spark; checks that a filter or expression may skip run only when the value is used.
  *
- * Hive and V2 restore the projection before optimization for other query shapes, excluded rules,
- * or optimizer and planner extensions. This preserves which values are decoded and checked.
+ * Hive and V2 batch reads restore the projection before optimization for other query shapes,
+ * excluded rules, or optimizer and planner extensions. This preserves decoding and check order.
  *
  * The descriptor holds no attributes, so it does not depend on the attribute IDs of the scan.
  * It is only valid for the output it was derived from, which a scan passes where the layout of
@@ -189,6 +191,26 @@ private[sql] case class CharVarcharReadNormalization(
   /** All columns to normalize are CHAR or VARCHAR, not structs, arrays or maps containing them. */
   def isTopLevel: Boolean =
     columns.forall(c => c.rawType.isInstanceOf[CharType] || c.rawType.isInstanceOf[VarcharType])
+
+  private lazy val mapKeyColumns: Seq[NormalizedColumn] = columns.filter { column =>
+    column.rawType.existsRecursively {
+      case m: MapType => CharVarcharReadNormalization.needsNormalization(m.keyType, mode)
+      case _ => false
+    }
+  }
+
+  /** Whether normalizing a referenced column can make distinct map keys equal. */
+  def normalizesMapKeys(output: Seq[Attribute], references: AttributeSet): Boolean =
+    mapKeyColumns.exists(c => references.contains(output(c.ordinal)))
+
+  /** Columns whose length check or duplicate map key check can fail on read. */
+  def failableColumns: Seq[NormalizedColumn] = mode match {
+    case CharVarcharReadMode.Check => columns
+    case CharVarcharReadMode.Padding if mapKeyColumns.nonEmpty &&
+        SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY) == SQLConf.MapKeyDedupPolicy.EXCEPTION =>
+      mapKeyColumns
+    case _ => Nil
+  }
 
   /**
    * Whether a scan can normalize its columnar batches as well as its rows. It can if each column

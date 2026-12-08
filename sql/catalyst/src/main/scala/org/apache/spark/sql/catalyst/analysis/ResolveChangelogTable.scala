@@ -141,7 +141,7 @@ object ResolveChangelogTable extends Rule[LogicalPlan] {
       }
       changelogOutput(updatedRel, rel, table.name())
 
-    case rel @ StreamingRelationV2(_, _, table: ChangelogTable, _, _, _, _, _, _)
+    case rel @ StreamingRelationV2(_, _, table: ChangelogTable, _, _, _, _, _, _, _, _)
         if !table.resolved =>
       val changelog = table.changelog
       val resolvedRel = rel.copy(table = table.copy(resolved = true))

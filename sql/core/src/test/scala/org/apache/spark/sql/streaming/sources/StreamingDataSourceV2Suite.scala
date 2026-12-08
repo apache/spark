@@ -17,10 +17,14 @@
 
 package org.apache.spark.sql.streaming.sources
 
+import java.io.ByteArrayOutputStream
 import java.util
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.sql.{DataFrame, SQLContext}
+import org.apache.spark.sql.{DataFrame, ForeachWriter, Row, SQLContext}
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{SessionConfigSupport, SupportsRead, SupportsWrite, Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.catalog.TableCapability._
 import org.apache.spark.sql.connector.expressions.Transform
@@ -31,12 +35,12 @@ import org.apache.spark.sql.connector.write.streaming.{StreamingDataWriterFactor
 import org.apache.spark.sql.execution.datasources.DataSource
 import org.apache.spark.sql.execution.streaming.ContinuousTrigger
 import org.apache.spark.sql.execution.streaming.Sink
-import org.apache.spark.sql.execution.streaming.runtime.{RateStreamOffset, StreamingQueryWrapper}
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, MemoryStreamTable, RateStreamOffset, StreamingQueryWrapper}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SimpleTableProvider
 import org.apache.spark.sql.sources.{DataSourceRegister, StreamSinkProvider}
 import org.apache.spark.sql.streaming.{OutputMode, StreamingQuery, StreamTest, Trigger}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{CharType, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.util.Utils
@@ -354,6 +358,76 @@ class StreamingDataSourceV2Suite extends StreamTest {
       val sink = v2Query.asInstanceOf[StreamingQueryWrapper].streamingQuery.sink
       assert(sink.isInstanceOf[Table])
       assert(sink.columns.isEmpty)
+    }
+  }
+
+  private def charStream(tableSchema: StructType, value: String): DataFrame = {
+    import testImplicits._
+    val input = MemoryStream[String]
+    input.addData(value)
+    val table = new MemoryStreamTable(input) {
+      override def schema(): StructType = tableSchema
+    }
+    Dataset.ofRows(spark, StreamingRelationV2.create(None, table.name(), table,
+      CaseInsensitiveStringMap.empty(), None, None, None))
+  }
+
+  for (enabled <- Seq(false, true)) {
+    test(s"SPARK-62533: a connector's annotated STRING stays STRING (inScan=$enabled)") {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> enabled.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        val schema = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+          StructType.fromDDL("value CHAR(3)"))
+        val df = charStream(schema, "x")
+        assert(df.schema("value").dataType == StringType)
+        testStream(df)(ProcessAllAvailable(), CheckAnswer(Row(if (enabled) "x  " else "x")))
+      }
+    }
+  }
+
+  for (sink <- Seq("foreach", "memory", "console")) {
+    test(s"SPARK-62533: $sink keeps the analyzed first-class CHAR after a config change") {
+      val rows = spark.sparkContext.collectionAccumulator[String]
+      val writer = withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        val df = charStream(StructType.fromDDL("value CHAR(3)"), "xyz")
+        assert(df.schema("value").dataType == CharType(3))
+        val stream = df.writeStream.trigger(Trigger.AvailableNow())
+        sink match {
+          case "foreach" => stream.foreach(new ForeachWriter[Row] {
+            override def open(partitionId: Long, epochId: Long): Boolean = true
+            override def process(row: Row): Unit = rows.add(row.getString(0))
+            override def close(errorOrNull: Throwable): Unit = {}
+          })
+          case "memory" => stream.format("memory").queryName("char_result")
+          case "console" => stream.format("console")
+        }
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+        withTempDir { checkpoint =>
+          withTempView("char_result") {
+            val printed = new ByteArrayOutputStream()
+            Console.withOut(printed) {
+              val q = writer.option("checkpointLocation", checkpoint.getCanonicalPath).start()
+              try {
+                assert(q.awaitTermination(streamingTimeout.toMillis))
+              } finally {
+                q.stop()
+              }
+            }
+            sink match {
+              case "foreach" => assert(rows.value == util.List.of("xyz"))
+              case "memory" => checkAnswer(spark.table("char_result"), Row("xyz"))
+              case "console" => assert(printed.toString.contains("xyz"))
+            }
+          }
+        }
+      }
     }
   }
 
