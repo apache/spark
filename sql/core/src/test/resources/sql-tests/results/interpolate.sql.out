@@ -256,19 +256,20 @@ org.apache.spark.sql.AnalysisException
 SELECT device_id, ts, v,
   INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
     ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
-  INTERPOLATE_BFILL(v) OVER w AS bfill
+  INTERPOLATE_BFILL(v) OVER w AS bfill,
+  INTERPOLATE_LINEAR(v) OVER w AS linear
 FROM readings
 WINDOW w AS (PARTITION BY device_id ORDER BY ts
   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
 ORDER BY device_id, ts
 -- !query schema
-struct<device_id:string,ts:timestamp_ntz,v:int,ffill:int,bfill:int>
+struct<device_id:string,ts:timestamp_ntz,v:int,ffill:int,bfill:int,linear:int>
 -- !query output
-p1	NULL	20	20	20
-p1	2026-01-01 00:00:00	NULL	NULL	10
-p1	2026-01-01 00:15:00	10	10	10
-p2	2026-01-01 00:00:00	NULL	NULL	30
-p2	2026-01-01 00:15:00	30	30	30
+p1	NULL	20	20	20	20
+p1	2026-01-01 00:00:00	NULL	NULL	10	NULL
+p1	2026-01-01 00:15:00	10	10	10	10
+p2	2026-01-01 00:00:00	NULL	NULL	30	NULL
+p2	2026-01-01 00:15:00	30	30	30	30
 
 
 -- !query

@@ -175,9 +175,10 @@ object InterpolateBFillExpressionBuilder extends InterpolateFunctionBuilder {
       first non-NULL value after it in the window order, or NULL if one of them is missing.
       For integer and DECIMAL values the result is exact, rounded half away from zero to the type
       of `expr`. FLOAT and DOUBLE values are computed in DOUBLE. The window must have exactly one
-      ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame. A row with a
-      NULL ORDER BY value keeps its value and is not used to fill other rows. When several rows
-      share an ORDER BY value, it is not defined which of them a fill uses.
+      ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame other than
+      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, which it gets when none is
+      written. A row with a NULL ORDER BY value keeps its value and is not used to fill other
+      rows. When several rows share an ORDER BY value, it is not defined which of them a fill uses.
   """,
   arguments = """
     Arguments:

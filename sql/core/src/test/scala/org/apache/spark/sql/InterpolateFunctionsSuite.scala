@@ -650,7 +650,7 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
   test("a written frame of the whole partition in rows is allowed, as LEAD and LAG allow theirs") {
     withReadings {
       val frame = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
-      Seq("interpolate_ffill", "interpolate_bfill").foreach { f =>
+      functions.foreach { f =>
         val expected = sql(s"SELECT p, ts, $f(v) OVER (PARTITION BY p ORDER BY ts) FROM readings")
           .collect().toSeq
         checkAnswer(
