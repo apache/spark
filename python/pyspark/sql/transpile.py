@@ -378,9 +378,9 @@ class CatalystTranspiler(AbstractTranspiler):
                 return name in self._nonnull_params
             case ast.Call(func=ast.Name(id="len"), args=[arg], keywords=[]):
                 return self._is_nonnull_node(params, arg)
-            case ast.Call(
-                func=ast.Attribute(attr=method), args=args, keywords=[]
-            ) if method in _STRING_METHODS and len(args) == _STRING_METHODS[method][1]:
+            case ast.Call(func=ast.Attribute(attr=method), args=args, keywords=[]) if (
+                method in _STRING_METHODS and len(args) == _STRING_METHODS[method][1]
+            ):
                 return True
             case _:
                 return False
