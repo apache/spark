@@ -3457,7 +3457,11 @@ class SparkConnectPlanner(
     fun.getDataSourceCase match {
       case proto.CommonInlineUserDefinedDataSource.DataSourceCase.PYTHON_DATA_SOURCE =>
         val ds = fun.getPythonDataSource
-        val dataSource = UserDefinedPythonDataSource(transformPythonDataSource(ds))
+        // A client that does not set the lookup fields registers no lookup support.
+        val dataSource = UserDefinedPythonDataSource(
+          transformPythonDataSource(ds),
+          implementsLookupReader = ds.getImplementsLookupReader,
+          implementsReader = ds.getImplementsReader)
         session.dataSource.registerPython(fun.getName, dataSource)
       case other =>
         throw InvalidInputErrors.invalidOneOfField(other, fun.getDescriptorForType)
