@@ -1109,7 +1109,12 @@ private[spark] class AppStatusListener(
 
     // Update the block entry in the RDD info, keeping track of the deltas above so that we
     // can update the executor information too.
-    liveRDDs.get(block.rddId).foreach { rdd =>
+    liveRDDs.get(block.rddId).filter { rdd =>
+      // BlockManager also reports a block as removed when storing it fails, even if the
+      // executor does not have the block.
+      storageLevel.isValid ||
+        rdd.getPartitions().get(block.name).exists(_.executors.contains(executorId))
+    }.foreach { rdd =>
       val partition = rdd.partition(block.name)
 
       val executors = if (storageLevel.isValid) {
