@@ -53,9 +53,8 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("materialization appends the engine-owned reserved metadata column when the user " +
     "schema omits it") {
-    // The user declares only the logical data columns and omits the engine-owned reserved
-    // metadata column. Materialization must append it so the created target has exactly what the
-    // AUTO CDC MERGE writes; otherwise the MERGE fails with an unresolved metadata column.
+    // A data-only declaration omits the reserved metadata column; materialization appends the
+    // engine-owned shape so the created target matches what the AUTO CDC MERGE writes.
     val declaredSchema = new StructType()
       .add("id", IntegerType, nullable = false)
       .add("name", StringType)
@@ -91,12 +90,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("materialization matches the reserved metadata column through the flow's effective case " +
     "sensitivity, not the session's") {
-    // The session is case-sensitive, but the flow sets spark.sql.caseSensitive=false, so the
-    // flow's effective analysis is case-insensitive -- the same resolver the AUTO CDC MERGE uses.
-    // A user who declares the reserved column as __SPARK_AUTOCDC_METADATA (upper case) is then
-    // declaring the engine-owned column, so materialization must recognize it as reserved and end
-    // up with a single engine-owned column, not keep the upper-case one and append a lower-case
-    // duplicate. Matching against the session resolver (case-sensitive) here would leave two.
+    // Flow sets caseSensitive=false while the session is case-sensitive. A declared upper-case
+    // __SPARK_AUTOCDC_METADATA must be recognized as the reserved column under the flow's resolver,
+    // leaving exactly one engine-owned column; the session resolver would leave a duplicate.
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       val declaredSchema = new StructType()
         .add("id", IntegerType, nullable = false)
@@ -124,9 +120,7 @@ class AutoCdcReservedColumnMaterializationSuite
 
       val reserved = spark.table(s"$catalog.$namespace.target").schema.fieldNames
         .filter(_.toLowerCase(Locale.ROOT).startsWith(AutoCdcReservedNames.prefix))
-      // Exactly one reserved column (no duplicate), which is the point of the effective-resolver
-      // fix. Its spelling is the one the user declared -- the engine substitutes only the type,
-      // keeping the declared casing and position.
+      // Exactly one reserved column, spelled as declared (the engine substitutes only the type).
       assert(reserved.length == 1,
         "expected exactly one engine-owned metadata column, got " + reserved.mkString(", "))
       checkAnswer(
@@ -138,11 +132,8 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("materialization keeps a differently-cased user column distinct from the engine's " +
     "reserved column when the flow is case-sensitive") {
-    // Reverse of the previous test: the session is case-insensitive but the flow sets
-    // spark.sql.caseSensitive=true. Under the flow's case-sensitive analysis a user-declared
-    // __SPARK_AUTOCDC_METADATA is a genuinely distinct column from the engine's lower-case
-    // __spark_autocdc_metadata, so both survive. The engine still owns and writes only the
-    // lower-case column (appended nullable); the user's upper-case column is left unpopulated.
+    // Reverse: session case-insensitive, flow case-sensitive. The declared upper-case column is
+    // distinct from the engine's lower-case one, so both survive; the engine writes only its own.
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
       val userColName = AutoCdcReservedNames.cdcMetadataColName.toUpperCase(Locale.ROOT)
       val declaredSchema = new StructType()
@@ -176,9 +167,8 @@ class AutoCdcReservedColumnMaterializationSuite
       assert(
         schema.fieldNames.contains(AutoCdcReservedNames.cdcMetadataColName),
         schema.fieldNames.mkString(", "))
-      // Read under case-sensitive analysis so the two case-differing columns stay distinct. The
-      // engine writes its metadata to the lower-case column; the user's upper-case column is left
-      // unpopulated (null).
+      // Read under case-sensitive analysis so the two columns stay distinct; the user's
+      // upper-case column is unpopulated (null).
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
         checkAnswer(
           spark.table(s"$catalog.$namespace.target"),
@@ -190,10 +180,8 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("a same-graph downstream SELECT * sees the target's materialized schema, including the " +
     "engine-owned reserved column") {
-    // The target declares a data-only schema (omits the reserved metadata column). A downstream
-    // dataset in the same graph reads it with SELECT *. Its plan-time view of the target (through
-    // VirtualTableInput) must match the schema the target is actually materialized with, otherwise
-    // the plan carries the 3-column declaration while execution reads the 4-column table.
+    // The target declares a data-only schema. A same-graph SELECT * must see the schema the
+    // target is materialized with (4 columns), not the 3-column declaration.
     val declaredSchema = new StructType()
       .add("id", IntegerType, nullable = false)
       .add("name", StringType)
@@ -226,9 +214,8 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("the engine-owned reserved column is nullable when the user declares a data-only schema, " +
     "matching the omitted-schema path") {
-    // A target created from a data-only declaration must get the same nullable metadata column as
-    // one created with no declared schema (that path materializes the inferred schema asNullable),
-    // so adding or removing a declaration between runs does not surface as a nullability change.
+    // A data-only declaration must yield the same nullable metadata column as the no-declaration
+    // path, so toggling a declaration between runs is not a nullability change.
     val declaredSchema = new StructType()
       .add("id", IntegerType, nullable = false)
       .add("version", LongType, nullable = false)
@@ -249,9 +236,8 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("a data-only declaration on an already-materialized target is stable across an " +
     "incremental re-run") {
-    // The second run reaches the target through evolveTable/mergeWithExistingSchema rather than a
-    // fresh create. Because the declared-schema path produces the same engine-owned shape the
-    // target already carries, the schema must not churn between runs.
+    // The second run evolves the existing target rather than creating it. The declared-schema
+    // path produces the same engine-owned shape, so the schema must not churn between runs.
     val declaredSchema = new StructType()
       .add("id", IntegerType, nullable = false)
       .add("version", LongType, nullable = false)
@@ -277,11 +263,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("an already-materialized target's reserved-column casing is preserved for a " +
     "case-sensitive downstream SELECT *") {
-    // Upgrade path: a target already exists in the catalog with the reserved metadata column
-    // declared upper-cased (allowed under case-insensitive AUTO CDC). evolveTable merges that
-    // existing spelling in, so the read path must report the SAME casing, otherwise a
-    // case-sensitive downstream `SELECT *` plans the canonical lower-case name and cannot resolve
-    // the upper-case column the target actually has.
+    // Upgrade path: the target already carries the reserved column upper-cased (allowed under
+    // case-insensitive AUTO CDC). The read path must preserve that casing so a case-sensitive
+    // downstream SELECT * can resolve the column the target actually has.
     val upperMeta = AutoCdcReservedNames.cdcMetadataColName.toUpperCase(Locale.ROOT)
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
@@ -322,14 +306,10 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("an already-materialized target with an upper-cased reserved column rejects a data-only " +
     "declaration that omits it") {
-    // Upgrade path, the omitted-declaration case: a target already exists with the reserved
-    // metadata column upper-cased (allowed under case-insensitive AUTO CDC). The user adopts the
-    // new data-only declaration and drops the column, so this run resolves it to the canonical
-    // lower-case name while the incremental merge keeps the existing upper-case one. A
-    // case-sensitive downstream `SELECT *` could not match the two names, so the run is rejected
-    // up front with an actionable error rather than left to fail opaquely during execution.
-    // Reconciling at analysis time is not possible: the read path cannot see the existing catalog
-    // casing, nor whether this run keeps it (incremental) or rewrites it to canonical (refresh).
+    // Upgrade path, omitted-declaration case: the existing target has the column upper-cased, but
+    // dropping the declaration resolves it to the canonical lower-case name. The drift is rejected
+    // up front with an actionable error. Analysis-time reconciliation is not possible: the read
+    // path cannot see the existing catalog casing.
     val upperMeta = AutoCdcReservedNames.cdcMetadataColName.toUpperCase(Locale.ROOT)
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
@@ -368,11 +348,8 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("an already-materialized target's reserved-column nested casing is preserved for a " +
     "case-sensitive downstream SELECT *") {
-    // Upgrade path at the nested level: the target already carries the reserved metadata column
-    // with its nested fields declared upper-cased (allowed under case-insensitive AUTO CDC).
-    // evolveTable merges that existing spelling in, so the read path must report the same nested
-    // casing, otherwise a case-sensitive downstream `SELECT *` plans the canonical lower-case
-    // nested names and cannot resolve the upper-case fields the target actually has.
+    // Upgrade path at the nested level: the target's reserved nested fields are upper-cased. The
+    // read path must preserve that casing for a case-sensitive downstream SELECT *.
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val upperDel = Scd1BatchProcessor.cdcDeleteSequenceFieldName.toUpperCase(Locale.ROOT)
     val upperUps = Scd1BatchProcessor.cdcUpsertSequenceFieldName.toUpperCase(Locale.ROOT)
@@ -415,12 +392,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("an already-materialized target with upper-cased reserved nested fields rejects a " +
     "data-only declaration that omits the metadata column") {
-    // Upgrade path, the omitted-declaration case at the nested level: the target already carries
-    // the reserved metadata column with upper-cased nested fields. The user adopts a data-only
-    // declaration and drops the column, so this run resolves the nested fields to their canonical
-    // lower-case names while the incremental merge keeps the existing upper-case ones. A
-    // case-sensitive downstream `SELECT *` could not match the two, so the run is rejected up front
-    // with the same actionable error used for the outer column.
+    // Upgrade path, omitted-declaration case at the nested level: the existing nested fields are
+    // upper-cased, but dropping the declaration resolves them lower-case. The drift is rejected
+    // with the same actionable error as the outer column.
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val upperDel = del.toUpperCase(Locale.ROOT)
@@ -460,12 +434,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("a declared reserved column's array-of-struct nested casing is preserved for a " +
     "case-sensitive downstream SELECT *") {
-    // A sequence field takes the SEQUENCE BY type, which can be ARRAY<STRUCT<...>>. A declared
-    // reserved column may spell the array's nested fields in a different case under
-    // case-insensitive AUTO CDC. Reconciliation has to preserve that declared spelling through the
-    // array element, otherwise the read path reports the engine's canonical lower-case name and a
-    // case-sensitive downstream SELECT * cannot resolve the field the target actually has. No
-    // existing target or upgrade is needed; the fresh declared schema alone exercises it.
+    // A SEQUENCE BY type can be ARRAY<STRUCT<...>>. Reconciliation must preserve a declared
+    // nested-field spelling through the array element so a case-sensitive downstream SELECT * can
+    // resolve it. A fresh declared schema alone exercises this (no existing target needed).
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
@@ -508,10 +479,8 @@ class AutoCdcReservedColumnMaterializationSuite
   }
 
   test("materialization preserves a user COMMENT on a declared reserved metadata column") {
-    // A declared schema may list the engine-owned reserved metadata column to attach metadata such
-    // as a COMMENT. reconcileReservedField builds the materialized column from the declared field,
-    // substituting only the engine's type and nullability, so the comment must survive onto the
-    // created target rather than be dropped.
+    // A declared reserved column may carry a COMMENT. Reconciliation keeps the declared field's
+    // metadata (substituting only the engine type/nullability), so the comment must survive.
     val declaredSchema = new StructType()
       .add("id", IntegerType, nullable = false)
       .add("version", LongType, nullable = false)
@@ -543,9 +512,8 @@ class AutoCdcReservedColumnMaterializationSuite
   }
 
   test("materialization appends engine nested fields a declared reserved column omits") {
-    // A declared reserved metadata column may list only some of the engine's nested fields.
-    // reconcileReservedStruct appends the omitted ones so the created target carries the full
-    // engine-owned struct the AUTO CDC MERGE writes.
+    // A declared reserved column may list only some of the engine's nested fields; reconciliation
+    // appends the omitted ones so the target carries the full engine-owned struct.
     val partialMetadata = new StructType()
       .add(Scd1BatchProcessor.cdcUpsertSequenceFieldName, LongType)
     val declaredSchema = new StructType()
@@ -573,11 +541,8 @@ class AutoCdcReservedColumnMaterializationSuite
     val metaStruct = spark.table(s"$catalog.$namespace.target").schema
       .find(_.name == AutoCdcReservedNames.cdcMetadataColName).get
       .dataType.asInstanceOf[StructType]
-    // The appended field must land in the engine's order. Reconciliation normalizes every reserved
-    // struct to the engine's field order, not the declaration's: the same code governs the nested
-    // sequencing struct, where order is load-bearing (SCD1 compares sequencing values positionally
-    // and the target's recorded sequencing type must match the flow's), so a declared-order layout
-    // would break those comparisons. This pins the ordering at the metadata level (SPARK-58118).
+    // Reconciliation normalizes every reserved struct to the engine's field order, not the
+    // declaration's. This pins the ordering at the metadata level (SPARK-58118).
     assert(
       metaStruct.fieldNames.toSeq == Seq(
         Scd1BatchProcessor.cdcDeleteSequenceFieldName,
@@ -588,14 +553,10 @@ class AutoCdcReservedColumnMaterializationSuite
   }
 
   test("a partial declaration of a struct sequencing field keeps the engine's nested field order") {
-    // When SEQUENCE BY yields a struct, the reserved upsertSequence/deleteSequence fields are
-    // themselves structs, and SCD1 compares them positionally (struct ordering is name-blind). A
-    // declared reserved column may list the sequencing sub-struct partially, or in a different
-    // order. If reconciliation kept declared order, the target would store the sequencing struct
-    // in a different field order than the engine-ordered microbatch: the recorded sequencing type
-    // then diverges from the flow's (breaking incremental re-runs, see the two-run test below) and
-    // the positional comparison mis-pairs the fields. Reconciliation must emit the engine's field
-    // order so the stored struct matches what the merge compares against (SPARK-58118).
+    // When SEQUENCE BY yields a struct, SCD1 compares the sequencing struct positionally (ordering
+    // is name-blind). A partial or reordered declaration must still materialize in the engine's
+    // field order, or the stored struct mis-pairs against the engine-ordered microbatch
+    // (SPARK-58118).
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     // The engine's sequencing struct is STRUCT<major, minor>; the declaration lists only `minor`.
@@ -638,10 +599,8 @@ class AutoCdcReservedColumnMaterializationSuite
   }
 
   test("a reordered full declaration of a struct sequencing field is normalized to engine order") {
-    // The declaration lists BOTH sequencing sub-fields, but swapped relative to the engine. The
-    // field order of an engine-owned sequencing struct is not user-chosen: SCD1 compares it
-    // positionally, so reconciliation must emit the engine's order regardless of the declared order
-    // (SPARK-58118).
+    // The declaration lists both sequencing sub-fields swapped. Reconciliation must still emit the
+    // engine's order, since SCD1 compares positionally (SPARK-58118).
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
     // Engine sequencing struct is STRUCT<major, minor>; declared swapped as <minor, major>.
     val reorderedUpsert = new StructType().add("minor", LongType).add("major", LongType)
@@ -674,10 +633,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("a partial declaration of an array-of-struct sequencing field keeps the engine's element " +
     "field order") {
-    // SEQUENCE BY can yield ARRAY<STRUCT<...>>, which SCD1 compares element-wise and positionally,
-    // so the array's element struct carries the same reorder hazard as a plain struct. The reserved
-    // array element may be declared partially; reconciliation recurses through the array and must
-    // keep the engine's element field order (SPARK-58118).
+    // SEQUENCE BY can yield ARRAY<STRUCT<...>>, compared element-wise and positionally.
+    // Reconciliation recurses through the array and must keep the engine's element field order
+    // (SPARK-58118).
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     // Engine element struct is STRUCT<major, minor>; the declaration lists only `minor`.
@@ -720,13 +678,10 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("a declared COMMENT on a nested reserved sequencing field survives the engine-order " +
     "rebuild") {
-    // reconcileReservedStruct rebuilds a declared reserved struct in the engine's field order,
-    // routing each matched declared field through reconcileReservedField, which keeps the declared
-    // field's name AND metadata (comment) while taking the engine's type/nullability. A declaration
-    // may carry a COMMENT on a NESTED sequencing field; rebuilding in engine order must not drop it
-    // (rebuilding from the engine side instead of the declared field is the nested-metadata-drop
-    // hazard). SEQUENCE BY yields STRUCT<major, minor>; the declaration lists only `minor`, with a
-    // comment, so this also exercises the engine-order append of `major` (SPARK-58118).
+    // A declaration may carry a COMMENT on a NESTED sequencing field. The engine-order rebuild
+    // must keep that comment (rebuilding from the engine side instead of the declared field is the
+    // nested-metadata-drop hazard). The declaration lists only `minor` with a comment, so this also
+    // exercises the engine-order append of `major` (SPARK-58118).
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
     val partialUpsert = new StructType()
       .add("minor", LongType, nullable = true, "minor tiebreak")
@@ -765,21 +720,13 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("a partial struct-sequencing declaration supports an incremental re-run and keeps the " +
     "newer row") {
-    // SPARK-58118 end-to-end across two runs. SEQUENCE BY yields STRUCT<major, minor>; the reserved
-    // upsertSequence is declared partially (only `minor`). A single MemoryStream is shared across
-    // both runs so the streaming checkpoint resumes cleanly and run 2's event is processed as a
-    // genuine second microbatch against the row run 1 persisted. (A fresh stream per run would make
-    // run 2 re-consume offset 0, which the checkpoint already recorded, so no event would merge and
-    // the final assertion would hold vacuously.)
-    //
-    // Run 1 writes the newer row (major 10). Run 2 delivers an older event (major 9 < 10) that is
-    // actually merged against the persisted row and must lose the sequencing comparison, leaving
-    // the newer row in place. The assertion exercises both halves of the fix: the target records
-    // the sequencing struct in engine order STRUCT<major, minor>, so run 2 does not trip
-    // AUTOCDC_INVALID_STATE.SEQUENCING_TYPE_DRIFT, and that order makes the positional compare pair
-    // major with major, so (9, 100) correctly loses to the persisted (10, 1). On the old
-    // declared-first order the target would record STRUCT<minor, major> and run 2 would fail with
-    // SEQUENCING_TYPE_DRIFT -- the negative control that keeps this test honest.
+    // SPARK-58118 end-to-end across two runs, upsertSequence declared partially (only `minor`). A
+    // single MemoryStream is shared across both runs so run 2's older event merges as a genuine
+    // second microbatch against the row run 1 persisted; a fresh stream per run would re-consume
+    // offset 0 and merge nothing, so the assertion would pass vacuously. The engine-order
+    // STRUCT<major, minor> lets run 2's older (9, 100) lose to the persisted (10, 1); the old
+    // declared-first order would record STRUCT<minor, major> and fail SEQUENCING_TYPE_DRIFT -- the
+    // negative control.
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
     val partialUpsert = new StructType().add("minor", LongType)
     val metadataType = new StructType().add(ups, partialUpsert)
@@ -817,14 +764,10 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("a same-graph downstream reader surfaces a case-duplicate reserved declaration as a " +
     "user-facing error, not an internal error") {
-    // VirtualTableInput.load reconciles the declared reserved column on the read path during flow
-    // analysis, which runs before GraphValidations.validateUserSpecifiedSchemas. A malformed
-    // declaration -- here two case-differing reserved columns that both resolve to the single
-    // engine-owned column under case-insensitive analysis -- must surface as the user-facing
-    // AUTOCDC_INVALID_RESERVED_SCHEMA.DUPLICATE_COLUMN, not an opaque internal error from
-    // appendEngineOwnedReservedFields's defense-in-depth guard (SPARK-58118). The downstream reader
-    // is what forces the read path during analysis; without it, validateUserSpecifiedSchemas would
-    // already raise the clean error.
+    // Two case-differing reserved columns that both resolve to the single engine-owned column
+    // under case-insensitive analysis must surface as the user-facing
+    // AUTOCDC_INVALID_RESERVED_SCHEMA.DUPLICATE_COLUMN, not an opaque internal error. The
+    // downstream reader forces the read path during analysis, where it is caught (SPARK-58118).
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
       val meta = AutoCdcReservedNames.cdcMetadataColName
       val upperMeta = meta.toUpperCase(Locale.ROOT)
@@ -860,14 +803,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("SPARK-58118: a consumer-only refresh is rejected when an excluded target's reserved " +
     "column casing drifts from the canonical name") {
-    // Selective-refresh variant of "an already-materialized target with an upper-cased reserved
-    // column rejects a data-only declaration that omits it". There the target is refreshed, so the
-    // casing-drift guard in its materialization fires. Here the user refreshes ONLY a downstream
-    // case-sensitive `SELECT *` and leaves the target out of the run, so that guard never runs for
-    // the target. The target still exists with the reserved column upper-cased, while this run
-    // resolves the omitted column to the canonical lower-case name and plans `copy` against it, so
-    // the drift must be rejected up front rather than surface as an opaque failure when `copy`
-    // reanalyzes its read against the upper-cased target at execution.
+    // Selective-refresh variant: the user refreshes ONLY the downstream case-sensitive SELECT *
+    // and leaves the target out of the run, so the target's own casing-drift guard never fires.
+    // The drift against the excluded upper-cased target must still be rejected up front.
     val upperMeta = AutoCdcReservedNames.cdcMetadataColName.toUpperCase(Locale.ROOT)
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
@@ -920,10 +858,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("SPARK-58118: a persisted-view consumer is rejected when an excluded target's reserved " +
     "column casing drifts from the canonical name") {
-    // Same drift as the consumer-only refresh case, but the downstream reader is a PERSISTED VIEW.
-    // materializeViews republishes every persisted view on each run regardless of the refresh
-    // selection, and its plan is built against the target's read-path schema, so the drift must be
-    // rejected even though the view is not a materialized table (and so not in the refresh set).
+    // Same drift, but the downstream reader is a PERSISTED VIEW, which republishes on every run
+    // regardless of the refresh selection. The drift must be rejected even though the view is not
+    // in the refresh set.
     val upperMeta = AutoCdcReservedNames.cdcMetadataColName.toUpperCase(Locale.ROOT)
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
@@ -976,16 +913,10 @@ class AutoCdcReservedColumnMaterializationSuite
   test("SPARK-58118: reconciling an unchanged declared reserved column does not force a nested " +
     "NOT NULL sequencing field nullable, so an existing target evolves without an unsupported " +
     "nested-array schema change") {
-    // Nullability upgrade case. A sequencing type can be ARRAY<ARRAY<STRUCT<ordinal: BIGINT>>>
-    // (SEQUENCE BY array(array(named_struct('ordinal', coalesce(version, 0L)))) keeps `ordinal`
-    // non-null). A target already materialized from such a declaration carries the reserved
-    // metadata column with that nested NOT NULL field. Reconciling the unchanged declaration must
-    // not relax the declared nested nullability to match an `asNullable` engine shape: evolveTable
-    // diffs the persisted schema against the reconciled one, and a nullability change beneath two
-    // array levels is rejected by diffSchemas as an unsupported nested-complex-type evolution
-    // (PIPELINE_NESTED_COMPLEX_TYPE_SCHEMA_EVOLUTION_UNSUPPORTED). The engine owns and writes the
-    // column, so the reconciled nested nullability must follow the engine's actual inference (here,
-    // non-null) rather than a blanket asNullable.
+    // Reconciling an unchanged declaration must not relax a declared NOT NULL nested sequencing
+    // field to a blanket asNullable: a nullability change beneath two array levels is an
+    // unsupported nested-complex-type evolution. The reconciled nullability must follow the
+    // engine's actual inference (here, non-null).
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName
@@ -1025,19 +956,16 @@ class AutoCdcReservedColumnMaterializationSuite
       "reconciliation must preserve the declared NOT NULL nested sequencing field, but it was " +
         "forced nullable")
 
-    // evolveTable diffs the persisted (pre-existing) schema against the reconciled one; with the
-    // nested nullability preserved this must not raise the unsupported nested-array evolution.
+    // With the nested nullability preserved, diffing the persisted schema against the reconciled
+    // one must not raise the unsupported nested-array evolution.
     SchemaInferenceUtils.diffSchemas(currentSchema = declaredSchema, targetSchema = reconciled)
   }
 
   test("SPARK-58118: reconciliation preserves a declared nested field's spelling inside the SCD1 " +
     "__VERSION_MAP value, so a case-sensitive same-graph reader resolves it") {
-    // For a struct SEQUENCE BY the SCD1 metadata carries __VERSION_MAP: MAP<STRING, STRUCT<...>>. A
-    // case-insensitive declaration may spell the map's value field in a different case.
-    // reconcileReservedType must descend the map value and keep that declared spelling; otherwise
-    // the materialized target, and the analysis-time read path that reconciles the same way, carry
-    // the engine's canonical lower-case name, and a case-sensitive same-graph SELECT * cannot
-    // resolve the field the target declared (SPARK-58118).
+    // For a struct SEQUENCE BY the SCD1 metadata carries __VERSION_MAP: MAP<STRING, STRUCT<...>>.
+    // Reconciliation must descend the map value and keep a declared case-only spelling, or a
+    // case-sensitive same-graph SELECT * cannot resolve the field (SPARK-58118).
     val resolver = SchemaInferenceUtils.resolverFor(caseSensitive = false)
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
@@ -1076,12 +1004,10 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("SPARK-58118: reservedFieldCasingDrifts detects a case-only change inside the SCD1 " +
     "__VERSION_MAP value struct") {
-    // On an incremental run the casing-drift guard compares the persisted target schema against the
-    // one this run resolves. For a struct SEQUENCE BY the __VERSION_MAP value is a struct, so a
-    // case-only change to one of its fields (a target persisted with ORDINAL vs this run's ordinal)
-    // must be reported, matching diffSchemas' recursion through map key/value. Otherwise the
-    // planned and persisted schemas disagree inside the map and a case-sensitive downstream
-    // SELECT * fails at execution instead of being rejected up front (SPARK-58118).
+    // The casing-drift guard must descend the __VERSION_MAP value struct: a case-only change there
+    // (persisted ORDINAL vs this run's ordinal) must be reported, matching diffSchemas' recursion
+    // through map key/value, so the drift is caught up front rather than at execution
+    // (SPARK-58118).
     val resolver = SchemaInferenceUtils.resolverFor(caseSensitive = false)
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val vm = Scd1BatchProcessor.versionMapFieldName
@@ -1103,12 +1029,9 @@ class AutoCdcReservedColumnMaterializationSuite
   test("SPARK-58118: a partial declaration appends an omitted engine nested field fully " +
     "nullable, matching the omitted-whole-column path so dropping the declaration later " +
     "evolves cleanly") {
-    // reconcileReservedStruct appends an engine nested field the declaration omits. It must append
-    // it fully nullable (asNullable), the same shape the omitted-whole-column path produces, so a
-    // later run that drops the declaration -- whose desired schema comes through asNullable -- does
-    // not need to relax nullability beneath a nested array or map. diffSchemas rejects such a relax
-    // as an unsupported nested-complex-type evolution, which would otherwise break the upgrade,
-    // full refresh included (SPARK-58118).
+    // An omitted engine nested field must be appended fully nullable (asNullable), matching the
+    // omitted-whole-column path, so later dropping the declaration does not relax nullability
+    // beneath a nested array or map -- an unsupported nested-complex-type evolution (SPARK-58118).
     val resolver = SchemaInferenceUtils.resolverFor(caseSensitive = false)
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
@@ -1173,11 +1096,9 @@ class AutoCdcReservedColumnMaterializationSuite
 
   test("SPARK-58118: a declared __VERSION_MAP value's nested casing is preserved for a " +
     "case-sensitive downstream SELECT *") {
-    // End-to-end companion to the unit-level reconcile test, mirroring the array-of-struct
-    // nested-casing test above but through the map container. SEQUENCE BY yields a struct, so the
-    // SCD1 __VERSION_MAP is MAP<STRING, STRUCT<...>>. A case-insensitive declaration spells the map
-    // value field ORDINAL; the materialized target and a case-sensitive downstream reader must both
-    // carry that spelling, or the reader cannot resolve the field the target actually has.
+    // End-to-end companion to the unit-level reconcile test, through the map container. A declared
+    // __VERSION_MAP value field ORDINAL must be carried by both the materialized target and a
+    // case-sensitive downstream reader, or the reader cannot resolve it.
     val meta = AutoCdcReservedNames.cdcMetadataColName
     val del = Scd1BatchProcessor.cdcDeleteSequenceFieldName
     val ups = Scd1BatchProcessor.cdcUpsertSequenceFieldName

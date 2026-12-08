@@ -200,11 +200,9 @@ class UserSpecifiedSchemaValidationSuite extends PipelineTest with SharedSparkSe
     "prefixed column the flow produces is rejected") {
     val session = spark
     import session.implicits._
-    // A plain (non-AUTO CDC) flow that produces a reserved-prefixed column, with a declared
-    // schema that omits it. For a plain flow the reserved prefix is not special, so this must fail
-    // validation the same as omitting any other produced column -- the AUTO CDC strip-both
-    // relaxation must not apply here (otherwise the column would be accepted and later dropped at
-    // materialization).
+    // For a plain (non-AUTO CDC) flow the reserved prefix is not special, so omitting a produced
+    // reserved-prefixed column must fail validation like omitting any other column; the AUTO CDC
+    // strip-both relaxation must not apply here.
     val reservedCol = s"${AutoCdcReservedNames.prefix}x"
     val src = Seq((1, "alice", "m")).toDF("id", "name", reservedCol)
     val ctx = new TestGraphRegistrationContext(spark)
@@ -255,11 +253,9 @@ class UserSpecifiedSchemaValidationSuite extends PipelineTest with SharedSparkSe
 
   test("a user-specified schema that declares the reserved metadata column with the wrong " +
     "type is rejected for an AUTO CDC flow") {
-    // Declaring the engine-owned metadata column is allowed, and a partial or reordered nested
-    // shape is normalized to the engine's -- but a bare conflicting type (here STRING where the
-    // engine produces a struct) is caught when the declared schema is merged with the inferred
-    // one, before the AUTO CDC MERGE ever runs, so the target can never be created with a
-    // malformed metadata column.
+    // Declaring the metadata column is allowed and a partial or reordered nested shape is
+    // normalized, but a bare conflicting type (here STRING where the engine produces a struct) is
+    // rejected when the declared and inferred schemas are merged.
     val wrongTypeMetadata = StructType(
       dataSchema.fields :+ StructField(AutoCdcReservedNames.cdcMetadataColName, StringType))
     assertSchemaIncompatible(
@@ -267,10 +263,9 @@ class UserSpecifiedSchemaValidationSuite extends PipelineTest with SharedSparkSe
   }
 
   test("data-only user-specified schema is accepted for an SCD2 AUTO CDC flow") {
-    // An SCD2 flow's inferred schema is the data columns plus the SCD2 interval bounds
-    // __START_AT / __END_AT plus the reserved metadata column. The interval bounds are part of the
-    // SCD2 contract and stay user-visible; only the prefixed metadata column is engine-reserved,
-    // so a declared schema that omits just that column is accepted.
+    // An SCD2 flow adds the interval bounds __START_AT / __END_AT, which are part of the SCD2
+    // contract and stay user-visible. Only the prefixed metadata column is engine-reserved, so a
+    // declaration that omits just that column is accepted.
     val declaredWithoutReserved = StructType(
       autoCdcInferredSchema("target", ScdType.Type2)
         .filterNot(_.name.startsWith(AutoCdcReservedNames.prefix)))
@@ -308,13 +303,10 @@ class UserSpecifiedSchemaValidationSuite extends PipelineTest with SharedSparkSe
 
   test("a reserved-prefixed column is matched with the flow's case sensitivity, not the " +
     "session's") {
-    // Discriminates the flow-effective resolver from the session one. The session is case-sensitive
-    // while the flow sets spark.sql.caseSensitive=false, and the declaration carries an upper-cased
-    // reserved-prefixed column the engine never produces. Only the flow's case-insensitive resolver
-    // recognizes `__SPARK_AUTOCDC_BOGUS` as reserved and rejects it as UNKNOWN_COLUMN; the
-    // session's case-sensitive resolver would miss the lower-case prefix and the column would fall
-    // through to a plain schema-mismatch error, so this pins that reserved-field validation uses
-    // the flow's resolver (as the rest of AUTO CDC does), not the session default.
+    // Session case-sensitive, flow caseSensitive=false, declaring an upper-cased reserved-prefixed
+    // column the engine never produces. Only the flow's resolver recognizes it as reserved and
+    // rejects it as UNKNOWN_COLUMN; the session resolver would miss the prefix. Pins that reserved-
+    // field validation uses the flow's resolver, not the session default.
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       val bogus = s"${AutoCdcReservedNames.prefix}bogus".toUpperCase(java.util.Locale.ROOT)
       val schema = StructType(dataSchema.fields :+ StructField(bogus, IntegerType))
@@ -349,11 +341,9 @@ class UserSpecifiedSchemaValidationSuite extends PipelineTest with SharedSparkSe
 
   test("a declared reserved metadata column with an unknown nested field under consecutive " +
     "array levels is rejected for an AUTO CDC flow") {
-    // AUTO CDC supports a sequencing expression whose type nests a struct under more than one array
-    // level, e.g. ARRAY<ARRAY<STRUCT<ordinal: BIGINT>>>. Validation must descend through every
-    // array level, matching reconcileReservedType, so a bogus field in the innermost struct is
-    // rejected up front instead of being reconciled into the target, where the SCD1 MERGE would
-    // then fail on the incompatible sequencing type.
+    // A sequencing type can nest a struct under more than one array level, e.g.
+    // ARRAY<ARRAY<STRUCT<ordinal: BIGINT>>>. Validation must descend through every array level, so
+    // a bogus field in the innermost struct is rejected up front.
     val arraySeq = functions.expr("array(array(named_struct('ordinal', version)))")
     val meta = autoCdcInferredSchema("target", sequencing = arraySeq).fields
       .find(_.name == AutoCdcReservedNames.cdcMetadataColName).get
@@ -389,10 +379,8 @@ class UserSpecifiedSchemaValidationSuite extends PipelineTest with SharedSparkSe
   test("a declared reserved metadata column with an unknown nested field inside the SCD1 " +
     "__VERSION_MAP value is rejected for an AUTO CDC flow") {
     // When SEQUENCE BY yields a struct, the SCD1 metadata carries __VERSION_MAP: MAP<STRING,
-    // STRUCT<...>> (Scd1VersionMap). Validation must descend through the map value, matching
-    // reconcileReservedType, so a bogus field inside the map's value struct is rejected up front
-    // instead of reconciled into the target, where the SCD1 MERGE would then fail on the
-    // incompatible sequencing type (SPARK-58118).
+    // STRUCT<...>>. Validation must descend through the map value, so a bogus field inside the
+    // map's value struct is rejected up front (SPARK-58118).
     val structSeq = functions.expr("named_struct('ordinal', version)")
     val meta = autoCdcInferredSchema("target", sequencing = structSeq).fields
       .find(_.name == AutoCdcReservedNames.cdcMetadataColName).get

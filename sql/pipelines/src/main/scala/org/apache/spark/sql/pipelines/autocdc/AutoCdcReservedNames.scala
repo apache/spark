@@ -62,30 +62,13 @@ private[pipelines] object AutoCdcReservedNames {
 
   /**
    * The schema a materialized AUTO CDC target carries when the user declares a schema: the user's
-   * columns with the engine-owned type/nullability substituted into any declared reserved column,
-   * followed by the engine-owned reserved column(s) the declaration omitted. `flowInferredSchema`
-   * must be flow-derived (no user-declared columns merged in), so its reserved fields are exactly
-   * the engine-produced ones and never a user column that happens to carry the prefix.
+   * columns with the engine-owned type and nullability substituted into any declared reserved
+   * column, followed by the engine-owned reserved column(s) the declaration omitted.
+   * `flowInferredSchema` must be flow-derived so its reserved fields are the engine-produced ones.
    *
-   * A declared reserved field keeps its own spelling, position, and metadata (e.g. a `COMMENT`);
-   * only its type and nullability are replaced with the engine's. That matters on the upgrade path:
-   * an already-materialized
-   * target may carry the reserved column under a different casing (e.g. an older definition
-   * declared it upper-cased under case-insensitive analysis), `evolveTable` merges that existing
-   * spelling in, and this schema -- which also feeds the analysis-time read path -- must agree with
-   * it so a downstream `SELECT *` plans against the column the target actually has.
-   *
-   * The reserved column itself is made nullable so a target created from a declared schema matches
-   * one created from an omitted schema (that path materializes the inferred schema `asNullable`),
-   * avoiding a spurious nullability diff when the column declaration is added or removed. That
-   * deliberately overrides a top-level `NOT NULL` a declaration might place on the engine-owned
-   * reserved column; parity between the declared and omitted paths is what the omit-the-column
-   * capability rests on, and the column is engine-written bookkeeping the user does not populate.
-   * Its nested nullability is the union of the declaration's and the engine's: forcing
-   * a declared nested `NOT NULL` sequencing field nullable would churn an unchanged, already
-   * materialized target, and `evolveTable` cannot apply a nullability change beneath nested arrays
-   * (`diffSchemas` rejects it as an unsupported nested-complex-type evolution). Omitted (appended)
-   * fields stay fully nullable, matching the omitted-schema path.
+   * A declared reserved field keeps its own spelling, position, and metadata; only its type and
+   * nullability are replaced with the engine's. Reserved columns are nullable. Nested nullability
+   * is the union of the declared and inferred flags. Omitted fields are recursively nullable.
    */
   private[pipelines] def appendEngineOwnedReservedFields(
       declaredSchema: StructType,
@@ -97,12 +80,9 @@ private[pipelines] object AutoCdcReservedNames {
     // Omitted fields are made nullable where they are appended below.
     val engineReserved = StructType(reservedFields(flowInferredSchema, resolver)).fields
 
-    // A declaration carries at most one field matching each engine-owned reserved column. In both
-    // contexts the declaration is validated first -- at materialization by
-    // GraphValidations.validateUserSpecifiedSchemas before DatasetManager materializes, and on the
-    // same-graph read path by VirtualTableInput.load just before it calls this method -- and
-    // `validateDeclaredReservedFields` rejects a case-insensitive duplicate, so this guard is
-    // defense-in-depth.
+    // A declaration carries at most one field matching each engine-owned reserved column.
+    // `validateDeclaredReservedFields` runs first in both callers and rejects a case-insensitive
+    // duplicate, so this guard is defense-in-depth.
     engineReserved.foreach { ef =>
       val matches = declaredSchema.fields.filter(df => resolver(df.name, ef.name))
       if (matches.length > 1) {
@@ -113,9 +93,8 @@ private[pipelines] object AutoCdcReservedNames {
     }
 
     // Rebuild the declared schema in place: a declared reserved field keeps its spelling and
-    // position but takes the engine-owned type/nullability. Both contexts validate the
-    // declaration first (see the duplicate guard above), rejecting a reserved-prefixed field with
-    // no engine counterpart, so `case None => df` is defense-in-depth.
+    // position but takes the engine-owned type/nullability. Validation (above) already rejects a
+    // reserved-prefixed field with no engine counterpart, so `case None => df` is defense-in-depth.
     val usedEngineNames = scala.collection.mutable.Set.empty[String]
     val rebuilt = declaredSchema.fields.map { df =>
       if (isReservedFieldName(df.name, resolver)) {
@@ -124,8 +103,7 @@ private[pipelines] object AutoCdcReservedNames {
             usedEngineNames += ef.name
             // Force the reserved column itself nullable to match the omitted-declaration path, so
             // adding or removing the declaration is not a top-level nullability change. Nested
-            // fields follow the union below (not the omitted path's blanket nullable), so parity
-            // holds only at the reserved column itself.
+            // fields follow the union below.
             reconcileReservedField(df, ef.copy(nullable = true), resolver)
           case None => df
         }
@@ -144,17 +122,10 @@ private[pipelines] object AutoCdcReservedNames {
   }
 
   /**
-   * Reject a declared AUTO CDC target schema whose reserved metadata column(s) are shaped in a way
-   * reconciliation cannot honor, so `appendEngineOwnedReservedFields` and the casing-drift check
-   * can assume a well-formed declaration instead of a guard elsewhere. Both callers that
-   * reconcile run this first: `GraphValidations.validateUserSpecifiedSchemas` before
-   * materialization, and
-   * `VirtualTableInput.load` on the same-graph read path, which runs during flow analysis -- before
-   * graph validation -- and so must validate the declaration itself rather than rely on that later
-   * pass. Recursively through structs, array elements, and map values it throws a user-facing
-   * `AnalysisException` when a declared reserved-prefixed field has no engine-owned counterpart (a
-   * typo or an extra reserved-namespace column), when two declared fields resolve to one engine
-   * field, or when a declared nested field under a reserved column is not one the engine produces.
+   * Reject unknown or ambiguous reserved fields recursively through structs, array elements, and
+   * map values, throwing a user-facing `AnalysisException`: a declared reserved-prefixed field with
+   * no engine-owned counterpart, two declared fields that resolve to one engine field, or a
+   * declared nested field under a reserved column that the engine does not produce.
    */
   private[pipelines] def validateDeclaredReservedFields(
       tableName: String,
@@ -292,22 +263,11 @@ private[pipelines] object AutoCdcReservedNames {
     }
 
   /**
-   * Rebuild `engine`'s struct in the engine's field order, carrying the declared nested spelling
-   * and metadata: each engine nested field takes a matching declared field's name and comment
-   * (recursively); an engine nested field the declaration omitted is kept fully nullable
-   * (`asNullable`), matching the omitted whole-column path so a later run that drops the
-   * declaration does not need to relax nullability beneath a nested array or map (which
-   * `diffSchemas` rejects). The order is the engine's, not the declaration's. These structs are
-   * engine-owned, and a sequencing
-   * struct -- the type of a reserved sequencing field (`${prefix}metadata.upsertSequence` /
-   * `deleteSequence` for SCD1, `recordStartAt` for SCD2) when `SEQUENCE BY` yields a struct -- is
-   * compared positionally during AUTO CDC processing (struct ordering is name-blind). A partial or
-   * reordered declaration must therefore not change the engine's field order: the target stores the
-   * sequencing struct in that order, and a mismatch against the engine-ordered microbatch would
-   * mis-pair the fields -- letting an older event overwrite a newer one in an SCD1 merge, or
-   * mis-ordering the history intervals in SCD2 (SPARK-58118). A declared nested field with no
-   * engine counterpart is rejected upstream by `validateReservedLevel`, so the trailing
-   * `filterNot` is defense-in-depth, unreachable from a validated declaration.
+   * Rebuild `engine`'s struct in the engine's field order, preserving the declared nested names and
+   * metadata. The order is the engine's because a reserved sequencing struct is compared
+   * positionally during AUTO CDC processing (SPARK-58118), so a reordered declaration must not
+   * change it. A declared nested field with no engine counterpart is rejected upstream by
+   * `validateReservedLevel`, so the trailing `filterNot` is defense-in-depth.
    */
   private def reconcileReservedStruct(
       declared: StructType,
@@ -320,12 +280,9 @@ private[pipelines] object AutoCdcReservedNames {
           usedDeclaredNames += df.name
           reconcileReservedField(df, ef, resolver)
         case None =>
-          // An engine nested field the declaration omitted: append it fully nullable, matching the
-          // omitted whole-column path (`appendEngineOwnedReservedFields` uses `.asNullable`). A
-          // partial declaration must not leave it at the engine's non-null nesting, or a later run
-          // that drops the declaration would need to relax that nullability beneath a nested
-          // array/map -- which `diffSchemas` rejects as an unsupported nested-complex-type
-          // evolution.
+          // An engine nested field the declaration omitted: keep it fully nullable to match the
+          // omitted whole-column path, so dropping the declaration later needs no nullability
+          // change beneath a nested array/map (which `diffSchemas` rejects).
           ef.copy(dataType = ef.dataType.asNullable, nullable = true)
       }
     }

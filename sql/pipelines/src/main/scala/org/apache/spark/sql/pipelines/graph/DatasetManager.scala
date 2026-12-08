@@ -196,14 +196,11 @@ object DatasetManager extends Logging {
   }
 
   /**
-   * Reject a run in which a dataset being materialized reads an AUTO CDC target whose persisted
-   * reserved metadata column casing drifts from the spelling this run's read path plans against,
-   * when that target is itself excluded from the run (for example a consumer-only `--refresh`). The
-   * casing guard in [[materializeTable]] runs only while the target is materialized, so a
-   * consumer-only refresh skips it: the consumer is planned against the canonical (or
-   * this run's declared) spelling while the target keeps its persisted spelling, and a
-   * case-sensitive downstream `SELECT *` could not match them. Surface the same actionable error up
-   * front rather than let it fail opaquely at execution.
+   * Reject a run in which a materialized dataset reads an AUTO CDC target that is excluded from the
+   * run (for example a consumer-only `--refresh`) and whose persisted reserved-column casing drifts
+   * from the spelling this run's read path plans against. [[materializeTable]]'s casing guard runs
+   * only for materialized targets, so it skips these; surface the same error up front instead of an
+   * opaque failure at execution.
    */
   private def checkReferencedUnmaterializedAutoCdcTargetCasing(
       graph: DataflowGraph,
