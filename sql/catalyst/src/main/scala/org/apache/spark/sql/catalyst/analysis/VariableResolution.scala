@@ -156,9 +156,11 @@ class VariableResolution(
    * @param nameParts NameParts of the variable.
    * @return Reference to the variable.
    */
-  def lookupVariable(nameParts: Seq[String]): Option[VariableReference] = {
-    val namePartsCaseAdjusted = normalizeNameParts(nameParts)
+  def lookupVariable(nameParts: Seq[String]): Option[VariableReference] =
+    lookupLocalVariable(nameParts).orElse(lookupSessionVariable(nameParts))
 
+  private def lookupLocalVariable(nameParts: Seq[String]): Option[VariableReference] = {
+    val namePartsCaseAdjusted = normalizeNameParts(nameParts)
     SqlScriptingContextManager
       .get()
       .flatMap(_.getVariableManager)
@@ -177,23 +179,24 @@ class VariableResolution(
           varDef
         )
       }
-      .orElse(
-        if (maybeTempVariableName(nameParts) &&
-            allowUnqualifiedSessionTempVariableLookup(nameParts)) {
-          tempVariableManager
-            .get(namePartsCaseAdjusted)
-            .map { varDef =>
-              VariableReference(
-                nameParts,
-                FakeSystemCatalog,
-                Identifier.of(Array(CatalogManager.SESSION_NAMESPACE), namePartsCaseAdjusted.last),
-                varDef
-              )
-            }
-        } else {
-          None
+  }
+
+  private def lookupSessionVariable(nameParts: Seq[String]): Option[VariableReference] = {
+    if (maybeTempVariableName(nameParts) && allowUnqualifiedSessionTempVariableLookup(nameParts)) {
+      val namePartsCaseAdjusted = normalizeNameParts(nameParts)
+      tempVariableManager
+        .get(namePartsCaseAdjusted)
+        .map { varDef =>
+          VariableReference(
+            nameParts,
+            FakeSystemCatalog,
+            Identifier.of(Array(CatalogManager.SESSION_NAMESPACE), namePartsCaseAdjusted.last),
+            varDef
+          )
         }
-      )
+    } else {
+      None
+    }
   }
 
   private def resolveVariable(
@@ -201,8 +204,11 @@ class VariableResolution(
       resolvingView: Boolean,
       referredTempVariableNames: Seq[Seq[String]]): Option[Expression] = {
     if (resolvingView) {
+      // A view refers only to session variables, since a temporary view may not refer to a
+      // local variable of a SQL script. A local variable of the script that uses the view must
+      // not be read in its place.
       if (referredTempVariableNames.contains(nameParts)) {
-        lookupVariable(nameParts = nameParts)
+        lookupSessionVariable(nameParts = nameParts)
       } else {
         None
       }

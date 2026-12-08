@@ -5320,6 +5320,12 @@
     },
     "sqlState" : "22023"
   },
+  "INVALID_LOCAL_VARIABLE_REFERENCE" : {
+    "message" : [
+      "Cannot create the temporary view <viewName> because it references the local variable <varName> of a SQL script. A temporary view can only reference session variables. To reference a session variable that a local variable of the same name hides, qualify it with SYSTEM.SESSION."
+    ],
+    "sqlState" : "42000"
+  },
   "INVALID_LOG_VERSION" : {
     "message" : [
       "UnsupportedLogVersion."
