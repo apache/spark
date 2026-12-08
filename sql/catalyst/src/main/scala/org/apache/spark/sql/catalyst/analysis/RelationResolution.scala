@@ -397,6 +397,29 @@ class RelationResolution(
   }
 
   /**
+   * Checks a read or write that resolves to a supplied persistent stand-in. The stand-in is a
+   * batch schema-only relation, with no versions and no streaming source, so a streaming read or
+   * a time-travel read of it fails. A write target keeps the time-travel checks of the persistent
+   * lookup it eclipses.
+   */
+  private def checkSuppliedPersistentRead(
+      u: UnresolvedRelation,
+      catalog: CatalogPlugin,
+      ident: Identifier,
+      finalTimeTravelSpec: Option[TimeTravelSpec]): Unit = {
+    if (u.isStreaming) {
+      throw QueryCompilationErrors.unsupportedTableOperationError(
+        catalog, ident, "either micro-batch or continuous scan")
+    }
+    if (u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
+      rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
+    } else if (finalTimeTravelSpec.nonEmpty) {
+      throw QueryCompilationErrors.timeTravelUnsupportedError(
+        toSQLId(ident.toQualifiedNameParts(catalog)))
+    }
+  }
+
+  /**
    * Try to resolve the identifier as a persistent table/view (current catalog/namespace).
    */
   private def tryResolvePersistent(
@@ -404,27 +427,10 @@ class RelationResolution(
       identifier: Seq[String],
       finalTimeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
     val supplied = lookupSuppliedPersistentRelation(identifier)
-    // A stand-in is a batch schema-only relation, with no versions and no streaming source. A
-    // streaming read or a time-travel read of it fails, and a write target keeps the time-travel
-    // checks of the persistent lookup it eclipses.
-    if (supplied.isDefined) {
-      expandIdentifier(identifier) match {
-        case CatalogAndIdentifier(catalog, ident) =>
-          if (u.isStreaming) {
-            throw QueryCompilationErrors.unsupportedTableOperationError(
-              catalog, ident, "either micro-batch or continuous scan")
-          }
-          if (u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
-            rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
-          } else if (finalTimeTravelSpec.nonEmpty) {
-            throw QueryCompilationErrors.timeTravelUnsupportedError(
-              toSQLId(ident.toQualifiedNameParts(catalog)))
-          }
-        case _ =>
-      }
-      return supplied
-    }
     expandIdentifier(identifier) match {
+      case CatalogAndIdentifier(catalog, ident) if supplied.isDefined =>
+        checkSuppliedPersistentRead(u, catalog, ident, finalTimeTravelSpec)
+        supplied
       case CatalogAndIdentifier(catalog, ident) =>
         val planId = u.getTagValue(LogicalPlan.PLAN_ID_TAG)
         val writePrivileges = u.options.get(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
