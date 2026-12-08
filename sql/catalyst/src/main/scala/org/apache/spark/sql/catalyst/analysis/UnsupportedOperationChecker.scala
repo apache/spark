@@ -160,10 +160,11 @@ object UnsupportedOperationChecker extends Logging {
 
   /**
    * Checks for an operator that drops late rows after a stream-stream join, when its event time
-   * can come from an input of the join that has a watermark but no state cutoff. It runs in every
-   * output mode: aggregations drop late rows in update mode too, and a stream-stream join fails
-   * analysis in complete mode. It takes the optimized plan, whose join conditions eviction uses,
-   * and in which the optimizer has replaced every CTE reference, MATERIALIZED ones included. It
+   * can come from an input of the join that has a watermark but no state cutoff on its event time.
+   * It runs in every output mode: aggregations drop late rows in update mode too, and a
+   * stream-stream join fails analysis in complete mode. It takes the optimized plan, whose join
+   * conditions eviction uses, and in which the optimizer has replaced every CTE reference,
+   * MATERIALIZED ones included. It
    * only logs a warning with `STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN`, which a
    * checkpoint written before it existed restores, or, as for the check of chained stateful
    * operators, with `STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED` false.
@@ -186,7 +187,7 @@ object UnsupportedOperationChecker extends Logging {
           subPlan.foreach {
             case j: Join if (j ne subPlan) && !failsWithMultipleEventTimeColumns(j) =>
               lazy val sources = eventTimeSources(subPlan, j)
-              joinInputWithoutStateCutoff(j, input => sources.includes(input)).foreach {
+              joinInputWithoutStateCutoff(j, sources).foreach {
                 case (side, fix) =>
                   val untraced = sources match {
                     case FromAnyJoinInput(node) => "The check counts every input of the join, " +
@@ -195,9 +196,9 @@ object UnsupportedOperationChecker extends Logging {
                     case _ => ""
                   }
                   throwError("Detected pattern of possible 'correctness' issue: the state of " +
-                    s"the $side input of a stream-stream join has no cutoff, so the join can " +
-                    "emit its old rows below its output watermark, and a later stateful operator " +
-                    s"drops them as late. $untraced$fix.")(j)
+                    s"the $side input of a stream-stream join has no cutoff on its event time, " +
+                    "so the join can emit its old rows below its output watermark, and a later " +
+                    s"stateful operator drops them as late. $untraced$fix.")(j)
               }
             case _ =>
           }
@@ -219,9 +220,10 @@ object UnsupportedOperationChecker extends Logging {
   // only nested in a struct, array or map has no cutoff, unless its key reaches that event time
   // and equals the other input's event time, as
   // [[StreamingJoinHelper.isNestedKeyBoundedByOtherEventTime]] decides. A left semi join only
-  // emits left rows. Returns the side, and how to give it a cutoff.
+  // emits left rows. An input counts when the later operator's event times, `sources`, can come
+  // from it. Returns the side, and how to give it a cutoff.
   private def joinInputWithoutStateCutoff(
-      join: Join, counts: LogicalPlan => Boolean): Option[(String, String)] = join match {
+      join: Join, sources: => JoinEventTimeSources): Option[(String, String)] = join match {
     case Join(left, right, joinType, condition, _) if left.isStreaming && right.isStreaming =>
       val evictionKeys = join match {
         case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
@@ -234,8 +236,10 @@ object UnsupportedOperationChecker extends Logging {
         SQLConf.get.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT)
       val seesThroughUnixTimeFunctions = !SQLConf.get.getConf(
         SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS)
+      def counts(input: LogicalPlan) = sources.includes(input)
       def hasCutoff(input: LogicalPlan, other: LogicalPlan, key: Option[Expression]) = key match {
-        case Some(k) => StreamingJoinHelper.isKeyNeverAboveEventTime(k, input)
+        case Some(k) =>
+          StreamingJoinHelper.isKeyNeverAboveEventTime(k, input, boundedBy(input, sources))
         case None => StreamingJoinHelper.getStateValueWatermark(input.outputSet, other.outputSet,
           condition, Some(1000000), inexactTermsAsExact, seesThroughUnixTimeFunctions).isDefined
       }
@@ -266,6 +270,26 @@ object UnsupportedOperationChecker extends Logging {
             "keys")
         }
     case _ => None
+  }
+
+  // The event-time columns of a join input that its key must bound. With multiple stateful
+  // operators not allowed, the join drops the late rows of that input by its first event-time
+  // column only, and each later operator by its own first one. So when the later operator's event
+  // times come from that first column and from no other event-time column of the input, only that
+  // column needs to be bounded. Rows that pass the late filter on it can still carry an old value
+  // of another one, for example from an earlier join bounded by a time range.
+  private def boundedBy(input: LogicalPlan, sources: => JoinEventTimeSources): Seq[Attribute] = {
+    val eventTimes = input.output.filter(hasEventTimeCol)
+    if (SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE) ||
+        eventTimes.map(_.exprId).distinct.size <= 1) {
+      eventTimes
+    } else {
+      sources match {
+        case FromJoinColumns(columns) if eventTimes.filter(columns.contains).map(_.exprId)
+            .distinct == Seq(eventTimes.head.exprId) => eventTimes.take(1)
+        case _ => eventTimes
+      }
+    }
   }
 
   private def nestsEventTime(dataType: DataType): Boolean = dataType match {

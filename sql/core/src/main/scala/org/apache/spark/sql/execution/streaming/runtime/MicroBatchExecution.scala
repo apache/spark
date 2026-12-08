@@ -198,6 +198,10 @@ class MicroBatchExecution(
   // The rewrites of the filters that the scans of the sources got, which the micro-batches check.
   private val pushedFilterRewrites = new StreamingV2ScanPushDown.PushedFilterRewrites
 
+  // Whether the output watermark check of stream-stream joins ran when the execution started, see
+  // StreamStreamJoinOutputWatermarkStartupCheck.
+  @volatile private var joinOutputWatermarkCheckedAtStart = false
+
   /**
    * Cached result of the first `offsetLog.getLatest()` call. Reused by both
    * `logicalPlan` (to determine `enforceNamed`) and `initializeExecution` (to seed
@@ -321,6 +325,10 @@ class MicroBatchExecution(
     // with no source to stop.
     ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,
       initialLatestOffsetSeq.flatMap(_._2.metadataOpt), triggerClock.getTimeMillis())
+    // Before any source is created, so that a join that the check rejects stops the query at once.
+    joinOutputWatermarkCheckedAtStart = StreamStreamJoinOutputWatermarkStartupCheck(
+      sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt),
+      triggerClock.getTimeMillis())
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     lazy val columnsAndFiltersOfSources = StreamingV2ScanPushDown.columnsAndFiltersOfSources(
@@ -1415,7 +1423,8 @@ class MicroBatchExecution(
         stateSchemaMetadatas,
         isTerminatingTrigger = trigger.isInstanceOf[AvailableNowTrigger.type],
         isRealTimeMode = trigger.isInstanceOf[RealTimeTrigger],
-        pushedFilterRewrites = pushedFilterRewrites)
+        pushedFilterRewrites = pushedFilterRewrites,
+        joinOutputWatermarkCheckedAtStart = joinOutputWatermarkCheckedAtStart)
       execCtx.executionPlan.executedPlan // Force the lazy generation of execution plan
     }
     // Set up StateStore commit tracking before execution begins

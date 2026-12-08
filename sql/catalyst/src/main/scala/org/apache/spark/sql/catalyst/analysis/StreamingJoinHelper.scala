@@ -21,6 +21,7 @@ import java.time.{Instant, ZoneOffset}
 import java.time.zone.ZoneRules
 import java.util.Locale
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
@@ -195,10 +196,21 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * from a renamed event time counts too. Any other key can be above the event time, so the event
    * time has no cutoff.
    */
-  def isKeyNeverAboveEventTime(key: Expression, input: LogicalPlan): Boolean = {
-    val eventTimes = input.output.filter(_.metadata.contains(delayKey))
-    val definedKey = expand(key, input)
-    eventTimes.nonEmpty && eventTimes.forall(e => neverAbove(definedKey, expand(e, input)))
+  def isKeyNeverAboveEventTime(key: Expression, input: LogicalPlan): Boolean =
+    isKeyNeverAboveEventTime(key, input, input.output.filter(_.metadata.contains(delayKey)))
+
+  /**
+   * As [[isKeyNeverAboveEventTime]], for the event-time columns `eventTimes` of `input` only.
+   */
+  def isKeyNeverAboveEventTime(
+      key: Expression, input: LogicalPlan, eventTimes: Seq[Attribute]): Boolean = {
+    // Each column is expanded once for each plan node, so a column that its definitions read more
+    // than once is one shared subtree, and the work stays linear in the plan.
+    val expansions = new java.util.IdentityHashMap[LogicalPlan, mutable.Map[ExprId, Expression]]
+    lazy val definedKey = expand(key, input, expansions)
+    eventTimes.nonEmpty && eventTimes.forall { e =>
+      neverAbove(key, e) || neverAbove(definedKey, expand(e, input, expansions))
+    }
   }
 
   private def neverAbove(expr: Expression, eventTime: Expression): Boolean = expr match {
@@ -219,11 +231,22 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   // `expr` with each column that `plan` computes replaced by the expression it is computed from,
-  // as [[definition]] finds it, recursively. Other columns stay as they are.
-  private def expand(expr: Expression, plan: LogicalPlan): Expression = expr.transformUp {
-    case a: Attribute => definition(a, plan).map { case (definedBy, child) =>
-      expand(definedBy, child)
-    }.getOrElse(a)
+  // as [[definition]] finds it, recursively. Other columns stay as they are. `expansions` keeps the
+  // expansion of each column of each plan node.
+  private def expand(
+      expr: Expression,
+      plan: LogicalPlan,
+      expansions: java.util.IdentityHashMap[LogicalPlan, mutable.Map[ExprId, Expression]])
+      : Expression = expr.transformUp {
+    case a: Attribute =>
+      var ofPlan = expansions.get(plan)
+      if (ofPlan == null) {
+        ofPlan = mutable.Map.empty
+        expansions.put(plan, ofPlan)
+      }
+      ofPlan.getOrElseUpdate(a.exprId, definition(a, plan).map { case (definedBy, child) =>
+        expand(definedBy, child, expansions)
+      }.getOrElse(a))
   }
 
   // The deterministic expression that a projection of `plan` computes `column` from, and that

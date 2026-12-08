@@ -144,7 +144,7 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
   previous behavior.
 
-- Since Spark 4.5, a new streaming query fails when its first micro-batch is planned if an
+- Since Spark 4.5, a new streaming query fails when it starts if an
   aggregation, deduplication or other operator that drops late rows follows a stream-stream join,
   and the operator's event time can come from an input of that join that has a watermark but whose
   join state is never evicted by that event time: no watermark in the join keys and no time range
@@ -155,9 +155,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   the event time through struct fields and equals the other input's event time. Add a watermark in
   the join keys or a time range on that input, with the event time as a top-level column; when the
   join keys already have a watermark, use instead a key at that position that is never above the
-  input's event time: the event time, the end of its window, the event time minus a constant
-  interval (also with timestampadd), or a truncation of it with date_trunc. Queries restarted from
-  checkpoints written before Spark 4.5 only log a warning.
+  input's event time: the event time (or, when the event time is a window, its `end` field), the
+  event time minus a constant interval (also with timestampadd), or a truncation of it with
+  date_trunc. Queries restarted from checkpoints written before Spark 4.5 only log a warning.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
