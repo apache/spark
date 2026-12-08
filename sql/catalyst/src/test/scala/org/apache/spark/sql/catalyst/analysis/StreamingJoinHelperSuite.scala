@@ -265,9 +265,11 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(eviction(byExpiry, withoutFix) === ByValue(leftTime, conditionBoundsColumn = false))
     assert(eviction(byExpiry, JoinEvictionRules.legacy) ===
       ByValue(leftTime, conditionBoundsColumn = false))
-    // Only the legacy mode keeps the earlier rule for an event time that the condition bounds.
-    assert(eviction(leftTime > rightTime, withoutFix) ===
+    // Both also keep the earlier rule for an event time that the condition bounds.
+    assert(eviction(leftTime > rightTime, defaultRules) ===
       ByValue(leftTime, conditionBoundsColumn = true))
+    assert(eviction(leftTime > rightTime, withoutFix) ===
+      ByValue(leftTime, conditionBoundsColumn = false))
     assert(eviction(leftTime > rightTime, JoinEvictionRules.legacy) ===
       ByValue(leftTime, conditionBoundsColumn = false))
     // A bound only through a DATE column cast to TIMESTAMP, or a number, gives no eviction. The
@@ -306,20 +308,17 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
     val legacyMode = earlier.copy(legacyMode = true)
-    // A restored checkpoint keeps the earlier eviction, unless the join may switch to eviction
-    // by the bounded column. Either way, it keeps the whole-input fallback.
+    // A restored checkpoint keeps the earlier eviction, with the whole-input fallback.
     Seq(
-      (true, false, false) -> fixed,
-      (true, false, true) -> fixed,
-      (true, true, false) -> earlier,
-      (true, true, true) -> fixed.copy(wholeInputFallback = true),
-      (false, false, true) -> legacyMode,
-      (false, true, true) -> legacyMode).foreach {
-      case ((allowMultiple, legacyEviction, fixRestoredCheckpoint), expected) =>
+      (true, false) -> fixed,
+      (true, true) -> earlier,
+      (false, false) -> legacyMode,
+      (false, true) -> legacyMode).foreach {
+      case ((allowMultiple, legacyEviction), expected) =>
         withSQLConf(
             SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key -> allowMultiple.toString,
             SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> legacyEviction.toString) {
-          assert(JoinEvictionRules.fromConf(SQLConf.get, fixRestoredCheckpoint) === expected)
+          assert(JoinEvictionRules.fromConf(SQLConf.get) === expected)
         }
     }
     // The cutoffs follow their own conf.

@@ -177,15 +177,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - NULL eviction columns: in such a join, and in a time-interval join such as
     `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
     is NULL can never match. An outer join now emits it when it arrives, and no join keeps it in
-    state. With state format versions 1 to 3, such rows that a checkpoint of an earlier version
-    holds are evicted, and emitted by an outer join, after the upgrade.
-  - Restarted queries: a query restarted from a checkpoint of an earlier version evicts by the
-    bounded column with state format versions 1 to 3 when no stateful operator follows the join.
-    Otherwise it keeps evicting such inputs by their event time, with the earlier handling of NULL
-    values. Either way, it keeps evicting an input bounded only through other values by its event
-    time, as before, so that its state stays bounded. Where it keeps the earlier eviction, it logs
-    a warning at its first micro-batch, as that eviction can miss matches; start it from a new
-    checkpoint to use the new eviction.
+    state.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version keeps the
+    earlier eviction, with the earlier handling of NULL values, in every micro-batch, so that a
+    micro-batch that it runs again after a failure evicts and emits what its first attempt did.
+    It keeps evicting an input bounded only through other values by its event time, so that its
+    state stays bounded. For an input that the condition bounds only through another column, that
+    eviction can miss matches, so the query logs a warning at its first micro-batch; start it
+    from a new checkpoint to use the new eviction.
   - State format version 4 orders the state of each input by the column that evicts it, and
     records that order in the checkpoint. A restart that would order it differently, for example
     after a change of the join condition, fails with

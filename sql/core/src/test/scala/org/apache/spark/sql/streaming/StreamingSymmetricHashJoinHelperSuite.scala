@@ -112,8 +112,8 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     assert(p.prevStateWatermark === Some(99999L))
   }
 
-  test("a checkpoint without the join output watermark check keeps only a pick of the event " +
-      "time") {
+  test("a checkpoint that restores the earlier eviction evicts by the event time at the cutoff " +
+      "over the whole input") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
     val leftTime = AttributeReference("leftTime", TimestampType, metadata = watermark)()
     val expiry = AttributeReference("expiry", TimestampType)()
@@ -123,14 +123,14 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(200000L), None,
         restoredRules)
         .left.get.asInstanceOf[JoinStateValueWatermarkPredicate]
-    // The event time keeps its own cutoff, above the one from expiry.
+    // Even when the condition bounds the event time, as earlier versions did, so that a batch
+    // that the restart runs again evicts what its first attempt evicted.
     val bothBounded = predicate(
       leftTime > TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(10))) &&
         rightTime <= expiry)
     assert(bothBounded.expr.references === AttributeSet(leftTime))
-    assert(bothBounded.stateWatermark === 210000L)
-    assert(bothBounded.conditionBoundsColumn)
-    // Only expiry is bounded, so the event time takes the cutoff solved over the whole input.
+    assert(bothBounded.stateWatermark === 199999L)
+    assert(!bothBounded.conditionBoundsColumn)
     val expiryBounded = predicate(rightTime >= leftTime && rightTime <= expiry)
     assert(expiryBounded.expr.references === AttributeSet(leftTime))
     assert(expiryBounded.stateWatermark === 199999L)
@@ -150,8 +150,8 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     // The event time's own cutoff, which the join also evicts by.
     assert(stateWatermark(defaultRules) === Some(210000L))
     assert(stateWatermark(restoredRules.copy(evictByBoundedColumn = true)) === Some(210000L))
-    // The cutoff over the whole input, as earlier versions reported, while the join keeps
-    // evicting at 210000 ms (see the test above).
+    // The cutoff over the whole input, by which a restored checkpoint and the legacy mode evict
+    // too, as earlier versions did.
     assert(stateWatermark(restoredRules) === Some(199999L))
     assert(stateWatermark(JoinEvictionRules.legacy) === Some(199999L))
   }
@@ -161,7 +161,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   // order and fails to restart when a query orders it otherwise, so a change to this table means
   // that the rule changed. A change under the legacy rules, or for a query that an existing
   // checkpoint restores, breaks that checkpoint: it must ship with a legacy conf that the offset
-  // log records, so that restored checkpoints keep their order (rule R2). Only the default column
+  // log records, so that restored checkpoints keep their order. Only the default column
   // may change otherwise, for new checkpoints only, with a new legacy conf for the old behavior.
   test("state order of state format version 4 for each query shape") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
@@ -219,7 +219,8 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     assert(StreamingJoinOperatorProperties(true, Some(ByColumn(2)("expiry"))).json ==
       """{"useVirtualColumnFamilies":true,""" +
         """"leftStateOrder":{"by":"column","ordinal":2,"name":"expiry"}}""")
-    // Earlier versions record no order, and only the ordinals tell two orders apart.
+    // Earlier versions record no order. Two orders are equal when they have the same kind and
+    // ordinal; the name, which the JSON records too, is only used in messages.
     assert(StreamingJoinOperatorProperties.fromJson("""{"useVirtualColumnFamilies":true}""") ===
       StreamingJoinOperatorProperties(true))
     assert(ByColumn(2)("expiry") === ByColumn(2)("deadline"))

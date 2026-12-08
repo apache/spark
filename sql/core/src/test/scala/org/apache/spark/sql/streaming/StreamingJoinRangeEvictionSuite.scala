@@ -228,6 +228,32 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
+  // The right input is bounded only through its DATE column cast to TIMESTAMP, and the left one
+  // by its event time, so the right and full outer joins fail for the right input.
+  for (version <- Seq(2, 4); joinType <- Seq("right_outer", "full_outer")) {
+    test(s"a $joinType join of a right input bounded only through a cast column is rejected, " +
+        s"V$version") {
+      withJoinConf(version) {
+        val leftInput = MemoryStream[(Int, Long)]
+        val rightInput = MemoryStream[(Int, Long, Int)]
+        val left = leftInput.toDF().toDF("leftKey", "time")
+          .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+          .withWatermark("leftTime", "60 seconds")
+        val right = rightInput.toDF().toDF("rightKey", "time", "day")
+          .select($"rightKey", timestamp_seconds($"time").as("rightTime"),
+            date_add(lit("1970-01-01").cast("date"), $"day").as("rightDate"))
+          .withWatermark("rightTime", "60 seconds")
+        val result = left.join(right, expr("leftKey = rightKey AND " +
+            "CAST(rightDate AS TIMESTAMP) >= leftTime AND " +
+            "leftTime >= rightTime - INTERVAL 1 HOUR"), joinType)
+          .select($"leftKey", $"rightKey")
+        testStream(result)(
+          AddData(rightInput, (1, 100L, 1)),
+          expectNotEvicted("right", if (joinType == "right_outer") "RIGHT OUTER" else "FULL OUTER"))
+      }
+    }
+  }
+
   private def expectNotEvicted(side: String, joinType: String): StreamAction =
     ExpectFailure[AnalysisException] { e =>
       checkError(
@@ -483,13 +509,16 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   private def copyCheckpointFixture(name: String, checkpoint: File): Unit = {
     Utils.copyDirectory(
       new File(getClass.getResource(s"/structured-streaming/$name/").toURI), checkpoint)
+    // State format versions 1 to 3 write no version 2 operator metadata.
     val metadataDir = new File(checkpoint, "state/0/_metadata/v2")
-    metadataDir.listFiles().filter(f => f.isFile && !f.getName.startsWith(".")).foreach { file =>
-      val metadata = new String(Files.readAllBytes(file.toPath), UTF_8)
-      val updated = metadata.replace("file:/checkpoint/", new Path(checkpoint.toURI).toString + "/")
-      assert(updated != metadata, s"No state schema file is named in $file")
-      Files.write(file.toPath, updated.getBytes(UTF_8))
-    }
+    Option(metadataDir.listFiles()).getOrElse(Array.empty[File])
+      .filter(f => f.isFile && !f.getName.startsWith(".")).foreach { file =>
+        val metadata = new String(Files.readAllBytes(file.toPath), UTF_8)
+        val updated =
+          metadata.replace("file:/checkpoint/", new Path(checkpoint.toURI).toString + "/")
+        assert(updated != metadata, s"No state schema file is named in $file")
+        Files.write(file.toPath, updated.getBytes(UTF_8))
+      }
   }
 
   test("V4 restart from a checkpoint without the recorded state order keeps evicting by the " +
@@ -718,10 +747,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // The condition bounds the event time, so a row with a NULL event time that the legacy mode
-  // stored is evicted after the upgrade.
-  test("a stored row whose event time is NULL is evicted after a restart from a checkpoint " +
-      "of an earlier version") {
+  // A restored checkpoint keeps the earlier handling of NULL values in every batch, so a row with
+  // a NULL event time that the legacy mode stored stays in state after the upgrade, as before.
+  test("a stored row whose event time is NULL stays after a restart from a checkpoint of an " +
+      "earlier version") {
     withJoinConf(2) {
       withTempDir { checkpoint =>
         val (leftInput, rightInput, result) = joinWithExpiry(
@@ -741,7 +770,7 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         testStream(result)(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           AddData(rightInput, (9, 400L)),
-          CheckNewAnswer(Row(1, null, null)))
+          CheckNewAnswer())
       }
     }
   }
@@ -781,7 +810,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // The checkpoint has no join output watermark check, so the join keeps the earlier eviction.
+  // The checkpoint records no spark.sql.streaming.join.legacy.evictByEventTime, so the restart
+  // restores it as true and the join keeps the earlier eviction.
   test("V4 restart from an older checkpoint keeps evicting by the event time when the " +
       "condition bounds another column") {
     withJoinConf(4) {
@@ -920,10 +950,10 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A checkpoint of an earlier version restores the earlier eviction. State format version 2
-  // orders nothing by the evicting column, so a join that feeds the sink directly switches to the
-  // new eviction and keeps the match at 460 s. Under an aggregation it keeps the earlier eviction,
-  // see StreamingJoinOutputWatermarkSuite.
+  // A checkpoint of an earlier version restores the earlier eviction, also when the join feeds
+  // the sink directly, so that a batch that the restart runs again evicts what its first attempt
+  // evicted: the cutoff from expiry applies to leftTime, so the match at 460 s is missed, as
+  // before the upgrade.
   test("V2 restart of a join that feeds the sink from a checkpoint of an earlier version") {
     withJoinConf(2) {
       withTempDir { checkpoint =>
@@ -944,11 +974,11 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
         removeConfs(checkpoint, legacyEvictionKey)
         testStream(result)(
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          // The watermark is 340 s, below expiry.
+          // The watermark is 340 s, which the cutoff from expiry applies to leftTime.
           AddData(rightInput, (9, 400L)),
-          CheckNewAnswer(),
+          CheckNewAnswer(Row(1, null, 100L), Row(2, null, 100L)),
           AddData(rightInput, (1, 460L)),
-          CheckNewAnswer(Row(1, 460L, 100L)))
+          CheckNewAnswer())
       }
     }
   }
@@ -1317,52 +1347,171 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 
   // A checkpoint of an earlier version evicted the left input, and reported its state watermark,
   // at the cutoff over the whole input, 100 s below the other input's watermark. The restored
-  // join evicts at the event time's own cutoff, 10 s below it, and keeps reporting the earlier
-  // cutoff, so the window aggregation after it does not drop the rows that it evicts in between.
+  // join keeps both, so the window aggregation after it does not drop the rows that the join
+  // evicts after the upgrade. The window at 3000 s comes only from a no-data micro-batch after the
+  // last input, so the test pins that conf instead of relying on the session default.
   test("restart of a join that a window aggregation follows keeps the earlier state watermark") {
-    withTempDir { checkpoint =>
-      // A version before this change wrote this checkpoint from the batches below, with one
-      // shuffle partition and state format version 2.
-      Utils.copyDirectory(new File(getClass.getResource(
-        "/structured-streaming/checkpoint-streaming-join-window-agg-earlier-eviction/").toURI),
-        checkpoint)
-      val leftInput = MemoryStream[(Int, Long, Long)]
-      val rightInput = MemoryStream[(Int, Long)]
-      val left = leftInput.toDF().toDF("leftKey", "start", "end")
-        .select($"leftKey", timestamp_seconds($"start").as("leftTime"),
-          timestamp_seconds($"end").as("expiry"))
-        .withWatermark("leftTime", "60 seconds")
-      val right = rightInput.toDF().toDF("rightKey", "time")
-        .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
-        .withWatermark("rightTime", "60 seconds")
-      val result = left.join(right, expr("leftKey = rightKey AND " +
-          "leftTime >= rightTime - INTERVAL 10 SECONDS AND " +
-          "expiry >= rightTime - INTERVAL 100 SECONDS"), "left_outer")
-        .groupBy(window($"leftTime", "10 seconds"))
-        .agg(count("*").as("count"))
-        .select($"window.start".cast("long").as("windowStart"), $"count")
-      // The left rows at 950 and 962 s are in state at the watermark of 1000 s.
-      leftInput.addData((1, 950L, 2000L), (2, 962L, 2000L))
-      rightInput.addData((9, 950L))
-      leftInput.addData((5, 1060L, 2000L))
-      rightInput.addData((9, 1060L))
-      testStream(result)(
-        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-        // The join evicts and emits the left rows at 950 and 962 s.
-        StreamProgressLockedActions(Seq(
-          AddData(leftInput, (6, 1070L, 2000L)), AddData(rightInput, (9, 1070L)))),
-        ProcessAllAvailable(),
-        StreamProgressLockedActions(Seq(
-          AddData(leftInput, (7, 3000L, 4000L)), AddData(rightInput, (9, 3000L)))),
-        ProcessAllAvailable(),
-        StreamProgressLockedActions(Seq(
-          AddData(leftInput, (8, 5000L, 6000L)), AddData(rightInput, (9, 5000L)))),
-        CheckAnswer(Row(950L, 1L), Row(960L, 1L), Row(1060L, 1L), Row(1070L, 1L),
-          Row(3000L, 1L)),
-        Execute { query =>
-          assert(query.recentProgress.flatMap(_.stateOperators)
-            .map(_.numRowsDroppedByWatermark).sum === 0)
-        })
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "true") {
+      withTempDir { checkpoint =>
+        // A version before this change wrote this checkpoint from the batches below, with one
+        // shuffle partition and state format version 2.
+        Utils.copyDirectory(new File(getClass.getResource(
+          "/structured-streaming/checkpoint-streaming-join-window-agg-earlier-eviction/").toURI),
+          checkpoint)
+        val leftInput = MemoryStream[(Int, Long, Long)]
+        val rightInput = MemoryStream[(Int, Long)]
+        val left = leftInput.toDF().toDF("leftKey", "start", "end")
+          .select($"leftKey", timestamp_seconds($"start").as("leftTime"),
+            timestamp_seconds($"end").as("expiry"))
+          .withWatermark("leftTime", "60 seconds")
+        val right = rightInput.toDF().toDF("rightKey", "time")
+          .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+          .withWatermark("rightTime", "60 seconds")
+        val result = left.join(right, expr("leftKey = rightKey AND " +
+            "leftTime >= rightTime - INTERVAL 10 SECONDS AND " +
+            "expiry >= rightTime - INTERVAL 100 SECONDS"), "left_outer")
+          .groupBy(window($"leftTime", "10 seconds"))
+          .agg(count("*").as("count"))
+          .select($"window.start".cast("long").as("windowStart"), $"count")
+        // The left rows at 950 and 962 s are in state at the watermark of 1000 s.
+        leftInput.addData((1, 950L, 2000L), (2, 962L, 2000L))
+        rightInput.addData((9, 950L))
+        leftInput.addData((5, 1060L, 2000L))
+        rightInput.addData((9, 1060L))
+        testStream(result)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          // The join evicts and emits the left rows at 950 and 962 s.
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (6, 1070L, 2000L)), AddData(rightInput, (9, 1070L)))),
+          ProcessAllAvailable(),
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (7, 3000L, 4000L)), AddData(rightInput, (9, 3000L)))),
+          ProcessAllAvailable(),
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (8, 5000L, 6000L)), AddData(rightInput, (9, 5000L)))),
+          CheckAnswer(Row(950L, 1L), Row(960L, 1L), Row(1060L, 1L), Row(1070L, 1L),
+            Row(3000L, 1L)),
+          Execute { query =>
+            assert(query.recentProgress.flatMap(_.stateOperators)
+              .map(_.numRowsDroppedByWatermark).sum === 0)
+          })
+      }
+    }
+  }
+
+  // Both inputs come from one source, so that each addData is one micro-batch of both inputs:
+  // side 0 is the left input (key, time, end), side 1 the right one (key, time); a negative time
+  // or end gives NULL.
+  private def joinFromOneSource(
+      input: MemoryStream[(Int, Int, Long, Long)], range: String): DataFrame = {
+    val rows = input.toDF().toDF("side", "key", "time", "end")
+    val left = rows.where($"side" === 0)
+      .select($"key".as("leftKey"), when($"time" >= 0, timestamp_seconds($"time")).as("leftTime"),
+        when($"end" >= 0, timestamp_seconds($"end")).as("expiry"))
+      .withWatermark("leftTime", "60 seconds")
+    val right = rows.where($"side" === 1)
+      .select($"key".as("rightKey"), timestamp_seconds($"time").as("rightTime"))
+      .withWatermark("rightTime", "60 seconds")
+    left.join(right, expr(s"leftKey = rightKey AND $range"), "left_outer")
+      .select($"leftKey", $"leftTime".cast("long").as("lt"), $"rightTime".cast("long").as("rt"))
+  }
+
+  private val pickRange =
+    "leftTime >= rightTime - INTERVAL 10 SECONDS AND expiry >= rightTime - INTERVAL 100 SECONDS"
+  private val pickBatches = Seq(
+    Seq((0, 1, 950L, 2000L), (0, 2, 962L, 2000L), (1, 9, 950L, 0L)),
+    Seq((0, 5, 1060L, 2000L), (1, 9, 1060L, 0L)),
+    Seq((0, 6, 1070L, 2000L), (1, 9, 1070L, 0L)),
+    Seq((0, 7, 3000L, 4000L), (1, 9, 3000L, 0L)),
+    Seq((1, 9, 5000L, 0L)),
+    Seq((1, 9, 7000L, 0L)))
+  private val boundedColumnBatches = Seq(
+    Seq((0, 1, 100L, 2000L), (0, 3, 1050L, -1L), (1, 9, 100L, 0L)),
+    Seq((0, 5, 1000L, 3000L), (1, 9, 1000L, 0L)),
+    Seq((0, 6, 1100L, 3000L), (1, 9, 1100L, 0L)),
+    Seq((1, 1, 1500L, 0L)),
+    Seq((0, 20, 5000L, 9000L), (1, 9, 5000L, 0L)),
+    Seq((0, 21, 7000L, 9000L), (1, 9, 7000L, 0L)),
+    Seq((0, 22, 9000L, 20000L), (1, 9, 9000L, 0L)))
+
+  // A version before this change wrote each fixture from the first three batches, with one
+  // shuffle partition and no no-data micro-batches, and an idempotent sink committed batch 2, but
+  // the driver stopped before the commit log recorded it (its entry is removed). The restart runs
+  // batch 2 again into the same sink, which keeps a batch's output only once: the file sink skips
+  // the batch without running it, and the other sink runs it and drops its output, as a sink with
+  // an idempotent commit does. Either way the unmatched rows that the first attempt kept
+  // in state must reach the sink in a later batch.
+  for ((fixture, range, batches, sinkRunsBatch, expected) <- Seq(
+      ("pick-v2", pickRange, pickBatches, true, Seq(950L, 962L, 1060L, 1070L)),
+      ("pick-v4", pickRange, pickBatches, false, Seq(950L, 962L, 1060L, 1070L)),
+      ("pick-v4", pickRange, pickBatches, true, Seq(950L, 962L, 1060L, 1070L)),
+      ("bounded-column-v2", "rightTime BETWEEN leftTime AND expiry", boundedColumnBatches, true,
+        Seq(1000L, 1050L, 1100L, 5000L)))) {
+    val sink = if (sinkRunsBatch) "runs and drops" else "skips"
+    test(s"restart from $fixture of an earlier version runs its uncommitted batch again as its " +
+        s"first attempt did, sink that $sink a committed batch") {
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        withTempDir { checkpoint =>
+          copyCheckpointFixture(s"checkpoint-streaming-join-rerun-$fixture", checkpoint)
+          val input = MemoryStream[(Int, Int, Long, Long)]
+          batches.take(3).foreach(b => input.addData(b: _*))
+          StreamingJoinRangeEvictionSuite.keptRows.clear()
+          val sinkDir = new File(checkpoint, "sink")
+          val writer = joinFromOneSource(input, range).writeStream
+            .option("checkpointLocation", checkpoint.getCanonicalPath)
+          val query = if (sinkRunsBatch) {
+            writer.foreachBatch { (df: DataFrame, batchId: Long) =>
+              val rows = df.collect()
+              if (batchId > 2) rows.foreach(StreamingJoinRangeEvictionSuite.keptRows.add)
+              ()
+            }.start()
+          } else {
+            // The file sink committed batches 0 to 2, which wrote no rows.
+            val sinkLog = new File(sinkDir, "_spark_metadata")
+            sinkLog.mkdirs()
+            (0 to 2).foreach(i => Files.write(new File(sinkLog, i.toString).toPath,
+              "v1".getBytes(UTF_8)))
+            writer.format("json").start(sinkDir.getCanonicalPath)
+          }
+          try {
+            query.processAllAvailable()
+            batches.drop(3).foreach { b => input.addData(b: _*); query.processAllAvailable() }
+          } finally {
+            query.stop()
+          }
+          import scala.jdk.CollectionConverters._
+          val kept = if (sinkRunsBatch) {
+            StreamingJoinRangeEvictionSuite.keptRows.asScala.toSeq
+          } else {
+            spark.read.schema("leftKey INT, lt LONG, rt LONG").json(sinkDir.getCanonicalPath)
+              .collect().toSeq
+          }
+          // Every left row is emitted once, with nulls, as the earlier version does.
+          assert(kept.forall(_.isNullAt(2)), kept)
+          assert(kept.map(_.getLong(1)).sorted === expected)
+        }
+      }
+    }
+  }
+
+  // A restored checkpoint evicts a left input by its event time with the cutoff over the whole
+  // input and keeps rows whose event time is NULL, which state format 4 indexes at time 0. When
+  // that cutoff is ahead of the late-events watermark, the scan starts at the beginning of the
+  // index, as in earlier versions, so such a row is evicted and emitted.
+  test("V4 restart with the earlier eviction emits a stored row whose event time is NULL") {
+    withJoinConf(4) {
+      withSQLConf(legacyEvictionKey -> "true") {
+        val input = MemoryStream[(Int, Int, Long, Long)]
+        testStream(joinFromOneSource(input, "leftTime > rightTime + INTERVAL 10 SECONDS"))(
+          AddData(input, (0, 2, 100L, 0L), (1, 9, 100L, 0L)),
+          CheckNewAnswer(),
+          // Not the first micro-batch of the run, so it has a late-events watermark (0 s), below
+          // the cutoff at it (10 s).
+          AddData(input, (0, 1, -1L, 0L), (0, 3, 200L, 0L), (1, 9, 200L, 0L)),
+          CheckNewAnswer(Row(1, null, null)),
+          AddData(input, (0, 4, 300L, 0L), (1, 9, 300L, 0L)),
+          CheckNewAnswer(Row(2, 100L, null)))
+      }
     }
   }
 }
@@ -1370,4 +1519,6 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 object StreamingJoinRangeEvictionSuite {
   // Fails every left row that reaches failWhileSetFilter while set.
   @volatile var failRows = false
+  // The rows that the idempotent sink of the re-run tests keeps.
+  val keptRows = new java.util.concurrent.ConcurrentLinkedQueue[Row]()
 }

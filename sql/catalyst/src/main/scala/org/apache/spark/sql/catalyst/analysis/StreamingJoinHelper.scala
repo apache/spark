@@ -46,7 +46,10 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                   no NULL rule. `inexactTermsAsExact` still follows its own conf.
  * @param evictByBoundedColumn an input with its own watermark is evicted by the TIMESTAMP column
  *                             that the condition bounds, see [[StreamingJoinHelper.stateEviction]].
- *                             `spark.sql.streaming.join.legacy.evictByEventTime` turns it off.
+ *                             `spark.sql.streaming.join.legacy.evictByEventTime`, which a restored
+ *                             checkpoint keeps, turns it off: such a checkpoint keeps the earlier
+ *                             eviction in every batch, so that a batch that it runs again evicts
+ *                             what its first attempt evicted.
  * @param inexactTermsAsExact the cutoffs count whole days and casts to numbers as exact, see
  *                            `spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact`.
  * @param seesThroughUnixTimeFunctions the cutoffs see through unix_seconds, unix_millis and
@@ -77,23 +80,13 @@ object JoinEvictionRules {
     evictByBoundedColumn = false, inexactTermsAsExact = true, seesThroughUnixTimeFunctions = false,
     wholeInputFallback = true)
 
-  /**
-   * The rules of a join, from the confs that the checkpoint restores.
-   *
-   * @param fixRestoredCheckpoint the join can switch to eviction by the bounded column even for
-   *                              a checkpoint that restores the old eviction: its state format
-   *                              orders nothing by the evicting column (versions 1 to 3), and no
-   *                              stateful operator follows it, so no later operator depends on
-   *                              its old output watermark. It keeps `wholeInputFallback`.
-   */
-  def fromConf(
-      conf: SQLConf,
-      fixRestoredCheckpoint: Boolean = false): JoinEvictionRules = {
+  /** The rules of a join, from the confs that the checkpoint restores. */
+  def fromConf(conf: SQLConf): JoinEvictionRules = {
     val legacyMode = !conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
     val restoredEviction = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME)
     JoinEvictionRules(
       legacyMode = legacyMode,
-      evictByBoundedColumn = !legacyMode && (!restoredEviction || fixRestoredCheckpoint),
+      evictByBoundedColumn = !legacyMode && !restoredEviction,
       inexactTermsAsExact =
         conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT),
       seesThroughUnixTimeFunctions =
@@ -375,9 +368,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * and the operator metadata all follow it. In particular, it owns the exceptions to the rule
    * that a row with a NULL in its eviction column can never match, which holds only for
    * [[JoinStateEviction.ByValue]] with `conditionBoundsColumn`:
-   *  - the legacy mode keeps applying a cutoff on any column of the input to its event time;
-   *  - without `evictByBoundedColumn`, which a restored checkpoint can keep, so does an input
-   *    that the condition bounds only through another column, as earlier versions did.
+   *  - the legacy mode and, without `evictByBoundedColumn`, a restored checkpoint pick no
+   *    bounded column: they keep evicting by the event time with the cutoff solved over the whole
+   *    input, as earlier versions did.
    * An input that the condition bounds through none of the columns that eviction accepts, such as
    * only through a numeric column or a DATE column cast to TIMESTAMP, is not evicted, unless
    * `wholeInputFallback` keeps the earlier eviction by its event time for it.
@@ -406,11 +399,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Any watermark value gives the same answer on whether a cutoff exists.
     val anyWatermark = Some(0L)
     val other = AttributeSet(otherInputAttributes)
-    def bounded: Option[Attribute] = if (rules.legacyMode) None else {
-      getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
-        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).map(_._1)
-        .filter(c => rules.evictByBoundedColumn || eventTime.exists(_.semanticEquals(c)))
-    }
+    def bounded: Option[Attribute] =
+      if (rules.legacyMode || !rules.evictByBoundedColumn) None else {
+        getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
+          rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).map(_._1)
+      }
     def wholeInput: Option[Attribute] = eventTime.filter { _ =>
       getStateValueWatermark(AttributeSet(inputAttributes), other, joinCondition,
         anyWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions).isDefined

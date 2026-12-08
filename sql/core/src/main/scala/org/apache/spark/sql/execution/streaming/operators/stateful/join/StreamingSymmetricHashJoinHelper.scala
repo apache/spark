@@ -172,11 +172,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
   /**
    * The state watermark of each input, from how [[StreamingJoinHelper.stateEviction]] evicts it:
    *  - an input evicted by its event time has that cutoff, so no row of the input that the join
-   *    can still emit has its event time at or below it. Without `evictByBoundedColumn`, as in a
-   *    restored checkpoint that a stateful operator follows, it reports the lower cutoff solved
-   *    over the whole input instead, as earlier versions did, so that a later operator keeps the
-   *    watermark it had before the upgrade and does not drop as late the rows that the join
-   *    evicts between the two cutoffs. It is then below the cutoff that the join evicts by;
+   *    can still emit has its event time at or below it. In the legacy mode and in a restored
+   *    checkpoint, that is the cutoff solved over the whole input, as in earlier versions;
    *  - an input evicted by a watermarked join key has the key's watermark, which bounds the event
    *    time of its rows only when the key is that event time or the end of its window. The output
    *    watermark check counts any other such input as having no cutoff on its event time;
@@ -214,10 +211,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         // case 2 in the StreamingSymmetricHashJoinExec docs
         case eviction @ JoinStateEviction.ByValue(column, _)
             if column.metadata.contains(delayKey) =>
-          val reported =
-            if (rules.evictByBoundedColumn) eviction
-            else eviction.copy(conditionBoundsColumn = false)
-          StreamingJoinHelper.stateValueCutoff(reported, oneSideInputAttributes,
+          StreamingJoinHelper.stateValueCutoff(eviction, oneSideInputAttributes,
             otherSideInputAttributes, condition, eventTimeWatermarkForEviction, rules)
         case _ => None
       }
@@ -308,7 +302,12 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
               eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
-              cutoff(Some(lateWatermark)).map(math.min(_, lateWatermark))
+              // With the whole-input fallback, a row whose event time is NULL is kept and indexed
+              // at time 0, so the scan starts at the beginning when the cutoff is above the
+              // late-input watermark, as in earlier versions.
+              val previousCutoff = cutoff(Some(lateWatermark))
+              if (bounds) previousCutoff.map(math.min(_, lateWatermark))
+              else previousCutoff.filter(_ <= lateWatermark)
             }
             watermarkExpression(Some(column), Some(stateValueWatermark)).map { e =>
               JoinStateValueWatermarkPredicate(

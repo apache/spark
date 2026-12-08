@@ -138,9 +138,6 @@ import org.apache.spark.util.{CompletionIterator, SerializableConfiguration}
  *                                 [[JoinStateWatermarkPredicates]]
  * @param left      Left child plan
  * @param right     Right child plan
- * @param hasStatefulOperatorAfter whether a stateful operator follows this join, which then can
- *                                 depend on its output watermark. The planner of each micro-batch
- *                                 sets it from the physical plan.
  */
 case class StreamingSymmetricHashJoinExec(
     leftKeys: Seq[Expression],
@@ -154,8 +151,7 @@ case class StreamingSymmetricHashJoinExec(
     stateFormatVersion: Int,
     left: SparkPlan,
     right: SparkPlan,
-    outputMode: Option[OutputMode],
-    hasStatefulOperatorAfter: Boolean = true)
+    outputMode: Option[OutputMode])
     extends BinaryExecNode with StateStoreWriter with SchemaValidationUtils {
 
   def this(
@@ -246,13 +242,9 @@ case class StreamingSymmetricHashJoinExec(
 
   /**
    * The eviction rules of this join, read when the planner builds it on the driver, from the confs
-   * that the checkpoint restores. They travel with the plan, so executors do not read them. State
-   * format versions 1 to 3 do not order the state by the evicting column, so a join that no
-   * stateful operator follows evicts by the bounded column even for a checkpoint that restores
-   * the old eviction.
+   * that the checkpoint restores. They travel with the plan, so executors do not read them.
    */
-  private[sql] val evictionRules: JoinEvictionRules = JoinEvictionRules.fromConf(conf,
-    fixRestoredCheckpoint = stateFormatVersion < 4 && !hasStatefulOperatorAfter)
+  private[sql] val evictionRules: JoinEvictionRules = JoinEvictionRules.fromConf(conf)
 
 
   private val joinKeyOrdinalForWatermark =
@@ -429,7 +421,9 @@ case class StreamingSymmetricHashJoinExec(
    *  - an input that the condition does not bound at all, which the analysis accepts for one
    *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
-   *    time with a cutoff solved through another column, which can miss matches.
+   *    time with a cutoff solved through another column, which can miss matches; an input whose
+   *    event time the condition bounds gets no warning, as that cutoff is then at or below the
+   *    event time's own one.
    */
   private[sql] def checkStateEviction(): Unit = {
     Seq(LeftSide, RightSide).foreach { side =>
@@ -454,12 +448,15 @@ case class StreamingSymmetricHashJoinExec(
               log"column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time " +
               log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
               log"for example a column that `timestamp_seconds` computes before the join.")
-          case JoinStateEviction.ByValue(_, false) if !evictionRules.legacyMode =>
+          // A restored checkpoint evicts by the event time with the cutoff solved over the whole
+          // input. That cutoff is at or below the event time's own one when the condition bounds
+          // the event time, so only an input that a new checkpoint evicts otherwise can miss
+          // matches.
+          case JoinStateEviction.ByValue(column, false) if !evictionRules.legacyMode &&
+              newEviction(side) != JoinStateEviction.ByValue(column, true) =>
             // With a new checkpoint, an input that the condition bounds only through what
             // eviction can't evaluate is not evicted, so the query needs another bound too.
-            val newEviction = stateEviction(side,
-              evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
-            val remedy = if (newEviction == JoinStateEviction.NotEvicted) {
+            val remedy = if (newEviction(side) == JoinStateEviction.NotEvicted) {
               log" Its join condition bounds that input only through a column or expression " +
                 log"that state eviction cannot evaluate exactly, so also bound the event time " +
                 log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
@@ -478,6 +475,10 @@ case class StreamingSymmetricHashJoinExec(
       }
     }
   }
+
+  /** How a new checkpoint would evict the input. */
+  private def newEviction(side: JoinSide): JoinStateEviction = stateEviction(side,
+    evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
 
   private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
     case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true
