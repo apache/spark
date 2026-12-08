@@ -1133,6 +1133,34 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62757: a runtime bloom filter with an expected false positive probability gets " +
+      "the number of hash functions of all its expected items, even over the max number of " +
+      "items") {
+    val query = "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62"
+    def bloomFilters(): Seq[BloomFilter] =
+      sql(query).queryExecution.optimizedPlan.collectWithSubqueries { case p => p.expressions }
+        .flatten.flatMap(_.collect { case b: BloomFilterAggregate => b.createAggregationBuffer() })
+    val numBits = BloomFilter.optimalNumOfBits(3000L, 0.01)
+    withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000",
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS.key -> "3000",
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "2000",
+        SQLConf.RUNTIME_BLOOM_FILTER_FPP.key -> "0.01",
+        SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "3") {
+      assert(bloomFilters() == Seq(BloomFilter.create(3000L, numBits)))
+      // Over the max number of bits, the max numbers of items and bits cap the bloom filter.
+      withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "20000") {
+        assert(bloomFilters() == Seq(BloomFilter.create(2000L, 20000L)))
+      }
+      // A version 2 bloom filter keeps the number of hash functions of the max number of items.
+      withSQLConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
+        assert(bloomFilters() ==
+          Seq(BloomFilter.create(BloomFilter.Version.V2, 2000L, numBits, 0)))
+      }
+    }
+  }
+
   test("Runtime bloom filter join: two joins") {
     withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
