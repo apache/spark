@@ -4414,6 +4414,11 @@ def _test() -> None:
 
     globs = pyspark.sql.connect.functions.builtin.__dict__.copy()
 
+    if os.environ.get("SPARK_SKIP_CONNECT_COMPAT_TESTS") == "1":
+        # SPARK-62206: Newer servers draw integral uniform() values from the closed range
+        # [min, max], so this client's seeded example output no longer matches.
+        del pyspark.sql.connect.functions.builtin.uniform.__doc__
+
     globs["spark"] = (
         PySparkSession.builder.appName("sql.connect.functions tests")
         .remote(os.environ.get("SPARK_CONNECT_TESTING_REMOTE", "local[4]"))
