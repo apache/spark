@@ -195,7 +195,8 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
    * Whether the filter above a scan has conjuncts on the columns the scan does not normalize that
    * cannot fail before its first conjunct that reads a checked value, past null checks implied by
    * other conjuncts. A scan that checks top-level values under standard semantics then returns
-   * rows, see `CharVarcharReadNormalization.supportsColumnar`.
+   * rows, see `CharVarcharReadNormalization.supportsColumnar`. This preserves the existing batch
+   * eligibility rule; it need not agree with the row filter prefix in `preNormalizationGuards`.
    */
   private def hasFiltersBeforeChecks(
       conjuncts: Seq[Expression],
@@ -237,7 +238,8 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
   private def preNormalizationGuards(
       conjuncts: Seq[Expression],
       scanOutput: Seq[Attribute],
-      normalization: CharVarcharReadNormalization): Seq[Expression] = {
+      normalization: CharVarcharReadNormalization,
+      compiled: Boolean): Seq[Expression] = {
     if (conjuncts.isEmpty) return Nil
     val output = AttributeSet(scanOutput)
     val normalized = AttributeSet(normalization.columns.map(column => scanOutput(column.ordinal)))
@@ -256,22 +258,21 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
 
     val conf = SQLConf.get
     val condition = conjuncts.reduce(expressions.And)
-    val compiled = WholeStageCodegenExec.compiles(
-      conf, Seq(condition), Seq(DataTypeUtils.fromAttributes(scanOutput)))
     val evaluation =
       GeneratePredicateHelper.filterEvaluation(condition, scanOutput, compiled, conf, mayRaise)
-    val guards = evaluation.steps.takeWhile { case (p, _) => onRawColumns(p) }
+    val guards = evaluation.steps.takeWhile(step => onRawColumns(step.predicate))
     if (guards.length == evaluation.steps.length && !evaluation.nullDropsRow) {
       // The guards are the whole filter, so their AND drops the rows that the filter drops,
       // the NULL ones included, after evaluating all of them, as the filter does.
-      guards.map(_._1)
+      guards.map(_.predicate)
     } else {
-      guards.map {
-        case (p, false) => p
-        // The filter drops the row at the NULL guard without evaluating the ones after it.
-        case (p, _) if evaluation.nullDropsRow => Coalesce(Seq(p, Literal.FalseLiteral))
-        // FALSE decides an AND, but NULL does not: the filter evaluates the rest on the row.
-        case (p, _) => Coalesce(Seq(p, Literal.TrueLiteral))
+      guards.map { step =>
+        if (step.canBeNull) {
+          // A NULL guard passes the row only if the filter still evaluates the rest on it.
+          Coalesce(Seq(step.predicate, Literal(!evaluation.nullDropsRow)))
+        } else {
+          step.predicate
+        }
       }
     }
   }
@@ -476,8 +477,16 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       // A row scan evaluates these guards on its raw columns before it normalizes, so it does not
       // normalize the rows they reject. A batch scan ignores them: it normalizes a value only
       // when the filter above it reads the value.
-      val preNormalizationFilters = normalizationWithoutChecked.toSeq.flatMap { norm =>
-        preNormalizationGuards(afterScanFilters.toSeq, outputWithoutChecked, norm)
+      def guards(compiled: Boolean): Seq[Expression] = normalizationWithoutChecked.toSeq.flatMap {
+        norm => preNormalizationGuards(afterScanFilters.toSeq, outputWithoutChecked, norm, compiled)
+      }
+      val interpretedGuards = guards(compiled = false)
+      val preNormalizationFilters = if (normalizationWithoutChecked.isDefined &&
+          afterScanFilters.nonEmpty && WholeStageCodegenExec.compiles(SQLConf.get,
+            afterScanFilters.toSeq, Seq(DataTypeUtils.fromAttributes(outputWithoutChecked)))) {
+        guards(compiled = true)
+      } else {
+        interpretedGuards
       }
       val filtersBeforeChecks = normalizationWithoutChecked.exists { norm =>
         val rawOutput = AttributeSet(outputWithoutChecked) --
@@ -556,7 +565,9 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           }),
           normalization = scanNormalization,
           preNormalizationFilters = preNormalizationFilters,
-          filtersBeforeChecks = filtersBeforeChecks)
+          filtersBeforeChecks = filtersBeforeChecks,
+          interpretedGuards = Option.when(preNormalizationFilters != interpretedGuards)(
+            interpretedGuards))
 
       // extra Project node: wrap flat metadata columns to a metadata struct
       val withMetadataProjections = metadataStructOpt.map { metadataStruct =>

@@ -776,6 +776,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  *                            first one that reads a checked value, so that a scan that checks
  *                            top-level values returns rows, see
  *                            `CharVarcharReadNormalization.supportsColumnar`.
+ * @param interpretedGuards The raw row filters to use outside a compiled filter, if they differ
+ *                          from `preNormalizationFilters`. Some(Nil) means no guards in that mode.
  */
 case class FileSourceScanExec(
     @transient override val relation: HadoopFsRelation,
@@ -792,7 +794,8 @@ case class FileSourceScanExec(
     override val storageFilters: Seq[Expression] = Nil,
     override val normalization: Option[CharVarcharReadNormalization] = None,
     override val preNormalizationFilters: Seq[Expression] = Nil,
-    filtersBeforeChecks: Boolean = false)
+    filtersBeforeChecks: Boolean = false,
+    interpretedGuards: Option[Seq[Expression]] = None)
   extends FileSourceScanLike {
 
   override def normalizedAttributeIds: Set[ExprId] =
@@ -880,19 +883,22 @@ case class FileSourceScanExec(
   // The batch view normalizes strings on access, without buffering their padded bytes. The row
   // projection is not thread-safe, so each partition creates its own and applies it only after
   // the pre-normalization filters have discarded rows on their raw values.
-  lazy val inputRDD: RDD[InternalRow] = normalization match {
+  lazy val inputRDD: RDD[InternalRow] =
+    normalizedRDD(interpretedGuards.getOrElse(preNormalizationFilters))
+
+  private def normalizedRDD(guards: Seq[Expression]): RDD[InternalRow] = normalization match {
     case Some(norm) if supportsColumnar =>
       fileRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
         val columns = norm.columnarFunctions
         batches.map(batch => CharVarcharColumnVector.wrapBatch(batch, columns))
       }.asInstanceOf[RDD[InternalRow]]
     case Some(norm) =>
-      val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
+      val condition = guards.reduceOption(And)
       fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
         val projection = norm.rowProjection(output)
         projection.initialize(index)
-        val rows = preNormalizationCondition.fold(iter) { condition =>
-          val predicate = Predicate.create(condition, output)
+        val rows = condition.fold(iter) { guard =>
+          val predicate = Predicate.create(guard, output)
           predicate.initialize(index)
           iter.filter(predicate.eval)
         }
@@ -927,22 +933,30 @@ case class FileSourceScanExec(
    * partitions the input RDD produces after dynamic pruning. Coalescing here keeps the query
    * correct in either case.
    */
-  private[spark] lazy val maybeCoalesceInputRDD: RDD[InternalRow] = {
-    if (useSingleTaskExecution && inputRDD.getNumPartitions > 1) {
-      inputRDD.coalesce(1)
-    } else if (useSingleTaskExecution && inputRDD.getNumPartitions == 0) {
+  private[spark] lazy val maybeCoalesceInputRDD: RDD[InternalRow] = maybeCoalesce(inputRDD)
+
+  private def maybeCoalesce(rdd: RDD[InternalRow]): RDD[InternalRow] = {
+    if (useSingleTaskExecution && rdd.getNumPartitions > 1) {
+      rdd.coalesce(1)
+    } else if (useSingleTaskExecution && rdd.getNumPartitions == 0) {
       // All files were pruned away; produce a single empty partition to match `SinglePartition`.
       sparkContext.parallelize[InternalRow](Nil, 1)
     } else {
-      inputRDD
+      rdd
     }
   }
 
-  protected override def doExecute(): RDD[InternalRow] = {
+  protected override def doExecute(): RDD[InternalRow] = executeRows(maybeCoalesceInputRDD)
+
+  private lazy val compiledFilterRDD: RDD[InternalRow] = executeQuery {
+    executeRows(maybeCoalesce(normalizedRDD(preNormalizationFilters)))
+  }
+
+  private def executeRows(input: RDD[InternalRow]): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     // The projection of the normalization returns UnsafeRows already.
     if (needsUnsafeRowConversion && normalization.isEmpty) {
-      maybeCoalesceInputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
+      input.mapPartitionsWithIndexInternal { (index, iter) =>
         val toUnsafe = UnsafeProjection.create(schema)
         toUnsafe.initialize(index)
         iter.map { row =>
@@ -951,7 +965,7 @@ case class FileSourceScanExec(
         }
       }
     } else {
-      maybeCoalesceInputRDD.mapPartitionsInternal { iter =>
+      input.mapPartitionsInternal { iter =>
         iter.map { row =>
           numOutputRows += 1
           row
@@ -1120,8 +1134,9 @@ case class FileSourceScanExec(
       markedForSingleTaskExecution,
       QueryPlan.normalizePredicates(storageFilters, output),
       normalization,
-      QueryPlan.normalizePredicates(preNormalizationFilters, output),
-      filtersBeforeChecks)
+      preNormalizationFilters.map(QueryPlan.normalizeExpressions(_, output)),
+      filtersBeforeChecks,
+      interpretedGuards.map(_.map(QueryPlan.normalizeExpressions(_, output))))
   }
 
   override def getStream: Option[SparkDataStream] = stream
@@ -1130,6 +1145,24 @@ case class FileSourceScanExec(
 object FileSourceScanExec {
   /** The columnar decision of a [[FileSourceScanExec]]. See `supportsColumnar`. */
   private val SUPPORTS_COLUMNAR = TreeNodeTag[Boolean]("fileSourceScanSupportsColumnar")
+
+  // FileSourceStrategy places the post-scan FilterExec directly over the scan or over the
+  // projection that assembles file metadata. In a compiled filter both read the same row input;
+  // the metadata projection, if present, is generated in the filter's stage. Use that filter's
+  // guards only when it actually requests its codegen inputs. If the stage falls back, the
+  // ordinary execute() path uses the interpreted guards instead.
+  private[execution] def compiledFilterInput(child: SparkPlan): Option[RDD[InternalRow]] = {
+    val input = child match {
+      case p: ProjectExec => p.child
+      case other => other
+    }
+    input match {
+      case InputAdapter(scan: FileSourceScanExec)
+          if scan.interpretedGuards.isDefined && !scan.supportsColumnar =>
+        Some(scan.compiledFilterRDD)
+      case _ => None
+    }
+  }
 
   // A columnar operator (including one supplied by a plugin) may forward a reader batch.
   // A transition from rows creates fresh batches, so the reader's batch cannot cross it.

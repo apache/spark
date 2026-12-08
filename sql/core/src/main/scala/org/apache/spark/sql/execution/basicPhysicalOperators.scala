@@ -536,13 +536,15 @@ trait GeneratePredicateHelper extends PredicateHelper {
   }
 }
 
+/** A filter predicate and whether it can be NULL at its position in the evaluation order. */
+private[sql] case class FilterStep(predicate: Expression, canBeNull: Boolean)
+
 /**
- * The checks and conjuncts of a filter in the order in which it evaluates them, each with whether
- * it can be NULL there, and whether a NULL one drops the row at once, without evaluating the ones
- * after it. Otherwise the filter drops such a row once it has evaluated all of them.
+ * The checks and conjuncts of a filter in evaluation order. If `nullDropsRow`, a NULL step drops
+ * the row without evaluating later steps. Otherwise, a NULL result drops the row at the end.
  */
 private[sql] case class FilterEvaluation(
-    steps: Seq[(Expression, Boolean)],
+    steps: Seq[FilterStep],
     nullDropsRow: Boolean)
 
 private[sql] object GeneratePredicateHelper extends PredicateHelper {
@@ -738,7 +740,7 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
       mayRaise: Expression => Boolean): FilterEvaluation = {
     if (!compiled) {
       val conjuncts = splitConjunctivePredicates(condition)
-      return FilterEvaluation(conjuncts.map(c => c -> c.nullable), nullDropsRow = false)
+      return FilterEvaluation(conjuncts.map(c => FilterStep(c, c.nullable)), nullDropsRow = false)
     }
     val (notNullPreds, otherPreds, precedingNotNulls) =
       splitNotNullPreds(condition, AttributeSet(inputAttrs))
@@ -755,9 +757,10 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
     val order = evaluationOrder(notNullPreds, otherPreds, boundOtherPreds, precedingNotNulls,
       nonNullAttrExprIds, placement, nullFlag, mayRaise)
     FilterEvaluation(order.steps.map {
-      case PredicateStep.NotNullCheck(idx) => notNullPreds(idx) -> false
-      case PredicateStep.SyntheticNotNullCheck(attr) => IsNotNull(attr) -> false
-      case PredicateStep.Conjunct(k) => otherPreds(k) -> boundOtherPreds(k).nullable
+      case PredicateStep.NotNullCheck(idx) => FilterStep(notNullPreds(idx), canBeNull = false)
+      case PredicateStep.SyntheticNotNullCheck(attr) =>
+        FilterStep(IsNotNull(attr), canBeNull = false)
+      case PredicateStep.Conjunct(k) => FilterStep(otherPreds(k), boundOtherPreds(k).nullable)
     }, nullDropsRow = !nullFlag)
   }
 }
@@ -800,7 +803,10 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
-    child.asInstanceOf[CodegenSupport].inputRDDs()
+    FileSourceScanExec.compiledFilterInput(child) match {
+      case Some(input) => Seq(input)
+      case None => child.asInstanceOf[CodegenSupport].inputRDDs()
+    }
   }
 
   protected override def doProduce(ctx: CodegenContext): String = {

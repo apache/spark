@@ -1386,6 +1386,38 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  gridTest("a scan follows the filter's null check when whole-stage codegen falls back")(
+      Seq(false, true)) { nested =>
+    val value = if (nested) "n.c" else "c"
+    val ddl = if (nested) "n STRUCT<c: CHAR(3)>" else "c CHAR(3)"
+    withRawFileTable({
+      val raw = Seq((None, "bad", "long"), (Some(1), "1", "a")).toDF("k", "s", "c")
+      if (nested) raw.selectExpr("k", "s", "named_struct('c', c) AS n") else raw
+    }, s"k INT, s STRING, $ddl") {
+      val filter = s"k IS NOT NULL AND CAST(s AS INT) > 0 AND $value = 'a  ' AND k > 0"
+      withSQLConf(standardOn, SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+          SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "false") {
+        // Requesting file metadata puts a projection between the scan and the filter.
+        for (hasName <- Seq("true", "length(_metadata.file_name) > 0")) {
+          val query = s"SELECT $value, $hasName FROM t WHERE $filter"
+          for (flag <- Seq(scanOff, scanOn)) {
+            withSQLConf(flag) {
+              assert(scanNormalizes(sql(query)) === (flag == scanOn))
+              assert(outcomeOf(query) === Left("CAST_INVALID_INPUT"), (flag, hasName))
+              withSQLConf(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1") {
+                assert(outcomeOf(query) === Right(Seq(Row("a  ", true))), (flag, hasName))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("standard semantics: a scan evaluates an explicit null check where the filter does") {
     withRawFileTable(Seq((None, "long"), (Some(1), "a")).toDF("k", "c"), "k INT, c CHAR(3)") {
       val query = "SELECT c FROM t WHERE k IS NOT NULL AND c = 'a  ' AND k > 0"
@@ -1480,6 +1512,17 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
           withSQLConf(flag) {
             assert(outcomeOf("SELECT * FROM t WHERE k IN (1, NULL) AND c = 'a  '") ===
               Left("EXCEED_LIMIT_LENGTH"), flag)
+          }
+        }
+      }
+      // Falling back after compilation must not apply the compiled filter's NULL short circuit.
+      withSQLConf(standardOn, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1",
+          SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            assert(outcomeOf(query) === Left("EXCEED_LIMIT_LENGTH"), flag)
           }
         }
       }
