@@ -21,9 +21,10 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.SparkException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{StringType, StructType}
 
 /**
  * Binds [[ArchiveReadSuiteBase]]'s file-format hooks to CSV. The header-mode-specific tests live in
@@ -214,7 +215,54 @@ trait CSVHeaderlessArchiveReadBase extends CSVArchiveReadBase {
 class CSVHeaderTarArchiveReadSuite
   extends ArchiveReadSuiteBase
   with CSVHeaderArchiveReadBase
-  with TarArchiveReadBase
+  with TarArchiveReadBase {
+
+  Seq(true, false).foreach { ignoreCorrupt =>
+    test(s"SPARK-62734: archive inference honors ignoreCorruptFiles=$ignoreCorrupt when " +
+        "advancing to a later entry fails") {
+      withArchiveFile() { archive =>
+        val entry = csvBytes("id,name\n1,Alice\n")
+        writeArchive(archive, Seq(entryName(0) -> entry))
+        // Keep the first entry and append a full 512-byte header block of garbage, so advancing
+        // past the entry fails; a cut header would read as a clean EOF instead.
+        val firstEntryLength = 512 + (entry.length + 511) / 512 * 512
+        Files.write(archive.toPath, Files.readAllBytes(archive.toPath).take(firstEntryLength) ++
+          Array.fill(512)('x'.toByte))
+        withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+          if (ignoreCorrupt) {
+            // Inference keeps the rows read before the failure, like the scan.
+            val df = spark.read.options(readOptions ++ inferenceOptions)
+              .format(format).load(archive.getCanonicalPath)
+            assert(df.schema == StructType.fromDDL(readSchema))
+            checkAnswer(df, Row(1, "Alice"))
+          } else {
+            val e = intercept[SparkException](inferredSchema(Seq(archive.getCanonicalPath)))
+            checkErrorMatchPVals(
+              exception = e,
+              condition = "FAILED_READ_FILE.NO_HINT",
+              parameters = Map("path" -> s".*${archive.getName}"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62734: multiLine archive inference honors ignoreCorruptFiles when reading the " +
+      "next record ahead fails") {
+    withArchiveFile() { archive =>
+      val entry = csvBytes(("id,name" +: (1 to 100).map(i => s"$i,n$i")).mkString("\n"))
+      writeArchive(archive, Seq(entryName(0) -> entry))
+      // Cut the entry's body in half. With a small input buffer, the multiLine tokenizer hits the
+      // cut while reading the next record ahead in `next`, after the entry has been opened.
+      Files.write(archive.toPath, Files.readAllBytes(archive.toPath).take(512 + entry.length / 2))
+      withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+        val schema = inferredSchema(
+          Seq(archive.getCanonicalPath), Map("multiLine" -> "true", "inputBufferSize" -> "64"))
+        assert(schema == StructType.fromDDL(readSchema))
+      }
+    }
+  }
+}
 
 class CSVHeaderZipArchiveReadSuite
   extends ArchiveReadSuiteBase
