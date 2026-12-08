@@ -111,8 +111,8 @@ object ApplyCharTypePaddingHelper {
       // elements of each IN on its own. `InWithMixedPadding` describes how the list is split, and
       // the TODO in `inElementPadding` lists the elements that are not padded yet.
       case i @ InWithMixedPadding(groups) =>
-        val newIns = groups.map { case (padding, group) =>
-          val in = i.copy(list = group)
+        val unpaddedIns = groups.map { case (_, group) => i.copy(list = group) }
+        val newIns = groups.zip(unpaddedIns).map { case ((padding, _), in) =>
           padding match {
             case PaddedLiteral => padInWithLiterals(in, padCharCol)
             case _: PaddedColumn => padInWithColumns(in, padCharCol)
@@ -121,9 +121,7 @@ object ApplyCharTypePaddingHelper {
         }
         // Keep the IN as it is if none of the split INs pads anything, neither the value nor an
         // element.
-        val padded = newIns.zip(groups).exists { case (newIn, (_, group)) =>
-          !newIn.fastEquals(i.copy(list = group))
-        }
+        val padded = newIns.zip(unpaddedIns).exists { case (newIn, in) => !newIn.fastEquals(in) }
         if (padded) newIns.reduceLeft[Expression](Or(_, _)) else i
 
       case i @ In(AttrOrOuterRef(attr), list)

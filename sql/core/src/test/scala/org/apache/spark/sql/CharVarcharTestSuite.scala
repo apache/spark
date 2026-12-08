@@ -715,6 +715,24 @@ trait CharVarcharTestSuite extends QueryTest {
         Nil)
     }
 
+    // The value is an OuterReference, and the IN is split into three INs: one for a CHAR column,
+    // one for a literal and one for a STRING column. Each of 'a', 'b' and 'c' only matches the
+    // elements of one of them.
+    withTable("t1", "t2") {
+      sql(s"CREATE TABLE t1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE t2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO t1 VALUES ('a'), ('b'), ('c'), ('d')")
+      sql("INSERT INTO t2 VALUES ('b', 'c ')")
+      val expected = Seq(Row("a "), Row("b "), Row("c "))
+      checkAnswer(
+        sql("SELECT c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t1.c IN (t2.c5, 'a', t2.s))"),
+        expected)
+      checkAnswer(
+        sql("SELECT c FROM t1 WHERE NOT EXISTS " +
+          "(SELECT 1 FROM t2 WHERE t1.c NOT IN (t2.c5, 'a', t2.s))"),
+        expected)
+    }
+
     // CHAR fields nested in structs.
     withTable("t") {
       sql(s"CREATE TABLE t(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
