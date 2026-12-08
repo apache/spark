@@ -131,15 +131,19 @@ private[sql] class AvroDeserializer(
   private val converter: Any => Option[Any] = try {
     rootCatalystType match {
       // A shortcut for empty schema.
-      case st: StructType if st.isEmpty =>
+      case StructLike(fields) if fields.isEmpty =>
         (_: Any) => Some(InternalRow.empty)
 
-      case st: StructType =>
-        val resultRow = new SpecificInternalRow(st.map(_.dataType))
+      case StructLike(fields) =>
+        val resultRow = new SpecificInternalRow(fields.map(_.dataType).toSeq)
         val fieldUpdater = new RowUpdater(resultRow)
         val applyFilters = filters.skipRow(resultRow, _)
-        val writer =
-          getRecordWriter(rootAvroType, st, Nil, Nil, applyFilters, positionsInDataSchema(st))
+        val positions = rootCatalystType match {
+          case st: StructType => positionsInDataSchema(st)
+          case _ => Array.empty[Int]
+        }
+        val writer = getRecordWriter(rootAvroType, rootCatalystType, Nil, Nil,
+          applyFilters, positions)
         (data: Any) => {
           val record = data.asInstanceOf[GenericRecord]
           val skipRow = writer(fieldUpdater, record)
@@ -360,13 +364,13 @@ private[sql] class AvroDeserializer(
           val decimal = createDecimal(bigDecimal, d.getPrecision, d.getScale)
           updater.setDecimal(ordinal, decimal)
 
-      case (RECORD, st: StructType) =>
+      case (RECORD, StructLike(fields)) =>
         // Avro datasource doesn't accept filters with nested attributes. See SPARK-32328.
         // We can always return `false` from `applyFilters` for nested records.
         val writeRecord = getRecordWriter(
-          avroType, st, avroPath, catalystPath, applyFilters = _ => false, Array.empty)
+          avroType, catalystType, avroPath, catalystPath, applyFilters = _ => false, Array.empty)
         (updater, ordinal, value) =>
-          val row = new SpecificInternalRow(st)
+          val row = new SpecificInternalRow(fields.map(_.dataType).toSeq)
           writeRecord(new RowUpdater(row), value.asInstanceOf[GenericRecord])
           updater.set(ordinal, row)
 
@@ -539,7 +543,7 @@ private[sql] class AvroDeserializer(
    */
   private def getRecordWriter(
       avroType: Schema,
-      catalystType: StructType,
+      catalystType: DataType,
       avroPath: Seq[String],
       catalystPath: Seq[String],
       applyFilters: Int => Boolean,

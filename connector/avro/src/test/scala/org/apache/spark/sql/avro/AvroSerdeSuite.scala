@@ -17,13 +17,13 @@
 package org.apache.spark.sql.avro
 
 import org.apache.avro.{Schema, SchemaBuilder}
-import org.apache.avro.generic.GenericRecordBuilder
+import org.apache.avro.generic.{GenericRecord, GenericRecordBuilder}
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.catalyst.NoopFilters
+import org.apache.spark.sql.catalyst.{InternalRow, NoopFilters}
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy.CORRECTED
-import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StructField, StructType}
 
 /**
  * Tests for [[AvroSerializer]] and [[AvroDeserializer]], complementing those in [[AvroSuite]]
@@ -32,6 +32,61 @@ import org.apache.spark.sql.types.{IntegerType, StructType}
 class AvroSerdeSuite extends SparkFunSuite {
   import AvroSerdeSuite._
   import AvroSerdeSuite.MatchType._
+
+  test("OBJECT root and nested nullable rows use Avro RECORD serde") {
+    val inner = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outer = SqlObjectType(Array(StructField("nested", inner)))
+    val root = StructType(Seq(StructField("outer", outer)))
+    val schema = SchemaConverters.toAvroType(root)
+    val outerSchema = schema.getField("outer").schema().getTypes.get(0)
+    val innerSchema = outerSchema.getField("nested").schema().getTypes.get(0)
+    assert(schema.getType === Schema.Type.RECORD)
+    assert(outerSchema.getType === Schema.Type.RECORD)
+    assert(innerSchema.getType === Schema.Type.RECORD)
+
+    val rows = Seq(InternalRow(null), InternalRow(InternalRow(null)),
+      InternalRow(InternalRow(InternalRow(null))), InternalRow(InternalRow(InternalRow(7))))
+    withFieldMatchType { fieldMatch =>
+      val serializer = Serializer.create(root, schema, fieldMatch)
+      val deserializer = Deserializer.create(root, schema, fieldMatch)
+      rows.zipWithIndex.foreach { case (row, index) =>
+        val record = serializer.serialize(row).asInstanceOf[GenericRecord]
+        val outerRecord = record.get("outer")
+        if (index == 0) {
+          assert(outerRecord == null)
+        } else {
+          val nestedRecord = outerRecord.asInstanceOf[GenericRecord].get("nested")
+          if (index == 1) {
+            assert(nestedRecord == null)
+          } else {
+            assert(nestedRecord.asInstanceOf[GenericRecord].get("leaf") ===
+              (if (index == 2) null else 7))
+          }
+        }
+        val result = deserializer.deserialize(record).get.asInstanceOf[InternalRow]
+        if (index == 0) {
+          assert(result.isNullAt(0))
+        } else {
+          val resultOuter = result.getStruct(0, 1)
+          if (index == 1) {
+            assert(resultOuter.isNullAt(0))
+          } else {
+            val resultInner = resultOuter.getStruct(0, 1)
+            if (index == 2) assert(resultInner.isNullAt(0)) else assert(resultInner.getInt(0) == 7)
+          }
+        }
+      }
+      val rootSerializer = new AvroSerializer(outer, outerSchema, false,
+        isPositional(fieldMatch), CORRECTED)
+      val rootDeserializer = new AvroDeserializer(outerSchema, outer, isPositional(fieldMatch),
+        RebaseSpec(CORRECTED), new NoopFilters, false, "", -1, dataSchema = None)
+      val record = rootSerializer.serialize(InternalRow(InternalRow(7)))
+        .asInstanceOf[GenericRecord]
+      assert(record.get("nested").isInstanceOf[GenericRecord])
+      assert(rootDeserializer.deserialize(record).get.asInstanceOf[InternalRow]
+        .getStruct(0, 1).getInt(0) == 7)
+    }
+  }
 
   test("Test basic conversion") {
     withFieldMatchType { fieldMatch =>
