@@ -32,7 +32,7 @@ import org.apache.spark.storage.StorageLevel
 /**
  * :: Experimental :: Breadth-first search (BFS).
  *
- * This method returns a DataFrame of valid shortest paths from vertices matching the start
+ * run() returns a DataFrame of valid shortest paths from vertices matching the start
  * condition (`setFromExpr`) to vertices matching the target condition (`setToExpr`). If multiple
  * paths are valid and have the same length, the DataFrame will return one Row for each path. If
  * no paths are valid, the DataFrame will be empty. Note: "Shortest" means globally shortest path,
@@ -55,9 +55,10 @@ import org.apache.spark.storage.StorageLevel
  *   g.bfs.setFromExpr(col("id") === "Joe").setToExpr(col("job") === "CEO").run()
  * }}}
  * If we found a path of 3 edges, each row would have columns:
- * {{{from | e0 | v1 | e1 | v2 | e2 | to}}} In the above row, each vertex column (from, v1, v2,
- * to) would have fields "id" and "job" (just like g.vertices). Each edge column (e0, e1, e2)
- * would have fields "src", "dst", and "relation".
+ * {{{from | e0 | v1 | e1 | v2 | e2 | to}}}
+ *
+ * In the above row, each vertex column (from, v1, v2, to) would have fields "id" and "job" (just
+ * like g.vertices). Each edge column (e0, e1, e2) would have fields "src", "dst", and "relation".
  *
  * If there are ties, then each of the equal paths will be returned as a separate Row. Parallel
  * edges, i.e. several edges with the same "src" and "dst", give one Row for each edge.
@@ -382,7 +383,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
    * default, a run that searches for paths of one or more edges also needs a working directory:
    * see `setWorkDir`.
    *
-   * Be aware that result is checkpointed DataFrame!
+   * Be aware that the result is a checkpointed DataFrame.
    *
    * @return
    *   the checkpointed shortest paths, in the form "| from | e0 | v1 | ... | to |", or "| from |

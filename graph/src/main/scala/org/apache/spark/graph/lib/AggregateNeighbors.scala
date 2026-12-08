@@ -433,9 +433,9 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
   /**
    * Sets the working directory for the files of the DISK mode of "spark.graph.staticDataMode".
    * When it is not set, "spark.graph.workDir" is used and, if that is not set either, the
-   * checkpoint directory of the `SparkContext`. Each run uses its own subdirectory and deletes it
-   * before it returns. Reliable checkpoints (see `setUseLocalCheckpoints`) are not affected: they
-   * always use the checkpoint directory of the `SparkContext`.
+   * checkpoint directory of the `SparkContext`. Each run uses its own subdirectories and deletes
+   * them before it returns. Reliable checkpoints (see `setUseLocalCheckpoints`) are not affected:
+   * they always use the checkpoint directory of the `SparkContext`.
    *
    * @param value
    *   a directory path, for example on a distributed file system, not empty
