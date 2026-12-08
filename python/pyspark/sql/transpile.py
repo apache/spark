@@ -743,11 +743,13 @@ class CatalystTranspiler(AbstractTranspiler):
                         "ternary with all-None branches has no usable column category"
                     )
                 return result_cat
+            case ast.Compare():
+                # A supported comparison lowers to a boolean column even when its
+                # operands are expressions such as lowered string-method calls.
+                return "bool"
             case _ if _is_definitely_boolean(node):
-                # Comparisons, `not`, and boolean ops produce a boolean column.
-                # Labeling them "numeric" (the old catch-all) let booleans into
-                # arithmetic/equality lowerings where ANSI analysis fails (e.g.
-                # `(x > 0) + 1`, valid Python) instead of falling back.
+                # Keep other boolean expressions, such as `not` and boolean ops,
+                # out of numeric lowerings that cannot accept boolean columns.
                 return "bool"
             case _:
                 # Remaining nodes (unsupported calls, subscripts, ...) don't

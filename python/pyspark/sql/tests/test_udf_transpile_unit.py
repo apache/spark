@@ -2619,6 +2619,16 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             df = self.spark.createDataFrame([("a",)], "s string")
             self.assertNotIn("raise_error", self._optimized_plan(df.select(u("s"))))
 
+    def test_udf_transpile_string_method_comparison_return(self):
+        def return_comparison(s):
+            return s.lower() == "spark"
+
+        rows = [("Spark",), ("PySpark",), ("",)]
+        self.assertEqual(
+            self._vals(return_comparison, BooleanType(), "s string", rows),
+            [True, False, False],
+        )
+
     def test_udf_transpile_string_operands_fall_back(self):
         # Operand/type combos with no valid string lowering for the bound column
         # types fall back to the Python UDF, which raises the same way CPython does:
