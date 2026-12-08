@@ -21,8 +21,9 @@ import java.nio.charset.StandardCharsets
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.encoders.EncoderUtils
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -175,40 +176,174 @@ class GeneratedProjectionSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(unsafe1.getStruct(1, 7) === unsafe3.getStruct(1, 7))
   }
 
+  test("SPARK-62153: OBJECT uses struct layout in projection code") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val emptyObjectType = SqlObjectType(Array.empty)
+      val leafObjectType = SqlObjectType(Array(
+        StructField("id", IntegerType, nullable = false),
+        StructField("name", StringType, nullable = true),
+        StructField("empty", emptyObjectType, nullable = false)))
+      val objectArrayType = ArrayType(leafObjectType, containsNull = true)
+      val objectMapType = MapType(leafObjectType, leafObjectType, valueContainsNull = true)
+      val objectType = SqlObjectType(Array(
+        StructField("required", leafObjectType, nullable = false),
+        StructField("optional", leafObjectType, nullable = true),
+        StructField("array", objectArrayType, nullable = false),
+        StructField("map", objectMapType, nullable = false),
+        StructField("struct", StructType(Seq(
+          StructField("leaf", leafObjectType, nullable = true))), nullable = false)))
+
+      def objectRow(base: Int, nullNested: Boolean = false): InternalRow = {
+        val required = InternalRow(
+          base,
+          UTF8String.fromString(s"value-$base"),
+          InternalRow.empty)
+        val optionalValue = InternalRow(base + 1, null, InternalRow.empty)
+        val optional: InternalRow = if (nullNested) null else optionalValue
+        val array = new GenericArrayData(Array[Any](required, null, optionalValue))
+        val map = new ArrayBasedMapData(
+          new GenericArrayData(Array[Any](required, optionalValue)),
+          new GenericArrayData(Array[Any](optionalValue, null)))
+        InternalRow(required, optional, array, map, InternalRow(optional))
+      }
+
+      def assertLeaf(row: InternalRow, id: Int, name: String): Unit = {
+        assert(row.getInt(0) == id)
+        if (name == null) {
+          assert(row.isNullAt(1))
+        } else {
+          assert(row.getUTF8String(1).toString == name)
+        }
+        assert(row.getStruct(2, 0).numFields == 0)
+      }
+
+      def assertObject(row: InternalRow, base: Int): Unit = {
+        assertLeaf(row.getStruct(0, 3), base, s"value-$base")
+        assertLeaf(row.getStruct(1, 3), base + 1, null)
+        val array = row.getArray(2)
+        assert(array.numElements() == 3)
+        assertLeaf(array.getStruct(0, 3), base, s"value-$base")
+        assert(array.isNullAt(1))
+        assertLeaf(array.getStruct(2, 3), base + 1, null)
+        val map = row.getMap(3)
+        assertLeaf(map.keyArray().getStruct(0, 3), base, s"value-$base")
+        assertLeaf(map.keyArray().getStruct(1, 3), base + 1, null)
+        assertLeaf(map.valueArray().getStruct(0, 3), base + 1, null)
+        assert(map.valueArray().isNullAt(1))
+        assertLeaf(row.getStruct(4, 1).getStruct(0, 3), base + 1, null)
+      }
+
+      val recursiveTypes = Seq[DataType](
+        objectType,
+        ArrayType(objectType, containsNull = true),
+        MapType(objectType, objectType, valueContainsNull = true),
+        StructType(Seq(StructField("object", objectType, nullable = true))))
+      recursiveTypes.foreach { dataType =>
+        assert(GenerateUnsafeProjection.canSupport(dataType), dataType.toString)
+      }
+
+      assert(CodeGenerator.javaClass(objectType) == classOf[InternalRow])
+      assert(EncoderUtils.dataTypeJavaClass(objectType) == classOf[InternalRow])
+      assert(EncoderUtils.javaBoxedType(objectType) == classOf[InternalRow])
+      val buffered = new CodegenContext().addBufferedState(objectType, "buffered", "input")
+      assert(buffered.code.toString.contains("input.copy()"))
+
+      val generated = GenerateUnsafeProjection.generate(Seq(
+        BoundReference(0, objectType, nullable = false),
+        BoundReference(1, objectType, nullable = true)))
+      val withNull = generated(InternalRow(objectRow(1), null)).copy()
+      assertObject(withNull.getStruct(0, 5), 1)
+      assert(withNull.isNullAt(1))
+      val withoutNull = generated(InternalRow(objectRow(3), objectRow(5))).copy()
+      assertObject(withoutNull.getStruct(0, 5), 3)
+      assertObject(withoutNull.getStruct(1, 5), 5)
+      val withNestedNulls =
+        generated(InternalRow(objectRow(7, nullNested = true), objectRow(9))).copy()
+      assert(withNestedNulls.getStruct(0, 5).isNullAt(1))
+      assert(withNestedNulls.getStruct(0, 5).getStruct(4, 1).isNullAt(0))
+
+      val enabledResult = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        val enabledProjection = GenerateUnsafeProjection.generate(Seq(
+          BoundReference(0, objectType, nullable = false),
+          BoundReference(1, objectType, nullable = true)))
+        enabledProjection(InternalRow(objectRow(3), objectRow(5))).copy()
+      }
+      assert(enabledResult === withoutNull)
+
+      val interpreted = new InterpretedUnsafeProjection(Array(
+        BoundReference(0, objectArrayType, nullable = false),
+        BoundReference(1, objectMapType, nullable = false)))
+      val interpretedInput = objectRow(7)
+      val interpretedResult = interpreted(InternalRow(
+        interpretedInput.getArray(2), interpretedInput.getMap(3)))
+      assertLeaf(interpretedResult.getArray(0).getStruct(2, 3), 8, null)
+      assertLeaf(interpretedResult.getMap(1).keyArray().getStruct(1, 3), 8, null)
+      assertLeaf(interpretedResult.getMap(1).valueArray().getStruct(0, 3), 8, null)
+
+      val sourceProjection = GenerateUnsafeProjection.generate(
+        Seq(BoundReference(0, objectType, nullable = false)))
+      val source = sourceProjection(InternalRow(objectRow(9))).getStruct(0, 5)
+      val rowCopyProjection = GenerateUnsafeProjection.generate(
+        Seq(BoundReference(0, objectType, nullable = false)))
+      val rowCopy = rowCopyProjection(InternalRow(source))
+      val safeCopyProjection = GenerateSafeProjection.generate(
+        Seq(BoundReference(0, objectType, nullable = false)))
+      val safeCopy = safeCopyProjection(InternalRow(source))
+      val arrayCopyProjection = GenerateUnsafeProjection.generate(
+        Seq(BoundReference(0, objectArrayType, nullable = false)))
+      val arrayCopy = arrayCopyProjection(InternalRow(source.getArray(2)))
+      sourceProjection(InternalRow(objectRow(11)))
+      assertObject(rowCopy.getStruct(0, 5), 9)
+      assertObject(safeCopy.getStruct(0, 5), 9)
+      assertLeaf(arrayCopy.getArray(0).getStruct(0, 3), 9, "value-9")
+      assertLeaf(arrayCopy.getArray(0).getStruct(2, 3), 10, null)
+    }
+  }
+
   test("MutableProjection should not cache content from the input row") {
-    val mutableProj = GenerateMutableProjection.generate(
-      Seq(BoundReference(0, new StructType().add("i", StringType), true)))
-    val row = new GenericInternalRow(1)
-    mutableProj.target(row)
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val fields = Array(StructField("i", StringType))
+      Seq[DataType](StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+        val mutableProj = GenerateMutableProjection.generate(
+          Seq(BoundReference(0, dataType, true)))
+        val row = new GenericInternalRow(1)
+        mutableProj.target(row)
 
-    val unsafeProj = GenerateUnsafeProjection.generate(
-      Seq(BoundReference(0, new StructType().add("i", StringType), true)))
-    val unsafeRow = unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("a"))))
+        val unsafeProj = GenerateUnsafeProjection.generate(
+          Seq(BoundReference(0, dataType, true)))
+        val unsafeRow = unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("a"))))
 
-    mutableProj.apply(unsafeRow)
-    assert(row.getStruct(0, 1).getString(0) == "a")
+        mutableProj.apply(unsafeRow)
+        assert(row.getStruct(0, 1).getString(0) == "a")
 
-    // Even if the input row of the mutable projection has been changed, the target mutable row
-    // should keep same.
-    unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("b"))))
-    assert(row.getStruct(0, 1).getString(0).toString == "a")
+        // Even if the input row of the mutable projection has been changed, the target mutable row
+        // should keep same.
+        unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("b"))))
+        assert(row.getStruct(0, 1).getString(0).toString == "a")
+      }
+    }
   }
 
   test("SafeProjection should not cache content from the input row") {
-    val safeProj = GenerateSafeProjection.generate(
-      Seq(BoundReference(0, new StructType().add("i", StringType), true)))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val fields = Array(StructField("i", StringType))
+      Seq[DataType](StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+        val safeProj = GenerateSafeProjection.generate(
+          Seq(BoundReference(0, dataType, true)))
 
-    val unsafeProj = GenerateUnsafeProjection.generate(
-      Seq(BoundReference(0, new StructType().add("i", StringType), true)))
-    val unsafeRow = unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("a"))))
+        val unsafeProj = GenerateUnsafeProjection.generate(
+          Seq(BoundReference(0, dataType, true)))
+        val unsafeRow = unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("a"))))
 
-    val row = safeProj.apply(unsafeRow)
-    assert(row.getStruct(0, 1).getString(0) == "a")
+        val row = safeProj.apply(unsafeRow)
+        assert(row.getStruct(0, 1).getString(0) == "a")
 
-    // Even if the input row of the mutable projection has been changed, the target mutable row
-    // should keep same.
-    unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("b"))))
-    assert(row.getStruct(0, 1).getString(0).toString == "a")
+        // Even if the input row of the mutable projection has been changed, the target mutable row
+        // should keep same.
+        unsafeProj.apply(InternalRow(InternalRow(UTF8String.fromString("b"))))
+        assert(row.getStruct(0, 1).getString(0).toString == "a")
+      }
+    }
   }
 
   test("SPARK-57180: SafeProjection over statically non-nullable fields") {

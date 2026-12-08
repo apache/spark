@@ -745,7 +745,7 @@ class CodegenContext extends Logging {
     val resolved = TypeOps.rowRepresentationOrSelf(sqlType)
     val code = resolved match {
       case _: StringType => code"$value = $initCode.clone();"
-      case _: StructType | _: ArrayType | _: MapType => code"$value = $initCode.copy();"
+      case StructLike(_) | _: ArrayType | _: MapType => code"$value = $initCode.copy();"
       case _ => code"$value = $initCode;"
     }
     ExprCode(code, FalseLiteral, JavaCode.global(value, dataType))
@@ -2906,7 +2906,7 @@ object CodeGenerator extends Logging {
       // should copy it to avoid keeping a "pointer" to a memory region which may get updated
       // afterwards.
       case _: StringType | _: GeometryType | _: GeographyType |
-           _: StructType | _: ArrayType | _: MapType =>
+           StructLike(_) | _: ArrayType | _: MapType =>
         s"$row.update($ordinal, $value.copy())"
       case _ => s"$row.update($ordinal, $value)"
     }
@@ -3135,7 +3135,7 @@ object CodeGenerator extends Logging {
     case _: GeographyType | _: GeometryType => classOf[BinaryView]
     case _: StringType => classOf[UTF8String]
     case CalendarIntervalType => classOf[CalendarInterval]
-    case _: StructType => classOf[InternalRow]
+    case StructLike(_) => classOf[InternalRow]
     case _: ArrayType => classOf[ArrayData]
     case _: MapType => classOf[MapData]
     case udt: UserDefinedType[_] => javaClass(udt.sqlType)
