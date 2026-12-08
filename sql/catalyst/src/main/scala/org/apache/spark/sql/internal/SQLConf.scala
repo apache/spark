@@ -8919,10 +8919,10 @@ object SQLConf {
         "that the filter above a batch scan rejects, the scan normalizes only the values the " +
         "filter reads: a compiled filter reads batch values on demand, and a filter that " +
         "whole-stage code generation is not planned for reads each batch row before the row is " +
-        "copied. So does the filter of a stage that falls back at run time, because its code " +
-        "fails to compile or exceeds spark.sql.codegen.hugeMethodLimit, and the scan keeps " +
-        "returning batches then. The metadata-only optimization does not answer from a " +
-        "normalized partition column.")
+        "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
+        "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
+        "each batch row before it is copied. The metadata-only optimization does not answer " +
+        "from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

@@ -785,11 +785,12 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  *                                be NULL is wrapped so that a NULL drops the row only where the
  *                                filter would. A scan that returns batches ignores them. Only set
  *                                together with `normalization`.
- * @param filtersBeforeChecks Whether, among the leading conjuncts of the filter above the scan
- *                            that can be evaluated unconditionally, one on columns that
- *                            `normalization` does not normalize comes before the first one that
- *                            reads another column, so that a scan that checks top-level values
- *                            returns rows. See `FileSourceStrategy.hasFiltersBeforeChecks` and
+ * @param filtersBeforeChecks Whether the filter starts with a conjunct that can be evaluated
+ *                            unconditionally using only columns that `normalization` leaves raw.
+ *                            Null checks implied by another conjunct neither count as a raw
+ *                            filter nor end the run of raw filters. If `filtersBeforeChecks` is
+ *                            true, a scan that checks top-level values returns rows. See
+ *                            `FileSourceStrategy.hasFiltersBeforeChecks` and
  *                            `CharVarcharReadNormalization.supportsColumnar`.
  * @param filterCompiles Whether whole-stage code generation compiles the filter above the scan,
  *                       as predicted when the scan is planned. A scan that checks top-level

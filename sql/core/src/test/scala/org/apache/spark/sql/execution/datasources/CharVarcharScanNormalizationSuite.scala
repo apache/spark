@@ -1252,9 +1252,10 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  test("a written null check on a nested CHAR map column does not hide a duplicate map key") {
+  test("written and inferred null checks on a nested CHAR map column") {
     withSQLConf(standardOff, SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
         SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false") {
       withTempDir { dir =>
         val path = new File(dir, "data").getAbsolutePath
@@ -1269,6 +1270,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
           // first.
           val written = "SELECT m FROM nested_map WHERE m IS NOT NULL AND CAST(k AS INT) > 0"
           val inferred = "SELECT m FROM nested_map WHERE k = '1' AND element_at(m, 'z ') = 3"
+          val writtenAndImplied = s"$written AND element_at(m, 'z ') = 3"
           for (flag <- Seq(scanOff, scanOn); codegen <- Seq("false", "true");
               inOrder <- Seq("false", "true")) {
             withSQLConf(flag, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
@@ -1281,6 +1283,14 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               val e = intercept[SparkRuntimeException](sql(written).collect())
               assert(e.getCondition === "DUPLICATED_MAP_KEY", clue)
               checkAnswer(sql(inferred), Row(Map("z " -> 3)))
+              // If element_at also implies the written check, the scan treats it as a raw guard.
+              // The projection instead pads the map before the cast can discard the first row.
+              if (flag == scanOn) {
+                checkAnswer(sql(writtenAndImplied), Row(Map("z " -> 3)))
+              } else {
+                val err = intercept[SparkRuntimeException](sql(writtenAndImplied).collect())
+                assert(err.getCondition === "DUPLICATED_MAP_KEY", clue)
+              }
               if (flag == scanOn) {
                 // The written null check ends the guards, and the inferred one does not.
                 val scan = scanOf(sql(written))
