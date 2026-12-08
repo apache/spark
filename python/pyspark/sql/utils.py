@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 import functools
+import importlib.util
 import inspect
 import os
 from enum import Enum
@@ -64,6 +65,10 @@ if TYPE_CHECKING:
     from pyspark.sql.dataframe import DataFrame
     from pyspark.sql.session import SparkSession
 
+
+# Non-test code must not read this from pyspark.testing.utils: importing that module imports
+# pandas and pyarrow.
+have_numpy: bool = importlib.util.find_spec("numpy") is not None
 
 FuncT = TypeVar("FuncT", bound=Callable[..., Any])
 
