@@ -4104,7 +4104,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-62527: a filter checks the columns of a conjunct in the order it mentions them") {
     // Without `spark.sql.optimizer.evaluateNotNullChecksInOrder`, codegen generates the checks
     // on z and a just before `z + a > 0`, the first conjunct that reads them, in the order in
-    // which it mentions them, not by name. The projection, which `rand()` keeps above the filter,
+    // which it mentions them, not by name. The projection, which `rand()` keeps below the filter,
     // computes its columns on demand, so a check on the cast's column raises the cast's error.
     withTempPath { path =>
       Seq(("bad", None: Option[Int])).toDF("s", "x").write.parquet(path.toString)

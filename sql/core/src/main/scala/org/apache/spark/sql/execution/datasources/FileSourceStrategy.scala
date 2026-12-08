@@ -252,9 +252,10 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       case IsNotNull(e) => isExtractOnly(e)
       case _ => false
     }
+    def onOutput(p: Expression): Boolean =
+      p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(output)
     def onRawColumns(p: Expression): Boolean =
-      p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(output) &&
-        (!p.references.exists(normalized.contains) || checksNullOnly(p))
+      onOutput(p) && (!p.references.exists(normalized.contains) || checksNullOnly(p))
     // Top-level padding cannot fail. Checks can, and so can nested padding, for example when two
     // map keys become equal after padding.
     val canFail = normalization.mode == CharVarcharReadMode.Check || !normalization.isTopLevel
@@ -272,8 +273,6 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       // A step that reads a padded value and cannot raise is left to the filter. A later raw
       // step that cannot raise drops only rows that the filter drops too, before any error, since
       // every step until then cannot raise either.
-      def onOutput(p: Expression): Boolean =
-        p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(output)
       leading ++ rest.takeWhile(step => !mayRaise(step.predicate) && onOutput(step.predicate))
         .filter(step => onRawColumns(step.predicate))
     }

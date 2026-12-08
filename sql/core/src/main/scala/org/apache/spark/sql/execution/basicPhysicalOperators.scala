@@ -695,9 +695,9 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
       }
       nullableSeen ||= bound.nullable
 
-      // The columns in the order of the set, the order in which the conjunct mentions them, as
-      // the code has always generated their checks: `AttributeSet.toSeq` sorts them by name.
-      // `toList` evaluates them here, since each marks the checks it generates.
+      // Iterate the set rather than calling `toSeq`, which sorts by name, so the checks follow the
+      // order in which the conjunct mentions its columns, as `generatePredicateCode` has always
+      // emitted them. `toList` forces the map here, since each step marks the checks it generates.
       val referenceChecks = c.references.iterator.map { r =>
         val idx = notNullPreds.indexWhere {
           case IsNotNull(n) => n.semanticEquals(r)
@@ -884,8 +884,9 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     child match {
       case transition: ColumnarToRowExec if transition.hasNormalizedFileInput =>
         // The interpreted filter runs on the batch rows of the normalizing scan below before they
-        // are copied, so the CHAR/VARCHAR values of the rows it rejects are not normalized or
-        // checked, see `ColumnarToRowExec.executeWithFilter`.
+        // are copied, so a row it rejects has only the CHAR/VARCHAR values the filter reads
+        // normalized or checked, and only the rows it keeps are copied with all their columns, see
+        // `ColumnarToRowExec.executeWithFilter`.
         transition.executeWithFilter(evaluatorFactory)
       case _ if conf.usePartitionEvaluator =>
         child.execute().mapPartitionsWithEvaluator(evaluatorFactory)

@@ -972,9 +972,12 @@ case class FileSourceScanExec(
 
   protected override def doExecute(): RDD[InternalRow] = executeRows(maybeCoalesceInputRDD)
 
-  private lazy val compiledFilterRDD: RDD[InternalRow] = executeQuery {
+  // `executeQuery` waits for the subqueries of this scan. It runs outside the initializer of the
+  // lazy value, which holds the monitor of this scan, so the wait does not hold it.
+  private def compiledFilterRDD: RDD[InternalRow] = executeQuery(compiledFilterRows)
+
+  private lazy val compiledFilterRows: RDD[InternalRow] =
     executeRows(maybeCoalesce(normalizedRDD(preNormalizationFilters)))
-  }
 
   private def executeRows(input: RDD[InternalRow]): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")

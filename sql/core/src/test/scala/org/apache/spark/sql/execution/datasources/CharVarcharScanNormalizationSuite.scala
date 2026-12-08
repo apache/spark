@@ -1832,50 +1832,47 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
   }
 
   test("standard semantics: a batch scan's filter checks a null before a checked read") {
+    val kept: Either[String, Seq[Row]] = Right(Seq(Row("a  ")))
+    val tooLong: Either[String, Seq[Row]] = Left("EXCEED_LIMIT_LENGTH")
     // With the null checks in order, the compiled filter evaluates the explicit IS NOT NULL on k
     // before it reads c, which the batch scan checks when it is read, as with the flag off.
+    // Without them, it reads c first with the flag on or off.
     withRawFileTable(Seq((None, "long"), (Some(1), "a")).toDF("k", "c"), "k INT, c CHAR(3)") {
-      checkNullBeforeCheckedRead("SELECT c FROM t WHERE k IS NOT NULL AND c = 'a  ' AND k > 0",
-        raisesWithoutInOrder = true)
+      checkNullBeforeCheckedRead("SELECT c FROM t WHERE k IS NOT NULL AND c = 'a  ' AND k > 0") {
+        (codegen, inOrder, _) => if (codegen && !inOrder) tooLong else kept
+      }
     }
-    // After the cast, which can be NULL, the filter evaluates the checks in their order anyway.
+    // After the cast, which can be NULL, the compiled filter without the null checks in order
+    // evaluates the IS NOT NULL on k before the length check of c with the flag off, while over
+    // the batch scan it reads the checked column c first. This is the plan-dependent length
+    // error that the documentation of the flag describes.
     withRawFileTable(Seq((None, "5", "long"), (Some(1), "1", "a")).toDF("k", "s", "c"),
         "k INT, s STRING, c CHAR(3)") {
       checkNullBeforeCheckedRead(
-        "SELECT c FROM t WHERE CAST(s AS INT) > 0 AND k IS NOT NULL AND c = 'a  '",
-        raisesWithoutInOrder = false, compiledWithoutInOrder = false)
+          "SELECT c FROM t WHERE CAST(s AS INT) > 0 AND k IS NOT NULL AND c = 'a  '") {
+        (codegen, inOrder, normalizes) => if (codegen && !inOrder && normalizes) tooLong else kept
+      }
     }
   }
 
-  // `compiledWithoutInOrder` leaves out compiled filters without the null checks in order, whose
-  // placement after a NULL conjunct does not know that a checked read can raise.
-  private def checkNullBeforeCheckedRead(
-      query: String,
-      raisesWithoutInOrder: Boolean,
-      compiledWithoutInOrder: Boolean = true): Unit = {
-    for {
-      codegen <- Seq("false", "true")
-      inOrder <- Seq("false", "true")
-      if compiledWithoutInOrder || codegen == "false" || inOrder == "true"
-    } {
+  // Runs the query with whole-stage codegen and the null checks in order each off and on, both
+  // with scan normalization off and on, and asserts the outcome `expected` gives for each run.
+  private def checkNullBeforeCheckedRead(query: String)(
+      expected: (Boolean, Boolean, Boolean) => Either[String, Seq[Row]]): Unit = {
+    for (codegen <- Seq(false, true); inOrder <- Seq(false, true); normalizes <- Seq(false, true)) {
       withSQLConf(standardOn, SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
           SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false",
           SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
           SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
-          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
-          SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder) {
-        val clue = s"$query codegen=$codegen inOrder=$inOrder"
-        val expected = withSQLConf(scanOff) { outcomeOf(query) }
-        if (codegen == "true" && inOrder == "false" && raisesWithoutInOrder) {
-          assert(expected === Left("EXCEED_LIMIT_LENGTH"), clue)
-        } else {
-          assert(expected === Right(Seq(Row("a  "))), clue)
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+          SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString,
+          if (normalizes) scanOn else scanOff) {
+        val clue = s"$query codegen=$codegen inOrder=$inOrder normalizes=$normalizes"
+        if (normalizes) {
+          assert(scanOf(sql(query)).supportsColumnar === codegen, clue)
         }
-        withSQLConf(scanOn) {
-          assert(scanOf(sql(query)).supportsColumnar === (codegen == "true"), clue)
-          assert(outcomeOf(query) === expected, clue)
-        }
+        assert(outcomeOf(query) === expected(codegen, inOrder, normalizes), clue)
       }
     }
   }
