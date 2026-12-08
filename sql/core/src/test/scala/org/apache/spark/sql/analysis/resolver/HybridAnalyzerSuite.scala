@@ -189,6 +189,7 @@ trait HybridAnalyzerSuiteBase extends QueryTest with SharedSparkSession {
       implicit pos: Position): Unit = {
     super.test(s"Dual run: $testName") {
       withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
         SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
@@ -206,6 +207,51 @@ trait HybridAnalyzerSuiteBase extends QueryTest with SharedSparkSession {
 }
 
 class HybridAnalyzerSuite extends HybridAnalyzerSuiteBase {
+
+  test("analyzer mode defaults") {
+    assert(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.defaultValue.contains(true))
+    assert(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.defaultValue.contains(false))
+  }
+
+  test("tentative mode uses single-pass for supported plans and falls back on rejection or error") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      val catalog = spark.sessionState.catalogManager
+      val guard = new ResolverGuardFactory(catalog, Seq.empty)
+      val tracker = new QueryPlanningTracker
+
+      // The existing broken analyzer and resolver helpers prove which path ran.
+      assertPlansEqual(
+        new HybridAnalyzer(
+          new BrokenAnalyzer(new Exception("fixed-point should not run"), bridgeRelations = false),
+          guard,
+          new ValidatingResolver(bridgeRelations = false),
+          tracker).apply(unresolvedPlan),
+        resolvedPlan)
+
+      assertPlansEqual(
+        new HybridAnalyzer(
+          new ValidatingAnalyzer(bridgeRelations = false),
+          new RestrictiveResolverGuardFactory(catalog),
+          new BrokenResolver(new Exception("single-pass should not run")),
+          tracker).apply(unresolvedPlan),
+        resolvedPlan)
+
+      Seq(
+        new ExplicitlyUnsupportedResolverFeature(ResolutionGap.ViewBody),
+        new Exception("single-pass failure")).foreach { error =>
+        assertPlansEqual(
+          new HybridAnalyzer(
+            new ValidatingAnalyzer(bridgeRelations = false),
+            guard,
+            new BrokenResolver(error),
+            tracker).apply(unresolvedPlan),
+          resolvedPlan)
+      }
+    }
+  }
 
   testDualRun("Both fixed-point and single-pass analyzers pass") {
     val tracker = new QueryPlanningTracker
