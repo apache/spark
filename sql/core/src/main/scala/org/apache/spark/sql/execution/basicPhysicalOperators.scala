@@ -168,11 +168,9 @@ private[sql] case class ConjunctChecks(
 /**
  * The order in which `GeneratePredicateHelper.generatePredicateCode` evaluates a condition split
  * by `splitNotNullPreds`: the checks before each of the other conjuncts, then the checks left,
- * by their indices in `notNullPreds`. With `nullConjunctFlag`, a NULL conjunct does not drop the
- * row until all the conjuncts and checks are evaluated, see `nullConjunctFlag`.
+ * by their indices in `notNullPreds`.
  */
 private[sql] case class PredicateEvaluationOrder(
-    nullConjunctFlag: Boolean,
     conjuncts: Seq[ConjunctChecks],
     remainingChecks: Seq[Int]) {
 
@@ -684,7 +682,10 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
       }
       nullableSeen ||= bound.nullable
 
-      val referenceChecks = c.references.toSeq.map { r =>
+      // The columns in the order of the set, the order in which the conjunct mentions them, as
+      // the code has always generated their checks: `AttributeSet.toSeq` sorts them by name.
+      // `toList` evaluates them here, since each marks the checks it generates.
+      val referenceChecks = c.references.iterator.map { r =>
         val idx = notNullPreds.indexWhere {
           case IsNotNull(n) => n.semanticEquals(r)
           case _ => false
@@ -703,7 +704,7 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
         } else {
           None
         }
-      }
+      }.toList
 
       // A check on an expression that the predicate contains is generated before the predicate
       // (SPARK-51356). After a predicate that can be NULL, the checks written before this one
@@ -719,8 +720,7 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
       }
       ConjunctChecks(preceding, referenceChecks, nestedChecks)
     }
-    PredicateEvaluationOrder(nullConjunctFlag, conjuncts,
-      notNullPreds.indices.filterNot(idx => generated(idx)))
+    PredicateEvaluationOrder(conjuncts, notNullPreds.indices.filterNot(idx => generated(idx)))
   }
 
   /**

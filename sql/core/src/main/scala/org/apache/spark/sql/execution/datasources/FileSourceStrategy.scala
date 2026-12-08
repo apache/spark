@@ -192,11 +192,14 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
   }
 
   /**
-   * Whether the filter above a scan has conjuncts on the columns the scan does not normalize that
-   * cannot fail before its first conjunct that reads a checked value, past null checks implied by
-   * other conjuncts. A scan that checks top-level values under standard semantics then returns
-   * rows, see `CharVarcharReadNormalization.supportsColumnar`. This preserves the existing batch
-   * eligibility rule; it need not agree with the row filter prefix in `preNormalizationGuards`.
+   * Whether, among the leading conjuncts of the filter above a scan that can be evaluated
+   * unconditionally (see `ExprUtils.canEvaluateUnconditionally`), one that reads only columns the
+   * scan does not normalize, and is not a null check that another conjunct implies, comes before
+   * the first conjunct that reads any other column, implied null checks aside. A scan that checks
+   * top-level values under standard semantics then returns rows, see
+   * `CharVarcharReadNormalization.supportsColumnar`. This written-order rule only chooses between
+   * the batch and the row path, which return the same valid rows. It deliberately differs from
+   * the evaluation order that `preNormalizationGuards` follows, and the two may disagree.
    */
   private def hasFiltersBeforeChecks(
       conjuncts: Seq[Expression],
@@ -233,7 +236,9 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
    * see `GeneratePredicateHelper.filterEvaluation`, as with the flag off, where a conjunct that
    * reads a normalized value evaluates the normalization and can fail when it can. A null check on
    * a normalized column, or on a field of one, reads only whether the raw value is NULL, which the
-   * normalization keeps, so the scan can evaluate it.
+   * normalization keeps, so the scan can evaluate it. Top-level padding cannot fail, so a scan
+   * that pads also takes the later raw steps that cannot raise, past steps that read a padded
+   * value and cannot raise either, up to the first step that can raise.
    */
   private def preNormalizationGuards(
       conjuncts: Seq[Expression],
@@ -260,7 +265,18 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
     val condition = conjuncts.reduce(expressions.And)
     val evaluation =
       GeneratePredicateHelper.filterEvaluation(condition, scanOutput, compiled, conf, mayRaise)
-    val guards = evaluation.steps.takeWhile(step => onRawColumns(step.predicate))
+    val (leading, rest) = evaluation.steps.span(step => onRawColumns(step.predicate))
+    val guards = if (canFail) {
+      leading
+    } else {
+      // A step that reads a padded value and cannot raise is left to the filter. A later raw
+      // step that cannot raise drops only rows that the filter drops too, before any error, since
+      // every step until then cannot raise either.
+      def onOutput(p: Expression): Boolean =
+        p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(output)
+      leading ++ rest.takeWhile(step => !mayRaise(step.predicate) && onOutput(step.predicate))
+        .filter(step => onRawColumns(step.predicate))
+    }
     if (guards.length == evaluation.steps.length && !evaluation.nullDropsRow) {
       // The guards are the whole filter, so their AND drops the rows that the filter drops,
       // the NULL ones included, after evaluating all of them, as the filter does.
@@ -556,6 +572,15 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       } else {
         postScanFilters
       }
+      // A row scan evaluates these guards on its raw columns before it normalizes, so it does not
+      // normalize the rows they reject. A batch scan ignores them and normalizes a value when it
+      // is read: only the values the filter above it reads and, for the rows it keeps, the values
+      // later operators read, when the filter is compiled into the scan's whole-stage stage, and,
+      // for a scan that checks values, when that stage falls back at run time, since the filter
+      // then reads the rows of the batch before they are copied (see
+      // `ColumnarToRowExec.executeWithFilter`). Otherwise, as when the filter is not compiled
+      // into that stage, or on fallback for a scan that only pads, it normalizes every value,
+      // since the rows taken from the batch carry every column.
       def guards(compiled: Boolean): Seq[Expression] = scanNormalization.toSeq.flatMap { norm =>
         preNormalizationGuards(scanFilters, outputAttributes, norm, compiled)
       }

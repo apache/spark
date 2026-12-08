@@ -21,8 +21,9 @@ import java.io.File
 import java.nio.file.Files
 
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
-import org.apache.spark.sql.{DataFrame, QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Cast, Divide, EqualTo, ExprUtils, IsNotNull, Literal, Or, Upper}
+import org.apache.spark.sql.{Column, DataFrame, QueryTest, Row}
+import org.apache.spark.sql.DataFrameFunctionsSuite.CodegenFallbackExpr
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Cast, Coalesce, Divide, EqualTo, ExprUtils, Expression, IsNotNull, Literal, Or, Upper}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
@@ -31,7 +32,7 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -1592,6 +1593,163 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
           scan.preNormalizationFilters)
         assert(!scan.metadata.contains("PreNormalizationFilters"), scan.metadata)
         checkAnswer(df, Row("a  "))
+      }
+    }
+  }
+
+  test("a nested scan's guards follow the filter under either null check order on fallback") {
+    withRawFileTable(
+        Seq((None, "bad", "a"), (Some(1), "1", "a")).toDF("k", "s", "c")
+          .selectExpr("k", "s", "named_struct('c', c) AS n"),
+        "k INT, s STRING, n STRUCT<c: CHAR(3)>") {
+      val query = "SELECT n FROM t WHERE k IS NOT NULL AND CAST(s AS INT) > 0 AND n.c = 'a  ' " +
+        "AND k > 0"
+      for (inOrder <- Seq("false", "true")) {
+        withSQLConf(standardOff, SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1",
+            SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder) {
+          // The stage falls back to the interpreted filter, which evaluates the null check first.
+          val expected = withSQLConf(scanOff) { outcomeOf(query) }
+          assert(expected === Right(Seq(Row(Row("a  ")))), inOrder)
+          withSQLConf(scanOn) {
+            assert(outcomeOf(query) === expected, inOrder)
+          }
+        }
+      }
+    }
+  }
+
+  test("a scan filtered on file metadata plans and keeps its guards on raw columns") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getAbsolutePath
+      Seq((1, "a")).toDF("k", "c").write.parquet(path)
+      Seq((2, "b")).toDF("k", "c").write.mode("append").parquet(path)
+      withTable("t") {
+        sql(s"CREATE TABLE t (k INT, c CHAR(3)) USING parquet LOCATION '$path'")
+        val fileOfK = withSQLConf(scanOff) {
+          sql("SELECT k, _metadata.file_name FROM t").collect()
+            .map(row => row.getInt(0) -> row.getString(1)).toMap
+        }
+        withSQLConf(standardOff, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+          for (vectorized <- Seq("false", "true")) {
+            withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
+              val query = s"SELECT c FROM t WHERE _metadata.file_path LIKE '%${fileOfK(1)}'"
+              val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+              assert(expected === Seq(Row("a  ")), vectorized)
+              withSQLConf(scanOn) {
+                val df = sql(query)
+                assert(scanOf(df).normalization.isDefined, vectorized)
+                assert(scanOf(df).supportsColumnar === vectorized.toBoolean, vectorized)
+                checkAnswer(df, expected)
+              }
+            }
+          }
+          withSQLConf(scanOn, SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+            val df = sql(s"SELECT c FROM t WHERE k = 1 AND _metadata.file_name = '${fileOfK(1)}'")
+            val guards = scanOf(df).preNormalizationFilters
+            assert(guards.exists(isGuardOnK1), guards)
+            assert(!guards.exists(_.references.exists(_.name == FileFormat.METADATA_NAME)), guards)
+            checkAnswer(df, Row("a  "))
+          }
+        }
+      }
+    }
+  }
+
+  // Whether a guard holds the conjunct k = 1.
+  private def isGuardOnK1(guard: Expression): Boolean = guard.exists {
+    case EqualTo(k: Attribute, Literal(1, _)) => k.name == "k"
+    case _ => false
+  }
+
+  test("a row scan that pads takes raw guards past a read of a padded value") {
+    withRawFileTable(Seq((1, "1", "x"), (2, "bad", "y"), (1, "bad", "y")).toDF("k", "s", "c"),
+        "k INT, s STRING, c CHAR(5)") {
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+        val query = "SELECT c FROM t WHERE c = 'x' AND k = 1"
+        withSQLConf(standardOff) {
+          val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+          assert(expected === Seq(Row("x    ")))
+          withSQLConf(scanOn) {
+            val guards = scanOf(sql(query)).preNormalizationFilters
+            assert(guards.exists(isGuardOnK1), guards)
+            checkAnswer(sql(query), expected)
+          }
+          // The filter evaluates a cast that can raise before k = 1, so the guards end before it.
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+            val castQuery = "SELECT c FROM t WHERE c = 'x' AND CAST(s AS INT) > 0 AND k = 1"
+            val expectedCast = withSQLConf(scanOff) { outcomeOf(castQuery) }
+            assert(expectedCast === Right(Seq(Row("x    "))))
+            withSQLConf(scanOn) {
+              val guards = scanOf(sql(castQuery)).preNormalizationFilters
+              assert(!guards.exists(_.exists(_.isInstanceOf[Cast])), guards)
+              assert(!guards.exists(isGuardOnK1), guards)
+              assert(outcomeOf(castQuery) === expectedCast)
+            }
+          }
+        }
+        // Checks can fail, so their guards still end at the first read of a checked value.
+        withSQLConf(standardOn, scanOn) {
+          val guards = scanOf(sql(query)).preNormalizationFilters
+          assert(!guards.exists(isGuardOnK1), guards)
+          checkAnswer(sql(query), Row("x    "))
+        }
+      }
+    }
+    // So can nested padding.
+    withRawFileTable(Seq((1, "x"), (2, "y")).toDF("k", "c")
+        .selectExpr("k", "named_struct('c', c) AS n"), "k INT, n STRUCT<c: CHAR(5)>") {
+      withSQLConf(standardOff, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+        // A comparison with a nested CHAR field does not pad its other side.
+        val query = "SELECT n FROM t WHERE n.c = 'x    ' AND k = 1"
+        assert(withSQLConf(scanOff) { sql(query).collect().toSeq } === Seq(Row(Row("x    "))))
+        withSQLConf(scanOn) {
+          val guards = scanOf(sql(query)).preNormalizationFilters
+          assert(!guards.exists(isGuardOnK1), guards)
+          checkAnswer(sql(query), Row(Row("x    ")))
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a filter that codegen does not compile gets interpreted guards") {
+    withRawFileTable(Seq((0, "long"), (1, "a")).toDF("k", "c"), "k INT, c CHAR(3)") {
+      // A conjunct that codegen does not generate, TRUE on both rows, keeps the filter out of
+      // whole-stage codegen, and so does NO_CODEGEN.
+      def interpretedOnly(): DataFrame = spark.table("t")
+        .where(expr("k IN (1, NULL)") && Column(CodegenFallbackExpr(expr("k > -1").expr)) &&
+          expr("c = 'a  '"))
+        .select("c")
+      def plain(): DataFrame = sql("SELECT c FROM t WHERE k IN (1, NULL) AND c = 'a  '")
+      for ((name, query, conf) <- Seq(
+          ("CodegenFallback", () => interpretedOnly(), Nil),
+          ("NO_CODEGEN", () => plain(), Seq(SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN")))) {
+        withSQLConf(Seq(standardOn, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "true",
+            SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false",
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") ++ conf: _*) {
+          for (flag <- Seq(scanOff, scanOn)) {
+            withSQLConf(flag) {
+              // The interpreted filter evaluates the length check after the NULL conjunct.
+              val e = intercept[SparkRuntimeException](query().collect())
+              assert(e.getCondition === "EXCEED_LIMIT_LENGTH", (name, flag))
+              if (flag == scanOn) {
+                // The scan expects the interpreted filter, so it has no other guards for it.
+                val scan = scanOf(query())
+                assert(scan.interpretedGuards.isEmpty, (name, scan))
+                assert(scan.preNormalizationFilters.exists {
+                  case Coalesce(Seq(_, Literal(true, _))) => true
+                  case _ => false
+                }, (name, scan.preNormalizationFilters))
+              }
+            }
+          }
+        }
       }
     }
   }

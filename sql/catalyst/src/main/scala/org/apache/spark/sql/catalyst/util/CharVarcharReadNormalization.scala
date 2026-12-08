@@ -156,10 +156,11 @@ private[sql] case class CharVarcharReadNormalization(
    * Whether a scan can normalize its columnar batches as well as its rows. It can if each column
    * to normalize is a top-level CHAR or VARCHAR column, which [[columnarFunctions]] normalizes one
    * value at a time. A nested column (a struct, array or map with CHAR or VARCHAR fields) needs
-   * the expressions of [[normalizedExprs]]. A scan whose filter has conjuncts that cannot fail
-   * before the first one that reads a checked value (`filtersBeforeChecks`) also uses the row
-   * path, where it can explicitly apply them first. Padding cannot fail, so a scan that pads does
-   * not need that.
+   * the expressions of [[normalizedExprs]]. A scan that checks values also uses the row path
+   * when, among the leading conjuncts of its filter that can be evaluated unconditionally, one on
+   * the columns it does not normalize comes before the first one that reads another column
+   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`), so that it can
+   * explicitly apply them first. Padding cannot fail, so a scan that pads does not need that.
    */
   def supportsColumnar(filtersBeforeChecks: Boolean): Boolean = {
     isTopLevel && (mode == CharVarcharReadMode.Padding || !filtersBeforeChecks)
