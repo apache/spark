@@ -83,6 +83,12 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
           (projection, projectedLambda) =>
             forall.copy(argument = projection, function = projectedLambda)
         }
+      case aggregate @ ArrayAggregate(argument, _, merge: LambdaFunction, _) =>
+        projectArrayHigherOrderFunction(
+          argument, merge, numElementVariables = 1, firstElementVariable = 1) {
+          (projection, projectedMerge) =>
+            aggregate.copy(argument = projection, merge = projectedMerge)
+        }
       case filter @ ArrayFilter(argument, lambda: LambdaFunction) =>
         projectArrayHigherOrderFunction(argument, lambda, numElementVariables = 1) {
           (projection, projectedLambda) =>
@@ -105,6 +111,10 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
         getProjection(child).map(p => (p, p.dataType)).map {
           case (projection, projSchema: StructType) =>
             GetStructField(projection, projSchema.fieldIndex(field.name))
+          // A FILE is not pruned, so its field keeps its ordinal in FileType.FIELDS (see
+          // GetStructField.childSchema).
+          case (projection, _: FileType) =>
+            GetStructField(projection, FileType.asStruct.fieldIndex(field.name))
           case (_, projSchema) =>
             throw SparkException.internalError(
               s"unmatched child schema for GetStructField: ${projSchema.toString}"
@@ -119,12 +129,15 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
   private def projectArrayHigherOrderFunction(
       argument: Expression,
       lambda: LambdaFunction,
-      numElementVariables: Int)(
+      numElementVariables: Int,
+      firstElementVariable: Int = 0)(
       rebuild: (Expression, LambdaFunction) => Expression): Option[Expression] = {
     getProjection(argument).map {
       case projection @ ArrayTypeProjection(projectedElementSchema) =>
         val projectedArguments = lambda.arguments.zipWithIndex.map {
-          case (elementVar: NamedLambdaVariable, index) if index < numElementVariables =>
+          case (elementVar: NamedLambdaVariable, index)
+              if index >= firstElementVariable &&
+                index < firstElementVariable + numElementVariables =>
             elementVar.copy(dataType = projectedElementSchema)
           case (argument, _) =>
             argument
@@ -176,6 +189,8 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
           projection.dataType match {
             case projectedSchema: StructType =>
               GetStructField(projection, projectedSchema.fieldIndex(field.name))
+            case _: FileType =>
+              GetStructField(projection, FileType.asStruct.fieldIndex(field.name))
             case dataType =>
               throw SparkException.internalError(
                 s"unmatched lambda child schema for GetStructField: ${dataType.toString}")
