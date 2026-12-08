@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.exchange
 
 import org.apache.spark.api.python.PythonEvalType
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
@@ -25,11 +26,14 @@ import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.physical.{SinglePartition, _}
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
+import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.connector.catalog.functions._
-import org.apache.spark.sql.execution.{DummySparkPlan, SortExec}
+import org.apache.spark.sql.execution.{DummySparkPlan, ProjectExec, SortExec, UnaryExecNode}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{
+  BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.python.FlatMapCoGroupsInPandasExec
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
@@ -1213,6 +1217,52 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       requiredChildOrdering = Seq(Seq.empty)
     )
 
+  private case class DynamicKeyGroupedDummyPlan(
+      override val output: Seq[Attribute],
+      basePartitioning: KeyGroupedPartitioning,
+      child: SparkPlan = BatchScanExec(Seq.empty, null, Seq.empty, table = null))
+    extends UnaryExecNode {
+    override protected def doExecute(): RDD[InternalRow] =
+      throw new UnsupportedOperationException()
+    override def outputPartitioning: Partitioning = child match {
+      case scan: BatchScanExec =>
+        val spjParams = scan.spjParams
+        val projectedExpressions = spjParams.joinKeyPositions match {
+          case Some(projectionPositions) =>
+            projectionPositions.map(i => basePartitioning.expressions(i))
+          case _ => basePartitioning.expressions
+        }
+        val newPartValues = spjParams.commonPartitionValues match {
+          case Some(commonPartValues) =>
+            commonPartValues.flatMap {
+              case (partValue, numSplits) => Seq.fill(numSplits)(partValue)
+            }
+          case None =>
+            spjParams.joinKeyPositions match {
+              case Some(projectionPositions) => basePartitioning.partitionValues.map { r =>
+                val projectedRow = KeyGroupedPartitioning.project(
+                  basePartitioning.expressions, projectionPositions, r)
+                InternalRowComparableWrapper(projectedRow, projectedExpressions)
+              }.distinct.map(_.row)
+              case _ => basePartitioning.partitionValues
+            }
+        }
+        basePartitioning.copy(
+          expressions = projectedExpressions,
+          numPartitions = newPartValues.length,
+          partitionValues = newPartValues,
+          originalPartitionValues = spjParams.joinKeyPositions match {
+            case Some(projectionPositions) => basePartitioning.originalPartitionValues.map(
+              KeyGroupedPartitioning.project(basePartitioning.expressions, projectionPositions, _))
+            case None => basePartitioning.originalPartitionValues
+          },
+          isPartiallyClustered = spjParams.applyPartialClustering)
+      case _ => basePartitioning
+    }
+    override protected def withNewChildInternal(newChild: SparkPlan): DynamicKeyGroupedDummyPlan =
+      copy(child = newChild)
+  }
+
   test("SPARK-59080: the re-shuffled side lands on the member the keyed side was matched on") {
     val id = AttributeReference("id", IntegerType)()
     val t1 = AttributeReference("t1", IntegerType)()
@@ -1286,6 +1336,248 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       assert(result.collect { case b: BatchScanExec => b.spjParams.joinKeyPositions } ===
         Seq(Some(Seq(1)), Some(Seq(0))),
         "the positions pushed into a child must index into that child's own expressions")
+    }
+  }
+
+  test("SPARK-60579: ensureOrdering checks every branch and broadcast stages") {
+    val a1 = AttributeReference("a1", IntegerType)()
+    val a2 = AttributeReference("a2", IntegerType)()
+    val b1 = AttributeReference("b1", IntegerType)()
+    val keys = Seq(InternalRow(1), InternalRow(2), InternalRow(3))
+    val reversed = Seq((InternalRow(3), 1), (InternalRow(2), 1), (InternalRow(1), 1))
+    val descOrder = Seq(SortOrder(a1, Descending))
+
+    withSQLConf(SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
+      // Multi-branch plan where both branches end at BatchScanExec reorders both scans in place.
+      val scanBranch1 = new DummySparkPlanWithBatchScanChild(
+        KeyGroupedPartitioning(Seq(a1), keys.size, keys))
+      val scanBranch2 = new DummySparkPlanWithBatchScanChild(
+        KeyGroupedPartitioning(Seq(a2), keys.size, keys))
+      val reorderable = SortExec(descOrder, global = true,
+        DummySparkPlan(
+          children = Seq(scanBranch1, scanBranch2),
+          outputPartitioning = KeyGroupedPartitioning(Seq(a1), keys.size, keys),
+          requiredChildDistribution = Seq(UnspecifiedDistribution, UnspecifiedDistribution),
+          requiredChildOrdering = Seq(Nil, Nil)))
+      val plannedReorderable = EnsureRequirements.apply(reorderable)
+      assert(plannedReorderable.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      assert(plannedReorderable.collect {
+        case b: BatchScanExec => b.spjParams.commonPartitionValues
+      } === Seq(Some(reversed), Some(reversed)))
+
+      // Multi-branch plan with a non-reorderable leaf (static leaf or ReusedExchangeExec over a
+      // shuffle) falls back to a range shuffle without mutating the scan.
+      val staticLeaf = DummySparkPlan(
+        outputPartitioning = KeyGroupedPartitioning(Seq(a2), keys.size, keys))
+      val reusedShuffle = ReusedExchangeExec(
+        Seq(a2),
+        ShuffleExchangeExec(KeyGroupedPartitioning(Seq(a2), keys.size, keys), scanBranch2))
+      Seq(staticLeaf, reusedShuffle).foreach { nonReorderableBranch =>
+        val mixed = SortExec(descOrder, global = true,
+          DummySparkPlan(
+            children = Seq(scanBranch1, nonReorderableBranch),
+            outputPartitioning = KeyGroupedPartitioning(Seq(a1), keys.size, keys),
+            requiredChildDistribution = Seq(UnspecifiedDistribution, UnspecifiedDistribution),
+            requiredChildOrdering = Seq(Nil, Nil)))
+        val plannedMixed = EnsureRequirements.apply(mixed)
+        assert(plannedMixed.collect {
+          case s @ ShuffleExchangeExec(_: RangePartitioning, _, _, _) => s
+        }.size == 1)
+        assert(plannedMixed.collect {
+          case b: BatchScanExec => b.spjParams.commonPartitionValues
+        } === Seq(None))
+      }
+
+      // A PartitioningCollection that already satisfies OrderedDistribution via RangePartitioning
+      // needs neither a push nor a shuffle.
+      val alreadyOrdered = DummySparkPlan(
+        outputPartitioning = PartitioningCollection(Seq(
+          RangePartitioning(descOrder, keys.size),
+          KeyGroupedPartitioning(Seq(a1), keys.size, keys))))
+      val plannedAlreadyOrdered = EnsureRequirements.apply(
+        SortExec(descOrder, global = true, alreadyOrdered))
+      assert(plannedAlreadyOrdered.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+
+      // BroadcastQueryStageExec and ReusedExchangeExec on a broadcast build side do not block
+      // reordering the streamed BatchScan.
+      val streamed =
+        new DummySparkPlanWithBatchScanChild(KeyGroupedPartitioning(Seq(a1), keys.size, keys))
+      val buildChild = ProjectExec(Seq(b1), DummySparkPlan())
+      // The mode the join requires: over its bound key, cast to long.
+      val mode = BroadcastHashJoinExec(Seq(a1), Seq(b1), Inner, BuildRight, None, streamed,
+        buildChild).requiredChildDistribution(1).asInstanceOf[BroadcastDistribution].mode
+      val bcast = BroadcastExchangeExec(mode, buildChild)
+      Seq(
+        BroadcastQueryStageExec(0, bcast, bcast),
+        ReusedExchangeExec(Seq(b1), bcast)
+      ).foreach { buildLeaf =>
+        val bhj = BroadcastHashJoinExec(
+          Seq(a1), Seq(b1), Inner, BuildRight, None, streamed, buildLeaf)
+        val plannedBhj = EnsureRequirements.apply(SortExec(descOrder, global = true, bhj))
+        // The build leaf is kept as it is, so the walk reaches it.
+        assert(plannedBhj.collect { case b: BroadcastExchangeExec => b }.isEmpty)
+        assert(plannedBhj.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+        assert(plannedBhj.collect {
+          case b: BatchScanExec => b.spjParams.commonPartitionValues
+        } === Seq(Some(reversed)))
+      }
+
+      // A local sort below does not block reordering, whereas a kept global sort does.
+      val ascOrder = Seq(SortOrder(a1, Ascending))
+      val overLocalSort = SortExec(descOrder, global = true,
+        SortExec(ascOrder, global = false, streamed))
+      val plannedLocal = EnsureRequirements.apply(overLocalSort)
+      assert(plannedLocal.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      assert(plannedLocal.collect {
+        case b: BatchScanExec => b.spjParams.commonPartitionValues
+      } === Seq(Some(reversed)))
+
+      val overGlobalSort = SortExec(descOrder, global = true,
+        SortExec(ascOrder, global = true, streamed))
+      val plannedGlobal = EnsureRequirements.apply(overGlobalSort)
+      assert(plannedGlobal.collect {
+        case s @ ShuffleExchangeExec(_: RangePartitioning, _, _, _) => s
+      }.size == 1)
+      assert(plannedGlobal.collect {
+        case b: BatchScanExec => b.spjParams.commonPartitionValues
+      } === Seq(None))
+
+      // A non-deterministic expression on the streamed path blocks reordering, whereas one behind
+      // a broadcast exchange on the build side does not.
+      val overNonDet = SortExec(descOrder, global = true,
+        ProjectExec(Seq(a1, Alias(Rand(Literal(7L)), "r")()), streamed))
+      val plannedNonDet = EnsureRequirements.apply(overNonDet)
+      assert(plannedNonDet.collect {
+        case s @ ShuffleExchangeExec(_: RangePartitioning, _, _, _) => s
+      }.size == 1)
+      assert(plannedNonDet.collect {
+        case b: BatchScanExec => b.spjParams.commonPartitionValues
+      } === Seq(None))
+    }
+
+    // `isReplicable` also stops at BroadcastExchangeExec on a broadcast build side, so a
+    // non-deterministic expression there does not block partial clustering.
+    withSQLConf(
+      SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+      SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+      val splitKeys = Seq(InternalRow(1), InternalRow(1), InternalRow(2), InternalRow(3))
+      val repKeys = Seq(InternalRow(1), InternalRow(2))
+      val splitChild = DynamicKeyGroupedDummyPlan(
+        Seq(b1),
+        KeyGroupedPartitioning(
+          Seq(b1), 3, Seq(InternalRow(1), InternalRow(2), InternalRow(3)), splitKeys))
+      val repStreamed = DynamicKeyGroupedDummyPlan(
+        Seq(a1),
+        KeyGroupedPartitioning(Seq(a1), repKeys.size, repKeys, repKeys))
+      val nonDetBuildChild = ProjectExec(
+        Seq(a2, Alias(Rand(Literal(7L)), "r")()),
+        new DummySparkPlanWithBatchScanChild(KeyGroupedPartitioning(Seq(a2), keys.size, keys)))
+      val mode = BroadcastHashJoinExec(
+        Seq(a1), Seq(a2), Inner, BuildRight, None, repStreamed, nonDetBuildChild)
+        .requiredChildDistribution(1).asInstanceOf[BroadcastDistribution].mode
+      val bcast = BroadcastExchangeExec(mode, nonDetBuildChild)
+      val repSide = BroadcastHashJoinExec(
+        Seq(a1), Seq(a2), Inner, BuildRight, None, repStreamed, bcast)
+      val smj = SortMergeJoinExec(Seq(a1), Seq(b1), Inner, None, repSide, splitChild)
+      val planned = EnsureRequirements.apply(smj)
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      val scans = planned.collect { case b: BatchScanExec => b }
+      // Streamed replicated scan, broadcast build scan (untouched), and split scan.
+      assert(scans.map(_.spjParams.applyPartialClustering) === Seq(true, false, true))
+      assert(scans.map(_.spjParams.replicatePartitions) === Seq(true, false, false))
+    }
+  }
+
+  test("SPARK-58996: EnsureRequirements is idempotent on partially clustered joins and still " +
+    "shuffles operators above them") {
+    val a1 = AttributeReference("a1", IntegerType)()
+    val b1 = AttributeReference("b1", IntegerType)()
+    val leftOrig = Seq(InternalRow(1), InternalRow(2))
+    val rightOrig = Seq(InternalRow(1), InternalRow(1), InternalRow(2), InternalRow(3))
+
+    withSQLConf(
+      SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+      SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+      val left = DynamicKeyGroupedDummyPlan(
+        Seq(a1),
+        KeyGroupedPartitioning(Seq(a1), leftOrig.size, leftOrig, leftOrig))
+      val right = DynamicKeyGroupedDummyPlan(
+        Seq(b1),
+        KeyGroupedPartitioning(
+          Seq(b1), 3, Seq(InternalRow(1), InternalRow(2), InternalRow(3)), rightOrig))
+      val smj = SortMergeJoinExec(Seq(a1), Seq(b1), Inner, None, left, right)
+
+      val pass1 = EnsureRequirements.apply(smj)
+      assert(pass1.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      val pass1Params = pass1.collect { case b: BatchScanExec => b.spjParams }
+      assert(pass1Params.map(_.applyPartialClustering) === Seq(true, true))
+      assert(pass1Params.map(_.replicatePartitions) === Seq(true, false))
+
+      // Re-running EnsureRequirements preserves the first pass's alignment without adding shuffles.
+      val pass2 = EnsureRequirements.apply(pass1)
+      assert(pass2.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      assert(pass2.collect { case b: BatchScanExec => b.spjParams } === pass1Params)
+
+      // A single-child operator above an already-planned partially clustered join still shuffles
+      // the join's output, while keeping the join itself shuffle-free.
+      val aboveJoin = DummySparkPlan(
+        children = Seq(pass1),
+        requiredChildDistribution = Seq(ClusteredDistribution(Seq(a1))),
+        requiredChildOrdering = Seq(Nil))
+      val plannedAbove = EnsureRequirements.apply(aboveJoin)
+      plannedAbove.children.head match {
+        case s: ShuffleExchangeExec =>
+          assert(s.child.collect { case ex: ShuffleExchangeExec => ex }.isEmpty)
+        case other => fail(s"expected ShuffleExchangeExec above partially clustered join: $other")
+      }
+
+      // If a re-run reorders the join keys, the local sort is updated to match the new ordering
+      // without adding shuffles.
+      val a2 = AttributeReference("a2", IntegerType)()
+      val b2 = AttributeReference("b2", IntegerType)()
+      val reorderedSmj = SortMergeJoinExec(
+        Seq(a2, a1), Seq(b2, b1), Inner, None, pass1.children.head, pass1.children(1))
+      val plannedReordered = EnsureRequirements.apply(reorderedSmj)
+      assert(plannedReordered.collect { case s: ShuffleExchangeExec => s }.isEmpty)
+      assert(SortOrder.orderingSatisfies(
+        plannedReordered.children.head.outputOrdering, reorderedSmj.requiredChildOrdering.head))
+      assert(SortOrder.orderingSatisfies(
+        plannedReordered.children(1).outputOrdering, reorderedSmj.requiredChildOrdering(1)))
+
+      // A single-key side satisfies `AllTuples` on the first pass (`numPartitions == 1`), and
+      // keeps its replicated child without inserting a `SinglePartition` shuffle on the re-run.
+      val oneKeyOrig = Seq(InternalRow(1))
+      val threeSplitsOrig = Seq(InternalRow(1), InternalRow(1), InternalRow(1))
+      val threeSplitsLeft = DynamicKeyGroupedDummyPlan(
+        Seq(a1),
+        KeyGroupedPartitioning(Seq(a1), 1, oneKeyOrig, threeSplitsOrig))
+      val oneKeyRight = DynamicKeyGroupedDummyPlan(
+        Seq(b1),
+        KeyGroupedPartitioning(Seq(b1), 1, oneKeyOrig, oneKeyOrig))
+      assert(oneKeyRight.outputPartitioning.satisfies(AllTuples))
+      val replicated = EnsureRequirements.apply(
+        SortMergeJoinExec(Seq(a1), Seq(b1), Inner, None, threeSplitsLeft, oneKeyRight)).children(1)
+      assert(replicated.outputPartitioning.numPartitions == 3)
+      val replicatedAllTuplesParent = DummySparkPlan(
+        children = Seq(replicated),
+        requiredChildDistribution = Seq(AllTuples),
+        requiredChildOrdering = Seq(Nil))
+      assert(EnsureRequirements.apply(replicatedAllTuplesParent)
+        .collect { case s: ShuffleExchangeExec => s }.isEmpty)
+
+      // A `BroadcastDistribution` requirement (which `KeyGroupedPartitioning` cannot satisfy on
+      // the first pass) still inserts a `BroadcastExchangeExec`.
+      val mode = BroadcastHashJoinExec(
+        Seq(a1), Seq(b1), Inner, BuildRight, None, threeSplitsLeft, replicated)
+        .requiredChildDistribution(1).asInstanceOf[BroadcastDistribution].mode
+      val bcastParent = DummySparkPlan(
+        children = Seq(replicated),
+        requiredChildDistribution = Seq(BroadcastDistribution(mode)),
+        requiredChildOrdering = Seq(Nil))
+      EnsureRequirements.apply(bcastParent).children.head match {
+        case _: BroadcastExchangeExec =>
+        case other => fail(s"expected BroadcastExchangeExec: $other")
+      }
     }
   }
 }
