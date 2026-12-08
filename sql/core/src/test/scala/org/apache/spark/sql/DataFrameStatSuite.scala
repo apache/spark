@@ -554,6 +554,34 @@ class DataFrameStatSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62714: bloomFilter with zero items or bits reports a range that excludes zero") {
+    val df = spark.range(1000)
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.stat.bloomFilter("id", 0L, 0.03)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> "\"bloom_filter_agg(id, 0, 0)\"",
+        "exprName" -> "estimatedNumItems",
+        "valueRange" -> s"(0, ${Long.MaxValue}]",
+        "currentValue" -> "0L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.stat.bloomFilter("id", 1000L, 0L)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> "\"bloom_filter_agg(id, 1000, 0)\"",
+        "exprName" -> "numBits",
+        "valueRange" -> s"(0, ${Long.MaxValue}]",
+        "currentValue" -> "0L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
+  }
+
   test("SPARK-34165: Add count_distinct to summary") {
     val person3: DataFrame = Seq(
       ("Luis", 1, 99),

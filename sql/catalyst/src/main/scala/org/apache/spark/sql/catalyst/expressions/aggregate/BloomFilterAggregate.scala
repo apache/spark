@@ -96,7 +96,7 @@ case class BloomFilterAggregate(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> "estimatedNumItems",
-              "valueRange" -> s"[0, positive]",
+              "valueRange" -> s"(0, ${Long.MaxValue}]",
               "currentValue" -> toSQLValue(estimatedNumItems, LongType)
             )
           )
@@ -114,7 +114,7 @@ case class BloomFilterAggregate(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> "numBits",
-              "valueRange" -> s"[0, positive]",
+              "valueRange" -> s"(0, ${Long.MaxValue}]",
               "currentValue" -> toSQLValue(numBits, LongType)
             )
           )
