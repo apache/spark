@@ -384,11 +384,11 @@ object SQLConf {
         "default output name of `explode` without an alias, in " +
         "`SELECT explode(tags), upper(col)`, is resolved to the generator output, even if an " +
         "outer query column, a SQL function parameter, or a SQL variable has the same name. " +
-        "In a SELECT list with aggregation, which can not reference the generator output, such " +
-        "a column fails with UNRESOLVED_COLUMN instead. A generator call that cannot be " +
-        "recognized before it is resolved, such as `builtin.explode` or a call to a temporary " +
-        "or persistent generator function, is covered only when it has a multi-alias, or a " +
-        "single alias while spark.sql.lateralColumnAlias.enableImplicitResolution is true. " +
+        "A SELECT list with aggregation is not affected, as it can not reference the generator " +
+        "output. A generator call that cannot be recognized before it is resolved, such as " +
+        "`builtin.explode` or a call to a temporary or persistent generator function, is " +
+        "covered only when it has a multi-alias, or a single alias while " +
+        "spark.sql.lateralColumnAlias.enableImplicitResolution is true. " +
         "When false, it is resolved to the outer query column, the SQL function parameter, or " +
         "the SQL variable.")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)

@@ -965,7 +965,12 @@ class GeneratorFunctionSuite extends SharedSparkSession {
     val singleAlias = "SELECT explode(array('a', 'b')) AS tag, upper(tag)"
     val aggregate = "SELECT explode(array('a', 'b')) AS tag, upper(tag), count(*) FROM range(1)"
     // In a SELECT list with aggregation, the generator output can not be referenced.
-    val aggregateError = intercept[AnalysisException](sql(aggregate).collect())
+    checkError(
+      exception = intercept[AnalysisException](sql(aggregate).collect()),
+      condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+      sqlState = None,
+      parameters = Map("objectName" -> "`tag`", "proposal" -> "`id`"),
+      context = ExpectedContext(fragment = "tag", start = 46, stop = 48))
     withSessionVariable("tag") {
       sql("DECLARE VARIABLE tag STRING DEFAULT 'var'")
       checkAnswer(sql(singleAlias), Row("a", "A") :: Row("b", "B") :: Nil)
@@ -993,9 +998,8 @@ class GeneratorFunctionSuite extends SharedSparkSession {
             |  count(*) OVER (PARTITION BY tag) AS cnt
             |""".stripMargin),
         Row(0, "a", 2L) :: Row(1, "b", 1L) :: Row(2, "a", 2L) :: Nil)
-      // The reference should not be resolved to the SQL variable either.
-      val e = intercept[AnalysisException](sql(aggregate).collect())
-      assert(e.getCondition == aggregateError.getCondition)
+      // So a SELECT list with aggregation still reads the SQL variable.
+      checkAnswer(sql(aggregate), Row("a", "VAR", 1L) :: Row("b", "VAR", 1L) :: Nil)
 
       withSQLConf(
         SQLConf.PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE.key -> "false") {
@@ -1049,7 +1053,12 @@ class GeneratorFunctionSuite extends SharedSparkSession {
     val variable = "SELECT explode(array('a', 'b')), upper(col)"
     val aggregate = "SELECT explode(array('a', 'b')), upper(col), count(*) FROM range(1)"
     // In a SELECT list with aggregation, the generator output can not be referenced.
-    val aggregateError = intercept[AnalysisException](sql(aggregate).collect())
+    checkError(
+      exception = intercept[AnalysisException](sql(aggregate).collect()),
+      condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+      sqlState = None,
+      parameters = Map("objectName" -> "`col`", "proposal" -> "`id`"),
+      context = ExpectedContext(fragment = "col", start = 39, stop = 41))
     withTempView("users", "sessions") {
       Seq(("ann", "k1"), ("bob", "k2")).toDF("user_name", "key").createOrReplaceTempView("users")
       Seq(("ann", Map("home" -> 120)), ("bob", Map("shop" -> 60)))
@@ -1061,9 +1070,8 @@ class GeneratorFunctionSuite extends SharedSparkSession {
           sql(lateral),
           Row("ann", "home", 120, "HOME") :: Row("bob", "shop", 60, "SHOP") :: Nil)
         checkAnswer(sql(variable), Row("a", "A") :: Row("b", "B") :: Nil)
-        // The reference should not be resolved to the SQL variable either.
-        val e = intercept[AnalysisException](sql(aggregate).collect())
-        assert(e.getCondition == aggregateError.getCondition)
+        // So a SELECT list with aggregation still reads the SQL variable.
+        checkAnswer(sql(aggregate), Row("a", "VAR", 1L) :: Row("b", "VAR", 1L) :: Nil)
 
         // A function call that is not a generator does not change the resolution of the columns
         // after it.
@@ -1121,17 +1129,13 @@ class GeneratorFunctionSuite extends SharedSparkSession {
         }
       }
 
-      // A column that references the output of an outer generator without an alias can not be
-      // resolved in a SELECT list with aggregation, but can be in a SELECT list without it.
+      // A column with the output name of an outer generator without an alias reads the SQL
+      // variable in a SELECT list with aggregation, which can not reference the generator
+      // output, and the generator output in a SELECT list without aggregation.
       sql("DECLARE VARIABLE col STRING DEFAULT 'var'")
-      checkError(
-        exception = intercept[AnalysisException](
-          sql("SELECT explode_outer(array('a', 'b')), upper(col), count(*) FROM range(1)")
-            .collect()),
-        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-        sqlState = None,
-        parameters = Map("objectName" -> "`col`", "proposal" -> "`id`"),
-        context = ExpectedContext(fragment = "col", start = 45, stop = 47))
+      checkAnswer(
+        sql("SELECT explode_outer(array('a', 'b')), upper(col), count(*) FROM range(1)"),
+        Row("a", "VAR", 1L) :: Row("b", "VAR", 1L) :: Nil)
       checkAnswer(
         sql("SELECT explode_outer(array('a', 'b')), upper(col)"),
         Row("a", "A") :: Row("b", "B") :: Nil)
@@ -1202,22 +1206,21 @@ class GeneratorFunctionSuite extends SharedSparkSession {
     }
 
     // In a SELECT list with aggregation, the generator output can not be referenced, so such a
-    // function body fails instead of reading the parameter.
-    val aggregateBody =
-      """
-        |RETURNS TABLE (word STRING, src STRING, n BIGINT)
-        |RETURN SELECT explode(split(col, ' ')), col, count(*)
-        |""".stripMargin
-    withUserDefinedFunction("words_agg" -> true) {
-      val e = intercept[AnalysisException](
-        sql(s"CREATE TEMPORARY FUNCTION words_agg(col STRING) $aggregateBody"))
-      assert(e.getCondition == "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION")
+    // function body still reads the parameter.
+    Seq("true", "false").foreach { enabled =>
       withSQLConf(
-        SQLConf.PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE.key -> "false") {
-        sql(s"CREATE TEMPORARY FUNCTION words_agg(col STRING) $aggregateBody")
-        checkAnswer(
-          sql("SELECT * FROM words_agg('a b')"),
-          Row("a", "a b", 1L) :: Row("b", "a b", 1L) :: Nil)
+        SQLConf.PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE.key -> enabled) {
+        withUserDefinedFunction("words_agg" -> true) {
+          sql(
+            """
+              |CREATE TEMPORARY FUNCTION words_agg(col STRING)
+              |RETURNS TABLE (word STRING, src STRING, n BIGINT)
+              |RETURN SELECT explode(split(col, ' ')), col, count(*)
+              |""".stripMargin)
+          checkAnswer(
+            sql("SELECT * FROM words_agg('a b')"),
+            Row("a", "a b", 1L) :: Row("b", "a b", 1L) :: Nil)
+        }
       }
     }
   }

@@ -577,15 +577,17 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   }
 
   /**
-   * Applies [[resolveColsLastResort]] to a SELECT list (the project list of a `Project` or the
-   * aggregate expressions of an `Aggregate`), but keeps the columns that reference the output of
-   * a preceding generator in the same SELECT list unresolved, such as `tag` in
-   * `SELECT explode(tags) AS tag, upper(tag)`, or `col` in `SELECT explode(tags), upper(col)`.
-   * In a `Project`, the rule `ExtractGenerator` will pull the generator out into a `Generate`
-   * node below the `Project`, and then these columns are resolved to the generator output. In an
-   * `Aggregate`, the generator output can not be referenced, as `ExtractGenerator` puts the
-   * generator in a `Project` above the `Aggregate`. These columns stay unresolved, and the query
-   * fails with `UNRESOLVED_COLUMN` instead of reading an outer query column or a SQL variable.
+   * Applies [[resolveColsLastResort]] to the SELECT list of a `Project`, but keeps the columns
+   * that reference the output of a preceding generator in the same SELECT list unresolved, such
+   * as `tag` in `SELECT explode(tags) AS tag, upper(tag)`, or `col` in
+   * `SELECT explode(tags), upper(col)`. The rule `ExtractGenerator` will pull the generator out
+   * into a `Generate` node below the `Project`, and then these columns are resolved to the
+   * generator output.
+   *
+   * The aggregate expressions of an `Aggregate` do not use this. `ExtractGenerator` keeps the
+   * other aggregate expressions in the `Aggregate` below the generator, so they can never
+   * reference the generator output, and a column there keeps its usual last-resort resolution,
+   * such as to a SQL variable of the same name.
    *
    * This follows the lateral column alias rule: the output of a generator has higher priority
    * than outer references and SQL variables only for the SELECT items after the generator. A
