@@ -1563,7 +1563,8 @@ case class Assignment(key: Expression, value: Expression) extends Expression
 
 /**
  * The output attributes of DSv2 write commands, which return the number of rows they affected.
- * Counts that Spark doesn't know are -1. Each call creates new attributes.
+ * Counts that Spark doesn't know are -1. Each call creates new attributes, or none if
+ * `spark.sql.legacy.emptyV2WriteCommandOutput` is true.
  */
 object V2CommandOutputs {
   private def commandOutput(output: => Seq[Attribute]): Seq[Attribute] = {

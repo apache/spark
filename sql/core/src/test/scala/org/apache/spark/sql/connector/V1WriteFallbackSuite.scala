@@ -285,7 +285,7 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("V1 fallback writers return output rows minus copied rows as inserted rows") {
-    Seq((5L, 2L, 3L), (2L, 5L, -1L)).foreach { case (output, copied, expected) =>
+    Seq((5L, 2L, 3L), (3L, 3L, 0L), (2L, 5L, -1L)).foreach { case (output, copied, expected) =>
       val write = new V1Write {
         override def toInsertableRelation: InsertableRelation = (_, _) => ()
 

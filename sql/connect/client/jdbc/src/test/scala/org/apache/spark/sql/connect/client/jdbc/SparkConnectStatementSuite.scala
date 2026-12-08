@@ -97,7 +97,16 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
 
         assert(!stmt.execute("INSERT INTO testcat.t VALUES (1, 'hr'), (2, 'hr'), (3, 'it')"))
         assert(stmt.getUpdateCount === 3)
+        assert(stmt.getLargeUpdateCount === 3L)
         assert(stmt.getResultSet === null)
+
+        assert(stmt.executeLargeUpdate("INSERT INTO testcat.t VALUES (20, 'hr')") === 1L)
+        assert(!stmt.getMoreResults)
+        assert(stmt.getLargeUpdateCount === -1L)
+        val largeUpdateError = intercept[SQLException] {
+          stmt.executeLargeUpdate("SELECT * FROM testcat.t")
+        }
+        assert(largeUpdateError.getMessage === "The query produces a ResultSet.")
 
         val se = intercept[SQLException] {
           stmt.executeQuery("INSERT INTO testcat.t VALUES (4, 'it')")
@@ -244,18 +253,20 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
 
       assert(!stmt.execute("DROP VIEW v_jdbc_cmds"))
 
-      // only the all-BIGINT count schemas are recognized as update counts
       Seq(
         "num_affected_rows BIGINT",
         "num_affected_rows BIGINT, num_inserted_rows BIGINT",
         "num_affected_rows BIGINT, num_updated_rows BIGINT, num_deleted_rows BIGINT, " +
-          "num_inserted_rows BIGINT").foreach { schema =>
+          "num_inserted_rows BIGINT",
+        "num_affected_rows BIGINT, num_deleted_rows BIGINT, num_inserted_rows BIGINT",
+        "num_affected_rows BIGINT, message STRING",
+        "num_affected_rows BIGINT, other BIGINT").foreach { schema =>
         assert(SparkConnectStatement.isUpdateCountSchema(StructType.fromDDL(schema)), schema)
       }
       assert(!SparkConnectStatement.isUpdateCountSchema(
         StructType.fromDDL("num_affected_rows INT")))
       assert(!SparkConnectStatement.isUpdateCountSchema(
-        StructType.fromDDL("num_affected_rows BIGINT, other BIGINT")))
+        StructType.fromDDL("num_inserted_rows BIGINT")))
     }
   }
 
