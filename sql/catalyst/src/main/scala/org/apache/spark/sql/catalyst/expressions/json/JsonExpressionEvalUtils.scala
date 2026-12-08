@@ -625,9 +625,10 @@ object PositionResult {
  *   - [[streamRows]] -- `JSON_TABLE` rows: given the input, a wildcard-free container path,
  *     whether the row path ended in `[*]`, and the trie of the column paths, checks that the input
  *     is well-formed and then resolves the columns of each row that the
- *     [[org.apache.spark.sql.catalyst.expressions.JsonTable]] generator produces, one at a time as
- *     they are pulled. `$.items[*]` (containerPath `$.items`, `explodeRoot` = true) explodes an
- *     array into rows; `$` or `$.x` (`explodeRoot` = false) yields at most one row.
+ *     [[org.apache.spark.sql.catalyst.expressions.JsonTable]] generator produces. `$.items[*]`
+ *     (containerPath `$.items`, `explodeRoot` = true) explodes an array into rows, which are
+ *     resolved one at a time as they are pulled; `$` or `$.x` (`explodeRoot` = false) yields at
+ *     most one row, which is resolved before `streamRows` returns.
  *   - [[lookup]] -- `JSON_VALUE` single-scalar extraction, over a wildcard-free path
  *     (`explodeRoot` = false).
  *   - [[pathExists]] -- `JSON_EXISTS` existence test. Here `containerPath` MAY contain wildcards
