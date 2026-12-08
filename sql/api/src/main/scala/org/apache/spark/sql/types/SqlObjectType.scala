@@ -1,0 +1,101 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.types
+
+import org.json4s.JsonDSL._
+
+import org.apache.spark.annotation.Unstable
+import org.apache.spark.sql.catalyst.util.StringConcat
+import org.apache.spark.sql.internal.SqlApiConf
+import org.apache.spark.util.SparkStringUtils
+
+/**
+ * The data type representing an ordered collection of named attributes.
+ *
+ * @since 4.5.0
+ */
+@Unstable
+case class SqlObjectType(fields: Array[StructField]) extends DataType {
+
+  override def equals(that: Any): Boolean = that match {
+    case SqlObjectType(otherFields) =>
+      java.util.Arrays
+        .equals(fields.asInstanceOf[Array[AnyRef]], otherFields.asInstanceOf[Array[AnyRef]])
+    case _ => false
+  }
+
+  private lazy val _hashCode: Int = java.util.Arrays.hashCode(fields.asInstanceOf[Array[AnyRef]])
+  override def hashCode(): Int = _hashCode
+
+  override def typeName: String = "object"
+
+  override private[sql] def jsonValue =
+    ("type" -> typeName) ~
+      ("fields" -> fields.toSeq.map(_.jsonValue))
+
+  override def defaultSize: Int = fields.map(_.dataType.defaultSize).sum
+
+  override def simpleString: String = {
+    val fieldTypes = fields
+      .to(LazyList)
+      .map(field => s"${field.name}:${field.dataType.simpleString}")
+    SparkStringUtils.truncatedString(
+      fieldTypes,
+      "object<",
+      ",",
+      ">",
+      SqlApiConf.get.maxToStringFields)
+  }
+
+  override def catalogString: String = {
+    val stringConcat = new StringConcat()
+    val len = fields.length
+    stringConcat.append("object<")
+    var i = 0
+    while (i < len) {
+      stringConcat.append(s"${fields(i).name}:${fields(i).dataType.catalogString}")
+      i += 1
+      if (i < len) stringConcat.append(",")
+    }
+    stringConcat.append(">")
+    stringConcat.toString
+  }
+
+  override def sql: String = s"OBJECT<${fields.map(_.sql).mkString(", ")}>"
+
+  override private[spark] def asNullable: SqlObjectType = {
+    val newFields = fields.map { case StructField(name, dataType, nullable, metadata) =>
+      StructField(name, dataType.asNullable, nullable = true, metadata)
+    }
+    SqlObjectType(newFields)
+  }
+
+  override private[spark] def existsRecursively(f: DataType => Boolean): Boolean = {
+    f(this) || fields.exists(field => field.dataType.existsRecursively(f))
+  }
+
+  override private[spark] def transformRecursively(
+      f: PartialFunction[DataType, DataType]): DataType = {
+    if (f.isDefinedAt(this)) {
+      return f(this)
+    }
+    SqlObjectType(fields.map { field =>
+      field.copy(dataType = field.dataType.transformRecursively(f))
+    })
+  }
+}

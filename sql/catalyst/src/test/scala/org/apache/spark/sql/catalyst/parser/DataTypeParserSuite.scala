@@ -162,6 +162,7 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   )
 
   unsupported("it is not a data type")
+  unsupported("object<a: int>")
   unsupported("struct<x+y: int, 1.1:timestamp>")
   unsupported("struct<x: int")
 

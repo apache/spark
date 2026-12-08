@@ -62,6 +62,25 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(MapType(StringType, IntegerType, true) === map)
   }
 
+  test("construct a SqlObjectType") {
+    val fields = Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)))
+    val objectType = SqlObjectType(fields)
+
+    assert(objectType === SqlObjectType(fields.clone()))
+    assert(objectType.hashCode === SqlObjectType(fields.clone()).hashCode)
+    assert(objectType !== StructType(fields))
+    assert(objectType.simpleString === "object<a:int,b:array<string>>")
+    assert(objectType.catalogString === "object<a:int,b:array<string>>")
+    assert(objectType.sql === "OBJECT<a: INT NOT NULL, b: ARRAY<STRING>>")
+
+    val emptyObject = SqlObjectType(Array.empty)
+    assert(emptyObject.simpleString === "object<>")
+    assert(emptyObject.catalogString === "object<>")
+    assert(emptyObject.sql === "OBJECT<>")
+  }
+
   test("construct with add") {
     val struct = (new StructType)
       .add("a", IntegerType, true)
@@ -413,6 +432,15 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     StructField("c", DoubleType, nullable = false, metadata)))
   checkDataTypeFromJson(structType)
   checkDataTypeFromDDL(structType)
+
+  val objectType = SqlObjectType(Array(
+    StructField(
+      "nested",
+      ArrayType(SqlObjectType(Array(
+        StructField("value", MapType(StringType, IntegerType), nullable = false, metadata))),
+        containsNull = false),
+      nullable = false)))
+  checkDataTypeFromJson(objectType)
 
   test("fromJson throws an exception when given type string is invalid") {
     checkError(
