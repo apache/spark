@@ -26,9 +26,13 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 /**
- * Internal [[DeclarativeAggregate]] monoid adapter that consumes pre-aggregated intermediate
- * buffer columns produced by an upstream `PartialAggregate` (typically separated by a `Join`)
- * and merges/finalizes them inside a standard `Aggregate`.
+ * Internal [[DeclarativeAggregate]] monoid adapter that merges/finalizes pre-aggregated
+ * intermediate buffers inside a standard `Aggregate` (typically separated from where the buffers
+ * were produced by a `Join`). `bufferExprs` are either an upstream `PartialAggregate`'s buffer
+ * columns, or, when the side that owns the aggregate is not itself pushed, one-row buffers
+ * computed above the join directly from that side's columns; for `Count`, the buffer can instead
+ * be the other side's row multiplicity itself (or `0` for a row whose counted argument is null),
+ * passed with no `multiplicity` argument.
  *
  * When `multiplicity` is `Some(m)` (a non-null `Long` count `m >= 1` produced by a
  * `PartialAggregate` on the other side of an inner equi-join), each incoming buffer is scaled by
