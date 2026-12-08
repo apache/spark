@@ -18,8 +18,8 @@ package org.apache.spark.sql.connect.planner
 
 import java.io.SequenceInputStream
 import java.util.UUID
-import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CountDownLatch, Semaphore, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -40,8 +40,11 @@ import org.apache.spark.{SparkContext, SparkEnv}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.CreateDataFrameViewCommand
 import org.apache.spark.internal.Logging
+import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
-import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.client.SparkConnectClient
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
@@ -52,7 +55,7 @@ import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
 import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
-import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.{ProjectExec, QueryExecution, SparkPlan, SparkStrategy, UnaryExecNode}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQuery
@@ -1229,11 +1232,12 @@ class SparkConnectServiceSuite
       executionName: String,
       numTasks: Int,
       numShuffleStages: Int,
+      numBatches: Int,
       values: Seq[Long])
 
   // Executes `root` applied on top of the query `inputSql` with AQE enabled, and returns the
-  // name of the SQL execution, the number of launched tasks and shuffle map stages, and the
-  // values of the first (bigint) result column.
+  // name of the SQL execution, the number of launched tasks and shuffle map stages, the number
+  // of Arrow batches sent, and the values of the first (bigint) result column.
   // `inputSql` must contain a shuffle or a subquery, so that the executed plan root is an
   // AdaptiveSparkPlanExec rather than the CollectLimitExec/CollectTailExec itself.
   private def runWithAdaptiveRoot(
@@ -1338,6 +1342,7 @@ class SparkConnectServiceSuite
         executionNames.get(0),
         numTasks.get(),
         numShuffleStages.get(),
+        batches.size,
         values.toSeq)
     } finally {
       spark.sparkContext.removeSparkListener(listener)
@@ -1364,8 +1369,8 @@ class SparkConnectServiceSuite
     assert(result.numShuffleStages == numInputShuffles)
   }
 
-  // With executeCollect/executeTake only the first partitions of the child are read, while
-  // execute() reads all of them.
+  // executeTake reads the partitions in rounds from the first one and executeTail from the last,
+  // stopping once they have enough rows, while execute() reads all of them.
   private def assertFewerTasksThanShufflePartitions(result: AdaptiveRootResult): Unit = {
     assert(
       result.numTasks < numShufflePartitions,
@@ -1416,6 +1421,102 @@ class SparkConnectServiceSuite
     assert(result.values.isEmpty)
     assert(result.executionName == "collectLimitArrow")
   }
+
+  test("SPARK-62612: Stream the result of an adaptive plan root without a limit or tail") {
+    val result = runWithAdaptiveRoot(repartitionedSql, identity)
+    assert(result.values.sorted == (0L until 10000L))
+    assert(result.executionName == "collectArrow")
+    assert(result.numShuffleStages == 1)
+    // Executors convert each shuffle partition into its own Arrow batch.
+    assert(result.numBatches == numShufflePartitions)
+  }
+
+  test("SPARK-62612: Stream the result when AQE removes the limit under an adaptive plan root") {
+    // The planner keeps the limit, as the range has 10000 rows, but the shuffle of the partial
+    // aggregate has only 100 rows, so AQE removes the limit at runtime.
+    val aggregatedSql = "SELECT id % 10 AS k, count(*) FROM range(0, 10000, 1, 10) GROUP BY k"
+    val withoutLimit = runWithAdaptiveRoot(aggregatedSql, identity)
+    val withLimit = runWithAdaptiveRoot(aggregatedSql, _.limit(1000))
+    assert(withLimit.values.sorted == (0L until 10L))
+    assert(withLimit.executionName == "collectLimitArrow")
+    assert(withLimit.numShuffleStages == 1)
+    // Without the limit, executors convert each non-empty partition into its own Arrow batch,
+    // which a collect on the driver would send as a single batch.
+    assert(withoutLimit.numBatches > 1)
+    assert(withLimit.numBatches == withoutLimit.numBatches)
+  }
+
+  Seq[(String, proto.Relation => proto.Relation)](("limit", _.limit(1)), ("tail", _.tail(1)))
+    .foreach { case (name, root) =>
+      test(s"SPARK-62612: Interrupt the collection of a $name under an adaptive plan root") {
+        val sessionId = UUID.randomUUID.toString
+        val context = proto.UserContext.newBuilder().setUserId("c1").build()
+        val input = proto.Relation
+          .newBuilder()
+          .setSql(
+            proto.SQL
+              .newBuilder()
+              .setQuery(s"SELECT id AS ${LatchBlockingExec.marker} FROM ($repartitionedSql)"))
+          .build()
+        val request = proto.ExecutePlanRequest
+          .newBuilder()
+          .setPlan(proto.Plan.newBuilder().setRoot(root(input)))
+          .setUserContext(context)
+          .setSessionId(sessionId)
+          .build()
+
+        val session =
+          SparkConnectService.getOrCreateIsolatedSession("c1", sessionId, None).session
+        session.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
+        // Plans LatchBlockingExec in the final stage, above the shuffle of the input query, so that
+        // the thread that collects the result blocks with no job running.
+        session.experimental.extraStrategies = Seq(LatchBlockingStrategy)
+        LatchBlockingExec.reset()
+
+        val instance = new SparkConnectService(false)
+        @volatile var error = Option.empty[Throwable]
+        // executePlan sends the responses on the calling thread until the operation ends.
+        val client = new Thread {
+          override def run(): Unit = instance.executePlan(
+            request,
+            new StreamObserver[proto.ExecutePlanResponse] {
+              override def onNext(v: proto.ExecutePlanResponse): Unit = {}
+              override def onError(t: Throwable): Unit = error = Some(t)
+              override def onCompleted(): Unit = {}
+            })
+        }
+        try {
+          client.start()
+          assert(LatchBlockingExec.entered.await(10, TimeUnit.SECONDS))
+
+          instance.interrupt(
+            proto.InterruptRequest
+              .newBuilder()
+              .setSessionId(sessionId)
+              .setUserContext(context)
+              .setInterruptType(proto.InterruptRequest.InterruptType.INTERRUPT_TYPE_ALL)
+              .build(),
+            new StreamObserver[proto.InterruptResponse] {
+              override def onNext(v: proto.InterruptResponse): Unit = {}
+              override def onError(t: Throwable): Unit = {}
+              override def onCompleted(): Unit = {}
+            })
+          Eventually.eventually(timeout(10.seconds)) {
+            assert(error.exists(_.getMessage.contains("OPERATION_CANCELED")))
+          }
+        } finally {
+          LatchBlockingExec.release.countDown()
+          client.join(10000)
+        }
+
+        // The interrupt must reach the thread that collects the result. Otherwise that thread
+        // submits the collection job after the operation has been reported as cancelled.
+        Eventually.eventually(timeout(10.seconds)) {
+          assert(LatchBlockingExec.outcome.get() != null)
+        }
+        assert(LatchBlockingExec.outcome.get() == "interrupted")
+      }
+    }
 
   protected def withCommandTest(sessionId: String)(f: VerifyEvents => Unit): Unit = {
     withView("testview") {
@@ -1532,5 +1633,52 @@ class SparkConnectServiceSuite
         case _ =>
       }
     }
+  }
+}
+
+/**
+ * Blocks `doExecute()` until `release` is counted down, and records whether the wait ended by an
+ * interrupt. Its RDD is the child's, so it only changes which thread runs it and when.
+ */
+private case class LatchBlockingExec(child: SparkPlan) extends UnaryExecNode {
+  override def output: Seq[Attribute] = child.output
+
+  override protected def doExecute(): RDD[InternalRow] = {
+    LatchBlockingExec.entered.countDown()
+    try {
+      val released = LatchBlockingExec.release.await(1, TimeUnit.MINUTES)
+      LatchBlockingExec.outcome.compareAndSet(null, if (released) "released" else "timed out")
+    } catch {
+      case e: InterruptedException =>
+        LatchBlockingExec.outcome.compareAndSet(null, "interrupted")
+        throw e
+    }
+    child.execute()
+  }
+
+  override protected def withNewChildInternal(newChild: SparkPlan): LatchBlockingExec =
+    copy(child = newChild)
+}
+
+private object LatchBlockingExec {
+  // The projected column name that LatchBlockingStrategy plans a LatchBlockingExec for.
+  val marker = "latch_blocking"
+
+  @volatile var entered = new CountDownLatch(1)
+  @volatile var release = new CountDownLatch(1)
+  val outcome = new AtomicReference[String]()
+
+  def reset(): Unit = {
+    entered = new CountDownLatch(1)
+    release = new CountDownLatch(1)
+    outcome.set(null)
+  }
+}
+
+private object LatchBlockingStrategy extends SparkStrategy {
+  override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+    case p @ Project(projectList, child) if p.output.exists(_.name == LatchBlockingExec.marker) =>
+      LatchBlockingExec(ProjectExec(projectList, planLater(child))) :: Nil
+    case _ => Nil
   }
 }
