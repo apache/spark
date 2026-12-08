@@ -29,6 +29,7 @@ class LinearInterpolationSuite extends SparkFunSuite {
     checkError(
       exception = intercept[SparkException](interpolate(StringType, null, 0L, null, 2L, 1L)),
       condition = "INTERNAL_ERROR",
+      sqlState = Some("XX000"),
       parameters = Map("message" -> "LINEAR cannot fill a value of type STRING"))
   }
 
