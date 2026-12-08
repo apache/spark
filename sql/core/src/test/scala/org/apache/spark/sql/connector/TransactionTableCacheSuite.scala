@@ -117,7 +117,7 @@ class TransactionTableCacheSuite extends RowLevelOperationSuiteBase {
         Row(20, 2000, "software")))
   }
 
-  test("shared relation cache: nontransactional read reuses the cached relation") {
+  test("nontransactional read reuses the cached relation") {
     withCachedSource { cachedSource =>
       val expectedTable = cachedTable(cachedSource)
       val df = sql(s"SELECT * FROM $sourceNameAsString")
@@ -130,7 +130,7 @@ class TransactionTableCacheSuite extends RowLevelOperationSuiteBase {
     }
   }
 
-  test("shared relation cache: transaction reuses relations from another catalog") {
+  test("transaction reuses relations from another catalog") {
     withSQLConf(
       "spark.sql.catalog.other" ->
         classOf[NameEqualityInMemoryRowLevelOperationTableCatalog].getName) {
@@ -230,7 +230,7 @@ class TransactionTableCacheSuite extends RowLevelOperationSuiteBase {
     }
   }
 
-  test("shared relation cache: transaction keeps its newer source snapshot") {
+  test("transaction keeps its newer source snapshot") {
     withCachedSource { cachedSource =>
       val cachedVersion = cachedTable(cachedSource).version()
       // Bump the version directly to simulate an out-of-band commit. A Spark-side write would
@@ -254,7 +254,7 @@ class TransactionTableCacheSuite extends RowLevelOperationSuiteBase {
     }
   }
 
-  test("shared relation cache: transaction keeps its source table at the cached version") {
+  test("transaction keeps its source table at the cached version") {
     withCachedSource { cachedSource =>
       val cachedVersion = cachedTable(cachedSource).version()
       assert(sourceTable.version() === cachedVersion)
@@ -274,7 +274,7 @@ class TransactionTableCacheSuite extends RowLevelOperationSuiteBase {
     }
   }
 
-  test("shared relation cache: rejected cached scans fall back to the transaction table") {
+  test("rejected cached scans fall back to the transaction table") {
     withCachedSource { cachedSource =>
       val cachedVersion = cachedTable(cachedSource).version()
       catalog.nextTxnRejectRegisteredScansAttempt = true
