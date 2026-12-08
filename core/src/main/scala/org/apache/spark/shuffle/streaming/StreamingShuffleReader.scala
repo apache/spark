@@ -254,9 +254,9 @@ class StreamingShuffleReader[K, C](
           Thread.sleep(10)
           retryCount += 1
           if (retryCount % 100 == 0) {
-            logWarning(log"Shuffle ${MDC(LogKeys.SHUFFLE_ID, streamingShuffleHandle.shuffleId)}" +
-              log" is not registered with the streaming shuffle output tracker." +
-              log" Still attempting to get shuffle writer locations.")
+            logWarning(log"Shuffle reader ${MDC(LogKeys.SHUFFLE_READER_ID, reducePartitionId)}" +
+              log" is still waiting: the shuffle is not registered with the streaming shuffle" +
+              log" output tracker.")
           }
         }
         shuffleLocationResponseOption.foreach {
@@ -302,7 +302,7 @@ class StreamingShuffleReader[K, C](
               retryCount += 1
               if (retryCount % 100 == 0) {
                 logInfo(log"Still attempting to get shuffle writer locations." +
-                  log" Got the location of ${MDC(LogKeys.NUM_CONNECTED_SHUFFLE_WRITERS,
+                  log" Got the location of ${MDC(LogKeys.NUM_LOCATED_SHUFFLE_WRITERS,
                     clientFutureMap.size)} / ${MDC(LogKeys.NUM_SHUFFLE_WRITERS,
                     numShuffleWriters)} shuffle writers")
               }
