@@ -21,7 +21,6 @@ import java.time.{Instant, ZoneOffset}
 import java.time.zone.ZoneRules
 import java.util.Locale
 
-import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
@@ -29,7 +28,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
-import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, DeduplicateWithinWatermark, EventTimeWatermark, Filter, LogicalPlan, Project, RebalancePartitions, RepartitionOperation, Sample}
+import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark._
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -183,143 +182,6 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         case (ne: NamedExpression, index) if ne.metadata.contains(delayKey) => index
       }
     }
-  }
-
-  /**
-   * Whether evicting the state rows of `input` once its join key `key` is at or below the
-   * watermark keeps every top-level event time of `input` above the watermark, because the key is
-   * never above it. The key can be the event time, the field named `end` of its watermarked
-   * window, the event time plus a constant interval or a `timestampadd` quantity with no positive
-   * part, a truncation of the event time, or a column that `input` computes as one of these. Both
-   * the key and the event time are compared as the deterministic expressions that `input`
-   * computes them from, found through [[definition]], so a key computed before the watermark or
-   * from a renamed event time counts too. Any other key can be above the event time, so the event
-   * time has no cutoff.
-   */
-  def isKeyNeverAboveEventTime(key: Expression, input: LogicalPlan): Boolean =
-    isKeyNeverAboveEventTime(key, input, input.output.filter(_.metadata.contains(delayKey)))
-
-  /**
-   * As [[isKeyNeverAboveEventTime]], for the event-time columns `eventTimes` of `input` only.
-   */
-  def isKeyNeverAboveEventTime(
-      key: Expression, input: LogicalPlan, eventTimes: Seq[Attribute]): Boolean = {
-    // Each column is expanded once for each plan node, so a column that its definitions read more
-    // than once is one shared subtree, and the work stays linear in the plan.
-    val expansions = new java.util.IdentityHashMap[LogicalPlan, mutable.Map[ExprId, Expression]]
-    lazy val definedKey = expand(key, input, expansions)
-    eventTimes.nonEmpty && eventTimes.forall { e =>
-      neverAbove(key, e) || neverAbove(definedKey, expand(e, input, expansions))
-    }
-  }
-
-  private def neverAbove(expr: Expression, eventTime: Expression): Boolean = expr match {
-    case e if e.semanticEquals(eventTime) => true
-    case GetStructField(struct, ordinal, _) if struct.semanticEquals(eventTime) =>
-      struct.dataType match {
-        case s: StructType => s.fieldNames.indexOf("end") == ordinal
-        case _ => false
-      }
-    case TimestampAddInterval(start, interval, _) =>
-      hasNoPositivePart(interval) && neverAbove(start, eventTime)
-    case TimestampAddYMInterval(start, interval, _) =>
-      hasNoPositivePart(interval) && neverAbove(start, eventTime)
-    case TimestampAdd(_, quantity, timestamp, _) =>
-      isNonPositiveConstant(quantity) && neverAbove(timestamp, eventTime)
-    case TruncTimestamp(_, timestamp, _) => neverAbove(timestamp, eventTime)
-    case _ => false
-  }
-
-  // `expr` with each column that `plan` computes replaced by the expression it is computed from,
-  // as [[definition]] finds it, recursively. Other columns stay as they are. `expansions` keeps the
-  // expansion of each column of each plan node.
-  private def expand(
-      expr: Expression,
-      plan: LogicalPlan,
-      expansions: java.util.IdentityHashMap[LogicalPlan, mutable.Map[ExprId, Expression]])
-      : Expression = expr.transformUp {
-    case a: Attribute =>
-      var ofPlan = expansions.get(plan)
-      if (ofPlan == null) {
-        ofPlan = mutable.Map.empty
-        expansions.put(plan, ofPlan)
-      }
-      ofPlan.getOrElseUpdate(a.exprId, definition(a, plan).map { case (definedBy, child) =>
-        expand(definedBy, child, expansions)
-      }.getOrElse(a))
-  }
-
-  // The deterministic expression that a projection of `plan` computes `column` from, and that
-  // projection's input. It is found through projections and the nodes that pass each row's
-  // columns through unchanged: filters, watermarks, repartitions, deduplications and samples.
-  private def definition(
-      column: Attribute, plan: LogicalPlan): Option[(Expression, LogicalPlan)] = plan match {
-    case Project(list, child) => list.find(_.exprId == column.exprId).flatMap {
-      case Alias(definedBy, _) => Some(definedBy -> child).filter(_._1.deterministic)
-      case _ => definition(column, child)
-    }
-    case p @ (_: Filter | _: EventTimeWatermark | _: RepartitionOperation |
-        _: RebalancePartitions | _: Deduplicate | _: DeduplicateWithinWatermark | _: Sample) =>
-      definition(column, p.children.head)
-    case _ => None
-  }
-
-  private def isNonPositiveConstant(quantity: Expression): Boolean = quantity.foldable && {
-    quantity.eval() match {
-      case i: Int => i <= 0
-      case l: Long => l <= 0
-      case _ => false
-    }
-  }
-
-  private def hasNoPositivePart(interval: Expression): Boolean = interval.foldable && {
-    interval.eval() match {
-      case c: CalendarInterval => c.months <= 0 && c.days <= 0 && c.microseconds <= 0
-      case micros: Long => micros <= 0
-      case months: Int => months <= 0
-      case _ => false
-    }
-  }
-
-  /**
-   * Whether evicting the state rows of `input`, whose event time is only nested, by its join key
-   * `key` keeps that event time above the watermark. It does when the key reaches the only nested
-   * event-time field of `input` through struct fields alone, from a top-level column, and the
-   * other input's key at that position, `otherKey`, is the only top-level event-time column of
-   * `other`. The nested event time has no late filter of its own, but in each joined row it equals
-   * that other key, which the other input's late filter and eviction keep above the watermark. A
-   * key through an array element or a map value bounds only that element.
-   */
-  def isNestedKeyBoundedByOtherEventTime(
-      key: Expression, input: LogicalPlan, otherKey: Expression, other: LogicalPlan): Boolean = {
-    val otherEventTimes = other.output.filter(_.metadata.contains(delayKey)).map(_.exprId)
-    def isStructPath(e: Expression): Boolean = e match {
-      case a: Attribute => input.outputSet.contains(a)
-      case GetStructField(child, _, _) => isStructPath(child)
-      case _ => false
-    }
-    val keyIsEventTimeField = key match {
-      case GetStructField(child, ordinal, _) => child.dataType match {
-        case s: StructType => s.fields(ordinal).metadata.contains(delayKey) && isStructPath(child)
-        case _ => false
-      }
-      case _ => false
-    }
-    val otherKeyIsEventTime = otherKey match {
-      case a: Attribute => otherEventTimes.distinct == Seq(a.exprId)
-      case _ => false
-    }
-    keyIsEventTimeField && otherKeyIsEventTime &&
-      input.output.map(a => nestedEventTimeFields(a.dataType)).sum == 1
-  }
-
-  private def nestedEventTimeFields(dataType: DataType): Int = dataType match {
-    case s: StructType => s.fields.map { f =>
-      (if (f.metadata.contains(delayKey)) 1 else 0) + nestedEventTimeFields(f.dataType)
-    }.sum
-    case a: ArrayType => nestedEventTimeFields(a.elementType)
-    case m: MapType => nestedEventTimeFields(m.keyType) + nestedEventTimeFields(m.valueType)
-    case _ => 0
   }
 
   /**

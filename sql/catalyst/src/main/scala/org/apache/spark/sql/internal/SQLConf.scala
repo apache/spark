@@ -4846,9 +4846,9 @@ object SQLConf {
       .doc("When true, a streaming query in which an operator that drops late rows follows a " +
         "stream-stream join, and the operator's event time can come from an input of the join " +
         "that has a watermark but no state cutoff on that event time, only logs a warning " +
-        "instead of failing. Such an input is, for example, never evicted by that event time, " +
-        "or evicted only by a join key that can be above its event time. Such a query can drop " +
-        "joined rows as late. The checkpoint " +
+        "instead of failing. Such an input is, for example, never evicted, or evicted only by " +
+        "another column of the join condition. Such a query can drop joined rows as late. An " +
+        "input evicted by a watermarked join key only logs a warning either way. The checkpoint " +
         "records the session value, false by default, and pins it across restarts. A checkpoint " +
         "written before this conf existed restores true, so that a query restarted from it " +
         "keeps running.")

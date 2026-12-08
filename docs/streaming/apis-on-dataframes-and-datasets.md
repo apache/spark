@@ -1890,29 +1890,22 @@ Some of them are as follows.
   - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
   - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
     after a stream-stream join when its event time can come from an input of the join that has a
-    watermark but whose join state is never evicted by that event time: no watermark in the join
-    keys and no time range that bounds the input by the other input's watermark, or a watermark in
-    the join keys while that input's key at that position can be above its event time. A key that is
-    the event time (or, when the event time is a window, its `end` field), the event time minus a
-    constant interval (also with timestampadd), or a truncation of it with date_trunc is never above
-    it, also when the input computes it before its watermark or from a renamed event time. The join
-    can emit old rows of that input, which the operator would drop as late. Spark follows the
-    operator's event time down to the join through projections, generators, unions and the operators
-    that pass their input's columns through, and through an operator that computes new columns, such
-    as a typed map or mapInPandas, into all the columns of its inputs. A generated column of inline
-    over an array of structs that the query builds comes from the values at its position in them;
-    any other generator, and a struct that a generator outputs whole, counts every column it reads.
-    The path ends at the event-time column that transformWithState names, as Spark fails the query
-    when transformWithState emits a row at or below the watermark. Through flatMapGroupsWithState or
-    applyInPandasWithState without an event-time timeout, or transformWithState in processing-time
-    mode, Spark follows the event time into all the columns of its inputs when every stream-stream
-    join below it has a watermark in its keys. Where Spark cannot follow the event time, that is
-    through another stateful operator that does not drop late rows by it, or through one of those
-    above a join bounded by a time range, every input whose rows the join emits counts, so the right
-    input of a left semi join never does. An input that has its event time only inside a struct,
-    array or map column counts as never evicted, unless the join keys have a watermark and that
-    input's key reaches the event time through struct fields and equals the other input's event
-    time.
+    watermark but no state cutoff: no watermark in the join keys and no time range that bounds the
+    input by the other input's watermark. The join can emit old rows of that input, which the
+    operator would drop as late. Spark follows the operator's event time down to the join through
+    projections, generators, unions and the operators that pass their input's columns through, and
+    through an operator that computes new columns, such as a typed map or mapInPandas, into all the
+    columns of its inputs. A generated column of inline over an array of structs that the query
+    builds comes from the values at its position in them; any other generator, and a struct that a
+    generator outputs whole, counts every column it reads. The path ends at the event-time column
+    that transformWithState names, as Spark fails the query when transformWithState emits a row at
+    or below the watermark. Where Spark cannot follow the event time, that is through a stateful
+    operator that does not drop late rows by it, such as flatMapGroupsWithState without an
+    event-time timeout, every input whose rows the join emits counts, so the right input of a left
+    semi join never does. An input that has its event time only inside a struct, array or map column
+    counts as having no cutoff. For an input evicted by a watermarked join key, Spark only logs a
+    warning, as it does not check whether that key keeps the input's event time above the watermark
+    (see [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)).
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 

@@ -65,8 +65,6 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   private val keyOnly = "leftKey = rightKey"
   private val oneSidedRange = "leftKey = rightKey AND rightTime <= leftTime + INTERVAL 10 SECONDS"
 
-  // The check runs when the query starts, before its first micro-batch, and the query is not
-  // ready to take data then, so a test adds the data before StartStream.
   private def expectRejected(side: String): StreamAction = ExpectFailure[AnalysisException](
     e => assert(e.getMessage.contains(
       s"the state of the $side input of a stream-stream join has no cutoff")),
@@ -84,7 +82,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         MultiAddData(leftInput, (3, 100L))(rightInput, (3, 100L)), CheckNewAnswer(),
         AddData(rightInput, (3, 101L)), CheckNewAnswer((40L, 2L)))
       val (otherLeftInput, _, rejected) = countJoined(oneSidedRange, "rightTime")
-      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), StartStream(), expectRejected("right"))
+      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
     }
   }
 
@@ -120,7 +118,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         val (otherLeftInput, otherLeft) = input("left")
         val (_, otherRight) = input("right")
         testStream(query(otherLeft.join(otherRight, expr(oneSidedRange)), "rightTime"))(
-          AddData(otherLeftInput, (1, 5L)), StartStream(), expectRejected("right"))
+          AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
       }
     }
   }
@@ -174,108 +172,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         addAll(100L, 100L, 100L), CheckNewAnswer(),
         AddData(rightInput, (100, 101L)), CheckNewAnswer((40L, 3L)))
       val (otherLeftInput, _, _, rejected) = query("rightKey", "rightTime")
-      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), StartStream(), expectRejected("right"))
-    }
-  }
-
-  // The left watermark is on a join key, so eviction removes right rows once rightTime minus a
-  // second is at or below the watermark, which keeps every stored rightTime above it.
-  test("accept a join keyed on its event time minus an interval before a window on that time") {
-    withJoinConf {
-      val (leftInput, rightInput, result) = countJoined(
-        "leftKey = rightKey AND leftTime = rightTime - INTERVAL 1 SECOND", "rightTime")
-      testStream(result)(
-        MultiAddData(leftInput, (1, 4L))(rightInput, (1, 5L)), CheckNewAnswer(),
-        MultiAddData(leftInput, (2, 40L))(rightInput, (2, 41L)), CheckNewAnswer(),
-        AddData(rightInput, (9, 42L)), CheckNewAnswer((0L, 1L)),
-        MultiAddData(leftInput, (3, 100L))(rightInput, (3, 101L)), CheckNewAnswer(),
-        AddData(rightInput, (9, 102L)), CheckNewAnswer((40L, 1L)))
-    }
-  }
-
-  // A window count on leftTime over a join keyed on the minute of each input's time, computed
-  // before withWatermark. The right input is watermarked on its minute.
-  private def joinedOnMinute()
-      : (MemoryStream[(Int, Long)], MemoryStream[(Int, Long)], DataFrame) = {
-    def minuteOf(side: String, watermarked: String): (MemoryStream[(Int, Long)], DataFrame) = {
-      val stream = MemoryStream[(Int, Long)]
-      (stream, stream.toDF().toDF(s"${side}Key", "seconds")
-        .select(col(s"${side}Key"), timestamp_seconds($"seconds").as(s"${side}Time"))
-        .withColumn(s"${side}Minute", date_trunc("minute", col(s"${side}Time")))
-        .withWatermark(watermarked, "10 seconds"))
-    }
-    val (leftInput, left) = minuteOf("left", "leftTime")
-    val (rightInput, right) = minuteOf("right", "rightMinute")
-    val result = left.join(right, expr("leftKey = rightKey AND leftMinute = rightMinute"))
-      .groupBy(window($"leftTime", "10 seconds")).count()
-      .select($"window.start".cast("long"), $"count")
-    (leftInput, rightInput, result)
-  }
-
-  // The left key is the minute of leftTime, computed before withWatermark, and eviction removes a
-  // left row once that minute is at or below the watermark, which keeps every stored leftTime
-  // above it.
-  test("accept a join keyed on a minute computed before the watermark, before a window") {
-    withJoinConf {
-      val (leftInput, rightInput, result) = joinedOnMinute()
-      testStream(result)(
-        MultiAddData(leftInput, (1, 65L))(rightInput, (1, 70L)), CheckNewAnswer(),
-        MultiAddData(leftInput, (2, 125L))(rightInput, (2, 130L)), CheckNewAnswer(),
-        AddData(rightInput, (9, 131L)), CheckNewAnswer((60L, 1L)),
-        MultiAddData(leftInput, (3, 245L))(rightInput, (3, 250L)), CheckNewAnswer(),
-        AddData(rightInput, (9, 251L)), CheckNewAnswer((120L, 1L)))
-    }
-  }
-
-  // The first micro-batch of a run replaces a source without new data by an empty relation, into
-  // which the optimizer folds the minute that the left input computes. The check reads the query
-  // with every source, so its verdict does not depend on which inputs have data then.
-  test("accept a join keyed on a minute computed before the watermark when only the other " +
-      "input has data in the first micro-batch of a run") {
-    withJoinConf {
-      withTempDir { checkpoint =>
-        val (leftInput, rightInput, result) = joinedOnMinute()
-        val start = StartStream(checkpointLocation = checkpoint.getCanonicalPath)
-        testStream(result)(start,
-          AddData(rightInput, (1, 70L)), CheckNewAnswer(),
-          AddData(leftInput, (1, 65L)), CheckNewAnswer(),
-          StopStream)
-        testStream(result)(start,
-          AddData(rightInput, (2, 130L)), CheckNewAnswer(),
-          AddData(leftInput, (2, 125L)), CheckNewAnswer(),
-          AddData(rightInput, (9, 131L)), CheckNewAnswer((60L, 1L)),
-          MultiAddData(leftInput, (3, 245L))(rightInput, (3, 250L)), CheckNewAnswer(),
-          AddData(rightInput, (9, 251L)), CheckNewAnswer((120L, 1L)))
-      }
-    }
-  }
-
-  // The same for a key that the left input shifts from its time before withWatermark: backward
-  // is never above the time, forward is.
-  test("a join keyed on a shift computed before the watermark when only the other input has " +
-      "data in the first micro-batch") {
-    withJoinConf {
-      def shifted(sign: String): (MemoryStream[(Int, Long)], MemoryStream[(Int, Long)],
-          DataFrame) = {
-        val leftInput = MemoryStream[(Int, Long)]
-        val left = leftInput.toDF().toDF("leftKey", "seconds")
-          .select($"leftKey", timestamp_seconds($"seconds").as("leftTime"))
-          .withColumn("leftShifted", expr(s"leftTime $sign INTERVAL 1 SECOND"))
-          .withWatermark("leftTime", "10 seconds")
-        val (rightInput, right) = input("right")
-        val result = left.join(right, expr("leftKey = rightKey AND leftShifted = rightTime"))
-          .groupBy(window($"leftTime", "10 seconds")).count()
-          .select($"window.start".cast("long"), $"count")
-        (leftInput, rightInput, result)
-      }
-      val (leftInput, rightInput, accepted) = shifted("-")
-      testStream(accepted)(
-        AddData(rightInput, (1, 5L)), CheckNewAnswer(),
-        AddData(leftInput, (1, 6L)), CheckNewAnswer(),
-        MultiAddData(leftInput, (2, 41L))(rightInput, (2, 40L)), CheckNewAnswer(),
-        AddData(rightInput, (9, 42L)), CheckNewAnswer((0L, 1L)))
-      val (_, laterRightInput, rejected) = shifted("+")
-      testStream(rejected)(AddData(laterRightInput, (1, 7L)), StartStream(), expectRejected("left"))
+      testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
     }
   }
 
@@ -298,20 +195,29 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
     }
   }
 
-  // The left watermark is on a join key, so eviction removes right rows by their key rightTs,
-  // which does not bound their event time rightTime.
-  test("reject a join with a watermark in its keys before a window on another time") {
-    withJoinConf {
-      val (leftInput, left) = input("left")
-      val (_, right) = input("right")
-      val joined = left.join(
-        right.withColumn("rightTs", $"rightTime" + expr("INTERVAL 1 SECOND")),
-        expr("leftKey = rightKey AND leftTime = rightTs"))
-      val result = joined.groupBy(window($"rightTime", "10 seconds")).count()
-      testStream(result)(AddData(leftInput, (1, 5L)), StartStream(),
-        ExpectFailure[AnalysisException](
-          e => assert(e.getMessage.contains("Its state is evicted by its join key rightTs")),
-          typeIsSuperClass = true))
+  // The left watermark is on a join key, so eviction removes right rows by their key. The check
+  // does not decide whether that key keeps their event time rightTime above the watermark, so the
+  // query runs and logs a warning once, whatever the key: rightTs, one second above rightTime, or
+  // rightTime itself.
+  Seq("rightTs" -> "rightTs", "rightTime" -> "rightTime").foreach { case (key, name) =>
+    test(s"a join with a watermark in its keys on $name before a window only logs a warning") {
+      withJoinConf {
+        val (leftInput, left) = input("left")
+        val (rightInput, right) = input("right")
+        val joined = left.join(
+          right.withColumn("rightTs", $"rightTime" + expr("INTERVAL 1 SECOND")),
+          expr(s"leftKey = rightKey AND leftTime = $key"))
+        val result = joined.groupBy(window($"rightTime", "10 seconds")).count()
+        val logAppender = new LogAppender("join output watermark")
+        withLogAppender(logAppender, level = Some(Level.WARN)) {
+          testStream(result)(
+            MultiAddData(leftInput, (1, 5L))(rightInput, (1, 5L)), CheckNewAnswer(),
+            MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer())
+        }
+        assert(logAppender.loggingEvents.count(_.getMessage.getFormattedMessage.contains(
+          "The state of the right input of a stream-stream join is evicted by its join key " +
+            s"$name, as the join keys have a watermark")) == 1)
+      }
     }
   }
 
@@ -320,8 +226,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
   test("reject a key-only join before a window aggregation in update mode") {
     withJoinConf {
       val (leftInput, _, result) = countJoined(keyOnly, "leftTime")
-      testStream(result, OutputMode.Update())(
-        AddData(leftInput, (1, 5L)), StartStream(), expectRejected("left"))
+      testStream(result, OutputMode.Update())(AddData(leftInput, (1, 5L)), expectRejected("left"))
     }
   }
 
@@ -346,7 +251,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
         right.createOrReplaceTempView("r")
         val result = spark.sql("WITH j AS (SELECT * FROM l JOIN r ON leftKey = rightKey) " +
           "SELECT count(*) FROM j GROUP BY window(leftTime, '10 seconds')")
-        testStream(result)(AddData(leftInput, (1, 5L)), StartStream(), expectRejected("left"))
+        testStream(result)(AddData(leftInput, (1, 5L)), expectRejected("left"))
       }
     }
   }
@@ -371,8 +276,7 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
           MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), CheckNewAnswer(),
           AddData(rightInput, (2, 41L)), CheckNewAnswer((0L, 1L)))
         val (otherLeftInput, _, rejected) = query("rightTime")
-        testStream(rejected)(
-          AddData(otherLeftInput, (1, 5L)), StartStream(), expectRejected("right"))
+        testStream(rejected)(AddData(otherLeftInput, (1, 5L)), expectRejected("right"))
       }
     }
   }
@@ -420,15 +324,15 @@ class StreamingJoinOutputWatermarkSuite extends StreamTest {
             MultiAddData(leftInput, (1, 5L))(rightInput, (1, 5L)), CheckNewAnswer(), StopStream)
         }
         // The checkpoint of this version records false, so the query fails when it restarts.
-        testStream(result)(AddData(leftInput, (2, 40L)), AddData(rightInput, (2, 40L)), start,
-          expectRejected("left"))
+        testStream(result)(start,
+          MultiAddData(leftInput, (2, 40L))(rightInput, (2, 40L)), expectRejected("left"))
         removeLegacyConf(checkpoint)
         val logAppender = new LogAppender("join output watermark")
         withLogAppender(logAppender, level = Some(Level.WARN)) {
           testStream(result)(start,
             MultiAddData(leftInput, (3, 50L))(rightInput, (3, 50L)), ProcessAllAvailable())
         }
-        // The check runs once for each run, when it starts.
+        // The check runs only on the first micro-batch of a run, here the replayed one.
         assert(logAppender.loggingEvents.count(_.getMessage.getFormattedMessage.contains(
           "the state of the left input of a stream-stream join has no cutoff")) == 1)
       }

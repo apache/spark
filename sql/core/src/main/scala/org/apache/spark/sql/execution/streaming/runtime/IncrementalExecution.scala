@@ -64,9 +64,6 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *                             StatefulOperatorStateInfo on every subsequent batch
  * @param pushedFilterRewrites the rewrites of the pushed filters of the query, which its
  *                             micro-batches share, see StreamingV2ScanPushDown.checkPushedFilters
- * @param joinOutputWatermarkCheckedAtStart whether the output watermark check of stream-stream
- *                                          joins ran when the execution started, see
- *                                          StreamStreamJoinOutputWatermarkStartupCheck
  */
 class IncrementalExecution(
     sparkSession: SparkSession,
@@ -91,8 +88,7 @@ class IncrementalExecution(
     val isTerminatingTrigger: Boolean = false,
     val isRealTimeMode: Boolean = false,
     pushedFilterRewrites: StreamingV2ScanPushDown.PushedFilterRewrites =
-      new StreamingV2ScanPushDown.PushedFilterRewrites,
-    joinOutputWatermarkCheckedAtStart: Boolean = false)
+      new StreamingV2ScanPushDown.PushedFilterRewrites)
   extends QueryExecution(sparkSession, logicalPlan, mode = mode,
     shuffleCleanupModeOpt =
       Some(QueryExecution.determineShuffleCleanupMode(sparkSession.sessionState.conf)),
@@ -162,13 +158,9 @@ class IncrementalExecution(
     // query started, which the plan must still apply to all the rows that it reads, see
     // StreamingV2ScanPushDown.
     StreamingV2ScanPushDown.checkPushedFilters(sparkSession, optimized, pushedFilterRewrites)
-    // The output watermark check of stream-stream joins runs when the execution starts. When the
-    // optimization there fails, it runs here instead, once the confs of the checkpoint are
-    // restored, on the plan that eviction derives from. A source without data in this micro-batch
-    // is an empty relation here, into which the optimizer folds the columns that the input
-    // computes above it, so the check can then reject a key that such a column defines.
-    if (isFirstBatch && !joinOutputWatermarkCheckedAtStart &&
-        sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
+    // Unlike the other unsupported operation checks, which run when the query starts, this one
+    // runs once the confs of the checkpoint are restored, on the plan that eviction derives from.
+    if (isFirstBatch && sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled) {
       UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(optimized)
     }
     WidenStatefulOperatorAttributeNullability(optimized)
