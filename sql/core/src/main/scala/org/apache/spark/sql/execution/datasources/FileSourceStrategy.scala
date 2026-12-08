@@ -501,13 +501,15 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       }
       // The filter above a normalizing scan reads the flattened metadata columns, as the scan
       // does, see below, so the batch decision and the guards judge its conjuncts in that form.
-      def rebindMetadata(filters: Seq[Expression]): Seq[Expression] = metadataProjection match {
-        case Some((alias, fields)) if normalizationWithoutChecked.isDefined =>
+      val metadataAboveFilter =
+        metadataProjection.filter(_ => normalizationWithoutChecked.isDefined)
+      def rebindMetadata(filters: Seq[Expression]): Seq[Expression] = metadataAboveFilter match {
+        case Some((alias, fields)) =>
           filters.map(_.transformDown {
             case GetStructField(a: Attribute, i, _) if a.exprId == alias.exprId => fields(i)
             case a: Attribute if a.exprId == alias.exprId => alias.child
           })
-        case _ => filters
+        case None => filters
       }
       val normalizedScanFilters = rebindMetadata(afterScanFilters.toSeq)
 
@@ -578,7 +580,6 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       // copy a whole row and normalize columns the filter never reads.
       val postScanFilters = StorageFilterPlanning.skipCheckedRows(
         afterScanFilters.toSeq, storageFilters, storageFilterCheckedColumn)
-      val filterBeforeMetadata = scanNormalization.isDefined && metadataProjection.isDefined
       val scanFilters = rebindMetadata(postScanFilters)
       // A row scan evaluates these guards on its raw columns before it normalizes, so it does not
       // normalize the rows they reject. A batch scan ignores them and normalizes a value when it
@@ -593,8 +594,15 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
         preNormalizationGuards(scanFilters, outputAttributes, norm, compiled)
       }
       val interpretedGuards = guards(compiled = false)
+      // Unlike batch eligibility, guard selection can use the final predicate and input schema,
+      // including any checked column the storage filter added. Without one, neither has changed.
+      def guardFilterCompiles: Boolean = if (storageFilterCheckedColumn.isDefined) {
+        WholeStageCodegenExec.compiles(SQLConf.get, scanFilters, Seq(outputAttributes.toStructType))
+      } else {
+        filterCompiles
+      }
       val preNormalizationFilters = if (scanNormalization.isDefined && scanFilters.nonEmpty &&
-          filterCompiles) {
+          guardFilterCompiles) {
         guards(compiled = true)
       } else {
         interpretedGuards
@@ -634,7 +642,7 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           val flattened = AttributeSet(generatedMetadataColumns ++ constantMetadataColumns)
           execution.ProjectExec(input.output.filterNot(flattened.contains) :+ alias, input)
       }
-      val withMetadataAndFilter = if (filterBeforeMetadata) {
+      val withMetadataAndFilter = if (metadataAboveFilter.isDefined) {
         withMetadata(withPostScanFilter(scan))
       } else {
         withPostScanFilter(withMetadata(scan))

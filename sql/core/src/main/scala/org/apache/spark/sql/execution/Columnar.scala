@@ -83,14 +83,16 @@ case class ColumnarToRowExec(child: SparkPlan)
     "numInputBatches" -> SQLMetrics.createMetric(sparkContext, "number of input batches")
   )
 
-  // In a compiled stage the filter reads batch columns on demand. On fallback it can still
-  // consume the row view of a scan that normalizes CHAR/VARCHAR values when they are read, before
-  // copying all the columns, so that the scan does not pad or check those of the rows it rejects.
-  private[execution] def hasNormalizedFileInput: Boolean = child match {
-    case InputAdapter(scan: FileSourceScanExec) => scan.normalizesColumnarValues
-    case scan: FileSourceScanExec => scan.normalizesColumnarValues
-    case _ => false
+  private[execution] def fileScanInput: Option[FileSourceScanExec] = child match {
+    case InputAdapter(scan: FileSourceScanExec) => Some(scan)
+    case scan: FileSourceScanExec => Some(scan)
+    case _ => None
   }
+
+  // On fallback, filter the row view before copying it so unread columns of rejected rows
+  // are not padded or checked.
+  private[execution] def hasNormalizedFileInput: Boolean =
+    fileScanInput.exists(_.normalizesColumnarValues)
 
   private[execution] def executeWithFilter(filter: FilterEvaluatorFactory): RDD[InternalRow] =
     executeQuery { convertToRows(Some(filter)) }

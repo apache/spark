@@ -274,13 +274,9 @@ trait GeneratePredicateHelper extends PredicateHelper {
    */
   private def deferredMayRaise(attr: Attribute): Boolean = {
     def readsCheckedColumn(transition: ColumnarToRowExec, e: Expression): Boolean = {
-      val scan = transition.child match {
-        case InputAdapter(scan: FileSourceScanExec) => Some(scan)
-        case scan: FileSourceScanExec => Some(scan)
-        case _ => None
-      }
-      scan.exists { scan => scan.checksColumnarValues &&
-        e.references.exists(a => scan.normalizedAttributeIds.contains(a.exprId))
+      transition.fileScanInput.exists { scan =>
+        scan.checksColumnarValues && e.references.exists(a =>
+          scan.normalizedAttributeIds.contains(a.exprId))
       }
     }
     def resolve(plan: SparkPlan, e: Expression): Option[Expression] = plan match {
