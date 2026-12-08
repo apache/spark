@@ -101,7 +101,7 @@ private class AsyncEventQueue(
 
   private def dispatch(): Unit = LiveListenerBus.withinListenerThread.withValue(true) {
     var next: SparkListenerEvent = eventQueue.take()
-    while (next != POISON_PILL) {
+    while (next != null && next != POISON_PILL) {
       val ctx = processingTime.time()
       try {
         super.postToAll(next)
@@ -109,7 +109,8 @@ private class AsyncEventQueue(
         ctx.stop()
       }
       eventCount.decrementAndGet()
-      next = eventQueue.take()
+      // The poison pill may not fit in a full queue, so do not wait for events once stopped.
+      next = if (stopped.get()) eventQueue.poll() else eventQueue.take()
     }
     eventCount.decrementAndGet()
   }
@@ -142,10 +143,11 @@ private class AsyncEventQueue(
     }
     if (stopped.compareAndSet(false, true)) {
       eventCount.incrementAndGet()
-      // Shutdown may run on an interrupted thread, such as a streaming execution thread.
-      // Once stopped is set, the poison pill must still be enqueued or the dispatch thread can
-      // remain blocked forever.
-      Uninterruptibles.putUninterruptibly(eventQueue, POISON_PILL)
+      // Do not wait for room in a full queue: only the dispatch thread makes room, and it may be
+      // this thread, dead, or stuck in a listener beyond the exit timeout below. If the poison
+      // pill does not fit, the dispatch thread exits when it finds the queue empty, as it stops
+      // waiting for events once `stopped` is set. `offer` also works on an interrupted thread.
+      eventQueue.offer(POISON_PILL)
     }
     // This thread might be trying to stop itself as part of error handling -- we can't join
     // in that case.
@@ -161,6 +163,12 @@ private class AsyncEventQueue(
         Uninterruptibles.joinUninterruptibly(dispatchThread)
       } else {
         Uninterruptibles.joinUninterruptibly(dispatchThread, exitTimeoutMs, TimeUnit.MILLISECONDS)
+      }
+      // Nothing takes the poison pill once the dispatch thread has ended: the thread may have
+      // died, or found the queue empty and exited before the pill was enqueued. Remove the pill
+      // so that the queue size metric does not count it.
+      if (!dispatchThread.isAlive) {
+        eventQueue.remove(POISON_PILL)
       }
     }
   }
