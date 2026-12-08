@@ -3256,10 +3256,16 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("cast struct to FILE: null uri fails with CAST_TO_FILE_TYPE.NULL_URI") {
-    checkErrorInExpression[SparkRuntimeException](
-      cast(publicFileLiteral(uri = null), FileType()),
-      "CAST_TO_FILE_TYPE.NULL_URI",
-      Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS))))
+    val c = cast(publicFileLiteral(uri = null), FileType())
+    val parameters = Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS)))
+    checkErrorInExpression[SparkRuntimeException](c, "CAST_TO_FILE_TYPE.NULL_URI", parameters)
+    if (evalMode != EvalMode.TRY) {
+      checkError(
+        exception = intercept[SparkRuntimeException](c.eval(InternalRow.empty)),
+        condition = "CAST_TO_FILE_TYPE.NULL_URI",
+        sqlState = "22023",
+        parameters = parameters)
+    }
   }
 
   test("cast nested structs to FILE") {
