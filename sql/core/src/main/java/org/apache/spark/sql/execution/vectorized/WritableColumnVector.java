@@ -26,7 +26,8 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
-import org.apache.spark.sql.catalyst.types.ops.TypeOps$;
+import org.apache.spark.sql.catalyst.types.PhysicalDataType;
+import org.apache.spark.sql.catalyst.types.PhysicalStructType;
 import org.apache.spark.sql.execution.RowToColumnConverter;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.*;
@@ -1022,8 +1023,8 @@ public abstract class WritableColumnVector extends ColumnVector {
     this.defaultCapacity = capacity;
     this.hugeVectorThreshold = SQLConf.get().vectorizedHugeVectorThreshold();
     this.hugeVectorReserveRatio = SQLConf.get().vectorizedHugeVectorReserveRatio();
-    DataType representation = TypeOps$.MODULE$.rowRepresentationOrSelf(type);
-    this.isStruct = representation instanceof StructType;
+    PhysicalDataType representation = PhysicalDataType.apply(type);
+    this.isStruct = representation instanceof PhysicalStructType;
 
     if (isArray()) {
       DataType childType;
@@ -1036,7 +1037,7 @@ public abstract class WritableColumnVector extends ColumnVector {
       }
       this.childColumns = new WritableColumnVector[1];
       this.childColumns[0] = reserveNewInternalColumn(childCapacity, childType);
-    } else if (representation instanceof StructType st) {
+    } else if (representation instanceof PhysicalStructType st) {
       this.childColumns = new WritableColumnVector[st.fields().length];
       for (int i = 0; i < childColumns.length; ++i) {
         this.childColumns[i] = reserveNewInternalColumn(capacity, st.fields()[i].dataType());

@@ -65,6 +65,26 @@ private class UnsupportedUDT extends UserDefinedType[AnyRef] {
 class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession {
   import testImplicits._
 
+  test("OBJECT selected fields use the complex cache fallback") {
+    val fields = Array(StructField("value", IntegerType))
+    val structAttribute = AttributeReference("value", StructType(fields))()
+    val objectAttribute = structAttribute.withDataType(SqlObjectType(fields))
+    val attributes = Seq(structAttribute)
+    val conf = spark.sessionState.conf
+    val serializer = new ArrowCachedBatchSerializer
+    val input = spark.sparkContext.parallelize(Seq(
+      InternalRow(InternalRow(42)), InternalRow(InternalRow(null)), InternalRow(null)), 1)
+    val cached = serializer.convertInternalRowToCachedBatch(
+      input, attributes, StorageLevel.MEMORY_ONLY, conf)
+    val result = serializer.convertCachedBatchToInternalRow(
+      cached, attributes, Seq(objectAttribute), conf).map { row =>
+      if (row.isNullAt(0)) -1
+      else if (row.getStruct(0, 1).isNullAt(0)) -2
+      else row.getStruct(0, 1).getInt(0)
+    }.collect()
+    assert(result.toSeq == Seq(42, -2, -1))
+  }
+
   override protected def sparkConf = {
     super.sparkConf
       .set(StaticSQLConf.SPARK_CACHE_SERIALIZER.key,

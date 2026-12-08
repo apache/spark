@@ -245,6 +245,7 @@ class DefaultCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
     // framework type stored as a struct, such as FileType, as its representation.
     val columnTypes = selectedAttributes.map(_.dataType match {
       case udt: UserDefinedType[_] => udt.sqlType
+      case dt @ StructLike(_) => dt
       case other => TypeOps.rowRepresentationOrSelf(other)
     }).toArray
 

@@ -258,7 +258,7 @@ public class ColumnVectorUtils {
           appendValue(dst.arrayData(), at.elementType(), o);
         }
       }
-    } else if (t instanceof StructType st) {
+    } else if (PhysicalDataType.apply(t) instanceof PhysicalStructType st) {
       if (src.isNullAt(fieldIdx)) {
         dst.appendStruct(true);
       } else {

@@ -307,10 +307,14 @@ private object RowToColumnConverter {
     }
   }
 
-  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter =
-    // A framework type stored as a struct, such as FileType, is converted as its representation.
-    TypeOps.rowRepresentation(dataType).map(getConverterForType(_, nullable))
-      .getOrElse(getConverterForTypeDefault(dataType, nullable))
+  private def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter = {
+    dataType match {
+      case StructLike(_) => getConverterForTypeDefault(dataType, nullable)
+      case _ =>
+        TypeOps.rowRepresentation(dataType).map(getConverterForType(_, nullable))
+          .getOrElse(getConverterForTypeDefault(dataType, nullable))
+    }
+  }
 
   private def getConverterForTypeDefault(dataType: DataType, nullable: Boolean): TypeConverter = {
     val core = dataType match {
@@ -330,7 +334,7 @@ private object RowToColumnConverter {
       case _: TimestampNTZNanosType => TimestampNTZNanosConverter
       case _: TimestampLTZNanosType => TimestampLTZNanosConverter
       case at: ArrayType => ArrayConverter(getConverterForType(at.elementType, at.containsNull))
-      case st: StructType => new StructConverter(st.fields.map(
+      case StructLike(fields) => new StructConverter(fields.map(
         (f) => getConverterForType(f.dataType, f.nullable)))
       case dt: DecimalType => new DecimalConverter(dt)
       case NullType => NullConverter
@@ -350,7 +354,7 @@ private object RowToColumnConverter {
         case CalendarIntervalType | VariantType => new StructNullableTypeConverter(core)
         case _: AnyTimestampNanoType =>
           new StructNullableTypeConverter(core)
-        case st: StructType => new StructNullableTypeConverter(core)
+        case StructLike(_) => new StructNullableTypeConverter(core)
         case _ => new BasicNullableTypeConverter(core)
       }
     } else {
