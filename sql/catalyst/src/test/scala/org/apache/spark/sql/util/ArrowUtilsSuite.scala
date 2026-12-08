@@ -25,6 +25,8 @@ import org.apache.arrow.vector.types.{IntervalUnit, TimeUnit}
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
+import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalStructType}
+import org.apache.spark.sql.catalyst.types.ops.TestStructBackedType
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.LA
 import org.apache.spark.sql.types._
 
@@ -749,6 +751,26 @@ class ArrowUtilsSuite extends SparkFunSuite {
     roundtrip(new StructType().add(
       "struct",
       new StructType().add("i", IntegerType).add("arr", ArrayType(IntegerType))))
+  }
+
+  test("OBJECT maps to an unmarked Arrow struct; FILE stays unsupported") {
+    val fields = Array(StructField("i", IntegerType), StructField("s", StringType))
+    val objectType = SqlObjectType(fields)
+    val field = ArrowUtils.toArrowField("value", objectType, true, null)
+
+    assert(ArrowUtils.isSupportedByArrow(objectType))
+    assert(ArrowUtils.isSupportedByArrow(ArrayType(objectType)))
+    assert(ArrowUtils.isSupportedByArrow(MapType(StringType, objectType)))
+    assert(field.getType === ArrowType.Struct.INSTANCE)
+    assert(field.getChildren.asScala.map(_.getName).toSeq === Seq("i", "s"))
+    assert(field.getMetadata.isEmpty)
+
+    assert(PhysicalDataType(FileType.external).isInstanceOf[PhysicalStructType])
+    assert(!ArrowUtils.isSupportedByArrow(FileType.external))
+
+    val frameworkStruct = TestStructBackedType()
+    assert(PhysicalDataType(frameworkStruct).isInstanceOf[PhysicalStructType])
+    assert(!ArrowUtils.isSupportedByArrow(frameworkStruct))
   }
 
   test("metadata should be kept after roundtrip") {
