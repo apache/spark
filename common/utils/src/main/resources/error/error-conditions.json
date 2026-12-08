@@ -9195,6 +9195,19 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_MERGE_ACTION_VALUE" : {
+    "message" : [
+      "MERGE operation contains an unsupported <actionName> value."
+    ],
+    "subClass" : {
+      "AGGREGATE" : {
+        "message" : [
+          "Aggregates are not allowed: <aggExpr>."
+        ]
+      }
+    },
+    "sqlState" : "42K0E"
+  },
   "UNSUPPORTED_MERGE_CONDITION" : {
     "message" : [
       "MERGE operation contains unsupported <condName> condition."
