@@ -741,6 +741,8 @@ class StreamingQueryListenerBusReentrancyTests(unittest.TestCase):
         self.assertEqual(self.client.execute_command_as_iterator.call_count, 2)
         new_handler_thread = self.bus._execution_thread
         self.assertIsNot(new_handler_thread, old_handler_thread)
+        # The listener was added from the daemon thread of run_with_timeout().
+        self.assertIs(new_handler_thread.requested_daemon, True)
         self.post_event()
         self.assert_called(added)
 

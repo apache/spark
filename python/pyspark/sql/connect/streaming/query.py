@@ -475,8 +475,10 @@ class StreamingQueryListenerBus:
         As a result, the listener handling thread created before
         will return after processing remaining listener events. This function blocks until
         all events are processed. If an event is being posted while the listener is the last
-        one, it first waits for that event, so a callback that replaces a listener does not
-        get the server side listener removed.
+        one, it first waits until no event is being posted on any thread, including the
+        QueryStartedEvent that starting a query posts on its own thread, so a callback that
+        replaces a listener does not get the server side listener removed. So do not call it
+        while holding a lock that a listener callback takes.
 
         When called from a listener callback, only remove the listener from the bus and return
         at once. If it was the last listener, the server side listener is removed on another
