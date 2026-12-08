@@ -87,6 +87,35 @@ import java.util.Deque;
   }
 
   /**
+   * OBJECT is also an identifier and appears in `EMPTY OBJECT`, so count it as an opening
+   * complex type only when the next significant character is '<' starting a type parameter
+   * list: not '<>' (OBJECT<> is never counted, so needs no decrement), '<=' or '<<'.
+   */
+  public void incComplexTypeLevelCounterIfTypeParameters() {
+    int i = 1;
+    while (true) {
+      int c = _input.LA(i);
+      if (Character.isWhitespace(c)) {
+        i++;
+      } else if (c == '/' && _input.LA(i + 1) == '*') {
+        // shortcut: nested bracketed comments end at the first '*/'.
+        i += 2;
+        while (_input.LA(i) != IntStream.EOF &&
+            !(_input.LA(i) == '*' && _input.LA(i + 1) == '/')) i++;
+        i += 2;
+      } else if (c == '-' && _input.LA(i + 1) == '-') {
+        while (_input.LA(i) != IntStream.EOF && _input.LA(i) != '\n') i++;
+      } else {
+        break;
+      }
+    }
+    int next = _input.LA(i + 1);
+    if (_input.LA(i) == '<' && next != '>' && next != '=' && next != '<') {
+      incComplexTypeLevelCounter();
+    }
+  }
+
+  /**
    * Decrease the counter by one when hits close tag '>' && the counter greater than zero
    * which means we are in the middle of complex type parsing. Otherwise, it's a dangling
    * GT token and we do nothing.
@@ -515,7 +544,7 @@ NULL: 'NULL';
 NULLS: 'NULLS';
 NUMERIC: 'NUMERIC';
 NORELY: 'NORELY';
-OBJECT: 'OBJECT';
+OBJECT: 'OBJECT' {incComplexTypeLevelCounterIfTypeParameters();};
 OF: 'OF';
 OFFSET: 'OFFSET';
 OMIT: 'OMIT';

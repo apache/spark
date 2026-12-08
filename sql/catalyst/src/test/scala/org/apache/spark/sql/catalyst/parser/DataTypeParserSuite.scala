@@ -163,9 +163,95 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   )
 
   unsupported("it is not a data type")
-  unsupported("object<a: int>")
   unsupported("struct<x+y: int, 1.1:timestamp>")
   unsupported("struct<x: int")
+
+  test("SPARK-62155: parse OBJECT types") {
+    val ab = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType)))
+    val y = SqlObjectType(Array(StructField("y", IntegerType)))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // Colon, colon-free, mixed and whitespace forms are equivalent.
+      Seq(
+        "object<a int, b string>",
+        "OBJECT<a: INT, b: STRING>",
+        "Object<a: int, b string>",
+        "object<a int, b: string>",
+        "object<a : int, b :string>",
+        "object < a int , b string >",
+        "object /* c */ <a int, -- c\n b string>").foreach { s =>
+        assert(parse(s) === ab, s)
+      }
+      assert(parse("object<>") === SqlObjectType(Array.empty))
+      assert(parse("OBJECT< >") === SqlObjectType(Array.empty))
+      assert(parse("object<`x y`: int not null comment 'c', `a``b` string>") ===
+        SqlObjectType(Array(
+          StructField("x y", IntegerType, nullable = false).withComment("c"),
+          StructField("a`b", StringType))))
+      // Nesting in OBJECT, STRUCT, ARRAY and MAP keys and values, including '>>' and '>>>'.
+      assert(parse("object<o object<y int>>") === SqlObjectType(Array(StructField("o", y))))
+      assert(parse("object<o: object<e: object<>>>") === SqlObjectType(Array(
+        StructField("o", SqlObjectType(Array(StructField("e", SqlObjectType(Array.empty))))))))
+      assert(parse("struct<o: object<y int>>") === StructType(Seq(StructField("o", y))))
+      assert(parse("array<object<y int>>") === ArrayType(y))
+      assert(parse("map<object<y int>, object<y int>>") === MapType(y, y))
+      assert(parse("object<a array<array<object<y int>>>>") ===
+        SqlObjectType(Array(StructField("a", ArrayType(ArrayType(y))))))
+      // `sql` round trip.
+      val t = parse(
+        "object<`a b`: int not null comment 'c', o: object<y: array<int>>, e: object<>>")
+      assert(parse(t.sql) === t)
+      // STRUCT is unchanged.
+      assert(parse("struct<a int, b: string>") ===
+        StructType(Seq(StructField("a", IntegerType), StructField("b", StringType))))
+      // DataType.fromDDL and StructType.fromDDL.
+      assert(DataType.fromDDL("object<a int, b string>") === ab)
+      assert(StructType.fromDDL("o object<a: int, b: string>") ===
+        StructType(Seq(StructField("o", ab))))
+    }
+  }
+
+  test("SPARK-62155: malformed OBJECT types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "object<a:>",
+        "object<: int>",
+        "object<a::int>",
+        "object<a: : int>",
+        "object<a int b string>",
+        "object<a int,>",
+        "object<a int").foreach { s =>
+        // Rejected by the parser; the exact error class is not part of the contract.
+        intercept(s)
+      }
+      // OBJECT has no bare form, unlike STRUCT.
+      intercept("object")
+      intercept[Exception](DataType.fromDDL("object"))
+    }
+  }
+
+  test("SPARK-62155: OBJECT types are gated by SQL conf") {
+    assert(SQLConf.OBJECT_TYPE_ENABLED.defaultValue === Some(false))
+    def checkDisabled(f: => Any): Unit = checkError(
+      exception = intercept[SparkException](f),
+      condition = "FEATURE_NOT_ENABLED",
+      parameters = Map(
+        "featureName" -> "OBJECT type",
+        "configKey" -> "spark.sql.objectType.enabled",
+        "configValue" -> "true"))
+    val gated = Seq(
+      "object<a: int>", "object<>", "array<object<a int>>", "struct<o: object<a int>>",
+      "map<string, object<a int>>")
+    // Explicitly disabled, then the default.
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      gated.foreach(s => checkDisabled(CatalystSqlParser.parseDataType(s)))
+      checkDisabled(DataType.fromDDL("object<a int>"))
+      checkDisabled(StructType.fromDDL("o object<a int>"))
+      assert(parse("struct<a: int>") === StructType(Seq(StructField("a", IntegerType))))
+    }
+    assert(!SQLConf.get.contains(SQLConf.OBJECT_TYPE_ENABLED.key))
+    gated.foreach(s => checkDisabled(CatalystSqlParser.parseDataType(s)))
+    checkDisabled(DataType.fromDDL("object<a int>"))
+  }
 
   test("Do not print empty parentheses for no params") {
     checkError(

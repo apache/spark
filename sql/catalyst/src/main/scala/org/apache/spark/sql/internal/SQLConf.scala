@@ -11230,6 +11230,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
 
+  override def objectTypeEnabled: Boolean = getConf(OBJECT_TYPE_ENABLED)
+
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
 
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)

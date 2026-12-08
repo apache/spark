@@ -97,6 +97,28 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       "object<o:object<a:int,b:int,... 1 more fields>>")
   }
 
+  test("SPARK-62155: DataType.fromDDL creates OBJECT only when enabled; fromJson is ungated") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)),
+      StructField("c", SqlObjectType(Array.empty))))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assert(DataType.fromDDL(objectType.sql) === objectType)
+      assert(DataType.fromDDL(objectType.catalogString) === objectType.asNullable)
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](DataType.fromDDL(objectType.sql)),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+      assert(DataType.fromJson(objectType.json) === objectType)
+    }
+  }
+
   test("construct with add") {
     val struct = (new StructType)
       .add("a", IntegerType, true)

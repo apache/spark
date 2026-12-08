@@ -409,6 +409,43 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("cast(cast(a as int) as long)", $"a".cast(IntegerType).cast(LongType))
   }
 
+  test("SPARK-62155: CAST to OBJECT and OBJECT in the lexer") {
+    val y = SqlObjectType(Array(StructField("y", IntegerType)))
+    val nested = SqlObjectType(Array(StructField("o", y)))
+    def hasShiftRight(sql: String): Unit = {
+      assert(defaultParser.parseExpression(sql).exists(_.isInstanceOf[ShiftRight]), sql)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("cast(a as object<y int>)", $"a".cast(y))
+      assertEqual("a::object<y: int>", $"a".cast(y))
+      assertEqual("try_cast(a as object<o object<y int>>)",
+        Cast($"a", nested, evalMode = EvalMode.TRY))
+      // Nested '>>' and '>>>' close OBJECT types, also with comments before '<'.
+      assertEqual("cast(a as object /* c */ <o object -- c\n <y int>>)", $"a".cast(nested))
+      assertEqual("cast(a as object<o array<object<y int>>>)",
+        $"a".cast(SqlObjectType(Array(StructField("o", ArrayType(y))))))
+      // OBJECT<>, OBJECT as an identifier and EMPTY OBJECT leave '>>' a shift operator.
+      hasShiftRight("cast(a as object<>) is null or 2 >> 1 = 1")
+      hasShiftRight("cast(a as object<o object<>>) is null or 2 >> 1 = 1")
+      assertEqual("object >> 1", ShiftRight($"object", Literal(1)))
+      assertEqual("object > 1 or 2 >> 1 = 1",
+        $"object" > 1 || ShiftRight(Literal(2), Literal(1)) === 1)
+      assertEqual("object.object >> 1", ShiftRight($"object.object", Literal(1)))
+      hasShiftRight("json_query(a, '$.b' EMPTY OBJECT ON EMPTY) is null or 2 >> 1 = 1")
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](
+          defaultParser.parseExpression("cast(a as object<y int>)")),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+      assertEqual("object >> 1", ShiftRight($"object", Literal(1)))
+    }
+  }
+
   test("SPARK-57164: CAST / TRY_CAST to nanos timestamp types") {
     import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
