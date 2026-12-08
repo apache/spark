@@ -148,7 +148,8 @@ Sort [ts#x ASC NULLS FIRST], true
 -- !query
 SELECT device_id, max(ts) AS last_ts, max(v) AS v,
   INTERPOLATE_FFILL(max(v)) OVER (ORDER BY max(ts)) AS ffill,
-  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill
+  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill,
+  INTERPOLATE_LINEAR(max(v)) OVER (ORDER BY max(ts)) AS linear
 FROM VALUES
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 10),
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:05:00', NULL),
@@ -159,9 +160,9 @@ GROUP BY device_id
 ORDER BY device_id
 -- !query analysis
 Sort [device_id#x ASC NULLS FIRST], true
-+- Project [device_id#x, last_ts#x, v#x, ffill#x, bfill#x]
-   +- Project [device_id#x, last_ts#x, v#x, _w0#x, _w1#x, ffill#x, bfill#x, ffill#x, bfill#x]
-      +- Window [interpolate_ffill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_bfill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x], [_w1#x ASC NULLS FIRST]
++- Project [device_id#x, last_ts#x, v#x, ffill#x, bfill#x, linear#x]
+   +- Project [device_id#x, last_ts#x, v#x, _w0#x, _w1#x, ffill#x, bfill#x, linear#x, ffill#x, bfill#x, linear#x]
+      +- Window [interpolate_ffill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS ffill#x, interpolate_bfill(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS bfill#x, interpolate_linear(_w0#x, _w1#x) windowspecdefinition(_w1#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS linear#x], [_w1#x ASC NULLS FIRST]
          +- Aggregate [device_id#x], [device_id#x, max(ts#x) AS last_ts#x, max(v#x) AS v#x, max(v#x) AS _w0#x, max(ts#x) AS _w1#x]
             +- SubqueryAlias t
                +- LocalRelation [device_id#x, ts#x, v#x]

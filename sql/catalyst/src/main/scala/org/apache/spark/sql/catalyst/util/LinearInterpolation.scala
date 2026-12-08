@@ -25,8 +25,7 @@ import org.apache.spark.sql.types._
  * The math of INTERPOLATE_LINEAR: the value at time `b` on the line through (`t1`, `v1`) and
  * (`t2`, `v2`), with `b` between `t1` and `t2`. The two rows may come in either order: the helper
  * first puts them in time order, so from here on (`t1`, `v1`) is the earlier row and (`t2`, `v2`)
- * the later one. When the two times are equal the result is the value passed first. The LINEAR
- * fill method of GAP FILL must use it too.
+ * the later one. When the two times are equal the result is the value passed first.
  *
  * For integer and DECIMAL values the result is the exact value, rounded once, half away from
  * zero. It is between `v1` and `v2`, so it fits the type of the values. For FLOAT and DOUBLE

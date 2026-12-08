@@ -363,11 +363,12 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
       // Two partitions of 2000 rows with unique times. a has a value every 7 rows and b every 11
       // rows, so their NULL values are on different rows and their next values come at
-      // different rows.
+      // different rows. The values are not on one line in time, so a LINEAR fill from other
+      // sources than the nearest ones gives another value.
       val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
         "timestamp_seconds(id) AS ts",
-        "IF(id % 7 = 0, CAST(id AS INT), NULL) AS a",
-        "IF(id % 11 = 3, CAST(id AS INT), NULL) AS b")
+        "IF(id % 7 = 0, CAST(id * id % 1009 AS INT), NULL) AS a",
+        "IF(id % 11 = 3, CAST(id * id % 1021 AS INT), NULL) AS b")
       val w = "PARTITION BY p ORDER BY ts"
       // Without NULL times, a fill is the last value up to the row, or the first value from it.
       def before(c: String): String =

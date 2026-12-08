@@ -119,7 +119,8 @@ NULL	20
 -- !query
 SELECT device_id, max(ts) AS last_ts, max(v) AS v,
   INTERPOLATE_FFILL(max(v)) OVER (ORDER BY max(ts)) AS ffill,
-  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill
+  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill,
+  INTERPOLATE_LINEAR(max(v)) OVER (ORDER BY max(ts)) AS linear
 FROM VALUES
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 10),
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:05:00', NULL),
@@ -129,11 +130,11 @@ FROM VALUES
 GROUP BY device_id
 ORDER BY device_id
 -- !query schema
-struct<device_id:string,last_ts:timestamp_ntz,v:int,ffill:int,bfill:int>
+struct<device_id:string,last_ts:timestamp_ntz,v:int,ffill:int,bfill:int,linear:int>
 -- !query output
-d1	2026-01-01 00:05:00	10	10	10
-d2	2026-01-01 00:10:00	NULL	10	30
-d3	2026-01-01 00:20:00	30	30	30
+d1	2026-01-01 00:05:00	10	10	10	10
+d2	2026-01-01 00:10:00	NULL	10	30	17
+d3	2026-01-01 00:20:00	30	30	30	30
 
 
 -- !query
