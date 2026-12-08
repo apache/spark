@@ -379,23 +379,15 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
   }
 
   /**
-   * Whether a definition that contains no lambda variable is cheap enough to substitute at each of
-   * its references rather than keep a `With` in a lambda function. A kept definition is
-   * `Unevaluable`, which stops `EliminateOuterJoin`, `canEvaluateWithinJoin` and
-   * `ConvertToLocalRelation` from rewriting plans that hold one, so a deterministic definition
-   * that is not `expensive` is better duplicated: it is evaluated only where a reference is
-   * reached, at most once more per reference per evaluation, and the copies compound where `With`s
-   * nest.
-   *
-   * Like `isSafeToDuplicate`, this refuses a `NonSQLExpression` or a user-defined function: a
-   * declared-deterministic one may still have side effects, such as `aes_encrypt`, which is a
-   * `StaticInvoke` that draws its IV, and duplicating it would run them twice.
+   * Whether a definition in a lambda function is better substituted at each of its references than
+   * kept in a `With`: it is deterministic and not `expensive`, such as `x + 1`, while a Scala or
+   * Python UDF is `expensive`. A kept definition is `Unevaluable`, which stops
+   * `EliminateOuterJoin`, `canEvaluateWithinJoin` and `ConvertToLocalRelation` from rewriting plans
+   * that hold one. A substituted one is evaluated at each reference reached, and the copies
+   * compound where `With`s nest. Purity is asked only through `deterministic`, as in
+   * `canSubstitute`, so an `aes_encrypt` with no IV is duplicated too.
    */
-  private def isCheapToDuplicate(e: Expression): Boolean =
-    e.deterministic && !e.expensive && !e.exists {
-      case _: NamedLambdaVariable | _: NonSQLExpression | _: UserDefinedExpression => true
-      case _ => false
-    }
+  private def isCheapToDuplicate(e: Expression): Boolean = e.deterministic && !e.expensive
 
   /** `w` with the definitions `toInline` selects substituted at their references. */
   private def inlineDefs(w: With)(toInline: CommonExpressionDef => Boolean): Expression = {

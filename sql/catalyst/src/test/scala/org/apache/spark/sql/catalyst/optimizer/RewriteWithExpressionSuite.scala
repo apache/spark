@@ -799,9 +799,14 @@ class RewriteWithExpressionSuite extends PlanTest {
       ArrayTransform(arg, LambdaFunction(body, Seq(v)))
     def select(e: Expression): LogicalPlan = testRelation.select(e.as("col"))
 
-    // Not cheap and referenced twice, so it stays a `With` in the lambda function.
-    val kept = select(transform(arr, With(x + 1) { case Seq(ref) => ref * ref }))
+    // Expensive and referenced twice, so it stays a `With` in the lambda function, whether
+    // or not it reads a lambda variable.
+    val xJoined = ArrayJoin(CreateArray(Seq(x.cast(StringType))), Literal("-"), None)
+    val kept = select(transform(arr, With(xJoined) { case Seq(ref) => ref === ref }))
     comparePlans(Optimizer.execute(kept), kept)
+    val joined = ArrayJoin(CreateArray(Seq(a.cast(StringType))), Literal("-"), None)
+    val expensivePlan = select(transform(arr, With(joined) { case Seq(ref) => ref === ref }))
+    comparePlans(Optimizer.execute(expensivePlan), expensivePlan)
 
     // A definition that gains nothing from memoizing is inlined: one as cheap over a lambda
     // variable as it would be over an attribute (the variable, a field of it, a collation of it),
@@ -826,19 +831,21 @@ class RewriteWithExpressionSuite extends PlanTest {
       Optimizer.execute(select(transform(arr, With(x + 1) { case Seq(ref) => ref * Literal(2) }))),
       select(transform(arr, (x + 1) * Literal(2))))
 
-    // A definition that contains no lambda variable and is not expensive is inlined too: a kept
-    // `With` is `Unevaluable`, which stops the rules that would otherwise rewrite the plan.
+    // Any other deterministic definition that is not expensive is inlined too, whether or not it
+    // reads a lambda variable: a kept `With` is `Unevaluable`, which stops the rules that would
+    // otherwise rewrite the plan. That includes a non-SQL expression, such as the `StaticInvoke`
+    // that `base64` becomes.
+    comparePlans(
+      Optimizer.execute(select(transform(arr, With(x + 1) { case Seq(ref) => ref * ref }))),
+      select(transform(arr, (x + 1) * (x + 1))))
     comparePlans(
       Optimizer.execute(select(transform(arr, With(a + 1) { case Seq(ref) => ref * ref }))),
       select(transform(arr, (a + 1) * (a + 1))))
-    val joined = ArrayJoin(CreateArray(Seq(a.cast(StringType))), Literal("-"), None)
-    val expensivePlan = select(transform(arr, With(joined) { case Seq(ref) => ref === ref }))
-    comparePlans(Optimizer.execute(expensivePlan), expensivePlan)
-    // So does one that holds a non-SQL expression, such as the `StaticInvoke` that `base64` becomes:
-    // a declared-deterministic one may still have side effects.
-    val invoked = StaticInvoke(classOf[java.lang.Math], IntegerType, "abs", Seq(a), Seq(IntegerType))
-    val invokedPlan = select(transform(arr, With(invoked) { case Seq(ref) => ref * ref }))
-    comparePlans(Optimizer.execute(invokedPlan), invokedPlan)
+    val invoked =
+      StaticInvoke(classOf[java.lang.Math], IntegerType, "abs", Seq(a), Seq(IntegerType))
+    comparePlans(
+      Optimizer.execute(select(transform(arr, With(invoked) { case Seq(ref) => ref * ref }))),
+      select(transform(arr, invoked * invoked)))
 
     // A `With` in a conditional branch of an always-evaluated argument is left for the main
     // rewrite to hoist where it can, not duplicated here.

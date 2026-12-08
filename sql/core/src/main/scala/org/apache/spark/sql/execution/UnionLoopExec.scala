@@ -22,7 +22,8 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.rdd.{EmptyRDD, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, Unevaluable}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, NamedExpression, Unevaluable}
+import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation.hasUnevaluableExpr
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, UnionLoopRef}
 import org.apache.spark.sql.classic.Dataset
@@ -99,12 +100,12 @@ case class UnionLoopExec(
     conf.getConf(SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION)
 
   /**
-   * `ConvertToLocalRelation.hasUnevaluableExpr`, except that a `With` definition is looked through
-   * to its child: `With` binds it to a cell and evaluates it there, and the anchor is the single
-   * row evaluated here anyway. Unlike `ConvertToLocalRelation`, this cannot run a projection on
-   * rows a filter above it would remove, because the anchor has no rows to spare.
+   * `hasUnevaluableExpr`, except that a `With` definition is looked through to its child: `With`
+   * binds it to a cell and evaluates it there. `ConvertToLocalRelation` keeps the stricter check
+   * because a filter above the projection may remove a row before it is evaluated. Here the
+   * projection is the whole optimized plan of a level, which evaluates it on every row anyway.
    */
-  private def hasUnevaluableAnchorExpr(expr: Expression): Boolean = {
+  private def hasUnevaluableExprBesidesWith(expr: Expression): Boolean = {
     def check(e: Expression): Boolean = e match {
       case CommonExpressionDef(child, _) => check(child)
       case e => (e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference]) ||
@@ -131,7 +132,7 @@ case class UnionLoopExec(
       case l: LocalRelation =>
         (df, l.data.length.toLong)
       case Project(projectList, _: OneRowRelation) =>
-        if (localRelationLimit != 0 && !projectList.exists(hasUnevaluableAnchorExpr)) {
+        if (localRelationLimit != 0 && !projectList.exists(hasUnevaluableExprBesidesWith)) {
           val projection = new InterpretedMutableProjection(projectList, Nil)
           projection.initialize(0)
           val local = LocalRelation(projectList.map(_.toAttribute),
@@ -140,6 +141,18 @@ case class UnionLoopExec(
         } else {
           (df, 1.toLong)
         }
+      // `ConvertToLocalRelation` refuses a projection over a `LocalRelation` only for a `With`, so
+      // it is converted here as that rule would, instead of running a job.
+      case Project(projectList, l: LocalRelation)
+          if projectList.exists(hasUnevaluableExpr) &&
+            !projectList.exists(hasUnevaluableExprBesidesWith) =>
+        val freshProjectList = projectList.map(
+          _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
+        val projection = new InterpretedMutableProjection(freshProjectList, l.output)
+        projection.initialize(0)
+        val local = l.copy(output = freshProjectList.map(_.toAttribute),
+          data = l.data.map(projection(_).copy()))
+        (Dataset.ofRows(session, local), local.data.length.toLong)
       case _ =>
         val materializedDF = df.repartition()
         val count = materializedDF.queryExecution.withRegularShuffle.toRdd.count()

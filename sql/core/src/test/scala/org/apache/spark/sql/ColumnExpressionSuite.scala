@@ -21,12 +21,14 @@ import java.sql.{Date, Timestamp}
 import java.time.{Duration, Instant, LocalDate, LocalDateTime, Period}
 import java.time.temporal.ChronoUnit
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.hadoop.io.{LongWritable, Text}
 import org.apache.hadoop.mapreduce.lib.input.{TextInputFormat => NewTextInputFormat}
 import org.scalatest.matchers.should.Matchers._
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.UpdateFieldsBenchmark._
 import org.apache.spark.sql.catalyst.expressions.{GetStructField, InSet, Literal, NamedExpression,
   UpdateFields, With, WithField}
@@ -1028,9 +1030,8 @@ class ColumnExpressionSuite extends SharedSparkSession {
     val query = "SELECT a, CASE WHEN a < 0 THEN NULL ELSE nullif(nullif(a + b, b), c) END AS r " +
       "FROM VALUES (0, 5, 3), (2, 5, 7), (4, 5, 6), (-1, 1, 1) AS t(a, b, c)"
     // The shape assertion keeps a rewrite change from leaving this with no `With` at all and still
-    // passing on the answers. The test session excludes `ConvertToLocalRelation` (see
-    // `SparkSessionBinder`), which would otherwise fold this projection now that a definition's
-    // `Unevaluable` marker does not count.
+    // passing on the answers. It survives `ConvertToLocalRelation` only because
+    // `CommonExpressionDef` is `Unevaluable`; otherwise the whole `VALUES` projection would fold.
     // The conf block pins the default `NullIf` builds under, so a suite-level override cannot turn
     // this into a test of the inlining path.
     withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
@@ -1183,23 +1184,26 @@ class ColumnExpressionSuite extends SharedSparkSession {
                 "'-'), 'x')), (k, v1, v2) -> v2)",
               "aggregate(arr, nullif(array_join(array(cast(a as string)), '-'), 'x'), " +
                 "(acc, x) -> concat(acc, cast(x as string)))",
-              "transform(arr, x -> nullif(nullif(x + 1, 2) + 1, 3))"),
+              "transform(arr, x -> nullif(nullif(x + length(array_join(array(cast(x as string)), " +
+                "'-')), 2) + 1, 3))"),
             Row(Seq("4", null), Map(1 -> "4"), "412", Seq(null, 4)))
         }
       }
     }
   }
 
-  test("SPARK-62323: a With kept in a lambda of a recursive CTE anchor") {
+  test("SPARK-62323: a With in a lambda of a recursive CTE anchor") {
     withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
       // The anchor's Project holds a `With` in its lambda, and `UnionLoopExec` converts it to a
       // `LocalRelation` only if a definition's `Unevaluable` marker does not count. Otherwise the
       // previous level's Project is spliced into the recursion, and at three levels the two
-      // lambdas share one variable id, which codegen rejects.
+      // lambdas share one variable id, which codegen rejects. This test uses an expensive
+      // definition (`array_join`), which keeps its `With`.
       checkAnswer(
         spark.sql(
           """WITH RECURSIVE r(n, arr) AS (
-            |  SELECT 1, transform(array(1, 2, 3), x -> nullif(x + 1, 0))
+            |  SELECT 1, transform(array(1, 2, 3),
+            |    x -> nullif(x + length(array_join(array(cast(x as string)), '-')), 0))
             |  UNION ALL
             |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
             |SELECT * FROM r ORDER BY n""".stripMargin),
@@ -1209,11 +1213,50 @@ class ColumnExpressionSuite extends SharedSparkSession {
       checkAnswer(
         spark.sql(
           """WITH RECURSIVE r(n, arr) AS (
-            |  SELECT 1, transform(array(1, 2, 3), x -> IF(x > 0, nullif(x + 1, 0), 0))
+            |  SELECT 1, transform(array(1, 2, 3),
+            |    x -> IF(x > 0,
+            |      nullif(x + length(array_join(array(cast(x as string)), '-')), 0), 0))
             |  UNION ALL
             |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
             |SELECT * FROM r ORDER BY n""".stripMargin),
         Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+    }
+  }
+
+  test("SPARK-62323: a recursive CTE level that holds a With runs no extra job") {
+    // `ConvertToLocalRelation` refuses a level's projection that holds a `With`, and
+    // `UnionLoopExec` converts it instead, so the query runs as many jobs as without NULLIF.
+    def jobsAndRows(step: String): (Int, Seq[Row]) = {
+      val query =
+        s"""WITH RECURSIVE r(n, arr) AS (
+           |  SELECT 1, array(1, 2, 3)
+           |  UNION ALL
+           |  SELECT n + 1, transform(arr, x -> $step) FROM r WHERE n < 5)
+           |SELECT * FROM r""".stripMargin
+      val jobs = new AtomicInteger(0)
+      val listener = new SparkListener {
+        override def onJobStart(jobStart: SparkListenerJobStart): Unit = jobs.incrementAndGet()
+      }
+      sparkContext.listenerBus.waitUntilEmpty()
+      sparkContext.addSparkListener(listener)
+      try {
+        val rows = spark.sql(query).collect().toSeq.sortBy(_.getInt(0))
+        sparkContext.listenerBus.waitUntilEmpty()
+        (jobs.get(), rows)
+      } finally {
+        sparkContext.removeSparkListener(listener)
+      }
+    }
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+      SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      // `array_join` is expensive, so the definition keeps its `With`; for a one-digit `x` the
+      // step adds 1, as the plain one does.
+      val (jobs, rows) =
+        jobsAndRows("nullif(x + length(array_join(array(cast(x as string)), '-')), 0)")
+      val (plainJobs, plainRows) = jobsAndRows("x + 1")
+      assert(rows == plainRows)
+      assert(rows.last == Row(5, Seq(5, 6, 7)))
+      assert(jobs == plainJobs, s"$jobs jobs with NULLIF, $plainJobs without")
     }
   }
 
