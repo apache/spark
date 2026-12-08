@@ -201,14 +201,51 @@ class UnsafeSorterSpillMergerSuite extends SparkFunSuite {
   }
 
   test("loadNext past the end throws NoSuchElementException") {
-    for (k <- Seq(2, maxLinearRuns + 1)) {
+    for (k <- Seq(0, 2, maxLinearRuns + 1)) {
       val merger = new UnsafeSorterSpillMerger(recordComparator, PrefixComparators.LONG, k)
-      interleavedRuns(k, 3).foreach(r => merger.addSpillIfNotEmpty(new ArrayRun(r)))
+      if (k > 0) {
+        interleavedRuns(k, 3).foreach(r => merger.addSpillIfNotEmpty(new ArrayRun(r)))
+      }
       val it = merger.getSortedIterator()
       while (it.hasNext) {
         it.loadNext()
       }
       intercept[NoSuchElementException](it.loadNext())
+      // Repeated checks/calls after exhaustion must keep returning false / NoSuchElementException.
+      assert(!it.hasNext)
+      intercept[NoSuchElementException](it.loadNext())
+    }
+  }
+
+  test("asymmetric run exhaustion transitions cleanly through numLive == k, < k, and == 1") {
+    for (k <- Seq(maxLinearRuns + 1, maxLinearRuns + 2, 13, 17)) {
+      // Run j has length (j + 1) * 2, so runs finish one by one down to the single longest run.
+      val rand = new Random(500L + k)
+      val runs = (0 until k).map { j =>
+        Seq.fill((j + 1) * 2)(rand.nextLong()).map(r => (r, r)).sorted(expectedOrder)
+      }
+      checkMerge(runs)
+    }
+  }
+
+  test("getNumRecords preserves sums exceeding Integer.MAX_VALUE") {
+    val largeCount = Integer.MAX_VALUE.toLong - 10L
+    def stubRun(count: Long, v: Long): UnsafeSorterIterator = new UnsafeSorterIterator {
+      private var emitted = false
+      private val arr = Array(v)
+      override def hasNext: Boolean = !emitted
+      override def loadNext(): Unit = emitted = true
+      override def getBaseObject: AnyRef = arr
+      override def getBaseOffset: Long = Platform.LONG_ARRAY_OFFSET
+      override def getRecordLength: Int = 8
+      override def getKeyPrefix: Long = v
+      override def getNumRecords: Long = count
+      override def getCurrentPageNumber: Long = throw new UnsupportedOperationException()
+    }
+    for (k <- Seq(2, maxLinearRuns + 1)) {
+      val merger = new UnsafeSorterSpillMerger(recordComparator, PrefixComparators.LONG, k)
+      (0 until k).foreach(i => merger.addSpillIfNotEmpty(stubRun(largeCount, i.toLong)))
+      assert(merger.getSortedIterator().getNumRecords === largeCount * k)
     }
   }
 

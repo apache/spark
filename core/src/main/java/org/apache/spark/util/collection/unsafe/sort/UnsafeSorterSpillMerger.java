@@ -57,7 +57,7 @@ public final class UnsafeSorterSpillMerger {
       int numSpills) {
     this.recordComparator = recordComparator;
     this.prefixComparator = prefixComparator;
-    this.readers = new ArrayList<>(numSpills);
+    this.readers = new ArrayList<>(Math.max(0, numSpills));
   }
 
   /**
@@ -80,11 +80,16 @@ public final class UnsafeSorterSpillMerger {
       long rightPrefix, UnsafeSorterIterator right) {
     int prefixComparisonResult = prefixComparator.compare(leftPrefix, rightPrefix);
     if (prefixComparisonResult == 0) {
-      return recordComparator.compare(
-        left.getBaseObject(), left.getBaseOffset(), left.getRecordLength(),
-        right.getBaseObject(), right.getBaseOffset(), right.getRecordLength());
+      return compareRecords(left, right);
     }
     return prefixComparisonResult;
+  }
+
+  /** Breaks a key-prefix tie using the record comparator. */
+  private int compareRecords(UnsafeSorterIterator left, UnsafeSorterIterator right) {
+    return recordComparator.compare(
+      left.getBaseObject(), left.getBaseOffset(), left.getRecordLength(),
+      right.getBaseObject(), right.getBaseOffset(), right.getRecordLength());
   }
 
   /**
@@ -178,11 +183,14 @@ public final class UnsafeSorterSpillMerger {
     public boolean hasNext() {
       // Every live run except the last winner holds a record not yet emitted. Before the first
       // loadNext() there is no winner, and the merger is never built over zero runs.
-      return winnerIdx == -1 || numLive > 1 || runs[winnerIdx].hasNext();
+      return numLive > 0 && (winnerIdx == -1 || numLive > 1 || runs[winnerIdx].hasNext());
     }
 
     @Override
     public void loadNext() throws IOException {
+      if (numLive == 0) {
+        throw new NoSuchElementException();
+      }
       if (winnerIdx != -1) {
         UnsafeSorterIterator winner = runs[winnerIdx];
         if (winner.hasNext()) {
@@ -194,6 +202,7 @@ public final class UnsafeSorterSpillMerger {
           prefixes[winnerIdx] = prefixes[numLive];
           runs[numLive] = null;
           if (numLive == 0) {
+            current = null;
             throw new NoSuchElementException();
           }
         }
@@ -218,22 +227,22 @@ public final class UnsafeSorterSpillMerger {
     public int getRecordLength() { return current.getRecordLength(); }
 
     @Override
-    public long getKeyPrefix() { return current.getKeyPrefix(); }
+    public long getKeyPrefix() { return prefixes[winnerIdx]; }
   }
 
   /**
    * Loser (tournament) tree merge for larger run counts. {@code tree[0]} holds the overall winner
    * leaf; {@code tree[1..k-1]} hold the loser leaf at each internal node. Leaf {@code s}'s first
-   * parent node is {@code (s + k) / 2}. Exhausted leaves always lose, so the next winner bubbles up
-   * on a single replace-top adjustment per record. As with the linear merger, the winner is
-   * advanced lazily at the start of the next {@link #loadNext()}.
+   * parent node is {@code (s + k) >>> 1}. Exhausted leaves (marked by {@code runs[s] == null})
+   * always lose, so the next winner bubbles up on a single replace-top adjustment per record. As
+   * with the linear merger, the winner is advanced lazily at the start of the next
+   * {@link #loadNext()}.
    */
   private final class LoserTreeMerger extends UnsafeSorterIterator {
     private final UnsafeSorterIterator[] runs;
     private final long[] prefixes;
     private final int k;
     private final int[] tree;
-    private final boolean[] exhausted;
     private int numLive;
     private boolean started = false;
     private UnsafeSorterIterator current;
@@ -244,7 +253,6 @@ public final class UnsafeSorterSpillMerger {
       numLive = k;
       prefixes = new long[k];
       tree = new int[k];
-      exhausted = new boolean[k];
       for (int i = 0; i < k; i++) {
         prefixes[i] = runs[i].getKeyPrefix();
         tree[i] = -1;
@@ -255,46 +263,72 @@ public final class UnsafeSorterSpillMerger {
     }
 
     /** True if leaf {@code a} loses to leaf {@code b}; an exhausted leaf always loses. */
-    private boolean loses(int a, int b) {
-      if (exhausted[a]) {
+    private boolean losesWithExhausted(int a, int b) {
+      UnsafeSorterIterator runA = runs[a];
+      if (runA == null) {
         return true;
       }
-      if (exhausted[b]) {
+      UnsafeSorterIterator runB = runs[b];
+      if (runB == null) {
         return false;
       }
-      return compareCurrent(prefixes[a], runs[a], prefixes[b], runs[b]) > 0;
+      int cmp = prefixComparator.compare(prefixes[a], prefixes[b]);
+      return cmp > 0 || (cmp == 0 && compareRecords(runA, runB) > 0);
     }
 
-    /** Play a leaf up the tree during construction (internal nodes may still be empty, i.e. -1). */
+    /** Play a leaf up the tree during construction (all runs are live; nodes may still be -1). */
     private void build(int leaf) {
       int s = leaf;
-      int p = (s + k) / 2;
+      long sPrefix = prefixes[s];
+      int p = (s + k) >>> 1;
       while (p > 0) {
-        if (tree[p] == -1) {
+        int opponent = tree[p];
+        if (opponent == -1) {
           tree[p] = s;
           return;
         }
-        if (loses(s, tree[p])) {
-          int loser = tree[p];
+        long oppPrefix = prefixes[opponent];
+        int cmp = prefixComparator.compare(sPrefix, oppPrefix);
+        if (cmp > 0 || (cmp == 0 && compareRecords(runs[s], runs[opponent]) > 0)) {
           tree[p] = s;
-          s = loser;
+          s = opponent;
+          sPrefix = oppPrefix;
         }
-        p /= 2;
+        p >>>= 1;
       }
       tree[0] = s;
     }
 
-    /** Steady-state replay from the current winner leaf after its key changed. */
-    private void replayWinner() {
+    /** Steady-state replay while all {@code k} runs are live (no exhaustion checks). */
+    private void replayWinnerAllLive() {
       int s = tree[0];
-      int p = (s + k) / 2;
+      long sPrefix = prefixes[s];
+      int p = (s + k) >>> 1;
       while (p > 0) {
-        if (loses(s, tree[p])) {
-          int loser = tree[p];
+        int opponent = tree[p];
+        long oppPrefix = prefixes[opponent];
+        int cmp = prefixComparator.compare(sPrefix, oppPrefix);
+        if (cmp > 0 || (cmp == 0 && compareRecords(runs[s], runs[opponent]) > 0)) {
           tree[p] = s;
-          s = loser;
+          s = opponent;
+          sPrefix = oppPrefix;
         }
-        p /= 2;
+        p >>>= 1;
+      }
+      tree[0] = s;
+    }
+
+    /** Exhaustion-aware replay once at least one run has finished ({@code numLive < k}). */
+    private void replayWinnerWithExhausted() {
+      int s = tree[0];
+      int p = (s + k) >>> 1;
+      while (p > 0) {
+        int opponent = tree[p];
+        if (losesWithExhausted(s, opponent)) {
+          tree[p] = s;
+          s = opponent;
+        }
+        p >>>= 1;
       }
       tree[0] = s;
     }
@@ -313,25 +347,35 @@ public final class UnsafeSorterSpillMerger {
     public boolean hasNext() {
       // As in LinearMerger: every live run except the current winner holds a record not yet
       // emitted.
-      return !started || numLive > 1 || runs[tree[0]].hasNext();
+      return numLive > 0 && (!started || numLive > 1 || runs[tree[0]].hasNext());
     }
 
     @Override
     public void loadNext() throws IOException {
+      if (numLive == 0) {
+        throw new NoSuchElementException();
+      }
       if (started) {
         int winner = tree[0];
-        if (runs[winner].hasNext()) {
-          runs[winner].loadNext();
-          prefixes[winner] = runs[winner].getKeyPrefix();
+        UnsafeSorterIterator winnerRun = runs[winner];
+        if (winnerRun.hasNext()) {
+          winnerRun.loadNext();
+          prefixes[winner] = winnerRun.getKeyPrefix();
+          if (numLive == k) {
+            replayWinnerAllLive();
+          } else if (numLive > 1) {
+            replayWinnerWithExhausted();
+          }
+          // When numLive == 1, `winner` is the only remaining run, so `tree[0]` stays unchanged.
         } else {
-          // loses() never reads an exhausted leaf's run, so it can be released.
-          exhausted[winner] = true;
+          // losesWithExhausted() treats a null entry as exhausted, releasing the finished run.
           runs[winner] = null;
           if (--numLive == 0) {
+            current = null;
             throw new NoSuchElementException();
           }
+          replayWinnerWithExhausted();
         }
-        replayWinner();
       }
       started = true;
       current = runs[tree[0]];
@@ -347,6 +391,6 @@ public final class UnsafeSorterSpillMerger {
     public int getRecordLength() { return current.getRecordLength(); }
 
     @Override
-    public long getKeyPrefix() { return current.getKeyPrefix(); }
+    public long getKeyPrefix() { return prefixes[tree[0]]; }
   }
 }

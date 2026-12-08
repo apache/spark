@@ -1199,6 +1199,37 @@ public class UnsafeExternalSorterSuite {
   }
 
   @Test
+  public void testBoundedMergeWithLoserTreeFactor() throws Exception {
+    // Merge factor above LINEAR_MERGE_MAX_RUNS with enough spills to trigger an intermediate
+    // bounded round plus a final merge with in-memory records, exercising LoserTreeMerger inside
+    // UnsafeSorterBoundedSpillMerger.
+    final UnsafeExternalSorter sorter = newSorter();
+    final int mergeFactor = UnsafeSorterSpillMerger.LINEAR_MERGE_MAX_RUNS + 1;
+    sorter.setSpillMergeFactor(mergeFactor);
+    final int numSpills = mergeFactor + 2;
+    final int numRuns = numSpills + 1;
+    final int recordsPerRun = 10;
+
+    for (int run = 0; run < numRuns; run++) {
+      for (int i = 0; i < recordsPerRun; i++) {
+        insertNumber(sorter, i * numRuns + run);
+      }
+      if (run < numSpills) {
+        sorter.spill();
+      }
+    }
+    assertEquals(numSpills, spillFilesCreated.size());
+
+    UnsafeSorterIterator iter = sorter.getSortedIterator();
+    assertEquals(1, sorter.getSpillMergeRounds());
+    verifyIntIterator(iter, 0, numRuns * recordsPerRun);
+    assertFalse(iter.hasNext());
+
+    sorter.cleanupResources();
+    assertSpillFilesWereCleanedUp();
+  }
+
+  @Test
   public void testBoundedMergeWithInMemoryData() throws Exception {
     // Set merge factor to 2 to force multi-round merge
     final UnsafeExternalSorter sorter = newSorter();
