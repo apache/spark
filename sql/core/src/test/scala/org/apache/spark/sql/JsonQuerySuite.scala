@@ -263,6 +263,16 @@ class JsonQuerySuite extends QueryTest with SharedSparkSession {
     checkAnswer(sql(s"SELECT json_query('$doc', '$$.tags[1]')"), Row("\"y\""))
   }
 
+  test("SPARK-62749: quoted member name in the path") {
+    checkAnswer(sql("""SELECT json_query('{"a b":{"c":1}}', '$."a b"')"""), Row("""{"c":1}"""))
+    checkAnswer(sql("""SELECT json_query('{"a.b":[1,2]}', '$."a.b"')"""), Row("[1,2]"))
+    checkAnswer(sql("""SELECT json_query('{"a b":"s"}', '$."a b"' OMIT QUOTES)"""), Row("s"))
+    val e = intercept[AnalysisException] {
+      sql("""SELECT json_query('{}', '$."a')""").collect()
+    }
+    assert(e.getCondition == "DATATYPE_MISMATCH.INVALID_JSON_PATH")
+  }
+
   test("invalid: wildcard path is rejected at analysis") {
     val e = intercept[AnalysisException] {
       sql(s"SELECT json_query('$doc', '$$.tags[*]')").collect()

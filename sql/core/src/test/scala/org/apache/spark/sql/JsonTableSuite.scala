@@ -681,6 +681,30 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
     checkAnswer(df, Seq(Row(1)))
   }
 
+  test("SPARK-62749: quoted member name in the row path and the column paths") {
+    val df = sql(
+      """
+        |SELECT * FROM json_table(
+        |  '{"my items":[{"first name":"Ada","a.b":1},{"first name":"Bob"}]}',
+        |  '$."my items"[*]'
+        |  COLUMNS (
+        |    name STRING PATH '$."first name"',
+        |    ab INT PATH '$."a.b"',
+        |    has_ab BOOLEAN EXISTS PATH '$."a.b"'
+        |  )
+        |) AS t
+      """.stripMargin)
+    checkAnswer(df, Seq(Row("Ada", 1, true), Row("Bob", null, false)))
+
+    Seq(("$.\"a", "$.x"), ("$", "$.\"a")).foreach { case (rowPath, columnPath) =>
+      val e = intercept[AnalysisException] {
+        sql(s"SELECT * FROM json_table('{}', '$rowPath' COLUMNS (v INT PATH '$columnPath')) AS t")
+          .collect()
+      }
+      assert(e.getCondition == "DATATYPE_MISMATCH.INVALID_JSON_TABLE_PATH", rowPath + columnPath)
+    }
+  }
+
   test("column cast eval mode is captured at plan construction, not execution") {
     // Build the DataFrame with ANSI off (bad cast -> NULL); enabling ANSI afterwards must not
     // change the already-planned generator's behavior.
