@@ -18,6 +18,8 @@ package org.apache.spark.sql.execution
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.trees.SQLQueryContext
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -35,6 +37,33 @@ class ExecuteImmediateEndToEndSuite extends SharedSparkSession {
         parameters = Map("varName" -> "`q`")
       )
     }
+  }
+
+  test("NULL_QUERY_STRING_EXECUTE_IMMEDIATE names the expression as written for parameters") {
+    // The value of `flag` is substituted into the expression, which must not show in the error.
+    Seq(
+      "IF(:flag, CAST(NULL AS STRING), 'SELECT 1')",
+      "CASE WHEN :flag THEN CAST(NULL AS STRING) ELSE 'SELECT 1' END").foreach { expression =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.sql(s"EXECUTE IMMEDIATE $expression", Map("flag" -> true))
+        },
+        condition = "NULL_QUERY_STRING_EXECUTE_IMMEDIATE",
+        parameters = Map("varName" -> s"`$expression`"))
+    }
+  }
+
+  test("syntax error in a value bound by USING underlines the marker with the object type") {
+    val inner = "SELECT CAST(1 AS DECIMAL(:p))"
+    val exception = intercept[ParseException] {
+      spark.sql(s"EXECUTE IMMEDIATE '$inner' USING 'x' AS p")
+    }
+    assert(exception.getCondition === "PARSE_SYNTAX_ERROR")
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.sqlText === Some(inner))
+    assert(context.fragment === ":p")
+    assert(context.startIndex === inner.indexOf(":p"))
+    assert(context.objectType === "EXECUTE IMMEDIATE")
   }
 
   test("SPARK-47033: EXECUTE IMMEDIATE USING does not recognize session variable names") {
