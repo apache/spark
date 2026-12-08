@@ -27,8 +27,9 @@ import org.apache.spark.sql.internal.SQLConf
 /**
  * A read-only [[CatalogManager]] for one ANALYZE call. The call's current catalog and
  * namespace are fixed here, and the v1 [[SessionCatalog]] is a per-call copy whose current
- * database is the call's schema. Nothing is written to the invoker session, so overlapping
- * calls cannot observe each other and a failed call cannot leave the session changed.
+ * database is set to the call's schema when the call's catalog is the session catalog. Nothing is
+ * written to the invoker session, so overlapping calls cannot observe each other and a failed call
+ * cannot leave the session changed.
  *
  * The SQL path is the call's own when `pathOverride` is given, else the wrapped manager's.
  * Temp variables are read from the wrapped manager; temp views come from the v1 copy. Mutators

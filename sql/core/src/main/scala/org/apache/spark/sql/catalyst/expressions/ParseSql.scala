@@ -117,7 +117,9 @@ import org.apache.spark.unsafe.types.UTF8String
         DELETE, and MERGE resolve to the entry. DDL and other commands that name a table
         act on the catalog's own objects, and the body of a view or SQL function still
         reads the real relation. A metric view's definition is expanded into the statement,
-        so it does see the entry.
+        so it does see the entry. A `VERSION AS OF` or `TIMESTAMP AS OF` read of a supplied
+        persistent name ignores the time-travel spec and types the stand-in; streaming
+        (`STREAM`) and `CHANGES` reads of a supplied relation are rejected.
       * parameter_markers - Optional constant array of `named_struct('name', ..., 'type', ...)`
         entries. The name is `?` for a positional marker or the marker name for a named
         marker. A marker without a type leaves the statement unresolved.

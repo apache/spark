@@ -286,6 +286,7 @@ class RelationResolution(
       return lookupSuppliedTempView(
         SuppliedRelationRegistry.sessionIdentity(identifier.last),
         normalized,
+        u.isStreaming,
         isTimeTravel
       ).orElse(resolveTempView(normalized, u.isStreaming, isTimeTravel))
     }
@@ -299,6 +300,7 @@ class RelationResolution(
         lookupSuppliedTempView(
           SuppliedRelationRegistry.sessionIdentity(identifier.last),
           viewNameOnly,
+          u.isStreaming,
           isTimeTravel
         ).orElse(resolveTempView(viewNameOnly, u.isStreaming, isTimeTravel))
       val persistentSessionDb = () =>
@@ -318,6 +320,7 @@ class RelationResolution(
           lookupSuppliedTempView(
             SuppliedRelationRegistry.canonicalize(catalogManager, identifier),
             identifier,
+            u.isStreaming,
             isTimeTravel)
         } else {
           None
@@ -336,6 +339,7 @@ class RelationResolution(
           lookupSuppliedTempView(
             SuppliedRelationRegistry.sessionIdentity(identifier.head),
             identifier,
+            u.isStreaming,
             isTimeTravel
           ).orElse(resolveTempView(identifier, u.isStreaming, isTimeTravel))
         case PersistentCatalogStep(prefix) =>
@@ -371,16 +375,23 @@ class RelationResolution(
 
   /**
    * The stand-in for a supplied temp view identity, if one is supplied. A temp view never supports
-   * time travel, so a time-travel read of the stand-in fails with the error the view lookup it
-   * eclipses raises, and `identifier` names the relation in that error as the view lookup does.
+   * streaming reads (the stand-in is a batch relation) or time travel, so either fails with the
+   * error the view lookup it eclipses raises, and `identifier` names the relation in that error as
+   * the view lookup does.
    */
   private def lookupSuppliedTempView(
       identity: => Seq[String],
       identifier: Seq[String],
+      isStreaming: Boolean,
       isTimeTravel: Boolean): Option[LogicalPlan] = {
     val supplied = lookupSuppliedRelation(identity)
-    if (isTimeTravel && supplied.isDefined) {
-      throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
+    if (supplied.isDefined) {
+      if (isStreaming) {
+        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier.quoted)
+      }
+      if (isTimeTravel) {
+        throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
+      }
     }
     supplied
   }
@@ -393,9 +404,17 @@ class RelationResolution(
       identifier: Seq[String],
       finalTimeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
     val supplied = lookupSuppliedPersistentRelation(identifier)
-    // A stand-in for a write target gets the time-travel checks of the persistent lookup it
-    // eclipses, which run before the lookup that follows.
+    // A stand-in is a batch schema-only relation: reject streaming reads and apply the
+    // time-travel write checks of the persistent lookup it eclipses.
     if (supplied.isDefined) {
+      if (u.isStreaming) {
+        expandIdentifier(identifier) match {
+          case CatalogAndIdentifier(catalog, ident) =>
+            throw QueryCompilationErrors.unsupportedTableOperationError(
+              catalog, ident, "either micro-batch or continuous scan")
+          case _ =>
+        }
+      }
       if (u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
         expandIdentifier(identifier) match {
           case CatalogAndIdentifier(catalog, ident) =>
@@ -570,6 +589,10 @@ class RelationResolution(
   def resolveChangelog(u: UnresolvedRelation, ctx: ChangelogContext): Option[LogicalPlan] = {
     expandIdentifier(u.multipartIdentifier) match {
       case CatalogAndIdentifier(catalog, ident) =>
+        if (lookupSuppliedRelation(ident.toQualifiedNameParts(catalog)).isDefined) {
+          throw QueryCompilationErrors.unsupportedTableOperationError(
+            catalog, ident, "changelog")
+        }
         val tableCatalog = catalog.asTableCatalog
         val key = toChangelogCacheKey(catalog, ident, ctx, u.options)
         val changelogTable = changelogCache.getOrElseUpdate(key,

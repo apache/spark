@@ -2326,6 +2326,36 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("ANALYZE rejects STREAM reads on supplied temp view and persistent stand-ins") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      Seq(
+        ("session.parse_sql_st", "SELECT a FROM STREAM system.session.parse_sql_st"),
+        ("session.parse_sql_st", "SELECT a FROM STREAM session.parse_sql_st"),
+        ("session.parse_sql_st", "SELECT a FROM STREAM parse_sql_st"),
+        ("global_temp.parse_sql_st", "SELECT a FROM STREAM global_temp.parse_sql_st")
+      ).foreach { case (supplied, query) =>
+        val overlay = s"relations => array(named_struct('name', '$supplied', 'schema', 'a INT'))"
+        val result = evalCall(s"SELECT parse_sql('$query', 'ANALYZE', $overlay)").head
+        assert(errorClass(result) === JString("_LEGACY_ERROR_TEMP_1008"), result)
+      }
+      val persistent = "relations => array(named_struct('name', 'parse_sql_st_p', " +
+        "'schema', 'a INT'))"
+      val result = evalCall(
+        s"SELECT parse_sql('SELECT a FROM STREAM parse_sql_st_p', 'ANALYZE', $persistent)").head
+      assert(errorClass(result) === JString("UNSUPPORTED_FEATURE.TABLE_OPERATION"), result)
+    }
+  }
+
+  test("ANALYZE rejects CHANGES reads on a supplied persistent stand-in") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val overlay = "relations => array(named_struct('name', 'parse_sql_chg', 'schema', 'a INT'))"
+      val result = evalCall(
+        "SELECT parse_sql('SELECT * FROM parse_sql_chg CHANGES FROM VERSION 0', " +
+          s"'ANALYZE', $overlay)").head
+      assert(errorClass(result) === JString("UNSUPPORTED_FEATURE.TABLE_OPERATION"), result)
+    }
+  }
+
   test("ANALYZE rejects a write with time travel options to a supplied relation") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val overlay = "relations => array(named_struct('name', 'parse_sql_tw', 'schema', 'a INT'))"
@@ -2431,6 +2461,7 @@ object ParseSqlAnalyzeSuite {
     override def loadTable(ident: Identifier): Table =
       throw new IllegalStateException("parse_sql test: catalog failure")
   }
+
   val calls = new AtomicInteger(0)
 
   object UnboundRecord extends UnboundProcedure {
