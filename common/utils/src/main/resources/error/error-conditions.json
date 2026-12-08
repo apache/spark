@@ -9009,6 +9009,12 @@
     },
     "sqlState" : "XXKST"
   },
+  "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN" : {
+    "message" : [
+      "Stream-stream <joinType> join between two streaming DataFrame/Datasets is not supported: its range condition <comparison> uses the column <column> more than once, so Spark derives no bound on the join state from it. Write each time column once in the range condition, for example `a > b + 5` instead of `a + a > b + b + 10`, or add a watermark to the join keys."
+    ],
+    "sqlState" : "0A000"
+  },
   "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED" : {
     "message" : [
       "Cannot restart the stream-stream join because the state store <storeName> would read the stored timestamp column <storedColumn> as <newColumn>.",
