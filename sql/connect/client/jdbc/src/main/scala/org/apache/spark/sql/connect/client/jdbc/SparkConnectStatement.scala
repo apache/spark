@@ -104,8 +104,8 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     if (countIndex < 0) return 0L
     val rows = sparkResult.toArray
     if (rows.isEmpty) return 0L
-    val count = rows(0).asInstanceOf[Row].getLong(countIndex)
-    math.max(count, 0L)
+    val row = rows(0).asInstanceOf[Row]
+    if (row.isNullAt(countIndex)) 0L else math.max(row.getLong(countIndex), 0L)
   }
 
   override def execute(sql: String): Boolean = {
