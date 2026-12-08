@@ -32,7 +32,7 @@ import org.apache.spark.storage.StorageLevel
 /**
  * :: Experimental :: Breadth-first search (BFS).
  *
- * run() returns a DataFrame of valid shortest paths from vertices matching the start
+ * This method returns a DataFrame of valid shortest paths from vertices matching the start
  * condition (`setFromExpr`) to vertices matching the target condition (`setToExpr`). If multiple
  * paths are valid and have the same length, the DataFrame will return one Row for each path. If
  * no paths are valid, the DataFrame will be empty. Note: "Shortest" means globally shortest path,
@@ -55,10 +55,9 @@ import org.apache.spark.storage.StorageLevel
  *   g.bfs.setFromExpr(col("id") === "Joe").setToExpr(col("job") === "CEO").run()
  * }}}
  * If we found a path of 3 edges, each row would have columns:
- * {{{from | e0 | v1 | e1 | v2 | e2 | to}}}
- *
- * In the above row, each vertex column (from, v1, v2, to) would have fields "id" and "job" (just
- * like g.vertices). Each edge column (e0, e1, e2) would have fields "src", "dst", and "relation".
+ * {{{from | e0 | v1 | e1 | v2 | e2 | to}}} In the above row, each vertex column (from, v1, v2,
+ * to) would have fields "id" and "job" (just like g.vertices). Each edge column (e0, e1, e2)
+ * would have fields "src", "dst", and "relation".
  *
  * If there are ties, then each of the equal paths will be returned as a separate Row. Parallel
  * edges, i.e. several edges with the same "src" and "dst", give one Row for each edge.
@@ -73,6 +72,10 @@ import org.apache.spark.storage.StorageLevel
  * `GraphFrame.asUndirected()` first. A path visits every vertex at most once, and only its last
  * vertex matches the target condition. Self-loops are never part of a path, and edges whose "src"
  * or "dst" is not in `GraphFrame.vertices` are ignored.
+ *
+ * Reserved names: the search fails before it runs any Spark job if a vertex column is named
+ * "_key_id", or an edge column "_key_src" or "_key_dst", compared according to
+ * "spark.sql.caseSensitive". The search uses these names for internal columns.
  *
  * NULL values: a vertex for which the start or the target condition evaluates to NULL is neither
  * a start nor a target vertex, and an edge for which the edge filter (`setEdgeFilter`) evaluates
@@ -383,7 +386,7 @@ class BFS private[graph] (private val graph: GraphFrame) {
    * default, a run that searches for paths of one or more edges also needs a working directory:
    * see `setWorkDir`.
    *
-   * Be aware that the result is a checkpointed DataFrame.
+   * Be aware that result is checkpointed DataFrame!
    *
    * @return
    *   the checkpointed shortest paths, in the form "| from | e0 | v1 | ... | to |", or "| from |
@@ -392,7 +395,8 @@ class BFS private[graph] (private val graph: GraphFrame) {
    *   if the start or the target condition is not set
    * @throws org.apache.spark.sql.AnalysisException
    *   if the start or the target condition cannot be resolved against the vertex columns, or the
-   *   edge filter against the edge columns
+   *   edge filter against the edge columns; `GRAPH_RESERVED_COLUMN_NAME` if a vertex column is
+   *   named "_key_id", or an edge column "_key_src" or "_key_dst"
    * @throws org.apache.spark.SparkException
    *   `CHECKPOINT_DIRECTORY_NOT_SET` if a reliable checkpoint is needed and the checkpoint
    *   directory of the `SparkContext` is not set, or no working directory is set when the DISK
@@ -407,6 +411,8 @@ class BFS private[graph] (private val graph: GraphFrame) {
       throw GraphErrors.missingParameterError(OPERATION, "a start condition", Seq("setFromExpr")))
     val to = toCondition.getOrElse(
       throw GraphErrors.missingParameterError(OPERATION, "a target condition", Seq("setToExpr")))
+    checkReservedNames(graph.vertices, GraphErrors.VERTICES, RESERVED_VERTEX_COLUMNS)
+    checkReservedNames(graph.edges, GraphErrors.EDGES, RESERVED_EDGE_COLUMNS)
     val spark = graph.vertices.sparkSession
     GraphUtils.withRestoredJobDescription(spark)(search(spark, from, to))
   }
@@ -510,7 +516,9 @@ class BFS private[graph] (private val graph: GraphFrame) {
     }
 
     var paths = checkpoint(starts.select(col(ID).as(vertexId(0))))
-    var visited = checkpoint(paths.select(col(vertexId(0)).as(VISITED_ID)))
+    // A projection of the checkpoint `paths` has a short lineage already, so it is not
+    // checkpointed. Its release is a no-op: `releaseResult` frees only checkpoints.
+    var visited = paths.select(col(vertexId(0)).as(VISITED_ID))
     var length = 0
     var found: Option[DataFrame] = None
     var exhausted = false
@@ -633,6 +641,20 @@ class BFS private[graph] (private val graph: GraphFrame) {
         col(vertexStruct(length)).as(TO)): _*)
   }
 
+  /**
+   * Fails if `df` has a column with one of the internal names that are joined with its columns.
+   * The names are compared as the joins resolve them, according to `spark.sql.caseSensitive`.
+   */
+  private def checkReservedNames(
+      df: DataFrame,
+      dataFrameKind: String,
+      reservedNames: Seq[String]): Unit = {
+    val resolver = GraphFrame.columnResolver(df)
+    df.columns.find(c => reservedNames.exists(resolver(_, c))).foreach { c =>
+      throw GraphErrors.reservedColumnNameError(dataFrameKind, c, OPERATION, reservedNames)
+    }
+  }
+
   /** The paths of length 0 that start and end at the vertices of `df`. */
   private def zeroLengthPaths(df: DataFrame): DataFrame =
     df.select(nest(df).as(FROM), nest(df).as(TO))
@@ -669,6 +691,11 @@ private object BFS {
   private val KEY_SRC: String = "_key_src"
 
   private val KEY_DST: String = "_key_dst"
+
+  // The internal names that are joined with the vertex and the edge columns.
+  private val RESERVED_VERTEX_COLUMNS: Seq[String] = Seq(KEY_ID)
+
+  private val RESERVED_EDGE_COLUMNS: Seq[String] = Seq(KEY_SRC, KEY_DST)
 
   private val ATTRIBUTES: String = "_attributes"
 

@@ -31,6 +31,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.functions.{array, col, lit, raise_error, when}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
 import org.apache.spark.storage.StorageLevel
 
@@ -587,6 +588,42 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
         withPaths(line.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L)) { paths =>
           checkAnswer(vertexIds(paths, 8), Row((0L to 8L).toSeq))
         }
+      }
+    }
+  }
+
+  test("reserved column names fail before any Spark job") {
+    def search(g: GraphFrame): BFS = g.bfs.setFromExpr(col(ID) === 1L).setToExpr(col(ID) === 2L)
+    val reservedVertex =
+      GraphFrame(Seq((1L, "a"), (2L, "b")).toDF(ID, "_key_id"), Seq((1L, 2L)).toDF(SRC, DST))
+    val descriptions = jobDescriptions {
+      checkError(
+        exception = intercept[AnalysisException](search(reservedVertex).run()),
+        condition = "GRAPH_RESERVED_COLUMN_NAME",
+        parameters = Map(
+          "dataFrameKind" -> "vertices",
+          "columnName" -> "`_key_id`",
+          "operation" -> "bfs",
+          "reservedNames" -> "`_key_id`"))
+    }
+    assert(descriptions.isEmpty)
+
+    // Compared as the joins resolve the names.
+    val reservedEdge =
+      GraphFrame(Seq(1L, 2L).toDF(ID), Seq((1L, 2L, "x")).toDF(SRC, DST, "_KEY_SRC"))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](search(reservedEdge).run()),
+        condition = "GRAPH_RESERVED_COLUMN_NAME",
+        parameters = Map(
+          "dataFrameKind" -> "edges",
+          "columnName" -> "`_KEY_SRC`",
+          "operation" -> "bfs",
+          "reservedNames" -> "`_key_src`, `_key_dst`"))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      withPaths(search(reservedEdge)) { paths =>
+        checkAnswer(paths.select("e0._KEY_SRC"), Row("x"))
       }
     }
   }
