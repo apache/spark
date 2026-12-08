@@ -102,6 +102,9 @@ SELECT * EXCEPT (data.s2.c) FROM nullable_struct GROUP BY id, data IS NULL, data
 SELECT * EXCEPT (data.s2.c) FROM nullable_struct
   GROUP BY id, data IS NULL, data.s2 IS NULL, data.a, data.b, data.s2.d;
 
+-- A nullable struct gets the NULL guard, so the rows ROLLUP adds return NULL
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY ROLLUP (id, data);
+
 DROP VIEW nullable_struct;
 
 -- Grouping analytics makes a grouping column nullable only after the star expands, so a NOT NULL
