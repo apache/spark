@@ -1061,6 +1061,8 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
     case Some(null) => Nil
     case Some(table: CatalogTable) =>
       stringArgsForCatalogTable(table)
+    case Some(map: Map[_, _]) =>
+      redactMapString(map, maxFields)
     case Some(any) => any :: Nil
     case map: CaseInsensitiveStringMap =>
       redactMapString(map.asCaseSensitiveMap().asScala, maxFields)
