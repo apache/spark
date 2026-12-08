@@ -3515,6 +3515,12 @@
     ],
     "sqlState" : "42K09"
   },
+  "GRAPH_RESERVED_COLUMN_NAME" : {
+    "message" : [
+      "The <dataFrameKind> DataFrame has the column <columnName>, but <operation> uses this name for an internal column. Rename the column. Reserved names: <reservedNames>."
+    ],
+    "sqlState" : "42711"
+  },
   "GRAPH_UNSUPPORTED_ID_TYPE" : {
     "message" : [
       "The column <columnName> of the <dataFrameKind> DataFrame has the unsupported type <columnType>. Vertex IDs must have one of the types: <supportedTypes>."
@@ -9003,6 +9009,12 @@
     },
     "sqlState" : "XXKST"
   },
+  "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN" : {
+    "message" : [
+      "Stream-stream <joinType> join between two streaming DataFrame/Datasets is not supported: its range condition <comparison> uses the column <column> more than once, so Spark derives no bound on the join state from it. Write each time column once in the range condition, for example `a > b + 5` instead of `a + a > b + b + 10`, or add a watermark to the join keys."
+    ],
+    "sqlState" : "0A000"
+  },
   "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED" : {
     "message" : [
       "Cannot restart the stream-stream join because the state store <storeName> would read the stored timestamp column <storedColumn> as <newColumn>.",
@@ -10007,12 +10019,12 @@
       },
       "DECOMPRESSION_CODEC_FOR_ARCHIVE" : {
         "message" : [
-          "The <option> option for the archive file <path>. Archives are always decompressed based on their file name extension. Remove the option, or read the archive files separately from the other files."
+          "The <option> option for the archive file <path>. Remove the option, or read the archive files separately from the other files."
         ]
       },
       "DECOMPRESSION_CODEC_WITH_LEGACY_LINE_READER" : {
         "message" : [
-          "The <option> option when <config> is false, because Hadoop's line reader infers the codec from the file name extension. Set <config> to true, or remove the option."
+          "The <option> option when <config> is false, because Hadoop's line reader infers the codec from the file name extension. Remove the option."
         ]
       },
       "DESC_TABLE_COLUMN_JSON" : {
@@ -11135,7 +11147,7 @@
   },
   "WINDOW_FUNCTION_FRAME_NOT_ALLOWED" : {
     "message" : [
-      "The window function <funcName> does not allow a window frame. Remove the frame from its window specification."
+      "The window function <funcName> does not allow this window frame. Remove the frame from its window specification."
     ],
     "sqlState" : "42601"
   },
