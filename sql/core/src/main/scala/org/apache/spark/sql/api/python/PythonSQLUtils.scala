@@ -68,11 +68,23 @@ private[sql] object PythonSQLUtils {
   def parseDataType(typeText: String): DataType = CatalystSqlParser.parseDataType(typeText)
 
   // This is needed when generating SQL documentation for built-in functions.
+  private[python] def deduplicateFunctionInfos(
+      infos: Seq[ExpressionInfo]): Array[ExpressionInfo] = {
+    infos.groupBy(_.getName).toSeq.sortBy(_._1).map { case (_, candidates) =>
+      candidates.minBy { info =>
+        (Option(info.getClassName).getOrElse(""),
+          Option(info.getUsage).getOrElse(""),
+          Option(info.getOriginalExamples).getOrElse(""))
+      }
+    }.toArray
+  }
+
   def listBuiltinFunctionInfos(): Array[ExpressionInfo] = {
-    (FunctionRegistry.functionSet.flatMap(f => FunctionRegistry.builtin.lookupFunction(f)) ++
-      TableFunctionRegistry.functionSet.flatMap(
-        f => TableFunctionRegistry.builtin.lookupFunction(f))).
-      groupBy(_.getName).map(v => v._2.head).toArray
+    val infos =
+      FunctionRegistry.functionSet.flatMap(f => FunctionRegistry.builtin.lookupFunction(f)) ++
+        TableFunctionRegistry.functionSet.flatMap(
+          f => TableFunctionRegistry.builtin.lookupFunction(f))
+    deduplicateFunctionInfos(infos)
   }
 
   private def listAllSQLConfigs(): Seq[(String, String, String, String)] = {
