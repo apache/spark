@@ -4174,7 +4174,7 @@
   },
   "INTERPOLATE_ORDER_BY_TYPE_MISMATCH" : {
     "message" : [
-      "The ORDER BY expression of the window function <funcName> must be of type TIMESTAMP, TIMESTAMP_NTZ, or DATE. The expression <orderBy> has type <orderByType>."
+      "The ORDER BY expression <orderBy> of the window function <funcName> has type <orderByType>, but must be TIMESTAMP, TIMESTAMP_NTZ, or DATE."
     ],
     "sqlState" : "42K09"
   },
@@ -10092,7 +10092,7 @@
       },
       "INTERPOLATE_TIMESTAMP_NANOS" : {
         "message" : [
-          "The window function <funcName> with ORDER BY expression <orderBy> of type <orderByType>. It supports timestamps with at most microsecond precision. Cast the ORDER BY expression to TIMESTAMP or TIMESTAMP_NTZ."
+          "The window function <funcName> ordered by <orderBy> of type <orderByType>. Cast <orderBy> to TIMESTAMP or TIMESTAMP_NTZ."
         ]
       },
       "INTERPOLATE_WINDOW_FUNCTION" : {
