@@ -628,7 +628,6 @@ object PositionResult {
  *     [[org.apache.spark.sql.catalyst.expressions.JsonTable]] generator produces, one at a time as
  *     they are pulled. `$.items[*]` (containerPath `$.items`, `explodeRoot` = true) explodes an
  *     array into rows; `$` or `$.x` (`explodeRoot` = false) yields at most one row.
- *     [[evaluateRows]] reads a `[*]` row source in a single pass instead.
  *   - [[lookup]] -- `JSON_VALUE` single-scalar extraction, over a wildcard-free path
  *     (`explodeRoot` = false).
  *   - [[pathExists]] -- `JSON_EXISTS` existence test. Here `containerPath` MAY contain wildcards
@@ -647,89 +646,22 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
   import SharedFactory._
 
   /**
-   * Resolves the columns of every row of a `[*]` row source, returning the per-column results of
+   * Resolves the columns of each row selected by the row path, returning the per-column results of
    * each row (see [[navigateAll]]), or `None` if the JSON is null or malformed, or if `[*]` was
    * applied to a non-array (the caller maps `None` to the configured ON ERROR behavior). A
    * well-formed input whose row path matches nothing returns no rows. The slots of columns that
    * are not in `trie` (ordinality columns) stay `Missing`.
    *
-   * A single parser positions at the row source, resolves each row's columns directly from it
-   * (only a value whose path is a prefix of another column's path is serialized and parsed
-   * again), and then checks with [[drainToRootEnd]] that nothing follows the root value. The rows
-   * are buffered until that check passes, so that a valid prefix followed by trailing content
-   * yields `None` before any row is produced, as a fully malformed input does. The cost is that
-   * every row's column results are held at once; [[streamRows]] avoids that. Only a `[*]` row
-   * source is read here; [[streamRows]] reads every other row path.
+   * The input is first checked to be a single well-formed JSON value, so no value of a malformed
+   * input is read. The rows of a `[*]` row source are then resolved one at a time as they are
+   * pulled, so only one row is held at once, and a consumer that stops early, such as a LIMIT,
+   * does not resolve the rest.
    *
-   * A value that fails only when it is read, such as a string over Jackson's length limit or a
-   * number whose exponent is beyond BigDecimal's range, is reached by [[streamRows]] only once its
-   * row is pulled. Such a document is therefore handed over to [[streamRows]], dropping the rows
-   * buffered here, so that both readers return the same rows and errors.
-   */
-  final def evaluateRows(
-      json: UTF8String,
-      trie: JsonTablePathTrie,
-      numColumns: Int): Option[Iterator[Array[JsonPathResult]]] = {
-    assert(explodeRoot, "evaluateRows reads only a `[*]` row source")
-    if (json == null) return None
-    val parser = CreateJacksonParser.utf8String(jsonFactory, json)
-    try {
-      resolveRows(parser, trie, numColumns)
-    } catch {
-      case _: JsonProcessingException | _: NumberFormatException =>
-        streamRows(json, trie, numColumns)
-    } finally {
-      parser.close()
-    }
-  }
-
-  private def resolveRows(
-      parser: JsonParser,
-      trie: JsonTablePathTrie,
-      numColumns: Int): Option[Iterator[Array[JsonPathResult]]] = {
-    if (parser.nextToken() == null) return None // empty or whitespace-only
-    val rows = mutable.ArrayBuffer.empty[Array[JsonPathResult]]
-    positionAt(parser, containerPath) match {
-      case PositionResult.Missing =>
-        // The row path matched nothing: no rows, if the input is well-formed (checked below).
-      case PositionResult.NullValue =>
-        // The container is JSON null: `[*]` over a non-array is an error.
-        return None
-      case PositionResult.AtValue =>
-        // `[*]` requires an array; a non-array match is an error.
-        if (parser.currentToken != JsonToken.START_ARRAY) return None
-        var token = parser.nextToken()
-        while (token != JsonToken.END_ARRAY) {
-          if (token == null) return None // truncated
-          rows += resolveRow(parser, trie, numColumns)
-          token = parser.nextToken()
-        }
-    }
-    if (drainToRootEnd(parser)) Some(rows.iterator) else None
-  }
-
-  /** Resolves the columns of the row at the parser's current token, consuming the row. */
-  private def resolveRow(
-      parser: JsonParser,
-      trie: JsonTablePathTrie,
-      numColumns: Int): Array[JsonPathResult] = {
-    val out = Array.fill[JsonPathResult](numColumns)(JsonPathResult.Missing)
-    // No path columns (e.g. an ordinality-only table): nothing to resolve within the row.
-    if (trie.isEmpty) skipRest(parser) else navigateAll(parser, trie, out)
-    out
-  }
-
-  /**
-   * Like [[evaluateRows]], but first checks that the input is a single well-formed JSON value, so
-   * no value of a malformed input is read, and then resolves the rows one at a time as they are
-   * pulled. Every row path without `[*]` is read here, and a `[*]` row source unless
-   * [[evaluateRows]] reads it. Only one row is held at once, and a consumer that stops early, such
-   * as a LIMIT, does not resolve the rest, at the cost of a second pass over the input.
-   *
-   * The check skips values without reading them, so a value that fails only when it is read, such
-   * as a string over Jackson's length limit, is found only when its row is resolved. A row path
-   * without `[*]` resolves its one row here and then yields `None`; a `[*]` row source throws
-   * while the rows are pulled.
+   * The check skips values without reading them, so a value that fails only when it is read is
+   * found only when its row is resolved. A row path without `[*]` resolves its one row here: a
+   * failure Jackson reports as a `JsonProcessingException`, such as a string over its length
+   * limit, yields `None`, while a number whose exponent is beyond BigDecimal's range throws a
+   * `NumberFormatException`. A `[*]` row source throws either failure while the rows are pulled.
    */
   final def streamRows(
       json: UTF8String,
@@ -764,6 +696,17 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
     } finally {
       if (!transferred) parser.close()
     }
+  }
+
+  /** Resolves the columns of the row at the parser's current token, consuming the row. */
+  private def resolveRow(
+      parser: JsonParser,
+      trie: JsonTablePathTrie,
+      numColumns: Int): Array[JsonPathResult] = {
+    val out = Array.fill[JsonPathResult](numColumns)(JsonPathResult.Missing)
+    // No path columns (e.g. an ordinality-only table): nothing to resolve within the row.
+    if (trie.isEmpty) skipRest(parser) else navigateAll(parser, trie, out)
+    out
   }
 
   // The parser owned by an outstanding `rowIterator`, or null. `GenerateExec` drains the rows of an
@@ -866,7 +809,7 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
             case PositionResult.AtValue => scalarAt(parser)
           }
           // Reject a valid prefix trailed by extra content, keeping malformed-input semantics
-          // identical to the JSON_TABLE row source (see `evaluateRows`).
+          // identical to the array row source (which validates the whole document up front).
           if (drainToRootEnd(parser)) Some(result) else None
         }
       } catch {
@@ -1346,7 +1289,7 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
   }
 
   /**
-   * Builds the prefix trie that lets [[evaluateRows]] resolve every column path in one pass. The
+   * Builds the prefix trie that lets [[streamRows]] resolve every column path in one pass. The
    * `paths` are indexed by result slot; a slot whose `include` is false (an ordinality column,
    * which has no JSON path) contributes nothing to the trie -- note this is distinct from a root
    * path `$`, which is an *empty but included* path that must resolve to the whole item. A slot
@@ -1393,14 +1336,6 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
       node.needsValue ||= needsValue
     }
   }
-}
-
-object JsonTableEvaluator {
-  /**
-   * The largest document, in bytes, that `JSON_TABLE` reads in a single pass when
-   * `spark.sql.json.jsonTable.streamRows` is false, which bounds the rows held at once.
-   */
-  private[expressions] val SinglePassMaxBytes: Int = 1 << 20
 }
 
 /**

@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
+import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -950,10 +950,20 @@ class JsonTableSuite extends QueryTest with SharedSparkSession {
         Row("1"))
     }
   }
-}
 
-/** Runs the [[JsonTableSuite]] tests with JSON_TABLE reading each document only once. */
-class JsonTableSinglePassSuite extends JsonTableSuite {
-  override protected def sparkConf: SparkConf =
-    super.sparkConf.set(SQLConf.JSON_TABLE_STREAM_ROWS.key, "false")
+  test("SPARK-62413: a row path without [*] fails on an exponent that a column reads") {
+    // The document is well-formed, so this is not an ON ERROR case: reading the exponent, which is
+    // beyond BigDecimal's range, fails the query in both modes.
+    Seq("", " ERROR ON ERROR").foreach { onError =>
+      val e = intercept[Exception] {
+        sql(
+          s"""
+             |SELECT * FROM json_table('{"v":1e9999999999}', '$$'
+             |  COLUMNS (v STRING PATH '$$.v')$onError) t
+           """.stripMargin).collect()
+      }
+      val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
+      assert(causes.exists(_.isInstanceOf[NumberFormatException]), causes)
+    }
+  }
 }

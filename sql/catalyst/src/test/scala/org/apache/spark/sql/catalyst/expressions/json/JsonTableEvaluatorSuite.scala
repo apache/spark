@@ -20,15 +20,26 @@ package org.apache.spark.sql.catalyst.expressions.json
 import com.fasterxml.jackson.core.StreamReadConstraints
 import com.fasterxml.jackson.core.exc.StreamConstraintsException
 
-import org.apache.spark.{SparkFunSuite, TaskContext}
+import org.apache.spark.{SparkException, SparkFunSuite, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, JsonTable, JsonTableColumn, JsonTableColumnKind, JsonTableErrorMode}
-import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
-class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
+class JsonTableEvaluatorSuite extends SparkFunSuite {
+
+  private val longString = "x" * (StreamReadConstraints.DEFAULT_MAX_STRING_LEN + 1)
+  private val errorModes = Seq(JsonTableErrorMode.NullOnError, JsonTableErrorMode.ErrorOnError)
+
+  private def jsonTable(
+      rowPath: String,
+      columns: Seq[JsonTableColumn],
+      errorMode: JsonTableErrorMode): JsonTable =
+    JsonTable(BoundReference(0, StringType, nullable = true), rowPath, columns, errorMode,
+      Some("UTC"))
+
+  private def eval(table: JsonTable, json: String): Iterator[InternalRow] =
+    table.eval(InternalRow(UTF8String.fromString(json))).iterator
 
   test("SPARK-62413: streamRows closes its parser when the rows run out or the task ends") {
     val evaluator = JsonTableEvaluator(Nil, explodeRoot = true)
@@ -54,56 +65,42 @@ class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-62413: spark.sql.json.jsonTable.streamRows selects how JSON_TABLE reads the rows") {
-    val columns = Seq(JsonTableColumn("v", IntegerType, Some("$"), JsonTableColumnKind.Value))
-    // A document over the single-pass limit is read one row at a time whatever the setting is.
-    val large = "[1,2,3" + " " * JsonTableEvaluator.SinglePassMaxBytes + "]"
-    for {
-      streamRows <- Seq(true, false)
-      json <- Seq("[1,2,3]", large)
-    } {
-      withSQLConf(SQLConf.JSON_TABLE_STREAM_ROWS.key -> streamRows.toString) {
-        val jsonTable = JsonTable(BoundReference(0, StringType, nullable = true), "$[*]", columns,
-          JsonTableErrorMode.NullOnError, Some("UTC"))
-        val rows = jsonTable.eval(InternalRow(UTF8String.fromString(json))).iterator
-        assert(rows.next().getInt(0) == 1)
-        // Only reading the rows one at a time keeps the document's parser open after a row.
-        val oneRowAtATime = streamRows || json.length > JsonTableEvaluator.SinglePassMaxBytes
-        assert(jsonTable.rowEvaluator.hasOpenRowParser == oneRowAtATime,
-          s"streamRows=$streamRows, ${json.length} bytes")
-      }
-    }
-  }
-
-  test("SPARK-62413: both settings return the rows before a value that fails only when read") {
+  test("SPARK-62413: rows before a value that fails only when read are returned") {
     // Skipping either value does not fail, so each document passes the well-formedness check, and
-    // only reading the second row's value fails. The exponent's document is small enough for the
-    // single pass, which then hands it over to streamRows.
-    val longString = "x" * (StreamReadConstraints.DEFAULT_MAX_STRING_LEN + 1)
+    // only reading the second row's value fails.
     val documents = Seq(
       (s"""[{"v":"a"},{"v":"$longString"}]""", classOf[StreamConstraintsException]),
       ("""[{"v":"a"},{"v":1e9999999999}]""", classOf[NumberFormatException]))
     val columns = Seq(JsonTableColumn("v", StringType, Some("$.v"), JsonTableColumnKind.Value))
-    for {
-      (json, failure) <- documents
-      streamRows <- Seq(true, false)
-      errorMode <- Seq(JsonTableErrorMode.NullOnError, JsonTableErrorMode.ErrorOnError)
-    } {
-      withSQLConf(SQLConf.JSON_TABLE_STREAM_ROWS.key -> streamRows.toString) {
-        val jsonTable = JsonTable(BoundReference(0, StringType, nullable = true), "$[*]", columns,
-          errorMode, Some("UTC"))
-        val clue = s"${failure.getSimpleName}, streamRows=$streamRows, $errorMode"
-        val rows = jsonTable.eval(InternalRow(UTF8String.fromString(json))).iterator
-        // A consumer that stops after the first row, such as a LIMIT 1, gets it.
-        assert(rows.next().getUTF8String(0).toString == "a", clue)
-        val e = intercept[Exception](rows.next())
-        assert(failure.isInstance(e), s"$clue: got $e")
+    for ((json, failure) <- documents; errorMode <- errorModes) {
+      val clue = s"${failure.getSimpleName}, $errorMode"
+      val rows = eval(jsonTable("$[*]", columns, errorMode), json)
+      // A consumer that stops after the first row, such as a LIMIT 1, gets it.
+      assert(rows.next().getUTF8String(0).toString == "a", clue)
+      val e = intercept[Exception](rows.next())
+      assert(failure.isInstance(e), s"$clue: got $e")
+    }
+  }
+
+  test("SPARK-62413: a row path without [*] reads its row before returning it") {
+    val columns = Seq(JsonTableColumn("v", StringType, Some("$.v"), JsonTableColumnKind.Value))
+    // Jackson rejects an over-limit string when the column reads it, which is an ON ERROR case.
+    val longDocument = s"""{"v":"$longString"}"""
+    assert(eval(jsonTable("$", columns, JsonTableErrorMode.NullOnError), longDocument).isEmpty)
+    val e = intercept[SparkException] {
+      eval(jsonTable("$", columns, JsonTableErrorMode.ErrorOnError), longDocument)
+    }
+    assert(e.getCondition == "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION")
+    // An exponent beyond BigDecimal's range fails the read in both modes.
+    errorModes.foreach { errorMode =>
+      intercept[NumberFormatException] {
+        eval(jsonTable("$", columns, errorMode), """{"v":1e9999999999}""")
       }
     }
   }
 
   test("SPARK-62413: values that no column reads are skipped, even ones that fail when read") {
-    val big = "x" * (StreamReadConstraints.DEFAULT_MAX_STRING_LEN + 1)
+    val big = longString
     def value(name: String, path: String, dataType: DataType = StringType): JsonTableColumn =
       JsonTableColumn(name, dataType, Some(path), JsonTableColumnKind.Value)
     def exists(name: String, path: String): JsonTableColumn =
@@ -125,29 +122,14 @@ class JsonTableEvaluatorSuite extends SparkFunSuite with SQLHelper {
       (s"""[1e9999999999,"$big"]""", "$[*]", Seq(ordinality), Seq(Seq(1L), Seq(2L))),
       (s"""{"big":"$big","n":1e9999999999}""", "$", Seq(ordinality), Seq(Seq(1L))),
       (s"""{"big":"$big","id":1}""", "$", Seq(value("id", "$.id", IntegerType)), Seq(Seq(1))))
-    // An over-limit string's document is too large for the single pass, so repeat each `[*]` case
-    // with an oversized exponent, whose document the single pass reads.
-    val exponentCases = cases.collect {
-      case (json, "$[*]", columns, expected) if json.contains(big) =>
-        (json.replace("\"" + big + "\"", "1e9999999999"), "$[*]", columns, expected)
-    }
-    for {
-      (json, rowPath, columns, expected) <- cases ++ exponentCases
-      streamRows <- Seq(true, false)
-      errorMode <- Seq(JsonTableErrorMode.NullOnError, JsonTableErrorMode.ErrorOnError)
-    } {
-      withSQLConf(SQLConf.JSON_TABLE_STREAM_ROWS.key -> streamRows.toString) {
-        val jsonTable = JsonTable(BoundReference(0, StringType, nullable = true), rowPath, columns,
-          errorMode, Some("UTC"))
-        val rows = jsonTable.eval(InternalRow(UTF8String.fromString(json))).iterator.map { row =>
-          row.toSeq(columns.map(_.dataType)).map {
-            case s: UTF8String => s.toString
-            case v => v
-          }
-        }.toList
-        assert(rows == expected,
-          s"$rowPath ${columns.map(_.name)}, streamRows=$streamRows, $errorMode")
-      }
+    for ((json, rowPath, columns, expected) <- cases; errorMode <- errorModes) {
+      val rows = eval(jsonTable(rowPath, columns, errorMode), json).map { row =>
+        row.toSeq(columns.map(_.dataType)).map {
+          case s: UTF8String => s.toString
+          case v => v
+        }
+      }.toList
+      assert(rows == expected, s"$rowPath ${columns.map(_.name)}, $errorMode")
     }
   }
 }
