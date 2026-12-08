@@ -10394,12 +10394,15 @@ object SQLConf {
         "for unmatched source rows that reach the clause. Subquery and window " +
         "values, scalar Python or external UDFs in values or conditions, and queries excluding " +
         "ConstantFolding keep the Project plan and eager folding. A deferred condition also " +
-        "keeps Project when the ON expression may fail on rows the source filter rejects. " +
+        "keeps Project when ON or source-plan expressions may fail on rows the source filter " +
+        "rejects. " +
         "The probe can miss failures exposed by later optimizer rewrites, including those " +
         "for NULLIF and BETWEEN. Code generation can evaluate constant arguments, such as " +
         "the scale of round or bround, before any row selects the clause. The fallback can " +
-        "prevent source-condition pushdown, nested-field pruning of source columns and, " +
-        "with whole-stage code generation, elimination of subexpressions repeated in the " +
+        "prevent source-condition pushdown and filters inferred for the target, causing " +
+        "additional source or target partitions to be scanned. It can also prevent " +
+        "nested-field pruning of source columns and, with whole-stage code generation, " +
+        "elimination of subexpressions repeated in the " +
         "INSERT values or condition. It can also require an extra shuffle and sort to " +
         "satisfy the write's distribution and ordering, increasing scan, join, write and " +
         "per-row evaluation work. " +

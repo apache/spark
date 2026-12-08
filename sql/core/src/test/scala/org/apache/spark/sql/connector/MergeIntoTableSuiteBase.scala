@@ -32,6 +32,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, InsertOnlyMergeExec, MergeRowsExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec}
+import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{IntegerType, StringType}
@@ -2301,8 +2302,11 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        spark.range(1, 4).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary", "'hr' AS dep")
-          .createOrReplaceTempView("source")
+        // Keep source arithmetic total so the test exercises deferral of the action condition.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          spark.range(1, 4).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary", "'hr' AS dep")
+            .createOrReplaceTempView("source")
+        }
 
         val Seq(qe) = withQueryExecutionsCaptured(spark) {
           sql(
@@ -2362,8 +2366,12 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        spark.range(1, 4).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary",
-          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        val currentUser = sql("SELECT lower(current_user())").head().getString(0)
+        // Keep source arithmetic total; the MERGE action remains in ANSI mode.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          spark.range(1, 4).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary")
+            .withColumn("dep", lit(currentUser)).createOrReplaceTempView("source")
+        }
         val merge =
           s"""MERGE INTO $tableNameAsString t
              |USING source s ON t.pk = s.pk
@@ -2382,17 +2390,16 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           case LessThan(_, Literal(25L, _)) => true
           case _ => false
         }), qe.optimizedPlan.treeString)
-        val currentUser = sql("SELECT lower(current_user())").head().getString(0)
         val expected = Seq(Row(1, 100L, "hr"), Row(2, 20L, currentUser))
         checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
 
-        spark.range(3, 4).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
-          "concat('other:', lower(current_user())) AS dep").createOrReplaceTempView("source")
+        Seq((3, -1L, s"other:$currentUser")).toDF("pk", "salary", "dep")
+          .createOrReplaceTempView("source")
         sql(merge)
         checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
 
-        spark.range(3, 4).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
-          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        Seq((3, -1L, currentUser)).toDF("pk", "salary", "dep")
+          .createOrReplaceTempView("source")
         val error = intercept[SparkRuntimeException] {
           sql(merge)
         }
@@ -2414,8 +2421,9 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
-          "concat('other:', lower(current_user())) AS dep").createOrReplaceTempView("source")
+        val currentUser = sql("SELECT lower(current_user())").head().getString(0)
+        Seq((2, -1L, s"other:$currentUser")).toDF("pk", "salary", "dep")
+          .createOrReplaceTempView("source")
         val merge =
           s"""MERGE INTO $tableNameAsString t
              |USING source s ON t.pk = s.pk
@@ -2429,8 +2437,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
         assert(qe.analyzed.collect { case m: MergeRows => m }.nonEmpty == enabled)
         checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
 
-        spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
-          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        Seq((2, -1L, currentUser)).toDF("pk", "salary", "dep")
+          .createOrReplaceTempView("source")
         val error = intercept[SparkRuntimeException] {
           sql(merge)
         }
@@ -2488,6 +2496,133 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
              |""".stripMargin)
       }
       assert(error.getCondition == "INVALID_NON_DETERMINISTIC_EXPRESSIONS")
+    }
+  }
+
+  gridTest("single-insert MERGE retains guards on computed source expressions")(for {
+    enabled <- Seq(false, true)
+    kind <- Seq("cast", "UDF", "filter")
+  } yield (enabled, kind)) { case (enabled, kind) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("raw") {
+        withUserDefinedFunction("parse_merge_key" -> true) {
+          spark.udf.register("parse_merge_key", (code: String) => code.toLong)
+          createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING",
+            """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+          spark.range(1, 3).selectExpr("IF(id = 1, '2', 'n/a') AS code",
+            "IF(id = 1, lower(current_user()), concat('other:', current_user())) AS owner")
+            .createOrReplaceTempView("raw")
+          val source = kind match {
+            case "cast" => "SELECT CAST(code AS BIGINT) AS pk, owner FROM raw"
+            case "UDF" => "SELECT parse_merge_key(code) AS pk, owner FROM raw"
+            case "filter" => "SELECT 2L AS pk, owner FROM raw WHERE CAST(code AS BIGINT) > 0"
+          }
+          val Seq(qe) = withQueryExecutionsCaptured(spark) {
+            sql(
+              s"""MERGE INTO $tableNameAsString t
+                 |USING ($source) s ON t.pk = s.pk
+                 |WHEN NOT MATCHED AND s.owner = lower(current_user()) THEN
+                 | INSERT (pk, salary, dep) VALUES (s.pk, 0L, 'hr')
+                 |""".stripMargin)
+          }
+          assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
+          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+            Seq(Row(1L, 100L, "hr"), Row(2L, 0L, "hr")))
+        }
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE keeps interpreted predicate fallback")(for {
+    enabled <- Seq(false, true)
+    (wholeStage, maxFields, factory) <- Seq(
+      (false, 100, "FALLBACK"),
+      // Keep operators out of codegen stages even if column pruning narrows the source.
+      (true, 0, "FALLBACK"), (false, 100, "NO_CODEGEN"))
+  } yield (enabled, wholeStage, maxFields, factory)) {
+      case (enabled, wholeStage, maxFields, factory) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage.toString,
+        SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> maxFields.toString,
+        SQLConf.CODEGEN_FACTORY_MODE.key -> factory) {
+      withTempView("source") {
+        createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        spark.range(2, 3).selectExpr("id AS pk", "id AS salary", "'hr' AS dep")
+          .createOrReplaceTempView("source")
+        val merge =
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s ON t.pk = s.pk
+             |WHEN NOT MATCHED AND IF(s.salary >= 0, s.dep = 'hr',
+             | round(s.salary, CAST(1 DIV 0 AS INT)) > 0) THEN INSERT *
+             |""".stripMargin
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(merge)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.nonEmpty == enabled)
+        val expected = Seq(Row(1L, 100L, "hr"), Row(2L, 2L, "hr"))
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+
+        spark.range(-1, 0).selectExpr("id AS pk", "id AS salary", "'hr' AS dep")
+          .createOrReplaceTempView("source")
+        val error = intercept[SparkArithmeticException] {
+          sql(merge)
+        }
+        assert(error.getCondition == "DIVIDE_BY_ZERO")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE keeps collation-only casts of current_user in Project")(for {
+    enabled <- Seq(false, true)
+    withCondition <- Seq(false, true)
+  } yield (enabled, withCondition)) { case (enabled, withCondition) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING COLLATE UTF8_LCASE",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        val owner = sql("SELECT current_user()").head().getString(0)
+        Seq((2L, 20L, owner)).toDF("pk", "salary", "dep")
+          .selectExpr("pk", "salary", "dep COLLATE UTF8_LCASE AS dep")
+          .createOrReplaceTempView("source")
+        val condition = if (withCondition) "AND s.dep = current_user()" else ""
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s ON t.pk = s.pk
+               |WHEN NOT MATCHED $condition THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, s.salary, current_user())
+               |""".stripMargin)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1L, 100L, "hr"), Row(2L, 20L, owner)))
+      }
+    }
+  }
+
+  gridTest("MERGE accepts null-type conditions across row-level actions")(for {
+    clause <- Seq("MATCHED", "NOT MATCHED BY SOURCE")
+    action <- Seq("DELETE", "UPDATE SET salary = -1L")
+  } yield (clause, action)) { case (clause, action) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTempView("source") {
+        createAndInitTable("pk BIGINT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        val start = if (clause == "MATCHED") 1L else 2L
+        Seq((start, 10L, "hr")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+        val ref = if (clause == "MATCHED") "s.dep" else "t.dep"
+        sql(
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s ON t.pk = s.pk
+             |WHEN $clause AND assert_true($ref = 'hr') THEN $action
+             |""".stripMargin)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1L, 100L, "hr"))
+      }
     }
   }
 
@@ -2571,8 +2706,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary",
-          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        val owner = sql("SELECT lower(current_user())").head().getString(0)
+        Seq((2, 20L, owner)).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
         val Seq(qe) = withQueryExecutionsCaptured(spark) {
           sql(
             s"""MERGE INTO $tableNameAsString t
@@ -2714,7 +2849,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
       withTempView("source") {
         createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
           """{ "pk": 1, "salary": 100, "dep": "hr" }""")
-        spark.range(2, 10, 1, numPartitions = 2).selectExpr("CAST(id AS INT) AS pk")
+        spark.range(2, 10, 1, numPartitions = 2).selectExpr("TRY_CAST(id AS INT) AS pk")
           .createOrReplaceTempView("source")
         findMergeExec(
           s"""MERGE INTO $tableNameAsString t

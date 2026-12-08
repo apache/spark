@@ -125,9 +125,9 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   /**
    * Builds an append query, optionally keeping expressions with failing constants in MergeRows.
    *
-   * Keep the source filter and Project when a retained condition would expose a failable ON
-   * expression to additional rows. Otherwise, retain failed folds in MergeRows and push eligible
-   * conjuncts below the anti join.
+   * Keep the source filter and Project when a retained condition would expose failable ON or
+   * source expressions to additional rows. Otherwise, retain failed folds in MergeRows and push
+   * eligible conjuncts below the anti join.
    */
   private def buildSingleInsertOnlyMergeQuery(
       relation: DataSourceV2Relation,
@@ -154,8 +154,10 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       case None => splitRejectedInsertCondition(condition)
     }
 
-    val preserveSourceFilter =
-      remainingCondition.nonEmpty && !ExprUtils.canEvaluateUnconditionally(cond)
+    val preserveSourceFilter = remainingCondition.nonEmpty &&
+      (!ExprUtils.canEvaluateUnconditionally(cond) || source.exists { plan =>
+        plan.expressions.exists(e => !ExprUtils.canEvaluateUnconditionally(trimAliases(e)))
+      })
     val sourceCondition = if (preserveSourceFilter) insertAction.condition else pushedCondition
     val filteredSource = sourceCondition.map { insertCond =>
       Filter(toBooleanCondition(insertCond), source)
@@ -264,7 +266,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     try {
       val replaced = ReplaceExpressions.replace(expression)
       val withCurrentTime = ComputeCurrentTime.applyForExpression(replaced)
-      if (hasFoldableCurrentLike(withCurrentTime)) return None
+      if (hasUnsafeCurrentLikeFold(withCurrentTime)) return None
       val rewritten = SpecialDatetimeValues.applyForExpression(withCurrentTime)
       val failed = java.util.Collections.newSetFromMap(
         new java.util.IdentityHashMap[Expression, java.lang.Boolean]())
@@ -288,18 +290,18 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
   }
 
-  private def hasFoldableCurrentLike(expression: Expression): Boolean = {
-    var hasFoldable = false
-    // Probe foldability without evaluating or resolving the current catalog, database, path
-    // and user functions in analysis.
+  private def hasUnsafeCurrentLikeFold(expression: Expression): Boolean = {
+    var hasUnsafeFold = false
+    // Probe potentially failing folds without resolving the current catalog, database, path
+    // and user functions. Total operations such as collation-only casts can keep Project.
     expression.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
       case current if current.children.isEmpty =>
         Literal.create(null, current.dataType)
-      case e if e.foldable =>
-        hasFoldable = true
+      case e if e.foldable && !e.isTotal =>
+        hasUnsafeFold = true
         e
     }
-    hasFoldable
+    hasUnsafeFold
   }
 
   // build a rewrite plan for sources that support replacing groups of data (e.g. files, partitions)
@@ -642,21 +644,22 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
   // converts a MERGE action into an instruction on top of the joined plan for group-based plans
   private def toInstruction(action: MergeAction, metadataAttrs: Seq[Attribute]): Instruction = {
+    val condition = toBooleanCondition(action.condition.getOrElse(TrueLiteral))
     action match {
-      case UpdateAction(cond, assignments, _) =>
+      case UpdateAction(_, assignments, _) =>
         val rowValues = assignments.map(_.value)
         val metadataValues = nullifyMetadataOnUpdate(metadataAttrs)
         val output = Seq(Literal(UPDATE_OPERATION)) ++ rowValues ++ metadataValues
-        Keep(Update, cond.getOrElse(TrueLiteral), output)
+        Keep(Update, condition, output)
 
-      case DeleteAction(cond) =>
-        Discard(cond.getOrElse(TrueLiteral))
+      case DeleteAction(_) =>
+        Discard(condition)
 
-      case InsertAction(cond, assignments) =>
+      case InsertAction(_, assignments) =>
         val rowValues = assignments.map(_.value)
         val metadataValues = metadataAttrs.map(attr => Literal(null, attr.dataType))
         val output = Seq(Literal(INSERT_OPERATION)) ++ rowValues ++ metadataValues
-        Keep(Insert, cond.getOrElse(TrueLiteral), output)
+        Keep(Insert, condition, output)
 
       case other =>
         throw new AnalysisException(
@@ -674,23 +677,24 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       originalRowIdValues: Seq[Alias],
       splitUpdates: Boolean): Instruction = {
 
+    val condition = toBooleanCondition(action.condition.getOrElse(TrueLiteral))
     action match {
-      case UpdateAction(cond, assignments, _) if splitUpdates =>
+      case UpdateAction(_, assignments, _) if splitUpdates =>
         val output = deltaDeleteOutput(rowAttrs, rowIdAttrs, metadataAttrs, originalRowIdValues)
         val otherOutput = deltaReinsertOutput(assignments, metadataAttrs, originalRowIdValues)
-        Split(cond.getOrElse(TrueLiteral), output, otherOutput)
+        Split(condition, output, otherOutput)
 
-      case UpdateAction(cond, assignments, _) =>
+      case UpdateAction(_, assignments, _) =>
         val output = deltaUpdateOutput(assignments, metadataAttrs, originalRowIdValues)
-        Keep(Update, cond.getOrElse(TrueLiteral), output)
+        Keep(Update, condition, output)
 
-      case DeleteAction(cond) =>
+      case DeleteAction(_) =>
         val output = deltaDeleteOutput(rowAttrs, rowIdAttrs, metadataAttrs, originalRowIdValues)
-        Keep(Delete, cond.getOrElse(TrueLiteral), output)
+        Keep(Delete, condition, output)
 
-      case InsertAction(cond, assignments) =>
+      case InsertAction(_, assignments) =>
         val output = deltaInsertOutput(assignments, metadataAttrs, originalRowIdValues)
-        Keep(Insert, cond.getOrElse(TrueLiteral), output)
+        Keep(Insert, condition, output)
 
       case other =>
         throw new AnalysisException(
