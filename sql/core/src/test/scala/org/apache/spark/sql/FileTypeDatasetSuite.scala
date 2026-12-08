@@ -467,6 +467,24 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
           }
         }
       }
+      withTempView("v_nested") {
+        sql("CREATE TEMPORARY VIEW v_nested AS SELECT map('k', f) AS m, array(f) AS files FROM v")
+        Seq("false", "true").foreach { singlePass =>
+          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+            Seq("m.k" -> "v_nested.m['k']", "files.uri" -> "v_nested.files['uri']")
+              .foreach { case (except, column) =>
+                checkError(
+                  exception = intercept[AnalysisException](
+                    sql(s"SELECT * EXCEPT ($except) FROM v_nested")),
+                  condition = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+                  sqlState = Some("428H2"),
+                  parameters = Map("columnName" -> column, "dataType" -> "\"FILE\""),
+                  queryContext = Array(ExpectedContext(s"* EXCEPT ($except)", 7,
+                    s"* EXCEPT ($except)".length + 6)))
+              }
+          }
+        }
+      }
       checkAnswer(sql("SELECT * EXCEPT (f) FROM v"), Row(1, Row(f2, 1)))
       checkAnswer(sql("SELECT * EXCEPT (s.n) FROM v"), Row(1, f2, Row(f2)))
     }

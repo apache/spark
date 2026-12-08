@@ -754,7 +754,7 @@ case class UnresolvedStarExceptOrReplace(
       case e: NamedExpression => e -> nestedColumn
       case other: ExtractValue => throw new AnalysisException(
         errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
-        messageParameters = Map("columnName" -> other.sql, "dataType" -> other.dataType.toString))
+        messageParameters = Map("columnName" -> other.sql, "dataType" -> toSQLType(other.dataType)))
     }
     // An exceptPair represents the column in expandedCols along with the path of a nestedColumn
     // that should be except-ed. Consider two examples:
