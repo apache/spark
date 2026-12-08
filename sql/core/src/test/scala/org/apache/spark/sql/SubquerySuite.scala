@@ -4227,7 +4227,7 @@ class SubquerySuite extends SharedSparkSession
 
       // The join-condition arm reaches the router only when it runs at all, which is what
       // decorrelatePredicateSubqueriesInJoinPredicate gates; with it disabled the subquery stays
-      // in the join condition, which is pre-existing behaviour this PR does not change.
+      // in the join condition, as it did before SPARK-59351.
       withSQLConf(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true") {
         checkAnswer(
           sql(s"SELECT t1.a FROM t1 JOIN t6 ON t1.a = t6.b AND $exists"), Row(1) :: Nil)
@@ -4235,7 +4235,7 @@ class SubquerySuite extends SharedSparkSession
     }
 
     // An uncorrelated carried NOT IN with a nullable comparison is left in the existence-join
-    // condition, as at the merge base, wherever the join-condition rewrite does not reach it:
+    // condition, as before SPARK-59351, wherever the join-condition rewrite does not reach it:
     // InSubqueryExec evaluates it three-valued and no null-aware nested-loop join is built. The
     // NULL in t3n makes it unknown for every c1, so only a = c1 can hold.
     withTempView("t1", "t2", "t3n") {
@@ -4254,6 +4254,39 @@ class SubquerySuite extends SharedSparkSession
       }
       // Under the default configuration it is routed, null-aware, with the same answer.
       checkAnswer(sql(query), Row(1) :: Nil)
+    }
+
+    // A carried EXISTS is routed as well: with the join-condition rewrite disabled nothing else
+    // reaches it, and left in place it would reach execution as an unevaluable Exists. No k of
+    // t4x equals any c1, so only a = c1 holds.
+    withTempView("t1", "t2", "t4x", "t3") {
+      Seq(1, 2, 3).toDF("a").persist().createOrReplaceTempView("t1")
+      Seq(1, 8, 9).toDF("c1").persist().createOrReplaceTempView("t2")
+      Seq(5).toDF("k").persist().createOrReplaceTempView("t4x")
+      Seq(10).toDF("col1").persist().createOrReplaceTempView("t3")
+      Seq("true", "false").foreach { conf =>
+        withSQLConf(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> conf) {
+          checkAnswer(
+            sql("""SELECT * FROM t1 WHERE a > 100 OR EXISTS (SELECT 1 FROM t2
+                  |  WHERE a = c1 OR EXISTS (SELECT 1 FROM t4x WHERE k = c1))""".stripMargin),
+            Row(1) :: Nil)
+        }
+      }
+
+      // An uncorrelated carried IN reading both inputs of its existence join loses nothing in
+      // place, so it is left there rather than rejected, and with a setting off nothing rewrites
+      // it later: InSubqueryExec evaluates it. a + c1 = 10 holds for (1, 9) and (2, 8).
+      Seq(
+        SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key,
+        SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key).foreach { key =>
+        withSQLConf(key -> "false") {
+          checkAnswerInPlace(
+            """SELECT * FROM t1 WHERE a > 100 OR EXISTS (SELECT 1 FROM t2
+              |  WHERE a = c1 OR (a + c1) IN (SELECT col1 FROM t3))""".stripMargin,
+            Row(1) :: Row(2) :: Nil,
+            existenceJoins = 1)
+        }
+      }
     }
   }
 
@@ -4287,7 +4320,7 @@ class SubquerySuite extends SharedSparkSession
     // (NOT s.b) = s2.f is unknown as well and only a = 1 survives; a positive rewrite of the IN
     // under the NOT makes it TRUE and keeps -1. Under the default configuration the
     // join-condition rewrite does exactly that afterwards, which is SPARK-59862, so only the
-    // settings where the merge base answered correctly are asserted.
+    // settings that were answered correctly before SPARK-59351 are asserted.
     withTempView("s1", "s2", "s3") {
       Seq(Some(1), Some(-1), None).toDF("a").persist().createOrReplaceTempView("s1")
       Seq((1, true)).toDF("c1", "f").persist().createOrReplaceTempView("s2")
@@ -4332,9 +4365,9 @@ class SubquerySuite extends SharedSparkSession
   }
 
   test("SPARK-59351: carried unknown-result rejection is limited to the subquery-plan route") {
-    // On the routes that predate this change the carried IN below was answered, and it is not
+    // On the routes that predate SPARK-59351 the carried IN below was answered, and it is not
     // rejected. It is left in the existence-join condition, so with the join-condition rewrite
-    // disabled InSubqueryExec gives the three-valued answer, as at the merge base: the NULL in t3
+    // disabled InSubqueryExec gives the three-valued answer, as before SPARK-59351: the NULL in t3
     // matches nothing, so the IN is unknown, `<=> false` is FALSE and only a = c1 holds, where a
     // two-valued rewrite would make it TRUE and return every row. Under the default configuration
     // that rewrite makes it two-valued, which is SPARK-59862, so only the absence of a rejection
@@ -4375,7 +4408,7 @@ class SubquerySuite extends SharedSparkSession
     // Filter: any later subquery conjunct wraps it, in its own join or, for the generic arm, in a
     // Filter over it, and the top-down pass then reaches it in the `case j: Join` arm, where a
     // residual whose unknown is observable is rewritten two-valued under the default
-    // configuration. That is pre-existing behaviour, built the same way at the merge base, and
+    // configuration. That is how it was built before SPARK-59351 as well, and
     // only its truth-only counterpart is covered at the end of this test.
     withTempView("t1", "t2", "t3", "t3n", "t4n") {
       Seq(1, 2, 3).toDF("a").persist().createOrReplaceTempView("t1")
@@ -4417,7 +4450,7 @@ class SubquerySuite extends SharedSparkSession
           "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT", query)
       }
 
-      // A truth-only one is kept as well, as at the merge base, rather than rewritten into an
+      // A truth-only one is kept as well, as before SPARK-59351, rather than rewritten into an
       // existence join: for a NOT IN with a nullable comparison that join would be null-aware,
       // with no equi key, and so a nested-loop join over t2 and the nested list. t3 holds no
       // NULL, so c1 NOT IN (SELECT col1 FROM t3) holds for every c1 and drops row 1.
@@ -4453,7 +4486,6 @@ class SubquerySuite extends SharedSparkSession
         Seq(SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "false")
       ).foreach { confs =>
         withSQLConf(confs: _*) {
-          checkAnswer(sql(followed), Row(1) :: Row(2) :: Row(3) :: Nil)
           val df = sql(stayingUp)
           // The fixture only covers the Filter that stays up if it is planned above the anti join.
           val stayUp = df.queryExecution.optimizedPlan.collectFirst {
@@ -4461,8 +4493,195 @@ class SubquerySuite extends SharedSparkSession
           }
           assert(stayUp.nonEmpty, s"expected a Filter above the anti join in\n" +
             df.queryExecution.optimizedPlan)
-          checkAnswer(df, Row(1) :: Row(2) :: Row(3) :: Nil)
+          Seq(followed, stayingUp).foreach { query =>
+            if (confs.isEmpty) {
+              checkAnswer(sql(query), Row(1) :: Row(2) :: Row(3) :: Nil)
+            } else {
+              // Nothing rewrites the nested NOT IN later, so it is kept rather than rewritten
+              // into a null-aware existence join, which would give the same answer.
+              checkAnswerInPlace(query, Row(1) :: Row(2) :: Row(3) :: Nil)
+            }
+          }
         }
+      }
+
+      // A value-position nested IN is kept under a wrapped NOT IN as well, rather than rejected.
+      // With a setting off nothing rewrites it later and InSubqueryExec gives the three-valued
+      // answer: `<=> false` is FALSE where the IN is unknown, so the list is c1 > a and every row
+      // survives. Under the default configuration the join-condition rewrite makes it two-valued,
+      // as before SPARK-59351 (SPARK-59862), so only the absence of a rejection is asserted there.
+      val wrappedValuePosition =
+        """SELECT * FROM t1
+          |WHERE a NOT IN (SELECT c1 FROM t2
+          |  WHERE c1 > a OR (c1 IN (SELECT col1 FROM t3n)) <=> false)
+          |AND EXISTS (SELECT 1 FROM t2 WHERE c1 >= a)""".stripMargin
+      sql(wrappedValuePosition).collect()
+      Seq(
+        SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key,
+        SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key).foreach { key =>
+        withSQLConf(key -> "false") {
+          checkAnswerInPlace(wrappedValuePosition, Row(1) :: Row(2) :: Row(3) :: Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-59351: a NOT IN leaves what the join-condition rewrite reaches to that rewrite") {
+    // The NOT IN arm decides what it leaves in its anti-join condition from whether the
+    // join-condition rewrite reaches that condition later: certainly when a later conjunct wraps
+    // the anti join, possibly when the Filter is in the plan of a sub-query that the enclosing
+    // query may inline into a join, and per unit from what that rewrite collects.
+    withTempView("t0", "t1", "t2", "t3n", "t4n", "t4", "t5n") {
+      Seq(1, 2).toDF("x").persist().createOrReplaceTempView("t0")
+      Seq(1, 2, 3).toDF("a").persist().createOrReplaceTempView("t1")
+      Seq(1, 8, 9).toDF("c1").persist().createOrReplaceTempView("t2")
+      // The NULL matches no c1, so a nested NOT IN over t3n is unknown for every row of t2.
+      Seq(Some(3), None).toDF("col1").persist().createOrReplaceTempView("t3n")
+      // Nullable, but holding no NULL.
+      Seq((Some(3), 1), (Some(9), 8)).toDF("col1", "k").persist().createOrReplaceTempView("t4n")
+      Seq((9, 7)).toDF("col1", "k").persist().createOrReplaceTempView("t4")
+      Seq(Some(3), None).toDF("y").persist().createOrReplaceTempView("t5n")
+      val allSettings = Seq(
+        Seq.empty,
+        Seq(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "false"),
+        Seq(SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "false"))
+
+      // Certainly reached: a correlated value-position nested IN is left for the join-condition
+      // rewrite, which answers it as before SPARK-59351, rather than rejected. With that rewrite
+      // disabled nothing would evaluate its correlation, so it is still rejected. It holds for
+      // no c1, so `<=> false` holds for every c1 and the NOT IN list is a = c1, keeping 2 and 3.
+      Seq(
+        "AND EXISTS (SELECT 1 FROM t2 WHERE c1 >= a)",
+        "AND IF(a > 100, raise_error('unreachable'), true)").foreach { wrapper =>
+        val query =
+          s"""SELECT * FROM t1
+             |WHERE a NOT IN (SELECT c1 FROM t2
+             |  WHERE a = c1 OR ((c1 IN (SELECT col1 FROM t4n WHERE k = c1)) <=> false))
+             |$wrapper""".stripMargin
+        checkAnswer(sql(query), Row(2) :: Row(3) :: Nil)
+        withSQLConf(SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "false") {
+          checkAnswer(sql(query), Row(2) :: Row(3) :: Nil)
+        }
+        withSQLConf(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "false") {
+          val e = intercept[AnalysisException](sql(query).collect())
+          assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+            "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT", wrapper)
+        }
+      }
+
+      // Only possibly reached, inside the plan of an enclosing sub-query, the same correlated IN
+      // is rejected: the rule cannot tell whether that sub-query will be inlined, and left in
+      // place without the join-condition rewrite it would lose its correlation. Unlike the cases
+      // above, this was answered before SPARK-59351 and now fails, unless the rewrite against the
+      // owning plan is disabled.
+      val enclosed =
+        """SELECT * FROM t0 WHERE x IN (SELECT a FROM t1
+          |  WHERE a NOT IN (SELECT c1 FROM t2
+          |    WHERE a = c1 OR ((c1 IN (SELECT col1 FROM t4n WHERE k = c1)) <=> false)))"""
+          .stripMargin
+      val enclosedError = intercept[AnalysisException](sql(enclosed).collect())
+      assert(enclosedError.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+        "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT")
+      withSQLConf(SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "false") {
+        checkAnswer(sql(enclosed), Row(2) :: Nil)
+      }
+
+      // Certainly reached, the existence join built for a truth-only correlated nested IN routes
+      // what it carries as on the routes that predate SPARK-59351, without the unknown-result
+      // rejection: the value-position IN it carries is answered rather than rejected.
+      sql(
+        """SELECT * FROM t1
+          |WHERE a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR c1 IN (
+          |  SELECT col1 FROM t4 WHERE k = c1 OR ((col1 IN (SELECT y FROM t5n)) <=> false)))
+          |AND EXISTS (SELECT 1 FROM t2 WHERE c1 >= a)""".stripMargin).collect()
+
+      // Possibly reached: the NOT IN is the last conjunct of the plan of an enclosing IN or
+      // EXISTS sub-query, whose rewrite inlines that plan, so its truth-only nested NOT IN is
+      // rewritten null-aware rather than kept for the join-condition rewrite to rewrite
+      // positively. The nested NOT IN is unknown for every c1, so every row of t1 survives.
+      val notIn =
+        "a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR c1 NOT IN (SELECT col1 FROM t3n))"
+      allSettings.foreach { confs =>
+        withSQLConf(confs: _*) {
+          checkAnswer(
+            sql(s"SELECT * FROM t0 WHERE x IN (SELECT a FROM t1 WHERE $notIn)"),
+            Row(1) :: Row(2) :: Nil)
+          checkAnswer(
+            sql(s"SELECT * FROM t0 WHERE EXISTS (SELECT 1 FROM t1 WHERE a = x AND $notIn)"),
+            Row(1) :: Row(2) :: Nil)
+          // An uncorrelated scalar sub-query is never inlined, and is answered either way.
+          checkAnswer(sql(s"SELECT (SELECT count(*) FROM t1 WHERE $notIn)"), Row(3))
+        }
+      }
+
+      // Per unit: a nested NOT IN whose correlated condition BooleanSimplification removed keeps
+      // its outer attributes, so the join-condition rewrite collects it as correlated even with
+      // the rewrite of uncorrelated IN sub-queries disabled, and rewrites it positively. It is
+      // therefore not kept where that rewrite reaches it, both by the NOT IN arm and on the
+      // Filter-predicate route. Over t3n the nested NOT IN is unknown for every c1.
+      withSQLConf(SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "false") {
+        val simplified = "c1 NOT IN (SELECT col1 FROM t3n WHERE col1 = c1 OR true)"
+        checkAnswer(
+          sql(
+            s"""SELECT a FROM t1 WHERE a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR $simplified)
+               |AND EXISTS (SELECT 1 FROM t2 WHERE c1 >= a)""".stripMargin),
+          Row(1) :: Row(2) :: Row(3) :: Nil)
+        checkAnswer(
+          sql(s"SELECT a FROM t1 WHERE a > 100 OR EXISTS (SELECT 1 FROM t2 " +
+            s"WHERE a = c1 OR $simplified)"),
+          Row(1) :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-59351: disabling the rewrite against the owning plan restores the outer route") {
+    // With spark.sql.optimizer.rewriteNestedSubqueriesAgainstOwningPlan.enabled off, every
+    // existential subquery nested in a hoisted condition is rewritten against the outer plan, as
+    // before SPARK-59351: the nested IN below references only the subquery plan, so its existence
+    // join on the outer plan references an attribute neither of its inputs produces, and the
+    // query fails at execution as it did then.
+    withTempView("t1", "t2", "t3", "t4") {
+      Seq(1, 2, 3).toDF("a").persist().createOrReplaceTempView("t1")
+      Seq(1, 8, 9).toDF("c1").persist().createOrReplaceTempView("t2")
+      Seq(3, 9).toDF("col1").persist().createOrReplaceTempView("t3")
+      Seq((1, 9), (9, 1)).toDF("col1", "k").persist().createOrReplaceTempView("t4")
+      val query =
+        """SELECT * FROM t1 WHERE EXISTS (
+          |  SELECT 1 FROM t2 WHERE a = c1 OR c1 IN (SELECT col1 FROM t3))""".stripMargin
+      checkAnswerAndPlan(query, Row(1) :: Row(2) :: Row(3) :: Nil)
+      withSQLConf(SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "false") {
+        val plan = sql(query).queryExecution.optimizedPlan
+        val existenceJoin = plan.collectFirst {
+          case j: Join if j.joinType.isInstanceOf[ExistenceJoin] => j
+        }
+        assert(existenceJoin.exists(_.missingInput.nonEmpty),
+          s"expected the existence join on the outer plan, missing c1, in\n$plan")
+        val e = intercept[Exception](sql(query).collect())
+        assert(e.getMessage.contains("INTERNAL_ERROR") || e.getMessage.contains("Couldn't find"),
+          e.getMessage)
+      }
+
+      // A nested IN referencing both queries through its own correlation is rejected only by the
+      // routing, so with it disabled that rejection does not fire.
+      val bothPlans =
+        """SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2
+          |  WHERE a = c1 OR a IN (SELECT col1 FROM t4 WHERE k = c1))""".stripMargin
+      val rejected = intercept[AnalysisException](sql(bothPlans).collect())
+      assert(rejected.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+        "NESTED_SUBQUERY_REFERENCING_OUTER_AND_INNER_QUERY")
+      withSQLConf(SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "false") {
+        val e = intercept[Exception](sql(bothPlans).collect())
+        assert(!e.getMessage.contains("NESTED_SUBQUERY_REFERENCING_OUTER_AND_INNER_QUERY"),
+          e.getMessage)
+      }
+
+      // A correlated IN carried by an EXISTS on the Filter-predicate route is not routed by the
+      // carried router either, and is left to the join-condition rewrite as it was then.
+      withSQLConf(SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "false") {
+        checkAnswer(
+          sql("""SELECT * FROM t1 WHERE a > 100 OR EXISTS (SELECT 1 FROM t2
+                |  WHERE a = c1 OR c1 IN (SELECT col1 FROM t4 WHERE k = c1))""".stripMargin),
+          Row(1) :: Nil)
       }
     }
   }
@@ -4554,6 +4773,33 @@ class SubquerySuite extends SharedSparkSession
             s"SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE a = c1 OR $predicate)",
             Row(1) :: Nil)
         }
+
+      // The same positions where nothing folds them first, so the guard meets them as written.
+      // An IF predicate, a CASE WHEN condition and the operand of `TRUE <=>` observe only truth,
+      // so these are rewritten: the IN is unknown, so each takes its other branch or is FALSE,
+      // and only a = c1 holds. Under a NOT that is not directly over the IN, unknown is
+      // observable, so the IN in the result branch of the IF below is rejected rather than
+      // rewritten, which would make NOT FALSE out of NOT unknown and return every row.
+      Seq(
+        "IF(c1 IN (SELECT col1 FROM t3n), c1 > 5, c1 < 0)",
+        "CASE WHEN c1 IN (SELECT col1 FROM t3n) THEN c1 > 5 ELSE c1 < 0 END",
+        "true <=> (c1 IN (SELECT col1 FROM t3n))").foreach { predicate =>
+        checkAnswerAndPlan(
+          s"SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE a = c1 OR $predicate)",
+          Row(1) :: Nil)
+      }
+      Seq("true", "false").foreach { decorrelateInJoinCondition =>
+        withSQLConf(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key ->
+          decorrelateInJoinCondition) {
+          val e = intercept[AnalysisException] {
+            sql("""SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2
+                  |  WHERE a = c1 OR NOT IF(c1 > 0, c1 IN (SELECT col1 FROM t3n), false))"""
+              .stripMargin).collect()
+          }
+          assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+            "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT")
+        }
+      }
 
       // The unknown can come from the compared value rather than from the subquery column.
       // spark.sql.legacy.inSubqueryNullability makes InSubquery.nullable ignore the

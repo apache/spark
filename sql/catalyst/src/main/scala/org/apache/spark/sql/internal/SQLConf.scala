@@ -9520,6 +9520,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN =
+    buildConf("spark.sql.optimizer.rewriteNestedSubqueriesAgainstOwningPlan.enabled")
+      .internal()
+      .doc("When true, an EXISTS or IN subquery nested in the correlated condition of another " +
+        "predicate subquery is rewritten against the plan that produces the attributes it " +
+        "references, which is the plan of the subquery it is nested in when it references only " +
+        "that one, and one that cannot be rewritten correctly is rejected. When false, every " +
+        "such subquery is rewritten against the outer plan, as before SPARK-59351, which can " +
+        "fail with an internal error when it references the plan of the subquery it is nested in.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(true)
+
   val EXCLUDE_SUBQUERY_EXP_REFS_FROM_REMOVE_REDUNDANT_ALIASES =
     buildConf("spark.sql.optimizer.excludeSubqueryRefsFromRemoveRedundantAliases.enabled")
       .internal()
