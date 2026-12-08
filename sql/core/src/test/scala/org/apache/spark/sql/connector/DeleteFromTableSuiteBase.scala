@@ -1110,6 +1110,28 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(4, 400, "software") :: Nil)
   }
 
+  test("delete target is not replaced by a same-named recursive CTE") {
+    createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+      """{ "pk": 1, "salary": 100, "dep": "hr" }
+        |{ "pk": 2, "salary": 200, "dep": "software" }
+        |{ "pk": 3, "salary": 300, "dep": "hr" }
+        |""".stripMargin)
+    // Make the unqualified table name resolve to the target table.
+    sql(s"USE cat.${namespace.mkString(".")}")
+    val target = ident.name
+
+    // The recursive CTE shadows the target table name only inside its own body and the
+    // subquery, where it returns 1 and 2. The statement must delete these rows from the table it
+    // names.
+    sql(
+      s"""WITH RECURSIVE $target(pk) AS (
+         |  SELECT 1 UNION ALL SELECT pk + 1 FROM $target WHERE pk < 2
+         |) DELETE FROM $target WHERE pk IN (SELECT pk FROM $target)
+         |""".stripMargin)
+    assertLastTransactionWriteLoadOptions()
+    checkAnswer(sql(s"SELECT pk FROM $tableNameAsString"), Row(3) :: Nil)
+  }
+
   test("delete target that matches only a CTE is not found") {
     sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, salary INT, dep STRING)")
     sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10, 'hr'), (2, 20, 'software')")
