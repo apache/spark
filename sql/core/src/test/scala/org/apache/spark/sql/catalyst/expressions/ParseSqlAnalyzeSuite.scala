@@ -1544,7 +1544,7 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("ANALYZE supplied session variables shadow persisted ones without mutating them") {
+  test("ANALYZE supplied session variables shadow declared ones without mutating them") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       sql("DECLARE VARIABLE parse_sql_shadow_v INT DEFAULT 1")
       try {
@@ -1589,7 +1589,10 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
       assert(hit \ "analyze_success" === JBool(true), json)
       assert(hit \ "select_list" === JArray(List(
         JObject("name" -> JArray(List(JString("x"))), "type" -> jsonString))), json)
-      assert(miss \ "analyze_success" === JBool(false), json)
+      // A one-part reference names the supplied local by its last part, as a procedure body does.
+      assert(miss \ "analyze_success" === JBool(true), json)
+      assert(miss \ "select_list" === JArray(List(
+        JObject("name" -> JArray(List(JString("x"))), "type" -> jsonString))), json)
     }
   }
 
@@ -2346,13 +2349,18 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("ANALYZE rejects CHANGES reads on a supplied persistent stand-in") {
+  test("ANALYZE rejects CHANGES reads on a supplied persistent or global temp stand-in") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
-      val overlay = "relations => array(named_struct('name', 'parse_sql_chg', 'schema', 'a INT'))"
-      val result = evalCall(
-        "SELECT parse_sql('SELECT * FROM parse_sql_chg CHANGES FROM VERSION 0', " +
-          s"'ANALYZE', $overlay)").head
-      assert(errorClass(result) === JString("UNSUPPORTED_FEATURE.TABLE_OPERATION"), result)
+      Seq(
+        ("parse_sql_chg", "SELECT * FROM parse_sql_chg CHANGES FROM VERSION 0"),
+        ("global_temp.parse_sql_chg",
+          "SELECT * FROM global_temp.parse_sql_chg CHANGES FROM VERSION 0")
+      ).foreach { case (supplied, query) =>
+        val overlay = s"relations => array(named_struct('name', '$supplied', 'schema', 'a INT'))"
+        val result = evalCall(s"SELECT parse_sql('$query', 'ANALYZE', $overlay)").head
+        assert(errorClass(result) ===
+          JString("UNSUPPORTED_FEATURE.CHANGE_DATA_CAPTURE_ON_RELATION"), result)
+      }
     }
   }
 
@@ -2444,6 +2452,146 @@ class ParseSqlAnalyzeSuite extends QueryTest with SharedSparkSession {
         }
         // The stand-in must not outlive the call: the real table reads as before.
         checkAnswer(sql("SELECT a FROM parse_sql_leak"), Row(1))
+      }
+    }
+  }
+
+  test("ANALYZE rejects a time-travel read of a supplied persistent stand-in") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val overlay =
+        "relations => array(named_struct('name', 'parse_sql_tt_p', 'schema', 'b STRING'))"
+      val result = evalCall(
+        "SELECT parse_sql('SELECT * FROM parse_sql_tt_p VERSION AS OF 3', 'ANALYZE', " +
+          s"$overlay)").head
+      assert(errorClass(result) === JString("UNSUPPORTED_FEATURE.TIME_TRAVEL"), result)
+    }
+  }
+
+  test("ANALYZE reports a repeated relation, variable or named marker on every statement") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val relations = "relations => array(named_struct('name', 't', 'schema', 'a INT'), " +
+        "named_struct('name', 'spark_catalog.default.t', 'schema', 'b STRING'))"
+      val byRelation = evalCall(s"SELECT parse_sql('SELECT 1; SELECT 2', 'ANALYZE', $relations)")
+      assert(byRelation.size == 2, byRelation)
+      byRelation.foreach { s =>
+        assert(errorClass(s) === JString("INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT"), s)
+      }
+
+      // `v` and `system.session.v` name one session variable.
+      val variables = "variables => array(named_struct('name', 'v', 'type', 'INT'), " +
+        "named_struct('name', 'system.session.v', 'type', 'INT'))"
+      val byVariable = evalCall(s"SELECT parse_sql('SELECT 1', 'ANALYZE', $variables)").head
+      assert(errorClass(byVariable) === JString("INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT"),
+        byVariable)
+
+      val namedMarkers = "parameter_markers => array(named_struct('name', 'x', 'type', 'INT'), " +
+        "named_struct('name', 'x', 'type', 'STRING'))"
+      val byMarker = evalCall(s"SELECT parse_sql('SELECT :x', 'ANALYZE', $namedMarkers)").head
+      assert(errorClass(byMarker) === JString("INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT"),
+        byMarker)
+
+      // Each `?` binds the next positional marker, so repeated `?` entries are valid.
+      val positional = "parameter_markers => array(named_struct('name', '?', 'type', 'INT'), " +
+        "named_struct('name', '?', 'type', 'STRING'))"
+      val ok = evalCall(s"SELECT parse_sql('SELECT ? AS a, ? AS b', 'ANALYZE', $positional)").head
+      assert(ok \ "analyze_success" === JBool(true), ok)
+      assert(ok \ "select_list" === typedColumns("a" -> jsonInt, "b" -> jsonString), ok)
+    }
+  }
+
+  test("ANALYZE names a supplied local by its last part in a one-part reference") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val proc = "variables => array(named_struct('name', 'proc.parm1', 'type', 'STRING'))"
+      val hit = evalCall(s"SELECT parse_sql('SELECT parm1 AS x', 'ANALYZE', $proc)").head
+      assert(hit \ "analyze_success" === JBool(true), hit)
+      assert(hit \ "select_list" === typedColumns("x" -> jsonString), hit)
+
+      // A supplied local is found before a session variable of the same name.
+      sql("DECLARE VARIABLE parse_sql_ul_v INT DEFAULT 1")
+      try {
+        val lbl = "variables => array(named_struct('name', 'lbl.parse_sql_ul_v', 'type', 'STRING'))"
+        val shadow = evalCall(
+          s"SELECT parse_sql('SELECT parse_sql_ul_v AS x', 'ANALYZE', $lbl)").head
+        assert(shadow \ "select_list" === typedColumns("x" -> jsonString), shadow)
+      } finally {
+        sql("DROP TEMPORARY VARIABLE parse_sql_ul_v")
+      }
+
+      val ambiguous = "variables => array(named_struct('name', 'a.p', 'type', 'INT'), " +
+        "named_struct('name', 'b.p', 'type', 'INT'))"
+      val amb = evalCall(s"SELECT parse_sql('SELECT p AS x', 'ANALYZE', $ambiguous)").head
+      assert(errorClass(amb) === JString("AMBIGUOUS_REFERENCE"), amb)
+
+      // EXECUTE IMMEDIATE payloads do not see supplied locals.
+      val dynamic = evalCall(
+        s"SELECT parse_sql('EXECUTE IMMEDIATE ''SELECT p AS x''', 'ANALYZE', $proc)").head
+      assert(dynamic \ "analyze_success" === JBool(false), dynamic)
+    }
+  }
+
+  test("ANALYZE with current_path does not check a current database dropped since USE") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      sql("CREATE DATABASE parse_sql_gone")
+      sql("USE parse_sql_gone")
+      sql("DROP DATABASE parse_sql_gone CASCADE")
+      try {
+        val r = evalCall(
+          "SELECT parse_sql('SELECT 1', 'ANALYZE', current_path => 'system.builtin')").head
+        assert(r \ "analyze_success" === JBool(true), r)
+      } finally {
+        sql("USE default")
+      }
+    }
+  }
+
+  test("ANALYZE fails the outer query for a NULL or blank context entry") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      Seq(
+        "relations => array(named_struct('name', 't', 'schema', 'a INT'), NULL)",
+        "relations => array(named_struct('name', ' ', 'schema', 'a INT'))",
+        "relations => array(named_struct('name', 't', 'schema', ' '))"
+      ).foreach { overlay =>
+        val e = intercept[Exception] {
+          spark.sql(s"SELECT parse_sql('SELECT 1', 'ANALYZE', $overlay)").collect()
+        }
+        assert(e.getMessage.contains("PARSE_SQL_CONTEXT"), e.getMessage)
+      }
+    }
+  }
+
+  test("ANALYZE reads a metric view's source from the catalog, as a view body does") {
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      withTable("parse_sql_mv_src") {
+        sql("CREATE TABLE parse_sql_mv_src (a INT, amount INT) USING parquet")
+        sql(
+          """CREATE VIEW parse_sql_mv WITH METRICS LANGUAGE YAML AS $$
+            |version: "0.1"
+            |source: parse_sql_mv_src
+            |dimensions:
+            |  - name: d
+            |    expr: a
+            |measures:
+            |  - name: m
+            |    expr: sum(amount)
+            |$$""".stripMargin)
+        try {
+          val overlay = "relations => array(named_struct('name', 'parse_sql_mv_src', " +
+            "'schema', 'a INT, amount STRING'))"
+          val measure = evalCall(
+            "SELECT parse_sql('SELECT MEASURE(m) AS x FROM parse_sql_mv', 'ANALYZE', " +
+              s"$overlay)").head
+          assert(measure \ "analyze_success" === JBool(true), measure)
+          // The measure sums the table's INT column, not the supplied STRING stand-in.
+          assert(measure \ "select_list" === typedColumns(
+            "x" -> jsonBigint), measure)
+          // Outside the view, the same name reads the supplied STRING column.
+          val direct = evalCall(
+            "SELECT parse_sql('SELECT amount AS y FROM parse_sql_mv_src', 'ANALYZE', " +
+              s"$overlay)").head
+          assert(direct \ "select_list" === typedColumns("y" -> jsonString), direct)
+        } finally {
+          sql("DROP VIEW parse_sql_mv")
+        }
       }
     }
   }

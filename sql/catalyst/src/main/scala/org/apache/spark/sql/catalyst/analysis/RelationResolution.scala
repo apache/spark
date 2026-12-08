@@ -404,23 +404,23 @@ class RelationResolution(
       identifier: Seq[String],
       finalTimeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
     val supplied = lookupSuppliedPersistentRelation(identifier)
-    // A stand-in is a batch schema-only relation: reject streaming reads and apply the
-    // time-travel write checks of the persistent lookup it eclipses.
+    // A stand-in is a batch schema-only relation, with no versions and no streaming source. A
+    // streaming read or a time-travel read of it fails, and a write target keeps the time-travel
+    // checks of the persistent lookup it eclipses.
     if (supplied.isDefined) {
-      if (u.isStreaming) {
-        expandIdentifier(identifier) match {
-          case CatalogAndIdentifier(catalog, ident) =>
+      expandIdentifier(identifier) match {
+        case CatalogAndIdentifier(catalog, ident) =>
+          if (u.isStreaming) {
             throw QueryCompilationErrors.unsupportedTableOperationError(
               catalog, ident, "either micro-batch or continuous scan")
-          case _ =>
-        }
-      }
-      if (u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
-        expandIdentifier(identifier) match {
-          case CatalogAndIdentifier(catalog, ident) =>
+          }
+          if (u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
             rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
-          case _ =>
-        }
+          } else if (finalTimeTravelSpec.nonEmpty) {
+            throw QueryCompilationErrors.timeTravelUnsupportedError(
+              toSQLId(ident.toQualifiedNameParts(catalog)))
+          }
+        case _ =>
       }
       return supplied
     }
@@ -587,12 +587,14 @@ class RelationResolution(
    * ChangelogTable, and return a DataSourceV2Relation.
    */
   def resolveChangelog(u: UnresolvedRelation, ctx: ChangelogContext): Option[LogicalPlan] = {
+    // A stand-in has no changelog, and the changelog lookup below never consults the supplied
+    // relations, so a CHANGES read of one fails here rather than reading the eclipsed object.
+    if (isSuppliedChangelogTarget(u)) {
+      throw QueryCompilationErrors.cdcUnsupportedOnRelationError(
+        toSQLId(u.multipartIdentifier))
+    }
     expandIdentifier(u.multipartIdentifier) match {
       case CatalogAndIdentifier(catalog, ident) =>
-        if (lookupSuppliedRelation(ident.toQualifiedNameParts(catalog)).isDefined) {
-          throw QueryCompilationErrors.unsupportedTableOperationError(
-            catalog, ident, "changelog")
-        }
         val tableCatalog = catalog.asTableCatalog
         val key = toChangelogCacheKey(catalog, ident, ctx, u.options)
         val changelogTable = changelogCache.getOrElseUpdate(key,
@@ -606,6 +608,28 @@ class RelationResolution(
         }
         Some(SubqueryAlias(catalog.name +: ident.asMultipartIdentifier, relation))
       case _ => None
+    }
+  }
+
+  /**
+   * Whether a CHANGES read of `u` names a supplied relation: a persistent stand-in under its
+   * qualified name, or a temp view stand-in under the identity a read of it resolves to.
+   */
+  private def isSuppliedChangelogTarget(u: UnresolvedRelation): Boolean = {
+    val parts = u.multipartIdentifier
+    if (SuppliedRelationRegistry.get().isEmpty) {
+      false
+    } else {
+      val persistent = expandIdentifier(parts) match {
+        case CatalogAndIdentifier(catalog, ident) =>
+          lookupSuppliedRelation(ident.toQualifiedNameParts(catalog)).isDefined
+        case _ => false
+      }
+      val sessionScoped = parts.length == 1 &&
+        lookupSuppliedRelation(SuppliedRelationRegistry.sessionIdentity(parts.head)).isDefined
+      persistent || sessionScoped ||
+        lookupSuppliedRelation(SuppliedRelationRegistry.canonicalize(catalogManager, parts))
+          .isDefined
     }
   }
 

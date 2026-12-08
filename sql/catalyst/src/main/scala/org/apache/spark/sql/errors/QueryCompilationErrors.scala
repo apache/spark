@@ -2584,6 +2584,15 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
           ambiguousReferences.map(ar => toSQLId(ar.qualifiedName)).sorted.mkString("[", ", ", "]")))
   }
 
+  /** A one-part variable name that names two supplied locals, as in `a.p` and `b.p` for `p`. */
+  def ambiguousSuppliedLocalError(name: Seq[String], candidates: Seq[Seq[String]]): Throwable = {
+    new AnalysisException(
+      errorClass = "AMBIGUOUS_REFERENCE",
+      messageParameters = Map(
+        "name" -> toSQLId(name),
+        "referenceNames" -> candidates.map(toSQLId(_)).sorted.mkString("[", ", ", "]")))
+  }
+
   def cannotUseIntervalTypeInTableSchemaError(): Throwable = {
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1183",

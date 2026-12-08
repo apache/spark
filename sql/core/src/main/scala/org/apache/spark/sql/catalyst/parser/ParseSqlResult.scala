@@ -83,8 +83,9 @@ object ParseSqlMode {
 }
 
 /**
- * Optional ANALYZE-only context for [[ParseSqlResult.fromSql]]. `None` inherits the
- * invoker session. A value applies to one call and never changes the session.
+ * Optional ANALYZE-only context for [[ParseSqlResult.fromSql]]. An absent value
+ * keeps the invoker's session setting. A value applies to one call and never
+ * changes the session.
  */
 case class ParseSqlAnalyzeContext(
     catalog: Option[String] = None,
@@ -102,8 +103,9 @@ object ParseSqlAnalyzeContext {
  * Parses a SQL batch string and returns a compact JSON array describing its
  * statements. `PARSE` mode is unresolved (no catalog resolution). `ANALYZE`
  * mode also types selected columns and fully qualifies relation / routine
- * names using the active session catalog. ANALYZE inherits the invoker's
- * current catalog, schema, and SQL path and does not change them.
+ * names using the active session catalog. ANALYZE uses the invoker's current
+ * catalog, schema, and SQL path unless the call gives its own, and never
+ * changes them.
  *
  * Uses a stock [[SparkSqlParser]] (ThreadLocal) so statement coverage matches
  * the default production parser (EXPLAIN / SET / ADD JAR / temp views / etc.).
@@ -167,9 +169,10 @@ object ParseSqlResult {
   private case class ParseFailed(errorObj: JObject) extends ParsedStatement
 
   /**
-   * Parse every statement, then analyze each against the invoker session.
-   * Statements are not executed, so one does not see the effect of an earlier
-   * one. Analysis failures stay JSON (`analyze_success` false) per statement.
+   * Parse every statement, then analyze each against the invoker session, or against the call's
+   * own catalog, schema and path when the context gives one. Statements are not executed, so one
+   * does not see the effect of an earlier one. Analysis failures stay JSON (`analyze_success`
+   * false) per statement.
    */
   private def analyzeBatch(
       statements: Seq[PositionedSqlStatement],
@@ -194,6 +197,10 @@ object ParseSqlResult {
     // A bad overlay spec is reported on every statement, like an analysis error.
     val overlays = try {
       val variables = context.variables.map(parseKnownVariable)
+      checkDistinctIdentities("variables",
+        variables.map(v => SuppliedVariableRegistry.canonicalize(v._1))
+          .zip(context.variables.map(_._1)),
+        SQLConf.get.resolver)
       val relations = context.relations.map { spec =>
         val (name, schema) = parseKnownRelation(spec)
         val identity = try {
@@ -205,7 +212,15 @@ object ParseSqlResult {
         }
         identity -> schema
       }
+      checkDistinctIdentities("relations",
+        relations.map(_._1).zip(context.relations.map(_._1)), SQLConf.get.resolver)
       val markers = context.parameterMarkers.map(parseKnownParameterMarker)
+      // A repeated named marker is ambiguous, but each `?` binds the next positional marker.
+      checkDistinctIdentities("parameter_markers",
+        markers.zip(context.parameterMarkers.map(_._1)).collect {
+          case ((name, _), text) if name != "?" => Seq(name) -> text
+        },
+        (a, b) => a == b)
       scala.Right((variables, relations, markers))
     } catch {
       case e: SparkRuntimeException => scala.Left(e)
@@ -309,7 +324,15 @@ object ParseSqlResult {
       case _ =>
     }
     val v1 = perCallSessionCatalog(session)
-    if (isSession) v1.setCurrentDatabase(namespace.head)
+    if (isSession) {
+      // Only a schema the caller names must exist. A namespace taken from the invoker is kept as
+      // it is, so a database dropped since the invoker made it current does not fail the call.
+      if (context.schema.isDefined) {
+        v1.setCurrentDatabase(namespace.head)
+      } else {
+        v1.setCurrentDatabaseWithNameCheck(namespace.head, _ => ())
+      }
+    }
     val callConf = context.path.map { _ =>
       val copy = state.conf.clone()
       copy.setConf(SQLConf.PATH_ENABLED, true)
@@ -372,6 +395,22 @@ object ParseSqlResult {
       throw QueryExecutionErrors.invalidParseSqlContext("current_schema", schema)
     }
     parts.toArray
+  }
+
+  /**
+   * Rejects an entry whose identity an earlier entry already has: the call could not tell which of
+   * the two the analysis would use. `entries` pairs each identity with the text it came from.
+   */
+  private def checkDistinctIdentities(
+      parameter: String,
+      entries: Seq[(Seq[String], String)],
+      sameAs: (String, String) => Boolean): Unit = {
+    entries.zipWithIndex.foreach { case ((identity, text), i) =>
+      val repeated = entries.take(i).exists { case (other, _) =>
+        SuppliedNames.sameName(other, identity, sameAs)
+      }
+      if (repeated) throw QueryExecutionErrors.invalidParseSqlContext(parameter, text)
+    }
   }
 
   /** A v1 catalog copy with the invoker's temp views and current database. */
@@ -1338,7 +1377,8 @@ object ParseSqlResult {
       case _ => false
     }
     // An unqualified name takes the first entry of the statement's path that has it, as in
-    // FunctionResolution. Without SET PATH the path follows the session function order.
+    // FunctionResolution. Without SET PATH the path is `spark.sql.defaultPath` when the path
+    // feature is on and that conf is set, and otherwise follows the session function order.
     def onPath(name: String): Option[Seq[String]] = {
       val entries = scope.catalogManager.resolutionPathEntriesForAnalysis(None, Nil)
       // The current catalog and schema, which the fallback below qualifies with. A last entry

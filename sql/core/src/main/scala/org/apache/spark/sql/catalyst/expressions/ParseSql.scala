@@ -49,7 +49,9 @@ import org.apache.spark.unsafe.types.UTF8String
  * evolving. Designed for batch evaluation over DataFrames of SQL text.
  * User-facing parse / analyze errors become JSON; unexpected internal
  * failures propagate. `ANALYZE` needs an active Spark session (catalog)
- * and inherits the invoker's current catalog, schema, and SQL path.
+ * and uses the invoker's current catalog, schema, and SQL path unless the
+ * call gives `current_catalog`, `current_schema`, or `current_path`; the
+ * session is never changed.
  */
 // scalastyle:off line.size.limit
 // scalastyle:off nonascii
@@ -115,11 +117,11 @@ import org.apache.spark.unsafe.types.UTF8String
         entries. Each name is a relation that `ANALYZE` treats as existing with the DDL
         schema; nothing is created. Query sources and the targets of INSERT, UPDATE,
         DELETE, and MERGE resolve to the entry. DDL and other commands that name a table
-        act on the catalog's own objects, and the body of a view or SQL function still
-        reads the real relation. A metric view's definition is expanded into the statement,
-        so it does see the entry. A `VERSION AS OF` or `TIMESTAMP AS OF` read of a supplied
-        persistent name ignores the time-travel spec and types the stand-in; streaming
-        (`STREAM`) and `CHANGES` reads of a supplied relation are rejected.
+        act on the catalog's own objects, and the body of a view or SQL function, or the
+        source of a metric view, still reads the real relation. A time-travel read
+        (`VERSION AS OF`, `TIMESTAMP AS OF`), a streaming read (`STREAM`), and a `CHANGES`
+        read of a supplied relation fail as the lookup the entry eclipses does for a
+        temp view, since a stand-in is a batch schema with no versions or changes.
       * parameter_markers - Optional constant array of `named_struct('name', ..., 'type', ...)`
         entries. The name is `?` for a positional marker or the marker name for a named
         marker. A marker without a type leaves the statement unresolved.
@@ -203,7 +205,7 @@ case class ParseSql(
    * argument means the invoker's value, so a call whose context is all NULL is the same call as
    * one that gives no context.
    */
-  private def hasContext: Boolean =
+  @transient private lazy val hasContext: Boolean =
     Seq(currentCatalog, currentSchema, currentPath, variables, relations, parameterMarkers)
       .exists(!ParseSql.isNullLiteral(_))
 

@@ -32,6 +32,7 @@ import org.apache.spark.sql.connector.catalog.{
   CatalogManager,
   Identifier
 }
+import org.apache.spark.sql.errors.QueryCompilationErrors
 
 class VariableResolution(
     tempVariableManager: TempVariableManager,
@@ -161,6 +162,7 @@ class VariableResolution(
 
     lookupScriptLocal(nameParts, namePartsCaseAdjusted)
       .orElse(lookupSuppliedLocal(nameParts, namePartsCaseAdjusted))
+      .orElse(lookupUnqualifiedSuppliedLocal(nameParts, namePartsCaseAdjusted))
       .orElse(lookupSession(nameParts, namePartsCaseAdjusted))
   }
 
@@ -202,6 +204,42 @@ class VariableResolution(
           FakeLocalCatalog,
           ident,
           VariableDefinition(ident, "NULL", Literal.create(null, dataType)))
+      }
+    }
+  }
+
+  /**
+   * A one-part name that is no script local names a supplied local `proc.p` by its last part, as
+   * a procedure or script body refers to its own locals. Two supplied locals with that last part
+   * are ambiguous. Session variables are looked up after this, so a supplied local shadows them.
+   */
+  private def lookupUnqualifiedSuppliedLocal(
+      nameParts: Seq[String],
+      namePartsCaseAdjusted: Seq[String]): Option[VariableReference] = {
+    if (nameParts.length != 1) {
+      None
+    } else {
+      SuppliedVariableRegistry.get().flatMap { variables =>
+        val locals = variables.collect {
+          case (name, dataType)
+              if name.length == 2 && !SuppliedVariableRegistry.isSessionName(name) &&
+                conf.resolver(name.last, nameParts.head) =>
+            name -> dataType
+        }
+        locals match {
+          case Seq() => None
+          case Seq((name, dataType)) =>
+            val qualified = normalizeNameParts(name)
+            val ident = Identifier.of(Array(qualified.head), qualified.last)
+            Some(VariableReference(
+              nameParts,
+              FakeLocalCatalog,
+              ident,
+              VariableDefinition(ident, "NULL", Literal.create(null, dataType))))
+          case _ =>
+            throw QueryCompilationErrors.ambiguousSuppliedLocalError(
+              nameParts, locals.map { case (name, _) => name })
+        }
       }
     }
   }

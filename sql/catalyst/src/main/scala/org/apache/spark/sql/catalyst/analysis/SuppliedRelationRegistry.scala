@@ -63,12 +63,21 @@ private[sql] object SuppliedRelationRegistry
   }
 
   /**
-   * Set on the relation that ADD CONSTRAINT, CACHE TABLE, or UNCACHE TABLE acts on. Such a target
-   * names a catalog object, so no supplied relation stands in for it.
+   * Set on a relation that names a catalog object, so no supplied relation stands in for it: the
+   * target of ADD CONSTRAINT, CACHE TABLE, or UNCACHE TABLE, and the source of a metric view,
+   * which reads the relations its definition was written over, as a view body does.
    */
   val CATALOG_TARGET_TAG: TreeNodeTag[Unit] = TreeNodeTag[Unit]("suppliedCatalogTarget")
 
   /** Tags the catalog-only command targets in `plan`. Does nothing without supplied relations. */
+  /** Tags every relation of `plan`, the definition of a metric view, as a catalog object. */
+  def markCatalogOnly(plan: LogicalPlan): Unit = {
+    plan.foreach {
+      case u: UnresolvedRelation => u.setTagValue(CATALOG_TARGET_TAG, ())
+      case _ =>
+    }
+  }
+
   def markCatalogTargets(plan: LogicalPlan): Unit = {
     if (get().nonEmpty) {
       plan.foreach {
