@@ -24,24 +24,41 @@ import scala.util.matching.Regex
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys
 
-private[spark] class ExecutorLogUrlHandler(logUrlPattern: Option[String]) extends Logging {
+/**
+ * Builds log urls from a custom log url pattern and the given attributes.
+ *
+ * @param logUrlPattern the custom log url pattern, or None if none applies. An empty pattern is
+ *                      treated as None, so an empty config value disables the custom log url.
+ * @param logUrlConfKey the config key that sets the pattern, used in log messages
+ */
+private[spark] class ExecutorLogUrlHandler(
+    logUrlPattern: Option[String],
+    logUrlConfKey: String) extends Logging {
   import ExecutorLogUrlHandler._
 
   private val informedForMissingAttributes = new AtomicBoolean(false)
 
+  /**
+   * Returns the log urls built from the pattern, or `logUrls` if there is no pattern or the
+   * attributes cannot fill it.
+   */
   def applyPattern(
       logUrls: Map[String, String],
       attributes: Map[String, String]): Map[String, String] = {
-    logUrlPattern match {
-      case Some(pattern) => doApplyPattern(logUrls, attributes, pattern)
-      case None => logUrls
-    }
+    tryApplyPattern(attributes).getOrElse(logUrls)
+  }
+
+  /**
+   * Returns the log urls built from the pattern, or None if there is no pattern or the attributes
+   * cannot fill it. The first failure is logged once.
+   */
+  def tryApplyPattern(attributes: Map[String, String]): Option[Map[String, String]] = {
+    logUrlPattern.filter(_.nonEmpty).flatMap(doApplyPattern(attributes, _))
   }
 
   private def doApplyPattern(
-      logUrls: Map[String, String],
       attributes: Map[String, String],
-      urlPattern: String): Map[String, String] = {
+      urlPattern: String): Option[Map[String, String]] = {
     // Relation between pattern {{FILE_NAME}} and attribute {{LOG_FILES}}
     // Given that this class don't know which types of log files can be provided
     // from resource manager, we require resource manager to provide available types of log
@@ -54,13 +71,13 @@ private[spark] class ExecutorLogUrlHandler(logUrlPattern: Option[String]) extend
     val allAttributeKeysExceptLogFiles = allAttributeKeys.filter(_ != "LOG_FILES")
 
     if (allPatternsExceptFileName.diff(allAttributeKeysExceptLogFiles).nonEmpty) {
-      logFailToRenewLogUrls("some of required attributes are missing in app's event log.",
+      logFailToRenewLogUrls("some of the required attributes are missing",
         allPatternsExceptFileName, allAttributeKeys)
-      logUrls
+      None
     } else if (allPatterns.contains("FILE_NAME") && !allAttributeKeys.contains("LOG_FILES")) {
-      logFailToRenewLogUrls("'FILE_NAME' parameter is provided, but file information is " +
-        "missing in app's event log.", allPatternsExceptFileName, allAttributeKeys)
-      logUrls
+      logFailToRenewLogUrls("'FILE_NAME' parameter is provided, but file information is missing",
+        allPatternsExceptFileName, allAttributeKeys)
+      None
     } else {
       val updatedUrl = allPatternsExceptFileName.foldLeft(urlPattern) { case (orig, patt) =>
         // we already checked the existence of attribute when comparing keys
@@ -69,11 +86,11 @@ private[spark] class ExecutorLogUrlHandler(logUrlPattern: Option[String]) extend
 
       if (allPatterns.contains("FILE_NAME")) {
         // allAttributeKeys should contain "LOG_FILES"
-        attributes("LOG_FILES").split(",").map { file =>
+        Some(attributes("LOG_FILES").split(",").map { file =>
           file -> updatedUrl.replace("{{FILE_NAME}}", file)
-        }.toMap
+        }.toMap)
       } else {
-        Map("log" -> updatedUrl)
+        Some(Map("log" -> updatedUrl))
       }
     }
   }
@@ -83,10 +100,9 @@ private[spark] class ExecutorLogUrlHandler(logUrlPattern: Option[String]) extend
       allPatterns: Set[String],
       allAttributes: Set[String]): Unit = {
     if (informedForMissingAttributes.compareAndSet(false, true)) {
-      logInfo(log"Fail to renew executor log urls: ${MDC(LogKeys.REASON, reason)}." +
-        log" Required: ${MDC(LogKeys.REGEX, allPatterns)} / " +
-        log"available: ${MDC(LogKeys.ATTRIBUTE_MAP, allAttributes)}." +
-        log" Falling back to show app's original log urls.")
+      logInfo(log"Fail to renew log urls with ${MDC(LogKeys.CONFIG, logUrlConfKey)}: " +
+        log"${MDC(LogKeys.REASON, reason)}. Required: ${MDC(LogKeys.REGEX, allPatterns)} / " +
+        log"available: ${MDC(LogKeys.ATTRIBUTE_MAP, allAttributes)}.")
     }
   }
 }

@@ -20,14 +20,14 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, EvalOnlyWhen, Exists, Expression, ExprUtils, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, EvalOnlyWhen, Exists, Expression, ExprUtils, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, ConstantFolding, ReplaceExpressions, SpecialDatetimeValues}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, ExposesMetadataColumns, Filter, HintInfo, InsertAction, InsertOnlyMerge, Join, JoinHint, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, NO_BROADCAST_AND_REPLICATION, Project, ReplaceData, UpdateAction, WriteDelta}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Copy, Delete, Discard, Insert, Instruction, Keep, ROW_ID, Split, Update}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE_EXPRESSION, CURRENT_LIKE, MERGE_INTO_TABLE, WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CURRENT_LIKE, MERGE_INTO_TABLE, WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
 import org.apache.spark.sql.catalyst.util.RowDeltaUtils.{COPY_OPERATION, INSERT_OPERATION, OPERATION_COLUMN, UPDATE_OPERATION}
 import org.apache.spark.sql.connector.catalog.SupportsRowLevelOperations
@@ -181,13 +181,13 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   /**
    * Whether probing a single INSERT preserves its analysis and UDF evaluation guards.
    *
-   * Subquery, aggregate and window values need Project during analysis. Python and external UDFs
+   * Subquery and window values need Project during analysis. Python and external UDFs
    * in values or conditions are lifted below MergeRows, where they would run before their guards.
    */
   private def canProbeSingleInsertAction(action: InsertAction): Boolean = {
     conf.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED) &&
       !SubqueryExpression.hasSubquery(action) &&
-      !action.containsAnyPattern(WINDOW_EXPRESSION, AGGREGATE_EXPRESSION) &&
+      !action.containsPattern(WINDOW_EXPRESSION) &&
       !action.assignments.exists(a => EvalOnlyWhen.hasLiftedUDF(a.value)) &&
       !action.condition.exists(EvalOnlyWhen.hasLiftedUDF) &&
       !conf.optimizerExcludedRules.exists(
@@ -713,6 +713,11 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
         throw QueryCompilationErrors.nonBooleanMergeCondition(cond)
       }
     }
+    actions.foreach {
+      case UpdateAction(_, assignments, _) => checkMergeIntoValues("UPDATE", assignments)
+      case InsertAction(_, assignments) => checkMergeIntoValues("INSERT", assignments)
+      case _ => // OK
+    }
   }
 
   private def checkMergeIntoCondition(condName: String, cond: Expression): Unit = {
@@ -726,6 +731,20 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     if (cond.exists(_.isInstanceOf[AggregateExpression])) {
       throw QueryCompilationErrors.aggregationNotAllowedInMergeCondition(condName, cond)
+    }
+  }
+
+  private def checkMergeIntoValues(actionName: String, assignments: Seq[Assignment]): Unit = {
+    assignments.foreach { assignment =>
+      val windowAggExprs = assignment.value.collect {
+        case WindowExpression(ae: AggregateExpression, _) => ae
+      }.toSet
+      assignment.value.find {
+        case ae: AggregateExpression => !windowAggExprs.contains(ae)
+        case _ => false
+      }.foreach { aggExpr =>
+        throw QueryCompilationErrors.aggregationNotAllowedInMergeValue(actionName, aggExpr)
+      }
     }
   }
 }

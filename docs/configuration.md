@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Spark Configuration
 title: Configuration
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -539,8 +538,8 @@ of the most common options to set are:
   <td>stdout,stderr</td>
   <td>
     Comma-separated list of the console output kind for driver that needs to redirect
-    to logging system. Supported values are `stdout`, `stderr`. It only takes affect when
-    `spark.plugins` is configured with `RedirectConsolePlugin`.
+    to logging system. Supported values are <code>stdout</code>, <code>stderr</code>. It only takes affect when
+    <code>spark.plugins</code> is configured with <code>RedirectConsolePlugin</code>.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -707,10 +706,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
   </td>
   <td>3.0.0</td>
 </tr>
@@ -725,10 +724,10 @@ Apart from these, the following properties are also available, and may be useful
     option. Spark properties should be set using a SparkConf object or the spark-defaults.conf file
     used with the spark-submit script. Maximum heap size settings can be set with spark.executor.memory.
 
-    The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
+    {% raw %}The following symbols, if present will be interpolated: {{APP_ID}} will be replaced by
     application ID and {{EXECUTOR_ID}} will be replaced by executor ID. For example, to enable
     verbose gc logging to a file named for the executor ID of the app in /tmp, pass a 'value' of:
-    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>
+    <code>-verbose:gc -Xloggc:/tmp/{{APP_ID}}-{{EXECUTOR_ID}}.gc</code>{% endraw %}
 
     <code>spark.executor.defaultJavaOptions</code> will be prepended to this configuration.
   </td>
@@ -798,8 +797,8 @@ Apart from these, the following properties are also available, and may be useful
   <td>stdout,stderr</td>
   <td>
     Comma-separated list of the console output kind for executor that needs to redirect
-    to logging system. Supported values are `stdout`, `stderr`. It only takes affect when
-    `spark.plugins` is configured with `RedirectConsolePlugin`.
+    to logging system. Supported values are <code>stdout</code>, <code>stderr</code>. It only takes affect when
+    <code>spark.plugins</code> is configured with <code>RedirectConsolePlugin</code>.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -998,7 +997,7 @@ Apart from these, the following properties are also available, and may be useful
   <td>
     The interval (in seconds) for Python workers to dump their tracebacks.
     If it's positive, the Python worker will periodically dump the traceback into
-    its `stderr`. The default is `0` that means it is disabled.
+    its <code>stderr</code>. The default is <code>0</code> that means it is disabled.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -1567,7 +1566,7 @@ Apart from these, the following properties are also available, and may be useful
     Whether the ExternalShuffleService re-resolves the path of a shuffle or RDD block file when
     serving it, and refuses the file if the resolved path is no longer under the executor's
     registered local directories. Disabling it skips the path canonicalization done on each
-    block fetch.
+    block fetch. Removing a block always checks its path, whatever this setting says.
   </td>
   <td>4.1.4</td>
 </tr>
@@ -1949,7 +1948,7 @@ Apart from these, the following properties are also available, and may be useful
     which will be also effective when accessing the application on history server. The new log urls must be
     permanent, otherwise you might have dead link for executor log urls.
     <p/>
-    For now, only YARN and K8s cluster manager supports this configuration
+    For now, only the YARN and K8s cluster managers support this configuration
   </td>
   <td>3.0.0</td>
 </tr>
@@ -3833,7 +3832,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum stack trace size to display when `spark.sql.pyspark.jvmStacktrace.enabled` is true.</td>
+  <td>Sets the maximum stack trace size to display when <code>spark.sql.pyspark.jvmStacktrace.enabled</code> is true.</td>
   <td>3.5.0</td>
 </tr>
 <tr>
@@ -3873,7 +3872,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in `ErrorInfo`.</td>
+  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in <code>ErrorInfo</code>.</td>
   <td>4.0.0</td>
 </tr>
 <tr>

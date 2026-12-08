@@ -82,39 +82,140 @@ function codeTabs() {
     e.preventDefault();
     var scrollOffset = $(this).offset().top - $(document).scrollTop();
     $("." + $(this).attr('data-tab-lang')).tab('show');
-    $(document).scrollTop($(this).offset().top - scrollOffset);
+    window.scrollTo({ top: $(this).offset().top - scrollOffset, behavior: "instant" });
   });
+}
+
+
+// Populate the docs version switcher dropdown from spark-website's /static/versions.json.
+// Falls back cleanly to the static menu items when offline, under file://, or on standalone builds.
+function populateVersionSwitcher() {
+  const menu = document.getElementById("docs-version-menu");
+  if (!menu || typeof window.fetch !== "function") {
+    return;
+  }
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") {
+    return;
+  }
+  const websiteUrl = (menu.getAttribute("data-website-url") || "").replace(/\/+$/, "");
+  const versionsUrl = menu.getAttribute("data-versions-url");
+  const currentVersion = menu.getAttribute("data-current-version") || "";
+  const divider = menu.querySelector(".dropdown-divider");
+  if (!versionsUrl || !divider) {
+    return;
+  }
+
+  function parseSemver(version) {
+    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+    if (!match) {
+      return null;
+    }
+    return {
+      major: parseInt(match[1], 10),
+      minor: parseInt(match[2], 10),
+      patch: parseInt(match[3], 10)
+    };
+  }
+
+  function docsRootUrl(entry) {
+    const url = typeof entry.url === "string" ? entry.url : "";
+    if (url.startsWith("https://spark.apache.org/docs/")) {
+      return websiteUrl + "/docs/" + encodeURIComponent(entry.version) + "/";
+    }
+    if (url.startsWith("https://archive.apache.org/dist/spark/docs/") && url.endsWith("/api/python/")) {
+      return url.slice(0, -"api/python/".length);
+    }
+    return null;
+  }
+
+  window.fetch(versionsUrl)
+    .then(function(response) {
+      if (!response.ok) {
+        throw new Error("Failed to fetch versions.json: " + response.status);
+      }
+      return response.json();
+    })
+    .then(function(entries) {
+      if (!Array.isArray(entries)) {
+        return;
+      }
+      const latestByMinor = new Map();
+      entries.forEach(function(entry) {
+        if (!entry || typeof entry.version !== "string") {
+          return;
+        }
+        const parsed = parseSemver(entry.version);
+        const href = docsRootUrl(entry);
+        if (!parsed || !href) {
+          return;
+        }
+        const minorKey = parsed.major + "." + parsed.minor;
+        const existing = latestByMinor.get(minorKey);
+        if (!existing || parsed.patch > existing.parsed.patch) {
+          latestByMinor.set(minorKey, {
+            version: entry.version,
+            href: href,
+            parsed: parsed
+          });
+        }
+      });
+
+      const topVersions = Array.from(latestByMinor.values())
+        .sort(function(a, b) {
+          if (b.parsed.major !== a.parsed.major) {
+            return b.parsed.major - a.parsed.major;
+          }
+          if (b.parsed.minor !== a.parsed.minor) {
+            return b.parsed.minor - a.parsed.minor;
+          }
+          return b.parsed.patch - a.parsed.patch;
+        })
+        .slice(0, 5);
+
+      const fragment = document.createDocumentFragment();
+      topVersions.forEach(function(item) {
+        const link = document.createElement("a");
+        link.className = "dropdown-item";
+        link.href = item.href;
+        link.textContent = item.version;
+        if (item.version === currentVersion) {
+          link.classList.add("active");
+          link.setAttribute("aria-current", "page");
+        }
+        fragment.appendChild(link);
+      });
+      menu.insertBefore(fragment, divider);
+    })
+    .catch(function() {
+      // Leave static fallback links in place when versions.json is unavailable.
+    });
 }
 
 
 $(function() {
   codeTabs();
+  populateVersionSwitcher();
 
-  // Make dropdown menus in nav bars show on hover instead of click
-  // using solution at https://webdesign.tutsplus.com/tutorials/how-
-  // to-make-the-bootstrap-navbar-dropdown-work-on-hover--cms-33840
-  const $dropdown = $(".dropdown");
-  const $dropdownToggle = $(".dropdown-toggle");
-  const $dropdownMenu = $(".dropdown-menu");
-  const showClass = "show";
-  $(window).on("load resize", function() {
-    if (this.matchMedia("(min-width: 768px)").matches) {
-      $dropdown.hover(
-        function() {
-          const $this = $(this);
-          $this.addClass(showClass);
-          $this.find($dropdownToggle).attr("aria-expanded", "true");
-          $this.find($dropdownMenu).addClass(showClass);
-        },
-        function() {
-          const $this = $(this);
-          $this.removeClass(showClass);
-          $this.find($dropdownToggle).attr("aria-expanded", "false");
-          $this.find($dropdownMenu).removeClass(showClass);
-        }
-      );
-    } else {
-      $dropdown.off("mouseenter mouseleave");
+  // Keep the global and docs mobile collapse menus mutually exclusive,
+  // and close them when the version switcher opens so they don't cover it.
+  const $globalCollapse = $("#globalNavbarCollapse");
+  const $docsCollapse = $("#docsNavbarCollapse");
+  $globalCollapse.on("show.bs.collapse", function() {
+    if ($docsCollapse.hasClass("show")) {
+      $docsCollapse.collapse("hide");
+    }
+  });
+  $docsCollapse.on("show.bs.collapse", function() {
+    if ($globalCollapse.hasClass("show")) {
+      $globalCollapse.collapse("hide");
+    }
+  });
+  $(".docs-version-dropdown").on("show.bs.dropdown", function() {
+    if ($globalCollapse.hasClass("show")) {
+      $globalCollapse.collapse("hide");
+    }
+    if ($docsCollapse.hasClass("show")) {
+      $docsCollapse.collapse("hide");
     }
   });
 });

@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# Build, test, and lint the Rust SDK of native data sources and its examples, which form the
+# Cargo workspace in sql/native/rust. Neither Maven nor SBT builds them, so this needs only rustup,
+# not a Spark build. It installs the pinned toolchain below if needed.
+
+set -o pipefail
+set -e
+
+SCRIPT_DIR="$( cd "$( dirname "$0" )" && pwd )"
+SPARK_ROOT_DIR="$(dirname "$SCRIPT_DIR")"
+
+# Keep in sync with the rust-version of the workspace in sql/native/rust/Cargo.toml. A fixed
+# toolchain also keeps the new lints of a later clippy or rustdoc from failing a change that does
+# not touch Rust, such as one to the C header.
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.85}"
+
+if ! type "rustup" > /dev/null 2>&1; then
+  echo "ERROR: You should install Rust with rustup (https://rustup.rs)"
+  exit 1
+fi
+
+# This does nothing if the toolchain and components are already installed.
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
+  --component clippy,rustfmt
+
+cd "$SPARK_ROOT_DIR/sql/native/rust"
+
+run() {
+  echo "+ $*"
+  "$@"
+}
+
+run cargo build --workspace --locked
+run cargo test --workspace --locked
+run cargo clippy --workspace --all-targets --locked -- -D warnings
+run cargo fmt --all -- --check
+RUSTDOCFLAGS='-D warnings' run cargo doc --workspace --no-deps --locked
+
+echo "Rust SDK checks passed."

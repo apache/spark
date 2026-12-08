@@ -293,9 +293,8 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     }
   }
 
-  namedGridTest("preserve the projection for subquery, aggregate and window values")(Map(
+  namedGridTest("preserve the projection for subquery and window values")(Map(
     "scalar subquery" -> ScalarSubquery(LocalRelation($"subqueryId".long)),
-    "aggregate" -> Max(key).toAggregateExpression(),
     "window" -> Cast(WindowExpression(RowNumber(), WindowSpecDefinition(
       Nil, Seq(SortOrder(key, Ascending)),
       SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow))), LongType)
@@ -307,6 +306,21 @@ class RewriteMergeIntoTableSuite extends PlanTest {
       val project = result.query.asInstanceOf[Project]
       comparePlans(project.child.asInstanceOf[Join].left, Filter(condition, source))
       assert(project.projectList.head.asInstanceOf[Alias].child == value)
+    }
+  }
+
+  gridTest("reject aggregate INSERT values before the folding probe")(Seq(false, true)) { enabled =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      val evaluations = new AtomicInteger()
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val condition = If(key > 0L, TrueLiteral, bad === 1L)
+      val value = Max(key).toAggregateExpression() + CountingConstant(evaluations)
+      val error = intercept[org.apache.spark.sql.AnalysisException] {
+        rewrite(Seq(insert(condition, value)))
+      }
+      assert(error.getCondition == "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE")
+      assert(evaluations.get() == 0)
     }
   }
 

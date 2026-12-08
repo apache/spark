@@ -1880,6 +1880,121 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  test("SPARK-62741: merge with one NOT MATCHED clause and aggregate values") {
+    withTempView("source") {
+      createAndInitTable("pk INT, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN NOT MATCHED THEN
+               | INSERT (pk, salary, dep) VALUES (max(s.pk), max(s.salary), 'agg')
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "INSERT", "aggExpr" -> "\"max(pk)\""))
+    }
+  }
+
+  test("SPARK-62741: merge with one NOT MATCHED clause and window aggregate values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support"), (3, 301, "support"), (4, 401, "support"))
+        .toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      sql(
+        s"""MERGE INTO $tableNameAsString t
+           |USING source s
+           |ON t.pk = s.pk
+           |WHEN NOT MATCHED THEN
+           | INSERT (pk, salary, dep) VALUES (s.pk, sum(s.salary) OVER (), 'win')
+           |""".stripMargin)
+
+      checkAnswer(
+        sql(s"SELECT * FROM $tableNameAsString"),
+        Seq(
+          Row(1, 100, "hr"), // unchanged
+          Row(3, 702, "win"), // new
+          Row(4, 702, "win"))) // new
+    }
+  }
+
+  test("SPARK-62741: merge with aggregate UPDATE values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN MATCHED THEN
+               | UPDATE SET salary = max(s.salary)
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "UPDATE", "aggExpr" -> "\"max(salary)\""))
+    }
+  }
+
+  test("SPARK-62741: merge with two NOT MATCHED clauses and aggregate values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN NOT MATCHED AND s.pk < 10 THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, max(s.salary), 'agg')
+               |WHEN NOT MATCHED THEN
+               | INSERT (pk, salary, dep) VALUES (s.pk, s.salary, s.dep)
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "INSERT", "aggExpr" -> "\"max(salary)\""))
+    }
+  }
+
+  test("SPARK-62741: merge with aggregate NOT MATCHED BY SOURCE UPDATE values") {
+    withTempView("source") {
+      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+        """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+      Seq((1, 101, "support")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s
+               |ON t.pk = s.pk
+               |WHEN NOT MATCHED BY SOURCE THEN
+               | UPDATE SET salary = max(t.salary)
+               |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+        parameters = Map("actionName" -> "UPDATE", "aggExpr" -> "\"max(salary)\""))
+    }
+  }
+
   test("merge with multiple matching clauses") {
     withTempView("source") {
       createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
@@ -2415,7 +2530,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
-  gridTest("single-insert MERGE supports aggregate values")(for {
+  gridTest("single-insert MERGE rejects aggregate values")(for {
     enabled <- Seq(false, true)
     conditionKind <- Seq("safe", "current user", "conditional failure")
   } yield (enabled, conditionKind)) { case (enabled, conditionKind) =>
@@ -2431,7 +2546,7 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
           case "current user" => "s.dep = lower(current_user())"
           case "conditional failure" => "IF(s.pk > 0, TRUE, 1 DIV 0 = 1)"
         }
-        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+        val error = intercept[AnalysisException] {
           sql(
             s"""MERGE INTO $tableNameAsString t
                |USING source s ON t.pk = s.pk
@@ -2440,10 +2555,8 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
                | VALUES (max(s.pk), max(s.salary), upper(current_user()))
                |""".stripMargin)
         }
-        assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
-        val owner = sql("SELECT upper(current_user())").head().getString(0)
-        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
-          Seq(Row(1, 100L, "hr"), Row(3, 30L, owner)))
+        assert(error.getCondition == "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
       }
     }
   }
