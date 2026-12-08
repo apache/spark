@@ -2078,6 +2078,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "operation" -> operation))
   }
 
+  def streamStreamJoinRepeatedTimeColumnError(
+      joinType: JoinType, comparison: Expression, column: Attribute): AnalysisException = {
+    new AnalysisException(
+      errorClass = "STREAM_STREAM_JOIN_REPEATED_TIME_COLUMN",
+      messageParameters = Map(
+        "joinType" -> joinType.toString,
+        "comparison" -> toSQLExpr(comparison),
+        "column" -> toSQLId(Seq(column.name))))
+  }
+
   def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
     new AnalysisException(
       errorClass = "_LEGACY_ERROR_TEMP_1132",
