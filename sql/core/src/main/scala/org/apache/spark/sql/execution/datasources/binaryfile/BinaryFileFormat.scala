@@ -21,6 +21,7 @@ import java.io.InputStream
 import java.sql.Timestamp
 
 import com.google.common.io.Closeables
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.mapreduce.Job
@@ -124,10 +125,17 @@ case class BinaryFileFormat() extends FileFormat
             path, broadcastedHadoopConf.value.value,
             fileSourceOptions.ignoredPathSegmentRegexPattern,
             fileSourceOptions.archivePathFilterPattern) { (entry, in) =>
+          // A sparse tar entry's `getSize` counts only the bytes stored in the archive, not its
+          // holes, while reading the entry yields `getRealSize` bytes.
+          val size = entry match {
+            case tarEntry: TarArchiveEntry => tarEntry.getRealSize
+            case _ => entry.getSize
+          }
           val entryStatus = new FileStatus(
-            entry.getSize, false, 0, 0, status.getModificationTime,
+            size, false, 0, 0, status.getModificationTime,
             new Path(s"${status.getPath}!/${entry.getName}"))
-          BinaryFileFormat.parse(() => in, entryStatus, requiredSchema, maxLength, filterFuncs)
+          BinaryFileFormat.parse(
+            () => in, entryStatus, requiredSchema, maxLength, filterFuncs, isArchiveEntry = true)
         }
       } else {
         BinaryFileFormat.parse(
@@ -150,40 +158,65 @@ object BinaryFileFormat {
    * Builds one row from `status` (path/length/modificationTime) and the bytes of `getContent`,
    * skipping the row when `filterFuncs` reject `status`. Used for both a standalone file and a
    * single archive entry (whose `status` describes the entry).
+   *
+   * An archive entry's length in `status` is the size its archive declares, which the entry's
+   * bytes may not match. So for an archive entry, the content is read only up to `maxLength`, and
+   * when the content is read, `length` is the number of bytes read.
    */
   def parse(
       getContent: () => InputStream,
       status: FileStatus,
       schema: StructType,
       maxLength: Int,
-      filterFuncs: Seq[FileStatus => Boolean]): Iterator[InternalRow] = {
+      filterFuncs: Seq[FileStatus => Boolean],
+      isArchiveEntry: Boolean = false): Iterator[InternalRow] = {
     if (filterFuncs.forall(_.apply(status))) {
+      lazy val content = readContent(getContent, status, maxLength, isArchiveEntry)
+      val lengthFromContent = isArchiveEntry && schema.fieldNames.contains(CONTENT)
       val writer = new UnsafeRowWriter(schema.length)
       writer.resetRowWriter()
       schema.fieldNames.zipWithIndex.foreach {
         case (PATH, i) => writer.write(i, UTF8String.fromString(status.getPath.toString))
-        case (LENGTH, i) => writer.write(i, status.getLen)
+        case (LENGTH, i) =>
+          writer.write(i, if (lengthFromContent) content.length.toLong else status.getLen)
         case (MODIFICATION_TIME, i) =>
           writer.write(i, DateTimeUtils.millisToMicros(status.getModificationTime))
-        case (CONTENT, i) =>
-          // Skipped when the size is unknown (`status.getLen < 0`), which is the case for a
-          // streaming-zip entry sized only by a trailing data descriptor; such an entry is read
-          // unbounded until zip reads move to ZipFile (which exposes entry sizes up front).
-          if (status.getLen > maxLength) {
-            throw QueryExecutionErrors.fileLengthExceedsMaxLengthError(status, maxLength)
-          }
-          val content = getContent()
-          try {
-            writer.write(i, content.readAllBytes())
-          } finally {
-            Closeables.close(content, true)
-          }
+        case (CONTENT, i) => writer.write(i, content)
         case (other, _) =>
           throw QueryExecutionErrors.unsupportedFieldNameError(other)
       }
       Iterator.single(writer.getRow)
     } else {
       Iterator.empty
+    }
+  }
+
+  /** Reads the content described by `status`, failing if it is longer than `maxLength`. */
+  private def readContent(
+      getContent: () => InputStream,
+      status: FileStatus,
+      maxLength: Int,
+      isArchiveEntry: Boolean): Array[Byte] = {
+    if (status.getLen > maxLength) {
+      throw QueryExecutionErrors.fileLengthExceedsMaxLengthError(status, maxLength)
+    }
+    val content = getContent()
+    try {
+      if (isArchiveEntry) {
+        // The entry can have more bytes than its declared size (`ZipFile` inflates a zip entry
+        // past the size in the central directory), so read at most one byte past `maxLength`.
+        val bytes = content.readNBytes(math.min(maxLength + 1L, Int.MaxValue).toInt)
+        if (bytes.length > maxLength) {
+          throw QueryExecutionErrors.fileLengthExceedsMaxLengthError(
+            new FileStatus(bytes.length, false, 0, 0, status.getModificationTime, status.getPath),
+            maxLength)
+        }
+        bytes
+      } else {
+        content.readAllBytes()
+      }
+    } finally {
+      Closeables.close(content, true)
     }
   }
 
