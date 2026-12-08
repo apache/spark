@@ -189,6 +189,19 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(sessionConf.getConfString(key.key) === "true")
   }
 
+  test("SPARK-60338: old checkpoints keep comparing Variants by their stored bytes") {
+    val entry = SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry) === "false")
+
+    val sessionConf = new SQLConf
+    sessionConf.setConfString(entry.key, "true")
+    OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
+    assert(sessionConf.getConfString(entry.key) === "false")
+  }
+
   test("SPARK-60905: Python UDFs are expensive only for checkpoints that record it") {
     val entry = SQLConf.AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF
     val (_, offsetSeq) = readFromResource(
