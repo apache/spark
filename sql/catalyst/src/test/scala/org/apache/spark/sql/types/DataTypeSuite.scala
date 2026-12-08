@@ -229,6 +229,52 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(!arrayType.existsRecursively(_.isInstanceOf[IntegerType]))
   }
 
+  test("SqlObjectType recursive helpers") {
+    val metadata = new MetadataBuilder().putString("key", "value").build()
+    val nestedObject = SqlObjectType(Array(
+      StructField("value", LongType, nullable = false, metadata)))
+    val objectType = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(StringType, nestedObject, valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+
+    val nullableObject = objectType.asNullable
+    val nullableStruct = nullableObject.fields.head.dataType.asInstanceOf[StructType]
+    val nullableArray = nullableStruct.fields.head.dataType.asInstanceOf[ArrayType]
+    val nullableMap = nullableArray.elementType.asInstanceOf[MapType]
+    val nullableNestedObject = nullableMap.valueType.asInstanceOf[SqlObjectType]
+    assert(nullableObject.fields.head.nullable)
+    assert(nullableStruct.fields.head.nullable)
+    assert(nullableArray.containsNull)
+    assert(nullableMap.valueContainsNull)
+    assert(nullableNestedObject.fields.head.nullable)
+    assert(nullableObject.fields.head.metadata === metadata)
+    assert(nullableStruct.fields.head.metadata === metadata)
+    assert(nullableNestedObject.fields.head.metadata === metadata)
+
+    assert(objectType.existsRecursively(_ == nestedObject))
+    assert(objectType.existsRecursively(_.isInstanceOf[StructType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[ArrayType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[MapType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[LongType]))
+    assert(!objectType.existsRecursively(_.isInstanceOf[DoubleType]))
+
+    val transformed = objectType.transformRecursively {
+      case _: SqlObjectType => StringType
+      case _: StructType => fail("root transformation should stop recursion")
+    }
+    assert(transformed === StringType)
+  }
+
   test("SPARK-36224: Backwards compatibility test for NullType.json") {
     assert(DataType.fromJson("\"null\"") == NullType)
   }
