@@ -1,0 +1,109 @@
+{%- comment -%}
+Keep this global navbar in sync with the main Spark website navbar:
+https://github.com/apache/spark-website/blob/asf-site/_includes/navbar.html
+{%- endcomment -%}
+<nav class="navbar navbar-expand-lg navbar-dark spark-global-bar fixed-top" aria-label="Apache Spark global navigation">
+  <a class="navbar-brand" href="{{ site.SPARK_WEBSITE_URL }}/">
+    <img src="{{ site.SPARK_WEBSITE_URL }}/images/spark-logo-rev.svg" alt="Apache Spark" width="83" height="44">
+  </a>
+  <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#globalNavbarCollapse"
+          aria-controls="globalNavbarCollapse" aria-expanded="false" aria-label="Toggle global navigation">
+    <span class="navbar-toggler-icon"></span>
+  </button>
+  <div class="collapse navbar-collapse" id="globalNavbarCollapse">
+    <ul class="navbar-nav global-nav-primary">
+      <li class="nav-item">
+        <a class="nav-link" href="{{ site.SPARK_WEBSITE_URL }}/downloads.html">Download</a>
+      </li>
+      <li class="nav-item dropdown">
+        <a class="nav-link dropdown-toggle" href="#" id="globalLibraries" role="button" data-bs-toggle="dropdown"
+           aria-expanded="false">
+          Libraries
+        </a>
+        <ul class="dropdown-menu" aria-labelledby="globalLibraries">
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/sql/">SQL and DataFrames</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/spark-connect/">Spark Connect</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/streaming/">Spark Streaming</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/pandas-on-spark/">pandas on Spark</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/mllib/">MLlib (machine learning)</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/graphx/">GraphX (deprecated)</a></li>
+          <li>
+            <hr class="dropdown-divider">
+          </li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/third-party-projects.html">Third-Party Projects</a></li>
+        </ul>
+      </li>
+      <li class="nav-item dropdown">
+        <a class="nav-link dropdown-toggle is-active" href="#" id="globalDocumentation" role="button" data-bs-toggle="dropdown"
+           aria-expanded="false">
+          Documentation
+        </a>
+        <ul class="dropdown-menu" aria-labelledby="globalDocumentation">
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/docs/latest/">Latest Release</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/documentation.html">Older Versions and Other Resources</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/faq.html">Frequently Asked Questions</a></li>
+        </ul>
+      </li>
+      <li class="nav-item">
+        <a class="nav-link" href="{{ site.SPARK_WEBSITE_URL }}/examples.html">Examples</a>
+      </li>
+      <li class="nav-item dropdown">
+        <a class="nav-link dropdown-toggle" href="#" id="globalCommunity" role="button" data-bs-toggle="dropdown"
+           aria-expanded="false">
+          Community
+        </a>
+        <ul class="dropdown-menu" aria-labelledby="globalCommunity">
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/community.html">Mailing Lists &amp; Resources</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/contributing.html">Contributing to Spark</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/improvement-proposals.html">Improvement Proposals (SPIP)</a></li>
+          <li><a class="dropdown-item" href="https://issues.apache.org/jira/projects/SPARK/issues">Issue Tracker</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/powered-by.html">Powered By</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/committers.html">Project Committers</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/history.html">Project History</a></li>
+          <li><a class="dropdown-item" href="https://privacy.apache.org/policies/privacy-policy-public.html">Privacy Policy</a></li>
+        </ul>
+      </li>
+      <li class="nav-item dropdown">
+        <a class="nav-link dropdown-toggle" href="#" id="globalDevelopers" role="button" data-bs-toggle="dropdown"
+           aria-expanded="false">
+          Developers
+        </a>
+        <ul class="dropdown-menu" aria-labelledby="globalDevelopers">
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/developer-tools.html">Useful Developer Tools</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/versioning-policy.html">Versioning Policy</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/release-process.html">Release Process</a></li>
+          <li><a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/security.html">Security</a></li>
+        </ul>
+      </li>
+      <li class="nav-item dropdown">
+        <a class="nav-link dropdown-toggle" href="#" id="globalGithub" role="button" data-bs-toggle="dropdown" aria-expanded="false">
+          GitHub
+        </a>
+        <ul class="dropdown-menu" aria-labelledby="globalGithub">
+          <li><a class="dropdown-item" href="https://github.com/apache/spark">spark</a></li>
+          <li><a class="dropdown-item" href="https://github.com/apache/spark-connect-go">spark-connect-go</a></li>
+          <li><a class="dropdown-item" href="https://github.com/apache/spark-connect-rust">spark-connect-rust</a></li>
+          <li><a class="dropdown-item" href="https://github.com/apache/spark-connect-swift">spark-connect-swift</a></li>
+          <li><a class="dropdown-item" href="https://github.com/apache/spark-docker">spark-docker</a></li>
+          <li><a class="dropdown-item" href="https://github.com/apache/spark-kubernetes-operator">spark-kubernetes-operator</a></li>
+          <li><a class="dropdown-item" href="https://github.com/apache/spark-website">spark-website</a></li>
+        </ul>
+      </li>
+    </ul>
+    <ul class="navbar-nav global-nav-secondary">
+      <li class="nav-item dropdown">
+        <a class="nav-link dropdown-toggle" href="#" id="globalApacheFoundation" role="button"
+           data-bs-toggle="dropdown" aria-expanded="false">
+          Apache Software Foundation
+        </a>
+        <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="globalApacheFoundation">
+          <li><a class="dropdown-item" href="https://www.apache.org/">Apache Homepage</a></li>
+          <li><a class="dropdown-item" href="https://www.apache.org/licenses/">License</a></li>
+          <li><a class="dropdown-item" href="https://www.apache.org/foundation/sponsorship.html">Sponsorship</a></li>
+          <li><a class="dropdown-item" href="https://www.apache.org/foundation/thanks.html">Thanks</a></li>
+          <li><a class="dropdown-item" href="https://www.apache.org/events/current-event">Event</a></li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+</nav>
