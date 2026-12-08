@@ -636,7 +636,7 @@ object SQLConf {
   val ANALYZER_SINGLE_PASS_RESOLVER_ENABLE_OPTIONAL_REFERENCE_RESOLUTION =
     buildConf("spark.sql.analyzer.singlePassResolver.enableOptionalReferenceResolution")
       .internal()
-      .doc("When true, enables resolution of optional column, field, and variable references " +
+      .doc("When true, enables resolution of optional column and variable references " +
         "(for example `col?`) in single-pass analyzer. Otherwise, resolution falls back to " +
         "fixed-point analyzer.")
       .version("4.5.0")
@@ -9391,30 +9391,19 @@ object SQLConf {
   val OPTIONAL_REFERENCES_ENABLED =
     buildConf("spark.sql.optionalReferences.enabled")
       .internal()
-      .doc("When true, a `?` directly after an identifier of a column, field, or variable " +
-        "reference, or after a named parameter marker, makes that identifier optional: when no " +
-        "name matches the identifier, the reference evaluates to a NULL of type VOID instead of " +
-        "raising a not-found error. A `?` after whitespace or a comment is a positional " +
+      .doc("When true, a `?` directly after the name of a column or variable reference makes " +
+        "the reference optional: when no column or variable matches the name, the reference " +
+        "evaluates to a NULL of type VOID instead of raising a not-found error. The `?` follows " +
+        "the last part of the name, and a missing field of a struct is not optional. A `?` " +
+        "after whitespace or a comment is a positional " +
         "parameter marker, and so is a `?` directly after ALL, AND, BETWEEN, DISTINCT, DIV, " +
         "ELSE, FROM, HAVING, ILIKE, LIKE, LIMIT, OFFSET, OR, QUALIFY, RLIKE, SELECT, THEN, " +
         "USING, VALUES, WHEN, or WHERE, which a positional parameter marker can follow; a " +
         "column with the name of a keyword is quoted with backticks to be optional. " +
         "Ambiguous references and type errors are still raised. " +
-        "UPDATE, DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, partition " +
-        "specifications, metric view definitions, and the DEFAULT, GENERATED ALWAYS AS, CHECK, " +
-        "and OPTIONS clauses of table and function definitions reject optional references.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.SESSION)
-      .booleanConf
-      .createWithDefault(false)
-
-  val LEGACY_SQL_FUNCTION_BODY_RESOLVES_OUTER_REFERENCES =
-    buildConf("spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences")
-      .internal()
-      .doc("When true (legacy behavior), the body of a SQL function that is called in a " +
-        "subquery resolves names that are neither its parameters nor its own columns as " +
-        "columns of the query around the subquery, before session variables. When false (the " +
-        "default), the body does not reference the calling query, like the body of a view.")
+        "UPDATE, DELETE, MERGE, the REPLACE condition of INSERT, AUTO CDC flows, metric view " +
+        "definitions, and the DEFAULT, GENERATED ALWAYS AS, CHECK, and OPTIONS clauses of " +
+        "table and function definitions reject optional references.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

@@ -7417,11 +7417,6 @@
         "message" : [
           "Statements that modify existing rows, and conditions that select the rows to replace, must not contain optional references."
         ]
-      },
-      "IN_PARTITION_SPEC" : {
-        "message" : [
-          "Partition specifications must not contain optional references."
-        ]
       }
     },
     "sqlState" : "0A000"
@@ -10957,12 +10952,6 @@
       "3. set \"spark.sql.legacy.allowUntypedScalaUDF\" to \"true\" and use this API with caution."
     ],
     "sqlState" : "42K0E"
-  },
-  "UNUSED_SQL_PARAMETER_VALUES" : {
-    "message" : [
-      "The statement has <numMarkers> positional parameter marker(s) but <numValues> value(s) were supplied. In a statement with optional references, a `?` that follows an identifier or a non-reserved keyword where the syntax allows a reference is an optional reference, not a parameter marker."
-    ],
-    "sqlState" : "07001"
   },
   "USER_DEFINED_FUNCTIONS" : {
     "message" : [

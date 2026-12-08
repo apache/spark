@@ -1,4 +1,4 @@
--- Optional references in a streaming query: a `?` after an identifier makes that identifier
+-- Optional references in a streaming query: a `?` after the name of a column makes the reference
 -- optional, so that a reference that cannot be resolved evaluates to a static NULL.
 
 --SET spark.sql.optionalReferences.enabled=true

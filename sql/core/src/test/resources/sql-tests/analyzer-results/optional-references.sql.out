@@ -28,21 +28,6 @@ CreateViewCommand `orgs`, SELECT * FROM VALUES
 
 
 -- !query
-CREATE TEMPORARY VIEW orders AS SELECT * FROM VALUES
-  (1, array(named_struct('sku', 'a', 'qty', 5))),
-  (2, array(named_struct('sku', 'b', 'qty', 9)))
-  AS t(id, items)
--- !query analysis
-CreateViewCommand `orders`, SELECT * FROM VALUES
-  (1, array(named_struct('sku', 'a', 'qty', 5))),
-  (2, array(named_struct('sku', 'b', 'qty', 9)))
-  AS t(id, items), false, false, LocalTempView, UNSUPPORTED, true
-   +- Project [id#x, items#x]
-      +- SubqueryAlias t
-         +- LocalRelation [id#x, items#x]
-
-
--- !query
 SELECT id?, name? FROM people
 -- !query analysis
 Project [id#x, null AS name#x]
@@ -196,7 +181,7 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
-SELECT id FROM people GROUP BY id HAVING max(addr.state?) IS NULL ORDER BY id
+SELECT id FROM people GROUP BY id HAVING max(people.missing?) IS NULL ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
@@ -211,7 +196,7 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
-SELECT id FROM people GROUP BY id ORDER BY max(addr.state?), id
+SELECT id FROM people GROUP BY id ORDER BY max(people.missing?), id
 -- !query analysis
 Project [id#x]
 +- Sort [max(NULL)#x ASC NULLS FIRST, id#x ASC NULLS FIRST], true
@@ -259,10 +244,10 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
-SELECT a.id, b.missing?, b.addr.state? FROM people a JOIN people b USING (id) ORDER BY a.id
+SELECT a.id, b.missing?, a.missing? FROM people a JOIN people b USING (id) ORDER BY a.id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, null AS missing#x, null AS state#x]
++- Project [id#x, null AS missing#x, null AS missing#x]
    +- Project [id#x, addr#x, addr#x]
       +- Join Inner, (id#x = id#x)
          :- SubqueryAlias a
@@ -331,7 +316,7 @@ Aggregate [count(null) AS count(NULL)#xL, max(id#x) AS max(id)#x]
 
 
 -- !query
-SELECT DISTINCT missing?, addr?.city FROM people ORDER BY city
+SELECT DISTINCT missing?, addr.city FROM people ORDER BY city
 -- !query analysis
 Sort [city#x ASC NULLS FIRST], true
 +- Distinct
@@ -400,11 +385,24 @@ Sort [rank#x DESC NULLS LAST], true
 
 
 -- !query
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr.zip?
+SELECT id + 10 AS id FROM people ORDER BY id? DESC
 -- !query analysis
-Project [id#x, addr#x]
-+- Sort [addr#x.zip ASC NULLS FIRST], true
-   +- Project [id#x, named_struct(city, addr#x.city) AS addr#x, addr#x]
+Sort [id#x DESC NULLS LAST], true
++- Project [(id#x + 10) AS id#x]
+   +- SubqueryAlias people
+      +- View (`people`, [id#x, addr#x])
+         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+            +- Project [id#x, addr#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x, addr#x]
+
+
+-- !query
+SELECT id + 10 AS id FROM people ORDER BY people.id? DESC
+-- !query analysis
+Project [id#x]
++- Sort [id#x DESC NULLS LAST], true
+   +- Project [(id#x + 10) AS id#x, id#x]
       +- SubqueryAlias people
          +- View (`people`, [id#x, addr#x])
             +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
@@ -414,92 +412,10 @@ Project [id#x, addr#x]
 
 
 -- !query
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr.state?, id DESC
+SELECT max(id) AS m FROM people GROUP BY addr HAVING m? > 1
 -- !query analysis
-Sort [null ASC NULLS FIRST, id#x DESC NULLS LAST], true
-+- Project [id#x, named_struct(city, addr#x.city) AS addr#x]
-   +- SubqueryAlias people
-      +- View (`people`, [id#x, addr#x])
-         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-            +- Project [id#x, addr#x]
-               +- SubqueryAlias t
-                  +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT id, named_struct('city', addr.city) AS addr FROM people ORDER BY addr?.state
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`addr`.`state`",
-    "proposal" : "`addr`, `people`.`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 73,
-    "stopIndex" : 83,
-    "fragment" : "addr?.state"
-  } ]
-}
-
-
--- !query
-SELECT named_struct('city', 'x') AS addr FROM people GROUP BY id ORDER BY addr.zip?
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`addr`.`zip`",
-    "proposal" : "`addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 75,
-    "stopIndex" : 83,
-    "fragment" : "addr.zip?"
-  } ]
-}
-
-
--- !query
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY addr HAVING addr.state? = 'CA'
--- !query analysis
-Filter (addr#x.state = CA)
-+- Aggregate [addr#x], [named_struct(state, CA) AS addr#x]
-   +- SubqueryAlias people
-      +- View (`people`, [id#x, addr#x])
-         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-            +- Project [id#x, addr#x]
-               +- SubqueryAlias t
-                  +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY addr
-HAVING addr.country? IS NULL
--- !query analysis
-Filter isnull(null)
-+- Aggregate [addr#x], [named_struct(state, CA) AS addr#x]
-   +- SubqueryAlias people
-      +- View (`people`, [id#x, addr#x])
-         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-            +- Project [id#x, addr#x]
-               +- SubqueryAlias t
-                  +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT named_struct('state', 'CA') AS addr FROM people GROUP BY id HAVING addr.city? IS NULL
--- !query analysis
-Filter isnull(null)
-+- Aggregate [id#x], [named_struct(state, CA) AS addr#x]
+Filter (m#x > 1)
++- Aggregate [addr#x], [max(id#x) AS m#x]
    +- SubqueryAlias people
       +- View (`people`, [id#x, addr#x])
          +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
@@ -637,9 +553,9 @@ Sort [id#x ASC NULLS FIRST, missing#x ASC NULLS FIRST], true
 
 
 -- !query
-SELECT id? + 1 AS next_id, addr?.city AS city FROM people
+SELECT id? + 1 AS next_id, addr? AS addr FROM people
 -- !query analysis
-Project [(id#x + 1) AS next_id#x, addr#x.city AS city#x]
+Project [(id#x + 1) AS next_id#x, addr#x AS addr#x]
 +- SubqueryAlias people
    +- View (`people`, [id#x, addr#x])
       +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
@@ -662,9 +578,9 @@ Project [null AS name#x]
 
 
 -- !query
-SELECT people.name?, people.addr.state? FROM people
+SELECT people.name?, people.addr? FROM people
 -- !query analysis
-Project [null AS name#x, null AS state#x]
+Project [null AS name#x, addr#x]
 +- SubqueryAlias people
    +- View (`people`, [id#x, addr#x])
       +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
@@ -674,19 +590,20 @@ Project [null AS name#x, null AS state#x]
 
 
 -- !query
-SELECT addr?.city FROM people
+SELECT people?, p? FROM people AS p
 -- !query analysis
-Project [addr#x.city AS city#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
+Project [null AS people#x, null AS p#x]
++- SubqueryAlias p
+   +- SubqueryAlias people
+      +- View (`people`, [id#x, addr#x])
+         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+            +- Project [id#x, addr#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x, addr#x]
 
 
 -- !query
-SELECT addr?.state FROM people
+SELECT addr.state? FROM people
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
@@ -701,33 +618,51 @@ org.apache.spark.sql.AnalysisException
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 18,
-    "fragment" : "addr?.state"
+    "fragment" : "addr.state?"
   } ]
 }
 
 
 -- !query
-SELECT addr.state? FROM people
+SELECT addr.state FROM people
 -- !query analysis
-Project [null AS state#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`state`",
+    "fields" : "`city`, `zip`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 17,
+    "fragment" : "addr.state"
+  } ]
+}
 
 
 -- !query
-SELECT ghost?.city FROM people
+SELECT people.addr.state? FROM people
 -- !query analysis
-Project [null AS city#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`state`",
+    "fields" : "`city`, `zip`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 25,
+    "fragment" : "people.addr.state?"
+  } ]
+}
 
 
 -- !query
@@ -752,18 +687,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT ghost?.city? FROM people
--- !query analysis
-Project [null AS city#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
-
-
--- !query
 SELECT t.name? FROM people
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
@@ -785,16 +708,87 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT people?, p? FROM people AS p
+SELECT addr?.city FROM people
 -- !query analysis
-Project [null AS people#x, null AS p#x]
-+- SubqueryAlias p
-   +- SubqueryAlias people
-      +- View (`people`, [id#x, addr#x])
-         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-            +- Project [id#x, addr#x]
-               +- SubqueryAlias t
-                  +- LocalRelation [id#x, addr#x]
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "error" : "'?'",
+    "hint" : ""
+  }
+}
+
+
+-- !query
+SELECT ghost?.city FROM people
+-- !query analysis
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "error" : "'?'",
+    "hint" : ""
+  }
+}
+
+
+-- !query
+SELECT missing?[0] FROM people
+-- !query analysis
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "error" : "'?'",
+    "hint" : ""
+  }
+}
+
+
+-- !query
+SELECT missing?['key'] FROM people
+-- !query analysis
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "error" : "'?'",
+    "hint" : ""
+  }
+}
+
+
+-- !query
+SELECT missing?:a FROM people
+-- !query analysis
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "error" : "'?'",
+    "hint" : ""
+  }
+}
+
+
+-- !query
+SELECT array(named_struct('a', 1))[0].b?
+-- !query analysis
+org.apache.spark.sql.catalyst.parser.ParseException
+{
+  "errorClass" : "PARSE_SYNTAX_ERROR",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "error" : "'?'",
+    "hint" : ""
+  }
+}
 
 
 -- !query
@@ -906,22 +900,22 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT spark_catalog.qualified_t?.id FROM qualified_t
+SELECT spark_catalog.qualified_t.missing? FROM qualified_t
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
   "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
   "sqlState" : "42703",
   "messageParameters" : {
-    "objectName" : "`spark_catalog`.`qualified_t`.`id`",
+    "objectName" : "`spark_catalog`.`qualified_t`.`missing`",
     "proposal" : "`spark_catalog`.`default`.`qualified_t`.`id`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
-    "stopIndex" : 36,
-    "fragment" : "spark_catalog.qualified_t?.id"
+    "stopIndex" : 41,
+    "fragment" : "spark_catalog.qualified_t.missing?"
   } ]
 }
 
@@ -931,99 +925,6 @@ DROP TABLE qualified_t
 -- !query analysis
 DropTable false, false
 +- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.qualified_t
-
-
--- !query
-SELECT info.addr.zip? FROM orgs
--- !query analysis
-Project [info#x.addr.zip AS zip#x]
-+- SubqueryAlias orgs
-   +- View (`orgs`, [id#x, info#x])
-      +- Project [cast(id#x as int) AS id#x, cast(info#x as struct<addr:struct<city:string,zip:string>>) AS info#x]
-         +- Project [id#x, info#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, info#x]
-
-
--- !query
-SELECT info.addr.geo? FROM orgs
--- !query analysis
-Project [null AS geo#x]
-+- SubqueryAlias orgs
-   +- View (`orgs`, [id#x, info#x])
-      +- Project [cast(id#x as int) AS id#x, cast(info#x as struct<addr:struct<city:string,zip:string>>) AS info#x]
-         +- Project [id#x, info#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, info#x]
-
-
--- !query
-SELECT info.loc?.city FROM orgs
--- !query analysis
-Project [null AS city#x]
-+- SubqueryAlias orgs
-   +- View (`orgs`, [id#x, info#x])
-      +- Project [cast(id#x as int) AS id#x, cast(info#x as struct<addr:struct<city:string,zip:string>>) AS info#x]
-         +- Project [id#x, info#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, info#x]
-
-
--- !query
-SELECT info.loc.city? FROM orgs
--- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "FIELD_NOT_FOUND",
-  "sqlState" : "42704",
-  "messageParameters" : {
-    "fieldName" : "`loc`",
-    "fields" : "`addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 21,
-    "fragment" : "info.loc.city?"
-  } ]
-}
-
-
--- !query
-SELECT info?.addr.zip FROM orgs
--- !query analysis
-Project [info#x.addr.zip AS zip#x]
-+- SubqueryAlias orgs
-   +- View (`orgs`, [id#x, info#x])
-      +- Project [cast(id#x as int) AS id#x, cast(info#x as struct<addr:struct<city:string,zip:string>>) AS info#x]
-         +- Project [id#x, info#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, info#x]
-
-
--- !query
-SELECT a?.b?.c? FROM orgs
--- !query analysis
-Project [null AS c#x]
-+- SubqueryAlias orgs
-   +- View (`orgs`, [id#x, info#x])
-      +- Project [cast(id#x as int) AS id#x, cast(info#x as struct<addr:struct<city:string,zip:string>>) AS info#x]
-         +- Project [id#x, info#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, info#x]
-
-
--- !query
-SELECT missing?.a.b, info.addr.geo?.x FROM orgs
--- !query analysis
-Project [null AS b#x, null AS x#x]
-+- SubqueryAlias orgs
-   +- View (`orgs`, [id#x, info#x])
-      +- Project [cast(id#x as int) AS id#x, cast(info#x as struct<addr:struct<city:string,zip:string>>) AS info#x]
-         +- Project [id#x, info#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, info#x]
 
 
 -- !query
@@ -1266,9 +1167,9 @@ Project [a#x, (a#x + 1) AS b#x, null AS c#x]
 
 
 -- !query
-SELECT named_struct('x', 1) AS s, s.x?, s.y? FROM people
+SELECT named_struct('x', 1) AS s, s.x? FROM people
 -- !query analysis
-Project [s#x, s#x.x AS x#x, null AS y#x]
+Project [s#x, s#x.x AS x#x]
 +- Project [id#x, addr#x, named_struct(x, 1) AS s#x]
    +- SubqueryAlias people
       +- View (`people`, [id#x, addr#x])
@@ -1374,27 +1275,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT addr.state?, upper(state) AS s FROM people
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`state`",
-    "proposal" : "`id`, `addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 27,
-    "stopIndex" : 31,
-    "fragment" : "state"
-  } ]
-}
-
-
--- !query
 SELECT missing?, count(*) AS c FROM people GROUP BY missing
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
@@ -1411,27 +1291,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 53,
     "stopIndex" : 59,
     "fragment" : "missing"
-  } ]
-}
-
-
--- !query
-SELECT addr.state?, count(*) AS c FROM people GROUP BY state
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`state`",
-    "proposal" : "`id`, `addr`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 56,
-    "stopIndex" : 60,
-    "fragment" : "state"
   } ]
 }
 
@@ -1500,18 +1359,6 @@ Filter isnull(missing#x)
 
 
 -- !query
-SELECT named_struct('state', 'CA') AS addr, addr.state? FROM people
--- !query analysis
-Project [named_struct(state, CA) AS addr#x, null AS state#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
-
-
--- !query
 DECLARE OR REPLACE VARIABLE known INT DEFAULT 7
 -- !query analysis
 CreateVariable default(cast(7 as int), sql='7'), true
@@ -1548,10 +1395,31 @@ CreateVariable default(cast(named_struct(a, 1) as struct<a:int>), sql='named_str
 
 
 -- !query
-SELECT known_struct.a?, known_struct.b?
+SELECT known_struct.a?
 -- !query analysis
-Project [variablereference(system.session.known_struct=NAMED_STRUCT('a', 1)).a AS a#x, null AS b#x]
+Project [variablereference(system.session.known_struct=NAMED_STRUCT('a', 1)).a AS a#x]
 +- OneRowRelation
+
+
+-- !query
+SELECT known_struct.b?
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`b`",
+    "fields" : "`a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 22,
+    "fragment" : "known_struct.b?"
+  } ]
+}
 
 
 -- !query
@@ -1669,67 +1537,6 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SELECT known_struct.b?, b + 1
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`b`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 25,
-    "stopIndex" : 25,
-    "fragment" : "b"
-  } ]
-}
-
-
--- !query
-CREATE TEMPORARY VIEW known_struct_v AS SELECT known_struct.b? AS b
--- !query analysis
-CreateViewCommand `known_struct_v`, SELECT known_struct.b? AS b, false, false, LocalTempView, UNSUPPORTED, true, [[known_struct]]
-   +- Project [null AS b#x]
-      +- OneRowRelation
-
-
--- !query
-SELECT * FROM known_struct_v
--- !query analysis
-Project [b#x]
-+- SubqueryAlias known_struct_v
-   +- View (`known_struct_v`, [b#x])
-      +- Project [cast(b#x as void) AS b#x]
-         +- Project [null AS b#x]
-            +- OneRowRelation
-
-
--- !query
-DROP VIEW known_struct_v
--- !query analysis
-DropTempViewCommand known_struct_v, false
-
-
--- !query
-CREATE VIEW known_struct_pv AS SELECT known_struct.b? AS b
--- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "INVALID_TEMP_OBJ_REFERENCE",
-  "sqlState" : "42K0F",
-  "messageParameters" : {
-    "obj" : "VIEW",
-    "objName" : "`spark_catalog`.`default`.`known_struct_pv`",
-    "tempObj" : "VARIABLE",
-    "tempObjName" : "`known_struct`"
-  }
-}
-
-
--- !query
 DECLARE OR REPLACE VARIABLE void_var DEFAULT NULL
 -- !query analysis
 CreateVariable default(null, sql='NULL'), true
@@ -1817,36 +1624,10 @@ Project [variablereference(system.session.known=12) AS known#x]
 
 
 -- !query
-EXECUTE IMMEDIATE 'SET VAR known = :p?' USING 5 AS p
--- !query analysis
-ExecuteImmediateCommand
-   +- SetVariable [variablereference(system.session.known=12)]
-      +- Project [5 AS known#x]
-         +- OneRowRelation
-
-
--- !query
-SELECT known
--- !query analysis
-Project [variablereference(system.session.known=5) AS known#x]
-+- OneRowRelation
-
-
--- !query
-EXECUTE IMMEDIATE 'SET VAR known = coalesce(unknown?, :p?, ?)' USING 7
--- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
-  "sqlState" : "42613"
-}
-
-
--- !query
 EXECUTE IMMEDIATE 'SET VAR known = coalesce(unknown?, ?)' USING 7
 -- !query analysis
 ExecuteImmediateCommand
-   +- SetVariable [variablereference(system.session.known=5)]
+   +- SetVariable [variablereference(system.session.known=12)]
       +- Project [coalesce(cast(null as int), 7) AS known#x]
          +- OneRowRelation
 
@@ -1893,12 +1674,12 @@ BEGIN
   lbl: BEGIN
     DECLARE x INT DEFAULT 1;
     FOR r AS SELECT id, addr FROM people WHERE id = 1 DO
-      SELECT lbl.x?, lbl.y?, r.id?, r.addr.city?, r.missing?, r.addr.state?;
+      SELECT lbl.x?, lbl.y?, r.id?, r.addr.city?, r.missing?;
     END FOR;
   END;
 END
 -- !query analysis
-LocalRelation [x#x, y#x, id#x, city#x, missing#x, state#x]
+LocalRelation [x#x, y#x, id#x, city#x, missing#x]
 
 
 -- !query
@@ -1930,19 +1711,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 BEGIN
   lbl: BEGIN
     DECLARE x INT DEFAULT 1;
-    FOR r AS SELECT id, addr FROM people WHERE id = 1 DO
-      SELECT lbl.missing?.f, LBL.y?, r.missing?.city, r.addr.state?.code;
-    END FOR;
-  END;
-END
--- !query analysis
-LocalRelation [f#x, y#x, city#x, code#x]
-
-
--- !query
-BEGIN
-  lbl: BEGIN
-    DECLARE x INT DEFAULT 1;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
       SELECT lbl.x?, lbl.missing?;
@@ -1964,24 +1732,6 @@ BEGIN
 END
 -- !query analysis
 LocalRelation [y#x, m#x]
-
-
--- !query
-DROP VIEW lbl_v
--- !query analysis
-DropTempViewCommand lbl_v, false
-
-
--- !query
-BEGIN
-  lbl: BEGIN
-    DECLARE s STRUCT<a: INT> DEFAULT named_struct('a', 1);
-    CREATE TEMPORARY VIEW lbl_v AS SELECT lbl.s.missing? AS m;
-    SELECT * FROM lbl_v;
-  END;
-END
--- !query analysis
-LocalRelation [m#x]
 
 
 -- !query
@@ -2293,37 +2043,13 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
-SELECT id, (SELECT max(i.id) FROM people i WHERE i.id = o.id AND o.addr.state? IS NULL) AS m
+SELECT id, (SELECT max(i.id) FROM people i WHERE i.id = o.id AND missing? IS NULL) AS m
 FROM people o ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x, scalar-subquery#x [id#x] AS m#x]
    :  +- Aggregate [max(id#x) AS max(id)#x]
    :     +- Filter ((id#x = outer(id#x)) AND isnull(null))
-   :        +- SubqueryAlias i
-   :           +- SubqueryAlias people
-   :              +- View (`people`, [id#x, addr#x])
-   :                 +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-   :                    +- Project [id#x, addr#x]
-   :                       +- SubqueryAlias t
-   :                          +- LocalRelation [id#x, addr#x]
-   +- SubqueryAlias o
-      +- SubqueryAlias people
-         +- View (`people`, [id#x, addr#x])
-            +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-               +- Project [id#x, addr#x]
-                  +- SubqueryAlias t
-                     +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT id, (SELECT max(o.addr.state?) FROM people i WHERE i.id = o.id) AS m FROM people o
-ORDER BY id
--- !query analysis
-Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, scalar-subquery#x [id#x] AS m#x]
-   :  +- Aggregate [max(null) AS max(NULL)#x]
-   :     +- Filter (id#x = outer(id#x))
    :        +- SubqueryAlias i
    :           +- SubqueryAlias people
    :              +- View (`people`, [id#x, addr#x])
@@ -2368,31 +2094,6 @@ Sort [id#x ASC NULLS FIRST], true
 -- !query
 SELECT id FROM people GROUP BY id
 HAVING (SELECT max(i.id) FROM people i WHERE i.id = people.id AND people.ghost? IS NULL) > 0
-ORDER BY id
--- !query analysis
-Sort [id#x ASC NULLS FIRST], true
-+- Filter (scalar-subquery#x [id#x] > 0)
-   :  +- Aggregate [max(id#x) AS max(id)#x]
-   :     +- Filter ((id#x = outer(id#x)) AND isnull(null))
-   :        +- SubqueryAlias i
-   :           +- SubqueryAlias people
-   :              +- View (`people`, [id#x, addr#x])
-   :                 +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-   :                    +- Project [id#x, addr#x]
-   :                       +- SubqueryAlias t
-   :                          +- LocalRelation [id#x, addr#x]
-   +- Aggregate [id#x], [id#x]
-      +- SubqueryAlias people
-         +- View (`people`, [id#x, addr#x])
-            +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-               +- Project [id#x, addr#x]
-                  +- SubqueryAlias t
-                     +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT id FROM people GROUP BY id
-HAVING (SELECT max(i.id) FROM people i WHERE i.id = people.id AND people.addr.state? IS NULL) > 0
 ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
@@ -2537,24 +2238,6 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
-SELECT id, (SELECT addr.zip? FROM (SELECT named_struct('city', 'x') AS addr)) AS zip FROM people
-ORDER BY id
--- !query analysis
-Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, scalar-subquery#x [] AS zip#x]
-   :  +- Project [null AS zip#x]
-   :     +- SubqueryAlias __auto_generated_subquery_name
-   :        +- Project [named_struct(city, x) AS addr#x]
-   :           +- OneRowRelation
-   +- SubqueryAlias people
-      +- View (`people`, [id#x, addr#x])
-         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-            +- Project [id#x, addr#x]
-               +- SubqueryAlias t
-                  +- LocalRelation [id#x, addr#x]
-
-
--- !query
 SELECT explode(array(1, 2)) AS e, (SELECT max(id) FROM people WHERE id = e?) AS m
 -- !query analysis
 Project [e#x, scalar-subquery#x [e#x] AS m#x]
@@ -2571,10 +2254,9 @@ Project [e#x, scalar-subquery#x [e#x] AS m#x]
 
 
 -- !query
-SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a,
-  transform(array(named_struct('a', 1)), x -> x.b?) AS b
+SELECT transform(array(named_struct('a', 1)), x -> x.a?) AS a
 -- !query analysis
-Project [transform(array(named_struct(a, 1)), lambdafunction(lambda x#x.a, lambda x#x, false)) AS a#x, transform(array(named_struct(a, 1)), lambdafunction(null, lambda x#x, false)) AS b#x]
+Project [transform(array(named_struct(a, 1)), lambdafunction(lambda x#x.a, lambda x#x, false)) AS a#x]
 +- OneRowRelation
 
 
@@ -2600,179 +2282,7 @@ Project [filter(array(1, 2), lambdafunction((lambda x#x > 1), lambda x#x, false)
 
 
 -- !query
-SELECT transform(array(NULL), x -> x?.a) AS t
--- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "INVALID_EXTRACT_BASE_FIELD_TYPE",
-  "sqlState" : "42000",
-  "messageParameters" : {
-    "base" : "\"namedlambdavariable()\"",
-    "other" : "\"VOID\""
-  }
-}
-
-
--- !query
-SELECT array(named_struct('a', 1))[0].a?, array(named_struct('a', 1))[0].b?
--- !query analysis
-Project [array(named_struct(a, 1))[0].a AS array(named_struct(a, 1))[0].a#x, null AS array(named_struct(a, 1))[0].b#x]
-+- OneRowRelation
-
-
--- !query
-SELECT missing?[0], missing?['key'] FROM people LIMIT 1
--- !query analysis
-GlobalLimit 1
-+- LocalLimit 1
-   +- Project [null AS NULL[0]#x, null AS NULL[key]#x]
-      +- SubqueryAlias people
-         +- View (`people`, [id#x, addr#x])
-            +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-               +- Project [id#x, addr#x]
-                  +- SubqueryAlias t
-                     +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT id, items[0].qty?, items[0].price? FROM orders ORDER BY items[0].qty? DESC
--- !query analysis
-Project [id#x, items[0].qty#x, items[0].price#x]
-+- Sort [items#x[0].qty DESC NULLS LAST], true
-   +- Project [id#x, items#x[0].qty AS items[0].qty#x, null AS items[0].price#x, items#x]
-      +- SubqueryAlias orders
-         +- View (`orders`, [id#x, items#x])
-            +- Project [cast(id#x as int) AS id#x, cast(items#x as array<struct<sku:string,qty:int>>) AS items#x]
-               +- Project [id#x, items#x]
-                  +- SubqueryAlias t
-                     +- LocalRelation [id#x, items#x]
-
-
--- !query
-SELECT id FROM orders ORDER BY items[0].price?, id DESC
--- !query analysis
-Sort [null ASC NULLS FIRST, id#x DESC NULLS LAST], true
-+- Project [id#x]
-   +- SubqueryAlias orders
-      +- View (`orders`, [id#x, items#x])
-         +- Project [cast(id#x as int) AS id#x, cast(items#x as array<struct<sku:string,qty:int>>) AS items#x]
-            +- Project [id#x, items#x]
-               +- SubqueryAlias t
-                  +- LocalRelation [id#x, items#x]
-
-
--- !query
-SELECT id FROM orders ORDER BY items?[0].price, id DESC
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
-  "messageParameters" : {
-    "objectName" : "`items`",
-    "proposal" : "`id`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 32,
-    "stopIndex" : 37,
-    "fragment" : "items?"
-  } ]
-}
-
-
--- !query
-SELECT coalesce(items[0].price?, 0), map('k', named_struct('a', 1))['k'].b? IS NULL
-FROM orders
--- !query analysis
-Project [coalesce(cast(null as int), 0) AS coalesce(NULL, 0)#x, isnull(null) AS (NULL IS NULL)#x]
-+- SubqueryAlias orders
-   +- View (`orders`, [id#x, items#x])
-      +- Project [cast(id#x as int) AS id#x, cast(items#x as array<struct<sku:string,qty:int>>) AS items#x]
-         +- Project [id#x, items#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, items#x]
-
-
--- !query
-SELECT CAST(v?:a AS STRING) AS a, CAST(missing?:a AS STRING) AS b, missing?:a::INT AS i
-FROM VALUES (parse_json('{"a": 1}')) AS t(v)
--- !query analysis
-Project [cast(variant_get(v#x, $.a, VariantType, true, Some(America/Los_Angeles), false) as string) AS a#x, cast(null as string) AS b#x, cast(null as int) AS i#x]
-+- SubqueryAlias t
-   +- LocalRelation [v#x]
-
-
--- !query
-SELECT NULL:a
--- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "COLUMN_IS_NOT_VARIANT_TYPE",
-  "sqlState" : "42K09"
-}
-
-
--- !query
-SELECT CAST(arr?[0]:a AS STRING) AS a, CAST(missing?['k'].f:a AS STRING) AS b
-FROM VALUES (1) AS t(id)
--- !query analysis
-Project [cast(null as string) AS a#x, cast(null as string) AS b#x]
-+- SubqueryAlias t
-   +- LocalRelation [id#x]
-
-
--- !query
-SELECT IDENTIFIER('id')?, IDENTIFIER('name')? FROM people
--- !query analysis
-Project [id#x, null AS name#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT IDENTIFIER('people.name')? FROM people
--- !query analysis
-Project [null AS name#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT IDENTIFIER('i' || 'd')?, IDENTIFIER('na' || 'me')? FROM people
--- !query analysis
-Project [id#x, null AS name#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT IDENTIFIER('ghost')?.city, addr.IDENTIFIER('state')? FROM people
--- !query analysis
-Project [null AS city#x, null AS state#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
-
-
--- !query
-SELECT addr.IDENTIFIER('sta' || 'te')? FROM people
+SELECT IDENTIFIER('id')? FROM people
 -- !query analysis
 org.apache.spark.sql.catalyst.parser.ParseException
 {
@@ -2783,32 +2293,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
     "hint" : ""
   }
 }
-
-
--- !query
-DECLARE OR REPLACE VARIABLE column_name STRING DEFAULT 'name'
--- !query analysis
-CreateVariable default(cast(name as string), sql=''name''), true
-+- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.column_name
-
-
--- !query
-SELECT IDENTIFIER(column_name)? FROM people
--- !query analysis
-Project [null AS name#x]
-+- SubqueryAlias people
-   +- View (`people`, [id#x, addr#x])
-      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-         +- Project [id#x, addr#x]
-            +- SubqueryAlias t
-               +- LocalRelation [id#x, addr#x]
-
-
--- !query
-DROP TEMPORARY VARIABLE column_name
--- !query analysis
-DropVariable false
-+- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.column_name
 
 
 -- !query
@@ -2890,6 +2374,21 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT p.id, f.x, f.y FROM VALUES (1, 5) AS p(id, b), LATERAL optional_table_fn(p.id) f
+-- !query analysis
+Project [id#x, x#x, y#x]
++- LateralJoin lateral-subquery#x [id#x], Inner
+   :  +- SubqueryAlias f
+   :     +- SQLFunctionNode optional_table_fn
+   :        +- SubqueryAlias optional_table_fn
+   :           +- Project [cast(a#x as int) AS x#x, cast(coalesce(NULL, 10)#x as int) AS y#x]
+   :              +- Project [cast(outer(id#x) as int) AS a#x, coalesce(cast(null as int), 10) AS coalesce(NULL, 10)#x]
+   :                 +- OneRowRelation
+   +- SubqueryAlias p
+      +- LocalRelation [id#x, b#x]
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE fn_variable INT DEFAULT 100
 -- !query analysis
 CreateVariable default(cast(100 as int), sql='100'), true
@@ -2903,20 +2402,12 @@ CreateSQLFunctionCommand variable_fn, INT, fn_variable, false, true, false, fals
 
 
 -- !query
-SELECT (SELECT variable_fn()) AS r FROM VALUES (5) AS t(fn_variable)
+SELECT variable_fn() AS r FROM VALUES (5) AS t(fn_variable)
 -- !query analysis
-Project [scalar-subquery#x [] AS r#x]
-:  +- Project [variable_fn() AS variable_fn()#x]
-:     +- Project
-:        +- OneRowRelation
-+- SubqueryAlias t
-   +- LocalRelation [fn_variable#x]
-
-
--- !query
-SET spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences=true
--- !query analysis
-SetCommand (spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences,Some(true))
+Project [variable_fn() AS r#x]
++- Project [fn_variable#x]
+   +- SubqueryAlias t
+      +- LocalRelation [fn_variable#x]
 
 
 -- !query
@@ -2928,23 +2419,6 @@ Project [scalar-subquery#x [fn_variable#x] AS r#x]
 :        +- OneRowRelation
 +- SubqueryAlias t
    +- LocalRelation [fn_variable#x]
-
-
--- !query
-SELECT (SELECT optional_fn(1)) AS r FROM VALUES (5) AS t(b)
--- !query analysis
-Project [scalar-subquery#x [b#x] AS r#x]
-:  +- Project [optional_fn(a#x) AS optional_fn(1)#x]
-:     +- Project [cast(1 as int) AS a#x]
-:        +- OneRowRelation
-+- SubqueryAlias t
-   +- LocalRelation [b#x]
-
-
--- !query
-RESET spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences
--- !query analysis
-ResetCommand spark.sql.legacy.sqlFunctionBodyResolvesOuterReferences
 
 
 -- !query
@@ -3056,39 +2530,13 @@ Project [id#x, 10 AS 10#x]
 
 
 -- !query
-EXECUTE IMMEDIATE 'SELECT :x?, :y?' USING 1 AS x
+EXECUTE IMMEDIATE 'SELECT :x?' USING 1 AS x
 -- !query analysis
-Project [1 AS 1#x, null AS NULL#x]
-+- OneRowRelation
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT id FROM people WHERE :city? IS NULL OR addr.city = :city? ORDER BY id'
--- !query analysis
-Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x]
-   +- Filter (isnull(null) OR (addr#x.city = null))
-      +- SubqueryAlias people
-         +- View (`people`, [id#x, addr#x])
-            +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-               +- Project [id#x, addr#x]
-                  +- SubqueryAlias t
-                     +- LocalRelation [id#x, addr#x]
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT id FROM people WHERE :city? IS NULL OR addr.city = :city? ORDER BY id'
-  USING 'SF' AS city
--- !query analysis
-Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x]
-   +- Filter (isnull(SF) OR (addr#x.city = SF))
-      +- SubqueryAlias people
-         +- View (`people`, [id#x, addr#x])
-            +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
-               +- Project [id#x, addr#x]
-                  +- SubqueryAlias t
-                     +- LocalRelation [id#x, addr#x]
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
+  "sqlState" : "42613"
+}
 
 
 -- !query
@@ -3102,54 +2550,13 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-EXECUTE IMMEDIATE 'SELECT :x?::INT' USING '5' AS x
--- !query analysis
-Project [cast(5 as int) AS CAST(5 AS INT)#x]
-+- OneRowRelation
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT :x?AS v, :y?IS NULL AS w' USING 5 AS x
--- !query analysis
-Project [5 AS v#x, isnull(null) AS w#x]
-+- OneRowRelation
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT :y?, :y'
--- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNBOUND_SQL_PARAMETER",
-  "sqlState" : "42P02",
-  "messageParameters" : {
-    "name" : "y"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 13,
-    "stopIndex" : 14,
-    "fragment" : ":y"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'SELECT :x?, ?' USING 1
+SELECT :x?
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
   "errorClass" : "INVALID_QUERY_MIXED_QUERY_PARAMETERS",
   "sqlState" : "42613"
 }
-
-
--- !query
-SELECT :x?
--- !query analysis
-Project [null AS NULL#x]
-+- OneRowRelation
 
 
 -- !query
@@ -3415,7 +2822,7 @@ ResetCommand spark.sql.legacy.parameterSubstitution.constantsOnly
 
 
 -- !query
-SELECT `distinct`?, `select`?, addr.from? FROM people
+SELECT `distinct`?, `select`?, people.from? FROM people
 -- !query analysis
 Project [null AS distinct#x, null AS select#x, null AS from#x]
 +- SubqueryAlias people
@@ -3484,43 +2891,26 @@ Aggregate [null AS missing#x, first(distinct 5, false) AS f#x, 6 AS g#x]
 -- !query
 EXECUTE IMMEDIATE 'SELECT missing? FROM people' USING 5
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "0",
-    "numValues" : "1"
-  }
-}
+Project [null AS missing#x]
++- SubqueryAlias people
+   +- View (`people`, [id#x, addr#x])
+      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+         +- Project [id#x, addr#x]
+            +- SubqueryAlias t
+               +- LocalRelation [id#x, addr#x]
 
 
 -- !query
 EXECUTE IMMEDIATE 'SELECT p.missing?, ? AS g FROM people p' USING 1, 2
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "1",
-    "numValues" : "2"
-  }
-}
-
-
--- !query
-EXECUTE IMMEDIATE "SELECT IDENTIFIER('miss' || 'ing')?, ? AS g FROM people" USING 1, 2
--- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "1",
-    "numValues" : "2"
-  }
-}
+Project [null AS missing#x, 1 AS g#x]
++- SubqueryAlias p
+   +- SubqueryAlias people
+      +- View (`people`, [id#x, addr#x])
+         +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+            +- Project [id#x, addr#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x, addr#x]
 
 
 -- !query
@@ -3552,15 +2942,13 @@ Project [id#x]
 -- !query
 EXECUTE IMMEDIATE 'SELECT missing?, ? AS g FROM people' USING 5 AS a, 6 AS b
 -- !query analysis
-org.apache.spark.sql.AnalysisException
-{
-  "errorClass" : "UNUSED_SQL_PARAMETER_VALUES",
-  "sqlState" : "07001",
-  "messageParameters" : {
-    "numMarkers" : "1",
-    "numValues" : "2"
-  }
-}
+Project [null AS missing#x, 5 AS g#x]
++- SubqueryAlias people
+   +- View (`people`, [id#x, addr#x])
+      +- Project [cast(id#x as int) AS id#x, cast(addr#x as struct<city:string,zip:string>) AS addr#x]
+         +- Project [id#x, addr#x]
+            +- SubqueryAlias t
+               +- LocalRelation [id#x, addr#x]
 
 
 -- !query
@@ -4048,46 +3436,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
 
 
 -- !query
-EXECUTE IMMEDIATE 'UPDATE target SET id = :v? WHERE id = 1' USING 1 AS v
--- !query analysis
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "UPDATE"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 24,
-    "stopIndex" : 26,
-    "fragment" : ":v?"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'DELETE FROM target WHERE id = :v?'
--- !query analysis
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "DELETE"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 31,
-    "stopIndex" : 33,
-    "fragment" : ":v?"
-  } ]
-}
-
-
--- !query
 DELETE FROM target WHERE missing? IS NULL
 -- !query analysis
 org.apache.spark.sql.catalyst.parser.ParseException
@@ -4225,46 +3573,6 @@ org.apache.spark.sql.catalyst.parser.ParseException
     "startIndex" : 34,
     "stopIndex" : 41,
     "fragment" : "missing?"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'TRUNCATE TABLE target PARTITION (id = :p?)'
--- !query analysis
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_PARTITION_SPEC",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "PARTITION"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 39,
-    "stopIndex" : 41,
-    "fragment" : ":p?"
-  } ]
-}
-
-
--- !query
-EXECUTE IMMEDIATE 'INSERT INTO target PARTITION (id = :p?) SELECT NULL' USING 1 AS p
--- !query analysis
-org.apache.spark.sql.catalyst.parser.ParseException
-{
-  "errorClass" : "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_PARTITION_SPEC",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "context" : "PARTITION"
-  },
-  "queryContext" : [ {
-    "objectType" : "EXECUTE IMMEDIATE",
-    "objectName" : "",
-    "startIndex" : 36,
-    "stopIndex" : 38,
-    "fragment" : ":p?"
   } ]
 }
 

@@ -1122,8 +1122,7 @@ class ExpressionResolver(
         resolvingExecuteImmediate = false,
         referredTempVariableNames = referredTempVariableNames,
         extractValueExtractionKey = extractValueExtractionKey,
-        optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
-        resolvingSortOrder = traversals.current.parentOperator.isInstanceOf[Sort],
+        isOptionalReference = OptionalReferences.isOptional(unresolvedAttribute),
         planIdTaggedAttribute = planIdTaggedAttributeFor(unresolvedAttribute)
       )
     )

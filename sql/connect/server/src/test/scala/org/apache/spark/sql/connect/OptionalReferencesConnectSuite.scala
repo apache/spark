@@ -37,9 +37,8 @@ class OptionalReferencesConnectSuite extends SparkConnectServerTest {
         session.sql("INSERT INTO cat.ns1.target VALUES (1, 'hr')").collect()
         session.sql("CREATE OR REPLACE TEMPORARY VIEW source AS SELECT 1 AS pk").collect()
         // The planner analyzes a `withColumns` relation when it plans it, so the optional
-        // reference is already the NULL that it resolved to when the MERGE is analyzed, or a NULL
-        // that the rest of that analysis folded, as for an extraction from it.
-        Seq("archived?", "attrs?['archived']").foreach { column =>
+        // reference is already the NULL that it resolved to when the MERGE is analyzed.
+        Seq("archived?", "source.archived?").foreach { column =>
           val exception = intercept[AnalysisException] {
             session
               .table("source")

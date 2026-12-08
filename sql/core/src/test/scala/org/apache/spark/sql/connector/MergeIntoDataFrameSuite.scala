@@ -320,7 +320,7 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
           parameters = Map("context" -> "MERGE"),
           context = ExpectedContext(fragment = "bonus?", start = 12, stop = 17))
         // Also in a subquery built from a Dataset, whose plan is analyzed when it is built.
-        val maxBonus = "coalesce(max(bonus?[0]), 0)"
+        val maxBonus = "coalesce(max(bonus?), 0)"
         checkError(
           exception = intercept[AnalysisException] {
             spark.table("source")
@@ -434,24 +434,12 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
               parameters = Map("context" -> "MERGE"),
               context = ExpectedContext(fragment = "archived?", start = 0, stop = 8))
           }
-          // Also a path of a missing VARIANT column.
-          checkError(
-            exception = intercept[AnalysisException] {
-              merge(spark.table("source")
-                .selectExpr("pk", "CAST(missing?:a AS BOOLEAN) AS archived").as("s"))
-            },
-            condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
-            sqlState = "0A000",
-            parameters = Map("context" -> "MERGE"),
-            context = ExpectedContext(fragment = "missing?:a", start = 5, stop = 14))
           // The rest of the analysis of the operation can replace the NULL that the reference
-          // resolved to: an extraction from it, an IF over it, and a row of an inline table are
-          // folded, and an argument of a SQL table function is a part of the plan of the function.
+          // resolved to: an IF over it and a row of an inline table are folded, and an argument
+          // of a SQL table function is a part of the plan of the function.
           Seq(
-            "attrs?['active']" -> "attrs?",
-            "tags?[0]" -> "tags?",
-            "items?[0].sku" -> "items?",
-            "IF(is_active?, true, false)" -> "is_active?"
+            "IF(is_active?, true, false)" -> "is_active?",
+            "IF(source.is_active?, true, false)" -> "source.is_active?"
           ).foreach { case (expression, reference) =>
             val selectItem = s"$expression AS archived"
             checkMergeFails(
@@ -495,13 +483,6 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
           merge(spark.sql("SELECT * FROM source_rows()").as("s"))
         }
 
-        // The analyzed operations of a source DataFrame keep their NULLs when optional references
-        // are disabled before the MERGE.
-        val builtWhileEnabled = withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-          spark.table("source").selectExpr("pk", "attrs?['active'] AS archived")
-        }
-        checkMergeFails(builtWhileEnabled.as("s"), "attrs?['active'] AS archived", "attrs?")
-
         checkAnswer(sql(s"SELECT * FROM $target"), Seq(Row(1, 100, "hr")))
       }
     }
@@ -536,28 +517,30 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
 
       withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
         // The union of Datasets flattens the analyzed Union of the query into a new one.
-        val unionAll = "SELECT pk, attrs?['active'] AS archived FROM source " +
-          "UNION ALL SELECT pk + 1 AS pk, attrs?['active'] AS archived FROM source"
+        val unionAll = "SELECT pk, IF(attrs?, true, false) AS archived FROM source " +
+          "UNION ALL SELECT pk + 1 AS pk, IF(attrs?, true, false) AS archived FROM source"
         val other = spark.table("source").selectExpr("pk + 2 AS pk", "true AS archived")
         checkMergeFails(spark.sql(unionAll).union(other), unionAll)
         checkMergeFails(spark.sql(unionAll).unionAll(other), unionAll)
         checkMergeFails(spark.sql(unionAll).unionByName(other), unionAll)
         // So does the union of a distinct union of Datasets: it flattens the analyzed Distinct of
         // a SQL UNION, and the Deduplicate of `distinct` over the Union of a UNION ALL. The other
-        // operands have the VOID type of `archived` in the query, as the cast that widens a type
-        // would come between the unions.
+        // operands have the type of `archived` in the query, as the cast that widens a type would
+        // come between the unions.
         val union = unionAll.replace("UNION ALL", "UNION")
-        val voidOther = spark.table("source").selectExpr("pk + 2 AS pk", "NULL AS archived")
-        val voidLast = spark.table("source").selectExpr("pk + 3 AS pk", "NULL AS archived")
-        checkMergeFails(spark.sql(union).union(voidOther).distinct().union(voidLast), union)
+        val nullOther =
+          spark.table("source").selectExpr("pk + 2 AS pk", "CAST(NULL AS BOOLEAN) AS archived")
+        val nullLast =
+          spark.table("source").selectExpr("pk + 3 AS pk", "CAST(NULL AS BOOLEAN) AS archived")
+        checkMergeFails(spark.sql(union).union(nullOther).distinct().union(nullLast), union)
         checkMergeFails(
-          spark.sql(unionAll).distinct().union(voidOther).distinct().union(voidLast), unionAll)
+          spark.sql(unionAll).distinct().union(nullOther).distinct().union(nullLast), unionAll)
 
         // A join of Datasets with a condition, `joinWith`, and `joinAsOf` rebuild the analyzed
         // Join whose condition has the reference.
         val left = spark.table("source").as("l")
         val right = spark.table("source").as("r")
-        val condition = "l.pk = r.pk AND attrs?['active'] IS NULL"
+        val condition = "l.pk = r.pk AND IF(attrs?, false, true)"
         checkMergeFails(
           left.join(right, expr(condition)).selectExpr("l.pk", "true AS archived"), condition)
         Seq("inner", "left_outer").foreach { joinType =>
@@ -634,66 +617,6 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
       }
 
       checkAnswer(sql(s"SELECT * FROM $target"), Seq(Row(1, 100, "hr")))
-    }
-  }
-
-  test("merge into fails if the source has an unbound optional named parameter marker") {
-    withTempView("source") {
-      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
-        """{ "pk": 1, "salary": 100, "dep": "hr" }
-          |""".stripMargin)
-      Seq((1, 100, "software")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
-      val sqlText = "SELECT pk, :p? AS archived FROM source WHERE pk = :q"
-      Seq(false, true).foreach { constantsOnly =>
-        withSQLConf(
-            SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
-            SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly.toString) {
-          // The marker without a value is the NULL of a missing reference, also when another
-          // marker of the source has a value.
-          val source = spark.sql(sqlText, Map("q" -> 1))
-          checkError(
-            exception = intercept[AnalysisException] {
-              source.as("s")
-                .mergeInto(tableNameAsString, $"s.pk" === col(tableNameAsString + ".pk"))
-                .whenMatched(expr("s.archived IS NULL"))
-                .delete()
-                .merge()
-            },
-            condition = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
-            sqlState = "0A000",
-            parameters = Map("context" -> "MERGE"),
-            context = ExpectedContext(
-              fragment = ":p?",
-              start = sqlText.indexOf(":p?"),
-              stop = sqlText.indexOf(":p?") + 2))
-        }
-      }
-      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Seq(Row(1, 100, "hr")))
-    }
-  }
-
-  test("merge into uses a source that a drop of a missing optional field left unchanged") {
-    withTempView("source") {
-      createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
-        """{ "pk": 1, "salary": 100, "dep": "hr" }
-          |""".stripMargin)
-      Seq((1, 200, "software")).toDF("pk", "salary", "dep").createOrReplaceTempView("source")
-
-      withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
-        val source = spark.table("source")
-          .selectExpr("pk", "salary", "named_struct('name', dep) AS info")
-        // The drop drops nothing, so its analysis returns the analyzed plan of `source`, which
-        // the NULL of `info.missing?` is not a part of.
-        val dropped = source.drop(expr("info.missing?"))
-        assert(dropped.columns === source.columns)
-        source.as("s")
-          .mergeInto(tableNameAsString, $"s.pk" === col(tableNameAsString + ".pk"))
-          .whenMatched()
-          .update(Map("salary" -> col("s.salary")))
-          .merge()
-      }
-
-      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Seq(Row(1, 200, "hr")))
     }
   }
 

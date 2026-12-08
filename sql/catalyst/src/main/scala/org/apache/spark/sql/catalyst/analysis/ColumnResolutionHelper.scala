@@ -108,8 +108,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    */
   private def resolveExpression(
       expr: Expression,
-      // Resolves a multipart name, given the indices of its optional name parts.
-      resolveColumnByName: (Seq[String], Set[Int]) => Option[Expression],
+      resolveColumnByName: Seq[String] => Option[Expression],
       getAttrCandidates: () => Seq[Attribute],
       throws: Boolean,
       includeLastResort: Boolean): Expression = {
@@ -148,18 +147,12 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
           // When strict DataFrame column resolution is disabled, we also allow name-based
           // resolution as a fallback for tagged attributes.
           val result = withPosition(u) {
-            // A missing optional field is only NULL here if the error of the same name without
-            // `?` is final. Otherwise another resolution step can still resolve the name, e.g. as
-            // a column from below the SELECT list in ORDER BY, and `ResolveOptionalReferences`
-            // decides if none does.
-            val optionalNamePartIndices =
-              if (throws) OptionalReferences.optionalNamePartIndices(u) else Set.empty[Int]
             // A parameterless built-in function takes precedence over a SQL UDF parameter
             // that happens to share its name (per the documented SQL name resolution rules).
             // Real columns from relations -- which don't carry the
             // SQL_FUNCTION_PARAMETER_ALIAS_METADATA_KEY -- continue to win as before.
             // Gated by a legacy kill-switch conf so the pre-fix behavior can be restored.
-            val column = resolveColumnByName(nameParts, optionalNamePartIndices)
+            val column = resolveColumnByName(nameParts)
             val resolved = column match {
               case Some(c) if isSQLFunctionParameterAlias(c) && !conf.getConf(
                   SQLConf.LEGACY_ALLOW_UDF_PARAMETER_TO_SHADOW_PARAMETERLESS_FUNCTION) =>
@@ -185,33 +178,35 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         // but failed. If we still can't resolve it, we should keep it as `TempResolvedColumn`,
         // so that it won't become a fresh `TempResolvedColumn` again.
         case t: TempResolvedColumn if t.hasTried => withPosition(t) {
-          val rebuilt =
-            OptionalReferences.withOptionalNamePartsOf(UnresolvedAttribute(t.nameParts), t)
-          innerResolve(rebuilt, isTopLevel) match {
+          innerResolve(UnresolvedAttribute(t.nameParts), isTopLevel) match {
             case _: UnresolvedAttribute => t
             case other => other
           }
         }
 
-        case u: UnresolvedExtractValue =>
-          resolveExtractValue(u, isLastResort = false, isTopLevel = isTopLevel)
-
-        // The missing optional field of a last-resort extraction is NULL in the first step that
-        // resolves its child, see `LastResortExtractValue`. Until then, it stays wrapped.
-        case LastResortExtractValue(u) =>
-          resolveExtractValue(u, isLastResort = true, isTopLevel = isTopLevel) match {
-            case unresolved: UnresolvedExtractValue => LastResortExtractValue(unresolved)
-            case other => other
+        case u @ UnresolvedExtractValue(child, field) =>
+          val newChild = innerResolve(child, isTopLevel = false)
+          val resolvedField = if (conf.getConf(SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX)) {
+            innerResolve(field, isTopLevel = false)
+          } else {
+            field
           }
-
-        // An unaliased SELECT item is named after its child, so an extraction that is the whole
-        // item is resolved as a top-level one, see `resolveExtractValue`.
-        case alias: UnresolvedAlias if isTopLevel =>
-          alias.mapChildren {
-            case extraction @ (_: UnresolvedExtractValue | _: LastResortExtractValue) =>
-              innerResolve(extraction, isTopLevel = true)
-            case child =>
-              innerResolve(child, isTopLevel = false)
+          if (newChild.resolved) {
+            // applyOrNull propagates NULL when the base is NullType instead of throwing
+            // INVALID_EXTRACT_BASE_FIELD_TYPE, consistent with multipart field access (col.a).
+            val extracted = ExtractValue.applyOrNull(
+              child = newChild, extraction = resolvedField, resolver = resolver)
+            // A NullType base yields a bare NULL literal, which would otherwise produce an output
+            // column named `NULL`. Alias it with the extraction's text (e.g. `col[0]`) to keep a
+            // stable column name; CleanupAliases later trims this alias where it's not a top-level
+            // projection output.
+            if (newChild.dataType == NullType) {
+              Alias(extracted, toPrettySQL(u.copy(child = newChild, extraction = resolvedField)))()
+            } else {
+              extracted
+            }
+          } else {
+            u.copy(child = newChild, extraction = resolvedField)
           }
 
         // Default value expression can not reference real columns,
@@ -223,64 +218,6 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         case _ => e.mapChildren(innerResolve(_, isTopLevel = false))
       }
       resolved.copyTagsFrom(e)
-      resolved
-    }
-
-    /**
-     * Resolves the extraction `u`. Like the NULL of a missing optional name, the NULL of a missing
-     * optional field keeps the name of the extraction only at the top level (`isTopLevel`), so
-     * that `coalesce(items[0].price?, 0)` is named `coalesce(NULL, 0)`, as `coalesce(s.price?, 0)`
-     * is.
-     */
-    def resolveExtractValue(
-        u: UnresolvedExtractValue,
-        isLastResort: Boolean,
-        isTopLevel: Boolean): Expression = {
-      val newChild = innerResolve(u.child, isTopLevel = false)
-      val resolvedField = if (conf.getConf(SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX)) {
-        innerResolve(u.extraction, isTopLevel = false)
-      } else {
-        u.extraction
-      }
-      // Like a missing optional field of a name, see above.
-      val missingOptionalFieldAliasName = if (throws || isLastResort) {
-        OptionalReferences.missingOptionalFieldAliasName(
-          unresolvedExtractValue = u,
-          child = newChild,
-          extraction = resolvedField,
-          resolver = resolver)
-      } else {
-        None
-      }
-      val resolved = if (missingOptionalFieldAliasName.isDefined) {
-        val nullReference = OptionalReferences.nullReference()
-        if (isTopLevel) {
-          OptionalReferences.implicitAlias(nullReference, missingOptionalFieldAliasName.get)
-        } else {
-          nullReference
-        }
-      } else if (newChild.resolved) {
-        // applyOrNull propagates NULL when the base is NullType instead of throwing
-        // INVALID_EXTRACT_BASE_FIELD_TYPE, consistent with multipart field access (col.a).
-        val extracted = ExtractValue.applyOrNull(
-          child = newChild, extraction = resolvedField, resolver = resolver)
-        // A NullType base yields a bare NULL literal, which would otherwise produce an output
-        // column named `NULL`. Alias it with the extraction's text (e.g. `col[0]`) to keep a
-        // stable column name; CleanupAliases later trims this alias where it's not a top-level
-        // projection output.
-        if (newChild.dataType == NullType) {
-          Alias(
-            OptionalReferences.extractedFromNullReference(newChild, extracted),
-            toPrettySQL(u.copy(child = newChild, extraction = resolvedField)))()
-        } else {
-          extracted
-        }
-      } else {
-        u.copy(child = newChild, extraction = resolvedField)
-      }
-      // The wrapper of a last-resort extraction has no tags of its own, so the ones of the
-      // extraction are copied here rather than by `innerResolve`.
-      resolved.copyTagsFrom(u)
       resolved
     }
 
@@ -332,29 +269,35 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
 
     e.transformWithPruning(
       _.containsAnyPattern(UNRESOLVED_ATTRIBUTE, TEMP_RESOLVED_COLUMN)) {
-      case u: UnresolvedAttribute =>
+      case u: UnresolvedAttribute if canResolveAsOuterReference(u) =>
         resolve(u.nameParts).getOrElse(u)
       // Re-resolves `TempResolvedColumn` as outer references if it has tried to be resolved with
       // Aggregate but failed.
-      case t: TempResolvedColumn if t.hasTried =>
+      case t: TempResolvedColumn if t.hasTried && canResolveAsOuterReference(t) =>
         resolve(t.nameParts).getOrElse(t)
     }
   }
+
+  /**
+   * Returns false for an optional reference (`x?`) in the body of a SQL function: the body is not
+   * a part of the query that calls it, so such a name that matches nothing in the body is NULL
+   * wherever the function is called, rather than a column of a query around the call.
+   */
+  private def canResolveAsOuterReference(e: Expression): Boolean =
+    !AnalysisContext.get.isSQLFunctionBody || !OptionalReferences.isOptional(e)
 
   // Resolves `UnresolvedAttribute` to its value.
   protected def resolveVariables(e: Expression): Expression = {
     val variableResolution =
       new VariableResolution(catalogManager.tempVariableManager, catalogManager)
 
-    def resolve(
-        nameParts: Seq[String],
-        optionalNamePartIndices: Set[Int] = Set.empty): Option[Expression] = {
+    def resolve(nameParts: Seq[String], isOptionalReference: Boolean): Option[Expression] = {
       variableResolution.resolveMultipartName(
         nameParts = nameParts,
         resolvingView = AnalysisContext.get.catalogAndNamespace.nonEmpty,
         referredTempVariableNames = AnalysisContext.get.referredTempVariableNames,
-        optionalNamePartIndices = optionalNamePartIndices
-      ).map(e => OptionalReferences.implicitAlias(e, nameParts.last))
+        isOptionalReference = isOptionalReference
+      ).map(e => Alias(e, nameParts.last)())
     }
 
     def innerResolve(e: Expression, isTopLevel: Boolean): Expression = withOrigin(e.origin) {
@@ -362,7 +305,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       val resolved = e match {
         case u @ UnresolvedAttribute(nameParts) =>
           val result = withPosition(u) {
-            resolve(nameParts, OptionalReferences.optionalNamePartIndices(u)).getOrElse(u) match {
+            resolve(nameParts, OptionalReferences.isOptional(u)).getOrElse(u) match {
               // We trim unnecessary alias here. Note that, we cannot trim the alias at top-level,
               case Alias(child, _) if !isTopLevel => child
               case other => other
@@ -373,7 +316,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         // Re-resolves `TempResolvedColumn` as variable references if it has tried to be
         // resolved with Aggregate but failed.
         case t: TempResolvedColumn if t.hasTried => withPosition(t) {
-          resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t)).getOrElse(t) match {
+          resolve(t.nameParts, OptionalReferences.isOptional(t)).getOrElse(t) match {
             case _: UnresolvedAttribute => t
             case other => other
           }
@@ -501,8 +444,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       includeLastResort: Boolean = false): Expression = {
     resolveExpression(
       tryResolveDataFrameColumns(expr, Seq(plan)),
-      resolveColumnByName = (nameParts, optionalNamePartIndices) => {
-        plan.resolve(nameParts, conf.resolver, optionalNamePartIndices)
+      resolveColumnByName = nameParts => {
+        plan.resolve(nameParts, conf.resolver)
       },
       getAttrCandidates = () => plan.output,
       throws = throws,
@@ -524,8 +467,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       throws: Boolean = true): Expression = {
     resolveExpression(
       tryResolveDataFrameColumns(e, q.children),
-      resolveColumnByName = (nameParts, optionalNamePartIndices) => {
-        q.resolveChildren(nameParts, conf.resolver, optionalNamePartIndices)
+      resolveColumnByName = nameParts => {
+        q.resolveChildren(nameParts, conf.resolver)
       },
       getAttrCandidates = () => {
         assert(q.children.length == 1)
@@ -550,8 +493,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     resolveDataFrameColumn(u, q.children).map { r =>
       resolveExpression(
         r,
-        resolveColumnByName = (nameParts, optionalNamePartIndices) => {
-          q.resolveChildren(nameParts, conf.resolver, optionalNamePartIndices)
+        resolveColumnByName = nameParts => {
+          q.resolveChildren(nameParts, conf.resolver)
         },
         getAttrCandidates = () => {
           assert(q.children.length == 1)

@@ -4745,14 +4745,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = origin)
   }
 
-  def unusedSqlParameterValuesError(numMarkers: Int, numValues: Int): Throwable = {
-    new AnalysisException(
-      errorClass = "UNUSED_SQL_PARAMETER_VALUES",
-      messageParameters = Map(
-        "numMarkers" -> numMarkers.toString,
-        "numValues" -> numValues.toString))
-  }
-
   def ambiguousLateralColumnAliasError(name: String, numOfMatches: Int): Throwable = {
     new AnalysisException(
       errorClass = "AMBIGUOUS_LATERAL_COLUMN_ALIAS",

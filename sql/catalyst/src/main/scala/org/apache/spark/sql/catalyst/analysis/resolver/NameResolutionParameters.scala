@@ -43,9 +43,7 @@ import org.apache.spark.sql.catalyst.expressions.Expression
  *  the view that we are currently resolving.
  * @param extractValueExtractionKey Extraction expression for [[UnresolvedExtractValue]] if one is
  * currently being resolved, None otherwise.
- * @param optionalNamePartIndices Indices of the name parts of the multipart name that are optional
- *  references (followed by `?`). Empty for a name without optional references.
- * @param resolvingSortOrder Whether the name is in the ordering of a [[Sort]].
+ * @param isOptionalReference Whether the name is an optional reference (followed by `?`).
  * @param planIdTaggedAttribute The DataFrame plan-id-tagged [[UnresolvedAttribute]] to resolve
  *  against the scope's [[PlanIdTargetRegistry]] before normal name resolution. Set when the
  *  attribute carries the DataFrame plan-id tag; None otherwise.
@@ -61,6 +59,5 @@ case class NameResolutionParameters(
     resolvingExecuteImmediate: Boolean = false,
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
     extractValueExtractionKey: Option[Expression] = None,
-    optionalNamePartIndices: Set[Int] = Set.empty,
-    resolvingSortOrder: Boolean = false,
+    isOptionalReference: Boolean = false,
     planIdTaggedAttribute: Option[UnresolvedAttribute] = None)

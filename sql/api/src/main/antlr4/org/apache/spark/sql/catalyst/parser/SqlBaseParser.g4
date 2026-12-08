@@ -66,13 +66,6 @@ options { tokenVocab = SqlBaseLexer; }
   public boolean file_type_enabled = false;
 
   /**
-   * When true, optional references (`x?`) are enabled: the parser gets a
-   * QUESTION_WITH_OPTIONAL_REFERENCES token for a `?` that directly follows a name, see
-   * `AbstractParser.markOptionalReferenceMarkers`.
-   */
-  public boolean optional_references_enabled = false;
-
-  /**
    * Checks if the next token after PIPE can start an operator pipe right side.
    * This disambiguates between bitwise OR (|) in expressions and pipe operator (|) in queries.
    * Used to maintain backwards compatibility when allowing both | and |> as pipe operators.
@@ -118,18 +111,6 @@ options { tokenVocab = SqlBaseLexer; }
       afterName++;
     }
     return _input.LA(afterName) == EQ || _input.LA(afterName) == DOT;
-  }
-
-  /**
-   * Checks if the next token is a `?` that directly follows a named parameter marker in a string
-   * literal while optional references are enabled: in a string literal, only the name of a named
-   * parameter marker is a name that a QUESTION_WITH_OPTIONAL_REFERENCES token can follow. Such a
-   * `?` makes the marker optional (`:name?`), so it is not a positional parameter marker that
-   * continues the string literal. Without optional references, such a string literal is an error
-   * because it mixes named and positional parameter markers.
-   */
-  public boolean isOptionalMarkerOfNamedParameterMarker() {
-    return _input.LA(1) == QUESTION_WITH_OPTIONAL_REFERENCES;
   }
 
   /**
@@ -1804,7 +1785,6 @@ primaryExpression
     | LEFT_PAREN identifier (COMMA identifier)+ RIGHT_PAREN ARROW expression                   #lambda
     | value=primaryExpression LEFT_BRACKET index=valueExpression RIGHT_BRACKET                 #subscript
     | identifier optionalMarker=QUESTION_WITH_OPTIONAL_REFERENCES?                            #columnReference
-    | IDENTIFIER_KW LEFT_PAREN expression RIGHT_PAREN QUESTION_WITH_OPTIONAL_REFERENCES         #optionalIdentifierClause
     | base=primaryExpression DOT fieldName=identifier
       optionalMarker=QUESTION_WITH_OPTIONAL_REFERENCES?                                        #dereference
     | LEFT_PAREN expression RIGHT_PAREN                                                        #parenthesizedExpression
@@ -1817,13 +1797,12 @@ primaryExpression
     ;
 
 // Kept out of `primaryExpression` so its generated method stays under the JIT size limit: the
-// optional `?` after a column reference and a dereferenced field (`#columnReference`,
-// `#dereference`) and the `#optionalIdentifierClause` alternative, an IDENTIFIER clause with any
-// expression as the name of a column that is a `#functionCall` without the `?`, are inlined there
-// instead of being rules of their own, because a rule of their own would cost every column
-// reference a rule invocation. The marker alternatives themselves still cost a lookahead check,
-// which every parse pays, with optional references enabled or not: from about 2% of the parse
-// time of the TPC-DS queries to about 9% for a statement with 1,000 nested field references.
+// optional `?` after a column reference and a dereferenced name part (`#columnReference`,
+// `#dereference`) is inlined there instead of being a rule of its own, because a rule of its own
+// would cost every column reference a rule invocation. The marker alternatives themselves still
+// cost a lookahead check, which every parse pays, with optional references enabled or not: from
+// about 2% of the parse time of the TPC-DS queries to about 9% for a statement with 1,000 nested
+// field references.
 // Keeping them out of parses without optional references would take a second generated parser
 // for the parse with them, whose contexts `AstBuilder` cannot visit and whose grammar would have
 // to accept every statement without `?` exactly as this one does.
@@ -1972,7 +1951,7 @@ literalType
 constant
     : NULL                                                                                     #nullLiteral
     | (QUESTION | QUESTION_WITH_OPTIONAL_REFERENCES)                                           #posParameterLiteral
-    | namedParameterMarker optionalMarker=QUESTION_WITH_OPTIONAL_REFERENCES?                   #namedParameterLiteral
+    | namedParameterMarker                                                                     #namedParameterLiteral
     | interval                                                                                 #intervalLiteral
     | literalType singleStringLitWithoutMarker                                                     #typeConstructor
     | number                                                                                   #numericLiteral
@@ -2459,7 +2438,7 @@ parameterMarker
     ;
 
 stringLit
-    : singleStringLit ({!isOptionalMarkerOfNamedParameterMarker()}? singleStringLit)*
+    : singleStringLit+
     ;
 
 comment

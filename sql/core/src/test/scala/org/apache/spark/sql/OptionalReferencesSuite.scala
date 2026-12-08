@@ -19,7 +19,6 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.Sort
 import org.apache.spark.sql.catalyst.util.{GeneratedColumn, ResolveDefaultColumns}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.internal.SQLConf
@@ -44,50 +43,46 @@ import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StructField, St
  */
 class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
 
-  test("SPARK-61494: analyzing the same unresolved plan again resolves a field that appeared") {
+  test("SPARK-61494: analyzing the same unresolved plan again resolves a column that appeared") {
     withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
       withTempView("t") {
-        def defineT(fields: String): Unit = {
-          sql(s"CREATE OR REPLACE TEMPORARY VIEW t AS SELECT id, array(named_struct($fields)) " +
-            "AS arr FROM VALUES (1), (2) AS v(id)")
-        }
-        // ORDER BY resolves `arr[0].b?` against the SELECT list first, whose `arr` has no field
-        // `b`, and then against `t.arr`.
-        val sqlText = "SELECT id, array(named_struct('a', 1)) AS arr FROM t ORDER BY arr[0].b?, id"
+        val sqlText = "SELECT id, t.b? AS b FROM t ORDER BY id"
         val plan = spark.sessionState.sqlParser.parsePlan(sqlText)
 
-        // Neither `arr` has `b`: the rows are sorted by NULL, then by `id`.
-        defineT("'a', id")
-        checkAnswer(Dataset.ofRows(spark, plan).select("id"), Seq(Row(1), Row(2)))
+        sql("CREATE OR REPLACE TEMPORARY VIEW t AS SELECT id FROM VALUES (1), (2) AS v(id)")
+        checkAnswer(Dataset.ofRows(spark, plan), Seq(Row(1, null), Row(2, null)))
 
-        // `t.arr` gains `b`. The same unresolved plan sorts by it, like a newly parsed plan would:
-        // the first analysis did not record its decision on the plan.
-        defineT("'a', id, 'b', 3 - id")
+        // `t` gains `b`. The same unresolved plan reads it, like a newly parsed plan would: the
+        // first analysis did not record its decision on the plan.
+        sql("CREATE OR REPLACE TEMPORARY VIEW t AS SELECT id, 3 - id AS b " +
+          "FROM VALUES (1), (2) AS v(id)")
         val reanalyzed = Dataset.ofRows(spark, plan)
-        checkAnswer(reanalyzed.select("id"), Seq(Row(2), Row(1)))
-        val sortKey = reanalyzed.queryExecution.analyzed.collectFirst {
-          case sort: Sort => sort.order.head.child
-        }
-        assert(sortKey.exists(!_.isInstanceOf[Literal]), s"sorted by $sortKey")
-        val fresh = Dataset.ofRows(spark, spark.sessionState.sqlParser.parsePlan(sqlText))
-        checkAnswer(reanalyzed, fresh.collect())
+        checkAnswer(reanalyzed, Seq(Row(1, 2), Row(2, 1)))
+        assert(!reanalyzed.queryExecution.analyzed.expressions.exists(_.exists {
+          case literal: Literal => literal.value == null
+          case _ => false
+        }))
+        checkAnswer(reanalyzed, sql(sqlText).collect())
       }
     }
   }
 
-  test("SPARK-61494: a HAVING column that is not grouped keeps its optional name parts") {
+  test("SPARK-61494: a HAVING name whose prefix is a column of the SELECT list is not optional") {
     // `s.y` first resolves to the column `y` of `s`, which is not grouped, so HAVING resolves the
-    // name again against the SELECT list, where `s` is a struct without a field `y`. The optional
-    // marker must survive that step. The single-pass resolver does not resolve such a qualified
-    // name against the SELECT list, with or without `?`, so this runs the fixed-point analyzer.
+    // name again against the SELECT list, where `s` is a struct without a field `y`. A field is
+    // not optional, so the name fails with or without `?`. The single-pass resolver does not
+    // resolve such a qualified name against the SELECT list, with or without `?`, so this runs
+    // the fixed-point analyzer.
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       val query = "SELECT named_struct('x', 1) AS s FROM VALUES (1, 2) AS s(k, y) GROUP BY k " +
         "HAVING s.y%s IS NULL"
-      checkAnswer(sql(query.format("?")), Row(Row(1)))
-      assert(intercept[AnalysisException](sql(query.format(""))).getCondition == "FIELD_NOT_FOUND")
+      val conditions = Seq("?", "").map { marker =>
+        intercept[AnalysisException](sql(query.format(marker)).collect()).getCondition
+      }
+      assert(conditions == Seq("FIELD_NOT_FOUND", "FIELD_NOT_FOUND"))
     }
   }
 

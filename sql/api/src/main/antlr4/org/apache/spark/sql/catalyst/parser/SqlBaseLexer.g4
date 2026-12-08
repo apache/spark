@@ -167,20 +167,19 @@ import java.util.Deque;
   /**
    * Returns true if the `?` at the start of the current token directly follows a name, without
    * whitespace or a comment in between, while optional references are enabled. Such a `?` is a
-   * QUESTION_WITH_OPTIONAL_REFERENCES token. Where the grammar reads a reference before it, it
-   * marks the name as optional, as in `x?`, `s.f?`, `:p?` and `IDENTIFIER(e)?`. Elsewhere, as in
-   * `CASE?`, it is a positional parameter marker. Any other `?` is a QUESTION token, a positional
-   * parameter marker as it is without optional references, so `x ?` is not an optional reference.
+   * QUESTION_WITH_OPTIONAL_REFERENCES token. Where the grammar reads a column or variable name
+   * before it, it marks the name as optional, as in `x?` and `t.x?`. Elsewhere, as in `CASE?`, it
+   * is a positional parameter marker. Any other `?` is a QUESTION token, a positional parameter
+   * marker as it is without optional references, so `x ?` is not an optional reference.
    *
-   * A name is an identifier, a double-quoted identifier if they are enabled, a `)`, which can
-   * close an IDENTIFIER clause, or a keyword, which can be a non-reserved identifier. A `?`
+   * A name is an identifier, a double-quoted identifier if they are enabled, or a keyword, which
+   * can be a non-reserved identifier. A `?`
    * directly after a keyword can be read both ways where a positional parameter marker can follow
    * the keyword and a column can have its name. Mostly the grammar prefers the keyword, so that
    * `SELECT DISTINCT?` and `trim(BOTH? FROM s)` keep a positional parameter marker. For the
    * keywords of `KEYWORDS_BEFORE_PARAMETER_MARKERS` it would prefer the reference, so they are a
-   * name only after a `.` or a `:`, as the name of a field (`s.distinct?`) or of a named parameter
-   * marker (`:distinct?`). Either way, a column with the name of a keyword is quoted to be
-   * optional: `` `distinct`? ``.
+   * name only after a `.`, as the last part of a qualified name (`t.distinct?`). Either way, a
+   * column with the name of a keyword is quoted to be optional: `` `distinct`? ``.
    *
    * The lexer decides this as it creates the token, so that the main parser and the parameter
    * substitution see the same tokens, and so that the state that the parser changes in the lexer
@@ -193,7 +192,6 @@ import java.util.Deque;
     switch (previousTokenType) {
       case IDENTIFIER:
       case BACKQUOTED_IDENTIFIER:
-      case RIGHT_PAREN:
         return true;
       case DOUBLEQUOTED_STRING:
         return double_quoted_identifiers;
@@ -203,8 +201,7 @@ import java.util.Deque;
           return false;
         }
         return !KEYWORDS_BEFORE_PARAMETER_MARKERS.contains(previousTokenType) ||
-          secondToLastDefaultChannelTokenType == DOT ||
-          secondToLastDefaultChannelTokenType == COLON;
+          secondToLastDefaultChannelTokenType == DOT;
     }
   }
 }

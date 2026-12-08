@@ -50,26 +50,28 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  * `withColumns`, when it plans them. An analyzed operation whose analysis resolved an optional
  * reference to NULL is rejected as well. Its analysis marked the plan that it returned, see
  * `OptionalReferences.RESOLVED_NULL_REFERENCE`, because the rest of the analysis can have
- * replaced the NULL itself, as for `attrs?['active']`.
+ * replaced the NULL itself, as for `coalesce(active?, false)` in a filter that is folded.
  *
  * The same holds for a subquery of the statement that was built from a Dataset, such as
  * `Dataset.exists` in the condition of `DataFrameWriterV2.overwrite`, which holds the analyzed
  * plan of that Dataset.
  *
- * The rule runs whether or not optional references are enabled: a source DataFrame that was built
- * while they were enabled keeps the NULLs of its analyzed operations, also in a MERGE that runs
- * after they are disabled.
+ * The rule does nothing while optional references are disabled, so that it costs nothing for the
+ * commands of a session that does not use them. A source DataFrame that was built while they were
+ * enabled keeps the NULLs of its analyzed operations, so a MERGE that runs after the session
+ * disables them is not checked; such a statement needs the session to turn the syntax on, use it,
+ * and turn it off again.
  *
  * {{{
  *   df.writeTo("t").overwrite(expr("deleted_at? IS NULL"))
- *   spark.table("s").selectExpr("pk", "attrs?['active'] AS active").as("s").mergeInto("t", ...)
+ *   spark.table("s").selectExpr("pk", "active? AS active").as("s").mergeInto("t", ...)
  *   spark.catalog.createTable("t", "parquet", schemaWithDefault("missing?"), Map.empty)
  * }}}
  */
 object CheckOptionalReferences extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (plan.containsPattern(COMMAND)) {
+    if (conf.optionalReferencesEnabled && plan.containsPattern(COMMAND)) {
       plan.foreach { operator =>
         statementName(operator).foreach { statement =>
           operator.expressions.foreach(checkExpression(_, statement))
@@ -108,9 +110,9 @@ object CheckOptionalReferences extends Rule[LogicalPlan] {
    * of `plan` resolved to NULL, or None: of a NULL that is still there, see
    * [[OptionalReferences.isNullReference]], or else of the first mark of such an analysis, see
    * [[OptionalReferences.RESOLVED_NULL_REFERENCE]]. A NULL that is still there is the more precise
-   * position, as for `missing?:a`, where the mark keeps `missing?`, the first NULL that the
-   * analysis created. Views and SQL functions resolve their own optional references, so the
-   * search does not enter a view, a SQL table function, or the body of a SQL scalar function.
+   * position, because the mark keeps the first NULL that the analysis created. Views and SQL
+   * functions resolve their own optional references, so the search does not enter a view, a SQL
+   * table function, or the body of a SQL scalar function.
    */
   private def resolvedNullReference(plan: LogicalPlan): Option[Origin] = {
     val search = new ResolvedNullReferenceSearch

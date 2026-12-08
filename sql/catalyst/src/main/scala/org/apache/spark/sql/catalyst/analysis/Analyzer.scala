@@ -171,10 +171,9 @@ case class AnalysisContext(
     // keeps the name the error reports deterministic.
     boundTempFunctionNames: mutable.Set[String] = mutable.LinkedHashSet.empty,
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
-    // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
-    // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
-    // `referredTempFunctionNames`, and those whose missing optional field (`v.missing?`) resolved
-    // to NULL, which `VariableResolution` records. A temporary view, temporary ALTER VIEW, or
+    // The temporary variables that an IDENTIFIER clause reads, which the analyzed plan does not
+    // mention. `ResolveIdentifierClause` records them only in fixed-point analysis, like
+    // `referredTempFunctionNames`. A temporary view, temporary ALTER VIEW, or
     // CACHE TABLE AS SELECT stores the names in its metadata so they resolve when the stored view
     // text is analyzed again. A persisted CREATE/ALTER VIEW instead rejects them -- usually in
     // `ResolveIdentifierClause` while resolving the body, and otherwise (e.g. an IDENTIFIER nested
@@ -203,6 +202,12 @@ case class AnalysisContext(
     // `ResolveOptionalReferences`. The body of a SQL function that the subquery calls is not such
     // a plan, also when it resolves names against `outerPlan`.
     isSubqueryPlan: Boolean = false,
+    // Whether the plan under analysis is the body of a SQL function, and not the plan of a subquery
+    // in it. The body is not a part of the query that calls it, so its optional references (`x?`)
+    // do not resolve against `outerPlan`, the query around a subquery that calls the function:
+    // such a reference that matches nothing in the body is NULL wherever the function is called.
+    // Its other names resolve against `outerPlan` as before. See `resolveOuterRef`.
+    isSQLFunctionBody: Boolean = false,
     collation: Option[String] = None,
     // Whether the plan under analysis defines a view, i.e. stores the text of a query that is
     // analyzed again when the view is read: CREATE VIEW, ALTER VIEW ... AS, and CACHE TABLE ...
@@ -346,16 +351,9 @@ object AnalysisContext {
         } else {
           mutable.LinkedHashSet.empty
         },
-      // The body of a SQL function is not a part of the query that calls it. If the call is in a
-      // subquery, the body must not resolve its names as outer references of that query, unless
-      // the legacy conf restores that. Either way, the body is not the plan of the subquery.
-      outerPlan = if (
-        SQLConf.get.getConf(SQLConf.LEGACY_SQL_FUNCTION_BODY_RESOLVES_OUTER_REFERENCES)) {
-        originContext.outerPlan
-      } else {
-        None
-      },
+      // The body is not the plan of a subquery, also when the function is called in one.
       isSubqueryPlan = false,
+      isSQLFunctionBody = true,
       collation = function.collation,
       // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
       isPersistentSQLFunctionBody = function.name.database.nonEmpty,
@@ -374,7 +372,11 @@ object AnalysisContext {
   def withOuterPlan[A](outerPlan: LogicalPlan)(f: => A): A = {
     val originContext = value.get()
     val context =
-      originContext.copy(isDefault = false, outerPlan = Some(outerPlan), isSubqueryPlan = true)
+      originContext.copy(
+        isDefault = false,
+        outerPlan = Some(outerPlan),
+        isSubqueryPlan = true,
+        isSQLFunctionBody = false)
     set(context)
     try f finally { set(originContext) }
   }
@@ -4484,9 +4486,7 @@ class Analyzer(
         // can resolve against this node's output.
         val resolved = cond.transformUp {
           case u: UnresolvedAttribute =>
-            other.output
-              .resolve(u.nameParts, conf.resolver, OptionalReferences.optionalNamePartIndices(u))
-              .getOrElse(u)
+            other.output.resolve(u.nameParts, conf.resolver).getOrElse(u)
         }
         (resolved, other)
     }
