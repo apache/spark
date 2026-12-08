@@ -9140,6 +9140,7 @@ object SQLConf {
         "REPLACE TABLE AS SELECT, DELETE, UPDATE and MERGE return no rows, as before, instead " +
         "of a row with the number of rows they affected.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
