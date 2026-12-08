@@ -91,9 +91,14 @@ import org.apache.spark.storage.StorageLevel
  * grow exponentially with their length, for example on grid-like graphs, and each of them is a
  * Row of the result.
  *
- * The edges used by the search are stored once, as configured by "spark.graph.staticDataMode", in
- * the working directory of `setWorkDir` in the DISK mode. The paths of every hop are checkpointed
- * as configured by "spark.graph.checkpointMode" and "spark.graph.storageLevel".
+ * The links between vertices that every hop reads are stored once, as configured by
+ * "spark.graph.staticDataMode", and so are, for a search that finds paths of one or more edges,
+ * the found paths with all the vertex and edge columns of their vertices and edges. In the DISK
+ * mode, the default, they are Parquet files in the working directory (see `setWorkDir`), so a
+ * vertex or edge column of a type that Parquet cannot store, such as `CalendarIntervalType`
+ * returned by `make_interval`, fails such a search after its last hop. In the MEMORY mode they
+ * are persisted instead, which works for `CalendarIntervalType` columns. The paths of every hop
+ * are checkpointed as configured by "spark.graph.checkpointMode" and "spark.graph.storageLevel".
  * "spark.graph.checkpointInterval" does not apply: every hop reads both the paths and the visited
  * vertices of the previous hop, so every hop is checkpointed. The intermediate data is released
  * before `run()` returns, and the result does not depend on it. The result is checkpointed as set

@@ -23,13 +23,13 @@ import scala.collection.mutable
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.{SparkContext, SparkIllegalArgumentException}
+import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.graph.{GraphFrame, GraphFrameTestBase}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerStageCompleted}
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.execution.LogicalRDD
-import org.apache.spark.sql.functions.{array, col, lit, raise_error, when}
+import org.apache.spark.sql.functions.{array, col, lit, make_interval, raise_error, when}
 import org.apache.spark.sql.graph.{GraphCheckpointer, GraphConf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StringType, StructField, StructType}
@@ -573,6 +573,98 @@ class BFSSuite extends QueryTest with GraphFrameTestBase {
       assert(
         levels.synchronized(levels.toSet) - StorageLevel.NONE ===
           Set(StorageLevel.MEMORY_AND_DISK_SER, StorageLevel.DISK_ONLY))
+    }
+  }
+
+  test("the defaults of the result settings come from the configurations") {
+    withSQLConf(
+      GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.RELIABLE.toString,
+      GraphConf.STORAGE_LEVEL.key -> "MEMORY_ONLY") {
+      val bfs = grid.bfs
+      assert(!bfs.getUseLocalCheckpoints)
+      assert(bfs.getIntermediateStorageLevel === StorageLevel.MEMORY_ONLY)
+      assert(bfs.getJobDescriptionPrefix === "BFS")
+      bfs.setUseLocalCheckpoints(true).setIntermediateStorageLevel(StorageLevel.DISK_ONLY)
+      assert(bfs.getUseLocalCheckpoints)
+      assert(bfs.getIntermediateStorageLevel === StorageLevel.DISK_ONLY)
+    }
+    withSQLConf(GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
+      assert(grid.bfs.getUseLocalCheckpoints)
+    }
+  }
+
+  // Runs `body` without the checkpoint directory of the SparkContext, which GraphFrameTestBase
+  // sets for the whole suite.
+  private def withoutCheckpointDir[T](body: => T): T = {
+    val sc = spark.sparkContext
+    val saved = sc.checkpointDir
+    sc.checkpointDir = None
+    try {
+      body
+    } finally {
+      sc.checkpointDir = saved
+    }
+  }
+
+  test("the directories that a run needs") {
+    // Needs hops; a 0-hop path and no start vertex end before the first hop.
+    def withHops: BFS = grid.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L)
+    def zeroHops: BFS = grid.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 0L)
+    def noStart: BFS = grid.bfs.setFromExpr(col(ID) === -1L).setToExpr(col(ID) === 8L)
+    def failsWithoutCheckpointDir(bfs: => BFS): Unit = assertNoPersistedDataLeak {
+      checkError(
+        exception = intercept[SparkException](bfs.run()),
+        condition = "CHECKPOINT_DIRECTORY_NOT_SET",
+        parameters = Map.empty)
+    }
+
+    withTempDir { workDir =>
+      val path = workDir.getCanonicalPath
+      withoutCheckpointDir {
+        withSQLConf(
+          GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString,
+          GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.LOCAL.toString) {
+          // The DISK mode needs a working directory for a search with hops only.
+          failsWithoutCheckpointDir(withHops)
+          withPaths(withHops.setWorkDir(path))(paths => assert(paths.count() === 6))
+          withPaths(zeroHops)(paths => assert(paths.count() === 1))
+          withPaths(noStart)(paths => assert(paths.isEmpty))
+          // A reliable result needs the checkpoint directory, also without hops.
+          failsWithoutCheckpointDir(withHops.setWorkDir(path).setUseLocalCheckpoints(false))
+          failsWithoutCheckpointDir(zeroHops.setUseLocalCheckpoints(false))
+        }
+        withSQLConf(
+          GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString,
+          GraphConf.CHECKPOINT_MODE.key -> GraphConf.CheckpointMode.RELIABLE.toString) {
+          // The paths of every hop are reliable checkpoints, whatever the result is.
+          failsWithoutCheckpointDir(withHops.setWorkDir(path).setUseLocalCheckpoints(true))
+          // The result is a reliable checkpoint by default.
+          failsWithoutCheckpointDir(zeroHops)
+          withPaths(zeroHops.setUseLocalCheckpoints(true))(paths => assert(paths.count() === 1))
+        }
+      }
+      assert(workDir.list().isEmpty)
+    }
+  }
+
+  test("column types that Parquet cannot store fail the DISK mode after the last hop") {
+    val withInterval =
+      GraphFrame(grid.vertices.withColumn("period", make_interval(lit(0), lit(1))), grid.edges)
+    def search: BFS = withInterval.bfs.setFromExpr(col(ID) === 0L).setToExpr(col(ID) === 8L)
+    withSQLConf(GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString) {
+      val descriptions = jobDescriptions {
+        assertNoPersistedDataLeak {
+          val e = intercept[AnalysisException](search.run())
+          assert(e.getCondition === "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", e.getMessage)
+        }
+      }
+      assert(descriptions.contains("BFS: iteration 4 / 10"))
+    }
+    withSQLConf(GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.MEMORY.toString) {
+      withPaths(search) { paths =>
+        assert(paths.count() === 6)
+        assert(paths.select("from.period").head().get(0) != null)
+      }
     }
   }
 

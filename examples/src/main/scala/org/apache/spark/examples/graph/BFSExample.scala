@@ -45,9 +45,9 @@ object BFSExample {
       .getOrCreate()
     import spark.implicits._
 
-    // The search stores the edges in Parquet files in this directory, as configured by
-    // spark.graph.staticDataMode (DISK by default). When it is not set, the checkpoint directory of
-    // the SparkContext is used.
+    // The search stores the links between vertices, and the vertex and edge columns of the paths it
+    // finds, in Parquet files in this directory, as configured by spark.graph.staticDataMode (DISK
+    // by default). When it is not set, the checkpoint directory of the SparkContext is used.
     spark.conf.set("spark.graph.workDir", Files.createTempDirectory("graph-work").toString)
 
     val airports = Seq(
