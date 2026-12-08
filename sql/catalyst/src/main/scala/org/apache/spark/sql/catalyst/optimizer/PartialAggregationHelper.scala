@@ -19,22 +19,30 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import java.util.IdentityHashMap
 
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.planning.ExtractSingleColumnNullAwareAntiJoin
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.rules.{RuleId, UnknownRuleId}
+import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
+import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.types.UserDefinedType
 
 /**
  * Shared primitives for rules that push a map-side-only [[PartialAggregate]] below a join to
  * shrink its input before it runs: a CBO reduction-ratio estimate deciding whether doing so is
- * worth it, and safe partition-local deduplication. Mixed into both
- * [[PushPartialAggregationThroughJoin]] and [[DeduplicateRightSideOfLeftSemiAntiJoin]].
+ * worth it, safe partition-local deduplication, protecting join sides whose canonicalized
+ * identity other parts of the plan rely on (`ReuseExchange`, dynamic partition pruning broadcast
+ * reuse), and reaching into subqueries. Mixed into both [[PushPartialAggregationThroughJoin]] and
+ * [[DeduplicateRightSideOfLeftSemiAntiJoin]].
  */
-private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with PredicateHelper {
+private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with PredicateHelper
+  with JoinSelectionHelper {
 
   /**
    * Whether `plan` is already reduced with respect to `groupingExps`: either it is literally an
@@ -227,5 +235,157 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     } else {
       None
     }
+  }
+
+  /**
+   * All non-DPP subqueries reachable from `plan`, at any nesting depth. Mirrors
+   * [[org.apache.spark.sql.catalyst.plans.QueryPlan.subqueriesAll]], but excludes a
+   * [[DynamicPruningSubquery]]'s own build plan, which [[dppProtectedBroadcastSides]] protects
+   * separately: its `buildQuery` is a snapshot `PartitionPruning` froze for broadcast-reuse
+   * matching, and must never be treated as just another subquery to push into.
+   */
+  def nonDppSubqueryPlans(plan: LogicalPlan): Seq[LogicalPlan] = {
+    val direct = plan.flatMap(_.expressions.filter(_.containsPattern(PLAN_EXPRESSION)).flatMap(
+      _.collect {
+        case _: DynamicPruningSubquery => Nil
+        case e: PlanExpression[LogicalPlan @unchecked] => Seq(e.plan)
+      }.flatten))
+    direct ++ direct.flatMap(nonDppSubqueryPlans)
+  }
+
+  /**
+   * Canonicalized plans that occur as the left or right child of a [[Join]] more than once across
+   * `plans` (typically the main plan plus [[nonDppSubqueryPlans]]). A rule that can reshape a join
+   * side must never touch any of these: reshaping only one occurrence would make that occurrence
+   * diverge from the others, breaking `ReuseExchange` (which matches by canonicalized/structural
+   * equality) for all of them. Conservative: it does not try to prove that every occurrence would
+   * be reshaped identically, it simply leaves every repeated side alone.
+   */
+  def repeatedJoinChildren(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
+    if (!conf.exchangeReuseEnabled) {
+      return Set.empty
+    }
+    plans.flatMap(_.collect { case j: Join => Seq(j.left, j.right) }).flatten
+      .groupBy(_.canonicalized)
+      .collect { case (c, occurrences) if occurrences.size > 1 => c }
+      .toSet
+  }
+
+  /**
+   * Closes `blocked` over every descendant of each of its members, anywhere in `plans`: once a
+   * plan is blocked, nothing inside it may be rewritten either, since rewriting an inner node
+   * would still change the outer blocked plan's canonicalized form (e.g. a dynamic-partition-
+   * pruning-protected broadcast side that is itself an `Aggregate(Join(...))`).
+   */
+  def blockedDescendants(plans: Seq[LogicalPlan], blocked: Set[LogicalPlan]): Set[LogicalPlan] = {
+    if (blocked.isEmpty) {
+      return blocked
+    }
+    val result = mutable.Set.empty[LogicalPlan]
+    def walk(plan: LogicalPlan, inherited: Boolean): Unit = {
+      val isBlocked = inherited || blocked.contains(plan.canonicalized)
+      if (isBlocked) {
+        result += plan.canonicalized
+      }
+      plan.children.foreach(walk(_, isBlocked))
+    }
+    plans.foreach(walk(_, inherited = false))
+    result.toSet
+  }
+
+  // `plan` without the DPP filters on top of it that `drop` picks, by default all of them.
+  private def withoutDppFilters(
+      plan: LogicalPlan,
+      drop: DynamicPruningSubquery => Boolean = _ => true): LogicalPlan = plan match {
+    case f @ Filter(dpp: DynamicPruningSubquery, child) =>
+      val newChild = withoutDppFilters(child, drop)
+      if (drop(dpp)) newChild else f.withNewChildren(Seq(newChild))
+    case _ => plan
+  }
+
+  // The plans whose broadcast a DPP filter may reuse: its build plan, and for an `onlyInBroadcast`
+  // filter, the source plan of its broadcast value projection.
+  private def dppReusablePlans(dpp: DynamicPruningSubquery): Seq[LogicalPlan] =
+    dpp.buildQuery +: dpp.usableBroadcastValueProjection.filter(_ => dpp.onlyInBroadcast)
+      .map(_.sourcePlan).toSeq
+
+  // The join sides, anywhere in `plan`, that a broadcast hash join could broadcast.
+  private def broadcastablePlans(plan: LogicalPlan): Seq[LogicalPlan] = plan.flatMap {
+    // AQE plans a DPP filter as `true` even if a null-aware anti join broadcasts its build plan.
+    // Without AQE, physical planning keeps such a filter, though the filter builds its own
+    // broadcast.
+    case ExtractSingleColumnNullAwareAntiJoin(_, _) if conf.adaptiveExecutionEnabled => Nil
+    case join: Join =>
+      getBroadcastHashJoinBuildSide(join, conf).map {
+        case BuildLeft => withoutDppFilters(join.left)
+        case BuildRight => withoutDppFilters(join.right)
+      }
+    case _ => Nil
+  }
+
+  /**
+   * Canonicalized join sides, anywhere in `plans`, whose broadcast a DPP filter anywhere in
+   * `plans` may reuse. `PlanDynamicPruningFilters` / `PlanAdaptiveDynamicPruningFilters` only
+   * reuse a broadcast whose build side has the exact same result as the
+   * [[DynamicPruningSubquery]]'s own build plan -- a snapshot `PartitionPruning` captured when it
+   * ran, long before this rule. Reshaping the actual build side after that makes the two diverge,
+   * silently turning the filter into `true` (no pruning) at planning time instead of failing
+   * loudly. A rule that can reshape a join's build side must leave every side in this set alone
+   * (together with [[blockedDescendants]], since the frozen build plan may itself contain a
+   * nested occurrence, e.g. `Aggregate(Join(...))`).
+   */
+  def dppProtectedBroadcastSides(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
+    // Physical planning reuses a broadcast only with exchange reuse on; without it, a DPP filter
+    // always degrades to `true` regardless of the build side's shape, so there is nothing to
+    // protect.
+    if (!conf.exchangeReuseEnabled) {
+      return Set.empty
+    }
+    val dppPlans = plans.flatMap(_.flatMap {
+      case Filter(condition, _) =>
+        splitConjunctivePredicates(condition).collect { case dpp: DynamicPruningSubquery => dpp }
+      case _ => Nil
+    }).flatMap(dppReusablePlans)
+    if (dppPlans.isEmpty) {
+      Set.empty
+    } else {
+      plans.flatMap(broadcastablePlans).filter(b => dppPlans.exists(_.sameResult(b)))
+        .map(_.canonicalized).toSet
+    }
+  }
+
+  /**
+   * Like [[org.apache.spark.sql.catalyst.plans.QueryPlan.transformUpWithSubqueriesAndPruning]],
+   * but: (1) never descends into a [[DynamicPruningSubquery]]'s build plan, which must stay
+   * exactly what `PartitionPruning` captured (see [[dppProtectedBroadcastSides]]); (2) runs
+   * `CollapseProject(ColumnPruning(_))` separately on each plan scope (the top-level `plan` and
+   * each subquery) that `f` actually rewrote, since neither `ColumnPruning` nor `CollapseProject`
+   * descends into a [[PlanExpression]]'s own plan on its own.
+   */
+  def transformUpIncludingSubqueries(
+      plan: LogicalPlan,
+      cond: TreePatternBits => Boolean,
+      ruleId: RuleId = UnknownRuleId)(
+      f: PartialFunction[LogicalPlan, LogicalPlan]): LogicalPlan = {
+    var changed = false
+    val g: PartialFunction[LogicalPlan, LogicalPlan] =
+      new PartialFunction[LogicalPlan, LogicalPlan] {
+        override def isDefinedAt(x: LogicalPlan): Boolean = true
+        override def apply(p: LogicalPlan): LogicalPlan = {
+          val withRewrittenSubqueries = p.transformExpressionsUpWithPruning(t =>
+              t.containsPattern(PLAN_EXPRESSION) && cond(t)) {
+            case dpp: DynamicPruningSubquery => dpp
+            case e: PlanExpression[LogicalPlan @unchecked] =>
+              e.withNewPlan(transformUpIncludingSubqueries(e.plan, cond, ruleId)(f))
+          }
+          val result = f.applyOrElse(withRewrittenSubqueries, identity[LogicalPlan])
+          if (result ne withRewrittenSubqueries) {
+            changed = true
+          }
+          result
+        }
+      }
+    val rewritten = plan.transformUpWithPruning(cond, ruleId)(g)
+    if (changed) CollapseProject(ColumnPruning(rewritten)) else rewritten
   }
 }

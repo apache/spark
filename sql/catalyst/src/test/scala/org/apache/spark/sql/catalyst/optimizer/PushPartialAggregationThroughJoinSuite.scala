@@ -650,4 +650,60 @@ class PushPartialAggregationThroughJoinSuite
       }
     }
   }
+
+  test("Dynamic partition pruning protects the broadcast build side from being pushed into") {
+    val (fk, fv, dk, dg) = (attr("fk"), attr("fv"), attr("dk"), attr("dg"))
+    val fact = statsPlan(1000000, 16, fk -> Some(colStat(1000)), fv -> None)
+    val dim = statsPlan(400000, 16, dk -> Some(colStat(1000)), dg -> Some(colStat(10)))
+
+    withPushConf(broadcastThreshold = 10L * 1024 * 1024) {
+      // Without a DPP filter protecting it, `dim`'s low-NDV `dg` benefits from pushdown.
+      val plainQ = fact.join(dim, Inner, Some(fk === dk))
+        .groupBy(dg)(dg, sum(fv).as("s")).analyze
+      val plainJoin = Optimize.execute(plainQ).collectFirst { case j: Join => j }.get
+      assert(plainJoin.right.exists(_.isInstanceOf[PartialAggregate]))
+
+      // `PartitionPruning` would have frozen `dim` as the `DynamicPruningSubquery`'s `buildQuery`
+      // snapshot before this rule runs. `PlanDynamicPruningFilters` later matches the broadcast's
+      // build side against that snapshot by `sameResult`; wrapping `dim` in a `PartialAggregate`
+      // would make the two diverge and silently turn the filter into `true` (no pruning) instead
+      // of failing loudly. The pruned (left) side is unaffected by the DPP filter and may still
+      // be pushed.
+      //
+      // Built directly (no `.analyze()`) reusing the exact same `dim` object in both
+      // `DynamicPruningSubquery.buildQuery` and `join.right`, as `PartitionPruning` would: every
+      // piece here is already a resolved `AttributeReference`, so the DSL builds a fully resolved
+      // plan without the analyzer. Calling `.analyze()` on a plan that references the same `dim`
+      // object twice would instead run `DeduplicateRelations`, which renews one copy's ExprIds
+      // while leaving `StatsTestPlan.attributeStats` keyed by the old ones -- silently starving
+      // that copy of CBO stats and hiding the real pushdown decision this test checks for behind
+      // an unrelated "no stats" rejection.
+      val dpp = DynamicPruningSubquery(fk, dim, Seq(dk), Seq(0), onlyInBroadcast = true)()
+      val dppQ = fact.where(dpp).join(dim, Inner, Some(fk === dk)).groupBy(dg)(dg, sum(fv).as("s"))
+      val dppJoin = Optimize.execute(dppQ).collectFirst { case j: Join => j }.get
+      assert(!dppJoin.right.exists(_.isInstanceOf[PartialAggregate]))
+    }
+  }
+
+  test("Differently aggregated UNION ALL branches sharing a join are not pushed") {
+    val (fk, fv, dk, dg) = (attr("fk"), attr("fv"), attr("dk"), attr("dg"))
+    val fact = statsPlan(rowCount, 16, fk -> Some(colStat(100)), fv -> None)
+    val dim = statsPlan(rowCount, 16, dk -> Some(colStat(100)), dg -> Some(colStat(2)))
+
+    withPushConf() {
+      val join = fact.join(dim, Inner, Some(fk === dk))
+      // Same join, different aggregate functions (SUM vs MAX) above it: pushing each branch
+      // independently would make the two occurrences of `fact`/`dim` diverge and break
+      // `ReuseExchange` for both, so neither side is pushed in either branch.
+      val sumBranch = join.groupBy(dg)(dg, sum(fv).as("s"))
+      val maxBranch = join.groupBy(dg)(dg, max(fv).as("m"))
+      val unionQ = sumBranch.union(maxBranch).analyze
+      assert(partialAggs(Optimize.execute(unionQ)).isEmpty)
+
+      // The exact same branch repeated verbatim is safe: every occurrence of the shared join
+      // would be rewritten identically, so pushing it keeps `ReuseExchange` intact.
+      val identicalQ = sumBranch.union(sumBranch).analyze
+      assert(partialAggs(Optimize.execute(identicalQ)).nonEmpty)
+    }
+  }
 }

@@ -21,6 +21,7 @@ import org.apache.spark.SparkArithmeticException
 import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
 import org.apache.spark.sql.catalyst.expressions.aggregate.MergeBuffer
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, PartialAggregate}
+import org.apache.spark.sql.execution.{ReusedSubqueryExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
@@ -342,6 +343,43 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
         case h: HashAggregateExec if h.requiredChildDistributionExpressions.isEmpty => h
       }.nonEmpty)
       checkAnswer(dfBf, Row(10002003, BigDecimal("191.70")) :: Nil)
+    }
+  }
+
+  test("Subqueries merged by MergeSubplans share a consistently pushed PartialAggregate") {
+    // Two sibling non-correlated scalar subqueries computing different aggregates over the same
+    // join. `OptimizeSubqueries` eagerly runs this rule on each subquery on its own, long before
+    // `MergeSubplans` sees the main plan; this rule skips that early pass (see the `Subquery`
+    // check in `apply`) and defers until the main plan's own "Partial Aggregation Optimization"
+    // batch, after `MergeSubplans` has already merged both subqueries into one shared computation.
+    // Pushing before that merge, independently per subquery, would make the two diverge and
+    // leave `MergeSubplans` with nothing left to merge.
+    val scalarQ =
+      """
+        |SELECT
+        |  (SELECT SUM(ss_net_paid) FROM store_sales JOIN item
+        |     ON store_sales.ss_item_sk = item.i_item_sk),
+        |  (SELECT AVG(ss_quantity) FROM store_sales JOIN item
+        |     ON store_sales.ss_item_sk = item.i_item_sk)
+      """.stripMargin
+    val base = runBaseline(scalarQ, extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+    withPushConf(extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+      val df = sql(scalarQ)
+      val optimized = df.queryExecution.optimizedPlan
+      val subqueryPlans = optimized.subqueriesAll
+      assert(subqueryPlans.size == 2, s"expected 2 subqueries, found ${subqueryPlans.size}")
+      assert(subqueryPlans.exists(_.exists(_.isInstanceOf[PartialAggregate])),
+        "MergeSubplans should let the merged subquery share a pushed PartialAggregate")
+
+      val subqueryIds = collectWithSubqueries(df.queryExecution.executedPlan) {
+        case s: SubqueryExec => s.id
+      }
+      val reusedSubqueryIds = collectWithSubqueries(df.queryExecution.executedPlan) {
+        case rs: ReusedSubqueryExec => rs.child.id
+      }
+      assert(subqueryIds.size == 1, "MergeSubplans should merge both subqueries into one")
+      assert(reusedSubqueryIds.size == 1, "the merged subquery should be reused, not re-executed")
+      checkAnswer(df, base)
     }
   }
 

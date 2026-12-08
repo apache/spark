@@ -310,7 +310,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       projectListOpt: Option[Seq[NamedExpression]],
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
-      join: Join): LogicalPlan = {
+      join: Join,
+      blockedSides: Set[LogicalPlan]): LogicalPlan = {
     val projectList = projectListOpt.getOrElse(join.output)
     val joinConditionRefs = join.condition.map(_.references.toSeq).getOrElse(Nil)
     val (leftProjectList, rightProjectList, remainingProjectList) =
@@ -355,7 +356,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         sideProjectList: Seq[NamedExpression],
         sideGroupingExps: Seq[NamedExpression],
         sideColAggs: Seq[AggregateExpression]): Option[Double] = {
-      if (!sideProjectList.forall(canPushUnconditionally) ||
+      if (blockedSides.contains(sidePlan.canonicalized) ||
+          !sideProjectList.forall(canPushUnconditionally) ||
           !sideColAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
         return None
       }
@@ -563,9 +565,16 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
   }
 
   /** None if neither side of `join` has a beneficial partial dedup, to avoid a no-op rebuild. */
-  private def deduplicateJoinChildren(join: Join): Option[Join] = {
-    val newLeft = tryPartialDeduplicate(join.left)
-    val newRight = tryPartialDeduplicate(join.right)
+  private def deduplicateJoinChildren(
+      join: Join, blockedSides: Set[LogicalPlan]): Option[Join] = {
+    val newLeft =
+      if (blockedSides.contains(join.left.canonicalized)) None else tryPartialDeduplicate(join.left)
+    val newRight =
+      if (blockedSides.contains(join.right.canonicalized)) {
+        None
+      } else {
+        tryPartialDeduplicate(join.right)
+      }
     if (newLeft.isEmpty && newRight.isEmpty) {
       None
     } else {
@@ -577,11 +586,12 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       agg: Aggregate,
       aggExprs: Seq[AggregateExpression],
       join: Join,
-      projectListOpt: Option[Seq[NamedExpression]]): Option[LogicalPlan] = {
+      projectListOpt: Option[Seq[NamedExpression]],
+      blockedSides: Set[LogicalPlan]): Option[LogicalPlan] = {
     join.joinType match {
       case Inner | LeftOuter | RightOuter | FullOuter | Cross
           if join.condition.forall(_.deterministic) && aggExprs.forall(_.isDistinct) =>
-        val newPlan = deduplicateJoinChildren(join) match {
+        val newPlan = deduplicateJoinChildren(join, blockedSides) match {
           case Some(newJoin) =>
             agg.copy(child = projectListOpt.map(Project(_, newJoin)).getOrElse(newJoin))
           case None => agg
@@ -595,25 +605,74 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       agg: Aggregate,
       aggExprs: Seq[AggregateExpression],
       join: Join,
-      projectListOpt: Option[Seq[NamedExpression]]): Option[LogicalPlan] = {
+      projectListOpt: Option[Seq[NamedExpression]],
+      blockedSides: Set[LogicalPlan]): Option[LogicalPlan] = {
     join match {
       case ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)
           if join.condition.forall(_.deterministic) &&
             !join.condition.exists(_.containsPattern(PLAN_EXPRESSION)) &&
             agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
             aggExprs.forall(isPushableAggExpr) =>
-        Some(pushAggThroughJoin(agg, aggExprs, projectListOpt, leftKeys, rightKeys, join))
+        Some(pushAggThroughJoin(agg, aggExprs, projectListOpt, leftKeys, rightKeys, join,
+          blockedSides))
       case _ => None
     }
   }
 
+  /**
+   * Sides that [[repeatedJoinChildren]] would block, but do not need to be: every occurrence of
+   * the side as a join child has the exact same immediate context -- either wrapped by the same
+   * (canonicalized) [[Aggregate]] over a [[JoinWithOptionalProject]], or, consistently, not wrapped
+   * by a matching `Aggregate` at all (e.g. a CTE referencing the same `Aggregate(Join(...))` twice
+   * in a self-join: from the outer join's perspective both occurrences are plain, identical
+   * `Aggregate` children with no enclosing match of their own). Rewriting every occurrence the same
+   * deterministic way keeps them in sync, so unlike the general case, this is safe to push. A side
+   * used under a matching `Aggregate` in one occurrence but not in another (e.g. `SUM` on one
+   * occurrence and `MAX` on another sharing the same join, or an aggregated vs. a plain branch)
+   * disagrees on that signature, so it keeps more than one distinct value and is correctly left
+   * out.
+   */
+  private def consistentlyAggregatedSides(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
+    val signatures = mutable.Map.empty[LogicalPlan, mutable.Set[Option[LogicalPlan]]]
+    def record(side: LogicalPlan, signature: Option[LogicalPlan]): Unit =
+      signatures.getOrElseUpdate(side.canonicalized, mutable.Set.empty) += signature
+    def walk(plan: LogicalPlan): Unit = plan match {
+      case agg @ Aggregate(_, _, JoinWithOptionalProject(_, j), _) =>
+        val signature = Some(agg.canonicalized)
+        record(j.left, signature)
+        record(j.right, signature)
+        walk(j.left)
+        walk(j.right)
+      case j: Join =>
+        record(j.left, None)
+        record(j.right, None)
+        walk(j.left)
+        walk(j.right)
+      case other =>
+        other.children.foreach(walk)
+    }
+    plans.foreach(walk)
+    signatures.collect { case (side, sigs) if sigs.size == 1 => side }.toSet
+  }
+
   def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.partialAggregationOptimizationEnabled) {
+    if (!conf.partialAggregationOptimizationEnabled || plan.isInstanceOf[Subquery]) {
+      // `OptimizeSubqueries` eagerly runs the full optimizer (including this rule) on each
+      // subquery, wrapped in a `Subquery` node, well before `MergeSubplans` sees the main plan.
+      // Pushing partial aggregation into a subquery at that point, independently of any sibling
+      // subquery sharing the same join, can make `MergeSubplans` unable to merge them and can
+      // make two occurrences of the same join side diverge, breaking `ReuseExchange` for both.
+      // Skip here and defer to the explicit subquery traversal below, which runs once the main
+      // plan (and therefore every sibling subquery) is visible, after `MergeSubplans` has run.
       return plan
     }
 
-    var changed = false
-    val result = plan.transformUpWithPruning(_.containsAllPatterns(AGGREGATE, JOIN), ruleId) {
+    val allPlans = plan +: nonDppSubqueryPlans(plan)
+    val blockedSides = blockedDescendants(allPlans,
+      (repeatedJoinChildren(allPlans) -- consistentlyAggregatedSides(allPlans)) ++
+        dppProtectedBroadcastSides(allPlans))
+
+    transformUpIncludingSubqueries(plan, _.containsAllPatterns(AGGREGATE, JOIN), ruleId) {
       // Skip a join that already has a PartialAggregate child (from an earlier application of
       // this rule) to guarantee Once-batch idempotence; per-side uniqueness / existing Aggregate
       // children are checked independently per side in `benefitRatioForSide` /
@@ -626,14 +685,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
             aggExps.forall(_.deterministic) &&
             projectListOpt.forall(_.forall(_.deterministic)) =>
         val aggExprs = collectAggregates(agg)
-        val rewritten = tryPushDistinct(agg, aggExprs, j, projectListOpt)
-          .orElse(tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt))
+        tryPushDistinct(agg, aggExprs, j, projectListOpt, blockedSides)
+          .orElse(tryPushAggThroughJoin(agg, aggExprs, j, projectListOpt, blockedSides))
           .getOrElse(agg)
-        if (rewritten ne agg) {
-          changed = true
-        }
-        rewritten
     }
-    if (changed) CollapseProject(ColumnPruning(result)) else result
   }
 }
