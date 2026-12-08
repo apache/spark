@@ -41,6 +41,10 @@ import org.apache.spark.util.collection.ExternalAppendOnlyMap.HashComparator
  * An append-only map that spills sorted content to disk when there is insufficient space for it
  * to grow.
  *
+ * Each spill adds its memory and disk bytes to the task metrics of the given `TaskContext`, as
+ * the spill happens. Callers must not report [[memoryBytesSpilled]] or [[diskBytesSpilled]] to
+ * the task metrics themselves, or those bytes would be counted twice.
+ *
  * This map takes two passes over the data:
  *
  *   (1) Values are merged into combiners, which are sorted and spilled to disk as necessary
@@ -103,6 +107,11 @@ class ExternalAppendOnlyMap[K, V, C](
   // Number of bytes spilled in total
   private var _diskBytesSpilled = 0L
   def diskBytesSpilled: Long = _diskBytesSpilled
+
+  override protected def addMemoryBytesSpilled(size: Long): Unit = {
+    super.addMemoryBytesSpilled(size)
+    context.taskMetrics().incMemoryBytesSpilled(size)
+  }
 
   // Use getSizeAsKb (not bytes) to maintain backwards compatibility if no units are provided
   private val fileBufferSize = sparkConf.get(config.SHUFFLE_FILE_BUFFER_SIZE).toInt * 1024
@@ -215,6 +224,7 @@ class ExternalAppendOnlyMap[K, V, C](
   private[this] def spillMemoryIteratorToDisk(inMemoryIterator: Iterator[(K, C)])
       : DiskMapIterator = {
     val (blockId, file) = diskBlockManager.createTempLocalBlock()
+    val diskBytesSpilledBefore = _diskBytesSpilled
     val writer = blockManager.getDiskWriter(blockId, file, ser, fileBufferSize, writeMetrics)
     var objectsWritten = 0
 
@@ -255,6 +265,7 @@ class ExternalAppendOnlyMap[K, V, C](
       }
     }
 
+    context.taskMetrics().incDiskBytesSpilled(_diskBytesSpilled - diskBytesSpilledBefore)
     new DiskMapIterator(file, blockId, batchSizes)
   }
 

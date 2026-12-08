@@ -135,6 +135,11 @@ private[spark] class ExternalSorter[K, V, C](
   private var _diskBytesSpilled = 0L
   def diskBytesSpilled: Long = _diskBytesSpilled
 
+  override protected def addMemoryBytesSpilled(size: Long): Unit = {
+    super.addMemoryBytesSpilled(size)
+    context.taskMetrics().incMemoryBytesSpilled(size)
+  }
+
   // Peak size of the in-memory data structure observed so far, in bytes
   private var _peakMemoryUsedBytes: Long = 0L
   def peakMemoryUsedBytes: Long = _peakMemoryUsedBytes
@@ -293,6 +298,7 @@ private[spark] class ExternalSorter[K, V, C](
     // These variables are reset after each flush
     var objectsWritten: Long = 0
     val spillMetrics: ShuffleWriteMetrics = new ShuffleWriteMetrics
+    val diskBytesSpilledBefore = _diskBytesSpilled
     val writer: DiskBlockObjectWriter =
       blockManager.getDiskWriter(blockId, file, serInstance, fileBufferSize, spillMetrics)
 
@@ -340,6 +346,7 @@ private[spark] class ExternalSorter[K, V, C](
       }
     }
 
+    context.taskMetrics().incDiskBytesSpilled(_diskBytesSpilled - diskBytesSpilledBefore)
     SpilledFile(file, blockId, batchSizes.toArray, elementsPerPartition)
   }
 
@@ -687,15 +694,14 @@ private[spark] class ExternalSorter[K, V, C](
   }
 
   /**
-   * Insert all records, updates related task metrics, and return a completion iterator
-   * over all the data written to this object, aggregated by our aggregator.
-   * On task completion (success, failure, or cancellation), it releases resources by
-   * calling `stop()`.
+   * Insert all records, update the peak execution memory metric, and return a completion
+   * iterator over all the data written to this object, aggregated by our aggregator.
+   * Spilled memory and disk bytes are reported to the task metrics as each spill happens,
+   * so they are not reported again here. On task completion (success, failure, or
+   * cancellation), it releases resources by calling `stop()`.
    */
   def insertAllAndUpdateMetrics(records: Iterator[Product2[K, V]]): Iterator[Product2[K, C]] = {
     insertAll(records)
-    context.taskMetrics().incMemoryBytesSpilled(memoryBytesSpilled)
-    context.taskMetrics().incDiskBytesSpilled(diskBytesSpilled)
     context.taskMetrics().incPeakExecutionMemory(peakMemoryUsedBytes)
     // Use completion callback to stop sorter if task was finished/cancelled.
     context.addTaskCompletionListener[Unit](_ => stop())
@@ -766,8 +772,6 @@ private[spark] class ExternalSorter[K, V, C](
       }
     }
 
-    context.taskMetrics().incMemoryBytesSpilled(memoryBytesSpilled)
-    context.taskMetrics().incDiskBytesSpilled(diskBytesSpilled)
     context.taskMetrics().incPeakExecutionMemory(peakMemoryUsedBytes)
   }
 
