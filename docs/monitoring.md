@@ -46,9 +46,10 @@ in the UI to persisted storage.
 Task-end events also include `Disk Spill Write Time` in `Task Metrics`, available to listeners
 as `TaskMetrics.diskSpillWriteTime`. This is the cumulative time, in nanoseconds, spent writing
 JVM spill files counted in `diskBytesSpilled`. It includes underlying file stream writes, flushes
-and closes, plus explicit syncs when `spark.shuffle.sync` is enabled. It excludes sorting, serialization,
-compression, spill reads and Python worker spills. It is reported separately from shuffle write
-time and is not currently exposed by the REST API or Web UI, nor by the Python `TaskMetrics` API.
+and closes, plus explicit syncs when `spark.shuffle.sync` is enabled. It excludes sorting,
+serialization, compression, spill reads and Python worker spills. It is reported separately from
+shuffle write time and is not currently exposed by the REST API or Web UI, nor by the Python
+`TaskMetrics` API.
 
 Compare this time with spill bytes for similar successful JVM tasks to investigate slow spill
 writes.
