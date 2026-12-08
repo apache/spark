@@ -352,7 +352,7 @@ class StreamingTestsMixin:
                 errorClass="VALUE_NOT_POSITIVE",
                 messageParameters={"arg_name": "timeout", "arg_value": "int"},
             )
-            for value in (float("nan"), float("inf")):
+            for value in (float("nan"), float("inf"), float("-inf")):
                 with self.assertRaises(PySparkValueError) as pe:
                     q.awaitTermination(value)
                 self.check_error(
@@ -460,7 +460,7 @@ class StreamingTestsMixin:
                 errorClass="VALUE_NOT_POSITIVE",
                 messageParameters={"arg_name": "timeout", "arg_value": "int"},
             )
-            for value in (float("nan"), float("inf")):
+            for value in (float("nan"), float("inf"), float("-inf")):
                 with self.assertRaises(PySparkValueError) as pe:
                     self.spark.streams.awaitAnyTermination(value)
                 self.check_error(

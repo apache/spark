@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 import json
-import math
 import sys
 import warnings
 from threading import Lock, Thread
@@ -42,7 +41,7 @@ from pyspark.sql.streaming.query import (
 from pyspark.sql.streaming.query import (
     StreamingQueryManager as PySparkStreamingQueryManager,
 )
-from pyspark.sql.streaming.query import _validate_timeout_type
+from pyspark.sql.streaming.query import _validate_timeout
 
 if TYPE_CHECKING:
     from pyspark.sql.connect.client.core import _ExecutePlanResponseItem
@@ -85,16 +84,11 @@ class StreamingQuery:
     def awaitTermination(self, timeout: Optional[int] = None) -> Optional[bool]:
         cmd = pb2.StreamingQueryCommand()
         if timeout is not None:
-            _validate_timeout_type(timeout)
+            _validate_timeout(timeout)
             if timeout <= 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",
                     messageParameters={"arg_name": "timeout", "arg_value": type(timeout).__name__},
-                )
-            if not math.isfinite(timeout):
-                raise PySparkValueError(
-                    errorClass="VALUE_NOT_FINITE",
-                    messageParameters={"arg_name": "timeout", "arg_value": str(timeout)},
                 )
             cmd.await_termination.timeout_ms = max(1, int(timeout * 1000))
             terminated = self._execute_streaming_query_cmd(cmd).await_termination.terminated
@@ -226,16 +220,11 @@ class StreamingQueryManager:
     def awaitAnyTermination(self, timeout: Optional[int] = None) -> Optional[bool]:
         cmd = pb2.StreamingQueryManagerCommand()
         if timeout is not None:
-            _validate_timeout_type(timeout)
+            _validate_timeout(timeout)
             if timeout <= 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",
                     messageParameters={"arg_name": "timeout", "arg_value": type(timeout).__name__},
-                )
-            if not math.isfinite(timeout):
-                raise PySparkValueError(
-                    errorClass="VALUE_NOT_FINITE",
-                    messageParameters={"arg_name": "timeout", "arg_value": str(timeout)},
                 )
             cmd.await_any_termination.timeout_ms = int(timeout * 1000)
             terminated = self._execute_streaming_query_manager_cmd(
