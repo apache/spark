@@ -19,7 +19,7 @@ package org.apache.spark.ui.jobs
 
 import java.util.Date
 
-import org.mockito.Mockito.{spy, when}
+import org.mockito.Mockito.when
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.{SparkConf, SparkFunSuite}
@@ -37,8 +37,8 @@ class ExecutorEventEscapingSuite extends SparkFunSuite with MockitoSugar {
   // Closes the data-title attribute and injects a tag if the reason is not HTML escaped.
   private val payload = "\"><img src=x onerror=alert(1)>"
 
-  private def executorWithRemoveReason(reason: String): ExecutorSummary = {
-    new ExecutorSummary("1", "host:port", false, 1,
+  private def executorWithRemoveReason(reason: String, id: String = "1"): ExecutorSummary = {
+    new ExecutorSummary(id, "host:port", false, 1,
       10, 10, 1, 1, 1,
       0, 0, 1, 100,
       1, 100, 100,
@@ -75,8 +75,7 @@ class ExecutorEventEscapingSuite extends SparkFunSuite with MockitoSugar {
   }
 
   test("AllJobsPage and JobPage escape the executor id in the timeline") {
-    val executor = spy(executorWithRemoveReason("lost"))
-    when(executor.id).thenReturn("exec'1<b>&\"")
+    val executor = executorWithRemoveReason("lost", id = "exec'1<b>&\"")
     val label = """Executor exec\'1&lt;b&gt;&amp;&quot;"""
     val tooltip = """data-title="Executor exec\'1&amp;lt;b&amp;gt;&amp;amp;&amp;quot;<br>"""
     Seq(new AllJobsPage(newJobsTab(), mock[AppStatusStore]).makeExecutorEvent(Seq(executor)),
