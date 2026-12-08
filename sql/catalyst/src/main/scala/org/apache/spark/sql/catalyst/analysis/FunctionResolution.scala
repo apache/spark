@@ -59,6 +59,7 @@ import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.internal.connector.V1Function
 import org.apache.spark.sql.types._
+import org.apache.spark.util.ArrayImplicits._
 
 class FunctionResolution(
     override val catalogManager: CatalogManager,
@@ -372,6 +373,28 @@ class FunctionResolution(
   def hasLambdaAndResolvedArguments(expressions: Seq[Expression]): Boolean = {
     val (lambdas, others) = expressions.partition(_.isInstanceOf[LambdaFunction])
     lambdas.nonEmpty && others.forall(_.resolved)
+  }
+
+  /**
+   * Resolves function metadata for commands such as `DESCRIBE FUNCTION`, using the caller's
+   * catalog extractor when supplied.
+   */
+  private[sql] def resolveFunctionName(
+      unresolvedFunctionName: UnresolvedFunctionName,
+      lookupCatalog: LookupCatalog = this): LogicalPlan = {
+    val nameParts = unresolvedFunctionName.multipartIdentifier
+    lookupBuiltinOrTempFunction(nameParts, None)
+      .orElse(lookupBuiltinOrTempTableFunction(nameParts)).map { info =>
+      ResolvedNonPersistentFunc(nameParts.head, V1Function.metadataOnly(info))
+    }.getOrElse {
+      val lookupCatalog.CatalogAndIdentifier(catalog, ident) =
+        relationResolution.expandIdentifier(nameParts)
+      val fullName = catalog.name +: ident.namespace :+ ident.name
+      CatalogV2Util.loadFunction(catalog, ident).map { func =>
+        ResolvedPersistentFunc(catalog.asFunctionCatalog, ident, func)
+      }.getOrElse(unresolvedFunctionName.copy(
+        possibleQualifiedName = Some(fullName.toImmutableArraySeq)))
+    }
   }
 
   def lookupBuiltinOrTempFunction(
@@ -719,6 +742,11 @@ class FunctionResolution(
         if (agg.isInstanceOf[PythonUDAF] || agg.isInstanceOf[PythonAggregate]) {
           checkUnsupportedAggregateClause(agg.prettyName, unresolvedFunc)
         }
+        // `ResolveMetricView` replaces `measure()` with the measure's own aggregate expression,
+        // which would silently drop DISTINCT and FILTER, so reject them.
+        if (agg.isInstanceOf[Measure]) {
+          checkUnsupportedAggregateClause(agg.prettyName, unresolvedFunc)
+        }
         // After parse, the functions not set the ordering within group yet.
         val newAgg = agg match {
           case owg: SupportsOrderingWithinGroup
@@ -747,6 +775,12 @@ class FunctionResolution(
         }
         val aggFunc = resolveIgnoreNulls(newAgg, unresolvedFunc.ignoreNulls)
         aggFunc.toAggregateExpression(unresolvedFunc.isDistinct, unresolvedFunc.filter)
+      // An INTERPOLATE function always skips NULL values, so RESPECT NULLS is not allowed either.
+      case f: InterpolateFunction if unresolvedFunc.ignoreNulls.contains(false) =>
+        throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
+          f.prettyName,
+          "RESPECT NULLS"
+        )
       // This function is not an aggregate function, just return the resolved one.
       case other =>
         checkUnsupportedAggregateClause(other.prettyName, unresolvedFunc)
@@ -873,7 +907,11 @@ class FunctionResolution(
             case pc: ProcedureCatalog =>
               try {
                 val procedure = pc.loadProcedure(ident)
-                return ResolvedProcedure(pc, ident, procedure)
+                // A null means the catalog has no such procedure. Treat it as a miss, so an
+                // unqualified name keeps searching PATH and a qualified one fails as unresolved.
+                if (procedure != null) {
+                  return ResolvedProcedure(pc, ident, procedure)
+                }
               } catch {
                 // ProcedureCatalog has no standard "not found" exception type today. For
                 // unqualified names searched through PATH, treat candidate failures as misses and

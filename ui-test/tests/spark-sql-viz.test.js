@@ -29,7 +29,7 @@ import '../../core/src/main/resources/org/apache/spark/ui/static/jquery.min.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const vizPath = join(
   __dirname,
-  '../../sql/core/src/main/resources/org/apache/spark/sql/execution/ui/static/spark-sql-viz.js');
+  '../../core/src/main/resources/org/apache/spark/ui/static/sql/spark-sql-viz.js');
 const src = readFileSync(vizPath, 'utf8');
 
 document.body.innerHTML = '<button id="plan-viz-download-btn"></button>';
@@ -78,6 +78,22 @@ test('filterMetricRows restores all rows when the query is cleared', function ()
 
   body.querySelectorAll('table.sortable > tbody > tr')
     .forEach(r => expect(r.style.display).toBe(''));
+});
+
+test('an average metric of 1,000 or more renders its min, med, max and task', function () {
+  // The stage link needs these globals of the page.
+  window.uiRoot = '';
+  window.appBasePath = '';
+  document.body.innerHTML = buildMetricsTable([{
+    name: 'avg hash probes per key',
+    value: '(min, med, max (stageId: taskId)):\n' +
+      '(30,000, 30,000.5, 1,250,000 (stage 3.0: task 12))',
+    type: 'average'
+  }], true, false);
+
+  const statRow = document.body.querySelector('td table tbody tr');
+  expect([...statRow.cells].map(c => c.textContent))
+    .toEqual(['30,000', '30,000.5', '1,250,000', '3.0', '12']);
 });
 
 // postprocessForAdditionalMetrics() runs on every render, including each detailed-mode re-render.
