@@ -162,6 +162,170 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(specs.head.isInstanceOf[HashShuffleSpec], s"and it is the hash one, got $specs")
   }
 
+  test("SPARK-62737: a pair is projected onto the positions where its two sides meet") {
+    val b = $"b".int
+    val c = $"c".int
+    val d = $"d".int
+    val x = $"x".int
+    val y = $"y".int
+    val key = b + c
+    val bucketD = TransformExpression(TestBucketFunction, Seq(d), Some(4))
+    val bucketY = TransformExpression(TestBucketFunction, Seq(y), Some(4))
+    // One identity-form position (`b + c` is the cluster key) and one reference-form position.
+    val left = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(key, bucketD), Seq(InternalRow(1, 0), InternalRow(2, 1))),
+      ClusteredDistribution(Seq(key, d)))
+    val rightDistribution = ClusteredDistribution(Seq(x, y))
+    def right(expressions: Seq[Expression], keys: Seq[InternalRow]): KeyedShuffleSpec =
+      KeyedShuffleSpec(KeyedPartitioning(expressions, keys), rightDistribution)
+    val byBucket = right(Seq(bucketY), Seq(InternalRow(0), InternalRow(1)))
+    val byKey = right(Seq(x), Seq(InternalRow(1), InternalRow(2)))
+    val both = right(Seq(x, bucketY), Seq(InternalRow(1, 0), InternalRow(2, 1)))
+    val reversed = right(Seq(bucketY, x), Seq(InternalRow(0, 1), InternalRow(1, 2)))
+
+    def positions(pair: Option[(KeyedShuffleSpec, KeyedShuffleSpec)])
+        : Option[(Option[Seq[Int]], Option[Seq[Int]])] =
+      pair.map { case (l, r) => (l.joinKeyPositions, r.joinKeyPositions) }
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+      // The reference-form position alone.
+      assert(positions(left.pairedProjections(byBucket)) ===
+        Some((Some(Seq(1)), None)))
+      // The identity-form position alone.
+      assert(positions(left.pairedProjections(byKey)) ===
+        Some((Some(Seq(0)), None)))
+      // Both positions in the same order: nothing to project.
+      assert(left.pairedProjections(both) === Some((left, both)))
+      // Both positions in the other order: this side keeps its order and the other side is
+      // reordered onto it.
+      val reorderedPair = left.pairedProjections(reversed)
+      assert(positions(reorderedPair) === Some((None, Some(Seq(1, 0)))))
+      assert(reorderedPair.get._2.partitioning.expressions === Seq(x, bucketY))
+      assert(left.isCompatibleWith(reorderedPair.get._2))
+      // The projection is decided by the pair, so it is the same from the other side.
+      assert(positions(byKey.pairedProjections(left)) ===
+        Some((None, Some(Seq(0)))))
+
+      // A projection that leaves `b + c` uncovered fails the co-partition key requirement.
+      withSQLConf(
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        assert(left.pairedProjections(byBucket).isEmpty)
+        assert(left.pairedProjections(both) === Some((left, both)))
+      }
+
+      // A layout that may hold undeclared rows is never projected: it pairs only where the
+      // matching keeps it whole and in its own order, and then only the other side is projected.
+      val marked = KeyedShuffleSpec(
+        left.partitioning.withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))),
+        left.distribution)
+      assert(marked.pairedProjections(byBucket).isEmpty)
+      assert(byBucket.pairedProjections(marked).isEmpty)
+      val markedPair = reversed.pairedProjections(marked)
+      assert(positions(markedPair) === Some((Some(Seq(1, 0)), None)))
+      assert(markedPair.get._2 eq marked)
+      assert(positions(marked.pairedProjections(reversed)) ===
+        Some((None, Some(Seq(1, 0)))))
+    }
+
+    // Without the subset permission nothing is projected either.
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+      assert(left.pairedProjections(byBucket).isEmpty)
+      assert(left.pairedProjections(reversed).isEmpty)
+      assert(left.pairedProjections(both) === Some((left, both)))
+    }
+  }
+
+  test("SPARK-62737: maximumMatching finds a largest matching in preference order") {
+    def matching(otherSize: Int, candidates: Seq[Int]*): Seq[(Int, Int)] =
+      KeyedPartitioning.maximumMatching(candidates.toIndexedSeq, otherSize)
+
+    // Nothing to match.
+    assert(matching(0) === Nil)
+    assert(matching(3) === Nil)
+    assert(matching(0, Nil, Nil) === Nil)
+    assert(matching(2, Nil, Nil) === Nil, "no position has a partner")
+
+    // Sides that line up keep the alignment, even where other partners exist.
+    assert(matching(3, Seq(0), Seq(1), Seq(2)) === Seq((0, 0), (1, 1), (2, 2)))
+    assert(matching(2, Seq(0, 1), Seq(0, 1)) === Seq((0, 0), (1, 1)))
+    // Reordered, dropped and contended positions.
+    assert(matching(2, Seq(1), Seq(0)) === Seq((0, 1), (1, 0)))
+    assert(matching(1, Nil, Seq(0)) === Seq((1, 0)))
+    assert(matching(1, Seq(0), Seq(0)) === Seq((0, 0)), "the first position wins a shared partner")
+    assert(matching(2, Seq(0, 1), Seq(0, 1), Seq(0, 1)) === Seq((0, 0), (1, 1)),
+      "more positions than partners")
+    // Partners the other side has but no position meets.
+    assert(matching(8, Seq(7), Seq(3)) === Seq((0, 7), (1, 3)))
+
+    // A position gives up a partner a later position needs, along a chain of moves.
+    assert(matching(2, Seq(0, 1), Seq(0)) === Seq((0, 1), (1, 0)))
+    assert(matching(3, Seq(0, 1), Seq(1, 2), Seq(0)) === Seq((0, 1), (1, 2), (2, 0)))
+
+    // The candidate order is the preference, and the size of the matching overrides it.
+    assert(matching(2, Seq(1, 0)) === Seq((0, 1)))
+    assert(matching(2, Seq(1, 0), Seq(1)) === Seq((0, 0), (1, 1)))
+
+    // Twenty positions that each meet every partner: no search, so this stays fast.
+    assert(matching(20, Seq.fill(20)(0 until 20): _*) === (0 until 20).map(i => (i, i)))
+    assert(matching(20, Seq.fill(21)(0 until 20): _*).size === 20)
+  }
+
+  test("SPARK-62737: maximumMatching agrees with an exhaustive search") {
+    // The search the method avoids: each position tries its partners in order, then going
+    // unpaired, and the first largest result wins.
+    def exhaustive(candidates: IndexedSeq[Seq[Int]], i: Int, used: Set[Int]): Seq[(Int, Int)] = {
+      if (i == candidates.length) {
+        Nil
+      } else {
+        val options = candidates(i).filterNot(used).map { j =>
+          (i, j) +: exhaustive(candidates, i + 1, used + j)
+        } :+ exhaustive(candidates, i + 1, used)
+        options.maxBy(_.length)
+      }
+    }
+    val random = new scala.util.Random(62614)
+    (1 to 2000).foreach { _ =>
+      val size = random.nextInt(7)
+      val otherSize = random.nextInt(7)
+      val density = random.nextDouble()
+      val candidates = IndexedSeq.fill(size) {
+        random.shuffle((0 until otherSize).filter(_ => random.nextDouble() < density).toList)
+      }
+      assert(KeyedPartitioning.maximumMatching(candidates, otherSize) ===
+        exhaustive(candidates, 0, Set.empty), s"candidates $candidates over $otherSize")
+    }
+  }
+
+  test("SPARK-62737: positions that all meet every partner still pair as many as they can") {
+    val p = $"p".int
+    val a = $"a".int
+    def bucketOf(e: Expression): TransformExpression =
+      TransformExpression(TestBucketFunction, Seq(e), Some(4))
+    // Every cluster key on the left is `a`, so each `bucket(4, a)` position meets all nine right
+    // positions. The leading `bucket(4, p)` meets none, which keeps the pair from lining up by
+    // index, so the matching is searched for, and all nine `bucket(4, a)` positions pair.
+    val leftExpressions = bucketOf(p) +: Seq.fill(9)(bucketOf(a))
+    val left = KeyedShuffleSpec(
+      KeyedPartitioning(leftExpressions, Seq(InternalRow.fromSeq(leftExpressions.map(_ => 0)))),
+      ClusteredDistribution(Seq.fill(9)(a)))
+    val xs = (0 until 9).map(i => AttributeReference(s"x$i", IntegerType)())
+    val right = KeyedShuffleSpec(
+      KeyedPartitioning(xs.map(bucketOf), Seq(InternalRow.fromSeq(xs.map(_ => 0)))),
+      ClusteredDistribution(xs))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+      val pair = left.pairedProjections(right)
+      assert(pair.map { case (l, r) => (l.joinKeyPositions, r.joinKeyPositions) } ===
+        Some((Some(1 to 9), None)))
+    }
+  }
+
   test("SPARK-59671: the specs a side offers are the layouts it reports") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()

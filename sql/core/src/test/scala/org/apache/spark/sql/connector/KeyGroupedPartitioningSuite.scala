@@ -3658,6 +3658,269 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62737: a pair is projected onto the positions a side with fewer keys has") {
+    // `l` is partitioned on `[k, bucket(4, d)]`, and `t` on one position only, either the
+    // reference-form `bucket(4, y)` or the identity-form `x`. Projected per side, the two keep two
+    // positions against one and do not pair; projected per pair, `l` keeps the position the two
+    // meet at and the join does not shuffle. The projection leaves one join key uncovered, so the
+    // V2 co-partition key requirement is turned off.
+    Seq(bucket(4, "y") -> Seq(1), identity("x") -> Seq(0)).foreach { case (transform, kept) =>
+      withTable("testcat.ns.l", "testcat.ns.t") {
+        createTable("l", Array(Column.create("k", LongType), Column.create("d", LongType),
+          Column.create("v", LongType)), Array(identity("k"), bucket(4, "d")))
+        sql("INSERT INTO testcat.ns.l VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (1, 2, 40)")
+        createTable("t", Array(Column.create("x", LongType), Column.create("y", LongType),
+          Column.create("w", LongType)), Array(transform))
+        sql("INSERT INTO testcat.ns.t VALUES (1, 1, 100), (2, 2, 200), (1, 2, 400), (4, 4, 500)")
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+          val df = sql("SELECT l.k, l.v, t.w FROM testcat.ns.l l JOIN testcat.ns.t t " +
+            "ON l.k = t.x AND l.d = t.y")
+          checkAnswer(df, Seq(Row(1L, 10L, 100L), Row(1L, 40L, 400L), Row(2L, 20L, 200L)))
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty, s"$transform: the pair is not shuffled:\n$plan")
+          assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(kept),
+            s"$transform: `l` keeps the position the pair meets at:\n$plan")
+          assert(satisfiesRequirements(plan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62737: a pair is reordered onto the other side's order") {
+    // `l` reports `[a, bucket(4, b)]` and `r` the same two keys the other way round,
+    // `[bucket(4, y), x]`. Neither side drops a position, so the default co-partition key
+    // requirement holds, and the pair is planned by reordering `r`; by index the two do not pair.
+    // Under AQE the pairing is re-derived on each re-plan and keeps the reorder.
+    Seq("false", "true").foreach { aqe =>
+      withTable("testcat.ns.l", "testcat.ns.r") {
+        createTable("l", Array(Column.create("a", LongType), Column.create("b", LongType),
+          Column.create("v", LongType)), Array(identity("a"), bucket(4, "b")))
+        sql("INSERT INTO testcat.ns.l VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)")
+        createTable("r", Array(Column.create("x", LongType), Column.create("y", LongType),
+          Column.create("w", LongType)), Array(bucket(4, "y"), identity("x")))
+        sql("INSERT INTO testcat.ns.r VALUES (1, 1, 100), (2, 2, 200), (4, 4, 400)")
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+          val df = sql("SELECT l.a, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r " +
+            "ON l.a = r.x AND l.b = r.y")
+          checkAnswer(df, Seq(Row(1L, 10L, 100L), Row(2L, 20L, 200L)))
+          // Read after `checkAnswer` executed the query, so an adaptive plan is final.
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty, s"AQE $aqe: the pair is not shuffled:\n$plan")
+          assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions).contains(Seq(1, 0)),
+            s"AQE $aqe: `r` is reordered onto the other side's order:\n$plan")
+          assert(satisfiesRequirements(plan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62737: a reordered side is replicated under partially clustered distribution") {
+    // Both sides are storage-partitioned and meet only through a reorder of `r`. `l` holds key
+    // (1, 1) in three splits, so partially clustered distribution spreads `l`'s splits and repeats
+    // `r`'s group, which the reorder has to keep in step with the expected key counts.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("b", LongType),
+        Column.create("v", LongType)), Array(identity("a"), bucket(4, "b")))
+      sql("INSERT INTO testcat.ns.l VALUES (1, 1, 10), (1, 1, 11), (1, 1, 12), (2, 2, 20), " +
+        "(3, 3, 30), (3, 3, 31)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("y", LongType),
+        Column.create("w", LongType)), Array(bucket(4, "y"), identity("x")))
+      sql("INSERT INTO testcat.ns.r VALUES (1, 1, 100), (1, 1, 101), (2, 2, 200), (4, 4, 400)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+        val df = sql("SELECT l.a, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r " +
+          "ON l.a = r.x AND l.b = r.y")
+        checkAnswer(df, Seq(Row(1L, 10L, 100L), Row(1L, 10L, 101L), Row(1L, 11L, 100L),
+          Row(1L, 11L, 101L), Row(1L, 12L, 100L), Row(1L, 12L, 101L), Row(2L, 20L, 200L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
+        val groupings = collectAllGroupPartitions(plan)
+          .map(g => (g.joinKeyPositions, g.ungroupingOrigin))
+        assert(groupings.toSet === Set((None, Some(SPLIT_FOR_JOIN)),
+          (Some(Seq(1, 0)), Some(REPLICATED_FOR_JOIN))),
+          s"`l` is spread and the reordered `r` is repeated:\n$plan")
+        assert(satisfiesRequirements(plan))
+      }
+    }
+  }
+
+  test("SPARK-62737: a position the other side does not have is dropped") {
+    // `l` is bucketed twice on `a`. `r` has only `bucket(4, x)`, so the pair meets at the first
+    // position; `bucket(8, a)` is dropped, which still leaves `a` covered under the default
+    // co-partition key requirement. Under AQE the pairing is re-derived on each re-plan and keeps
+    // the projection.
+    Seq("false", "true").foreach { aqe =>
+      withTable("testcat.ns.l", "testcat.ns.r") {
+        createTable("l", Array(Column.create("a", LongType), Column.create("v", LongType)),
+          Array(bucket(4, "a"), bucket(8, "a")))
+        sql("INSERT INTO testcat.ns.l VALUES (0, 0), (1, 1), (4, 4), (5, 5), (12, 12)")
+        createTable("r", Array(Column.create("x", LongType), Column.create("w", LongType)),
+          Array(bucket(4, "x")))
+        sql("INSERT INTO testcat.ns.r VALUES (0, 10), (4, 14), (5, 15), (7, 17)")
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+          val df = sql("SELECT l.a, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r ON l.a = r.x")
+          checkAnswer(df, Seq(Row(0L, 0L, 10L), Row(4L, 4L, 14L), Row(5L, 5L, 15L)))
+          // Read after `checkAnswer` executed the query, so an adaptive plan is final.
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty,
+            s"AQE $aqe: the pair meets at `bucket(4, _)`:\n$plan")
+          assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(Seq(0)),
+            s"AQE $aqe: `l` is projected onto its first position:\n$plan")
+          assert(satisfiesRequirements(plan))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62737: a position with several partners is matched to keep every position") {
+    // The join keys are `(a, a, c)` against `(x, y, x)`. `bucket(4, a)` meets both of the other
+    // side's positions, `bucket(4, c)` only `bucket(4, x)`. Taking the first partner for
+    // `bucket(4, a)` would leave `bucket(4, c)` with none; the largest matching keeps both, with
+    // `r` reordered.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("c", LongType)),
+        Array(bucket(4, "a"), bucket(4, "c")))
+      sql("INSERT INTO testcat.ns.l VALUES (0, 0), (1, 1), (2, 2), (3, 3), (1, 2)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("y", LongType)),
+        Array(bucket(4, "x"), bucket(4, "y")))
+      sql("INSERT INTO testcat.ns.r VALUES (0, 0), (1, 1), (2, 2), (3, 0)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql(
+          """SELECT l.a, l.c, r.x, r.y FROM testcat.ns.l l JOIN testcat.ns.r r
+            |ON l.a = r.x AND l.a = r.y AND l.c = r.x""".stripMargin)
+        checkAnswer(df, Seq(Row(0L, 0L, 0L, 0L), Row(1L, 1L, 1L, 1L), Row(2L, 2L, 2L, 2L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"both positions pair:\n$plan")
+        assert(collectGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(Seq(1, 0)),
+          s"`r` is reordered so both positions pair:\n$plan")
+        assert(satisfiesRequirements(plan))
+      }
+    }
+  }
+
+  test("SPARK-62737: a partner that pairs as it stands is preferred over a reduced one") {
+    // `r` is bucketed on `x` twice. `bucket(8, a)` pairs with `bucket(8, x)` as it stands and with
+    // `bucket(4, x)` through a reduce, which would coarsen `l` onto 4 buckets. The exact partner
+    // keeps the finer layout.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("v", LongType)),
+        Array(bucket(8, "a")))
+      sql("INSERT INTO testcat.ns.l VALUES (0, 0), (1, 1), (4, 4), (5, 5), (12, 12)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("w", LongType)),
+        Array(bucket(4, "x"), bucket(8, "x")))
+      sql("INSERT INTO testcat.ns.r VALUES (0, 10), (4, 14), (5, 15), (7, 17)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql("SELECT l.a, r.w FROM testcat.ns.l l JOIN testcat.ns.r r ON l.a = r.x")
+        checkAnswer(df, Seq(Row(0L, 10L), Row(4L, 14L), Row(5L, 15L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
+        val groupings = collectAllGroupPartitions(plan)
+        assert(groupings.flatMap(_.joinKeyPositions) === Seq(Seq(1)),
+          s"`r` keeps `bucket(8, x)`:\n$plan")
+        assert(groupings.forall(_.reducers.isEmpty), s"nothing is reduced:\n$plan")
+        assert(satisfiesRequirements(plan))
+      }
+    }
+  }
+
+  test("SPARK-62737: a reordered side is paired through a reduce") {
+    // `l` reports `[a, bucket(8, b)]` and `r` the same keys the other way round, with a coarser
+    // bucket: `[bucket(4, y), x]`. The pair is planned by reordering `r`, and then reduces `l`'s
+    // `bucket(8, b)` onto `bucket(4, y)`, so the reducers must line up with the reordered
+    // positions.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("b", LongType),
+        Column.create("v", LongType)), Array(identity("a"), bucket(8, "b")))
+      sql("INSERT INTO testcat.ns.l VALUES (1, 1, 10), (1, 5, 15), (2, 2, 20), (3, 7, 30)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("y", LongType),
+        Column.create("w", LongType)), Array(bucket(4, "y"), identity("x")))
+      sql("INSERT INTO testcat.ns.r VALUES (1, 1, 100), (1, 5, 150), (2, 2, 200), (3, 3, 300)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql("SELECT l.a, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r " +
+          "ON l.a = r.x AND l.b = r.y")
+        checkAnswer(df, Seq(Row(1L, 10L, 100L), Row(1L, 15L, 150L), Row(2L, 20L, 200L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
+        val groupings = collectAllGroupPartitions(plan)
+        assert(groupings.flatMap(_.joinKeyPositions).contains(Seq(1, 0)),
+          s"`r` is reordered onto the other side's order:\n$plan")
+        assert(groupings.exists(_.reducers.isDefined), s"`l` is reduced:\n$plan")
+        assert(satisfiesRequirements(plan))
+      }
+    }
+  }
+
+  test("SPARK-62737: a projected pair keeps the rows of an outer join") {
+    // An outer join reports one side's partitioning only, so a misaligned projection would not
+    // show above it. Both a dropped position and a reordered side are checked against the answer
+    // the query gives without storage-partitioned join.
+    withTable("testcat.ns.l", "testcat.ns.r", "testcat.ns.l2", "testcat.ns.r2") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("v", LongType)),
+        Array(bucket(4, "a"), bucket(8, "a")))
+      sql("INSERT INTO testcat.ns.l VALUES (0, 0), (1, 1), (4, 4), (5, 5), (12, 12)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("w", LongType)),
+        Array(bucket(4, "x")))
+      sql("INSERT INTO testcat.ns.r VALUES (0, 10), (4, 14), (5, 15), (7, 17)")
+      createTable("l2", Array(Column.create("a", LongType), Column.create("b", LongType),
+        Column.create("v", LongType)), Array(identity("a"), bucket(4, "b")))
+      sql("INSERT INTO testcat.ns.l2 VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)")
+      createTable("r2", Array(Column.create("x", LongType), Column.create("y", LongType),
+        Column.create("w", LongType)), Array(bucket(4, "y"), identity("x")))
+      sql("INSERT INTO testcat.ns.r2 VALUES (1, 1, 100), (2, 2, 200), (4, 4, 400)")
+      val queries = Seq(
+        "dropped" ->
+          "SELECT l.a, l.v, r.x, r.w FROM testcat.ns.l l %s testcat.ns.r r ON l.a = r.x",
+        "reordered" -> ("SELECT l.a, l.v, r.x, r.w FROM testcat.ns.l2 l %s testcat.ns.r2 r " +
+          "ON l.a = r.x AND l.b = r.y"))
+      for {
+        (name, template) <- queries
+        joinType <- Seq("LEFT OUTER JOIN", "RIGHT OUTER JOIN", "FULL OUTER JOIN")
+      } {
+        val query = template.format(joinType)
+        val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty, s"$name $joinType is not shuffled:\n$plan")
+          assert(collectAllGroupPartitions(plan).exists(_.joinKeyPositions.isDefined),
+            s"$name $joinType projects a side:\n$plan")
+          assert(satisfiesRequirements(plan))
+        }
+      }
+    }
+  }
+
   test("SPARK-62561: a one-side shuffle's identity layout is not shuffled again on a re-plan") {
     // A one-side shuffle builds its partition expression over the shuffled side's own join key,
     // which can be over several columns, so `keyPositions` maps that layout to nothing. A re-plan
