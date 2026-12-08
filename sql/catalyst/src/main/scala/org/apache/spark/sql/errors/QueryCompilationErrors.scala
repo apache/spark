@@ -4328,6 +4328,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "cond" -> toSQLExpr(cond)))
   }
 
+  def aggregationNotAllowedInMergeValue(actionName: String, aggExpr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_MERGE_ACTION_VALUE.AGGREGATE",
+      messageParameters = Map(
+        "actionName" -> actionName,
+        "aggExpr" -> toSQLExpr(aggExpr)))
+  }
+
   def defaultReferencesNotAllowedInDataSource(
       statementType: String, dataSource: String): Throwable = {
     new AnalysisException(
