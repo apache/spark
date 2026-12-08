@@ -66,6 +66,12 @@ object AggregatePushDownUtils {
       }
       val structField = getStructFieldForCol(columnName)
 
+      if (aggregation.groupByExpressions.nonEmpty &&
+          aggregation.groupByExpressions.length < partitionNames.size &&
+          (structField.dataType == FloatType || structField.dataType == DoubleType)) {
+        return false
+      }
+
       structField.dataType match {
         // Push down min/max only for primitive types whose footer statistics are
         // well-defined and directly comparable. Notable exclusions:

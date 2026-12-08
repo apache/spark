@@ -20,6 +20,11 @@ package org.apache.spark.sql.execution.datasources
 import java.sql.{Date, Timestamp}
 import java.time.LocalTime
 
+import scala.jdk.CollectionConverters._
+import scala.language.existentials
+
+import org.apache.hadoop.fs.Path
+
 import org.apache.spark.{SparkConf, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{DataFrame, ExplainSuiteHelper, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -345,6 +350,86 @@ trait FileSourceAggregatePushDownSuite
             "FROM tmp GROUP BY p2")
           checkAnswer(df, Seq(Row("us", 2, 30, 4L, 3L), Row("uk", -4, 6, 2L, 1L),
             Row(null, 12, 12, 1L, 0L)))
+        }
+      }
+    }
+  }
+
+  test("aggregate with a subset of partition group by columns after a struct") {
+    withTempPath { dir =>
+      Seq(((100, 200), Some(10), 1, 1), ((300, 400), None, 1, 2),
+        ((500, 600), Some(-5), 2, 1))
+        .toDF("s", "c", "p1", "p2").coalesce(1).write.partitionBy("p1", "p2")
+        .format(format).save(dir.getCanonicalPath)
+      withTempView("tmp") {
+        spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        for (vectorized <- Seq("false", "true")) {
+          withSQLConf(aggPushDownEnabledKey -> "true",
+            vectorizedReaderEnabledKey -> vectorized) {
+            val df = sql("SELECT p1, min(c), max(c), count(c), count(*) FROM tmp GROUP BY p1")
+            checkPushedInfo(df, "PushedAggregation: [MIN(c), MAX(c), COUNT(c), COUNT(*)], " +
+              "PushedFilters: [], PushedGroupBy: [p1]")
+            checkAnswer(df, Seq(Row(1, 10, 10, 1L, 2L), Row(2, -5, -5, 1L, 1L)))
+            val count = sql("SELECT p1, count(c) FROM tmp GROUP BY p1")
+            checkPushedInfo(count, "PushedAggregation: [COUNT(c)], " +
+              "PushedFilters: [], PushedGroupBy: [p1]")
+            checkAnswer(count, Seq(Row(1, 1L), Row(2, 1L)))
+          }
+        }
+      }
+    }
+  }
+
+  test("aggregate with a subset of partition group by columns and NaN") {
+    val data = Seq((Some(5.0), 1, 1), (Some(Double.NaN), 1, 1),
+      (Some(Double.NaN), 1, 2), (Some(-2.0), 1, 2),
+      (Some(Double.NaN), 2, 1), (None, 2, 1), (None, 3, 1))
+    for (dataType <- Seq("FLOAT", "DOUBLE")) {
+      withTempPath { dir =>
+        data.toDF("c", "p1", "p2").selectExpr(s"CAST(c AS $dataType) AS c", "p1", "p2")
+          .coalesce(1).write.partitionBy("p1", "p2")
+          .format(format).save(dir.getCanonicalPath)
+        withTempView("tmp") {
+          spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+          for (vectorized <- Seq("false", "true"); agg <- Seq("min", "max")) {
+            val query = s"SELECT p1, $agg(c), count(c), count(*) FROM tmp GROUP BY p1"
+            val expected = withSQLConf(aggPushDownEnabledKey -> "false",
+              vectorizedReaderEnabledKey -> vectorized) {
+              sql(query).collect()
+            }
+            withSQLConf(aggPushDownEnabledKey -> "true",
+              vectorizedReaderEnabledKey -> vectorized) {
+              val df = sql(query)
+              checkPushedInfo(df, "PushedAggregation: []")
+              checkAnswer(df, expected)
+            }
+          }
+          withSQLConf(aggPushDownEnabledKey -> "true") {
+            val df = sql("SELECT p1, count(c), count(*) FROM tmp GROUP BY p1")
+            checkPushedInfo(df, "PushedAggregation: [COUNT(c), COUNT(*)], " +
+              "PushedFilters: [], PushedGroupBy: [p1]")
+            checkAnswer(df, Seq(Row(1, 4L, 4L), Row(2, 1L, 2L), Row(3, 0L, 1L)))
+          }
+        }
+      }
+    }
+  }
+
+  test("aggregate with a subset of partition group by columns and all-null values") {
+    withTempPath { dir =>
+      Seq((None, 1, 1), (Some(7), 1, 2), (None, 2, 1), (None, 2, 2))
+        .toDF("c", "p1", "p2").coalesce(1).write.partitionBy("p1", "p2")
+        .format(format).save(dir.getCanonicalPath)
+      withTempView("tmp") {
+        spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        for (vectorized <- Seq("false", "true")) {
+          withSQLConf(aggPushDownEnabledKey -> "true",
+            vectorizedReaderEnabledKey -> vectorized) {
+            val df = sql("SELECT p1, min(c), max(c), count(c), count(*) FROM tmp GROUP BY p1")
+            checkPushedInfo(df, "PushedAggregation: [MIN(c), MAX(c), COUNT(c), COUNT(*)], " +
+              "PushedFilters: [], PushedGroupBy: [p1]")
+            checkAnswer(df, Seq(Row(1, 7, 7, 1L, 2L), Row(2, null, null, 0L, 2L)))
+          }
         }
       }
     }
@@ -909,6 +994,40 @@ class ParquetV2AggregatePushDownSuite extends ParquetAggregatePushDownSuite {
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, "")
+
+  test("aggregate push down with all-null row groups") {
+    withTempPath { dir =>
+      spark.range(400).selectExpr("IF(id < 200, CAST(NULL AS BIGINT), id) AS c",
+        "repeat(CAST(id AS STRING), 1000) AS s")
+        .coalesce(1).write.option("parquet.block.size", "512")
+        .option("parquet.page.size", "128")
+        .option("parquet.enable.dictionary", "false")
+        .option("parquet.block.size.row.check.min", "100")
+        .option("parquet.block.size.row.check.max", "100")
+        .parquet(dir.getCanonicalPath)
+      val footers = readAllFootersWithoutSummaryFiles(
+        new Path(dir.getCanonicalPath), spark.sessionState.newHadoopConf())
+      val blocks = footers.flatMap(_.getParquetMetadata.getBlocks.asScala)
+      assert(blocks.length > 1)
+      assert(blocks.exists { block =>
+        val stats = block.getColumns.get(0).getStatistics
+        stats.isNumNullsSet && stats.getNumNulls == block.getRowCount
+      })
+      assert(blocks.exists(_.getColumns.get(0).getStatistics.hasNonNullValue))
+      withTempView("tmp") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        for (vectorized <- Seq("false", "true")) {
+          withSQLConf(aggPushDownEnabledKey -> "true",
+            vectorizedReaderEnabledKey -> vectorized) {
+            val df = sql("SELECT min(c), max(c), count(c), count(*) FROM tmp")
+            checkKeywordsExistsInExplain(df,
+              "PushedAggregation: [MIN(c), MAX(c), COUNT(c), COUNT(*)]")
+            checkAnswer(df, Row(200L, 399L, 200L, 400L))
+          }
+        }
+      }
+    }
+  }
 
   // Aggregate push-down only happens with the DSv2 file source, so this test lives in the V2
   // suite. It writes a Parquet file with column statistics disabled, which leaves both the
