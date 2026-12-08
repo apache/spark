@@ -1104,24 +1104,18 @@ class CatalystTranspiler(AbstractTranspiler):
                 "functions with more than one top-level statement are not "
                 "supported by the transpiler"
             )
-        # An implicit-None body (`pass`, or a bare expression statement such as
-        # `x + x`) returns None in Python, so lower it to a NULL literal.
+        # An implicit-None body that cannot raise (`pass`, a docstring, or a bare
+        # constant) returns None in Python, so lower it to a NULL literal. Any other
+        # expression statement (`x + x`, `1 / x`, a call, a name) can raise at runtime,
+        # and lowering it to NULL would swallow that error, so it stays on the Python path.
         match function_body[0]:
-            case ast.Pass():
+            case ast.Pass() | ast.Expr(value=ast.Constant()):
                 function_body = [ast.Return(value=None)]
-            case ast.Expr(value=expr):
-                # Convert the discarded expression only to reject shapes the
-                # transpiler can't prove side-effect free (e.g. unsupported calls).
-                self._convert_chunk(params, expr)
-                if not isinstance(expr, ast.Constant):
-                    warnings.warn(
-                        "Python UDF transpiler: the function body is an expression "
-                        "statement with no `return`, so the UDF always returns NULL "
-                        "(None). Add a `return` if this is not intended.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                function_body = [ast.Return(value=None)]
+            case ast.Expr():
+                raise UnsupportedOperationException(
+                    "an expression statement with no `return` can raise at runtime, "
+                    "so the transpiler falls back to interpreted Python"
+                )
         # Refuse variants whose body category does not MATCH the declared
         # return type's category. Two distinct failure modes hide here:
         #
