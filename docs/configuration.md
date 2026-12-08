@@ -538,8 +538,8 @@ of the most common options to set are:
   <td>stdout,stderr</td>
   <td>
     Comma-separated list of the console output kind for driver that needs to redirect
-    to logging system. Supported values are `stdout`, `stderr`. It only takes affect when
-    `spark.plugins` is configured with `RedirectConsolePlugin`.
+    to logging system. Supported values are <code>stdout</code>, <code>stderr</code>. It only takes affect when
+    <code>spark.plugins</code> is configured with <code>RedirectConsolePlugin</code>.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -797,8 +797,8 @@ Apart from these, the following properties are also available, and may be useful
   <td>stdout,stderr</td>
   <td>
     Comma-separated list of the console output kind for executor that needs to redirect
-    to logging system. Supported values are `stdout`, `stderr`. It only takes affect when
-    `spark.plugins` is configured with `RedirectConsolePlugin`.
+    to logging system. Supported values are <code>stdout</code>, <code>stderr</code>. It only takes affect when
+    <code>spark.plugins</code> is configured with <code>RedirectConsolePlugin</code>.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -997,7 +997,7 @@ Apart from these, the following properties are also available, and may be useful
   <td>
     The interval (in seconds) for Python workers to dump their tracebacks.
     If it's positive, the Python worker will periodically dump the traceback into
-    its `stderr`. The default is `0` that means it is disabled.
+    its <code>stderr</code>. The default is <code>0</code> that means it is disabled.
   </td>
   <td>4.1.0</td>
 </tr>
@@ -1566,7 +1566,7 @@ Apart from these, the following properties are also available, and may be useful
     Whether the ExternalShuffleService re-resolves the path of a shuffle or RDD block file when
     serving it, and refuses the file if the resolved path is no longer under the executor's
     registered local directories. Disabling it skips the path canonicalization done on each
-    block fetch.
+    block fetch. Removing a block always checks its path, whatever this setting says.
   </td>
   <td>4.1.4</td>
 </tr>
@@ -3832,7 +3832,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum stack trace size to display when `spark.sql.pyspark.jvmStacktrace.enabled` is true.</td>
+  <td>Sets the maximum stack trace size to display when <code>spark.sql.pyspark.jvmStacktrace.enabled</code> is true.</td>
   <td>3.5.0</td>
 </tr>
 <tr>
@@ -3872,7 +3872,7 @@ Command types in proto.</td>
   <td>
     1024
   </td>
-  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in `ErrorInfo`.</td>
+  <td>Sets the maximum size of metadata fields. For instance, it restricts metadata fields in <code>ErrorInfo</code>.</td>
   <td>4.0.0</td>
 </tr>
 <tr>
