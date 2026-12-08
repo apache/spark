@@ -2629,6 +2629,21 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             [True, False, False],
         )
 
+    def test_udf_transpile_string_method_comparisons_in_conditions(self):
+        def if_statement(s):
+            if s.lower() == "spark":
+                return 1
+            else:
+                return 0
+
+        def ternary(s):
+            return 1 if s.lower() == "spark" else 0
+
+        rows = [("Spark",), ("PySpark",), ("",)]
+        for func in (if_statement, ternary):
+            with self.subTest(case=func.__name__):
+                self.assertEqual(self._vals(func, LongType(), "s string", rows), [1, 0, 0])
+
     def test_udf_transpile_string_operands_fall_back(self):
         # Operand/type combos with no valid string lowering for the bound column
         # types fall back to the Python UDF, which raises the same way CPython does:
