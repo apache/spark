@@ -32,12 +32,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Lea
 import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, V2ExpressionBuilder}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{ReadSidePadding, ReadSidePaddingOrCheck}
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
+import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantInRelation, VariantMetadata}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
@@ -122,17 +123,22 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       ScanBuilderHolder(r.output, r, r.table.asReadable.newScanBuilder(context, r.options))
   }
 
+  private case class ReadFilters(
+      eligible: Seq[Expression],
+      kept: Seq[Expression] = Nil,
+      pruning: Seq[Predicate] = Nil)
+
   // Filtered reads have the ordinary projection, so predicates that Catalyst moved below it
   // already contain the padding. Screen both the V2 translation and the iterative partition
   // pass: the latter can evaluate Catalyst expressions that have no V2 translation.
   private def splitV2ReadFilters(
       holder: ScanBuilderHolder,
       condition: Expression,
-      filters: Seq[Expression]): (Seq[Expression], Seq[Expression]) = {
+      filters: Seq[Expression]): ReadFilters = {
     if (!holder.builder.isInstanceOf[SupportsPushDownV2Filters] ||
         holder.builder.isInstanceOf[SupportsPushDownFilters] ||
         !condition.exists(e => ReadSidePaddingOrCheck.unapply(e).isDefined)) {
-      return (filters, Nil)
+      return ReadFilters(filters)
     }
 
     // A V1 fallback may trim first-class CHAR when encoding its external Rows. Non-pruning
@@ -151,6 +157,21 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       case ReadSidePaddingOrCheck(_, _, _) => true
       case _ => e.children.exists(requiresSpark)
     }
+    val policy = holder.relation.readPolicy
+    if (policy.inScan && policy.mode.contains(CharVarcharReadMode.Check) &&
+        !holder.relation.table.isInstanceOf[RowLevelOperationTable]) {
+      val (checked, ordinary) = filters.partition(requiresSpark)
+      // Pruning may screen invalid CHAR values, but must never hide an unrelated error.
+      if (checked.nonEmpty && ordinary.forall(ExprUtils.canEvaluateUnconditionally)) {
+        val markers = checked.map { filter =>
+          new V2ExpressionBuilder(filter).buildScanCharPredicate(holder.relation.outputSet)
+        }
+        if (markers.forall(_.isDefined)) {
+          return ReadFilters(ordinary, checked, markers.flatten)
+        }
+      }
+    }
+
     // A connector can accept any subset. Plain padding is total, unlike length checks and
     // rebuilding a map. A guard may prune ahead of other total conjuncts, but never across
     // a possible error. Before an error it must also be two-valued: only FALSE stops AND.
@@ -160,7 +181,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     val (eligible, kept) = prefix.partition { f =>
       (suffix.isEmpty || !f.nullable) && !requiresSpark(f)
     }
-    (eligible, kept ++ suffix)
+    ReadFilters(eligible, kept ++ suffix)
   }
 
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
@@ -176,7 +197,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         DataSourceStrategy.normalizeExprs(
           splitConjunctivePredicates(condition), sHolder.relation.output)
       }
-      val (eligible, kept) = splitV2ReadFilters(sHolder, condition, normalizedFilters)
+      val ReadFilters(eligible, kept, pruning) =
+        splitV2ReadFilters(sHolder, condition, normalizedFilters)
       val (filtersWithSubquery, offers) = eligible.partition(SubqueryExpression.hasSubquery)
 
       // `pushedFilters` will be pushed down and evaluated in the underlying data sources.
@@ -184,7 +206,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // `postScanFilters` and `pushedFilters` can overlap, e.g. the parquet row group filter.
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(sHolder.relation)
       val (pushedFilters, residuals) = PushDownUtils.pushFilters(
-        sHolder.builder, offers, partitionPredicateFields)
+        sHolder.builder, offers, partitionPredicateFields, pruning)
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
           .getOrElse(throw new NoSuchElementException("The left node doesn't have pushedFilters"))

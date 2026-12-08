@@ -100,6 +100,16 @@ object PushDownUtils extends Logging {
       scanBuilder: ScanBuilder,
       filters: Seq[Expression],
       partitionFields: Option[Seq[PartitionPredicateField]])
+      : (Either[Seq[sources.Filter], Seq[Predicate]], Seq[Expression]) =
+    pushFilters(scanBuilder, filters, partitionFields, Nil)
+
+  // pruningPredicates are extra offers for the first V2 pass only. The caller retains their
+  // Spark filters even if the source accepts them.
+  private[v2] def pushFilters(
+      scanBuilder: ScanBuilder,
+      filters: Seq[Expression],
+      partitionFields: Option[Seq[PartitionPredicateField]],
+      pruningPredicates: Seq[Predicate])
       : (Either[Seq[sources.Filter], Seq[Predicate]], Seq[Expression]) = {
     // Both V2 filter APIs keep non-deterministic filters for post-scan evaluation. A source may
     // evaluate a pushed predicate a different number of times or at a different point than Spark,
@@ -144,7 +154,7 @@ object PushDownUtils extends Logging {
         val (translated, untranslatableExprs) = deterministicFilters.partitionMap { expr =>
           toPredicate(expr).map(_ -> expr).toLeft(expr)
         }
-        val offered = translated.map(_._1)
+        val offered = translated.map(_._1) ++ pruningPredicates
         val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
         val firstPushed = r.pushedPredicates().toImmutableArraySeq
         val original = translated.toMap
@@ -154,12 +164,14 @@ object PushDownUtils extends Logging {
         // remaining offer must be reported as pushed. A returned predicate also needs a
         // unique Catalyst translation; when two differ, neither can stand in for the other.
         if (returned.diff(offered).nonEmpty || offered.diff(returned).diff(firstPushed).nonEmpty ||
+            pruningPredicates.exists(original.contains) ||
             translated.exists { case (p, e) => returnedSet.contains(p) && original(p) != e }) {
           // Don't attempt a second push when the original conjuncts cannot be identified.
           return (Right(firstPushed), filters)
         }
-        // Keep the source's residual order when query order restoration is disabled.
-        val postScan = returned.map(p => p -> original(p))
+        // Keep the source's residual order when query order restoration is disabled. A returned
+        // pruning-only predicate has no strict offer to rebuild or retry in the partition pass.
+        val postScan = returned.flatMap(p => original.get(p).map(p -> _))
 
         val (finalPostScanFilters, pushed) =
           if (!partitionFields.exists(_.nonEmpty) || !r.supportsIterativePushdown) {
@@ -171,8 +183,12 @@ object PushDownUtils extends Logging {
             val pushedSet = firstPushed.toSet
             val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet.contains(p) }
             val candidates = notPushed.map(_._2) ++ untranslatableExprs
-            val remaining = pushPartitionPredicates(r, partitionFields.get, candidates)
-            (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
+            if (candidates.isEmpty) {
+              (partial.map(_._2), firstPushed)
+            } else {
+              val remaining = pushPartitionPredicates(r, partitionFields.get, candidates)
+              (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
+            }
           }
 
         val orderedPostScanFilters = r match {

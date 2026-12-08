@@ -183,6 +183,14 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private[sql] val V2_CHAR_READ_SIDE_PADDING = "CHAR_READ_SIDE_PADDING"
 
   /**
+   * V2 scan predicate operand under standard semantics. On valid values it is equivalent
+   * to trimming trailing ASCII spaces and padding to n characters, preserving NULL.
+   * Unlike the identity-eligible padding above, it may admit an invalid row, so Spark
+   * still checks the length of values that pass the pushed predicate.
+   */
+  private[sql] val V2_CHAR_READ_SIDE_CHECK = "CHAR_READ_SIDE_CHECK"
+
+  /**
    * Like [[hasCharVarchar]], but also inspects [[UserDefinedType]] storage types.
    * Python/Arrow host checks must match PySpark `_has_type`, which unwraps UDTs.
    */
@@ -655,6 +663,30 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case s @ StaticInvoke(_, _, READ_SIDE_PADDING, Seq(child, Literal(n: Int, _)), _, _, _, _,
           None) if s.staticObject == classOf[CharVarcharCodegenUtils] =>
         Some((child, n))
+      case _ => None
+    }
+  }
+
+  /** The top-level column and declared CHAR type of a read check, not a cast or padding. */
+  private[sql] object CheckedCharColumn {
+    def unapply(e: Expression): Option[(AttributeReference, CharType)] = e match {
+      case s @ StaticInvoke(_, result: StringType, CHAR_TYPE_READ_SIDE_CHECK,
+          Seq(a: AttributeReference, Literal(n: Int, IntegerType)), _, true, false, true, None)
+          if s.staticObject == classOf[CharVarcharCodegenUtils] && n >= 0 =>
+        // The raw attribute below a restored projection normally has its bound metadata cleaned.
+        // The check itself retains the width. Reject a conflicting type, collation or declaration.
+        def matches(dt: DataType): Boolean = dt match {
+          case t: StringType => t.collationId == result.collationId &&
+            (t.constraint == NoConstraint || t.constraint == FixedLength(n))
+          case _ => false
+        }
+        val declarationMatches = getRawType(a.metadata).forall {
+          case c: CharType => matches(c)
+          case _ => false
+        }
+        Option.when(matches(a.dataType) && matches(result) && declarationMatches) {
+          a -> CharType(n, result.collationId)
+        }
       case _ => None
     }
   }

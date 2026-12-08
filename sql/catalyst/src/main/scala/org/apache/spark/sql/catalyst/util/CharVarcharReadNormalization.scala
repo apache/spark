@@ -117,6 +117,8 @@ private[sql] case class NormalizedColumn(ordinal: Int, rawType: DataType)
  *    in source order. Local scans and V1 fallback can pad; only native row-only batch scans run
  *    length checks in the scan. In padding mode, V2 batch readers may be offered filters with
  *    explicit padding on top-level CHAR columns analyzed without first-class CHAR/VARCHAR types.
+ *    Under standard semantics, readers may prune on top-level CHAR comparisons that account for
+ *    trailing blanks. Spark rechecks surviving rows.
  *  - V2 streaming scans keep the mode captured at analysis. Filters on normalized values stay
  *    in Spark; checks that a filter or expression may skip run only when the value is used.
  *

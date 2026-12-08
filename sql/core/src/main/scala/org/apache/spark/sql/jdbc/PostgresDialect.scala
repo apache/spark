@@ -20,7 +20,7 @@ package org.apache.spark.sql.jdbc
 import java.sql.{Connection, Date, ResultSetMetaData, SQLException, Timestamp, Types}
 import java.time.{LocalDateTime, ZoneOffset}
 import java.util
-import java.util.Locale
+import java.util.{HexFormat, Locale}
 
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -31,11 +31,13 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.{IndexAlreadyExistsException, NonEmptyNamespaceException, NoSuchIndexException}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.Identifier
-import org.apache.spark.sql.connector.expressions.{Expression, NamedReference}
+import org.apache.spark.sql.connector.expressions.{Expression, GeneralScalarExpression, LiteralValue, NamedReference}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JdbcUtils}
 import org.apache.spark.sql.execution.datasources.v2.TableSampleInfo
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 
 private case class PostgresDialect()
@@ -49,7 +51,8 @@ private case class PostgresDialect()
     "VAR_POP", "VAR_SAMP", "STDDEV_POP", "STDDEV_SAMP", "COVAR_POP", "COVAR_SAMP", "CORR",
     "REGR_INTERCEPT", "REGR_R2", "REGR_SLOPE", "REGR_SXY")
   private val supportedStringFunctions =
-    Set("RPAD", "LPAD", CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING)
+    Set("RPAD", "LPAD", CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING,
+      CharVarcharUtils.V2_CHAR_READ_SIDE_CHECK)
   private val supportedFunctions = supportedAggregateFunctions ++ supportedStringFunctions
 
   override def isSupportedFunction(funcName: String): Boolean =
@@ -347,6 +350,57 @@ private case class PostgresDialect()
   }
 
   class PostgresSQLBuilder extends JDBCSQLBuilder {
+    private var hasCharReadCheck = false
+
+    private def isCharReadCheck(expr: Expression): Boolean = expr match {
+      case g: GeneralScalarExpression => g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_CHECK
+      case _ => false
+    }
+
+    def compile(expr: Expression): Option[String] = {
+      hasCharReadCheck = false
+      val sql = build(expr)
+      if (!hasCharReadCheck) {
+        Some(sql)
+      } else {
+        // SQL_ASCII stores uninterpreted bytes, and a non-UTF8 client can decode differently
+        // from our comparison key. Leave all rows to Spark in either case. Guard the whole
+        // predicate: returning TRUE inside a NOT would instead reject rows.
+        Option.when(expr.isInstanceOf[Predicate]) {
+          "CASE WHEN current_setting('server_encoding') <> 'SQL_ASCII' " +
+            s"AND current_setting('client_encoding') = 'UTF8' THEN $sql ELSE TRUE END"
+        }
+      }
+    }
+
+    override def build(expr: Expression): String = expr match {
+      case e if isCharReadCheck(e) =>
+        hasCharReadCheck = true
+        val Array(str, len, pad) = e.children().map(build)
+        // One database character can map to multiple Unicode code points. Count the same
+        // UTF-8 characters as Spark. REPEAT with a negative count leaves an invalid suffix intact.
+        val trimmed = s"RTRIM($str, $pad)"
+        val width = s"LENGTH(CONVERT_TO($trimmed, 'UTF8'), 'UTF8')"
+        s"($trimmed || REPEAT($pad, $len - $width))"
+      case p: Predicate if (isBinaryComparisonOperator(p.name()) || p.name() == "IN") &&
+          p.children().exists(isCharReadCheck) =>
+        // Even COLLATE "C" orders by database encoding, not necessarily UTF-8. Compare bytea
+        // on both sides. Hex literals can represent NUL and characters the database can't encode.
+        val args = p.children().map {
+          case e if isCharReadCheck(e) => s"CONVERT_TO(${build(e)}, 'UTF8')"
+          case LiteralValue(s: UTF8String, _: StringType) =>
+            s"DECODE('${HexFormat.of().formatHex(s.getBytes)}', 'hex')"
+          case LiteralValue(null, _: StringType) => "NULL"
+          case other => visitUnexpectedExpr(other)
+        }
+        if (p.name() == "IN") {
+          visitIn(args.head, util.Arrays.asList(args.tail: _*))
+        } else {
+          visitBinaryComparison(p.name(), args(0), args(1))
+        }
+      case _ => super.build(expr)
+    }
+
     override def visitExtract(field: String, source: String): String = {
       // SECOND, MINUTE, HOUR, DAY, MONTH, QUARTER, YEAR are identical on postgres and spark for
       // both datetime and interval types.
@@ -376,7 +430,7 @@ private case class PostgresDialect()
   override def compileExpression(expr: Expression): Option[String] = {
     val postgresSQLBuilder = new PostgresSQLBuilder()
     try {
-      Some(postgresSQLBuilder.build(expr))
+      postgresSQLBuilder.compile(expr)
     } catch {
       case NonFatal(e) =>
         logWarning("Error occurs while compiling V2 expression", e)

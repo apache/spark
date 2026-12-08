@@ -2819,6 +2819,42 @@ class JDBCSuite extends SharedSparkSession {
     })
   }
 
+  test("SPARK-62679: standard CHAR scan predicates need a separate dialect opt-in") {
+    val check = new GeneralScalarExpression(CharVarcharUtils.V2_CHAR_READ_SIDE_CHECK,
+      Array[V2Expression](FieldReference("flag"), LiteralValue(3, IntegerType),
+        LiteralValue(UTF8String.fromString(" "), StringType)))
+    val eq = new Predicate("=", Array[V2Expression](check,
+      LiteralValue(UTF8String.fromString("Y  "), StringType)))
+
+    val postgres = JdbcDialects.get("jdbc:postgresql://127.0.0.1/db")
+    val trimmed = """RTRIM("flag", ' ')"""
+    val width = s"LENGTH(CONVERT_TO($trimmed, 'UTF8'), 'UTF8')"
+    val key = s"CONVERT_TO(($trimmed || REPEAT(' ', 3 - $width)), 'UTF8')"
+    def guarded(sql: String): String =
+      "CASE WHEN current_setting('server_encoding') <> 'SQL_ASCII' " +
+        s"AND current_setting('client_encoding') = 'UTF8' THEN $sql ELSE TRUE END"
+    val eqSql = s"$key = DECODE('592020', 'hex')"
+    assert(postgres.compileExpression(eq).contains(guarded(eqSql)))
+    val not = new Predicate("NOT", Array[V2Expression](eq))
+    assert(postgres.compileExpression(not).contains(guarded(s"NOT ($eqSql)")))
+    val emoji = LiteralValue(UTF8String.fromString(Character.toString(0x1F600)), StringType)
+    val lt = new Predicate("<", Array[V2Expression](check, emoji))
+    assert(postgres.compileExpression(lt).contains(guarded(s"$key < DECODE('f09f9880', 'hex')")))
+    val in = new Predicate("IN", Array[V2Expression](check, emoji, LiteralValue(null, StringType)))
+    assert(postgres.compileExpression(in)
+      .contains(guarded(s"$key IN (DECODE('f09f9880', 'hex'), NULL)")))
+    assert(postgres.compileExpression(check).isEmpty)
+
+    // H2, SQL Server and Oracle opt in to legacy CHAR padding, not the standard check.
+    for (url <- Seq("jdbc:h2:mem:testdb0", "jdbc:sqlserver://127.0.0.1/db",
+        "jdbc:oracle://127.0.0.1/db", "jdbc:mysql://127.0.0.1/db",
+        "jdbc:db2://127.0.0.1/db", "jdbc:derby:memory:db")) {
+      val dialect = JdbcDialects.get(url)
+      assert(!dialect.isSupportedFunction(check.name()), url)
+      assert(dialect.compileExpression(eq).isEmpty, url)
+    }
+  }
+
   test("Oracle TRUNC pushdown should map Spark format strings to Oracle format") {
     val oracleDialect = JdbcDialects.get("jdbc:oracle://127.0.0.1/db")
     val dateRef = FieldReference("d")

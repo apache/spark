@@ -690,6 +690,10 @@ abstract class JdbcDialect extends Serializable with Logging {
    * Spark compares the padded value. Dialects that strip trailing spaces or
    * use a NO PAD collation must not opt in.
    *
+   * CHAR_READ_SIDE_CHECK is a separate opt-in for standard CHAR scan predicates. A dialect
+   * must also implement its SQL translation: remove trailing ASCII spaces and right-pad to the
+   * declared width in characters, preserving NULL. Compiling it as the raw column is not valid.
+   *
    * @param funcName Upper-cased function name
    * @return True if the database supports function.
    */

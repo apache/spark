@@ -988,12 +988,12 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  test("standard semantics: a filter on another column discards a row before the scan checks it") {
+  test("standard semantics: a filter on another column discards a row before the V1 scan check") {
     // With the projection, the optimizer pushes a filter on another column below the check, so
     // only the rows that it keeps are checked. The scan evaluates such a filter before it checks,
     // so it checks the same rows, whatever row groups the reader returns. The two rows below
     // share one row group, which the reader returns for the filter on id.
-    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+    withSQLConf(standardOn, SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
       withTempDir { dir =>
         val path = new File(dir, "data").getAbsolutePath
         Seq((1, "ab"), (2, "abcdefgh")).toDF("id", "c").coalesce(1).write.parquet(path)
@@ -1008,7 +1008,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
             assert(scanNormalizes(df))
             checkAnswer(df, Row("ab "))
           }
-          // A filter on the CHAR column compares the checked value, so every row is checked.
+          // A V1 file reader is not offered a checked CHAR predicate. Both rows reach the check.
           Seq(scanOff, scanOn).foreach { flag =>
             withSQLConf(flag) {
               val e = intercept[SparkRuntimeException](
