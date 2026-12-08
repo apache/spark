@@ -35,7 +35,7 @@ import org.apache.spark.{SparkFunSuite, SparkRuntimeException, SparkUnsupportedO
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
-import org.apache.spark.sql.catalyst.expressions.json.{BoundedCharArrayWriter, StructsToJsonEvaluator}
+import org.apache.spark.sql.catalyst.expressions.json.{BoundedCharArrayWriter, JsonObjectEvaluator, StructsToJsonEvaluator}
 import org.apache.spark.sql.catalyst.json.{JacksonGenerator, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.internal.SQLConf
@@ -870,6 +870,42 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     withSQLConf(flag -> "false") {
       assert(limited().eval(InternalRow(variant(big), variant(big))) ==
         UTF8String.fromString(expected))
+    }
+  }
+
+  test("to_json and JSON_OBJECT fail a value past their size limit, and then evaluate the next") {
+    // A variant whose JSON passes a small test limit, then a small one. to_json's UTF-8 writer
+    // counts bytes; the char writer of JSON_ARRAY's elements and JSON_OBJECT counts chars.
+    val big = parse(s"""{"a":"${"x" * 200}"}""")
+    val small = parse("""{"c":2}""")
+    def variant(v: Variant): VariantVal = new VariantVal(v.getValue, v.getMetadata)
+    def sizeError(condition: String)(f: => Any): Unit = {
+      val e = intercept[SparkUnsupportedOperationException](f)
+      checkError(e, condition = s"JSON_TEXT_SIZE_LIMIT_EXCEEDED.$condition", sqlState = "54000",
+        parameters = Map("sizeLimit" -> "100"))
+    }
+    withSQLConf(flag -> "true") {
+      Seq(false -> "UTF8_BYTES", true -> "CHARACTERS").foreach { case (stringResults, condition) =>
+        val evaluator = StructsToJsonEvaluator(Map.empty, VariantType, Some("UTC"), stringResults)
+        evaluator.maxTextSize = 100
+        sizeError(condition)(evaluator.evaluate(variant(big)))
+        assert(evaluator.evaluate(variant(small)) == UTF8String.fromString("""{"c":2}"""))
+        sizeError(condition)(evaluator.evaluateString(variant(big)))
+        assert(evaluator.evaluateString(variant(small)) == """{"c":2}""")
+      }
+      val obj = JsonObjectEvaluator(Seq(VariantType), Seq(false), Seq(false), Seq(false),
+        keepNullMembers = true, "UTC", "json_object")
+      obj.maxTextSize = 100
+      def member(v: Variant): InternalRow = InternalRow(UTF8String.fromString("k"), variant(v))
+      sizeError("CHARACTERS")(obj.evaluate(member(big)))
+      (0 until 2).foreach { _ =>
+        assert(obj.evaluate(member(small)) == UTF8String.fromString("""{"k":{"c":2}}"""))
+      }
+    }
+    // Without a test limit, both use the JVM's array limits, so the same value fits.
+    withSQLConf(flag -> "true") {
+      assert(StructsToJsonEvaluator(Map.empty, VariantType, Some("UTC")).evaluate(variant(big)) ==
+        UTF8String.fromString(big.toJson(ZoneOffset.UTC)))
     }
   }
 

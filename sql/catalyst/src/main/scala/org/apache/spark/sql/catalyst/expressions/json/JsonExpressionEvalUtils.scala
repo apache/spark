@@ -285,14 +285,18 @@ case class StructsToJsonEvaluator(
     inputSchema.existsRecursively(_.isInstanceOf[VariantType]) &&
       SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
 
+  // The most chars, and bytes of UTF-8, of the text of a value with `incremental`. Tests lower it
+  // before the first value.
+  private[sql] var maxTextSize: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+
   @transient
   private lazy val writer: Writer =
     if (!incremental) {
       new CharArrayWriter()
     } else if (stringResults) {
-      new BoundedCharArrayWriter()
+      new BoundedCharArrayWriter(maxChars = maxTextSize, maxUtf8Bytes = maxTextSize)
     } else {
-      new ChunkedUtf8Writer()
+      new ChunkedUtf8Writer(maxTextSize)
     }
 
   @transient
@@ -414,8 +418,15 @@ case class JsonObjectEvaluator(
     valueTypes.exists(_.existsRecursively(_.isInstanceOf[VariantType])) &&
       SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
 
-  @transient private lazy val writer: CharArrayWriter =
-    if (incremental) new BoundedCharArrayWriter() else new CharArrayWriter()
+  // The most chars, and bytes of UTF-8, of a row's text with `incremental`. Tests lower it before
+  // the first row.
+  private[sql] var maxTextSize: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+
+  @transient private lazy val writer: CharArrayWriter = if (incremental) {
+    new BoundedCharArrayWriter(maxChars = maxTextSize, maxUtf8Bytes = maxTextSize)
+  } else {
+    new CharArrayWriter()
+  }
 
   // Schema the generator is initialized with: alternating non-null string keys and the members'
   // value types. Only the per-type value writers and the member-write primitives are used; the
