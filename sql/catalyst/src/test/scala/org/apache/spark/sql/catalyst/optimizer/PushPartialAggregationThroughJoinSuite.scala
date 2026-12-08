@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.statsEstimation.{StatsEstimationTestBase, StatsTestPlan}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, BooleanType, Decimal, DecimalType, DoubleType, IntegerType, LongType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType}
 
 class PushPartialAggregationThroughJoinSuite
   extends StatsEstimationTestBase with PlanTest {
@@ -284,6 +284,27 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
+  test("Symmetric: non-pushed left side unsafe projection stays above join and does not block" +
+      " pushdown") {
+    withPushConf() {
+      // Mirrors "Non-pushed side unsafe projection stays above join..." above with the sides
+      // swapped: here the non-trivial `Divide(z, y)` projection is built from the join's LEFT
+      // (non-pushed) child, so the alias-handling code paths (`splitByChild`, `leftProjectList`)
+      // are exercised symmetrically, not only for a non-pushed right side.
+      val q = testRelation2
+        .join(testRelation1, Inner, Some($"x" === $"a"))
+        .select($"c", Divide($"z", $"y", NumericEvalContext(EvalMode.ANSI)).as("zy"))
+        .groupBy($"zy")(sum($"c").as("s"))
+        .analyze
+      val opt = Optimize.execute(q)
+      val joinNode = opt.collectFirst { case j: Join => j }.get
+      assert(!joinNode.left.isInstanceOf[PartialAggregate])
+      assert(joinNode.right.isInstanceOf[PartialAggregate])
+      assert(!joinNode.exists(_.expressions.exists(_.exists(_.isInstanceOf[Divide]))))
+      assertValidOptimized(q, opt)
+    }
+  }
+
   test("Per-side isAlreadyReduced skips unique/renamed Aggregate side without blocking other") {
     withPushConf() {
       val renamedAgg = testRelation1.groupBy($"a")($"a", sum($"c").as("sc"))
@@ -424,6 +445,9 @@ class PushPartialAggregationThroughJoinSuite
       val origBufIds = partialAggs(opt).flatMap(_.bufferAttributes.map(_.exprId)).toSet
       val clonedBufIds = partialAggs(cloned).flatMap(_.bufferAttributes.map(_.exprId)).toSet
       assert(origBufIds.nonEmpty && origBufIds.intersect(clonedBufIds).isEmpty)
+      // The clone must also still be a well-formed, resolved plan, not merely have fresh IDs.
+      assert(cloned.resolved)
+      assertValidOptimized(opt, cloned)
     }
   }
 
@@ -682,6 +706,7 @@ class PushPartialAggregationThroughJoinSuite
       val dppQ = fact.where(dpp).join(dim, Inner, Some(fk === dk)).groupBy(dg)(dg, sum(fv).as("s"))
       val dppJoin = Optimize.execute(dppQ).collectFirst { case j: Join => j }.get
       assert(!dppJoin.right.exists(_.isInstanceOf[PartialAggregate]))
+      assert(dppJoin.left.isInstanceOf[PartialAggregate])
     }
   }
 
@@ -704,6 +729,115 @@ class PushPartialAggregationThroughJoinSuite
       // would be rewritten identically, so pushing it keeps `ReuseExchange` intact.
       val identicalQ = sumBranch.union(sumBranch).analyze
       assert(partialAggs(Optimize.execute(identicalQ)).nonEmpty)
+    }
+  }
+
+  test("LazyList aggregateExpressions does not drop the _single_row_input alias") {
+    val (fk, fv, dk, dp) = (attr("fk"), attr("fv"), attr("dk"), attr("dp"))
+    // `fact` (low NDV `fk`) benefits from pushdown; `dim` (unique `dk`) does not, and its own
+    // aggregate wraps a non-trivial expression (`dp + 1`) over a column from the unpushed side,
+    // which must be materialized once, above the join, via a `_single_row_input` alias.
+    val fact = statsPlan(rowCount, 16, fk -> Some(colStat(10)), fv -> None)
+    val dim = statsPlan(rowCount, 16, dk -> Some(colStat(rowCount)), dp -> None)
+
+    withPushConf() {
+      val agg = fact.join(dim, Inner, Some(fk === dk))
+        .groupBy(fk)(sum(fv).as("sf"), sum(dp + 1).as("sd")).analyze.asInstanceOf[Aggregate]
+      // `aggregateExpressions.map` (building `newAggExprs` in `pushAggThroughJoin`) populates
+      // `extraPostAliases` as a side effect; if the input sequence is lazily evaluated (as a
+      // `LazyList` built by `Dataset.select`/`GlobalAggregates` would be, and tree transforms
+      // keep lazy), that side effect must not run after `mergeChild` has already decided whether
+      // to add the `Project` materializing it.
+      val lazyAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions.to(LazyList))
+      val optimized = Optimize.execute(lazyAgg)
+      assert(partialAggs(optimized).nonEmpty)
+      assertValidOptimized(agg, optimized)
+    }
+  }
+
+  test("CBO reduction ratio walks through a DynamicPruningSubquery filter on the grouping key") {
+    val (fk, fv, dk, sel) = (attr("fk"), attr("fv"), attr("dk"), attr("sel"))
+    val fact = statsPlan(rowCount, 16, fk -> Some(colStat(1000)), fv -> None)
+    // `dk` alone (NDV 800 of 1000 rows, ratio 0.8) does not meet a 0.5 benefit threshold. An
+    // unrelated, selective conjunct (`sel`, NDV 100) must not make `dk` look more reducible than
+    // it actually is just because a `DynamicPruningSubquery` on `dk` sits alongside it in the same
+    // `Filter`: the pruning predicate should be walked through like `IsNotNull`, not treated as an
+    // opaque predicate that stops the walk at this `Filter`'s own linearly-scaled stats.
+    val dim = statsPlan(rowCount, 16, dk -> Some(colStat(800)), sel -> Some(colStat(100)))
+    val buildSide = statsPlan(5, 8, attr("bk") -> None)
+    val dpp = DynamicPruningSubquery(
+      dk, buildSide, Seq(attr("bk")), Seq(0), onlyInBroadcast = true)()
+    val filteredDim = Filter(And(sel === 1, dpp), dim)
+
+    withPushConf(ratio = 0.85) {
+      val q = fact.join(filteredDim, Inner, Some(fk === dk)).groupBy(dk)(dk, sum(fv).as("s"))
+      val join = Optimize.execute(q).collectFirst { case j: Join => j }.get
+      assert(!join.right.exists(_.isInstanceOf[PartialAggregate]))
+    }
+  }
+
+  test("FILTER clause and mixed DISTINCT aggregates over a join are left unpushed") {
+    withPushConf(ratio = 1.0) {
+      // `isPushableAggExpr`'s `AggregateExpression(fn, Complete, false, None, _)` pattern requires
+      // `filter = None`, so a FILTER-clause aggregate fails the whole Aggregate's
+      // `aggExprs.forall(isPushableAggExpr)` check and blocks the push entirely.
+      val qFilter = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy($"p")(sum($"c", filter = Some($"b" > 0)).as("s")).analyze
+      assert(partialAggs(Optimize.execute(qFilter)).isEmpty)
+
+      // `RewriteDistinctAggregates.mayNeedtoRewrite` leaves a single distinct aggregate group
+      // without a FILTER clause untouched (even mixed with a non-distinct aggregate), so
+      // `COUNT(DISTINCT a)` reaches this rule as-is; `isPushableAggExpr`'s `isDistinct = false`
+      // guard rejects it, blocking the push of `SUM(c)` in the same Aggregate too.
+      val qMixedDistinct = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy($"p")(countDistinct($"a").as("cd"), sum($"c").as("s")).analyze
+      assert(partialAggs(Optimize.execute(qMixedDistinct)).isEmpty)
+    }
+  }
+
+  test("GROUP BY expression of the pushed side is evaluated below the PartialAggregate") {
+    withPushConf() {
+      // `PullOutGroupingExpressions` turns `GROUP BY CAST(a AS LONG)` into an alias in a `Project`
+      // between the `Join` and the `Aggregate`; `buildPartialSide` must still evaluate that
+      // expression below the pushed `PartialAggregate` and group by it there, or the grouping
+      // reference would dangle above a join side that no longer computes it. A deterministic
+      // widening cast (rather than e.g. `a + 1`, which ANSI mode cannot prove overflow-free) keeps
+      // `canPushUnconditionally` satisfied so the left side (low-NDV `a`) still qualifies to push.
+      val q = testRelation1.join(testRelationUnique, Inner, Some($"a" === $"p"))
+        .groupBy($"a".cast(LongType))(($"a".cast(LongType)).as("ak"), sum($"c").as("s")).analyze
+      val opt = Optimize.execute(q)
+      val pas = partialAggs(opt)
+      assert(pas.nonEmpty, s"expected a push for GROUP BY of an expression: $opt")
+      assert(pas.exists(_.exists(_.expressions.exists(_.exists(_.isInstanceOf[Cast])))),
+        s"expected CAST(a AS LONG) evaluated below the PartialAggregate: $opt")
+      assertValidOptimized(q, opt)
+    }
+
+    withPushConf(ratio = 1.0) {
+      // `dim`'s own (`dk`, `p`) pair is jointly unique (`Distinct`), but `dk` alone is not, and
+      // `p` is never the join key. `benefitRatioForSide` must check uniqueness against `YEAR(p)`
+      // itself, not the bare column `p`, or `{dk, p} subsetOf {dk, p}` would wrongly treat this
+      // side as "already reduced" under the join key plus the *unwrapped* grouping column and
+      // skip a push it should make, purely because the `YEAR(...)` wrapper was dropped (see the
+      // `unwrappedGroupExps` comment in `benefitRatioForSide`). `buildPartialSide` must also
+      // evaluate `YEAR(p)` below the pushed `PartialAggregate`, or its grouping reference would
+      // dangle above a join side that no longer computes it.
+      val fk = attr("fk")
+      val dk = attr("dk")
+      val p = AttributeReference("p", DateType)()
+      val fact = statsPlan(rowCount, 16, fk -> Some(colStat(10)))
+      val dim = Distinct(statsPlan(rowCount, 16, dk -> Some(colStat(10)), p -> None))
+
+      val qManyToOne = fact.join(dim, Inner, Some(fk === dk))
+        .groupBy(Year(p))(Year(p).as("yr"), count(1).as("cnt")).analyze
+      val optManyToOne = Optimize.execute(qManyToOne)
+      val joinManyToOne = optManyToOne.collectFirst { case j: Join => j }.get
+      assert(joinManyToOne.right.isInstanceOf[PartialAggregate],
+        s"expected YEAR(p) grouping to still push despite dim's own (dk, p) uniqueness:" +
+          s" $optManyToOne")
+      assert(joinManyToOne.right.exists(_.expressions.exists(_.exists(_.isInstanceOf[Year]))),
+        s"expected YEAR(p) evaluated below the PartialAggregate: $optManyToOne")
+      assertValidOptimized(qManyToOne, optManyToOne)
     }
   }
 }

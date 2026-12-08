@@ -4051,7 +4051,10 @@ object SQLConf {
         "and subquery/distinct rewrites) and rely on cost-based statistics (see " +
         "'spark.sql.cbo.enabled'); without collected statistics the estimated ratio defaults to " +
         "1.0 (so values strictly below 1.0 are a no-op without stats, while 1.0 bypasses the " +
-        "CBO reduction-ratio threshold).")
+        "CBO reduction-ratio threshold). A pushed partial aggregation whose estimated reduction " +
+        "does not materialize still hashes every row of its side and sends its buffer rows into " +
+        "the join; enabling 'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled', " +
+        "off by default, lets it pass rows through once it observes that it is not reducing them.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf

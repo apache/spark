@@ -30,7 +30,6 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
  * join's build side for free.
  */
 object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
-  with JoinSelectionHelper
   with PartialAggregationHelper {
 
   def apply(plan: LogicalPlan): LogicalPlan = {
@@ -42,10 +41,13 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
     }
 
     val allPlans = plan +: nonDppSubqueryPlans(plan)
-    val blockedSides = blockedDescendants(allPlans,
-      repeatedJoinChildren(allPlans) ++ dppProtectedBroadcastSides(allPlans))
+    // See the matching comment in `PushPartialAggregationThroughJoin.apply`: a repeated `right`
+    // is already blocked directly by `repeatedJoinChildren` without needing descendant closure,
+    // since this rule only ever wraps `right` itself, never reaches into its descendants.
+    val blockedSides = repeatedJoinChildren(allPlans) ++
+      blockedDescendants(allPlans, dppProtectedBroadcastSides(allPlans))
 
-    transformUpIncludingSubqueries(plan, _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
+    transformUpSkippingDppBuildPlans(plan, _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
       case j @ Join(_, right, LeftSemiOrAnti(_), condition, _)
           if !j.isStreaming && condition.forall(_.deterministic) &&
             !canPlanAsBroadcastHashJoin(j, conf) &&

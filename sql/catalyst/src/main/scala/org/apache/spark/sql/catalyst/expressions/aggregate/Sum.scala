@@ -240,7 +240,7 @@ case class DeferredIntegralSum(
 
   private lazy val lo = AttributeReference("sumLo", LongType, nullable = false)()
 
-  // Null only on 128-bit overflow (|sum| >= 2^127).
+  // Null only on 128-bit overflow, when the sum is outside [-2^127, 2^127 - 1].
   private lazy val hi = AttributeReference("sumHi", LongType, nullable = true)()
 
   private lazy val isEmpty = AttributeReference("isEmpty", BooleanType, nullable = false)()
@@ -295,36 +295,6 @@ case class DeferredIntegralSum(
     copy(child = newChild)
 }
 
-/**
- * Internal expression computing the unsigned high 64 bits of the 128-bit product of two `Long`
- * values using Java 9+ `Math.multiplyHigh` (compatible with both Java 17 and Java 21 HotSpot
- * intrinsics), used by [[DeferredIntegralSum.scale128]].
- */
-private[aggregate] case class UnsignedMultiplyHigh(left: Expression, right: Expression)
-  extends BinaryExpression with ExpectsInputTypes {
-
-  override def nullIntolerant: Boolean = true
-
-  override def inputTypes: Seq[AbstractDataType] = Seq(LongType, LongType)
-
-  override def dataType: DataType = LongType
-
-  override protected def nullSafeEval(input1: Any, input2: Any): Any = {
-    val x = input1.asInstanceOf[Long]
-    val y = input2.asInstanceOf[Long]
-    java.lang.Math.multiplyHigh(x, y) + ((x >> 63) & y) + ((y >> 63) & x)
-  }
-
-  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    defineCodeGen(ctx, ev, (x, y) =>
-      s"java.lang.Math.multiplyHigh($x, $y) + ((($x) >> 63) & ($y)) + ((($y) >> 63) & ($x))")
-
-  override protected def withNewChildrenInternal(
-      newLeft: Expression,
-      newRight: Expression): UnsignedMultiplyHigh =
-    copy(left = newLeft, right = newRight)
-}
-
 object DeferredIntegralSum {
   private val legacyEvalContext = NumericEvalContext(EvalMode.LEGACY)
   private val tryEvalContext = NumericEvalContext(EvalMode.TRY)
@@ -376,6 +346,36 @@ object DeferredIntegralSum {
       Add(Multiply(hiBuf, m, tryEvalContext), uMulHi, tryEvalContext))
     Seq(prodLo, prodHi, isEmptyBuf)
   }
+}
+
+/**
+ * Internal expression computing the unsigned high 64 bits of the 128-bit product of two `Long`
+ * values using Java 9+ `Math.multiplyHigh` (compatible with both Java 17 and Java 21 HotSpot
+ * intrinsics), used by [[DeferredIntegralSum.scale128]].
+ */
+private[aggregate] case class UnsignedMultiplyHigh(left: Expression, right: Expression)
+  extends BinaryExpression with ExpectsInputTypes {
+
+  override def nullIntolerant: Boolean = true
+
+  override def inputTypes: Seq[AbstractDataType] = Seq(LongType, LongType)
+
+  override def dataType: DataType = LongType
+
+  override protected def nullSafeEval(input1: Any, input2: Any): Any = {
+    val x = input1.asInstanceOf[Long]
+    val y = input2.asInstanceOf[Long]
+    java.lang.Math.multiplyHigh(x, y) + ((x >> 63) & y) + ((y >> 63) & x)
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    defineCodeGen(ctx, ev, (x, y) =>
+      s"java.lang.Math.multiplyHigh($x, $y) + ((($x) >> 63) & ($y)) + ((($y) >> 63) & ($x))")
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression,
+      newRight: Expression): UnsignedMultiplyHigh =
+    copy(left = newLeft, right = newRight)
 }
 
 // scalastyle:off line.size.limit

@@ -18,13 +18,16 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkArithmeticException
-import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, Cast,
+  DynamicPruningExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.MergeBuffer
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, PartialAggregate}
-import org.apache.spark.sql.execution.{ReusedSubqueryExec, SubqueryExec}
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.{FileSourceScanExec, InSubqueryExec, ReusedSubqueryExec,
+  SubqueryBroadcastExec, SubqueryExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper,
+  BroadcastQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
-import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -171,6 +174,11 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
             |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
             |WHERE store_sales.ss_item_sk < 0
           """.stripMargin)
+        // Both filtered sides are estimated at 0 rows, so confirm the rule still fires here
+        // (rather than this assertion passing vacuously on the un-rewritten base plan) before
+        // trusting MergeBuffer's empty-input and COUNT-bug-default results below.
+        assert(countPartialAggregates(dfEmpty.queryExecution.optimizedPlan) === 2)
+        assert(countMergeAggregates(dfEmpty.queryExecution.optimizedPlan) === 1)
         checkAnswer(dfEmpty, Row(0L, 0L, null, null, null, null, null) :: Nil)
       }
     }
@@ -383,6 +391,27 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
+  test("A standalone (unmerged) scalar subquery is still pushed by the main plan's pass") {
+    // With nothing to merge it with, `MergeSubplans` leaves this lone subquery alone; it must
+    // still get pushed by the explicit subquery traversal in the main plan's own batch (see the
+    // `Subquery` check in `apply`), not only as a side effect of surviving `MergeSubplans`.
+    val scalarQ =
+      """
+        |SELECT (SELECT SUM(ss_net_paid) FROM store_sales JOIN item
+        |   ON store_sales.ss_item_sk = item.i_item_sk)
+      """.stripMargin
+    val base = runBaseline(scalarQ)
+    withPushConf() {
+      val df = sql(scalarQ)
+      val optimized = df.queryExecution.optimizedPlan
+      val subqueryPlans = optimized.subqueriesAll
+      assert(subqueryPlans.size == 1, s"expected exactly 1 (unmerged) subquery: $optimized")
+      assert(subqueryPlans.head.exists(_.isInstanceOf[PartialAggregate]),
+        s"expected the lone subquery to still be pushed: $optimized")
+      checkAnswer(df, base)
+    }
+  }
+
   test("Edge cases: float -0.0/0.0/NaN, collated keys, null-safe join, First/Last, dup group") {
     withTempView("fp_fact", "fp_dim", "col_fact", "col_dim", "ns_fact", "ns_dim") {
       Seq((-0.0d, -0.0d, 10L), (0.0d, 0.0d, 20L), (Double.NaN, 1.0d, 30L), (1.0d, -0.0d, 40L))
@@ -500,6 +529,82 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
     }
   }
 
+  test("Opposite non-agg side pushdown exercises NOT NULL buffer and DOUBLE scaling branches") {
+    // Every opposite-side-only case elsewhere in this suite reads nullable columns (a `CREATE
+    // TABLE ... NOT NULL` column constraint is tracked as table metadata, not as the resulting
+    // relation's attribute nullability, so it does not actually produce a non-nullable attribute;
+    // a literal-derived column does), so each `singleRowBufferExprs` branch above only ever runs
+    // its nullable (`IsNull`-guarded) half, and `MergeBuffer.scaleBuffer`'s DOUBLE branch is never
+    // run with a multiplicity at all. A high word of 0 instead of a sign extension for a negative
+    // NOT NULL BIGINT, a wrong NOT NULL decimal buffer, a wrong NOT NULL COUNT shortcut, or a
+    // mis-cast DOUBLE scaling would give wrong results here with no other test failing.
+    withTempView("nn_fact", "nn_addr", "nn_big") {
+      sql(
+        """
+          |SELECT 1 AS id, '10001' AS zip, CAST(10.25 AS DECIMAL(7, 2)) AS net_paid,
+          |       5L AS qty, 8.0D AS amt
+          |UNION ALL SELECT 2, '10001', CAST(-20.50 AS DECIMAL(7, 2)), -3L, 4.0D
+          |UNION ALL SELECT 3, '20002', CAST(30.75 AS DECIMAL(7, 2)), 7L, 16.0D
+        """.stripMargin).repartition(2).createOrReplaceTempView("nn_fact")
+      val addrRows = (Seq.fill(10)("'10001'") ++ Seq.fill(6)("'20002'"))
+        .map(z => s"SELECT $z AS ca_zip").mkString(" UNION ALL ")
+      sql(addrRows).repartition(2).createOrReplaceTempView("nn_addr")
+      assert(spark.table("nn_fact").schema.forall(!_.nullable),
+        s"expected every nn_fact column to be non-nullable: ${spark.table("nn_fact").schema}")
+      // `ANALYZE TABLE ... FOR COLUMNS` requires a cached temp view.
+      spark.catalog.cacheTable("nn_fact")
+      spark.catalog.cacheTable("nn_addr")
+      sql("ANALYZE TABLE nn_fact COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE nn_addr COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val query =
+        """
+          |SELECT f.id, SUM(f.net_paid), AVG(f.net_paid), SUM(f.qty), COUNT(f.qty), SUM(f.amt)
+          |FROM nn_fact f JOIN nn_addr a ON f.zip = a.ca_zip
+          |GROUP BY f.id
+        """.stripMargin
+      val base = runBaseline(query)
+      withPushConf(ratio = 0.5) {
+        val df = sql(query)
+        val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!joinNode.left.isInstanceOf[PartialAggregate])
+        assert(joinNode.right.isInstanceOf[PartialAggregate])
+        checkAnswer(df, base)
+      }
+
+      // The small values above never approach a 64-bit boundary, so a high word that failed to
+      // sign-extend a negative NOT NULL BIGINT would not actually change the (still-correct)
+      // result. Use magnitudes where it would: `+6e18` and `-6e18`, each scaled by the same
+      // multiplicity `m` (10, from `nn_addr`'s '10001' rows) and merged back together in the same
+      // group, only cancel cleanly to 0L -- without a false intermediate overflow -- if the
+      // negative row's high word is sign-extended to -1, not left as 0, before the merge. A plain
+      // (non-deferred) baseline SUM overflows on this pattern's running total, so the expected
+      // value is asserted directly instead of against `runBaseline`.
+      //
+      // Filler rows with distinct zips (unmatched by `nn_addr`, so they do not affect the result)
+      // keep `zip`'s own NDV high, so `nn_big` itself does not also qualify for pushdown -- this
+      // sub-test is specifically about the opposite (`nn_addr`) side's multiplicity scaling.
+      val fillerRows = (1 to 8).map(i => s"SELECT 1 AS gid, 'filler$i' AS zip, 1L AS qty")
+      sql((Seq(
+        "SELECT 1 AS gid, '10001' AS zip, 6000000000000000000L AS qty",
+        "SELECT 1, '10001', -6000000000000000000L") ++ fillerRows).mkString(" UNION ALL "))
+        .repartition(2).createOrReplaceTempView("nn_big")
+      assert(spark.table("nn_big").schema.forall(!_.nullable),
+        s"expected every nn_big column to be non-nullable: ${spark.table("nn_big").schema}")
+      spark.catalog.cacheTable("nn_big")
+      sql("ANALYZE TABLE nn_big COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withPushConf(ratio = 0.5) {
+        val dfBig = sql("SELECT f.gid, SUM(f.qty), TRY_SUM(f.qty) FROM nn_big f " +
+          "JOIN nn_addr a ON f.zip = a.ca_zip GROUP BY f.gid")
+        val joinNode = dfBig.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+        assert(!joinNode.left.isInstanceOf[PartialAggregate])
+        assert(joinNode.right.isInstanceOf[PartialAggregate])
+        checkAnswer(dfBig, Row(1, 0L, 0L) :: Nil)
+      }
+    }
+  }
+
   test("Dual-sided pushdown with two-sided aggregates and ReuseExchange canonicalization") {
     withTempView("ds_left", "ds_right") {
       spark.range(0, 300, 1, 6).selectExpr("(id % 10) as k", "(id % 4) as gl",
@@ -548,6 +653,55 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           case r: ReusedExchangeExec => r
         }.nonEmpty)
         checkAnswer(reuseDf, reuseBase)
+      }
+
+      // Differently aggregated UNION ALL branches sharing the same join: pushing each branch's
+      // PartialAggregate independently would make the two occurrences of `ds_left`/`ds_right`
+      // diverge, so neither branch is pushed -- but the (untouched, identical) join itself still
+      // reuses its shuffle exchange.
+      val mixedQ =
+        """
+          |SELECT r.gr, SUM(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY r.gr
+          |UNION ALL
+          |SELECT r.gr, MAX(l.vl) FROM ds_left l JOIN ds_right r ON l.k = r.k GROUP BY r.gr
+        """.stripMargin
+      val mixedBase = runBaseline(mixedQ,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+      withPushConf(extra = Seq(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+        val mixedDf = sql(mixedQ)
+        assert(countPartialAggregates(mixedDf.queryExecution.optimizedPlan) === 0)
+        assert(collect(mixedDf.queryExecution.executedPlan) {
+          case r: ReusedExchangeExec => r
+        }.nonEmpty)
+        checkAnswer(mixedDf, mixedBase)
+      }
+    }
+  }
+
+  test("Asymmetric self-join is not pushed inconsistently") {
+    withTempView("sj") {
+      spark.range(0, 500, 1, 5).selectExpr("(id % 20) as k", "cast(id as bigint) as v")
+        .createOrReplaceTempView("sj")
+
+      // `sj` joined to itself: both sides are canonically identical copies. `SUM` on the left
+      // occurrence and `MAX` on the right must not be pushed independently -- doing so would wrap
+      // one copy in a SUM+COUNT partial buffer and the other in a MAX+COUNT partial buffer,
+      // making the two diverge and breaking the self-join's `ReuseExchange`.
+      val selfJoinQ =
+        "SELECT a.k, SUM(a.v), MAX(b.v) FROM sj a JOIN sj b ON a.k = b.k GROUP BY a.k"
+      val base = runBaseline(selfJoinQ,
+        extra = Seq(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false"))
+      withPushConf(extra = Seq(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")) {
+        val df = sql(selfJoinQ)
+        assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
+        assert(collect(df.queryExecution.executedPlan) {
+          case r: ReusedExchangeExec => r
+        }.nonEmpty)
+        checkAnswer(df, base)
       }
     }
   }
@@ -633,11 +787,18 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
             preventFolding)) {
           val df = sql("SELECT o.k, (SELECT COUNT(*) FROM sq_a JOIN sq_b ON sq_a.k = sq_b.k " +
             "WHERE sq_a.g = o.k) AS cnt FROM sq_outer o")
+          // Confirm the rule actually fires (rather than this assertion passing vacuously on the
+          // un-rewritten base plan) before trusting the COUNT-bug-default (0, not NULL) result.
+          assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+          assert(countMergeAggregates(df.queryExecution.optimizedPlan) === 1)
           checkAnswer(df, Seq(Row(1, 4L), Row(999, 0L)))
         }
       }
 
-      // 2. CTE self-join exercises DeduplicateRelations renewing PartialAggregate.bufferAttributes.
+      // 2. This CTE is deterministic and not MATERIALIZED, so the early Inline CTE batch inlines
+      //    it before this rule creates any PartialAggregate: each inlined copy is independently
+      //    pushed and gets fresh buffer IDs on its own, never reaching DeduplicateRelations's
+      //    PartialAggregate case (see case 3 below for that).
       withPushConf() {
         val dfCte = sql(
           """
@@ -649,6 +810,30 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           """.stripMargin)
         assert(countPartialAggregates(dfCte.queryExecution.optimizedPlan) >= 2)
         checkAnswer(dfCte, Row(1, 60L, 60L, 8L) :: Nil)
+      }
+
+      // 3. A MATERIALIZED CTE is never inlined: ReplaceCTERefWithRepartition resolves its second
+      //    reference via DeduplicateRelations.deduplicateRight, which copies the (already pushed)
+      //    CTE body verbatim -- exercising the PartialAggregate case that renews bufferAttributes
+      //    exprIds so the two copies of the same PartialAggregate do not collide.
+      withPushConf() {
+        val dfCteMat = sql(
+          """
+            |WITH c AS MATERIALIZED (
+            |  SELECT sq_a.g, SUM(sq_a.v) AS s, COUNT(*) AS cnt
+            |  FROM sq_a JOIN sq_b ON sq_a.k = sq_b.k GROUP BY sq_a.g
+            |)
+            |SELECT c1.g, c1.s, c2.s, c1.cnt + c2.cnt FROM c c1 JOIN c c2 ON c1.g = c2.g
+          """.stripMargin)
+        val partialAggs = dfCteMat.queryExecution.optimizedPlan.collect {
+          case pa: PartialAggregate => pa
+        }
+        assert(partialAggs.size >= 2, s"expected at least 2 PartialAggregates, found $partialAggs")
+        val bufferIdSets = partialAggs.map(_.bufferAttributes.map(_.exprId).toSet)
+        assert(bufferIdSets.distinct.size == bufferIdSets.size,
+          s"MATERIALIZED CTE copies must not share PartialAggregate buffer attribute IDs:" +
+            s" $bufferIdSets")
+        checkAnswer(dfCteMat, Row(1, 60L, 60L, 8L) :: Nil)
       }
     }
   }
@@ -821,6 +1006,114 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
             "JOIN VALUES (2), (3) AS d(k) ON f.k = d.k GROUP BY d.k")
           assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 0)
           checkAnswer(df, Nil)
+        }
+      }
+    }
+  }
+
+  test("GROUP BY expression of the pushed side returns correct results end-to-end") {
+    // `PullOutGroupingExpressions` aliases `CAST(item.i_brand_id AS STRING)` in a `Project`
+    // between the `Join` and the `Aggregate`; `item` (one of the pushed sides here) must still
+    // evaluate that CAST below its `PartialAggregate` and group by it there for the end-to-end
+    // result to match the baseline, not just for the catalyst-level plan shape to look right.
+    val q =
+      """
+        |SELECT CAST(item.i_brand_id AS STRING), SUM(ss_net_paid)
+        |FROM store_sales JOIN item ON store_sales.ss_item_sk = item.i_item_sk
+        |GROUP BY CAST(item.i_brand_id AS STRING)
+      """.stripMargin
+    val base = runBaseline(q)
+    withPushConf() {
+      val df = sql(q)
+      assert(countPartialAggregates(df.queryExecution.optimizedPlan) === 2)
+      assert(df.queryExecution.optimizedPlan.collect { case pa: PartialAggregate => pa }
+        .exists(_.exists(_.expressions.exists(_.exists(_.isInstanceOf[Cast])))),
+        s"expected CAST(i_brand_id AS STRING) evaluated below a PartialAggregate:" +
+          s" ${df.queryExecution.optimizedPlan}")
+      checkAnswer(df, base)
+    }
+  }
+
+  test("Dynamic partition pruning's broadcast reuse survives end-to-end, under AQE on and off") {
+    withTable("dpp_fact", "dpp_dim") {
+      // `dpp_fact` (500 rows, 10 partitions on `store_id`) joins `dpp_dim`, which duplicates each
+      // `store_id` 15x (150 rows total; 30 rows after filtering to `region = 'r0'` across 2 of 10
+      // partitions). CBO estimates `500 * 30 / 10 = 1500 > max(500, 30) * 2 = 1000`, so the
+      // broadcast join expands past 2x and passes `isSupportedJoin`. Asserting `joinNode.left` IS
+      // pushed proves the rule fired on this join, while `!joinNode.right` + `SubqueryBroadcast`
+      // proves DPP protection kept the broadcast build side unwrapped and reusable end-to-end.
+      val factRows = (0 until 10).flatMap(s =>
+        (0 until 50).map(i => (s * 50 + i, s, (i + 1).toLong)))
+      factRows.toDF("id", "store_id", "v")
+        .write.partitionBy("store_id").format("parquet").saveAsTable("dpp_fact")
+      val dimRows = (0 until 10).flatMap(s => Seq.fill(15)((s, s"r${s / 2}")))
+      dimRows.toDF("store_id", "region").write.format("parquet").saveAsTable("dpp_dim")
+      sql("ANALYZE TABLE dpp_fact COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE dpp_dim COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      val query =
+        """
+          |SELECT dim.region, SUM(fact.v)
+          |FROM dpp_fact fact JOIN dpp_dim dim ON fact.store_id = dim.store_id
+          |WHERE dim.region = 'r0'
+          |GROUP BY dim.region
+        """.stripMargin
+      val base = runBaseline(query)
+
+      Seq(true, false).foreach { aqe =>
+        withPushConf(broadcastThreshold = 10L * 1024 * 1024,
+            extra = Seq(
+              SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+              SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> s"$aqe")) {
+          val df = sql(query)
+          val joinNode = df.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+          assert(joinNode.left.isInstanceOf[PartialAggregate],
+            s"expected rule to fire on expanding broadcast join (aqe=$aqe):" +
+              s" ${df.queryExecution.optimizedPlan}")
+          assert(!joinNode.right.isInstanceOf[PartialAggregate],
+            s"DPP-protected broadcast build side must not be wrapped (aqe=$aqe):" +
+              s" ${df.queryExecution.optimizedPlan}")
+
+          // Under AQE, the executed plan only reaches its final shape -- with the DPP subquery
+          // resolved to a reused broadcast rather than left as `SubqueryAdaptiveBroadcast` -- once
+          // the query has actually run.
+          df.collect()
+          val plan = df.queryExecution.executedPlan
+          val dpExprs = collect(plan) {
+            case s: FileSourceScanExec => s.partitionFilters.collect {
+              case d: DynamicPruningExpression => d.child
+            }
+          }.flatten
+          val broadcastSubqueries = dpExprs.collect {
+            case InSubqueryExec(_, b: SubqueryBroadcastExec, _, _, _, _) => b
+          }
+          assert(broadcastSubqueries.nonEmpty,
+            s"expected a DPP filter reusing a broadcast exchange (aqe=$aqe):\n$plan")
+          broadcastSubqueries.foreach { s =>
+            val reused = s.child match {
+              case _: ReusedExchangeExec => true
+              case BroadcastQueryStageExec(_, _: ReusedExchangeExec, _) => true
+              case b: BroadcastExchangeLike =>
+                plan.exists {
+                  case ReusedExchangeExec(_, e) => e eq b
+                  case _ => false
+                }
+              case a: AdaptiveSparkPlanExec =>
+                collectFirst(a) { case bqs: BroadcastQueryStageExec => bqs }.exists { bqs =>
+                  find(plan) {
+                    case ReusedExchangeExec(_, e) => e eq bqs.broadcast
+                    case b: BroadcastExchangeLike => b eq bqs.broadcast
+                    case _ => false
+                  }.isDefined
+                }
+              case _ => false
+            }
+            assert(reused,
+              s"expected the DPP filter's broadcast exchange to be reused (aqe=$aqe):" +
+                s"\n$s\nin\n$plan")
+          }
+          checkAnswer(df, base)
         }
       }
     }

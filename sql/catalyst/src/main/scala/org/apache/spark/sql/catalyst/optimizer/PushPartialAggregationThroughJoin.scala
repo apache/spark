@@ -50,8 +50,6 @@ import org.apache.spark.sql.types.{DataType, Decimal, DecimalType, DoubleType, I
  *    buffers without introducing a second logical aggregate operator.
  */
 object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
-  with JoinSelectionHelper
-  with PredicateHelper
   with PartialAggregationHelper {
 
   /**
@@ -549,7 +547,10 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
 
     val rewrittenByKey = mutable.HashMap.empty[Expression, AggregateExpression]
-    val newAggExprs = agg.aggregateExpressions.map { expr =>
+    // Force eager evaluation before the side-effecting `rewriteAggExpr` (which populates
+    // `extraPostAliases`, read right below): a lazily-evaluated `Seq` (e.g. a `LazyList`) would
+    // otherwise defer that side effect past the point `mergeChild` already checked it.
+    val newAggExprs = agg.aggregateExpressions.toIndexedSeq.map { expr =>
       expr.transformDown {
         case ae: AggregateExpression =>
           rewrittenByKey.getOrElseUpdate(ae.canonicalized, rewriteAggExpr(ae))
@@ -621,26 +622,29 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   /**
    * Sides that [[repeatedJoinChildren]] would block, but do not need to be: every occurrence of
-   * the side as a join child has the exact same immediate context -- either wrapped by the same
-   * (canonicalized) [[Aggregate]] over a [[JoinWithOptionalProject]], or, consistently, not wrapped
-   * by a matching `Aggregate` at all (e.g. a CTE referencing the same `Aggregate(Join(...))` twice
-   * in a self-join: from the outer join's perspective both occurrences are plain, identical
-   * `Aggregate` children with no enclosing match of their own). Rewriting every occurrence the same
-   * deterministic way keeps them in sync, so unlike the general case, this is safe to push. A side
-   * used under a matching `Aggregate` in one occurrence but not in another (e.g. `SUM` on one
-   * occurrence and `MAX` on another sharing the same join, or an aggregated vs. a plain branch)
-   * disagrees on that signature, so it keeps more than one distinct value and is correctly left
-   * out.
+   * the side as a join child, *in that role* (left or right), has the exact same immediate context
+   * -- either wrapped by the same (canonicalized) [[Aggregate]] over a [[JoinWithOptionalProject]],
+   * or, consistently, not wrapped by a matching `Aggregate` at all (e.g. a CTE referencing the same
+   * `Aggregate(Join(...))` twice in a self-join: from the outer join's perspective both occurrences
+   * are plain, identical `Aggregate` children with no enclosing match of their own). Rewriting
+   * every occurrence the same deterministic way keeps them in sync, so unlike the general case,
+   * this is safe to push. The role (left/right) matters for a self-join of the same canonicalized
+   * side (`T a JOIN T b`): the two occurrences share one map entry, but a differently-aggregated
+   * self-join (e.g. `SUM(a.v), MAX(b.v)`) must still push each side differently and so must not be
+   * marked consistent just because both record the very same enclosing `Aggregate`. A side used
+   * under a matching `Aggregate` in one occurrence but not in another (e.g. `SUM` on one occurrence
+   * and `MAX` on another sharing the same join, or an aggregated vs. a plain branch) disagrees on
+   * that signature, so it keeps more than one distinct value and is correctly left out.
    */
   private def consistentlyAggregatedSides(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
-    val signatures = mutable.Map.empty[LogicalPlan, mutable.Set[Option[LogicalPlan]]]
-    def record(side: LogicalPlan, signature: Option[LogicalPlan]): Unit =
+    val signatures = mutable.Map.empty[LogicalPlan, mutable.Set[Option[(LogicalPlan, Boolean)]]]
+    def record(side: LogicalPlan, signature: Option[(LogicalPlan, Boolean)]): Unit =
       signatures.getOrElseUpdate(side.canonicalized, mutable.Set.empty) += signature
     def walk(plan: LogicalPlan): Unit = plan match {
       case agg @ Aggregate(_, _, JoinWithOptionalProject(_, j), _) =>
-        val signature = Some(agg.canonicalized)
-        record(j.left, signature)
-        record(j.right, signature)
+        val canon = agg.canonicalized
+        record(j.left, Some((canon, true)))
+        record(j.right, Some((canon, false)))
         walk(j.left)
         walk(j.right)
       case j: Join =>
@@ -668,11 +672,19 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     }
 
     val allPlans = plan +: nonDppSubqueryPlans(plan)
-    val blockedSides = blockedDescendants(allPlans,
+    // A repeated side that disagrees with itself
+    // (`repeatedJoinChildren -- consistentlyAggregatedSides`) needs no descendant closure: every
+    // occurrence grouped under that canonicalized key already shares the exact same internal
+    // structure, so pushing into its descendants the same deterministic way keeps every occurrence
+    // in sync regardless of what happens above it. Only a DPP-frozen broadcast side needs its
+    // descendants closed off too: the frozen snapshot outside `allPlans` can never be rewritten to
+    // match, so nothing inside the rewritable occurrence may change either.
+    val blockedSides =
       (repeatedJoinChildren(allPlans) -- consistentlyAggregatedSides(allPlans)) ++
-        dppProtectedBroadcastSides(allPlans))
+        blockedDescendants(allPlans, dppProtectedBroadcastSides(allPlans))
 
-    transformUpIncludingSubqueries(plan, _.containsAllPatterns(AGGREGATE, JOIN), ruleId) {
+    transformUpSkippingDppBuildPlans(plan, _.containsAllPatterns(AGGREGATE, JOIN), ruleId,
+        postProcess = p => CollapseProject(ColumnPruning(p))) {
       // Skip a join that already has a PartialAggregate child (from an earlier application of
       // this rule) to guarantee Once-batch idempotence; per-side uniqueness / existing Aggregate
       // children are checked independently per side in `benefitRatioForSide` /
