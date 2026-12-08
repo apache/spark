@@ -24,6 +24,7 @@ import java.time.{LocalDateTime, ZoneOffset}
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.io.IntWritable
 import org.apache.hadoop.mapreduce.{JobID, TaskAttemptID, TaskID, TaskType}
 import org.apache.hadoop.mapreduce.lib.input.FileSplit
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
@@ -34,6 +35,7 @@ import org.apache.orc.mapreduce.OrcInputFormat
 
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql._
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
@@ -71,6 +73,136 @@ case class Person(name: String, age: Int, contacts: Seq[Contact])
 
 abstract class OrcQueryTest extends OrcTest {
   import testImplicits._
+
+  test("OBJECT nested nullable rows use ORC struct writer and deserializer") {
+    val innerObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(StructField("nested", innerObject)))
+    val objectSchema = StructType(Seq(StructField("outer", outerObject)))
+    val rows = Seq(
+      InternalRow(null),
+      InternalRow(InternalRow(null)),
+      InternalRow(InternalRow(InternalRow(null))),
+      InternalRow(InternalRow(InternalRow(7))))
+    val expected = Seq(
+      Row(null),
+      Row(Row(null)),
+      Row(Row(Row(null))),
+      Row(Row(Row(7))))
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val serializer = new OrcSerializer(objectSchema)
+      val deserializer = new OrcDeserializer(objectSchema, Array(0))
+
+      rows.zip(expected).foreach { case (row, expectedRow) =>
+        val serialized = serializer.serialize(row)
+        assert(serialized.getSchema.toString ===
+          "struct<outer:struct<nested:struct<leaf:int>>>")
+        if (expectedRow.isNullAt(0)) {
+          assert(serialized.getFieldValue(0) === null)
+        } else {
+          val outer = serialized.getFieldValue(0).asInstanceOf[OrcStruct]
+          val expectedOuter = expectedRow.getStruct(0)
+          if (expectedOuter.isNullAt(0)) {
+            assert(outer.getFieldValue(0) === null)
+          } else {
+            val nested = outer.getFieldValue(0).asInstanceOf[OrcStruct]
+            val expectedNested = expectedOuter.getStruct(0)
+            if (expectedNested.isNullAt(0)) {
+              assert(nested.getFieldValue(0) === null)
+            } else {
+              assert(nested.getFieldValue(0).asInstanceOf[IntWritable].get === 7)
+            }
+          }
+        }
+
+        val materialized = deserializer.deserialize(serialized)
+        val actual = Row(if (materialized.isNullAt(0)) null else {
+          val outer = materialized.getStruct(0, 1)
+          Row(if (outer.isNullAt(0)) null else {
+            val nested = outer.getStruct(0, 1)
+            Row(if (nested.isNullAt(0)) null else nested.getInt(0))
+          })
+        })
+        assert(actual === expectedRow)
+      }
+    }
+  }
+
+  test("OBJECT schema conversion and CHAR/VARCHAR rewrite use ORC STRUCT groups") {
+    val nestedObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(
+      StructField("nested", nestedObject),
+      StructField("char_leaf", CharType(5)),
+      StructField("varchar_leaf", VarcharType(10))))
+    val requestedSchema = StructType(Seq(StructField("outer", outerObject)))
+
+    assert(OrcUtils.getOrcSchemaString(requestedSchema) ===
+      "struct<`outer`:struct<`nested`:struct<`leaf`:int>,`char_leaf`:char(5)," +
+        "`varchar_leaf`:varchar(10)>>")
+    assert(OrcUtils.orcTypeDescription(requestedSchema).toString ===
+      "struct<outer:struct<nested:struct<leaf:int>,char_leaf:string,varchar_leaf:string>>")
+
+    val rewriteMethod = OrcUtils.getClass.getDeclaredMethod(
+      "orcReadSchemaWithoutCharVarchar", classOf[DataType])
+    rewriteMethod.setAccessible(true)
+    val rewritten = rewriteMethod.invoke(OrcUtils, requestedSchema).asInstanceOf[StructType]
+    val rewrittenOuter = rewritten("outer").dataType.asInstanceOf[SqlObjectType]
+    assert(rewrittenOuter.fields.find(_.name == "nested").get.dataType
+      .isInstanceOf[SqlObjectType])
+    assert(rewrittenOuter.fields.find(_.name == "char_leaf").get.dataType === StringType)
+    assert(rewrittenOuter.fields.find(_.name == "varchar_leaf").get.dataType === StringType)
+
+    val conf = new Configuration()
+    assert(OrcUtils.orcResultSchemaString(
+      canPruneCols = true,
+      requestedSchema,
+      requestedSchema,
+      StructType(Nil),
+      conf) ===
+      "struct<`outer`:struct<`nested`:struct<`leaf`:int>,`char_leaf`:string," +
+        "`varchar_leaf`:string>>")
+  }
+
+  test("unrequested ORC footer inference remains STRUCT") {
+    val innerStruct = StructType(Seq(StructField("leaf", IntegerType)))
+    val outerStruct = StructType(Seq(StructField("nested", innerStruct)))
+    val structSchema = StructType(Seq(StructField("outer", outerStruct)))
+    val data = Seq(Row(Row(Row(7))))
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        spark.createDataFrame(sparkContext.parallelize(data), structSchema)
+          .write.orc(dir.getCanonicalPath)
+        val inferred = spark.read.orc(dir.getCanonicalPath).schema
+        assert(inferred === structSchema)
+        val inferredOuter = inferred("outer").dataType.asInstanceOf[StructType]
+        assert(inferredOuter("nested").dataType.isInstanceOf[StructType])
+      }
+    }
+  }
+
+  test("STRUCT ORC behavior is unchanged when OBJECT is disabled") {
+    val innerStruct = StructType(Seq(StructField("leaf", IntegerType)))
+    val outerStruct = StructType(Seq(StructField("nested", innerStruct)))
+    val structSchema = StructType(Seq(StructField("outer", outerStruct)))
+    val expected = Seq(
+      Row(null),
+      Row(Row(null)),
+      Row(Row(Row(null))),
+      Row(Row(Row(7))))
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      withTempPath { dir =>
+        spark.createDataFrame(sparkContext.parallelize(expected), structSchema)
+          .write.orc(dir.getCanonicalPath)
+        withAllNativeOrcReaders {
+          val result = spark.read.schema(structSchema).orc(dir.getCanonicalPath)
+          assert(result.schema === structSchema)
+          checkAnswer(result, expected)
+        }
+      }
+    }
+  }
 
   test("Read/write All Types") {
     val data = (0 to 255).map { i =>

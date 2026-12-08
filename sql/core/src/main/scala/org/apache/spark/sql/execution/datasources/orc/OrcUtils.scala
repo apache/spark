@@ -437,8 +437,8 @@ object OrcUtils extends Logging {
    * in ORC.
    */
   def getOrcSchemaString(dt: DataType): String = dt match {
-    case s: StructType =>
-      val fieldTypes = s.fields.map { f =>
+    case StructLike(fields) =>
+      val fieldTypes = fields.map { f =>
         s"${quoteIdentifier(f.name)}:${getOrcSchemaString(f.dataType)}"
       }
       s"struct<${fieldTypes.mkString(",")}>"
@@ -493,9 +493,9 @@ object OrcUtils extends Logging {
     }
 
     dt match {
-      case s: StructType =>
+      case StructLike(fields) =>
         val result = new TypeDescription(TypeDescription.Category.STRUCT)
-        s.fields.foreach { f =>
+        fields.foreach { f =>
           getInnerTypeDecription(f.dataType) match {
             case Some(t) => result.addField(f.name, t)
             case None => result.addField(f.name, orcTypeDescription(f.dataType))
@@ -531,10 +531,14 @@ object OrcUtils extends Logging {
    * when the file itself stores those types.
    */
   private def orcReadSchemaWithoutCharVarchar(dt: DataType): DataType = dt match {
-    case s: StructType =>
-      StructType(s.fields.map { f =>
+    case StructLike(fields) =>
+      val rewrittenFields = fields.map { f =>
         f.copy(dataType = orcReadSchemaWithoutCharVarchar(f.dataType))
-      })
+      }
+      dt match {
+        case _: SqlObjectType => SqlObjectType(rewrittenFields)
+        case _: StructType => StructType(rewrittenFields)
+      }
     case a: ArrayType =>
       ArrayType(orcReadSchemaWithoutCharVarchar(a.elementType), a.containsNull)
     case m: MapType =>
@@ -588,8 +592,8 @@ object OrcUtils extends Logging {
       nestedColumnEnabled: Boolean): Boolean = {
     dataType match {
       case _: AtomicType => true
-      case st: StructType if nestedColumnEnabled =>
-        st.forall(f => supportColumnarReads(f.dataType, nestedColumnEnabled))
+      case StructLike(fields) if nestedColumnEnabled =>
+        fields.forall(f => supportColumnarReads(f.dataType, nestedColumnEnabled))
       case ArrayType(elementType, _) if nestedColumnEnabled =>
         supportColumnarReads(elementType, nestedColumnEnabled)
       case MapType(keyType, valueType, _) if nestedColumnEnabled =>

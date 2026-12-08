@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.datasources.orc
 import java.io.File
 
 import org.apache.hadoop.fs.Path
+import org.apache.hadoop.hive.ql.exec.vector.{LongColumnVector, StructColumnVector}
 import org.apache.hadoop.mapreduce.{JobID, TaskAttemptID, TaskID, TaskType}
 import org.apache.hadoop.mapreduce.lib.input.FileSplit
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
@@ -43,6 +44,33 @@ class OrcColumnarBatchReaderSuite extends SharedSparkSession {
   private val dataSchema = StructType.fromDDL("col1 int, col2 int")
   private val partitionSchema = StructType.fromDDL("p1 string, p2 string")
   private val partitionValues = InternalRow(fromString("partValue1"), fromString("partValue2"))
+
+  test("OBJECT nested nullable values retain requested type in ORC vectors") {
+    val innerObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(StructField("nested", innerObject)))
+    val leafVector = new LongColumnVector(4)
+    leafVector.noNulls = false
+    leafVector.isNull(2) = true
+    leafVector.vector(3) = 7
+    val nestedVector = new StructColumnVector(4, leafVector)
+    nestedVector.noNulls = false
+    nestedVector.isNull(1) = true
+    val outerVector = new StructColumnVector(4, nestedVector)
+    outerVector.noNulls = false
+    outerVector.isNull(0) = true
+
+    val vector = OrcColumnVectorUtils.toOrcColumnVector(outerObject, outerVector)
+    vector.setBatchSize(4)
+    assert(vector.dataType() === outerObject)
+    assert(vector.getChild(0).dataType() === innerObject)
+    assert(vector.isNullAt(0))
+    assert(vector.getStruct(1).isNullAt(0))
+    assert(vector.getStruct(2).getStruct(0, 1).isNullAt(0))
+    assert(vector.getStruct(3).getStruct(0, 1).getInt(0) === 7)
+    assert(OrcUtils.supportColumnarReads(outerObject, nestedColumnEnabled = true))
+    assert(!OrcUtils.supportColumnarReads(outerObject, nestedColumnEnabled = false))
+  }
+
   private val orcFileSchemaList = Seq(
     "struct<col1:int,col2:int>", "struct<col1:int,col2:int,p1:string,p2:string>",
     "struct<col1:int,col2:int,p1:string>", "struct<col1:int,col2:int,p2:string>")

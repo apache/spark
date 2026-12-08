@@ -41,9 +41,19 @@ class OrcColumnVectorUtils {
       vector instanceof TimestampColumnVector) {
       return new OrcAtomicColumnVector(type, vector);
     } else if (vector instanceof StructColumnVector structVector) {
+      StructField[] structFields;
+      if (type instanceof StructType structType) {
+        structFields = structType.fields();
+      } else if (type instanceof SqlObjectType objectType) {
+        structFields = objectType.fields();
+      } else {
+        throw new IllegalArgumentException(
+          String.format("OrcColumnVectorUtils.toOrcColumnVector should not take %s as type " +
+            "and %s as vector", type, vector));
+      }
       OrcColumnVector[] fields = new OrcColumnVector[structVector.fields.length];
       int ordinal = 0;
-      for (StructField f : ((StructType) type).fields()) {
+      for (StructField f : structFields) {
         fields[ordinal] = toOrcColumnVector(f.dataType(), structVector.fields[ordinal]);
         ordinal++;
       }

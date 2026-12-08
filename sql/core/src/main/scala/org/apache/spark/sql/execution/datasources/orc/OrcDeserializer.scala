@@ -162,10 +162,10 @@ class OrcDeserializer(
         v.changePrecision(precision, scale)
         updater.set(ordinal, v)
 
-      case st: StructType =>
-        val result = new SpecificInternalRow(st)
+      case StructLike(fields) =>
+        val result = new SpecificInternalRow(fields.map(_.dataType).toSeq)
         val fieldUpdater = new RowUpdater(result)
-        val fieldConverters = st.map(_.dataType).map { dt =>
+        val fieldConverters = fields.map(_.dataType).map { dt =>
           newWriter(dt, fieldUpdater)
         }.toArray
 
@@ -184,7 +184,7 @@ class OrcDeserializer(
         (ordinal, value) =>
           val orcStruct = value.asInstanceOf[OrcStruct]
           var i = 0
-          while (i < st.length) {
+          while (i < fields.length) {
             val value = orcStruct.getFieldValue(i)
             if (value == null) {
               result.setNullAt(i)
