@@ -121,6 +121,9 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
 
   before {
     if (server == null) {
+      if (provider != null) {
+        provider.stop()
+      }
       init()
     }
   }
@@ -476,7 +479,7 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
       .set(LOCAL_STORE_DIR, storeDir.getAbsolutePath())
       .remove(IS_TESTING)
       .set(HYBRID_STORE_DISK_BACKEND, diskBackend.toString)
-    val provider = new FsHistoryProvider(myConf)
+    provider = new FsHistoryProvider(myConf)
     val securityManager = HistoryServer.createSecurityManager(myConf)
 
     sc = new SparkContext("local", "test", myConf)
