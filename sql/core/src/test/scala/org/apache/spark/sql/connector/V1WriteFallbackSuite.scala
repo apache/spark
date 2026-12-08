@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, OverwriteByExpressionExecV1}
 import org.apache.spark.sql.functions.lit
-import org.apache.spark.sql.internal.SQLConf.{ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER, OPTIMIZER_MAX_ITERATIONS, V2_SESSION_CATALOG_IMPLEMENTATION}
+import org.apache.spark.sql.internal.SQLConf.{ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER, LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT, OPTIMIZER_MAX_ITERATIONS, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
@@ -268,8 +268,10 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
       }
     }
 
-    (commandOutput(V2CommandOutputs.insertOutput, isInsertOnlyMerge = false),
-      commandOutput(V2CommandOutputs.mergeOutput, isInsertOnlyMerge = true))
+    withSQLConf(LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false") {
+      (commandOutput(V2CommandOutputs.insertOutput, isInsertOnlyMerge = false),
+        commandOutput(V2CommandOutputs.mergeOutput, isInsertOnlyMerge = true))
+    }
   }
 
   test("V1 fallback writers return unknown command output without row metrics") {
@@ -283,21 +285,23 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("V1 fallback writers return output rows minus copied rows as inserted rows") {
-    val write = new V1Write {
-      override def toInsertableRelation: InsertableRelation = (_, _) => ()
+    Seq((5L, 2L, 3L), (2L, 5L, -1L)).foreach { case (output, copied, expected) =>
+      val write = new V1Write {
+        override def toInsertableRelation: InsertableRelation = (_, _) => ()
 
-      override def supportedCustomMetrics(): Array[CustomMetric] = Array(
-        SupportedV1WriteMetric("numOutputRows", "Number of output rows"),
-        SupportedV1WriteMetric("numCopiedRows", "Number of copied rows"))
+        override def supportedCustomMetrics(): Array[CustomMetric] = Array(
+          SupportedV1WriteMetric("numOutputRows", "Number of output rows"),
+          SupportedV1WriteMetric("numCopiedRows", "Number of copied rows"))
 
-      override def reportDriverMetrics(): Array[CustomTaskMetric] = Array(
-        ReportedV1WriteMetric("numOutputRows", 5L),
-        ReportedV1WriteMetric("numCopiedRows", 2L))
+        override def reportDriverMetrics(): Array[CustomTaskMetric] = Array(
+          ReportedV1WriteMetric("numOutputRows", output),
+          ReportedV1WriteMetric("numCopiedRows", copied))
+      }
+
+      val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(write)
+      assert(insertOutput === Seq(Seq(expected, expected)))
+      assert(mergeOutput === Seq(Seq(expected, 0L, 0L, expected)))
     }
-
-    val (insertOutput, mergeOutput) = v1FallbackCommandOutputs(write)
-    assert(insertOutput === Seq(Seq(3L, 3L)))
-    assert(mergeOutput === Seq(Seq(3L, 0L, 0L, 3L)))
   }
 
   test("V1 fallback writers treat declared but unreported metrics as zero") {
@@ -355,6 +359,30 @@ class V1WriteFallbackSessionCatalogSuite
             "num_deleted_rows",
             "num_inserted_rows"),
           Row(2L, 0L, 0L, 2L))
+      }
+    }
+  }
+
+  test("legacy V1 fallback write command output is empty") {
+    withSQLConf(LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "true") {
+      withTable("target") {
+        sql(s"CREATE TABLE target (id INT, data STRING) USING $v2Format")
+
+        def checkCommand(statement: String, expected: Row*): Unit = {
+          val result = sql(statement)
+          assert(result.schema.isEmpty, statement)
+          checkAnswer(result, Seq.empty[Row])
+          checkAnswer(sql("SELECT * FROM target"), expected)
+        }
+
+        checkCommand("INSERT INTO target VALUES (1, 'a')", Row(1, "a"))
+        checkCommand("INSERT OVERWRITE target VALUES (2, 'b')", Row(2, "b"))
+        checkCommand(
+          """MERGE INTO target t
+            |USING (SELECT 3 AS id, 'c' AS data) s
+            |ON t.id = s.id
+            |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
+          Row(2, "b"), Row(3, "c"))
       }
     }
   }

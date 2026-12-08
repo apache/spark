@@ -361,15 +361,15 @@ class SparkSession private[sql] (
 
   /**
    * Runs a SQL statement like `sql`, also returning whether the server executed it as a command.
-   * The flag is None if the server did not set it.
+   * The flag is false if the server did not set it.
    */
-  private[sql] def sqlWithCommandFlag(query: String): (DataFrame, Option[Boolean]) = {
+  private[sql] def sqlWithCommandFlag(query: String): (DataFrame, Boolean) = {
     val sqlCommand = proto.SqlCommand.newBuilder().setSql(query).build()
     executeCommandWithCommandFlag(newCommand(_.setSqlCommand(sqlCommand)))
   }
 
   private def executeCommandWithCommandFlag(
-      command: proto.Command): (DataFrame, Option[Boolean]) = {
+      command: proto.Command): (DataFrame, Boolean) = {
     val plan = proto.Plan.newBuilder().setCommand(command)
     val responseIter = client.execute(plan.build())
 
@@ -379,8 +379,7 @@ class SparkSession private[sql] (
         .getOrElse(throw new RuntimeException("SQLCommandResult must be present"))
       // Update the builder with the values from the result.
       val result = response.getSqlCommandResult
-      val isCommand = if (result.hasIsCommand) Some(result.getIsCommand) else None
-      (newDataFrame(_.mergeFrom(result.getRelation)), isCommand)
+      (newDataFrame(_.mergeFrom(result.getRelation)), result.getIsCommand)
     } finally {
       // consume the rest of the iterator
       responseIter.foreach(_ => ())

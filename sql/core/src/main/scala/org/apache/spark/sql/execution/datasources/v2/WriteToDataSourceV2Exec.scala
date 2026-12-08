@@ -1185,6 +1185,8 @@ private[v2] trait V2CreateTableAsSelectBaseExec extends LeafV2CommandExec {
         case Some(numOutputRows) =>
           // num_affected_rows, num_inserted_rows
           Seq(InternalRow(numOutputRows.value(), numOutputRows.value()))
+        case None if result.isEmpty =>
+          Seq(InternalRow(-1L, -1L))
         case None =>
           result.toImmutableArraySeq
       }

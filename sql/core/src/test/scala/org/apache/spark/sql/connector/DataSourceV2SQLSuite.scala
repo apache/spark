@@ -5491,9 +5491,15 @@ class DataSourceV2SQLSuiteV1Filter
 
   test("SPARK-49211: V2 Catalog support CTAS") {
     def checkCTAS(tableName: String, path: String): Unit = {
-      sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
-        "' AS SELECT 1, 2, 3")
-      checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      withSQLConf(
+          SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false",
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+        val result = sql("CREATE TABLE " + tableName + " USING PARQUET LOCATION '" + path +
+          "' AS SELECT 1, 2, 3")
+        assert(result.schema.fieldNames.toSeq === Seq("num_affected_rows", "num_inserted_rows"))
+        checkAnswer(result, Row(-1L, -1L))
+        checkAnswer(sql("SELECT * FROM " + tableName), Row(1, 2, 3))
+      }
     }
 
     // Reset CatalogManager to clear the materialized `spark_catalog` instance, so that we can

@@ -21,6 +21,11 @@ import java.sql.{Array => _, _}
 
 import scala.util.Using
 
+import io.grpc.{CallOptions, Channel, ClientCall, ClientInterceptor, ForwardingClientCall, ForwardingClientCallListener, Metadata, MethodDescriptor}
+
+import org.apache.spark.connect.proto
+import org.apache.spark.sql.connect.SparkSession
+import org.apache.spark.sql.connect.client.SparkConnectClient
 import org.apache.spark.sql.connect.client.jdbc.test.JdbcHelper
 import org.apache.spark.sql.connect.test.{ConnectFunSuite, RemoteSparkSession, SQLHelper}
 import org.apache.spark.sql.types.StructType
@@ -172,6 +177,43 @@ class SparkConnectStatementSuite extends ConnectFunSuite with RemoteSparkSession
           assert(rs.next(), script)
         }
       }
+    }
+  }
+
+  test("a result is not a command result if the server doesn't set the flag") {
+    // Clears the flag from the server's responses, as an older server leaves it unset.
+    val clearCommandFlag = new ClientInterceptor {
+      override def interceptCall[ReqT, RespT](
+          method: MethodDescriptor[ReqT, RespT],
+          options: CallOptions,
+          next: Channel): ClientCall[ReqT, RespT] = {
+        new ForwardingClientCall.SimpleForwardingClientCall[ReqT, RespT](
+            next.newCall(method, options)) {
+          override def start(listener: ClientCall.Listener[RespT], headers: Metadata): Unit = {
+            super.start(
+              new ForwardingClientCallListener.SimpleForwardingClientCallListener[RespT](
+                  listener) {
+                override def onMessage(message: RespT): Unit = message match {
+                  case response: proto.ExecutePlanResponse if response.hasSqlCommandResult =>
+                    val result = response.getSqlCommandResult.toBuilder.clearIsCommand()
+                    val cleared = response.toBuilder.setSqlCommandResult(result).build()
+                    super.onMessage(cleared.asInstanceOf[RespT])
+                  case _ => super.onMessage(message)
+                }
+              },
+              headers)
+          }
+        }
+      }
+    }
+    assert(spark.sqlWithCommandFlag("SHOW TABLES")._2)
+    val session = SparkSession.builder()
+      .client(SparkConnectClient.builder().port(serverPort).interceptor(clearCommandFlag).build())
+      .create()
+    try {
+      assert(!session.sqlWithCommandFlag("SHOW TABLES")._2)
+    } finally {
+      session.close()
     }
   }
 

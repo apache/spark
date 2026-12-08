@@ -20,10 +20,11 @@ package org.apache.spark.sql.catalyst.analysis
 import java.util
 
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal}
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, DeleteFromTable, InsertAction, InsertOnlyMerge, LocalRelation, LogicalPlan, MergeIntoTable, ReplaceData, UpdateTable, WriteDelta}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal, ScalarSubquery}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, DeleteFromTable, InsertAction, InsertOnlyMerge, LocalRelation, LogicalPlan, MergeIntoTable, ReplaceData, Union, UpdateTable, WriteDelta}
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -73,6 +74,23 @@ class RewriteRowLevelCommandSuite extends AnalysisTest {
         assert(rewrittenPlanClass.isInstance(rewritten))
         assert(rewritten.output === original.output)
       }
+    }
+  }
+
+  test("group-based UPDATE with a subquery preserves output attributes") {
+    withSQLConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT.key -> "false") {
+      val table = relation(supportsDeltas = false)
+      val subquery = LocalRelation(AttributeReference("id", IntegerType)())
+      val original = UpdateTable(
+        table,
+        table.output.map(attr => Assignment(attr, attr)),
+        Some(EqualTo(table.output.head, ScalarSubquery(subquery))))
+      val rewritten = original.analyze
+
+      assert(rewritten.isInstanceOf[ReplaceData])
+      assert(rewritten.asInstanceOf[ReplaceData].query.isInstanceOf[Union])
+      assert(rewritten.output.nonEmpty)
+      assert(rewritten.output === original.output)
     }
   }
 
