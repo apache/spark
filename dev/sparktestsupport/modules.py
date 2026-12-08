@@ -962,6 +962,8 @@ pyspark_structured_streaming = Module(
         "python/pyspark/sql/streaming",
         "python/pyspark/sql/pandas",
         "python/pyspark/sql/worker",
+        # Tested by pyspark.sql.tests.test_python_datasource_lookup.
+        "examples/src/main/python/sql/streaming/structured_python_lookup_join.py",
     ],
     python_test_goals=[
         # doctests
@@ -970,12 +972,14 @@ pyspark_structured_streaming = Module(
         "pyspark.sql.streaming.listener",
         # unittests
         "pyspark.sql.tests.test_python_streaming_datasource",
+        "pyspark.sql.tests.test_python_datasource_lookup",
         "pyspark.sql.tests.streaming.test_streaming",
         "pyspark.sql.tests.streaming.test_streaming_foreach",
         "pyspark.sql.tests.streaming.test_streaming_foreach_batch",
         "pyspark.sql.tests.streaming.test_streaming_kafka_rtm",
         "pyspark.sql.tests.streaming.test_streaming_listener",
         "pyspark.sql.tests.streaming.test_streaming_offline_state_repartition",
+        "pyspark.sql.tests.streaming.test_streaming_query_validation",
         "pyspark.sql.tests.pandas.test_pandas_grouped_map_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state_checkpoint_v2",
@@ -1539,6 +1543,7 @@ pyspark_structured_streaming_connect = Module(
     python_test_goals=[
         # unittests
         "pyspark.sql.tests.connect.test_parity_python_streaming_datasource",
+        "pyspark.sql.tests.connect.test_parity_python_datasource_lookup",
         "pyspark.sql.tests.connect.streaming.test_listener",
         "pyspark.sql.tests.connect.streaming.test_parity_streaming",
         "pyspark.sql.tests.connect.streaming.test_parity_listener",
@@ -1936,10 +1941,13 @@ build = Module(
     name="build",
     dependencies=[],
     source_file_regexes=[
-        ".*pom.xml",
-        "dev/test-dependencies.sh",
-        # A new sbt version affects every test.
-        r"project/build\.properties$",
+        "build/",
+        "dev/deps/",
+        "project/",
+        r".*pom\.xml$",
+        r"\.mvn/",
+        r"\.sbtopts$",
+        r"dev/test-dependencies\.sh$",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )
