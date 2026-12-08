@@ -142,6 +142,19 @@ private[spark] class PythonWorkerFactory(
   @GuardedBy("self")
   private var lastActivityNs = 0L
 
+  /**
+   * SPARK-61998: The workers that [[create]] handed out and that have not come back through
+   * [[releaseWorker]], [[stopWorker]] or [[closeWorker]] yet. A factory that is asked to stop
+   * while some are in use stops when the last of them comes back, see [[stopWhenUnused]].
+   */
+  @GuardedBy("self")
+  private val workersInUse = new mutable.HashSet[PythonWorker]()
+  // Whether the factory stops when no worker is in use any more.
+  @GuardedBy("self")
+  private var stopRequested = false
+  // Written under `self`, read without it by the monitor thread and `isStopped`.
+  @volatile private var stopped = false
+
   private val pythonPath = PythonUtils.mergePythonPaths(
     PythonUtils.sparkPythonPath,
     envVars.getOrElse("PYTHONPATH", ""),
@@ -150,7 +163,8 @@ private[spark] class PythonWorkerFactory(
   // Before the monitor thread starts, because it can fail.
   private val globalPythonPath = globalPythonFilesPath
 
-  new MonitorThread().start()
+  private val monitorThread = new MonitorThread()
+  monitorThread.start()
 
   @GuardedBy("self")
   private val simpleWorkers = new mutable.WeakHashMap[PythonWorker, Process]()
@@ -196,7 +210,22 @@ private[spark] class PythonWorkerFactory(
     }
   }
 
+  /**
+   * Hands out a worker, which the caller must give back through [[releaseWorker]],
+   * [[stopWorker]] or [[closeWorker]]; giving it back again only closes it again. Cancels a
+   * requested stop, see [[stopWhenUnused]]. The caller must not call it concurrently with
+   * [[stopWhenUnused]]; `SparkEnv` calls both under its lock.
+   */
   def create(): (PythonWorker, Option[PythonWorkerHandle]) = {
+    val created = createWorker()
+    self.synchronized {
+      workersInUse += created._1
+      stopRequested = false
+    }
+    created
+  }
+
+  private def createWorker(): (PythonWorker, Option[PythonWorkerHandle]) = {
     if (useDaemon) {
       self.synchronized {
         // Pull from idle workers until we get one that is alive, otherwise create a new one.
@@ -218,7 +247,7 @@ private[spark] class PythonWorkerFactory(
           }
           logWarning(log"Worker ${MDC(WORKER, worker)} " +
             log"process from idle queue is dead, discarding.")
-          stopWorker(worker)
+          killWorker(worker)
         }
       }
       createThroughDaemon()
@@ -520,14 +549,18 @@ private[spark] class PythonWorkerFactory(
     setDaemon(true)
 
     override def run(): Unit = {
-      while (true) {
-        self.synchronized {
-          if (IDLE_WORKER_TIMEOUT_NS < System.nanoTime() - lastActivityNs) {
-            cleanupIdleWorkers()
-            lastActivityNs = System.nanoTime()
+      try {
+        while (!stopped) {
+          self.synchronized {
+            if (IDLE_WORKER_TIMEOUT_NS < System.nanoTime() - lastActivityNs) {
+              cleanupIdleWorkers()
+              lastActivityNs = System.nanoTime()
+            }
           }
+          Thread.sleep(10000)
         }
-        Thread.sleep(10000)
+      } catch {
+        case _: InterruptedException => // stop() interrupts the thread to end it.
       }
     }
   }
@@ -563,12 +596,77 @@ private[spark] class PythonWorkerFactory(
     }
   }
 
+  /**
+   * Stops the daemon or the simple workers, the idle workers and the monitor thread. It does not
+   * wait for the processes to exit. Calls after the first do nothing.
+   */
   def stop(): Unit = {
-    workerLogCapture.foreach(_.closeAllWriters())
-    stopDaemon()
+    val first = self.synchronized {
+      val first = !stopped
+      stopped = true
+      first
+    }
+    if (first) {
+      monitorThread.interrupt()
+      try {
+        workerLogCapture.foreach(_.closeAllWriters())
+      } finally {
+        stopDaemon()
+      }
+    }
   }
 
+  def isStopped: Boolean = stopped
+
+  // Visible for testing
+  private[spark] def monitorThreadState: Thread.State = monitorThread.getState
+
+  /**
+   * SPARK-61998: Stops the factory now if no worker it handed out is in use, and otherwise when
+   * the last of them comes back. Until then the workers that come back are closed instead of
+   * kept for reuse. A later [[create]] cancels the request. The caller must not call it
+   * concurrently with [[create]]. [[isStopped]] tells whether the factory has stopped.
+   */
+  def stopWhenUnused(): Unit = self.synchronized {
+    stopRequested = true
+    stopIfRequestedAndUnused()
+  }
+
+  @GuardedBy("self")
+  private def stopIfRequestedAndUnused(): Unit = {
+    if (stopRequested && workersInUse.isEmpty) {
+      stop()
+    }
+  }
+
+  /** Marks a worker that [[create]] handed out as no longer in use. */
+  private def workerReturned(worker: PythonWorker): Unit = self.synchronized {
+    workersInUse -= worker
+    stopIfRequestedAndUnused()
+  }
+
+  /** Kills the worker's process, for a worker that is broken or no longer wanted. */
   def stopWorker(worker: PythonWorker): Unit = {
+    try {
+      killWorker(worker)
+    } finally {
+      workerReturned(worker)
+    }
+  }
+
+  /**
+   * Closes the connection to a worker that is not given back for reuse, as at the end of a task
+   * that does not reuse its worker. The worker's process is left to exit by itself.
+   */
+  def closeWorker(worker: PythonWorker): Unit = {
+    try {
+      worker.stop()
+    } finally {
+      workerReturned(worker)
+    }
+  }
+
+  private def killWorker(worker: PythonWorker): Unit = {
     self.synchronized {
       if (useDaemon) {
         if (daemon != null) {
@@ -588,27 +686,33 @@ private[spark] class PythonWorkerFactory(
     worker.stop()
   }
 
-  def releaseWorker(worker: PythonWorker): Unit = {
-    if (useDaemon) {
-      self.synchronized {
-        lastActivityNs = System.nanoTime()
-        if (maxIdleWorkerPoolSize.exists(idleWorkers.size >= _)) {
-          val oldestWorker = idleWorkers.dequeue()
-          try {
-            stopWorker(oldestWorker)
-          } catch {
-            case e: Exception =>
-              logWarning("Failed to stop evicted worker", e)
-          }
+  /**
+   * Takes back a worker that finished its task cleanly. With the daemon, the worker is kept for
+   * reuse, unless the factory has stopped or is to stop (see [[stopWhenUnused]]); otherwise it
+   * is closed.
+   */
+  def releaseWorker(worker: PythonWorker): Unit = self.synchronized {
+    workersInUse -= worker
+    if (useDaemon && !stopRequested && !stopped) {
+      lastActivityNs = System.nanoTime()
+      if (maxIdleWorkerPoolSize.exists(idleWorkers.size >= _)) {
+        val oldestWorker = idleWorkers.dequeue()
+        try {
+          killWorker(oldestWorker)
+        } catch {
+          case e: Exception =>
+            logWarning("Failed to stop evicted worker", e)
         }
-        idleWorkers.enqueue(worker)
       }
+      idleWorkers.enqueue(worker)
     } else {
       try {
         worker.stop()
       } catch {
         case e: Exception =>
           logWarning("Failed to close worker", e)
+      } finally {
+        stopIfRequestedAndUnused()
       }
     }
   }

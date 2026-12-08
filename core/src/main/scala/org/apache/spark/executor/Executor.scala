@@ -229,6 +229,11 @@ private[spark] class IsolatedSessionState(
           log"${MDC(SESSION_ID, sessionUUID)}", e)
     }
 
+    // Stop the session's Python workers before deleting their working directory (SPARK-61998).
+    Option(SparkEnv.get).foreach { env =>
+      Utils.tryLogNonFatalError(env.releasePythonWorkers(sessionUUID))
+    }
+
     // Delete session files.
     val sessionBasedRoot = new File(SparkFiles.getRootDirectory(), sessionUUID)
     if (sessionBasedRoot.isDirectory && sessionBasedRoot.exists()) {

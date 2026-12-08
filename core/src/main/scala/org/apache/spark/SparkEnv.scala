@@ -398,9 +398,8 @@ class SparkEnv (
       daemonModule: String,
       envVars: Map[String, String],
       worker: PythonWorker): Unit = {
-    synchronized {
-      val key = PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars)
-      pythonWorkers.get(key).foreach(_.stopWorker(worker))
+    returnPythonWorker(PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars), worker) {
+      _.stopWorker(worker)
     }
   }
 
@@ -419,9 +418,8 @@ class SparkEnv (
       daemonModule: String,
       envVars: Map[String, String],
       worker: PythonWorker): Unit = {
-    synchronized {
-      val key = PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars)
-      pythonWorkers.get(key).foreach(_.releaseWorker(worker))
+    returnPythonWorker(PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars), worker) {
+      _.releaseWorker(worker)
     }
   }
 
@@ -432,6 +430,83 @@ class SparkEnv (
       worker: PythonWorker): Unit = {
     releasePythonWorker(
       pythonExec, workerModule, PythonWorkerFactory.defaultDaemonModule, envVars, worker)
+  }
+
+  /**
+   * Closes the connection to a worker from [[createPythonWorker]] that is given back neither
+   * for reuse ([[releasePythonWorker]]) nor to be killed ([[destroyPythonWorker]]), as at the
+   * end of a task that does not reuse its worker. Every worker comes back through at least one
+   * of the three, so that its factory knows when none of its workers is in use (SPARK-61998). A
+   * worker that comes back again, as when a task that was killed ends, is only closed again.
+   */
+  private[spark] def closePythonWorker(
+      pythonExec: String,
+      workerModule: String,
+      daemonModule: String,
+      envVars: Map[String, String],
+      worker: PythonWorker): Unit = {
+    returnPythonWorker(PythonWorkersKey(pythonExec, workerModule, daemonModule, envVars), worker) {
+      _.closeWorker(worker)
+    }
+  }
+
+  /**
+   * SPARK-61998: Stops the Python worker factories of the session with the given job artifact
+   * UUID, which has ended, and forgets them. A factory with a worker in use stops when the last
+   * of them comes back, and is kept until then so that the worker can come back to it; a new
+   * worker for the session cancels that. Does nothing for the "default" UUID, whose factories
+   * all sessions without artifact isolation share.
+   */
+  private[spark] def releasePythonWorkers(jobArtifactUUID: String): Unit = {
+    if (jobArtifactUUID != "default") {
+      synchronized {
+        if (!isStopped) {
+          pythonWorkers.keys
+            .filter(_.envVars.get("SPARK_JOB_ARTIFACT_UUID").contains(jobArtifactUUID))
+            .toSeq
+            .foreach { key =>
+              Utils.tryLogNonFatalError(withPythonWorkerFactory(key)(_.stopWhenUnused()))
+            }
+        }
+      }
+    }
+  }
+
+  /** The Python worker factories for the given job artifact UUID. For tests. */
+  private[spark] def pythonWorkerFactories(
+      jobArtifactUUID: String): Seq[PythonWorkerFactory] = synchronized {
+    pythonWorkers.collect {
+      case (key, factory)
+          if key.envVars.get("SPARK_JOB_ARTIFACT_UUID").contains(jobArtifactUUID) => factory
+    }.toSeq
+  }
+
+  /**
+   * Gives `worker` back to the factory for `key` with `f`. Without the factory, which is
+   * forgotten once it has stopped (as all do in [[stop]]), this closes the worker's connection,
+   * so that no worker is left open.
+   */
+  private def returnPythonWorker(key: PythonWorkersKey, worker: PythonWorker)(
+      f: PythonWorkerFactory => Unit): Unit = synchronized {
+    if (pythonWorkers.contains(key)) {
+      withPythonWorkerFactory(key)(f)
+    } else {
+      worker.stop()
+    }
+  }
+
+  /** Calls `f` on the factory for `key`, if any, and forgets the factory once it has stopped. */
+  private def withPythonWorkerFactory(key: PythonWorkersKey)(
+      f: PythonWorkerFactory => Unit): Unit = synchronized {
+    pythonWorkers.get(key).foreach { factory =>
+      try {
+        f(factory)
+      } finally {
+        if (factory.isStopped) {
+          pythonWorkers.remove(key)
+        }
+      }
+    }
   }
 
   private[spark] def initializeShuffleManager(): Unit = {

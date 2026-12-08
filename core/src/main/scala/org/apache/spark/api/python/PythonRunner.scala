@@ -995,7 +995,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     context.addTaskCompletionListener[Unit] { _ =>
       if (!reuseWorker || releasedOrClosed.compareAndSet(false, true)) {
         try {
-          worker.stop()
+          env.closePythonWorker(
+            pythonExec, workerModule, daemonModule, envVars.asScala.toMap, worker)
         } catch {
           case e: Exception =>
             logWarning(log"Failed to stop worker", e)
