@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.connector
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.InSubquery
 import org.apache.spark.sql.internal.SQLConf
@@ -165,6 +166,39 @@ class GroupBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
       sql(s"SELECT * FROM $tableNameAsString"),
       Row(2, "software") :: Row(4, "finance ") :: Nil)
     checkReplacedPartitions(Seq("hr"))
+  }
+
+  gridTest("SPARK-62532: group DELETE reading a single struct field")(
+      for {
+        inScan <- Seq(false, true)
+        groupFilter <- Seq(false, true)
+        nullable <- Seq(false, true)
+      } yield (inScan, groupFilter, nullable)) { case (inScan, groupFilter, nullable) =>
+    val nullability = if (nullable) "" else "NOT NULL"
+    createTable(s"pk INT NOT NULL, s STRUCT<i: INT, v: VARCHAR(3)> $nullability, dep STRING")
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        val nullRow = if (nullable) ", (3, NULL, 'hr')" else ""
+        sql(s"""INSERT INTO $tableNameAsString VALUES
+               |(1, named_struct('i', 1, 'v', 'toolong'), 'hr'),
+               |(2, named_struct('i', 0, 'v', 'abc  '), 'hr')$nullRow""".stripMargin)
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> groupFilter.toString) {
+        // Deleting the other row instead copies the malformed struct and must check its sibling.
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql(s"DELETE FROM $tableNameAsString WHERE s.i < 1")
+          },
+          condition = "EXCEED_LIMIT_LENGTH",
+          parameters = Map("limit" -> "3"))
+        sql(s"DELETE FROM $tableNameAsString WHERE s.i > 0")
+      }
+      // Outside standard semantics a VARCHAR read returns the stored value.
+      val survivors = Seq(Row(2, Row(0, "abc"))) ++ Option.when(nullable)(Row(3, null))
+      checkAnswer(sql(s"SELECT pk, s FROM $tableNameAsString"), survivors)
+    }
   }
 
   test("delete with subqueries and runtime group filtering") {
