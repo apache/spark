@@ -290,7 +290,11 @@ class SparkSession:
             return session
 
         def _warn_if_remote_changed(self, session: "SparkSession", remote: Optional[str]) -> None:
-            """Warn when session reuse ignores the requested endpoint or connection parameters."""
+            """Warn when session reuse ignores the requested endpoint or connection parameters.
+
+            ``remote`` preserves the caller's request when the public builder substitutes the
+            embedded server's address. If omitted, use ``spark.remote`` from this builder.
+            """
             if remote is None:
                 with self._lock:
                     remote = self._options.get("spark.remote")
