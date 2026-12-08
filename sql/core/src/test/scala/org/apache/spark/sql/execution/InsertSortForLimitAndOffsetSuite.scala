@@ -191,11 +191,15 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
         val name = s"plusMinusUDTF$evalType"
         spark.udtf.registerPython(name, createUserDefinedPythonTableFunction(
           "PlusMinusUDTF", udtfScript, Some(StructType.fromDDL("e int")), evalType = evalType))
-        // The UDTF's output omits the sort key c1, so the rule must pass it through.
-        val df = sql(
-          s"SELECT u.e FROM (SELECT * FROM t ORDER BY c1 DESC) s, LATERAL $name(s.c1) u")
-        Seq(df.limit(2) -> Seq(Row(10), Row(-10)), df.offset(18) -> Seq(Row(1), Row(-1)))
-          .foreach { case (query, expected) =>
+        // The selected columns omit the sort key c1, so the rule must pass it through. With c2
+        // selected, the widened pass-through columns (c2, c1) reorder the child's output.
+        val sorted = "(SELECT * FROM t ORDER BY c1 DESC) s"
+        val df = sql(s"SELECT u.e FROM $sorted, LATERAL $name(s.c1) u")
+        val withInput = sql(s"SELECT s.c2, u.e FROM $sorted, LATERAL $name(s.c1) u")
+        Seq(
+          df.limit(2) -> Seq(Row(10), Row(-10)),
+          df.offset(18) -> Seq(Row(1), Row(-1)),
+          withInput.limit(2) -> Seq(Row(20, 10), Row(20, -10))).foreach { case (query, expected) =>
             withGenerateLimitConfs() {
               verifySortAdded(query)
               checkAnswer(query.union(query), expected ++ expected)
