@@ -19,11 +19,18 @@ package org.apache.spark.sql.catalyst.util
 
 import java.time.LocalDateTime
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.sql.catalyst.util.LinearInterpolation.interpolate
 import org.apache.spark.sql.types._
 
 class LinearInterpolationSuite extends SparkFunSuite {
+
+  test("a type that LINEAR cannot fill is an internal error") {
+    checkError(
+      exception = intercept[SparkException](interpolate(StringType, null, 0L, null, 2L, 1L)),
+      condition = "INTERNAL_ERROR",
+      parameters = Map("message" -> "LINEAR cannot fill a value of type STRING"))
+  }
 
   test("integers are exact and round once, half away from zero") {
     // 1000000 / 2000001 = 0.49999975, so 0. Rounding the quotient to 6 digits first gives 1.

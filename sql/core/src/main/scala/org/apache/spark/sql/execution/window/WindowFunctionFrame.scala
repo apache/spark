@@ -769,9 +769,9 @@ final class InterpolateWindowFunctionFrame(
 
   // For each function, the value and whether the ORDER BY value is NULL. A LINEAR function also
   // has the ORDER BY value.
-  private[this] def inputsOf(f: InterpolateFunction): Seq[Expression] = {
-    val fields = Seq(f.child, IsNull(f.order.head))
-    if (f.isInstanceOf[InterpolateLinear]) fields :+ f.order.head else fields
+  private[this] def inputsOf(function: InterpolateFunction): Seq[Expression] = {
+    val fields = Seq(function.child, IsNull(function.order.head))
+    if (function.isInstanceOf[InterpolateLinear]) fields :+ function.order.head else fields
   }
   // The first field of each function in the row projection. An ahead projection holds one
   // function, whose fields start at 0.
@@ -786,9 +786,9 @@ final class InterpolateWindowFunctionFrame(
     newMutableProjection(fs.flatMap(inputsOf), inputSchema)
   private[this] val rowInputs = projection(functions.toImmutableArraySeq)
   // Only BFILL and LINEAR functions read rows ahead, so only they get an ahead projection.
-  private[this] val aheadInputs = functions.map { f =>
-    if (f.isInstanceOf[InterpolateBFill] || f.isInstanceOf[InterpolateLinear]) {
-      projection(Seq(f))
+  private[this] val aheadInputs = functions.map { function =>
+    if (function.isInstanceOf[InterpolateBFill] || function.isInstanceOf[InterpolateLinear]) {
+      projection(Seq(function))
     } else {
       null
     }

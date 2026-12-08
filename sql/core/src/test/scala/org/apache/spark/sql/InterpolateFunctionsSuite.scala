@@ -444,7 +444,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           |  (2, 1, 9223372036854775807L, 127Y, 32767S, 1.01BD,
           |    99999999999999999999999999999999999998BD, 2.0F, 2.0D)
           |  AS t(s, i, b, t, sm, d, d38, f, x)
-          |WINDOW w AS (ORDER BY timestamp_seconds(s))""".stripMargin)
+          |WINDOW w AS (ORDER BY timestamp_seconds(s))
+          |ORDER BY s""".stripMargin)
       assert(df.schema.map(_.dataType.sql) == Seq("INT", "BIGINT", "TINYINT", "SMALLINT",
         "DECIMAL(3,2)", "DECIMAL(38,0)", "FLOAT", "DOUBLE"))
       assert(df.collect().toSeq.map(_.toSeq).apply(1) == Seq(-1, -1L, -1.toByte, -1.toShort,
@@ -464,7 +465,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           |  (TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST(1 AS DECIMAL(38, 10))),
           |  (TIMESTAMP_NTZ '2026-01-01 00:00:01', NULL),
           |  (TIMESTAMP_NTZ '2026-01-01 00:00:02', CAST(1.0000000001 AS DECIMAL(38, 10)))
-          |  AS t(ts, v)""".stripMargin)
+          |  AS t(ts, v)
+          |ORDER BY ts""".stripMargin)
       assert(wide.schema.map(_.dataType) == Seq(DecimalType(38, 10)))
       assert(wide.collect().toSeq.map(_.getDecimal(0)) == Seq("1.0000000000", "1.0000000001",
         "1.0000000001").map(new java.math.BigDecimal(_)))
