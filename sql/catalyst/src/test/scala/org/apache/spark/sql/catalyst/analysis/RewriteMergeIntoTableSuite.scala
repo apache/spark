@@ -165,7 +165,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     }
   }
 
-  gridTest("keep rejected throwable conditions intact above the anti join")(for {
+  gridTest("preserve rejected throwable condition order while pushing leading conjuncts")(for {
     conditionKind <- Seq("raise error", "assert true", "division after throwable rejection")
     withBounds <- Seq(false, true)
   } yield (conditionKind, withBounds)) { case (conditionKind, withBounds) =>
@@ -186,8 +186,33 @@ class RewriteMergeIntoTableSuite extends PlanTest {
       assert(condition.throwable)
       val result = rewriteWithFallback(Seq(insert(condition)))
       val rows = result.query.asInstanceOf[MergeRows]
-      comparePlans(rows.child.asInstanceOf[Join].left, source)
-      assert(rows.notMatchedInstructions.head.condition == condition)
+      val expectedSource = if (withBounds) Filter(key > 5L, source) else source
+      val expectedRemaining = if (withBounds) rejected && key < 10L else rejected
+      comparePlans(rows.child.asInstanceOf[Join].left, expectedSource)
+      assert(rows.notMatchedInstructions.head.condition == expectedRemaining)
+    }
+  }
+
+  namedGridTest("push passing conjuncts before either the first rejection or throwable")(Map(
+    "rejection first" -> true,
+    "throwable first" -> false)) { rejectionFirst =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val rejected = Cast(key, StringType) === Lower(CurrentUser())
+      val error = If(key < 0L, Cast(RaiseError(Literal("negative")), BooleanType), TrueLiteral)
+      val lowerBound = key > Cast(Literal("5"), LongType)
+      val upperBound = key < 10L
+      val condition = if (rejectionFirst) {
+        rejected && lowerBound && error && upperBound
+      } else {
+        lowerBound && error && rejected && upperBound
+      }
+      val result = rewriteWithFallback(Seq(insert(condition)))
+      val rows = result.query.asInstanceOf[MergeRows]
+      val pushed = if (rejectionFirst) lowerBound else lowerBound && error
+      val remaining =
+        if (rejectionFirst) rejected && error && upperBound else rejected && upperBound
+      comparePlans(rows.child.asInstanceOf[Join].left, Filter(pushed, source))
+      assert(rows.notMatchedInstructions.head.condition == remaining)
     }
   }
 

@@ -9983,7 +9983,9 @@ object SQLConf {
         "reach the clause. Subquery, window, scalar Python UDF and external UDF values, and " +
         "queries excluding ConstantFolding, keep the Project plan and eager folding. This " +
         "probes supported expressions during analysis and can prevent source-condition " +
-        "pushdown and nested-field pruning of source columns, increasing scan and join work. " +
+        "pushdown, nested-field pruning of source columns and, with whole-stage code " +
+        "generation, elimination of subexpressions repeated in the INSERT values or " +
+        "condition, increasing scan, join and per-row evaluation work. " +
         "When false, it keeps the Project rewrite and eager constant folding without the " +
         "analysis-time probe.")
       .version("4.5.0")

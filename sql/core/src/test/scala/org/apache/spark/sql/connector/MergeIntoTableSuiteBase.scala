@@ -2239,6 +2239,54 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  gridTest("single-insert MERGE pushes leading conjuncts before throwable conditions")(
+      Seq(false, true)) { enabled =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEGACY_RAISE_ERROR_WITHOUT_ERROR_CLASS.key -> "false",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        spark.range(1, 4).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary",
+          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        val merge =
+          s"""MERGE INTO $tableNameAsString t
+             |USING source s ON t.pk = s.pk
+             |WHEN NOT MATCHED AND s.salary < 25 AND s.dep = lower(current_user())
+             | AND IF(s.salary < 0, raise_error('negative salary'), TRUE) THEN INSERT *
+             |""".stripMargin
+
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(merge)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.nonEmpty == enabled)
+        val joins = qe.optimizedPlan.collect { case j @ Join(_, _, LeftAnti, _, _) => j }
+        assert(joins.size == 1, qe.optimizedPlan.treeString)
+        val sourceFilters = joins.head.left.collect { case Filter(condition, _) => condition }
+        assert(sourceFilters.exists(_.exists {
+          case LessThan(_, Literal(25L, _)) => true
+          case _ => false
+        }), qe.optimizedPlan.treeString)
+        val currentUser = sql("SELECT lower(current_user())").head().getString(0)
+        val expected = Seq(Row(1, 100L, "hr"), Row(2, 20L, currentUser))
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+
+        spark.range(3, 4).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
+          "concat('other:', lower(current_user())) AS dep").createOrReplaceTempView("source")
+        sql(merge)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+
+        spark.range(3, 4).selectExpr("CAST(id AS INT) AS pk", "-1L AS salary",
+          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        val error = intercept[SparkRuntimeException] {
+          sql(merge)
+        }
+        assert(error.getCondition == "USER_RAISED_EXCEPTION")
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+      }
+    }
+  }
+
   gridTest("single-insert MERGE preserves throwable condition order")(for {
     enabled <- Seq(false, true)
     check <- Seq(

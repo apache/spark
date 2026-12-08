@@ -127,9 +127,10 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
    *
    * A source filter evaluates the action condition even for matched rows, so deferred failures
    * in the condition must stay above the anti join. Conjuncts that pass the folding check can
-   * still filter the source. A rejected throwable condition stays intact above the join to
-   * preserve its evaluation order. Subquery, window and lifted UDF values keep the Project and
-   * retain its eager folding behavior. Python and external UDFs are lifted below MergeRows, where
+   * still filter the source. For a throwable condition, only passing conjuncts written before
+   * the first rejected conjunct or before the first throwable conjunct can move, preserving
+   * evaluation order. Subquery, window and lifted UDF values keep the Project and retain its eager
+   * folding behavior. Python and external UDFs are lifted below MergeRows, where
    * they would run for rows the condition rejects. Later optimizer rules may introduce failing
    * constants that this check cannot see.
    */
@@ -160,16 +161,21 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     val (pushedCondition, remainingCondition) = if (foldedCondition.isDefined) {
       (insertAction.condition.flatMap(_ => foldedCondition), None)
-    } else if (condition.throwable) {
-      (None, insertAction.condition)
     } else {
-      val (pushable, remaining) = splitConjunctivePredicates(condition).map { conjunct =>
+      val checked = splitConjunctivePredicates(condition).map { conjunct =>
         (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
-      }.partition(_._2.isDefined)
+      }
+      val pushLimit = if (condition.throwable) {
+        math.max(checked.indexWhere(_._2.isEmpty), checked.indexWhere(_._1.throwable))
+      } else {
+        checked.length
+      }
+      val (pushable, remaining) = checked.take(pushLimit).partition(_._2.isDefined)
       if (pushable.isEmpty) {
         (None, insertAction.condition)
       } else {
-        (pushable.flatMap(_._2).reduceLeftOption(And), remaining.map(_._1).reduceLeftOption(And))
+        val deferred = remaining ++ checked.drop(pushLimit)
+        (pushable.flatMap(_._2).reduceLeftOption(And), deferred.map(_._1).reduceLeftOption(And))
       }
     }
 
