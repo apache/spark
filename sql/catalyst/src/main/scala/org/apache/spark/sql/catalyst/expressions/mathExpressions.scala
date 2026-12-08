@@ -1845,6 +1845,8 @@ abstract class RoundBase(child: Expression, scale: Expression,
   // round of Decimal would eval to null if it fails to `changePrecision`
   override def nullable: Boolean = true
 
+  override def nullIntolerant: Boolean = true
+
   override def foldable: Boolean = child.foldable
 
   override lazy val dataType: DataType = child.dataType match {

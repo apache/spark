@@ -22,6 +22,10 @@ Note that this migration guide describes the items specific to Structured Stream
 Many items of SQL migration can be applied when migrating Structured Streaming to higher versions.
 Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-guide.html).
 
+## Upgrading from Structured Streaming 4.5 to 5.0
+
+- Since Spark 5.0, a comparison of two decimals, or of an integral and a decimal, whose least common type needs more than 38 digits compares the original values exactly instead of rounding one of them to that type (see the [SQL migration guide](../sql-migration-guide.html#upgrading-from-spark-sql-45-to-50)). A stream-stream join whose equality compares such operands, such as `DECIMAL(38, 6)` and `DECIMAL(38, 3)`, or `BIGINT` and `DECIMAL(38, 20)`, now plans different join keys, and a key of a streaming aggregation or deduplication that holds such a comparison or IN list of `NOT NULL` operands can become nullable. Restarting such a query from a checkpoint written by an earlier version can then fail with `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE`. No setting restores the previous comparison, which rounded one operand and could return wrong matches, so restart such a query from a new checkpoint.
+
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
 - Since Spark 4.5, a watermark defined on a window column, such as

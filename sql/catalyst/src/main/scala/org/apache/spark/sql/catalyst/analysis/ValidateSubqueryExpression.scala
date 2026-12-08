@@ -191,11 +191,13 @@ object ValidateSubqueryExpression
 
         if (outerAttrs.nonEmpty) {
           if (!SQLConf.get.getConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN)) {
-            val (cleanedQuery, cteRefs) = cleanQueryInScalarSubquery(query)
+            val exactQuery = replaceExactDecimalComparisons(query)
+            val (cleanedQuery, cteRefs) = cleanQueryInScalarSubquery(exactQuery)
             cleanedQuery match {
-              case a: Aggregate => checkAggregateInScalarSubquery(outerAttrs, query, a, cteRefs)
+              case a: Aggregate =>
+                checkAggregateInScalarSubquery(outerAttrs, exactQuery, a, cteRefs)
               case Filter(_, a: Aggregate) =>
-                checkAggregateInScalarSubquery(outerAttrs, query, a, cteRefs)
+                checkAggregateInScalarSubquery(outerAttrs, exactQuery, a, cteRefs)
               case p: LogicalPlan if p.maxRows.exists(_ <= 1) => // Ok
               case other =>
                 expr.failAnalysis(
@@ -469,7 +471,7 @@ object ValidateSubqueryExpression
 
     // Simplify the predicates before validating any unsupported correlation patterns in the plan.
     val simplifiedSub = AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      BooleanSimplification(sub)
+      BooleanSimplification(replaceExactDecimalComparisons(sub))
     }
     val inlinedCtes = if (lookThroughCteReferences) {
       inlinedCteReferences(simplifiedSub)
@@ -668,6 +670,17 @@ object ValidateSubqueryExpression
 
     checkPlan(simplifiedSub)
   }
+
+  /**
+   * Replaces each [[ExactDecimalComparison]] with the comparisons it stands for, which the
+   * correlation checks recognize, e.g. as correlated equalities.
+   */
+  private def replaceExactDecimalComparisons(plan: LogicalPlan): LogicalPlan =
+    AnalysisHelper.allowInvokingTransformsInAnalyzer {
+      plan.transformAllExpressions {
+        case e: ExactDecimalComparison => e.replacement
+      }
+    }
 
   private def exprsToString(exprs: Seq[Expression]): String = {
     val result = exprs.map(_.toString).mkString("\n")

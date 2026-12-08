@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Cast, CodegenObjectFactoryMode, Expression, GenericRow, Hex, RoundCeil, RoundFloor}
+import org.apache.spark.sql.catalyst.expressions.{ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, Expression, GenericRow, Hex, IsNotNull, RoundCeil, RoundFloor}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -3518,6 +3518,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           assert(roundings(df).isEmpty, predicate)
           assert(narrowingCasts(df).nonEmpty, predicate)
         }
+        // An equality or IN reads its operands twice, so an operand that holds a subquery keeps
+        // the rounding cast. An inequality reads it once, so it is rewritten.
+        Seq("a = (SELECT max(b) FROM t)", "a <=> (SELECT max(b) FROM t)",
+            "a IN ((SELECT max(b) FROM t), 1.5)",
+            "map_contains_key(map(b, 1), (SELECT max(a) FROM t))").foreach { predicate =>
+          val df = sql(s"SELECT $predicate FROM t")
+          assert(roundings(df).isEmpty, predicate)
+          assert(narrowingCasts(df).nonEmpty, predicate)
+        }
+        val subqueryInequality = sql("SELECT b > (SELECT avg(b) FROM t) FROM t")
+        assert(roundings(subqueryInequality).nonEmpty)
+        assert(narrowingCasts(subqueryInequality).isEmpty)
         // Comparisons whose common type fits in the max precision are not rewritten.
         Seq("SELECT a = c, a < c, a IN (c, 1.5), a IN (SELECT c FROM t) FROM t",
             "SELECT b = c FROM t").foreach { query =>
@@ -3534,6 +3546,93 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         val nonNull = sql("SELECT CAST(id AS DECIMAL(38, 6)) = CAST(id AS DECIMAL(38, 3)) " +
           "FROM range(1)")
         assert(nonNull.schema.head.nullable)
+      }
+    }
+  }
+
+  test("SPARK-62676: exact decimal comparisons in map_contains_key, subqueries and plans") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      // map_contains_key never casts a key or a map key to a type it overflows, so it returns
+      // false without an error or a NULL.
+      checkAnswer(
+        sql("SELECT map_contains_key(map(CAST(1E32 AS DECIMAL(38, 3)), 1), " +
+          "CAST(1 AS DECIMAL(38, 6))), " +
+          "map_contains_key(map(CAST(1 AS DECIMAL(38, 6)), 1), CAST(1E32 AS DECIMAL(38, 3))), " +
+          "map_contains_key(map(CAST(1E18 AS BIGINT), 1), CAST(1.5 AS DECIMAL(38, 20))), " +
+          "map_contains_key(map(CAST(1E18 AS BIGINT), 1), CAST(1E18 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(1L, 1), CAST(9300000000000000000 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(CAST(1 AS DECIMAL(38, 20)), 1), -9223372036854775808L), " +
+          "map_contains_key(map(CAST(-9223372036854775808 AS DECIMAL(38, 19)), 1), " +
+          "-9223372036854775808L)"),
+        Row(false, false, false, true, false, false, true))
+      checkAnswer(sql("SELECT map_contains_key(map(CAST(id AS DECIMAL(38, 6)), 1), " +
+        "CAST(id AS DECIMAL(38, 3))) FROM range(3)"), Seq.fill(3)(Row(true)))
+
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, a DECIMAL(38, 6), b DECIMAL(38, 3), " +
+          "m MAP<DECIMAL(38, 6), INT>) USING parquet")
+        sql("INSERT INTO t VALUES (0, 1.000500, 1.001, map(1.000500, 1)), " +
+          "(1, 1.001000, 1.001, map(1.001000, 1)), (2, NULL, 2.000, map(2.000000, 1)), " +
+          "(3, 2.000000, NULL, NULL)")
+        // The lookup is chosen during analysis, so a later change of the legacy common type
+        // does not change it.
+        val expected = Seq(Row(0, false), Row(1, true), Row(2, true), Row(3, null))
+        val lookup = sql("SELECT id, map_contains_key(m, b) FROM t")
+        lookup.queryExecution.analyzed
+        withView("v") {
+          sql("CREATE VIEW v AS SELECT id, map_contains_key(m, b) AS found FROM t")
+          withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "true") {
+            checkAnswer(lookup, expected)
+            checkAnswer(sql("SELECT * FROM v"), expected)
+          }
+        }
+        checkAnswer(lookup, expected)
+        assert(lookup.queryExecution.optimizedPlan.expressions.forall(!_.exists {
+          case _: ArrayFilter | _: ArrayTransform => true
+          case _ => false
+        }))
+
+        // An inequality with a subquery operand is rewritten: avg(a) is DECIMAL(38, 10), so the
+        // common type DECIMAL(38, 3) would round 1.0005 to 1.001.
+        checkAnswer(sql("SELECT id FROM t WHERE b > (SELECT avg(a) FROM t WHERE id = 0)"),
+          Seq(Row(0), Row(1), Row(2)))
+        checkAnswer(sql("SELECT id FROM t WHERE b <= (SELECT avg(a) FROM t WHERE id = 0)"), Nil)
+
+        // Unaliased correlated IN subqueries keep their names.
+        val names = sql("SELECT a IN (SELECT b FROM t r WHERE r.id = l.id), " +
+          "a NOT IN (SELECT b FROM t r WHERE r.id = l.id), " +
+          "b IN (SELECT a FROM t r WHERE r.id = l.id) FROM t l").columns.toSeq
+        assert(names == Seq("(a IN (listquery(id)))", "(NOT (a IN (listquery(id))))",
+          "(b IN (listquery(id)))"))
+
+        // The subquery checks recognize an exact equality as a correlated equality.
+        val correlatedIn = "SELECT id FROM t l WHERE l.id IN (SELECT max(r.id) FROM t r " +
+          "WHERE r.b = l.a)"
+        checkAnswer(sql(correlatedIn), Row(1))
+        withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "false") {
+          checkAnswer(sql(correlatedIn), Row(1))
+        }
+        val groupedScalar = "SELECT id, (SELECT sum(r.id) FROM t r WHERE r.b = l.a " +
+          "GROUP BY r.b) FROM t l"
+        val scalarRows = Seq(Row(0, null), Row(1, 1L), Row(2, null), Row(3, 2L))
+        checkAnswer(sql(groupedScalar), scalarRows)
+        withSQLConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN.key -> "false") {
+          checkAnswer(sql(groupedScalar), scalarRows)
+        }
+
+        // The optimizer infers that the rounded operand of a join key is not NULL.
+        val join = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a = r.b")
+        checkAnswer(join, Seq(Row(1, 0), Row(1, 1), Row(3, 2)))
+        assert(join.queryExecution.optimizedPlan.exists(_.expressions.exists(_.exists {
+          case IsNotNull(attribute: Attribute) => attribute.name == "a"
+          case _ => false
+        })))
+        // An IN that rounds only the value computes the floor of the value once in a projection.
+        val in = sql("SELECT id, a IN (b, 1.5) FROM t")
+        checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
+        assert(in.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
+          case f: RoundFloor => f
+        })).length == 1, in.queryExecution.optimizedPlan.toString)
       }
     }
   }

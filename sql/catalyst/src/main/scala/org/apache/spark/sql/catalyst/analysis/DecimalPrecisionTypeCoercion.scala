@@ -20,12 +20,12 @@ package org.apache.spark.sql.catalyst.analysis
 import java.math.RoundingMode
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, ArrayFilter, ArrayTransform, AtLeastNNonNulls, BinaryComparison, BinaryOperator, Cast, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LambdaFunction, LessThan, LessThanOrEqual, ListQuery, Literal, MapKeys, NamedLambdaVariable, Or, PredicateHelper, RoundCeil, RoundFloor, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, And, ArrayContains, AtLeastNNonNulls, BinaryComparison, BinaryOperator, Cast, DecimalLiteral, EqualNullSafe, EqualTo, ExactDecimalComparison, Expression, GreaterThan, GreaterThanOrEqual, If, In, InSubquery, IsNull, LessThan, LessThanOrEqual, ListQuery, Literal, MapContainsKey, MapKeys, Or, PredicateHelper, RoundCeil, RoundFloor, SubqueryExpression, With}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, Decimal, DecimalExpression, DecimalType, DoubleType, FloatType, IntegralType, IntegralTypeExpression, MapType, NullType}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, Decimal, DecimalExpression, DecimalType, DoubleType, FloatType, IntegerType, IntegralType, IntegralTypeExpression, LongType, MapType, NullType, ShortType}
 
 /**
  * Type coercion helper that matches against [[BinaryComparison]] and [[BinaryOperator]]
@@ -142,6 +142,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
 
   /** Decimal precision promotion for  binary comparison. */
   private val decimalAndDecimal: PartialFunction[Expression, Expression] = {
+    case ExactMapContainsKey(exact) => exact
     case b @ BinaryComparison(e1 @ DecimalExpression(p1, s1), e2 @ DecimalExpression(p2, s2))
         if p1 != p2 || s1 != s2 =>
       val resultType = widerDecimalType(p1, s1, p2, s2)
@@ -179,6 +180,9 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
     def floor = compareRounded(RoundFloor)
     def ceil = compareRounded(RoundCeil)
     b match {
+      // TODO: An equi-join on this equality gets two keys, so a side already partitioned on the
+      // unrounded key is shuffled again. `floor(a, s) = b AND (floor(a, s) = ceil(a, s) OR
+      // b IS NULL)` compares exactly with one join key.
       case _: EqualTo | _: EqualNullSafe => And(floor, ceil)
       case _: LessThan | _: GreaterThanOrEqual => if (leftIsRounded) floor else ceil
       case _ => if (leftIsRounded) ceil else floor
@@ -212,7 +216,9 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val items = list.map(castIfNeeded(_, commonType))
             val noMatch = If(AtLeastNNonNulls(items.length, items), FalseLiteral,
               Literal(null, BooleanType))
-            If(EqualNullSafe(floor, ceil), In(floor, items), noMatch)
+            With(floor) { case Seq(floorRef) =>
+              If(EqualNullSafe(floorRef, ceil), In(floorRef, items), noMatch)
+            }
           } else if (!roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
             val exactItems = roundedItems.flatMap {
@@ -234,6 +240,8 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
               In(castValue, items)
             }
           } else {
+            // TODO: The OR chain loses the hash set lookup. An IN of the items that need no
+            // exact equality, ORed with exact equalities for the other items, would keep it.
             val equalities = list.map { item =>
               decimalAndDecimal.applyOrElse(EqualTo(value, item), identity) match {
                 case ExactDecimalComparison(_, exact) => exact
@@ -255,6 +263,9 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    */
   object ExactInSubquery {
     def unapply(expression: Expression): Option[Expression] = expression match {
+      // TODO: A multi-column IN subquery still compares rounded values. The two columns of the
+      // single-column rewrite also make NOT IN lose the null-aware anti join; one key per side,
+      // e.g. a struct of the floor and the ceiling, would keep it.
       case in @ InSubquery(Seq(value), query: ListQuery)
           if !in.resolved && query.plan.output.length == 1 =>
         val column = query.plan.output.head
@@ -278,45 +289,82 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
   }
 
   /**
-   * `map_contains_key(map, key)` compared exactly if the common type of the map's key type and
-   * the type of `key` would round one of them. Instead of casting both to the common type, the map
-   * keys that can equal `key` are cast exactly to the type that `key` is compared in, and the
-   * others are dropped: if the common type DECIMAL(p, s) rounds the map keys, the keys with more
-   * than `s` fraction digits; if it rounds `key`, the keys whose integral digits do not fit in the
-   * type of `key`.
+   * Rewrites `map_contains_key(map, key)` to compare exactly if the common type of the map's key
+   * type and the type of `key` would round one of them, and `map` and `key` are deterministic and
+   * hold no subquery.
+   * Instead of casting the map's keys to the common type, `key` is cast to the map's key type, but
+   * only when that cast is exact; otherwise `key` equals no map key:
+   * `IF(key IS NULL OR fits, array_contains(map_keys(map), CAST(key AS keyType)), noMatch)`, where
+   * `noMatch` is NULL for a NULL map and false otherwise. The decision is made here, once, so that
+   * every copy of the analyzed expression keeps the lookup that analysis chose.
    */
-  def exactMapContainsKey(map: Expression, key: Expression): Option[Expression] = {
-    map.dataType match {
-      case MapType(keyType, _, _) if Seq(map, key).forall(_.deterministic) =>
-        roundingCommonType(Seq(keyType, key.dataType)).map { commonType =>
-          val keys = asDecimal(MapKeys(map), commonType)
-          val keyDecimalType = keys.dataType.asInstanceOf[ArrayType].elementType
-            .asInstanceOf[DecimalType]
-          val value = asDecimal(key, commonType)
-          val valueType = value.dataType.asInstanceOf[DecimalType]
-          val element = NamedLambdaVariable("key", keyDecimalType, nullable = false)
-          val (canEqual, targetType) = if (roundsOperand(Seq(keyDecimalType), commonType)) {
-            val scale = Literal(commonType.scale)
-            (EqualTo(RoundFloor(element, scale), RoundCeil(element, scale)), commonType)
-          } else {
-            // The keys that fit in the integral digits of `key` are those below 10^digits. A
-            // key type with a negative scale holds only multiples of 10^-scale, and cannot hold
-            // a smaller power of ten, which would round to zero. Below 10^-scale, only 0 fits
-            // anyway, so the cutoff is the larger of the two powers, exact in the key type: the
-            // keys have more integral digits than `key`.
-            val digits = math.max(valueType.precision - valueType.scale, -keyDecimalType.scale)
-            val bound = Decimal(BigDecimal(10).pow(digits), keyDecimalType.precision,
-              keyDecimalType.scale)
-            (LessThan(Abs(element), Literal(bound, keyDecimalType)), valueType)
-          }
-          val matching = ArrayFilter(keys, LambdaFunction(canEqual, Seq(element)))
-          val castElement = NamedLambdaVariable("key", keyDecimalType, nullable = false)
-          val cast = ArrayTransform(
-            matching, LambdaFunction(Cast(castElement, targetType), Seq(castElement)))
-          ArrayContains(cast, castIfNeeded(value, targetType))
+  object ExactMapContainsKey {
+    def unapply(expression: Expression): Option[Expression] = expression match {
+      // TODO: A nondeterministic map or key, or one that holds a subquery, still compares
+      // rounded values, as the lookup reads them more than once.
+      case m @ MapContainsKey(map, key)
+          if canCompareExactly(Seq(map, key), readsOperandsTwice = true) =>
+        map.dataType match {
+          case MapType(keyType, _, _) =>
+            roundingCommonType(Seq(keyType, key.dataType)).map { commonType =>
+              exactDecimalComparison(m, exactMapContainsKey(map, key, keyType, commonType))
+            }
+          case _ => None
         }
       case _ => None
     }
+  }
+
+  private def exactMapContainsKey(
+      map: Expression,
+      key: Expression,
+      keyType: DataType,
+      commonType: DecimalType): Expression = {
+    val keyDecimalType = keyType match {
+      case t: IntegralType => DecimalType.forType(t)
+      case t: DecimalType => t
+    }
+    val value = asDecimal(key, commonType)
+    val valueType = value.dataType.asInstanceOf[DecimalType]
+    def literal(v: BigDecimal): Literal =
+      Literal(Decimal(v, valueType.precision, valueType.scale), valueType)
+    val fits = if (roundsOperand(Seq(keyDecimalType), commonType)) {
+      // The map keys have more fraction digits than `key`, so `key` fits in the key type if its
+      // integral digits do, i.e. if |key| < 10^digits. A `key` type with a negative scale holds
+      // only multiples of 10^-scale, so if that power of ten is the larger, only 0 fits.
+      val digits = keyDecimalType.precision - keyDecimalType.scale
+      if (digits >= -valueType.scale) {
+        LessThan(Abs(value), literal(BigDecimal(10).pow(digits)))
+      } else {
+        EqualTo(value, literal(BigDecimal(0)))
+      }
+    } else {
+      // `key` has more fraction digits than the map keys, so it fits in the key type if it has
+      // at most as many fraction digits, and, for an integral key type, lies in its range: a
+      // DECIMAL(38, 19) value can exceed the range of BIGINT.
+      val scale = Literal(keyDecimalType.scale)
+      val exact = EqualTo(RoundFloor(value, scale), RoundCeil(value, scale))
+      val range = keyType match {
+        case ByteType => Some((BigDecimal(Byte.MinValue), BigDecimal(Byte.MaxValue)))
+        case ShortType => Some((BigDecimal(Short.MinValue), BigDecimal(Short.MaxValue)))
+        case IntegerType => Some((BigDecimal(Int.MinValue), BigDecimal(Int.MaxValue)))
+        case LongType => Some((BigDecimal(Long.MinValue), BigDecimal(Long.MaxValue)))
+        case _ => None
+      }
+      val maxIntegralValue = BigDecimal(10).pow(valueType.precision - valueType.scale) - 1
+      range.filter { case (_, max) => maxIntegralValue > max }.map { case (min, max) =>
+        val inRange =
+          And(GreaterThanOrEqual(value, literal(min)), LessThanOrEqual(value, literal(max)))
+        And(exact, inRange)
+      }.getOrElse(exact)
+    }
+    val lookup = ArrayContains(MapKeys(map), castIfNeeded(value, keyType))
+    val noMatch = if (map.nullable) {
+      If(IsNull(map), Literal(null, BooleanType), FalseLiteral)
+    } else {
+      FalseLiteral
+    }
+    If(Or(IsNull(value), fits), lookup, noMatch)
   }
 
   private def exactDecimalComparison(original: Expression, exact: Expression): Expression =
@@ -330,7 +378,11 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
     case c: Cast if c.timeZoneId.isEmpty => c.withTimeZone(conf.sessionLocalTimeZone)
   }
 
-  /** Whether casting operands of these types to `commonType` rounds one of them. */
+  /**
+   * Whether casting operands of these types to `commonType` rounds one of them.
+   * TODO: Only top-level decimal and integral types are checked, so decimals nested in structs,
+   * arrays or maps still compare rounded values.
+   */
   private def roundsOperand(types: Seq[DataType], commonType: DecimalType): Boolean =
     types.exists {
       case t: DecimalType => t.scale > commonType.scale
@@ -388,8 +440,6 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
   private def asDecimal(expression: Expression, commonType: DecimalType): Expression =
     expression.dataType match {
       case t: IntegralType => Cast(expression, DecimalType.forType(t))
-      case ArrayType(t: IntegralType, containsNull) =>
-        Cast(expression, ArrayType(DecimalType.forType(t), containsNull))
       case NullType => Cast(expression, commonType)
       case _ => expression
     }

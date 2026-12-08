@@ -469,7 +469,7 @@ Project [((cast(cast(cast(5 as bigint) as decimal(20,0)) as decimal(38,18)) = ca
 select map_contains_key(map(cast(1.0005 as decimal(38, 6)), 0), cast(1.001 as decimal(38, 3))),
   map_contains_key(map(cast(1.001 as decimal(38, 3)), 0), cast(1.0005 as decimal(38, 6)))
 -- !query analysis
-Project [map_contains_key(map(cast(1.0005 as decimal(38,6)), 0), cast(1.001 as decimal(38,3))) AS map_contains_key(map(CAST(1.0005 AS DECIMAL(38,6)), 0), CAST(1.001 AS DECIMAL(38,3)))#x, map_contains_key(map(cast(1.001 as decimal(38,3)), 0), cast(1.0005 as decimal(38,6))) AS map_contains_key(map(CAST(1.001 AS DECIMAL(38,3)), 0), CAST(1.0005 AS DECIMAL(38,6)))#x]
+Project [if ((isnull(cast(1.001 as decimal(38,3))) OR (abs(cast(1.001 as decimal(38,3))) < 100000000000000000000000000000000.000))) array_contains(map_keys(map(cast(1.0005 as decimal(38,6)), 0)), cast(cast(1.001 as decimal(38,3)) as decimal(38,6))) else false AS map_contains_key(map(CAST(1.0005 AS DECIMAL(38,6)), 0), CAST(1.001 AS DECIMAL(38,3)))#x, if ((isnull(cast(1.0005 as decimal(38,6))) OR (floor(cast(1.0005 as decimal(38,6)), 3) = ceil(cast(1.0005 as decimal(38,6)), 3)))) array_contains(map_keys(map(cast(1.001 as decimal(38,3)), 0)), cast(cast(1.0005 as decimal(38,6)) as decimal(38,3))) else false AS map_contains_key(map(CAST(1.001 AS DECIMAL(38,3)), 0), CAST(1.0005 AS DECIMAL(38,6)))#x]
 +- OneRowRelation
 
 
