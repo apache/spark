@@ -43,6 +43,7 @@ import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.CommandUtils
 import org.apache.spark.sql.execution.datasources.{
+  ApplyCharTypePadding,
   FileIndex,
   HadoopFsRelation,
   LogicalRelation,
@@ -233,7 +234,20 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       plan: LogicalPlan,
       cascade: Boolean,
       blocking: Boolean): Unit = {
-    uncacheByCondition(spark, _.sameResult(plan), cascade, blocking)
+    // Both checks share the plans without their read modes, so each is derived at most once.
+    val matches = matchesAcrossReadModes(plan)
+    uncacheByEntryCondition(
+      spark,
+      shouldRemove = matches { (entryPlan, target) =>
+        if (cascade) {
+          existsWithSubqueries(entryPlan)(_.sameResult(target))
+        } else {
+          entryPlan.sameResult(target)
+        }
+      },
+      refersToRemoved = matches((entryPlan, target) => entryPlan.exists(_.sameResult(target))),
+      cascade,
+      blocking)
   }
 
   def uncacheTableOrView(
@@ -311,6 +325,19 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       } else {
         isMatchedPlan
       }
+    uncacheByEntryCondition(spark, shouldRemove, _.exists(isMatchedPlan), cascade, blocking)
+  }
+
+  /**
+   * Un-caches the entries whose plan `shouldRemove` holds for. Without `cascade`, the entries
+   * whose plan `refersToRemoved` holds for, and that are not loaded yet, are re-compiled.
+   */
+  private def uncacheByEntryCondition(
+      spark: SparkSession,
+      shouldRemove: LogicalPlan => Boolean,
+      refersToRemoved: LogicalPlan => Boolean,
+      cascade: Boolean,
+      blocking: Boolean): Unit = {
     val plansToUncache = cachedData.filter(cd => shouldRemove(cd.plan))
     this.synchronized {
       cachedData = cachedData.filterNot(cd => plansToUncache.exists(_ eq cd))
@@ -336,7 +363,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         //    will keep it as it is. It means the physical plan has been re-compiled already in the
         //    other thread.
         val cacheAlreadyLoaded = cd.cachedRepresentation.cacheBuilder.isCachedColumnBuffersLoaded
-        cd.plan.exists(isMatchedPlan) && !cacheAlreadyLoaded
+        !cacheAlreadyLoaded && refersToRemoved(cd.plan)
       })
     }
   }
@@ -358,7 +385,10 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   def recacheByPlan(spark: SparkSession, plan: LogicalPlan): Unit = {
     val normalized = QueryExecution.normalize(spark, plan)
-    recacheByCondition(spark, cd => existsWithSubqueries(cd.plan)(_.sameResult(normalized)))
+    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+      existsWithSubqueries(entryPlan)(_.sameResult(target))
+    }
+    recacheByCondition(spark, cd => matches(cd.plan))
   }
 
   /**
@@ -367,7 +397,10 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
    */
   private[sql] def recacheByPlanOutsideSubqueries(spark: SparkSession, plan: LogicalPlan): Unit = {
     val normalized = QueryExecution.normalize(spark, plan)
-    recacheByCondition(spark, _.plan.exists(_.sameResult(normalized)))
+    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+      entryPlan.exists(_.sameResult(target))
+    }
+    recacheByCondition(spark, cd => matches(cd.plan))
   }
 
   /**
@@ -397,6 +430,52 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   /** All subquery plans of `plan`, including nested ones, or none if it has no subquery. */
   private def subqueryPlans(plan: LogicalPlan): Seq[LogicalPlan] =
     if (plan.containsPattern(PLAN_EXPRESSION)) plan.subqueriesAll else Nil
+
+  /**
+   * Returns whether `entryMatches` holds for the plan of a cache entry and `target`, the plan that
+   * invalidation by plan looks for. A file relation that records a CHAR/VARCHAR read mode reads
+   * the same files as the padding projection that analysis builds without the read mode, see
+   * spark.sql.charVarchar.readSideInScan.enabled. So when either plan has such a relation, the
+   * plans are compared again with each such relation replaced by that projection, which reaches
+   * an entry built under either value of the setting. Cache lookup compares the plans as they are,
+   * so a scan that normalizes and a projection never share an entry.
+   *
+   * The checks returned for one `target` share the plans without their read modes: the target's
+   * and each entry plan's are derived at most once, so one invalidation can apply several checks
+   * to the same entries. The checks are not thread-safe.
+   */
+  private def matchesAcrossReadModes(target: LogicalPlan)
+      : ((LogicalPlan, LogicalPlan) => Boolean) => LogicalPlan => Boolean = {
+    lazy val targetWithoutReadModes = withoutReadModes(target)
+    // Keyed by identity: the checks see the plan objects of the entries, and hashing a plan by
+    // value would walk it.
+    val entriesWithoutReadModes = new IdentityHashMap[LogicalPlan, Option[LogicalPlan]]()
+    entryMatches => entryPlan => entryMatches(entryPlan, target) || {
+      val entryWithoutReadModes = entriesWithoutReadModes.computeIfAbsent(
+        entryPlan, (p: LogicalPlan) => withoutReadModes(p))
+      (entryWithoutReadModes.isDefined || targetWithoutReadModes.isDefined) &&
+        entryMatches(
+          entryWithoutReadModes.getOrElse(entryPlan),
+          targetWithoutReadModes.getOrElse(target))
+    }
+  }
+
+  /**
+   * `plan` with each relation that records a CHAR/VARCHAR read mode replaced by the padding
+   * projection of that mode, or None if no relation of `plan` records a read mode.
+   */
+  private def withoutReadModes(plan: LogicalPlan): Option[LogicalPlan] = {
+    val hasReadMode = existsWithSubqueries(plan) {
+      case r: LogicalRelation => r.charVarcharReadMode.isDefined
+      case _ => false
+    }
+    Option.when(hasReadMode) {
+      plan.transformUpWithSubqueries {
+        case r: LogicalRelation if r.charVarcharReadMode.isDefined =>
+          ApplyCharTypePadding.withReadModeAsProjection(r)
+      }
+    }
+  }
 
   /**
    *  Re-caches all the cache entries that satisfies the given `condition`.

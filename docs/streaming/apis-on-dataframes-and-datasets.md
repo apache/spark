@@ -67,7 +67,7 @@ Here are the details of all the sources in Spark.
         <br/>
         <code>latestFirst</code>: whether to process the latest new files first, useful when there is a large backlog of files (default: false)
         <br/>
-        <code>fileNameOnly</code>: whether to check new files based on only the filename instead of on the full path (default: false). With this set to `true`, the following files would be considered as the same file, because their filenames, "dataset.txt", are the same:
+        <code>fileNameOnly</code>: whether to check new files based on only the filename instead of on the full path (default: false). With this set to <code>true</code>, the following files would be considered as the same file, because their filenames, "dataset.txt", are the same:
         <br/>
         "file:///dataset.txt"<br/>
         "s3://a/dataset.txt"<br/>
@@ -76,7 +76,7 @@ Here are the details of all the sources in Spark.
         <br/>
         <code>ignoredPathSegmentRegex</code>: a Java regular expression matched against each directory and file name during file listing; matching names are treated as hidden and skipped (default: "^[._]", which skips names starting with '_' or '.')
         <br/>
-        <code>maxFileAge</code>: Maximum age of a file that can be found in this directory, before it is ignored. For the first batch all files will be considered valid. If <code>latestFirst</code> is set to `true` and <code>maxFilesPerTrigger</code> or <code>maxBytesPerTrigger</code> is set, then this parameter will be ignored, because old files that are valid, and should be processed, may be ignored. The max age is specified with respect to the timestamp of the latest file, and not the timestamp of the current system.(default: 1 week)
+        <code>maxFileAge</code>: Maximum age of a file that can be found in this directory, before it is ignored. For the first batch all files will be considered valid. If <code>latestFirst</code> is set to <code>true</code> and <code>maxFilesPerTrigger</code> or <code>maxBytesPerTrigger</code> is set, then this parameter will be ignored, because old files that are valid, and should be processed, may be ignored. The max age is specified with respect to the timestamp of the latest file, and not the timestamp of the current system.(default: 1 week)
         <br/>
         <code>maxCachedFiles</code>: maximum number of files to cache to be processed in subsequent batches (default: 10000).  If files are available in the cache, they will be read from first before listing from the input source.
         <br/>
@@ -964,7 +964,7 @@ These are listed at the [end of this Join section](#support-matrix-for-joins-in-
 ##### External Lookup Joins
 
 An ordinary stream-static join reads the whole static side in every micro-batch. Since Spark
-4.4.0, a stream-static join can *look up* rows instead: in each micro-batch, Spark sends the join
+4.5.0, a stream-static join can *look up* rows instead: in each micro-batch, Spark sends the join
 keys of the stream rows to the data source of the static side, and joins only the rows that come
 back. This is an *external lookup join*. Use it when the static side is a key-value store, a
 database or a service that is too large to read in full in every micro-batch, or that changes
@@ -978,6 +978,11 @@ join in one of two cases:
   lookups, and no hint is needed. Reading the table outside such a join fails.
 - **The table supports both lookups and batch reads.** Spark keeps an ordinary join, unless you add
   the `EXTERNAL_LOOKUP` hint to the lookup side.
+
+External lookup joins are enabled by default. To turn them off, set
+`spark.sql.join.externalLookup.enabled` to `false`. Spark then ignores the `EXTERNAL_LOOKUP` hint
+with a warning and plans an ordinary join, and a query that reads a table that supports only
+lookups fails.
 
 <div class="codetabs">
 
