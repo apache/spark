@@ -74,6 +74,57 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       }
   }
 
+  /**
+   * A non-bucket reducible function: it implements only the one-argument overload, which the
+   * `ReducibleFunction` contract assigns to every other function. Local to the suite for the same
+   * reason as `FakeBucket`.
+   */
+  private class FakeDays extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    override def inputTypes(): Array[DataType] = Array(LongType)
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.fakeDays"
+    override def canonicalName(): String = name()
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(0)
+    override def reducer(other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] =
+      null
+  }
+
+  /**
+   * A non-bucket function carrying a bucket count, implementing only the one-argument overload:
+   * the dispatch asks it for the bucket overload, a contract violation it must survive.
+   */
+  private class FakeCountedDays extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    override def inputTypes(): Array[DataType] = Array(LongType)
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.fakeCountedDays"
+    override def canonicalName(): String = name()
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(0)
+    override def reducer(other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] =
+      null
+  }
+
+  test("SPARK-62742: a bucket transform has no reducer onto a plain function") {
+    val a = $"a".long
+    val bucket = TransformExpression(new FakeBucket, Seq(a), Some(4))
+    val days = TransformExpression(new FakeDays, Seq(a), None)
+    // One side carries a bucket count and the other does not, so the dispatch asks the
+    // one-argument overload of the bucket function, which its contract leaves unimplemented.
+    assert(!bucket.isCompatible(days))
+    assert(!days.isCompatible(bucket))
+    assert(bucket.reducers(days).isEmpty)
+    assert(days.reducers(bucket).isEmpty)
+
+    // Both sides carry a bucket count, so the dispatch asks the bucket overload, which a plain
+    // function does not implement. That is also no reducer, not a failed lookup.
+    val counted = TransformExpression(new FakeCountedDays, Seq(a), Some(8))
+    assert(!bucket.isCompatible(counted))
+    assert(!counted.isCompatible(bucket))
+    assert(bucket.reducers(counted).isEmpty)
+    assert(counted.reducers(bucket).isEmpty)
+  }
+
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()

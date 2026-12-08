@@ -152,11 +152,16 @@ case class TransformExpression(
       thisNumBucketsOpt: Option[Int],
       otherFunction: ReducibleFunction[_, _],
       otherNumBucketsOpt: Option[Int]): Option[Reducer[_, _]] = {
-    val res = (thisNumBucketsOpt, otherNumBucketsOpt) match {
-      case (Some(numBuckets), Some(otherNumBuckets)) =>
-        thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
-      case _ => thisFunction.reducer(otherFunction)
-    }
+    val res =
+      try {
+        (thisNumBucketsOpt, otherNumBucketsOpt) match {
+          case (Some(numBuckets), Some(otherNumBuckets)) =>
+            thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
+          case _ => thisFunction.reducer(otherFunction)
+        }
+      } catch {
+        case _: UnsupportedOperationException => null
+      }
     Option(res)
   }
 
