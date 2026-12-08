@@ -19,7 +19,7 @@ package org.apache.spark.ui.jobs
 
 import java.util.Date
 
-import org.mockito.Mockito.when
+import org.mockito.Mockito.{spy, when}
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.{SparkConf, SparkFunSuite}
@@ -30,11 +30,11 @@ import org.apache.spark.status.api.v1.ExecutorSummary
  * The executor removal reason originates outside the driver: it can carry an executor-side
  * exception message, YARN container diagnostics, or a Kubernetes pod status message. The timeline
  * library treats the generated content as HTML, so the reason must not be able to break out of
- * the `data-bs-title` attribute it is rendered into.
+ * the `data-title` attribute it is rendered into.
  */
 class ExecutorEventEscapingSuite extends SparkFunSuite with MockitoSugar {
 
-  // Closes the data-bs-title attribute and injects a tag if the reason is not HTML escaped.
+  // Closes the data-title attribute and injects a tag if the reason is not HTML escaped.
   private val payload = "\"><img src=x onerror=alert(1)>"
 
   private def executorWithRemoveReason(reason: String): ExecutorSummary = {
@@ -72,5 +72,19 @@ class ExecutorEventEscapingSuite extends SparkFunSuite with MockitoSugar {
     val page = new JobPage(newJobsTab(), mock[AppStatusStore])
     val events = page.makeExecutorEvent(Seq(executorWithRemoveReason(payload)))
     checkEscaped(events.filter(_.contains("Reason:")).mkString)
+  }
+
+  test("AllJobsPage and JobPage escape the executor id in the timeline") {
+    val executor = spy(executorWithRemoveReason("lost"))
+    when(executor.id).thenReturn("exec'1<b>&\"")
+    val label = """Executor exec\'1&lt;b&gt;&amp;&quot;"""
+    val tooltip = """data-title="Executor exec\'1&amp;lt;b&amp;gt;&amp;amp;&amp;quot;<br>"""
+    Seq(new AllJobsPage(newJobsTab(), mock[AppStatusStore]).makeExecutorEvent(Seq(executor)),
+      new JobPage(newJobsTab(), mock[AppStatusStore]).makeExecutorEvent(Seq(executor))
+    ).foreach { events =>
+      assert(events.size == 2)
+      assert(events(0).contains(tooltip) && events(0).contains(s">$label added</div>"))
+      assert(events(1).contains(tooltip) && events(1).contains(s">$label removed</div>"))
+    }
   }
 }
