@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.datasources.parquet
 import scala.reflect.ClassTag
 import scala.reflect.runtime.universe.TypeTag
 
+import org.apache.hadoop.fs.Path
 import org.apache.parquet.column.ColumnDescriptor
 import org.apache.parquet.io.ParquetDecodingException
 import org.apache.parquet.schema._
@@ -1115,6 +1116,72 @@ class ParquetSchemaSuite extends ParquetSchemaTest {
     intercept[ClassCastException] {
       new ParquetToSparkSchemaConverter()
         .convertParquetColumn(parquetSchema, Some(nonStructReadSchema))
+  test("SPARK-62156: Parquet footer with invalid OBJECT attributes fails schema inference") {
+    val parquetSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group o {
+        |    optional int32 a;
+        |    optional int32 A;
+        |  }
+        |}
+        |""".stripMargin)
+    // OBJECT<a, A> can only be constructed in a case-sensitive session.
+    var sparkSchema: StructType = null
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      sparkSchema = StructType(Seq(StructField("o", SqlObjectType(Array(
+        StructField("a", IntegerType), StructField("A", IntegerType))))))
+    }
+    def inferSchema(path: Path): StructType = spark.read.parquet(path.toString).schema
+    // Footer schema inference as run by `spark.read`. Used directly where the decoded OBJECT
+    // schema must be observed, since the Parquet data source does not accept OBJECT columns yet.
+    def mergeFooterSchemas(path: Path): Option[StructType] = {
+      val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+      ParquetFileFormat.mergeSchemasInParallel(
+        Map.empty, fs.listStatus(path).filter(_.getPath.getName.endsWith("metadata")).toSeq,
+        spark)
+    }
+    def checkDuplicate(f: => Any): Unit = {
+      // Inference runs as a Spark job, so the error may arrive wrapped in a SparkException.
+      val e = intercept[Exception](f)
+      val cause = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+        .collectFirst { case a: AnalysisException => a }
+        .getOrElse(fail(s"Expected OBJECT_DUPLICATE_ATTRIBUTE in: $e"))
+      checkError(
+        exception = cause,
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: INT, A: INT>\""))
+    }
+
+    withTempPath { location =>
+      val path = new Path(location.getCanonicalPath)
+      writeMetadata(parquetSchema, path, spark.sessionState.newHadoopConf(),
+        Map(ParquetReadSupport.SPARK_METADATA_KEY -> sparkSchema.json))
+
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkDuplicate(inferSchema(path))
+        checkDuplicate(mergeFooterSchemas(path))
+      }
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        assert(mergeFooterSchemas(path) === Some(sparkSchema))
+      }
+    }
+
+    // Malformed non-OBJECT Spark metadata still falls back to the Parquet file schema.
+    withTempPath { location =>
+      val path = new Path(location.getCanonicalPath)
+      writeMetadata(parquetSchema, path, spark.sessionState.newHadoopConf(),
+        Map(ParquetReadSupport.SPARK_METADATA_KEY -> "{not a schema"))
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        assert(inferSchema(path) === StructType(Seq(StructField("o", StructType(Seq(
+          StructField("a", IntegerType), StructField("A", IntegerType)))))))
+      }
     }
   }
 
