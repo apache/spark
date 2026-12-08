@@ -303,6 +303,70 @@ class SparkPlanSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62527: a normalizing row scan awaits the subqueries of its compiled filter input " +
+    "without holding its monitor") {
+    import testImplicits._
+    withTempPath { path =>
+      Seq((1, "1", "a")).toDF("k", "s", "c").write.parquet(path.getCanonicalPath)
+      withTable("t") {
+        sql("CREATE TABLE t (k INT, s STRING, c CHAR(3)) USING parquet " +
+          s"LOCATION '${path.toURI}'")
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "false") {
+          // The compiled filter defers the IS NOT NULL on k, so the scan has separate guards for
+          // the interpreted one. The scalar subquery is among its data filters.
+          val plan = sql("SELECT c FROM t WHERE k IS NOT NULL AND CAST(s AS INT) > 0 AND " +
+            "c = 'a  ' AND k > 0 AND k > (SELECT min(id) - 10 FROM range(1))")
+            .queryExecution.executedPlan
+          val scan = plan.collectFirst { case s: FileSourceScanExec => s }
+            .getOrElse(fail(s"no FileSourceScanExec in:\n$plan"))
+          assert(scan.dataFilters.exists(_.exists(_.isInstanceOf[ScalarSubquery])), scan)
+          val enteredLatch = new CountDownLatch(1)
+          val releaseLatch = new CountDownLatch(1)
+          // The scan has not run, so the subquery that replaces this one is still to be awaited.
+          val blocked = scan.transformExpressions {
+            case s: ScalarSubquery => BlockingSubquery(
+              TestSubqueryExec(LocalTableScanExec(Nil, Nil, None)), s.exprId, enteredLatch,
+              releaseLatch)
+          }.asInstanceOf[FileSourceScanExec]
+          assert(blocked.normalization.isDefined && blocked.interpretedGuards.isDefined &&
+            !blocked.supportsColumnar, blocked)
+
+          val executor = ThreadUtils.newDaemonSingleThreadExecutor("test-compiled-filter-input")
+          implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(executor)
+          val input = Future { FileSourceScanExec.compiledFilterInput(InputAdapter(blocked)) }
+          try {
+            assert(enteredLatch.await(10, TimeUnit.SECONDS),
+              "The compiled filter input did not await the subquery within 10s")
+            // The thread ends at once unless the monitor of the scan is held.
+            val other = new Thread(() => blocked.synchronized {})
+            other.setDaemon(true)
+            other.start()
+            other.join(5000L)
+            val monitorFree = !other.isAlive
+
+            releaseLatch.countDown()
+            val rdd = ThreadUtils.awaitResult(input, Duration(10, "seconds"))
+              .getOrElse(fail("no compiled filter input"))
+            assert(monitorFree, "The scan held its monitor while it awaited its subqueries")
+            assert(FileSourceScanExec.compiledFilterInput(InputAdapter(blocked)).exists(_ eq rdd))
+            assert(rdd.scope.map(_.id).contains(blocked.rddScopeId), rdd.scope)
+          } finally {
+            releaseLatch.countDown()
+            executor.shutdown()
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-58120: BatchScanExec doCanonicalize preserves keyGroupedPartitioning order") {
     // The int/string pair is known to reorder under normalizePredicates hashCode sorting.
     // See QueryPlanSuite "SPARK-58120: normalizePredicates reorders expressions by hashCode

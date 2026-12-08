@@ -43,7 +43,6 @@ import org.apache.spark.sql.errors.ExecutionErrors
 import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
-import org.apache.spark.sql.execution.datasources.CharVarcharColumnVector.mayForwardNormalizedBatch
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
@@ -100,7 +99,7 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         // the scan directly into the cache.
         val toRows = new Rule[SparkPlan] {
           override def apply(p: SparkPlan): SparkPlan = p match {
-            case batchPlan if mayForwardNormalizedBatch(batchPlan) =>
+            case batchPlan if FileSourceScanExec.mayForwardNormalizedBatch(batchPlan) =>
               // Keep a columnar operator's inputs columnar; convert its output instead.
               val rows = ColumnarToRowExec(batchPlan)
               rows.copyTagsFrom(batchPlan)
@@ -115,7 +114,7 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
           supportsColumnar = true)
       case _ =>
         val columnar = super.convertToColumnarPlanIfPossible(plan)
-        if (mayForwardNormalizedBatch(columnar)) plan else columnar
+        if (FileSourceScanExec.mayForwardNormalizedBatch(columnar)) plan else columnar
     }
   }
 

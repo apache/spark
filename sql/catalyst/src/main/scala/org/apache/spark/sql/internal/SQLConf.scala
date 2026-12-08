@@ -8914,8 +8914,11 @@ object SQLConf {
         "an overlength value in a row rejected by a filter on another column may go unread. " +
         "Whether it raises a length error depends on the physical plan, including whole-stage " +
         "code generation. A batch scan can offer storage filters on columns it does not " +
-        "normalize. The scan returns rows when it normalizes nested values or must evaluate " +
-        "filters before standard CHAR/VARCHAR length checks. The metadata-only optimization " +
+        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
+        "semantics, when it must evaluate filters before the length checks or whole-stage code " +
+        "generation does not compile the filter above it. When whole-stage code generation " +
+        "does not compile that filter, a batch scan that pads values pads every value of the " +
+        "rows it reads, including the rows the filter rejects. The metadata-only optimization " +
         "does not answer from a normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)

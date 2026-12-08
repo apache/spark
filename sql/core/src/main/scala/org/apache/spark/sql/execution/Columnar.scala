@@ -83,11 +83,28 @@ case class ColumnarToRowExec(child: SparkPlan)
     "numInputBatches" -> SQLMetrics.createMetric(sparkContext, "number of input batches")
   )
 
-  override def doExecute(): RDD[InternalRow] = {
+  private[execution] def fileScanInput: Option[FileSourceScanExec] = child match {
+    case InputAdapter(scan: FileSourceScanExec) => Some(scan)
+    case scan: FileSourceScanExec => Some(scan)
+    case _ => None
+  }
+
+  // On fallback, filter the row view before copying it so unread columns of rejected rows
+  // are not padded or checked.
+  private[execution] def hasNormalizedFileInput: Boolean =
+    fileScanInput.exists(_.normalizesColumnarValues)
+
+  private[execution] def executeWithFilter(filter: FilterEvaluatorFactory): RDD[InternalRow] =
+    executeQuery { convertToRows(Some(filter)) }
+
+  override def doExecute(): RDD[InternalRow] = convertToRows(None)
+
+  private def convertToRows(filter: Option[FilterEvaluatorFactory]): RDD[InternalRow] = {
     val evaluatorFactory = new ColumnarToRowEvaluatorFactory(
       child.output,
       longMetric("numOutputRows"),
-      longMetric("numInputBatches"))
+      longMetric("numInputBatches"),
+      filter)
     if (conf.usePartitionEvaluator) {
       child.executeColumnar().mapPartitionsWithEvaluator(evaluatorFactory)
     } else {

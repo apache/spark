@@ -1300,7 +1300,7 @@ class ColumnarBatchSuite extends SparkFunSuite {
     val calls = mutable.ArrayBuffer.empty[String]
     val source = new ChildrenOnlyColumnVector(StringType, Array.empty) {
       override def getUTF8String(rowId: Int): UTF8String = {
-        assert(rowId == 1, "row 0 was never requested")
+        assert(rowId == 1, "only row 1 may be requested")
         UTF8String.fromString("x ")
       }
       override def closeIfFreeable(): Unit = calls += "vector.closeIfFreeable"

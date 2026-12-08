@@ -25,8 +25,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.datasources.CharVarcharColumnVector.mayForwardNormalizedBatch
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
 import org.apache.spark.sql.types.{StructType, UserDefinedType}
@@ -126,7 +125,7 @@ case class ArrowEvalPythonExec(
   // path is used so that the condition can skip rows, so columnar input is off.
   // The columnar writer sends an entire reader batch, even when re-encoding its values.
   // Widened CHAR values can exceed the configured byte limit; use the bounded row writer.
-  private lazy val readsNormalizedBatches = mayForwardNormalizedBatch(child)
+  private lazy val readsNormalizedBatches = FileSourceScanExec.mayForwardNormalizedBatch(child)
   override def supportsColumnar: Boolean =
     columnarInputEnabled && evalCondition.isEmpty && child.supportsColumnar &&
       !readsNormalizedBatches

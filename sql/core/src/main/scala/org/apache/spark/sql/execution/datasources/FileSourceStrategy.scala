@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import java.util.Locale
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 
 import org.apache.spark.internal.Logging
@@ -33,7 +34,8 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{PLAN_EXPRESSION, SCALAR_
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadNormalization}
 import org.apache.spark.sql.classic.Strategy
-import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
+import org.apache.spark.sql.execution.{FileSourceScanExec, GeneratePredicateHelper, SparkPlan,
+  WholeStageCodegenExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DoubleType, FloatType, StructType}
 import org.apache.spark.util.ArrayImplicits._
@@ -189,50 +191,104 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
       normalizedFilters, dataAttrs, dataAttrs, fsRelation.fileFormat.supportsStorageFilter)
   }
 
-  /** Post-scan predicates a row scan can use to reject rows before normalizing CHAR/VARCHAR. */
-  private def preNormalizationGuards(
+  /**
+   * Whether, among the leading conjuncts of the filter above a scan that can be evaluated
+   * unconditionally (see `ExprUtils.canEvaluateUnconditionally`), one that reads only columns the
+   * scan does not normalize, and is not a null check that another conjunct implies, comes before
+   * the first conjunct that reads any other column, implied null checks aside. A scan that checks
+   * top-level values under standard semantics then returns rows, see
+   * `CharVarcharReadNormalization.supportsColumnar`. This written-order rule only chooses between
+   * the batch and the row path, which return the same valid rows. It deliberately differs from
+   * the evaluation order that `preNormalizationGuards` follows, and the two may disagree.
+   */
+  private def hasFiltersBeforeChecks(
       conjuncts: Seq[Expression],
-      rawOutput: AttributeSet,
-      normalization: CharVarcharReadNormalization): Seq[Expression] = {
+      rawOutput: AttributeSet): Boolean = {
     def onRawColumns(p: Expression): Boolean =
       p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(rawOutput)
-    if (!normalization.isTopLevel) {
-      // Nested normalization stays on the existing row path. In particular, a raw cast that
-      // rejects a row must run before rebuilding a map whose padded keys may collide.
-      val (leading, following) = conjuncts.span(onRawColumns)
-      return leading ++ following.filter(p => onRawColumns(p) &&
-        ExprUtils.canEvaluateUnconditionally(p))
-    }
-    // Leave every potentially throwing predicate with its guards in FilterExec. In particular,
-    // a later comparison can imply an explicitly written IS NOT NULL: treating that check as
-    // inferred must never expose an ANSI cast or division that follows it.
-    val (safePrefix, remaining) = conjuncts.span(ExprUtils.canEvaluateUnconditionally)
-    val (leading, rest) = safePrefix.span(onRawColumns)
-    if (rest.isEmpty && remaining.isEmpty) return leading
-
-    // Stop at the first predicate that needs a checked value. Even a safe filter on another
-    // column cannot run ahead of it: it could hide a length error or an ANSI cast error.
-    // A null check implied by another predicate does not need its column's checked value.
+    val (leading, rest) =
+      conjuncts.takeWhile(ExprUtils.canEvaluateUnconditionally).span(onRawColumns)
     lazy val impliedNotNull = constructIsNotNullConstraints(
       ExpressionSet(conjuncts.filterNot(_.isInstanceOf[IsNotNull])), Nil)
     def isImpliedNullCheck(p: Expression): Boolean =
       p.isInstanceOf[IsNotNull] && impliedNotNull.contains(p)
-    val guards = leading ++ rest.takeWhile {
-      case p @ IsNotNull(_: Attribute) => onRawColumns(p) || isImpliedNullCheck(p)
+    (leading ++ rest.takeWhile {
+      case p: IsNotNull => onRawColumns(p) || isImpliedNullCheck(p)
       case p => onRawColumns(p)
-    }.filter(onRawColumns)
+    }).exists(p => onRawColumns(p) && !isImpliedNullCheck(p))
+  }
 
-    // FilterExec can defer an inferred null check to the conjunct that reads its column.
-    // Moving IS NOT NULL(k) alone ahead of CAST(c AS INT) would hide its error on NULL k.
-    lazy val guardedColumns = AttributeSet(guards.filterNot(isImpliedNullCheck))
+  // An attribute, or a field of a struct, or of the structs of an array, in it.
+  @tailrec
+  private def isExtractOnly(e: Expression): Boolean = e match {
+    case _: Attribute => true
+    case g: GetStructField => isExtractOnly(g.child)
+    case g: GetArrayStructFields => isExtractOnly(g.child)
+    case _ => false
+  }
+
+  /**
+   * The conjuncts of the filter above a row scan that normalizes CHAR/VARCHAR values, and the null
+   * checks it evaluates, that the scan evaluates on its raw columns before it normalizes. They are
+   * the ones the filter evaluates first, in the order in which it evaluates them, up to the first
+   * one that reads a normalized value, so the scan drops a row only where the filter would, after
+   * the same ones ran on the row in the same order. The order is taken from the filter itself,
+   * see `GeneratePredicateHelper.filterEvaluation`, as with the flag off, where a conjunct that
+   * reads a normalized value evaluates the normalization and can fail when it can. A null check on
+   * a normalized column, or on a field of one, reads only whether the raw value is NULL, which the
+   * normalization keeps, so the scan can evaluate it. Top-level padding cannot fail, so a scan
+   * that pads also takes the later raw steps that cannot raise, past steps that read a padded
+   * value and cannot raise either, up to the first step that can raise.
+   */
+  private def preNormalizationGuards(
+      conjuncts: Seq[Expression],
+      scanOutput: Seq[Attribute],
+      normalization: CharVarcharReadNormalization,
+      compiled: Boolean): Seq[Expression] = {
+    if (conjuncts.isEmpty) return Nil
+    val output = AttributeSet(scanOutput)
+    val normalized = AttributeSet(normalization.columns.map(column => scanOutput(column.ordinal)))
+    def checksNullOnly(p: Expression): Boolean = p match {
+      case IsNotNull(e) => isExtractOnly(e)
+      case _ => false
+    }
+    def onOutput(p: Expression): Boolean =
+      p.deterministic && !p.containsPattern(PLAN_EXPRESSION) && p.references.subsetOf(output)
+    def onRawColumns(p: Expression): Boolean =
+      onOutput(p) && (!p.references.exists(normalized.contains) || checksNullOnly(p))
+    // Top-level padding cannot fail. Checks can, and so can nested padding, for example when two
+    // map keys become equal after padding.
+    val canFail = normalization.mode == CharVarcharReadMode.Check || !normalization.isTopLevel
+    def mayRaise(p: Expression): Boolean = !ExprUtils.canEvaluateUnconditionally(p) ||
+      (canFail && p.references.exists(normalized.contains) && !checksNullOnly(p))
+
     val conf = SQLConf.get
-    val dropNull = remaining.isEmpty &&
-      conf.wholeStageEnabled && conf.legacyFilterShortCircuitOnNullConjunct
-    guards.collect {
-      case p if !isImpliedNullCheck(p) || p.references.subsetOf(guardedColumns) =>
-        // FALSE decides an AND, but NULL does not. Only the legacy codegen behavior drops the
-        // row at a NULL conjunct without evaluating the rest of the predicate.
-        if (p.nullable && !dropNull) Coalesce(Seq(p, Literal.TrueLiteral)) else p
+    val condition = conjuncts.reduce(expressions.And)
+    val evaluation =
+      GeneratePredicateHelper.filterEvaluation(condition, scanOutput, compiled, conf, mayRaise)
+    val (leading, rest) = evaluation.steps.span(step => onRawColumns(step.predicate))
+    val guards = if (canFail) {
+      leading
+    } else {
+      // A step that reads a padded value and cannot raise is left to the filter. A later raw
+      // step that cannot raise drops only rows that the filter drops too, before any error, since
+      // every step until then cannot raise either.
+      leading ++ rest.takeWhile(step => !mayRaise(step.predicate) && onOutput(step.predicate))
+        .filter(step => onRawColumns(step.predicate))
+    }
+    if (guards.length == evaluation.steps.length && !evaluation.nullDropsRow) {
+      // The guards are the whole filter, so their AND drops the rows that the filter drops,
+      // the NULL ones included, after evaluating all of them, as the filter does.
+      guards.map(_.predicate)
+    } else {
+      guards.map { step =>
+        if (step.canBeNull) {
+          // A NULL guard passes the row only if the filter still evaluates the rest on it.
+          Coalesce(Seq(step.predicate, Literal(!evaluation.nullDropsRow)))
+        } else {
+          step.predicate
+        }
+      }
     }
   }
 
@@ -433,21 +489,46 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
         }
       val normalizationWithoutChecked = normalizationFor(outputWithoutChecked)
 
-      // Top-level padding cannot fail a length check. Nested padding can still fail, for
-      // example when two map keys become equal after padding.
-      val preNormalizationFilters = normalizationWithoutChecked.toSeq
-        .filterNot(norm => norm.mode == CharVarcharReadMode.Padding && norm.isTopLevel)
-        .flatMap { norm =>
-          val rawOutput = AttributeSet(outputWithoutChecked) --
-            norm.columns.map(column => outputWithoutChecked(column.ordinal))
-          preNormalizationGuards(afterScanFilters.toSeq, rawOutput, norm)
-        }
+      // Reconstruct the public metadata struct, including its field names and nullability.
+      val metadataProjection = metadataStructOpt.map { metadata =>
+        val fields = metadata.dataType.asInstanceOf[StructType].fields.map { field =>
+          metadataColumnsByName(field.name).withName(field.name).withNullability(field.nullable)
+        }.toImmutableArraySeq
+        // SPARK-41151: the file metadata struct is not nullable.
+        val alias = Alias(KnownNotNull(CreateStruct(fields)), FileFormat.METADATA_NAME)(
+          exprId = metadata.exprId)
+        (alias, fields)
+      }
+      // The filter above a normalizing scan reads the flattened metadata columns, as the scan
+      // does, see below, so the batch decision and the guards judge its conjuncts in that form.
+      val metadataAboveFilter =
+        metadataProjection.filter(_ => normalizationWithoutChecked.isDefined)
+      def rebindMetadata(filters: Seq[Expression]): Seq[Expression] = metadataAboveFilter match {
+        case Some((alias, fields)) =>
+          filters.map(_.transformDown {
+            case GetStructField(a: Attribute, i, _) if a.exprId == alias.exprId => fields(i)
+            case a: Attribute if a.exprId == alias.exprId => alias.child
+          })
+        case None => filters
+      }
+      val normalizedScanFilters = rebindMetadata(afterScanFilters.toSeq)
 
-      // Storage filters need a batch read. Normalizing nested values or filtering rows before
-      // checking their lengths requires a row read (see FileSourceScanExec.supportsColumnar).
+      val filtersBeforeChecks = normalizationWithoutChecked.exists { norm =>
+        val rawOutput = AttributeSet(outputWithoutChecked) --
+          norm.columns.map(column => outputWithoutChecked(column.ordinal))
+        hasFiltersBeforeChecks(normalizedScanFilters, rawOutput)
+      }
+      // Whether whole-stage codegen compiles the filter above a normalizing scan. A scan that
+      // checks values returns rows when it does not, see `CharVarcharReadNormalization`.
+      val filterCompiles = normalizationWithoutChecked.isEmpty ||
+        normalizedScanFilters.isEmpty || WholeStageCodegenExec.compiles(
+          SQLConf.get, normalizedScanFilters, Seq(outputWithoutChecked.toStructType))
+
+      // Storage filters need a batch read. Normalizing nested values, or filtering rows before
+      // checking their lengths, requires a row read (see FileSourceScanExec.supportsColumnar).
       val normalizesRowsOnly = normalizationWithoutChecked.exists { norm =>
         !CharVarcharColumnVector.canWrap(
-          fsRelation.fileFormat, norm, preNormalizationFilters.nonEmpty)
+          fsRelation.fileFormat, norm, filtersBeforeChecks, filterCompiles)
       }
       val storageFilters = if (normalizesRowsOnly) Nil else storageFiltersFor(
         normalizedFilters, fsRelation, readDataColumns, readerDataColumns.toStructType)
@@ -494,6 +575,39 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           }
         }
 
+      // A normalizing scan and its filter must agree on the flattened metadata and checked-column
+      // layout. Keep the metadata projection above that filter: on fallback it would otherwise
+      // copy a whole row and normalize columns the filter never reads.
+      val postScanFilters = StorageFilterPlanning.skipCheckedRows(
+        afterScanFilters.toSeq, storageFilters, storageFilterCheckedColumn)
+      val scanFilters = rebindMetadata(postScanFilters)
+      // A row scan evaluates these guards on its raw columns before it normalizes, so it does not
+      // normalize the rows they reject. A batch scan ignores them and normalizes a value when it
+      // is read: only the values the filter above it reads and, for the rows it keeps, the values
+      // later operators read, when the filter is compiled into the scan's whole-stage stage, and
+      // also when that stage falls back at run time, since the filter then reads the rows of the
+      // batch before they are copied (see `ColumnarToRowExec.executeWithFilter`). When the filter
+      // is not compiled into that stage, a scan that checks values returns rows (see
+      // `filterCompiles`), and a scan that only pads pads every value, since the rows taken from
+      // the batch carry every column.
+      def guards(compiled: Boolean): Seq[Expression] = scanNormalization.toSeq.flatMap { norm =>
+        preNormalizationGuards(scanFilters, outputAttributes, norm, compiled)
+      }
+      val interpretedGuards = guards(compiled = false)
+      // Unlike batch eligibility, guard selection can use the final predicate and input schema,
+      // including any checked column the storage filter added. Without one, neither has changed.
+      def guardFilterCompiles: Boolean = if (storageFilterCheckedColumn.isDefined) {
+        WholeStageCodegenExec.compiles(SQLConf.get, scanFilters, Seq(outputAttributes.toStructType))
+      } else {
+        filterCompiles
+      }
+      val preNormalizationFilters = if (scanNormalization.isDefined && scanFilters.nonEmpty &&
+          guardFilterCompiles) {
+        guards(compiled = true)
+      } else {
+        interpretedGuards
+      }
+
       val scan =
         FileSourceScanExec(
           fsRelation,
@@ -514,34 +628,28 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
               fsRelation.sparkSession.sessionState.analyzer.resolver(attr.name, name))
           }),
           normalization = scanNormalization,
-          preNormalizationFilters = preNormalizationFilters)
+          preNormalizationFilters = preNormalizationFilters,
+          filtersBeforeChecks = filtersBeforeChecks,
+          filterCompiles = filterCompiles,
+          interpretedGuards = Option.when(preNormalizationFilters != interpretedGuards)(
+            interpretedGuards))
 
-      // extra Project node: wrap flat metadata columns to a metadata struct
-      val withMetadataProjections = metadataStructOpt.map { metadataStruct =>
-        val structColumns = metadataStruct.dataType.asInstanceOf[StructType].fields.map { field =>
-          // Construct the metadata struct the query expects to see, using the columns we previously
-          // created. Be sure to restore the proper name and nullability for each metadata field.
-          metadataColumnsByName(field.name).withName(field.name).withNullability(field.nullable)
-        }
-        // SPARK-41151: metadata column is not nullable for file sources.
-        // Here, we *explicitly* enforce the not null to `CreateStruct(structColumns)`
-        // to avoid any risk of inconsistent schema nullability
-        val metadataAlias =
-          Alias(KnownNotNull(CreateStruct(structColumns.toImmutableArraySeq)),
-            FileFormat.METADATA_NAME)(exprId = metadataStruct.exprId)
-        // Every column of the scan but the flattened metadata ones, which the struct replaces.
-        val flattenedMetadata = AttributeSet(generatedMetadataColumns ++ constantMetadataColumns)
-        execution.ProjectExec(
-          outputAttributes.filterNot(flattenedMetadata.contains) :+ metadataAlias, scan)
-      }.getOrElse(scan)
+      def withPostScanFilter(input: SparkPlan): SparkPlan =
+        scanFilters.reduceOption(expressions.And).fold(input)(execution.FilterExec(_, input))
 
-      // The offered conjuncts are skipped on the rows the reader marks as checked. They are matched
-      // by `ExpressionSet`, since `storageFilters` carry the relation's column names.
-      val postScanFilters = StorageFilterPlanning.skipCheckedRows(
-        afterScanFilters.toSeq, storageFilters, storageFilterCheckedColumn)
+      def withMetadata(input: SparkPlan): SparkPlan = metadataProjection.fold(input) {
+        case (alias, _) =>
+          val flattened = AttributeSet(generatedMetadataColumns ++ constantMetadataColumns)
+          execution.ProjectExec(input.output.filterNot(flattened.contains) :+ alias, input)
+      }
+      val withMetadataAndFilter = if (metadataAboveFilter.isDefined) {
+        withMetadata(withPostScanFilter(scan))
+      } else {
+        withPostScanFilter(withMetadata(scan))
+      }
+
       // bottom-most filters are put in the left of the list.
-      val finalFilters = postScanFilters.reduceOption(expressions.And).toSeq ++ stayUpFilters
-      val withFilter = finalFilters.foldLeft(withMetadataProjections)((plan, cond) => {
+      val withFilter = stayUpFilters.foldLeft(withMetadataAndFilter)((plan, cond) => {
         execution.FilterExec(cond, plan)
       })
       val withProjections = if (projects == withFilter.output) {
