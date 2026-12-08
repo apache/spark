@@ -88,7 +88,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     } finally Utils.deleteRecursively(dir)
   }
 
-  /** Encodes `df` as a single data file using only the format's default write options. */
+  /** Encodes `df` as a single data file with no extra write options. */
   protected final def encodeFile(df: DataFrame): Array[Byte] = encodeFile(df, Map.empty)
 
   // ----- archive-format hooks (bound by e.g. TarArchiveReadBase) -------------
@@ -108,7 +108,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   /**
    * Whether [[writeArchiveFailingAfterFirstEntry]] is supported, gating the mid-advance
-   * corrupt-skip regression test. From the container trait.
+   * corrupt-skip regression tests of the JSON and XML bases. From the container trait.
    */
   protected def supportsMidAdvanceFailure: Boolean
 
@@ -157,7 +157,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   /**
    * Whether this format can represent nested/complex types (struct/array/map). Gates the shared
-   * complex-type round-trip test; JSON keeps it, CSV overrides it to false.
+   * complex-type round-trip test; only CSV overrides it to false.
    */
   protected def supportsComplexTypes: Boolean = true
 
@@ -184,22 +184,22 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
    * Whether default (non-merge) inference samples a single file rather than scanning every input.
    * Parquet samples one part-file (SPARK-11500), so a corrupt/missing first-sampled archive fails
    * to infer instead of falling through to a readable one; ORC takes the schema of the first
-   * readable file. The streaming formats scan all inputs.
+   * readable file. The streaming formats scan all inputs, except Avro, which stops at the first
+   * writer schema it reads and excludes the widening test via [[excluded]].
    */
   protected def inferenceSamplesOneFile: Boolean = false
 
   /**
    * Whether this format unpacks each archive entry to a local temp file before reading it (Parquet
-   * and ORC need random access), as opposed to streaming entries. Gates the shared tests that
-   * exercise the localize path: per-entry corrupt handling during inference and read, and the
-   * differing-field read.
+   * and ORC need random access), as opposed to streaming entries. Gates the shared localize-path
+   * tests, such as per-entry corrupt handling during inference and read.
    */
   protected def localizesEntries: Boolean = false
 
   /**
-   * Prefix of the per-entry temp dir a [[localizesEntries]] format unpacks each entry into (e.g.
-   * `parquet-archive`); its inference variant is `<prefix>-infer`. Gates the shared temp-dir
-   * cleanup tests.
+   * Prefix of the temp dir a [[localizesEntries]] format unpacks an archive's entries into (e.g.
+   * `parquet-archive`); its inference variant is `<prefix>-infer`. The shared temp-dir cleanup
+   * tests look for dirs with this prefix.
    */
   protected def archiveTempDirPrefix: String = ""
 
@@ -664,7 +664,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("a corrupt archive cleans up its inference temp dir rather than leaking it") {
-      // Inference localizes entries too, on a worker without a TaskContext; a corrupt archive
+      // Inference localizes entries too, on a thread without a TaskContext; a corrupt archive
       // throws during that eager localize and must not leak the inference temp dir.
       withArchiveFile(corruptArchiveExtension) { archive =>
         writeCorruptArchive(archive)

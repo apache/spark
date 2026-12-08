@@ -301,8 +301,9 @@ object MultiLineJsonDataSource extends JsonDataSource {
     val ignoreCorruptFiles = parsedOptions.ignoreCorruptFiles
     val ignoreMissingFiles = parsedOptions.ignoreMissingFiles
 
-    // An archive entry's stream is only valid until the shared cursor advances, so each document
-    // must be consumed before the next is pulled; `JsonInferSchema.infer` does.
+    // An entry's stream is only valid until the archive moves on: tar and 7z share one cursor, and
+    // zip closes the stream when the next entry is opened. So each document must be consumed
+    // before the next is pulled; `JsonInferSchema.infer` does.
     val docs: RDD[InputStream] = baseRdd.mapPartitions { streams =>
       // Lazy, so the glob is compiled at most once per partition and only if it has an archive.
       lazy val archivePathFilter =
@@ -335,10 +336,12 @@ object MultiLineJsonDataSource extends JsonDataSource {
 
   /**
    * Builds one input's document iterator, catching a missing/corrupt error when the ignore flags
-   * are set. `readArchiveEntries` advances to later entries lazily, so a corrupt later entry throws
-   * on `hasNext`, not at construction; the returned iterator catches both. A construction failure
-   * skips the whole input; a mid-advance failure keeps the entries already yielded and skips only
-   * the remainder of the archive.
+   * are set. `readArchiveEntries` advances to later entries lazily, so a failure while advancing
+   * the archive cursor (e.g. a corrupt tar header) throws on `hasNext`, not at construction; the
+   * returned iterator catches both. A construction failure skips the whole input; a mid-advance
+   * failure keeps the entries already yielded and skips only the remainder of the archive. A zip
+   * entry is read only when its document is parsed, so a corrupt one fails there instead, and
+   * `JsonInferSchema` skips just that document under `ignoreCorruptFiles`.
    */
   private def skipInputOnError(
       inputPath: String,

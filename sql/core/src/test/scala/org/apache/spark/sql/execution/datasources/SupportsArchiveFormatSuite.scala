@@ -40,7 +40,8 @@ import org.apache.spark.sql.catalyst.FileSourceOptions
 /**
  * Unit tests for the streaming [[SupportsArchiveFormat]] engine: `isArchivePath` dispatch and
  * `readArchiveEntries` (entry ordering, gzip handling, dir/dotfile skipping, lazy advance, the
- * non-closing entry stream, and cleanup). Nothing here touches local disk -- entries are streams.
+ * non-closing entry stream, and cleanup). No entry is unpacked to local disk -- entries are
+ * streams.
  */
 class SupportsArchiveFormatSuite extends SparkFunSuite {
 
@@ -99,8 +100,8 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
 
   /**
    * Writes a zip with one STORED (uncompressed) entry that uses a data descriptor: general-purpose
-   * bit 3 is set and the local header's crc/size fields are zeroed, so the real values live only in
-   * the trailing data descriptor.
+   * bit 3 is set and the local header's crc/size fields are zeroed, so the real values live in the
+   * trailing data descriptor and in the central directory, where `ZipFile` reads them.
    */
   private def writeStoredEntryWithDataDescriptor(file: File, name: String, body: String): Unit = {
     val nameBytes = name.getBytes(StandardCharsets.UTF_8)
@@ -568,6 +569,8 @@ class SupportsArchiveFormatSuite extends SparkFunSuite {
   }
 
   // ----- 7z -----------------------------------------------------------------
+  // 7z keeps its entry index at the end of the file, so the reader seeks, as it does for zip;
+  // tar is read forward.
 
   test("readArchiveEntries: empty 7z yields empty iterator") {
     withTempDir { dir =>

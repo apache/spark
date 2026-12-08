@@ -29,9 +29,10 @@ import org.apache.spark.sql.types.{NullType, StringType}
 /**
  * Binds [[ArchiveReadSuiteBase]]'s file-format hooks to JSON. JSON opts into the shared
  * schema-inference and complex-type tests (see `supportsSchemaInference`/`supportsComplexTypes`),
- * and adds the JSON-specific tests with no format-agnostic analogue: NullType canonicalization,
- * field-union/null-in-loose merging, and multi-line documents. Reusable across archive formats: a
- * `JSON<Container>ArchiveReadSuite` mixes this in alongside the archive-format trait.
+ * and adds JSON-specific tests with no format-agnostic analogue, such as NullType
+ * canonicalization, field-union/null-in-loose merging, and multi-line documents. Reusable across
+ * archive formats: a `JSON<Container>ArchiveReadSuite` mixes this in alongside the archive-format
+ * trait.
  */
 trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
 

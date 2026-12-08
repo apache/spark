@@ -244,7 +244,7 @@ object OrcUtils extends Logging {
   /**
    * Reads ORC entry schemas from one archive.
    *
-   * @param stopAtFirst when true, returns just the first entry's schema (sample-one); otherwise
+   * @param stopAtFirst when true, returns just the first schema found (sample-one); otherwise
    *                    reads every entry so a corrupt entry fails the whole archive.
    */
   private def readArchiveSchemas(
@@ -270,7 +270,7 @@ object OrcUtils extends Logging {
       }
       if (stopAtFirst) schemas.take(1).toList else schemas.toList
     } catch {
-      // A corrupt container throws IOException at open; a corrupt entry footer throws
+      // A corrupt container throws IOException; a corrupt entry footer throws
       // cannotReadFooterForFileError, whose root cause is also an IOException.
       case e: Exception if ignoreMissingFiles &&
           ExceptionUtils.getThrowables(e).exists(_.isInstanceOf[FileNotFoundException]) =>

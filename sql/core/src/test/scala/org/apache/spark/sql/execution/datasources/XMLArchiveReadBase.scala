@@ -27,9 +27,9 @@ import org.apache.spark.sql.types.StringType
 /**
  * Binds [[ArchiveReadSuiteBase]]'s file-format hooks to XML. XML opts into the shared
  * schema-inference and complex-type tests (see `supportsSchemaInference`/`supportsComplexTypes`),
- * and adds the XML-specific tests with no format-agnostic analogue: multi-line records, attributes,
- * and single-line mode. Records are delimited by a `rowTag` (here `row`), so a single `rowTag` is
- * used for both writing and reading. Reusable across archive formats: a
+ * and adds XML-specific tests with no format-agnostic analogue, such as multi-line records,
+ * attributes, and single-line mode. Records are delimited by a `rowTag` (here `row`), so a single
+ * `rowTag` is used for both writing and reading. Reusable across archive formats: a
  * `XML<Container>ArchiveReadSuite` mixes this in alongside the archive-format trait.
  */
 trait XMLArchiveReadBase extends ArchiveReadSuiteBase {

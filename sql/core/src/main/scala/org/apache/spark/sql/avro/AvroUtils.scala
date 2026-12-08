@@ -87,7 +87,8 @@ private[sql] object AvroUtils extends Logging {
     val avroSchema = parsedOptions.schema
       .getOrElse {
         val fileSourceOptions = new FileSourceOptions(CaseInsensitiveMap(options))
-        // Avro does not merge schemas; the first readable writer schema wins, archives first.
+        // Avro does not merge schemas; the first schema found wins, archives before loose files.
+        // Only the first entry of each archive is tried; later entries are never read.
         val (archives, nonArchives) = if (fileSourceOptions.archiveFormatEnabled) {
           files.partition(f => SupportsArchiveFormat.isArchivePath(f.getPath))
         } else {
@@ -236,12 +237,12 @@ private[sql] object AvroUtils extends Logging {
   }
 
   /**
-   * Infers an Avro schema from archives by reading the writer schema from the first readable
-   * archive entry's Avro header via a forward-only [[DataFileStream]] -- the archive is streamed,
-   * never unpacked to disk, and records are never scanned. Mirrors [[inferAvroSchemaFromFiles]]:
-   * schema evolution is not supported, so the first readable writer schema (across the archives,
-   * then any loose files) is used for the whole dataset, and archives past the first readable one
-   * are never opened.
+   * Infers an Avro schema from archives by reading the writer schema from the Avro header of an
+   * archive's first entry via a forward-only [[DataFileStream]] -- the archive is streamed, never
+   * unpacked to disk, and records are never scanned. Mirrors [[inferAvroSchemaFromFiles]]: schema
+   * evolution is not supported, so the first schema found (across the archives, then any loose
+   * files) is used for the whole dataset, and archives past the one that yields it are never
+   * opened.
    */
   private def inferAvroSchemaFromArchives(
       archives: Seq[FileStatus],
@@ -263,11 +264,12 @@ private[sql] object AvroUtils extends Logging {
   }
 
   /**
-   * Reads the Avro writer schema of `path`'s first readable entry from its [[DataFileStream]]
-   * header (records are never scanned), then closes the archive without reading further entries.
-   * Returns `None` for an empty archive, or for a missing/corrupt archive under the respective
-   * ignore flag. Because only the first entry is read, a corrupt later entry never affects
-   * inference -- matching [[inferAvroSchemaFromFiles]], which stops at the first readable file.
+   * Reads the Avro writer schema of `path`'s first entry that is not skipped from its
+   * [[DataFileStream]] header (records are never scanned), then closes the archive without reading
+   * further entries. Returns `None` for an archive with no such entry, or for a missing/corrupt
+   * archive under the respective ignore flag. Because only the first entry is read, a corrupt later
+   * entry never affects inference -- matching [[inferAvroSchemaFromFiles]], which stops at the
+   * first readable file.
    */
   private def firstArchiveEntrySchema(
       path: Path,
