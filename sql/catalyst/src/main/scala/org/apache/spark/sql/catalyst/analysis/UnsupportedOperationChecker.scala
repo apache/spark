@@ -767,7 +767,9 @@ object UnsupportedOperationChecker extends Logging {
    * Unlike the checks in [[checkForStreaming]], which run when the query is analyzed, this one
    * runs when the execution of each run starts, or at its first micro-batch if that fails, on the
    * optimized streaming plan, in which every source is still its relation, so its join keys and
-   * conditions are the ones eviction uses whichever sources have data. The session has the confs
+   * conditions are the ones eviction uses whichever sources have data. If the optimization of the
+   * streaming plan fails there too, it reads that micro-batch's own plan, whose verdict can then
+   * depend on which sources have data. The session has the confs
    * that the checkpoint records, so a query restarted from a checkpoint written before this check
    * reads its legacy conf as true and only logs a warning.
    */

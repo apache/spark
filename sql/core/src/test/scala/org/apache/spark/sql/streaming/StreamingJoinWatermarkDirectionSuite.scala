@@ -430,6 +430,21 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       CheckNewAnswer((2, 51L)))
   }
 
+  // The right input reaches the join without its watermarked column, but still has a watermark
+  // below it, so the check reads the left input of the inner join.
+  test("inner join on a key computed from the right event time that the join does not read") {
+    val (leftInput, rightInput, accepted) = joinOnPrunedEventTime("+", "inner")
+    testStream(accepted)(
+      AddData(leftInput, (1, 15, 0)),
+      AddData(rightInput, (1, 5, 0)),
+      CheckNewAnswer((1, 15L, 15L)))
+    val (backwardLeftInput, _, rejected) = joinOnPrunedEventTime("-", "inner")
+    testStream(rejected)(
+      AddData(backwardLeftInput, (1, 35, 0)),
+      StartStream(),
+      expectRejection("Stream-stream INNER join", leftStateUnbounded))
+  }
+
   // A right row at 45 seconds is not late at a watermark of 40 seconds, but its key, 35 seconds,
   // can equal a left row that eviction already output with NULLs.
   test("a key shifted backward from the right event time that the join does not read does not " +
@@ -709,6 +724,19 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       AddData(leftInput, (1, 45, 0)),
       StartStream(),
       expectRejection("Stream-stream INNER join", leftStateUnbounded, "by the equality"))
+  }
+
+  // Eviction takes its ordinal from rt, so a later left row just above the watermark, which is
+  // not late, has a key at or below it, and can miss an evicted right row.
+  test("inner join with watermarks on both inputs on a key shifted backward from the left event " +
+      "time is rejected") {
+    val (_, rightInput, left, right) = watermarkedInputs()
+    testStream(left.join(right, expr("lk = rk AND lt - INTERVAL 10 SECONDS = rt"), "inner"))(
+      AddData(rightInput, (1, 45, 0)),
+      StartStream(),
+      expectRejection("Stream-stream INNER join",
+        "without a watermark on the left input that bounds the state of the right input",
+        "by the equality"))
   }
 
   // The test runs it as a query whose checkpoint records the legacy conf. If eviction stops

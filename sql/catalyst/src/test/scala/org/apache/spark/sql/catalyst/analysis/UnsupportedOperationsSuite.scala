@@ -1328,6 +1328,14 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         new TestStreamingRelation(Seq(rightKey, rd)), joinType = Inner,
         condition = Some(leftKey === rightKey && ld === plusSeconds(rd, -10))),
       OutputMode.Append())
+    // Eviction takes its ordinal from rb, the first watermarked right key, so the left watermark
+    // must bound the right state.
+    assertNotSupportedInStreamingPlan(
+      "Inner join with watermarks on both inputs on lb - 10 seconds = rb",
+      keyedJoin(Inner, plusSeconds(lbw, -10) === rbw), OutputMode.Append(),
+      Seq("Stream-stream INNER join",
+        "without a watermark on the left input that bounds the state of the right input"),
+      condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
     // Later right rows without a watermark can be arbitrarily late, which the query accepts.
     assertSupportedInStreamingPlan(
       "Inner join with a watermark only on the left input on lb = rd - 10 seconds",

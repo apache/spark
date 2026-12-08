@@ -202,11 +202,13 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * can also be a column that the input computes before the join, in a Project or an Aggregate
    * below it. Its base must be the first watermarked column of the output, or a column that it
    * renames. The lookup passes through any other unary node whose child outputs the column, since
-   * a node that changes a column's values gives it a new expression ID. It stops at an Expand,
-   * whose projections can change a column per row under the same ID, except for the windows of a
-   * sliding window, and at any other node except a Union, whose children must each compute the
-   * key from the column at the position that late-row filtering compares, or, when the join
-   * filters no late rows of the input, from their own event time.
+   * a node that changes a column's values almost always gives it a new expression ID. It stops at
+   * the two that do not: an Expand, whose projections can change a column per row under the same
+   * ID, except for the windows of a sliding window, and an Aggregate for a session window, whose
+   * merging changes a grouped session window's values under the same ID. It also stops at any
+   * other node except a Union, whose children must each compute the key from the column at the
+   * position that late-row filtering compares, or, when the join filters no late rows of the
+   * input, from their own event time.
    *
    * The input is a child of a join in an optimized plan, whose keys eviction uses. So the key has
    * no cast to the type that its input already has, and no interval subtraction, which the

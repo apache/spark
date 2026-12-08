@@ -55,11 +55,13 @@ private[sql] object StreamStreamJoinWatermarkDirectionStartupCheck extends Loggi
       plan: LogicalPlan,
       offsetLogMetadata: Option[OffsetSeqMetadataBase],
       startTimeMs: Long): Boolean = {
-    val conf = ExternalLookupJoinStartupCheck.startupConf(session, offsetLogMetadata)
-    if (!conf.isUnsupportedOperationCheckEnabled ||
+    // The offset log does not record the unsupported operation check, and the plan's joins need
+    // no conf, so the gates read the session's conf.
+    if (!session.sessionState.conf.isUnsupportedOperationCheckEnabled ||
         !UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck(plan)) {
       return true
     }
+    val conf = ExternalLookupJoinStartupCheck.startupConf(session, offsetLogMetadata)
     session.withActive {
       SQLConf.withExistingConf(conf) {
         // This repeats the optimization of ExternalLookupJoinStartupCheck on the same plan, on

@@ -167,7 +167,10 @@ class IncrementalExecution(
     // keys that eviction uses. It reads the optimized streaming plan, not this micro-batch's: a
     // source without data in this micro-batch is an empty relation, into which the optimizer
     // folds the columns that the input computes above it, so the verdict would depend on which
-    // sources have data.
+    // sources have data. When the optimization of the streaming plan fails here too, it reads
+    // this micro-batch's own plan after logging a warning, and its verdict can then depend on
+    // which sources have data, for example rejecting a correct join whose computed key the
+    // optimizer folded into an empty input.
     if (isFirstBatch && !watermarkDirectionCheckedAtStart &&
         sparkSession.sessionState.conf.isUnsupportedOperationCheckEnabled &&
         UnsupportedOperationChecker.hasStreamStreamJoinWithWatermarkDirectionCheck(

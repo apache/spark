@@ -1425,7 +1425,8 @@ class MicroBatchExecution(
         isRealTimeMode = trigger.isInstanceOf[RealTimeTrigger],
         pushedFilterRewrites = pushedFilterRewrites,
         watermarkDirectionCheckedAtStart = watermarkDirectionCheckedAtStart,
-        streamingPlanForChecks = if (execCtx.previousContext.isEmpty) {
+        streamingPlanForChecks = if (execCtx.previousContext.isEmpty &&
+            !watermarkDirectionCheckedAtStart) {
           Some(MicroBatchExecution.withBatchTimestamp(
             logicalPlan, execCtx.offsetSeqMetadata.batchTimestampMs))
         } else {

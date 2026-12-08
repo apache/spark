@@ -1375,8 +1375,12 @@ its event-time column or the end of its window, optionally shifted forward by a 
 another condition must bound this input's side from below by such a column, as for outer joins
 below. Otherwise, a later row of the other input that is within its watermark delay can miss a row
 that the join already removed, so the join loses that match, and a query that does not meet this
-fails when it starts. An inner join with a watermark on only one input, or without an equality on a
-watermarked column, is not checked.
+fails when it starts. The check does not cover an inner join with a watermark on only one input, or
+without an equality on a watermarked column, although such a join can lose matches too: a later row
+of an input without a watermark can miss rows that the join already removed, and a range condition
+on a column other than the event time can let the join remove rows that a later row still matches.
+To keep every match of such a join, define watermarks on both inputs and join on an equality of
+their event-time columns, or bound each input's event-time column by a range condition.
 
 ##### Outer Joins with Watermarking
 While the watermark + event-time constraints is optional for inner joins, for outer joins

@@ -174,10 +174,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   row by that equality alone, so a later row of the other input that is not late can miss an
   evicted row, and the join loses that match. For example, an inner join on
   `leftTime = rightTime - INTERVAL 10 SECONDS` with watermarks on both inputs is rejected; write it
-  as `leftTime + INTERVAL 10 SECONDS = rightTime` instead. Inner joins with a watermark on only one
-  input, or without an equality on a watermarked column, are not checked, and keep running as
-  before, also when their state grows without bound. A query restarted from a checkpoint written by
-  an earlier version keeps running and only logs a warning, as described below.
+  as `leftTime + INTERVAL 10 SECONDS = rightTime` instead. The check does not cover inner joins with
+  a watermark on only one input, or without an equality on a watermarked column, which keep running
+  as before, although they can lose matches too: a later row of an input without a watermark can
+  miss rows that eviction already removed, and a range condition on a column other than the event
+  time can let eviction remove rows that a later row still matches. To keep every match of such a
+  join, define watermarks on both inputs and join on an equality of their event-time columns, or
+  bound each input's event-time column by a range condition. A query restarted from a checkpoint
+  written by an earlier version keeps running and only logs a warning, as described below.
 
   The check also rejects some correct joins whose keys it cannot prove bounded, such as a key
   computed by a UDF of the event time, an event time shifted by a column, or a key that the input
