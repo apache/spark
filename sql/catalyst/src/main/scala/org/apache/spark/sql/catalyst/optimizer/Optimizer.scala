@@ -1708,21 +1708,18 @@ object ColumnPruning extends Rule[LogicalPlan] {
         !w.query.outputSet.subsetOf(w.references) =>
       w.withPrunedQuery(prunedChild(w.query, w.references))
 
-    // prune unrequired references, including child columns the generator no longer reads
-    case p @ Project(_, g: Generate)
-        if p.references != g.outputSet ||
-          !g.child.outputSet.subsetOf(p.references ++ g.generator.references) =>
-      val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
-      val newChild = prunedChild(g.child, requiredAttrs)
-      val unrequired = g.generator.references -- p.references
-      val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
-        .map(_._2)
-      p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+    // prune unrequired references
+    case p @ Project(_, g: Generate) if p.references != g.outputSet => prunedGenerate(p, g)
 
     // prune unrequired nested fields from `Generate`.
     case GeneratorNestedColumnAliasing(rewrittenPlan) => rewrittenPlan
 
-    // Nothing left to prune: the Generate case above already ran the generic case's check.
+    // prune child columns the generator no longer reads, as the generic case below would
+    case p @ Project(_, g: Generate)
+        if !g.child.outputSet.subsetOf(p.references ++ g.generator.references) =>
+      prunedGenerate(p, g)
+
+    // Nothing left to prune: the Generate cases above already ran the generic case's check.
     case p @ Project(_, _: Generate) => p
 
     // Pass through only the columns of the child of a Python UDF evaluation that the parent uses,
@@ -1847,6 +1844,16 @@ object ColumnPruning extends Rule[LogicalPlan] {
     } else {
       c
     }
+
+  /** Prunes a Generate's child to the columns its generator or `p` reads, recomputing the index. */
+  private def prunedGenerate(p: Project, g: Generate): Project = {
+    val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
+    val newChild = prunedChild(g.child, requiredAttrs)
+    val unrequired = g.generator.references -- p.references
+    val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
+      .map(_._2)
+    p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+  }
 
   /**
    * The Project before Filter is not necessary but conflict with PushPredicatesThroughProject,

@@ -1246,6 +1246,37 @@ class GeneratorFunctionSuite extends SharedSparkSession {
         Row(1, "x", 0L) :: Row(1, "x", 1L) :: Nil)
     }
   }
+
+  test("SPARK-62702: nested column aliasing keeps the other child columns of a generator") {
+    // Plan change validation fails the query if the Generate drops a column its parent reads.
+    withSQLConf(
+        SQLConf.PLAN_CHANGE_VALIDATION.key -> "true",
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      withTempPath { path =>
+        withTempView("t") {
+          sql("SELECT named_struct('x', id, 'y', id + 1, 'z', id + 2) AS s, " +
+            "array(id, 10) AS arr, id AS k, id * 2 AS u FROM range(2)")
+            .write.parquet(path.getCanonicalPath)
+          spark.read.parquet(path.getCanonicalPath).createOrReplaceTempView("t")
+          // The parent reads two fields of a struct column ahead of the generator's argument.
+          checkAnswer(
+            sql("SELECT s.x, s.y, item FROM t LATERAL VIEW explode(arr) g AS item"),
+            Row(0L, 1L, 0L) :: Row(0L, 1L, 10L) :: Row(1L, 2L, 1L) :: Row(1L, 2L, 10L) :: Nil)
+          // Only the generator reads them.
+          checkAnswer(
+            sql("SELECT item, k FROM t LATERAL VIEW explode(array(s.x, s.y, u)) g AS item"),
+            Row(0L, 0L) :: Row(1L, 0L) :: Row(0L, 0L) :: Row(1L, 1L) :: Row(2L, 1L) ::
+              Row(2L, 1L) :: Nil)
+          // The generator reads a constant column after them.
+          checkAnswer(
+            sql("SELECT s.x, s.y, k, item FROM (SELECT s, array(1, 2) AS arr, k FROM t) " +
+              "LATERAL VIEW explode(arr) g AS item"),
+            Row(0L, 1L, 0L, 1) :: Row(0L, 1L, 0L, 2) :: Row(1L, 2L, 1L, 1) ::
+              Row(1L, 2L, 1L, 2) :: Nil)
+        }
+      }
+    }
+  }
 }
 
 case class EmptyGenerator() extends Generator with LeafLike[Expression] {
