@@ -345,10 +345,13 @@ class SparkPlanSuite extends SharedSparkSession {
     }
     val args = scan.productIterator.map(_.asInstanceOf[AnyRef]).toArray
 
-    // Copies through `makeCopy` or `clone` share what the node planned, but not over another
-    // `Scan`. A case-class `copy` plans its own.
+    // Copies through `makeCopy`, `clone` or `doCanonicalize` share what the node planned, but not
+    // over another `Scan`. A direct case-class `copy` plans its own.
     assert(sharesPlanning(scan.makeCopy(args)))
     assert(sharesPlanning(scan.clone()))
+    assert(sharesPlanning(scan.canonicalized))
+    assert(scan.sameResult(scan.clone()))
+    assert(scan.sameResult(scan.makeCopy(args)))
     assert(!sharesPlanning(scan.makeCopy(args.updated(1, new NewBatchScan))))
     assert(!sharesPlanning(scan.copy(runtimeFilters = Nil)))
 
