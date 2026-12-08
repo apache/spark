@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Project, Sort}
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.execution.python.EvalPythonExec
+import org.apache.spark.sql.execution.python.{EvalPythonExec, EvalPythonUDTFExec}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -137,6 +137,24 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
               requiredChildOutput = g.requiredChildOutput ++ missingCols, child = newChild)
             newGen.copyTagsFrom(g)
             Some((ordering, newGen))
+          }
+        case _ => None
+      }
+    case p: EvalPythonUDTFExec =>
+      extractOrderingAndPropagateOrderingColumns(p.child) match {
+        case Some((ordering, newChild)) =>
+          if (conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE)) {
+            None
+          } else {
+            // A Python UDTF in LATERAL position joins each result row with its input row in input
+            // order. Like EvalPythonExec, it must keep the ordering columns in its output. Unlike
+            // GenerateExec it always joins through the same branch, so widening it is safe.
+            val missingCols = ordering.flatMap(_.references).distinct
+              .filterNot(p.outputSet.contains)
+            val newEval = p.withNewChildren(Seq(newChild)).asInstanceOf[EvalPythonUDTFExec]
+              .withRequiredChildOutput(p.requiredChildOutput ++ missingCols)
+            newEval.copyTagsFrom(p)
+            Some((ordering, newEval))
           }
         case _ => None
       }

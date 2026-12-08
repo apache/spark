@@ -17,13 +17,14 @@
 
 package org.apache.spark.sql.execution
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.{DataFrame, Dataset, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils._
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.{array, explode, explode_outer, posexplode, rand}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{IntegerType, StructType}
 
 class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
@@ -169,6 +170,42 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
         val shuffled = df.distinct()
         shuffled.collect()
         assert(!hasLocalSort(shuffled.queryExecution.executedPlan))
+      }
+    }
+  }
+
+  test("SPARK-61573: middle LIMIT/OFFSET preserves data ordering through a Python UDTF") {
+    assume(shouldTestPythonUDFs)
+    val udtfScript =
+      """
+        |class PlusMinusUDTF:
+        |    def eval(self, v: int):
+        |        yield v,
+        |        yield -v,
+        |""".stripMargin
+    val evalTypes = Seq(PythonEvalType.SQL_TABLE_UDF) ++
+      (if (shouldTestPandasUDFs) Seq(PythonEvalType.SQL_ARROW_TABLE_UDF) else Nil)
+    withTempView("t") {
+      1.to(10).map(v => (v, v * 2)).toDF("c1", "c2").createOrReplaceTempView("t")
+      evalTypes.foreach { evalType =>
+        val name = s"plusMinusUDTF$evalType"
+        spark.udtf.registerPython(name, createUserDefinedPythonTableFunction(
+          "PlusMinusUDTF", udtfScript, Some(StructType.fromDDL("e int")), evalType = evalType))
+        // The UDTF's output omits the sort key c1, so the rule must pass it through.
+        val df = sql(
+          s"SELECT u.e FROM (SELECT * FROM t ORDER BY c1 DESC) s, LATERAL $name(s.c1) u")
+        Seq(df.limit(2) -> Seq(Row(10), Row(-10)), df.offset(18) -> Seq(Row(1), Row(-1)))
+          .foreach { case (query, expected) =>
+            withGenerateLimitConfs() {
+              verifySortAdded(query)
+              checkAnswer(query.union(query), expected ++ expected)
+            }
+            withGenerateLimitConfs(ignoreGenerate.key -> "true") {
+              val shuffled = query.distinct()
+              shuffled.collect()
+              assert(!hasLocalSort(shuffled.queryExecution.executedPlan))
+            }
+          }
       }
     }
   }
