@@ -125,81 +125,47 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   /**
    * Builds an append query, optionally keeping expressions with failing constants in MergeRows.
    *
-   * A source filter evaluates the action condition even for matched rows, so deferred failures
-   * in the condition must stay above the anti join. Conjuncts that pass the folding check can
-   * still filter the source. For a throwable condition, only passing conjuncts written before
-   * the first rejected conjunct or before the first throwable conjunct can move, preserving
-   * evaluation order. Keep the source filter and Project when a deferred condition would expose
-   * a failable ON expression to additional rows. Subquery, aggregate and window values, and
-   * lifted UDFs in values or conditions, also keep the Project and its eager folding behavior.
-   * Python and external UDFs are lifted below MergeRows, where they would run before their guards.
-   * Later optimizer rewrites, including those for NULLIF and BETWEEN, may expose failing constants
-   * that this check cannot see. Constant arguments evaluated during code generation can also fail
-   * before any row selects the clause.
+   * Keep the source filter and Project when a retained condition would expose a failable ON
+   * expression to additional rows. Otherwise, retain failed folds in MergeRows and push eligible
+   * conjuncts below the anti join.
    */
   private def buildSingleInsertOnlyMergeQuery(
       relation: DataSourceV2Relation,
       source: LogicalPlan,
       cond: Expression,
       insertAction: InsertAction): LogicalPlan = {
-    val skipFolding =
-      !conf.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED) ||
-      SubqueryExpression.hasSubquery(insertAction) ||
-      insertAction.containsAnyPattern(WINDOW_EXPRESSION, AGGREGATE_EXPRESSION) ||
-      insertAction.assignments.exists(a => EvalOnlyWhen.hasLiftedUDF(a.value)) ||
-      insertAction.condition.exists(EvalOnlyWhen.hasLiftedUDF) ||
-      conf.optimizerExcludedRules.exists(Utils.stringToSeq(_).contains(ConstantFolding.ruleName))
+    val probeEnabled = canProbeSingleInsertAction(insertAction)
     val condition = insertAction.condition.getOrElse(TrueLiteral)
-    val foldedCondition = if (skipFolding) {
-      Some(condition)
-    } else {
+    val checkedCondition = if (probeEnabled) {
       tryFoldInsertOnlyMergeExpression(condition, isCondition = true)
-    }
-    val foldedValues = insertAction.assignments.map { assignment =>
-      if (skipFolding) {
-        Some(assignment.value)
-      } else {
-        tryFoldInsertOnlyMergeExpression(assignment.value, isCondition = false)
-      }
-    }
-
-    val (pushedCondition, remainingCondition) = if (foldedCondition.isDefined) {
-      (insertAction.condition.flatMap(_ => foldedCondition), None)
     } else {
-      val checked = splitConjunctivePredicates(condition).map { conjunct =>
-        (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
-      }
-      val pushLimit = if (condition.throwable) {
-        math.max(checked.indexWhere(_._2.isEmpty), checked.indexWhere(_._1.throwable))
+      Some(condition)
+    }
+    val checkedValues = insertAction.assignments.map { assignment =>
+      if (probeEnabled) {
+        tryFoldInsertOnlyMergeExpression(assignment.value, isCondition = false)
       } else {
-        checked.length
-      }
-      val (pushable, remaining) = checked.take(pushLimit).partition(_._2.isDefined)
-      if (pushable.isEmpty) {
-        (None, insertAction.condition)
-      } else {
-        val deferred = remaining ++ checked.drop(pushLimit)
-        (pushable.flatMap(_._2).reduceLeftOption(And), deferred.map(_._1).reduceLeftOption(And))
+        Some(assignment.value)
       }
     }
 
-    val keepProject = remainingCondition.nonEmpty && !ExprUtils.canEvaluateUnconditionally(cond)
-    val sourceCondition = if (keepProject) insertAction.condition else pushedCondition
+    val (pushedCondition, remainingCondition) = checkedCondition match {
+      case Some(checked) => (insertAction.condition.map(_ => checked), None)
+      case None => splitRejectedInsertCondition(condition)
+    }
+
+    val preserveSourceFilter =
+      remainingCondition.nonEmpty && !ExprUtils.canEvaluateUnconditionally(cond)
+    val sourceCondition = if (preserveSourceFilter) insertAction.condition else pushedCondition
     val filteredSource = sourceCondition.map { insertCond =>
-      // Filter requires BOOLEAN, while a NULL (VOID) action condition selects no rows.
-      val booleanCond = if (insertCond.dataType == NullType) {
-        Cast(insertCond, BooleanType)
-      } else {
-        insertCond
-      }
-      Filter(booleanCond, source)
+      Filter(toBooleanCondition(insertCond), source)
     }.getOrElse(source)
     val joinPlan = Join(filteredSource, relation, LeftAnti, Some(cond), JoinHint.NONE)
-    val assignments = insertAction.assignments.zip(foldedValues).map {
-      case (assignment, folded) => assignment.copy(value = folded.getOrElse(assignment.value))
+    val assignments = insertAction.assignments.zip(checkedValues).map {
+      case (assignment, checked) => assignment.copy(value = checked.getOrElse(assignment.value))
     }
 
-    if (keepProject || (remainingCondition.isEmpty && foldedValues.forall(_.isDefined))) {
+    if (preserveSourceFilter || (remainingCondition.isEmpty && checkedValues.forall(_.isDefined))) {
       val projectList = assignments.map(_.value).zip(relation.output).map { case (expr, attr) =>
         Alias(expr, attr.name)()
       }
@@ -212,19 +178,55 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
   }
 
+  /**
+   * Whether probing a single INSERT preserves its analysis and UDF evaluation guards.
+   *
+   * Subquery, aggregate and window values need Project during analysis. Python and external UDFs
+   * in values or conditions are lifted below MergeRows, where they would run before their guards.
+   */
+  private def canProbeSingleInsertAction(action: InsertAction): Boolean = {
+    conf.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED) &&
+      !SubqueryExpression.hasSubquery(action) &&
+      !action.containsAnyPattern(WINDOW_EXPRESSION, AGGREGATE_EXPRESSION) &&
+      !action.assignments.exists(a => EvalOnlyWhen.hasLiftedUDF(a.value)) &&
+      !action.condition.exists(EvalOnlyWhen.hasLiftedUDF) &&
+      !conf.optimizerExcludedRules.exists(
+        Utils.stringToSeq(_).contains(ConstantFolding.ruleName))
+  }
+
+  /**
+   * Splits a rejected INSERT condition into source predicates and predicates kept in MergeRows.
+   *
+   * Source filters also run for matched rows, so rejected conjuncts stay above the anti join.
+   * For a throwable condition, passing conjuncts can move only when written before the first
+   * rejected conjunct or before the first throwable conjunct. Retain the others in written order.
+   */
+  private def splitRejectedInsertCondition(
+      condition: Expression): (Option[Expression], Option[Expression]) = {
+    val checked = splitConjunctivePredicates(condition).map { conjunct =>
+      (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
+    }
+    val pushLimit = if (condition.throwable) {
+      math.max(checked.indexWhere(_._2.isEmpty), checked.indexWhere(_._1.throwable))
+    } else {
+      checked.length
+    }
+    val (pushable, remaining) = checked.take(pushLimit).partition(_._2.isDefined)
+    if (pushable.isEmpty) {
+      (None, Some(condition))
+    } else {
+      val deferred = remaining ++ checked.drop(pushLimit)
+      (pushable.flatMap(_._2).reduceLeftOption(And), deferred.map(_._1).reduceLeftOption(And))
+    }
+  }
+
   private def buildInsertOnlyMergeRows(
       relation: DataSourceV2Relation,
       joinPlan: LogicalPlan,
       actions: Seq[MergeAction]): MergeRows = {
     val instructions = actions.map {
       case InsertAction(cond, assignments) =>
-        val condition = cond.getOrElse(TrueLiteral)
-        val booleanCond = if (condition.dataType == NullType) {
-          Cast(condition, BooleanType)
-        } else {
-          condition
-        }
-        Keep(Insert, booleanCond, assignments.map(_.value))
+        Keep(Insert, toBooleanCondition(cond.getOrElse(TrueLiteral)), assignments.map(_.value))
       case other =>
         throw new AnalysisException(
           errorClass = "_LEGACY_ERROR_TEMP_3053",
@@ -243,6 +245,19 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       joinPlan)
   }
 
+  // NULL (VOID) conditions select no rows, but Filter and MergeRows predicates require BOOLEAN.
+  private def toBooleanCondition(condition: Expression): Expression = condition.dataType match {
+    case NullType => Cast(condition, BooleanType)
+    case _ => condition
+  }
+
+  /**
+   * Probes optimizer folding and reuses complete, stable literal folds.
+   *
+   * Later optimizer rewrites, including those for NULLIF and BETWEEN, may expose failing constants
+   * that this check cannot see. Constant arguments evaluated during code generation can also fail
+   * before any row selects the clause.
+   */
   private def tryFoldInsertOnlyMergeExpression(
       expression: Expression,
       isCondition: Boolean): Option[Expression] = {
