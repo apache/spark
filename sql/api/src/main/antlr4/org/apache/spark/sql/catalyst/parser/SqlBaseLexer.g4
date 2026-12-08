@@ -19,6 +19,8 @@ lexer grammar SqlBaseLexer;
 @header {
 import java.util.ArrayDeque;
 import java.util.Deque;
+
+import org.apache.spark.sql.internal.SqlApiConf;
 }
 
 @members {
@@ -544,7 +546,11 @@ NULL: 'NULL';
 NULLS: 'NULLS';
 NUMERIC: 'NUMERIC';
 NORELY: 'NORELY';
-OBJECT: 'OBJECT' {incComplexTypeLevelCounterIfTypeParameters();};
+OBJECT: 'OBJECT' {
+  if (SqlApiConf.get().objectTypeEnabled()) {
+    incComplexTypeLevelCounterIfTypeParameters();
+  }
+};
 OF: 'OF';
 OFFSET: 'OFFSET';
 OMIT: 'OMIT';

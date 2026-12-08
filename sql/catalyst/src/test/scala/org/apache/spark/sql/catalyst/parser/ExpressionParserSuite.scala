@@ -446,6 +446,13 @@ class ExpressionParserSuite extends AnalysisTest {
     }
   }
 
+  test("SPARK-62155: preserve shift parsing with OBJECT types disabled") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      assertEqual("object < 1 or 2 >> 1 = 1",
+        $"object" < 1 || ShiftRight(Literal(2), Literal(1)) === 1)
+    }
+  }
+
   test("SPARK-57164: CAST / TRY_CAST to nanos timestamp types") {
     import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
