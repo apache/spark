@@ -84,10 +84,11 @@ case class ColumnarToRowExec(child: SparkPlan)
   )
 
   // In a compiled stage the filter reads batch columns on demand. On fallback it can still
-  // consume the row view before copying all the columns, including those with length checks.
-  private[execution] def hasCheckedFileInput: Boolean = child match {
-    case InputAdapter(scan: FileSourceScanExec) => scan.checksColumnarValues
-    case scan: FileSourceScanExec => scan.checksColumnarValues
+  // consume the row view of a scan that normalizes CHAR/VARCHAR values when they are read, before
+  // copying all the columns, so that the scan does not pad or check those of the rows it rejects.
+  private[execution] def hasNormalizedFileInput: Boolean = child match {
+    case InputAdapter(scan: FileSourceScanExec) => scan.normalizesColumnarValues
+    case scan: FileSourceScanExec => scan.normalizesColumnarValues
     case _ => false
   }
 

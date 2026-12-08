@@ -490,16 +490,44 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
         }
       val normalizationWithoutChecked = normalizationFor(outputWithoutChecked)
 
+      // Reconstruct the public metadata struct, including its field names and nullability.
+      val metadataProjection = metadataStructOpt.map { metadata =>
+        val fields = metadata.dataType.asInstanceOf[StructType].fields.map { field =>
+          metadataColumnsByName(field.name).withName(field.name).withNullability(field.nullable)
+        }.toImmutableArraySeq
+        // SPARK-41151: the file metadata struct is not nullable.
+        val alias = Alias(KnownNotNull(CreateStruct(fields)), FileFormat.METADATA_NAME)(
+          exprId = metadata.exprId)
+        (alias, fields)
+      }
+      // The filter above a normalizing scan reads the flattened metadata columns, as the scan
+      // does, see below, so the batch decision and the guards judge its conjuncts in that form.
+      def rebindMetadata(filters: Seq[Expression]): Seq[Expression] = metadataProjection match {
+        case Some((alias, fields)) if normalizationWithoutChecked.isDefined =>
+          filters.map(_.transformDown {
+            case GetStructField(a: Attribute, i, _) if a.exprId == alias.exprId => fields(i)
+            case a: Attribute if a.exprId == alias.exprId => alias.child
+          })
+        case _ => filters
+      }
+      val normalizedScanFilters = rebindMetadata(afterScanFilters.toSeq)
+
       val filtersBeforeChecks = normalizationWithoutChecked.exists { norm =>
         val rawOutput = AttributeSet(outputWithoutChecked) --
           norm.columns.map(column => outputWithoutChecked(column.ordinal))
-        hasFiltersBeforeChecks(afterScanFilters.toSeq, rawOutput)
+        hasFiltersBeforeChecks(normalizedScanFilters, rawOutput)
       }
+      // Whether whole-stage codegen compiles the filter above a normalizing scan. A scan that
+      // checks values returns rows when it does not, see `CharVarcharReadNormalization`.
+      val filterCompiles = normalizationWithoutChecked.isEmpty ||
+        normalizedScanFilters.isEmpty || WholeStageCodegenExec.compiles(
+          SQLConf.get, normalizedScanFilters, Seq(outputWithoutChecked.toStructType))
 
-      // Storage filters need a batch read. Normalizing nested values or filtering rows before
-      // checking their lengths requires a row read (see FileSourceScanExec.supportsColumnar).
+      // Storage filters need a batch read. Normalizing nested values, or filtering rows before
+      // checking their lengths, requires a row read (see FileSourceScanExec.supportsColumnar).
       val normalizesRowsOnly = normalizationWithoutChecked.exists { norm =>
-        !CharVarcharColumnVector.canWrap(fsRelation.fileFormat, norm, filtersBeforeChecks)
+        !CharVarcharColumnVector.canWrap(
+          fsRelation.fileFormat, norm, filtersBeforeChecks, filterCompiles)
       }
       val storageFilters = if (normalizesRowsOnly) Nil else storageFiltersFor(
         normalizedFilters, fsRelation, readDataColumns, readerDataColumns.toStructType)
@@ -546,48 +574,28 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           }
         }
 
-      // Reconstruct the public metadata struct, including its field names and nullability.
-      val metadataProjection = metadataStructOpt.map { metadata =>
-        val fields = metadata.dataType.asInstanceOf[StructType].fields.map { field =>
-          metadataColumnsByName(field.name).withName(field.name).withNullability(field.nullable)
-        }.toImmutableArraySeq
-        // SPARK-41151: the file metadata struct is not nullable.
-        val alias = Alias(KnownNotNull(CreateStruct(fields)), FileFormat.METADATA_NAME)(
-          exprId = metadata.exprId)
-        (alias, fields)
-      }
-
       // A normalizing scan and its filter must agree on the flattened metadata and checked-column
       // layout. Keep the metadata projection above that filter: on fallback it would otherwise
-      // copy a whole row and check columns the filter never reads.
+      // copy a whole row and normalize columns the filter never reads.
       val postScanFilters = StorageFilterPlanning.skipCheckedRows(
         afterScanFilters.toSeq, storageFilters, storageFilterCheckedColumn)
       val filterBeforeMetadata = scanNormalization.isDefined && metadataProjection.isDefined
-      val scanFilters = if (filterBeforeMetadata) {
-        val (alias, fields) = metadataProjection.get
-        postScanFilters.map(_.transformDown {
-          case GetStructField(a: Attribute, i, _) if a.exprId == alias.exprId => fields(i)
-          case a: Attribute if a.exprId == alias.exprId => alias.child
-        })
-      } else {
-        postScanFilters
-      }
+      val scanFilters = rebindMetadata(postScanFilters)
       // A row scan evaluates these guards on its raw columns before it normalizes, so it does not
       // normalize the rows they reject. A batch scan ignores them and normalizes a value when it
       // is read: only the values the filter above it reads and, for the rows it keeps, the values
-      // later operators read, when the filter is compiled into the scan's whole-stage stage, and,
-      // for a scan that checks values, when that stage falls back at run time, since the filter
-      // then reads the rows of the batch before they are copied (see
-      // `ColumnarToRowExec.executeWithFilter`). Otherwise, as when the filter is not compiled
-      // into that stage, or on fallback for a scan that only pads, it normalizes every value,
-      // since the rows taken from the batch carry every column.
+      // later operators read, when the filter is compiled into the scan's whole-stage stage, and
+      // also when that stage falls back at run time, since the filter then reads the rows of the
+      // batch before they are copied (see `ColumnarToRowExec.executeWithFilter`). When the filter
+      // is not compiled into that stage, a scan that checks values returns rows (see
+      // `filterCompiles`), and a scan that only pads pads every value, since the rows taken from
+      // the batch carry every column.
       def guards(compiled: Boolean): Seq[Expression] = scanNormalization.toSeq.flatMap { norm =>
         preNormalizationGuards(scanFilters, outputAttributes, norm, compiled)
       }
       val interpretedGuards = guards(compiled = false)
       val preNormalizationFilters = if (scanNormalization.isDefined && scanFilters.nonEmpty &&
-          WholeStageCodegenExec.compiles(
-            SQLConf.get, scanFilters, Seq(outputAttributes.toStructType))) {
+          filterCompiles) {
         guards(compiled = true)
       } else {
         interpretedGuards
@@ -615,6 +623,7 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           normalization = scanNormalization,
           preNormalizationFilters = preNormalizationFilters,
           filtersBeforeChecks = filtersBeforeChecks,
+          filterCompiles = filterCompiles,
           interpretedGuards = Option.when(preNormalizationFilters != interpretedGuards)(
             interpretedGuards))
 

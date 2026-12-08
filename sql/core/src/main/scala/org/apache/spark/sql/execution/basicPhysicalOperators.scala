@@ -267,10 +267,22 @@ trait GeneratePredicateHelper extends PredicateHelper {
    * Whether the expression that computes the column `attr`, which this stage evaluates on
    * demand, can raise: a projection alias, or a result of an aggregate, possibly through an
    * operator that forwards the variables of its child, such as a filter, a sample or a limit.
-   * A column read from the input of the stage, a scan, a columnar batch or an exchange, cannot.
-   * Any other operator is not looked into, and its columns are taken to raise.
+   * A column read from the input of the stage, a scan, a columnar batch or an exchange, cannot,
+   * except one that a batch scan checks under standard CHAR/VARCHAR semantics when it is read
+   * (see `FileSourceScanExec.checksColumnarValues`). Any other operator is not looked into, and
+   * its columns are taken to raise.
    */
   private def deferredMayRaise(attr: Attribute): Boolean = {
+    def readsCheckedColumn(transition: ColumnarToRowExec, e: Expression): Boolean = {
+      val scan = transition.child match {
+        case InputAdapter(scan: FileSourceScanExec) => Some(scan)
+        case scan: FileSourceScanExec => Some(scan)
+        case _ => None
+      }
+      scan.exists { scan => scan.checksColumnarValues &&
+        e.references.exists(a => scan.normalizedAttributeIds.contains(a.exprId))
+      }
+    }
     def resolve(plan: SparkPlan, e: Expression): Option[Expression] = plan match {
       case p: ProjectExec => resolve(p.child, replaceAlias(e, getAliasMap(p.projectList)))
       case f: FilterExec => resolve(f.child, e)
@@ -279,6 +291,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
       // The inputs of the result expressions, the grouping keys and the aggregation buffers, are
       // evaluated before them.
       case a: BaseAggregateExec => Some(replaceAlias(e, getAliasMap(a.resultExpressions)))
+      case c: ColumnarToRowExec if readsCheckedColumn(c, e) => None
       case _: InputAdapter | _: ColumnarToRowExec | _: LeafExecNode => Some(e)
       case _ => None
     }
@@ -803,8 +816,11 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
-    // FileSourceStrategy puts this filter directly above a scan that normalizes CHAR/VARCHAR.
-    // Only this codegen path asks the row scan for guards in compiled filter order.
+    // FileSourceStrategy puts this filter directly above a row scan that normalizes CHAR/VARCHAR,
+    // which keeps separate guards for a compiled and an interpreted filter when the two differ.
+    // Whole-stage codegen asks for these inputs only once the stage's code compiled and passed
+    // the method-size check, so the compiled guards are taken here, see
+    // `FileSourceScanExec.compiledFilterInput`.
     FileSourceScanExec.compiledFilterInput(child) match {
       case Some(input) => Seq(input)
       case None => child.asInstanceOf[CodegenSupport].inputRDDs()
@@ -866,9 +882,10 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     val numOutputRows = longMetric("numOutputRows")
     val evaluatorFactory = new FilterEvaluatorFactory(condition, child.output, numOutputRows)
     child match {
-      case transition: ColumnarToRowExec if transition.hasCheckedFileInput =>
-        // Filter the scan's batch rows before copying them: a rejected row must not trigger
-        // a CHAR/VARCHAR length check on a column the interpreted filter never reads.
+      case transition: ColumnarToRowExec if transition.hasNormalizedFileInput =>
+        // The interpreted filter runs on the batch rows of the normalizing scan below before they
+        // are copied, so the CHAR/VARCHAR values of the rows it rejects are not normalized or
+        // checked, see `ColumnarToRowExec.executeWithFilter`.
         transition.executeWithFilter(evaluatorFactory)
       case _ if conf.usePartitionEvaluator =>
         child.execute().mapPartitionsWithEvaluator(evaluatorFactory)

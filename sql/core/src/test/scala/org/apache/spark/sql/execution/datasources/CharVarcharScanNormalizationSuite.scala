@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
-import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, FilterExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
@@ -459,7 +459,7 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  test("a normalizing scan of top-level CHAR and VARCHAR values keeps its storage filters") {
+  test("a scan that pads a top-level CHAR column keeps its storage filters") {
     // Storage filters are the runtime bloom filters of a join, so the scan of the application
     // side of a join gets one on its join key, as in ParquetStorageFilterSuite.
     val query = "SELECT big.k, big.c FROM big JOIN small ON big.k = small.k WHERE small.v = 5"
@@ -475,6 +475,25 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
         assert(scan.supportsColumnar)
         assert(scan.storageFilters.nonEmpty)
         checkAnswer(sql(query), withSQLConf(scanOff) { sql(query).collect().toSeq })
+      }
+    }
+  }
+
+  test("standard semantics: a scan that checks a VARCHAR column keeps its storage filters") {
+    // Without constraint propagation, no IS NOT NULL on the join key leads the filter of the
+    // application side, so the checking scan returns batches and keeps the bloom on its key.
+    val query = "SELECT big.k, big.c FROM big JOIN small ON big.k = small.k WHERE small.v = 5"
+    withBloomJoin("c VARCHAR(5)", "CAST(id AS STRING)") {
+      withSQLConf(standardOn, SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+        assert(expected === Seq(Row(5, "5")))
+        withSQLConf(scanOn) {
+          val scan = bloomJoinScan(sql(query))
+          assert(scan.normalization.exists(_.mode == CharVarcharReadMode.Check), scan)
+          assert(scan.supportsColumnar, scan)
+          assert(scan.storageFilters.exists(_.references.exists(_.name == "k")), scan)
+          checkAnswer(sql(query), expected)
+        }
       }
     }
   }
@@ -1749,6 +1768,152 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               }
             }
           }
+        }
+      }
+    }
+  }
+
+  test("a padding batch scan filters rows before copying them when its stage falls back") {
+    withRawFileTable(Seq((1, "a"), (2, "b")).toDF("k", "c"), "k INT, c CHAR(5)") {
+      withSQLConf(standardOff, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        // The transition below the filter lets it read the batch rows before they are copied.
+        withSQLConf(scanOn) {
+          val plan = sql("SELECT c FROM t WHERE k = 1").queryExecution.executedPlan
+          val transition = plan.collectFirst { case t: ColumnarToRowExec => t }
+            .getOrElse(fail(s"no ColumnarToRowExec in:\n$plan"))
+          assert(transition.hasNormalizedFileInput, plan)
+        }
+        for (query <- Seq("SELECT c FROM t WHERE k = 1", "SELECT k FROM t WHERE c = 'a'")) {
+          withSQLConf(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1") {
+            val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+            withSQLConf(scanOn) {
+              assert(scanOf(sql(query)).supportsColumnar, query)
+              checkAnswer(sql(query), expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a leading file metadata filter keeps a checking scan on rows") {
+    withRawFileTable(Seq((1, "a"), (2, "toolong")).toDF("k", "c"), "k INT, c CHAR(3)") {
+      withSQLConf(standardOn, SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true") {
+        // The metadata filter counts as a filter on a column the scan does not normalize.
+        val query = "SELECT c FROM t WHERE _metadata.row_index < 1 AND c = 'a  '"
+        val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+        assert(expected === Seq(Row("a  ")))
+        withSQLConf(scanOn) {
+          val scan = scanOf(sql(query))
+          assert(!scan.supportsColumnar && scan.storageFilters.isEmpty, scan)
+          checkAnswer(sql(query), expected)
+        }
+        // A conjunct that codegen does not generate: the metadata guard drops the overlong row.
+        def uncompiled(): DataFrame = spark.table("t")
+          .where(expr("_metadata.row_index < 1") &&
+            Column(CodegenFallbackExpr(expr("k > -1").expr)) && expr("c = 'a  '"))
+          .select("c")
+        def outcome(): Either[String, Seq[Row]] = try {
+          Right(uncompiled().collect().toSeq)
+        } catch {
+          case e: SparkThrowable if e.getCondition != null => Left(e.getCondition)
+        }
+        val expectedUncompiled = withSQLConf(scanOff) { outcome() }
+        assert(expectedUncompiled === Right(Seq(Row("a  "))))
+        withSQLConf(scanOn) {
+          assert(outcome() === expectedUncompiled)
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a batch scan's filter checks a null before a checked read") {
+    // With the null checks in order, the compiled filter evaluates the explicit IS NOT NULL on k
+    // before it reads c, which the batch scan checks when it is read, as with the flag off.
+    withRawFileTable(Seq((None, "long"), (Some(1), "a")).toDF("k", "c"), "k INT, c CHAR(3)") {
+      checkNullBeforeCheckedRead("SELECT c FROM t WHERE k IS NOT NULL AND c = 'a  ' AND k > 0",
+        raisesWithoutInOrder = true)
+    }
+    // After the cast, which can be NULL, the filter evaluates the checks in their order anyway.
+    withRawFileTable(Seq((None, "5", "long"), (Some(1), "1", "a")).toDF("k", "s", "c"),
+        "k INT, s STRING, c CHAR(3)") {
+      checkNullBeforeCheckedRead(
+        "SELECT c FROM t WHERE CAST(s AS INT) > 0 AND k IS NOT NULL AND c = 'a  '",
+        raisesWithoutInOrder = false, compiledWithoutInOrder = false)
+    }
+  }
+
+  // `compiledWithoutInOrder` leaves out compiled filters without the null checks in order, whose
+  // placement after a NULL conjunct does not know that a checked read can raise.
+  private def checkNullBeforeCheckedRead(
+      query: String,
+      raisesWithoutInOrder: Boolean,
+      compiledWithoutInOrder: Boolean = true): Unit = {
+    for {
+      codegen <- Seq("false", "true")
+      inOrder <- Seq("false", "true")
+      if compiledWithoutInOrder || codegen == "false" || inOrder == "true"
+    } {
+      withSQLConf(standardOn, SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> "false",
+          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+          SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+          SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder) {
+        val clue = s"$query codegen=$codegen inOrder=$inOrder"
+        val expected = withSQLConf(scanOff) { outcomeOf(query) }
+        if (codegen == "true" && inOrder == "false" && raisesWithoutInOrder) {
+          assert(expected === Left("EXCEED_LIMIT_LENGTH"), clue)
+        } else {
+          assert(expected === Right(Seq(Row("a  "))), clue)
+        }
+        withSQLConf(scanOn) {
+          assert(scanOf(sql(query)).supportsColumnar === (codegen == "true"), clue)
+          assert(outcomeOf(query) === expected, clue)
+        }
+      }
+    }
+  }
+
+  test("standard semantics: a scan returns rows when its filter does not compile") {
+    // A conjunct that codegen does not generate, TRUE on both rows, after a cast that rejects
+    // the first row. Each mode reads its own table.
+    def query(): DataFrame = spark.table("t")
+      .where(expr("CAST(s AS INT) > 0") && Column(CodegenFallbackExpr(expr("k > -1").expr)))
+      .select("c")
+    def inTable(f: => Unit): Unit = {
+      withRawFileTable(Seq((1, "-1", "toolong"), (2, "5", "abc")).toDF("k", "s", "c"),
+          "k INT, s STRING, c CHAR(3)") {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true")(f)
+      }
+    }
+    // A checking scan returns rows, whose guards drop the first row before checking it.
+    inTable {
+      withSQLConf(standardOn) {
+        val expected = withSQLConf(scanOff) { query().collect().toSeq }
+        assert(expected === Seq(Row("abc")))
+        withSQLConf(scanOn) {
+          val scan = scanOf(query())
+          assert(!scan.supportsColumnar && scan.storageFilters.isEmpty, scan)
+          checkAnswer(query(), expected)
+        }
+      }
+    }
+    // A scan that pads keeps its batches, and pads every value of the rows it reads.
+    inTable {
+      withSQLConf(standardOff) {
+        val expected = withSQLConf(scanOff) { query().collect().toSeq }
+        assert(expected === Seq(Row("abc")))
+        withSQLConf(scanOn) {
+          assert(scanOf(query()).supportsColumnar)
+          checkAnswer(query(), expected)
         }
       }
     }

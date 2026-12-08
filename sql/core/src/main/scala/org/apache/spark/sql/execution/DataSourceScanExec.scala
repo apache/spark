@@ -766,17 +766,31 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  *                       value-column IO pruning based on key-column evaluation. May contain
  *                       subqueries, which `preparedStorageFilters` materializes on the driver.
  * @param normalization The normalization of the CHAR/VARCHAR values that the scan returns.
- * @param preNormalizationFilters Deterministic conjuncts without subqueries, and null checks,
- *                                that the filter above the scan evaluates first, which the scan
- *                                evaluates on the raw values of the rows it reads before it
- *                                normalizes them when it returns rows. A scan that returns
- *                                batches ignores them. Only set together with `normalization`.
+ * @param preNormalizationFilters Guards that a scan returning rows evaluates on raw values
+ *                                before it normalizes them: the steps, conjuncts and null
+ *                                checks, that the filter above the scan evaluates first, in the
+ *                                order in which it evaluates them when the planner predicts that
+ *                                it is compiled into the scan's whole-stage stage, or interpreted
+ *                                otherwise (see `interpretedGuards`), up to the first step that
+ *                                is nondeterministic, holds a subquery, or reads a normalized
+ *                                value other than whether it is NULL. A scan that pads top-level
+ *                                CHAR values also takes the later such steps on raw columns, past
+ *                                steps that read a padded value, up to the first step that can
+ *                                raise, is nondeterministic or holds a subquery. A guard that can
+ *                                be NULL is wrapped so that a NULL drops the row only where the
+ *                                filter would. A scan that returns batches ignores them. Only set
+ *                                together with `normalization`.
  * @param filtersBeforeChecks Whether, among the leading conjuncts of the filter above the scan
  *                            that can be evaluated unconditionally, one on columns that
  *                            `normalization` does not normalize comes before the first one that
  *                            reads another column, so that a scan that checks top-level values
  *                            returns rows. See `FileSourceStrategy.hasFiltersBeforeChecks` and
  *                            `CharVarcharReadNormalization.supportsColumnar`.
+ * @param filterCompiles Whether whole-stage code generation compiles the filter above the scan,
+ *                       as predicted when the scan is planned. A scan that checks top-level
+ *                       values returns rows when it does not, so that its guards drop the rows
+ *                       an earlier conjunct rejects before it checks them, see
+ *                       `CharVarcharReadNormalization.supportsColumnar`.
  * @param interpretedGuards The raw row filters to use outside a compiled filter, if they differ
  *                          from `preNormalizationFilters`. Some(Nil) means no guards in that mode.
  */
@@ -796,12 +810,18 @@ case class FileSourceScanExec(
     override val normalization: Option[CharVarcharReadNormalization] = None,
     override val preNormalizationFilters: Seq[Expression] = Nil,
     filtersBeforeChecks: Boolean = false,
+    filterCompiles: Boolean = true,
     interpretedGuards: Option[Seq[Expression]] = None)
   extends FileSourceScanLike {
 
   override def normalizedAttributeIds: Set[ExprId] =
     normalization.toSeq.flatMap(_.columns.map(column => output(column.ordinal).exprId)).toSet
 
+  // Whether the scan returns batches whose CHAR/VARCHAR values it normalizes when they are read.
+  private[execution] def normalizesColumnarValues: Boolean =
+    normalization.nonEmpty && supportsColumnar
+
+  // Whether such a read can also fail, as a check of a value's length can.
   private[execution] def checksColumnarValues: Boolean =
     normalization.exists(_.mode == CharVarcharReadMode.Check) && supportsColumnar
 
@@ -827,8 +847,8 @@ case class FileSourceScanExec(
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
       val decision = requiredWholeStageCodegenSettings &&
-        normalization.forall(
-          CharVarcharColumnVector.canWrap(relation.fileFormat, _, filtersBeforeChecks)) &&
+        normalization.forall(CharVarcharColumnVector.canWrap(
+          relation.fileFormat, _, filtersBeforeChecks, filterCompiles)) &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
       decision
@@ -1140,6 +1160,7 @@ case class FileSourceScanExec(
       normalization,
       preNormalizationFilters.map(QueryPlan.normalizeExpressions(_, output)),
       filtersBeforeChecks,
+      filterCompiles,
       interpretedGuards.map(_.map(QueryPlan.normalizeExpressions(_, output))))
   }
 

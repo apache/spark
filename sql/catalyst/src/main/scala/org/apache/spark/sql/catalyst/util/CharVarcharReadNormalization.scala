@@ -159,11 +159,15 @@ private[sql] case class CharVarcharReadNormalization(
    * the expressions of [[normalizedExprs]]. A scan that checks values also uses the row path
    * when, among the leading conjuncts of its filter that can be evaluated unconditionally, one on
    * the columns it does not normalize comes before the first one that reads another column
-   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`), so that it can
-   * explicitly apply them first. Padding cannot fail, so a scan that pads does not need that.
+   * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`), or when whole-stage
+   * code generation does not compile its filter (not `filterCompiles`), so that it can explicitly
+   * apply the filter's conjuncts on raw values first. Padding cannot fail, so a scan that pads
+   * does not need that; under a filter that is not compiled, it then pads every value of the rows
+   * it reads.
    */
-  def supportsColumnar(filtersBeforeChecks: Boolean): Boolean = {
-    isTopLevel && (mode == CharVarcharReadMode.Padding || !filtersBeforeChecks)
+  def supportsColumnar(filtersBeforeChecks: Boolean, filterCompiles: Boolean): Boolean = {
+    isTopLevel &&
+      (mode == CharVarcharReadMode.Padding || (!filtersBeforeChecks && filterCompiles))
   }
 
   /**

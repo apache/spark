@@ -54,8 +54,9 @@ class ColumnarToRowEvaluatorFactory(
         CompletionIterator[InternalRow, Iterator[InternalRow]](
           input.rowIterator().asScala, input.closeIfFreeable())
       }
-      // The row view reads columns on demand. A rejected row must not trigger the CHAR/VARCHAR
-      // length check of a column the filter never reads. Materialize only the rows it returns.
+      // The row view reads columns on demand. A rejected row must not have the CHAR/VARCHAR
+      // values of columns the filter never reads padded or checked. Materialize only the rows it
+      // returns.
       filter.fold(rows)(_.createEvaluator().eval(partitionIndex, rows)).map(toUnsafe)
     }
   }
