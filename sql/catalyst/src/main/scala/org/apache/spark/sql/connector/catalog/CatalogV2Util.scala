@@ -656,14 +656,10 @@ private[sql] object CatalogV2Util {
       catalog: CatalogPlugin,
       ident: Identifier,
       table: Table,
-      stateOptions: CaseInsensitiveStringMap,
-      conf: SQLConf): Option[DataSourceV2Relation] = {
-    cache.lookup(
-      catalog,
-      ident,
-      Some(table.id),
-      stateOptions,
-      conf.resolver).collect { case r: DataSourceV2Relation => r }
+      stateOptions: CaseInsensitiveStringMap): Option[DataSourceV2Relation] = {
+    cache.lookup(catalog, ident, Some(table.id), stateOptions).collect {
+      case r: DataSourceV2Relation => r
+    }
   }
 
   def isSessionCatalog(catalog: CatalogPlugin): Boolean = {
@@ -840,7 +836,7 @@ private[sql] object CatalogV2Util {
 
   private def extractExistsDefault(default: ColumnDefaultValue): Option[String] = {
     Option(default.getValue).map { literal =>
-      Literal(literal.value, literal.dataType).sql
+      existenceDefaultSQL(Literal(literal.value, literal.dataType))
     }
   }
 

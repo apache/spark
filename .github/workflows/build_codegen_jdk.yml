@@ -29,7 +29,7 @@ name: "Build / Codegen JDK backend (master, Scala 2.13, JDK 21)"
 
 on:
   schedule:
-    - cron: '37 8 */2 * *'
+    - cron: '17 16 1-28/3 * *'
   workflow_dispatch:
 
 jobs:
@@ -58,7 +58,6 @@ jobs:
           "build": "true",
           "pyspark": "true",
           "pyspark-pandas": "true",
-          "sparkr": "true",
           "tpcds-1g": "true",
           "docker-integration-tests": "true",
           "yarn": "true"

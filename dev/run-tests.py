@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from argparse import ArgumentParser
+from collections.abc import Sequence
 from contextlib import contextmanager
 
 import sparktestsupport.modules as modules
@@ -33,7 +34,9 @@ from sparktestsupport.utils import (
     determine_dangling_python_tests,
     determine_modules_for_files,
     determine_modules_to_test,
+    determine_shell_script_test_goals,
     identify_changed_files_from_git_commits,
+    parse_test_modules,
 )
 
 
@@ -101,26 +104,8 @@ def run_scala_style_checks(extra_profiles):
     run_cmd([os.path.join(SPARK_HOME, "dev", "lint-scala"), profiles])
 
 
-def run_java_style_checks(build_profiles):
-    # The same profiles used for building are used to run Checkstyle by SBT as well because
-    # the previous build looks reused for Checkstyle and affecting Checkstyle. See SPARK-27130.
-    profiles = " ".join(build_profiles)
-    print("[info] Checking Java style using SBT with these profiles: ", profiles)
-    run_cmd([os.path.join(SPARK_HOME, "dev", "sbt-checkstyle"), profiles])
-
-
 def run_python_style_checks():
     run_cmd([os.path.join(SPARK_HOME, "dev", "lint-python")])
-
-
-def run_sparkr_style_checks():
-    if which("R"):
-        # R style check should be executed after `install-dev.sh`.
-        # Since warnings about `no visible global function definition` appear
-        # without the installation. SEE ALSO: SPARK-9121.
-        run_cmd([os.path.join(SPARK_HOME, "dev", "lint-r")])
-    else:
-        print("Ignoring SparkR style check as R was not found in PATH")
 
 
 def exec_maven(mvn_args=()):
@@ -380,15 +365,16 @@ def run_python_packaging_tests():
     run_cmd(command)
 
 
-def run_build_tests():
-    run_cmd([os.path.join(SPARK_HOME, "dev", "test-dependencies.sh")])
+def run_shell_script_tests(
+    test_modules: Sequence[modules.Module], stage: modules.TestStage
+) -> None:
+    """Run the selected shell script goals for the given stage."""
+    shell_script_test_goals = determine_shell_script_test_goals(test_modules, stage)
 
-
-def run_sparkr_tests():
-    if which("R"):
-        run_cmd([os.path.join(SPARK_HOME, "R", "run-tests.sh")])
-    else:
-        print("Ignoring SparkR tests as R was not found in PATH")
+    for test_goal in shell_script_test_goals:
+        with titled_block(f"Running {test_goal.path}"):
+            command = [os.path.join(SPARK_HOME, test_goal.path)]
+            run_cmd(command)
 
 
 def parse_opts():
@@ -409,7 +395,7 @@ def parse_opts():
     parser.add_argument(
         "-m",
         "--modules",
-        type=str,
+        type=parse_test_modules,
         default=None,
         help="A comma-separated list of modules to test "
         "(default: %s)" % ",".join(sorted([m.name for m in modules.all_modules])),
@@ -467,19 +453,7 @@ def main():
         sys.exit(2)
 
     should_only_test_modules = opts.modules is not None
-    test_modules = []
-    if should_only_test_modules:
-        str_test_modules = [m.strip() for m in opts.modules.split(",")]
-        test_modules = [m for m in modules.all_modules if m.name in str_test_modules]
-
-    if not should_only_test_modules or modules.sparkr in test_modules:
-        # If tests modules are specified, we will not run R linter.
-        # SparkR needs the manual SparkR installation.
-        if which("R"):
-            with titled_block("Installing SparkR"):
-                run_cmd([os.path.join(SPARK_HOME, "R", "install-dev.sh")])
-        else:
-            print("Cannot install SparkR as R was not found in PATH")
+    test_modules = opts.modules or []
 
     build_tool = "sbt"
     scala_version = os.environ.get("SCALA_PROFILE")
@@ -570,7 +544,6 @@ def main():
         with titled_block(f"Switching to Scala version: {scala_version}"):
             switch_scala_version(scala_version)
 
-    should_run_java_style_checks = False
     if not should_only_test_modules:
         # license checks
         with titled_block("Running Apache RAT checks"):
@@ -583,28 +556,16 @@ def main():
             with titled_block("Running Scala style checks"):
                 run_scala_style_checks(extra_profiles)
         if not changed_files or any(
-            f.endswith(".java")
-            or f.endswith("checkstyle.xml")
-            or f.endswith("checkstyle-suppressions.xml")
-            for f in changed_files
-        ):
-            # Run SBT Checkstyle after the build to prevent a side-effect to the build.
-            should_run_java_style_checks = True
-        if not changed_files or any(
             f.endswith("lint-python") or f.endswith("pyproject.toml") or f.endswith(".py")
             for f in changed_files
         ):
             with titled_block("Running Python style checks"):
                 run_python_style_checks()
-        if not changed_files or any(
-            f.endswith(".R") or f.endswith("lint-r") or f.endswith(".lintr") for f in changed_files
-        ):
-            with titled_block("Running R style checks"):
-                run_sparkr_style_checks()
 
-    if any(m.should_run_build_tests for m in test_modules):
-        with titled_block("Running build tests"):
-            run_build_tests()
+    run_shell_script_tests(
+        test_modules,
+        modules.TestStage.PRE_BUILD,
+    )
 
     # spark build
     if os.environ.get("SKIP_SCALA_BUILD", "false") != "true":
@@ -622,9 +583,6 @@ def main():
         if os.environ.get("SKIP_SCALA_BUILD", "false") != "true":
             with titled_block("Building Spark assembly"):
                 build_spark_assembly_sbt(extra_profiles)
-            if should_run_java_style_checks:
-                with titled_block("Running Java style checks"):
-                    run_java_style_checks(extra_profiles + modules.root.build_profile_flags)
             if not os.environ.get("SKIP_UNIDOC"):
                 with titled_block("Building Unidoc API Documentation"):
                     build_spark_unidoc_sbt(extra_profiles)
@@ -658,24 +616,13 @@ def main():
         if os.environ.get("SKIP_PACKAGING", "false") != "true":
             with titled_block("Running PySpark packaging tests"):
                 run_python_packaging_tests()
-    if any(m.should_run_r_tests for m in test_modules) and not os.environ.get("SKIP_R"):
-        with titled_block("Running SparkR tests"):
-            run_sparkr_tests()
 
 
 def _test():
-    import doctest
+    import unittest
 
-    import sparktestsupport.modules
-    import sparktestsupport.utils
-
-    test_results = (
-        doctest.testmod(sparktestsupport.modules),
-        doctest.testmod(sparktestsupport.utils),
-        doctest.testmod(),
-    )
-    failure_count = sum([num_failures for (num_failures, num_tests) in test_results])
-    if failure_count:
+    tests = unittest.defaultTestLoader.discover("sparktestsupport.tests")
+    if not unittest.TextTestRunner().run(tests).wasSuccessful():
         sys.exit(-1)
 
 
