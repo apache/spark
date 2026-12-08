@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, InputFileBl
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage, ViewColumnCharVarcharCheck}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -629,15 +629,12 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         val redoSignature =
           viewSchemaMode == SchemaEvolution && viewFields.length != viewQueryFields.length
         val fieldNames = viewQuery.schema.fieldNames
-        // The projection of a TYPE EVOLUTION view gives each column the stored metadata, so the
-        // body's own metadata is that of the projected column.
+        // A TYPE EVOLUTION alias can carry stored metadata. Compare the body's own declaration.
         val bodyMetadata: Int => Metadata = viewQuery match {
           case Project(projectList, _)
               if viewSchemaMode == SchemaTypeEvolution &&
                 projectList.length == viewQueryFields.length =>
             index => projectList(index) match {
-              case Alias(ViewColumnCharVarcharCheck(child: NamedExpression, _, _), _) =>
-                child.metadata
               case Alias(child: NamedExpression, _) => child.metadata
               case other => other.metadata
             }
@@ -699,26 +696,16 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
     }
   }
 
-  // The type that a field declares: its own type if that has a CHAR/VARCHAR type, else the
-  // CHAR/VARCHAR type that its metadata records for a STRING, else its own type.
-  private def declaredType(dataType: DataType, metadata: Metadata): String = {
-    if (CharVarcharUtils.hasCharVarchar(dataType)) {
-      dataType.catalogString
-    } else {
-      CharVarcharUtils.getRawTypeString(metadata).getOrElse(dataType.catalogString)
-    }
-  }
-
   // A CHAR/VARCHAR type and a STRING that records it are the same type here: which of the two a
   // relation has depends on the configs it was typed under, which the per-query relation cache
-  // does not tell apart, so a view's body can get either.
+  // does not tell apart. Keep the existing comparison for equal types: a change to the metadata
+  // alone of a top-level STRING has never triggered schema evolution.
   private def sameType(
       stored: StructField,
       bodyType: DataType,
-      bodyMetadata: Metadata): Boolean = {
-    stored.dataType == bodyType || (
-      CharVarcharUtils.replaceCharVarcharWithStringAlways(stored.dataType) ==
-        CharVarcharUtils.replaceCharVarcharWithStringAlways(bodyType) &&
-      declaredType(stored.dataType, stored.metadata) == declaredType(bodyType, bodyMetadata))
+      bodyMetadata: => Metadata): Boolean = {
+    stored.dataType == bodyType ||
+      CharVarcharUtils.restoreCharVarcharTypes(stored.dataType, stored.metadata) ==
+        CharVarcharUtils.restoreCharVarcharTypes(bodyType, bodyMetadata)
   }
 }

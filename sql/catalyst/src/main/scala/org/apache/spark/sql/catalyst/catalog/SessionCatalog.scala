@@ -47,7 +47,7 @@ import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter, LateralJoin, LogicalPlan, NamedParametersSupport, OneRowRelation, Project, SubqueryAlias, View}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils, StringUtils, ViewColumnCharVarcharCheck}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StringUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
@@ -56,7 +56,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.GLOBAL_TEMP_DATABASE
 import org.apache.spark.sql.internal.connector.V1Function
 import org.apache.spark.sql.metricview.util.MetricViewPlanner
-import org.apache.spark.sql.types.{CharType, MetadataBuilder, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{MetadataBuilder, StructField, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, PartitioningUtils}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -1120,15 +1120,9 @@ class SessionCatalog(
     }
   }
 
-  /**
-   * @param applyCharVarcharLength whether a view applies to the values of each column, which it
-   *                               stores as a STRING that records a CHAR/VARCHAR type, the length
-   *                               of that type, as comparisons against the column assume.
-   */
   def getRelation(
       metadata: CatalogTable,
-      options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty(),
-      applyCharVarcharLength: Boolean = false): LogicalPlan = {
+      options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty()): LogicalPlan = {
     // Prefer `multipartIdentifier` (set by non-session v2 catalogs via `V1Table.toCatalogTable`)
     // so the SubqueryAlias qualifier reflects the real catalog + multi-part namespace.
     // Fall back to the historical 3-part form for v1 session-catalog tables -- we intentionally
@@ -1145,8 +1139,7 @@ class SessionCatalog(
       // The relation is a view, so we wrap the relation by:
       // 1. Add a [[View]] operator over the relation to keep track of the view desc;
       // 2. Wrap the logical plan in a [[SubqueryAlias]] which tracks the name of the view.
-      SubqueryAlias(multiParts,
-        fromCatalogTable(metadata, isTempView = false, applyCharVarcharLength))
+      SubqueryAlias(multiParts, fromCatalogTable(metadata, isTempView = false))
     } else {
       SubqueryAlias(multiParts, UnresolvedCatalogRelation(metadata, options))
     }
@@ -1201,8 +1194,7 @@ class SessionCatalog(
   private def castColToType(
     col: Expression,
     toField: StructField,
-    schemaMode: ViewSchemaMode,
-    applyCharVarcharLength: Boolean): NamedExpression = {
+    schemaMode: ViewSchemaMode): NamedExpression = {
     val cast = schemaMode match {
       /*
       ** For schema binding, we cast the column to the expected type using safe cast only.
@@ -1221,34 +1213,11 @@ class SessionCatalog(
       case SchemaTypeEvolution => col
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
-    // The body's values need not have the length that the column records, for example after
-    // the source column is recreated with another CHAR length. Only a top-level CHAR/VARCHAR:
-    // comparisons pad only those, and checking a nested one would rebuild the column.
-    val lengthType =
-      if (applyCharVarcharLength && !CharVarcharUtils.hasCharVarchar(toField.dataType)) {
-        CharVarcharUtils.getRawType(toField.metadata).collect {
-          case t @ (_: CharType | _: VarcharType) => t
-        }
-      } else {
-        None
-      }
-    val checked = lengthType.fold(cast) { rawType =>
-      if (schemaMode == SchemaTypeEvolution) {
-        ViewColumnCharVarcharCheck(cast, rawType, toField.dataType)
-      } else {
-        CharVarcharUtils.addPaddingForScan(
-          cast, rawType, CharVarcharReadMode.Check, firstClassTypes = false)
-      }
-    }
     // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
     // returned by a subquery; the stored metadata wins here until their schema is migrated.
-    Alias(checked, toField.name)(explicitMetadata = Some(toField.metadata))
+    Alias(cast, toField.name)(explicitMetadata = Some(toField.metadata))
   }
-
-  private def fromCatalogTable(
-      metadata: CatalogTable,
-      isTempView: Boolean,
-      applyCharVarcharLength: Boolean = false): View = {
+  private def fromCatalogTable(metadata: CatalogTable, isTempView: Boolean): View = {
     val viewText = metadata.viewText.getOrElse {
       throw SparkException.internalError("Invalid view without text.")
     }
@@ -1321,7 +1290,7 @@ class SessionCatalog(
           nameToCurrentOrdinal(normalizedName) = ordinal + 1
           val col = GetViewColumnByNameAndOrdinal(
             metadata.identifier.toString, name, ordinal, count, viewDDL)
-          castColToType(col, field, schemaMode, applyCharVarcharLength)
+          castColToType(col, field, schemaMode)
         }
       } else {
         // For view created by hive, the parsed view plan may have different output columns with
@@ -1329,7 +1298,7 @@ class SessionCatalog(
         // the schema in metadata will be `_c0` while the parsed view plan has column named `1`
         metadata.schema.zipWithIndex.map { case (field, index) =>
           val col = GetColumnByOrdinal(index, field.dataType)
-          castColToType(col, field, schemaMode, applyCharVarcharLength)
+          castColToType(col, field, schemaMode)
         }
       }
       View(desc = metadata, isTempView = isTempView, child = Project(projectList, parsedPlan))

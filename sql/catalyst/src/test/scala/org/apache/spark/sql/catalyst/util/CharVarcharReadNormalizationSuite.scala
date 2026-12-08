@@ -51,6 +51,40 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
 
   private def utf8(s: String): UTF8String = UTF8String.fromString(s)
 
+  test("SPARK-62436: round-trip quoted nested CHAR fields and read legacy raw annotations") {
+    val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+    // In the old catalogString the single key field "a:int,b" looks like two valid SQL fields.
+    val mapKey = StructType(Seq(StructField("a:int,b", CharType(5), nullable = false)))
+    val legacyKey = attr("k", mapKey)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(legacyKey.dataType, legacyKey.metadata) ===
+      mapKey)
+    val value = StructType(Seq(
+      StructField("`literal`", VarcharType(7), nullable = false).withComment("keep"),
+      StructField("a.b", DecimalType(9, 2)),
+      StructField("i`d", StringType)))
+    val declared = MapType(mapKey, ArrayType(value, containsNull = false),
+      valueContainsNull = false)
+    val field = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+      StructType(Seq(StructField("m", declared)))).head
+
+    val parsed = CharVarcharUtils.getRawType(field.metadata).get
+    assert(DataType.equalsIgnoreNullability(parsed, declared))
+    val legacy = new MetadataBuilder().putString(key, declared.catalogString).build()
+    Seq(field.metadata, legacy).foreach { md =>
+      assert(CharVarcharUtils.restoreCharVarcharTypes(field.dataType, md) === declared)
+      val schema = CharVarcharUtils.getRawSchema(StructType(Seq(field.copy(metadata = md))))
+      assert(DataType.equalsIgnoreNullability(schema.head.dataType, declared))
+      val attr = AttributeReference("m", field.dataType, metadata = md)()
+      val scan = CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, Seq(attr)).get
+      assert(DataType.equalsIgnoreNullability(scan.columns.head.rawType, declared))
+    }
+
+    // A changed physical nullability must not be hidden by either annotation format.
+    val nullable = field.dataType.asInstanceOf[MapType].copy(valueContainsNull = true)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(nullable, legacy) ===
+      declared.copy(valueContainsNull = true))
+  }
+
   test("mode resolves from the configs the way ApplyCharTypePadding applies them") {
     import CharVarcharReadMode.{Check, Padding}
     // (legacy charVarcharAsString, standard semantics, read-side padding) -> mode

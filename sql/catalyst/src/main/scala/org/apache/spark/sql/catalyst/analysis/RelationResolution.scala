@@ -516,9 +516,7 @@ class RelationResolution(
       options: CaseInsensitiveStringMap,
       isStreaming: Boolean,
       timeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    def createDataSourceV1Scan(
-        v1Table: CatalogTable,
-        applyCharVarcharLength: Boolean = false): LogicalPlan = {
+    def createDataSourceV1Scan(v1Table: CatalogTable): LogicalPlan = {
       if (isStreaming) {
         if (v1Table.isViewLike) {
           throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
@@ -530,7 +528,7 @@ class RelationResolution(
           UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
         )
       } else {
-        v1SessionCatalog.getRelation(v1Table, options, applyCharVarcharLength)
+        v1SessionCatalog.getRelation(v1Table, options)
       }
     }
 
@@ -568,10 +566,7 @@ class RelationResolution(
                 CharVarcharUtils.replaceCharVarcharWithStringInSchema(viewTable.schema)
               }
             }
-          // Comparisons against an annotated string assume the length it records, which the
-          // values of the view's body need not have.
-          createDataSourceV1Scan(viewTable.copy(schema = schema),
-            applyCharVarcharLength = CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf))
+          createDataSourceV1Scan(viewTable.copy(schema = schema))
         }
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,

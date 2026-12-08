@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 import java.util.ArrayDeque
 
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, UnresolvedRelation, ViewResolution}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -84,13 +84,14 @@ class ViewResolver(
    *   - Set the [[ViewResolutionContext]] for the view plan resolution.
    *   - Replace the necessary configurations in [[SQLConf]] with those that were stored with the
    *     view.
-   *   - Resolve the view plan using parent [[Resolver]].
+   *   - Resolve the view plan using parent [[Resolver]]. If reconciling a v2 view's CHAR/VARCHAR
+   *     columns changes its output, publish those columns in the enclosing name scope.
    *   - Sets the views child as analyzed in order to avoid recursing into it using rewrite rules.
    *   - Return the resolved [[View]] with the resolved child and the original
    *     [[UnresolvedRelation.options]].
    */
   override def resolve(unresolvedView: View): View = {
-    val (resolvedChild, usedViewResolutionContext) = withViewResolutionContext(unresolvedView) {
+    val (resolvedViewQuery, usedViewResolutionContext) = withViewResolutionContext(unresolvedView) {
       SQLConf.withExistingConf(
         View.effectiveSQLConf(
           configs = unresolvedView.desc.viewSQLConfigs,
@@ -109,6 +110,10 @@ class ViewResolver(
       }
     }
 
+    val resolvedChild = ViewResolution.withV2ViewColumnTypes(unresolvedView.desc, resolvedViewQuery)
+    if (resolvedChild ne resolvedViewQuery) {
+      resolver.getNameScopes.overwriteCurrent(output = Some(resolvedChild.output))
+    }
     resolvedChild.setAnalyzed()
 
     val options = if (sourceUnresolvedRelationStack.isEmpty()) {
