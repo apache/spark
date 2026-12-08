@@ -23,7 +23,7 @@ import java.nio.file.Files
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{Column, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.DataFrameFunctionsSuite.CodegenFallbackExpr
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Cast, Coalesce, Divide, EqualTo, ExprUtils, Expression, IsNotNull, Literal, Or, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BloomFilterMightContain, Cast, Coalesce, Divide, EqualTo, Expression, ExprUtils, IsNotNull, Literal, Or, Upper}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
