@@ -229,6 +229,49 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
+SELECT INTERPOLATE_FFILL(v)
+  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM readings
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+  "sqlState" : "42601",
+  "messageParameters" : {
+    "funcName" : "`interpolate_ffill`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 106,
+    "fragment" : "INTERPOLATE_FFILL(v)\n  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+  } ]
+}
+
+
+-- !query
+SELECT device_id, ts, v,
+  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
+  INTERPOLATE_BFILL(v) OVER w AS bfill
+FROM readings
+WINDOW w AS (PARTITION BY device_id ORDER BY ts
+  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY device_id, ts
+-- !query schema
+struct<device_id:string,ts:timestamp_ntz,v:int,ffill:int,bfill:int>
+-- !query output
+p1	NULL	20	20	20
+p1	2026-01-01 00:00:00	NULL	NULL	10
+p1	2026-01-01 00:15:00	10	10	10
+p2	2026-01-01 00:00:00	NULL	NULL	30
+p2	2026-01-01 00:15:00	30	30	30
+
+
+-- !query
 SELECT LEAD(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM readings
 -- !query schema
 struct<>

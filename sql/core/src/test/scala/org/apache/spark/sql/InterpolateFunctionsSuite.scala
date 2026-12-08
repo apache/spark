@@ -23,14 +23,15 @@ import java.nio.file.Files
 import java.time.LocalDateTime
 
 import org.apache.spark.TestUtils.assertSpilled
-import org.apache.spark.sql.catalyst.expressions.{Attribute, CodegenObjectFactoryMode, InterpolateFunction, Rand, RowFrame, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
+import org.apache.spark.sql.catalyst.analysis.WindowResolution
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, CodegenObjectFactoryMode, InterpolateFFill, InterpolateFunction, Rand, RowFrame, SortOrder, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, UnspecifiedFrame, WindowExpression, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{call_function, col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, LongType, StructField, StructType}
+import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, LongType, StructField, StructType, TimestampNTZType}
 
 class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
 
@@ -628,6 +629,39 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("a written frame of the whole partition in rows is allowed, as LEAD and LAG allow theirs") {
+    withReadings {
+      val frame = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+      Seq("interpolate_ffill", "interpolate_bfill").foreach { f =>
+        val expected = sql(s"SELECT p, ts, $f(v) OVER (PARTITION BY p ORDER BY ts) FROM readings")
+          .collect().toSeq
+        checkAnswer(
+          sql(s"SELECT p, ts, $f(v) OVER (PARTITION BY p ORDER BY ts $frame) FROM readings"),
+          expected)
+        checkAnswer(
+          sql(s"SELECT p, ts, $f(v) OVER w FROM readings WINDOW w AS (PARTITION BY p ORDER BY ts " +
+            s"$frame)"),
+          expected)
+      }
+    }
+  }
+
+  test("resolveFrame gives the frame of the whole partition, before or after resolveOrder") {
+    val v = AttributeReference("v", IntegerType)()
+    val ts = AttributeReference("ts", TimestampNTZType)()
+    val call = WindowExpression(InterpolateFFill(v),
+      WindowSpecDefinition(Nil, Seq(SortOrder(ts, Ascending)), UnspecifiedFrame))
+    val wholePartition = SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing)
+    // The window spec has its frame before the call has its ORDER BY expression.
+    assert(WindowResolution.resolveFrame(call).windowSpec.frameSpecification == wholePartition)
+    val frameFirst = WindowResolution.resolveOrder(WindowResolution.resolveFrame(call))
+    assert(frameFirst == WindowResolution.resolveFrame(WindowResolution.resolveOrder(call)))
+    assert(frameFirst.windowSpec.frameSpecification == wholePartition)
+    assert(frameFirst.windowFunction.asInstanceOf[InterpolateFunction].order == Seq(ts))
+    // Running both again changes nothing.
+    assert(WindowResolution.resolveOrder(WindowResolution.resolveFrame(frameFirst)) == frameFirst)
+  }
+
   test("the errors of a call") {
     withReadings {
       functions.foreach { f =>
@@ -637,10 +671,11 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession {
           Map("funcName" -> quoted(s"$f(v)")), s"SELECT $f(v) FROM readings")
         checkAnalysisError(call("OVER (PARTITION BY p)"), "WINDOW_FUNCTION_FRAME_NOT_ORDERED",
           Map("wf_name" -> f, "wf_expr" -> s"$f(readings.v)"))
-        // Every written frame, also the default one and the whole partition.
+        // Every written frame other than the whole partition in rows, also the default frame and
+        // the whole partition in RANGE.
         Seq("ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
             "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
-            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING").foreach { frame =>
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING").foreach { frame =>
           checkAnalysisError(call(s"OVER (ORDER BY ts $frame)"),
             "WINDOW_FUNCTION_FRAME_NOT_ALLOWED", name, s"$f(v) OVER (ORDER BY ts $frame)")
         }

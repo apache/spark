@@ -114,9 +114,11 @@ abstract class InterpolateFunctionBuilder extends ExpressionBuilder {
   usage = """
     _FUNC_(expr) - Returns `expr` if it is not NULL. Otherwise returns the last non-NULL value of
       `expr` before the row in the window order, or NULL if there is none. The window must have
-      exactly one ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame.
-      A row with a NULL ORDER BY value keeps its value and is not used to fill other rows. When
-      several rows share an ORDER BY value, it is not defined which of them a fill uses.
+      exactly one ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame
+      other than ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, which it gets when
+      none is written. A row with a NULL ORDER BY value keeps its value and is not used to fill
+      other rows. When several rows share an ORDER BY value, it is not defined which of them a
+      fill uses.
   """,
   arguments = """
     Arguments:
@@ -141,9 +143,11 @@ object InterpolateFFillExpressionBuilder extends InterpolateFunctionBuilder {
   usage = """
     _FUNC_(expr) - Returns `expr` if it is not NULL. Otherwise returns the first non-NULL value of
       `expr` after the row in the window order, or NULL if there is none. The window must have
-      exactly one ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame.
-      A row with a NULL ORDER BY value keeps its value and is not used to fill other rows. When
-      several rows share an ORDER BY value, it is not defined which of them a fill uses.
+      exactly one ORDER BY expression, of type TIMESTAMP, TIMESTAMP_NTZ or DATE, and no frame
+      other than ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, which it gets when
+      none is written. A row with a NULL ORDER BY value keeps its value and is not used to fill
+      other rows. When several rows share an ORDER BY value, it is not defined which of them a
+      fill uses.
   """,
   arguments = """
     Arguments:
