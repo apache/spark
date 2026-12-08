@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.types
 
-import java.util.Locale
-
 import org.json4s.JsonDSL._
 
 import org.apache.spark.annotation.Unstable
@@ -38,15 +36,16 @@ case class SqlObjectType(fields: Array[StructField]) extends DataType {
   // Checked in the constructor so that every path (parser, JSON, copy, file readers) validates
   // attribute names under the session's resolver.
   {
-    val caseSensitive = SqlApiConf.get.caseSensitiveAnalysis
-    val seen = new java.util.HashSet[String]()
-    fields.zipWithIndex.foreach { case (field, i) =>
-      if (field.name.isEmpty) {
+    // Same semantics as caseSensitiveResolution / caseInsensitiveResolution.
+    val resolver: (String, String) => Boolean =
+      if (SqlApiConf.get.caseSensitiveAnalysis) _ == _ else _.equalsIgnoreCase(_)
+    fields.indices.foreach { i =>
+      val name = fields(i).name
+      if (name.isEmpty) {
         throw DataTypeErrors.objectEmptyAttributeNameError(i + 1, this)
       }
-      val key = if (caseSensitive) field.name else field.name.toLowerCase(Locale.ROOT)
-      if (!seen.add(key)) {
-        throw DataTypeErrors.objectDuplicateAttributeError(field.name, this)
+      if ((0 until i).exists(j => resolver(fields(j).name, name))) {
+        throw DataTypeErrors.objectDuplicateAttributeError(name, this)
       }
     }
   }

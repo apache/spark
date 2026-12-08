@@ -189,6 +189,24 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  // scalastyle:off nonascii
+  test("SPARK-62156: OBJECT duplicate attributes follow the resolver") {
+    // LONG S equalsIgnoreCase "s", but its lower case form is still LONG S.
+    val longS = StructField("\u017f", IntegerType)
+    val s = StructField("s", IntegerType)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](SqlObjectType(Array(longS, s))),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> "`s`", "objectType" -> "\"OBJECT<`\u017f`: INT, s: INT>\""))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(SqlObjectType(Array(longS, s)).fields.map(_.name).toSeq === Seq("\u017f", "s"))
+    }
+  }
+  // scalastyle:on nonascii
+
   test("StructLike extracts STRUCT and OBJECT layouts") {
     val fields = Array(StructField("a", IntegerType))
 
