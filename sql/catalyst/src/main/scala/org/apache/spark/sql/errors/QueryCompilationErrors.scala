@@ -3825,16 +3825,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "tempObjName" -> toSQLId(varName)))
   }
 
-  def notAllowedToCreateTempViewByReferencingLocalVarError(
-      viewNameParts: Seq[String],
-      varName: Seq[String]): Throwable = {
-    new AnalysisException(
-      errorClass = "INVALID_LOCAL_VARIABLE_REFERENCE",
-      messageParameters = Map(
-        "viewName" -> toSQLId(viewNameParts),
-        "varName" -> toSQLId(varName)))
-  }
-
   def queryFromRawFilesIncludeCorruptRecordColumnError(): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.QUERY_ONLY_CORRUPT_RECORD_COLUMN",

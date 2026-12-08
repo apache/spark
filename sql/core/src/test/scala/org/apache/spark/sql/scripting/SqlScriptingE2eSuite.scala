@@ -618,7 +618,7 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-61945: a temporary view can not reference a local variable") {
+  test("SPARK-61945: a temporary view created over a local variable reads the local variable") {
     withTempView("t", "tv") {
       spark.sql("CREATE TEMPORARY VIEW t AS SELECT id AS k FROM range(10)")
       spark.sql("DECLARE OR REPLACE VARIABLE sv INT DEFAULT 5")
@@ -626,54 +626,42 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
         Seq(
           "CREATE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > lv",
           "CREATE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > (SELECT max(lv) FROM t)",
-          "CREATE TEMPORARY VIEW tv AS SELECT * FROM IDENTIFIER(tbl)"
+          "CREATE TEMPORARY VIEW tv AS SELECT * FROM IDENTIFIER(tbl) WHERE k > lv",
+          // The local variable hides the session variable of the same name.
+          "CREATE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > sv"
         ).foreach { createView =>
-          checkError(
-            exception = intercept[AnalysisException] {
-              spark.sql(
-                s"""BEGIN
-                   |  DECLARE lv INT DEFAULT 7;
-                   |  DECLARE tbl STRING DEFAULT 't';
-                   |  $createView;
-                   |END""".stripMargin).collect()
-            },
-            condition = "INVALID_LOCAL_VARIABLE_REFERENCE",
-            parameters = Map("viewName" -> "`tv`", "varName" -> "`(lv|tbl)`"),
-            matchPVals = true)
+          verifySqlScriptResult(
+            s"""BEGIN
+               |  DECLARE lv INT DEFAULT 7;
+               |  DECLARE sv INT DEFAULT 7;
+               |  DECLARE tbl STRING DEFAULT 't';
+               |  $createView;
+               |  SELECT count(*) FROM tv;
+               |END""".stripMargin,
+            Seq(Row(2)))
+          spark.sql("DROP VIEW tv")
         }
 
         spark.sql("CREATE TEMPORARY VIEW tv AS SELECT * FROM t")
-        checkError(
-          exception = intercept[AnalysisException] {
-            spark.sql(
-              """BEGIN
-                |  DECLARE lv INT DEFAULT 7;
-                |  ALTER VIEW tv AS SELECT * FROM t WHERE k > lv;
-                |END""".stripMargin).collect()
-          },
-          condition = "INVALID_LOCAL_VARIABLE_REFERENCE",
-          parameters = Map("viewName" -> "`tv`", "varName" -> "`lv`"))
-
-        // A local variable hides the session variable of the same name, unless it is qualified.
-        checkError(
-          exception = intercept[AnalysisException] {
-            spark.sql(
-              """BEGIN
-                |  DECLARE sv INT DEFAULT 2;
-                |  CREATE OR REPLACE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > sv;
-                |END""".stripMargin).collect()
-          },
-          condition = "INVALID_LOCAL_VARIABLE_REFERENCE",
-          parameters = Map("viewName" -> "`tv`", "varName" -> "`sv`"))
         verifySqlScriptResult(
           """BEGIN
-            |  DECLARE sv INT DEFAULT 2;
-            |  CREATE OR REPLACE TEMPORARY VIEW tv AS
-            |    SELECT * FROM t WHERE k > system.session.sv;
+            |  DECLARE sv INT DEFAULT 7;
+            |  ALTER VIEW tv AS SELECT * FROM t WHERE k > sv;
             |  SELECT count(*) FROM tv;
             |END""".stripMargin,
-          Seq(Row(4)))
-        verifySqlScriptResult("SELECT count(*) FROM tv", Seq(Row(4)))
+          Seq(Row(2)))
+
+        // A view over both kinds of variables reads the session variable as a session variable.
+        verifySqlScriptResult(
+          """BEGIN
+            |  DECLARE lv INT DEFAULT 7;
+            |  CREATE OR REPLACE TEMPORARY VIEW tv AS SELECT * FROM t WHERE k > sv AND k > lv;
+            |  BEGIN
+            |    DECLARE sv INT DEFAULT 8;
+            |    SELECT count(*) FROM tv;
+            |  END;
+            |END""".stripMargin,
+          Seq(Row(2)))
       } finally {
         spark.sql("DROP TEMPORARY VARIABLE sv")
       }

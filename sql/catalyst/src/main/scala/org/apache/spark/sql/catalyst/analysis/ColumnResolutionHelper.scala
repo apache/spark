@@ -353,6 +353,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         nameParts = nameParts,
         resolvingView = AnalysisContext.get.catalogAndNamespace.nonEmpty,
         referredTempVariableNames = AnalysisContext.get.referredTempVariableNames,
+        referredLocalVariableNames = AnalysisContext.get.referredLocalVariableNames,
         optionalNamePartIndices = optionalNamePartIndices
       ).map(e => OptionalReferences.implicitAlias(e, nameParts.last))
     }

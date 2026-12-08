@@ -83,6 +83,9 @@ class VariableResolution(
    *   When true, only variables explicitly referred to in the view definition are accessible.
    * @param referredTempVariableNames When resolving within a view, this contains the list of
    *   variable names that the view explicitly references and should have access to.
+   * @param referredLocalVariableNames When resolving within a view, the names among
+   *   `referredTempVariableNames` that referred to local variables of a SQL script when the view
+   *   was created. The other names refer to session variables only.
    * @param optionalNamePartIndices The indices of the optional name parts of `nameParts`. A
    *   missing nested field whose name part is optional resolves to a static NULL. A name with
    *   an optional part resolves to no variable in the body of a persistent SQL function, see
@@ -96,6 +99,7 @@ class VariableResolution(
       nameParts: Seq[String],
       resolvingView: Boolean,
       referredTempVariableNames: Seq[Seq[String]],
+      referredLocalVariableNames: Seq[Seq[String]] = Seq.empty,
       optionalNamePartIndices: Set[Int] = Set.empty): Option[Expression] = {
     val canResolveToVariable =
       optionalNamePartIndices.isEmpty || !AnalysisContext.get.isPersistentSQLFunctionBody
@@ -109,7 +113,8 @@ class VariableResolution(
       resolvedVariable = resolveVariable(
         nameParts = nameParts.dropRight(numInnerFields),
         resolvingView = resolvingView,
-        referredTempVariableNames = referredTempVariableNames
+        referredTempVariableNames = referredTempVariableNames,
+        referredLocalVariableNames = referredLocalVariableNames
       )
 
       if (resolvedVariable.isEmpty) {
@@ -202,15 +207,18 @@ class VariableResolution(
   private def resolveVariable(
       nameParts: Seq[String],
       resolvingView: Boolean,
-      referredTempVariableNames: Seq[Seq[String]]): Option[Expression] = {
+      referredTempVariableNames: Seq[Seq[String]],
+      referredLocalVariableNames: Seq[Seq[String]]): Option[Expression] = {
     if (resolvingView) {
-      // A view refers only to session variables, since a temporary view may not refer to a
-      // local variable of a SQL script. A local variable of the script that uses the view must
-      // not be read in its place.
-      if (referredTempVariableNames.contains(nameParts)) {
-        lookupSessionVariable(nameParts = nameParts)
-      } else {
+      if (!referredTempVariableNames.contains(nameParts)) {
         None
+      } else if (referredLocalVariableNames.contains(nameParts)) {
+        // The view was created in a SQL script over a local variable of the script.
+        lookupVariable(nameParts = nameParts)
+      } else {
+        // The view was created over a session variable. A local variable of the same name in
+        // the SQL script that uses the view must not be read in its place.
+        lookupSessionVariable(nameParts = nameParts)
       }
     } else {
       lookupVariable(nameParts = nameParts)
