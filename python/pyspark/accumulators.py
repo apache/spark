@@ -21,6 +21,7 @@ import select
 import struct
 import socketserver
 import threading
+import time
 from typing import Callable, Dict, Generic, Tuple, Type, TYPE_CHECKING, TypeVar, Union, Optional
 
 from pyspark.serializers import read_int, CPickleSerializer, CloudPickleSerializer
@@ -269,8 +270,10 @@ class UpdateRequestHandler(socketserver.StreamRequestHandler):
 
         auth_token = self.server.auth_token  # type: ignore[attr-defined]
 
-        def poll(func: Callable[[], bool]) -> None:
+        def poll(func: Callable[[], bool], deadline: Optional[float] = None) -> None:
             while not self.server.server_shutdown:  # type: ignore[attr-defined]
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("Timed out waiting for the accumulator client.")
                 # Poll every 1 second for new data -- don't block in case of shutdown.
                 r, _, _ = select.select([self.rfile], [], [], 1)
                 if self.rfile in r and func():
@@ -301,7 +304,10 @@ class UpdateRequestHandler(socketserver.StreamRequestHandler):
         # Unix Domain Socket does not need the auth.
         if auth_token is not None:
             # first we keep polling till we've received the authentication token
-            poll(authenticate_and_accum_updates)
+            auth_timeout = int(os.environ.get("SPARK_AUTH_SOCKET_TIMEOUT", 15))
+            self.connection.settimeout(auth_timeout)
+            poll(authenticate_and_accum_updates, deadline=time.monotonic() + auth_timeout)
+            self.connection.settimeout(None)
 
         # now we've authenticated, don't need to check for the token anymore
         poll(accum_updates)
