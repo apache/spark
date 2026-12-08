@@ -46,7 +46,34 @@ object ViewResolution {
     // inside a view maybe resolved incorrectly.
     checkAnalysis(newChild)
 
-    view.copy(child = newChild, options = options)
+    view.copy(child = withQueryCharVarcharTypes(view.desc, newChild), options = options)
+  }
+
+  /**
+   * Gives the columns of a view WITH SCHEMA TYPE EVOLUTION the CHAR/VARCHAR types of its query's
+   * columns, as their other types. [[SessionCatalog]] aliases the query's columns with the
+   * metadata stored for the view's columns, which keeps their comments, but also the CHAR/VARCHAR
+   * types the view was created with.
+   */
+  def withQueryCharVarcharTypes(desc: CatalogTable, child: LogicalPlan): LogicalPlan = {
+    child match {
+      case project: Project if desc.viewSchemaMode == SchemaTypeEvolution =>
+        project.mapExpressions {
+          case alias @ Alias(column: NamedExpression, name) =>
+            val metadata = new MetadataBuilder()
+              .withMetadata(CharVarcharUtils.cleanMetadata(alias.metadata))
+            CharVarcharUtils.getRawTypeString(column.metadata).foreach { rawType =>
+              metadata.putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
+            }
+            Alias(column, name)(
+              exprId = alias.exprId,
+              qualifier = alias.qualifier,
+              explicitMetadata = Some(metadata.build()),
+              nonInheritableMetadataKeys = alias.nonInheritableMetadataKeys)
+          case other => other
+        }
+      case _ => child
+    }
   }
 
   /**
@@ -64,9 +91,11 @@ object ViewResolution {
   }
 
   /**
-   * Reconcile a v2 view's projection with the CHAR/VARCHAR types of its resolved query. An
-   * unchanged column needs no expression above the scan (in particular, predicates can still be
-   * pushed through the view). Full schema evolution has no stored-schema projection at all.
+   * Reconcile a fixed-schema v2 view's projection with the CHAR/VARCHAR types of its resolved
+   * query. An unchanged column needs no expression above the scan (in particular, predicates can
+   * still be pushed through the view). Evolution views are handled separately: full evolution has
+   * no stored-schema projection, and TYPE EVOLUTION takes the query's types in
+   * [[withQueryCharVarcharTypes]].
    */
   private[analysis] def withV2ViewColumnTypes(
       desc: CatalogTable,
@@ -75,12 +104,7 @@ object ViewResolution {
         if desc.identifier.catalog.exists(!_.equalsIgnoreCase(SESSION_CATALOG_NAME)) &&
           p.resolved =>
       desc.viewSchemaMode match {
-        case SchemaTypeEvolution =>
-          p.mapExpressions {
-            case a @ Alias(column: NamedExpression, _) => withQueryColumnType(a, column)
-            case other => other
-          }
-        case SchemaEvolution => p
+        case SchemaEvolution | SchemaTypeEvolution => p
         case _ =>
           p.mapExpressions {
             case a @ Alias(cast @ Cast(column: NamedExpression, _, _, _), _) =>
@@ -89,18 +113,6 @@ object ViewResolution {
           }
       }
     case _ => query
-  }
-
-  // The body was resolved under the view's effective configs. In TYPE EVOLUTION it supplies the
-  // CHAR/VARCHAR type; the alias still supplies the name, comment and other stored metadata.
-  private def withQueryColumnType(alias: Alias, column: NamedExpression): Alias = {
-    val rawType = CharVarcharUtils.getRawTypeString(column.metadata)
-    if (rawType == CharVarcharUtils.getRawTypeString(alias.metadata)) return alias
-    val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
-    val metadata = new MetadataBuilder().withMetadata(alias.metadata)
-    rawType.fold(metadata.remove(key))(metadata.putString(key, _))
-    alias.copy()(alias.exprId, alias.qualifier, Some(metadata.build()),
-      alias.nonInheritableMetadataKeys)
   }
 
   private def withFixedColumnType(alias: Alias, cast: Cast, column: NamedExpression): Alias = {
