@@ -588,7 +588,6 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
       }
     }
   }
-
 }
 
 /** A foldable integer that counts how many times it is evaluated. */
