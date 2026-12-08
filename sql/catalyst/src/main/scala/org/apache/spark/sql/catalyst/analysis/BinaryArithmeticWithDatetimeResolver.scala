@@ -139,7 +139,7 @@ object BinaryArithmeticWithDatetimeResolver {
             )
           )
         case (_: TimeType, _: DayTimeIntervalType) =>
-          DatetimeSub(l, r, TimeAddInterval(l, UnaryMinus(r, context.evalMode == EvalMode.ANSI)))
+          DatetimeSub(l, r, TimeAddInterval(l, r, negate = true))
         case (_, CalendarIntervalType | _: DayTimeIntervalType) =>
           Cast(DatetimeSub(l, r,
             TimestampAddInterval(l, UnaryMinus(r, context.evalMode == EvalMode.ANSI))), l.dataType)

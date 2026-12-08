@@ -443,3 +443,14 @@ select width_bucket(TIME'12:00:00', CAST(TIME'09:00:00' AS TIME(3)), CAST(TIME'1
 -- null and degenerate inputs
 select width_bucket(CAST(null AS TIME), TIME'09:00:00', TIME'17:00:00', 8);
 select width_bucket(TIME'12:00:00', TIME'09:00:00', TIME'09:00:00', 8);
+
+-- SPARK-57853: TIME +/- INTERVAL wraps modulo 24 hours (ANSI SQL std L16582-16583)
+SELECT TIME'23:00' + INTERVAL '2' HOUR;
+SELECT TIME'01:00' - INTERVAL '3' HOUR;
+SELECT TIME'00:00' - INTERVAL '0.000001' SECOND;
+SELECT TIME'12:00' + INTERVAL '24' HOUR;
+SELECT TIME'06:30' + INTERVAL '48' HOUR;
+-- Large interval: 106751991 days mod 24h = 0, so TIME stays the same
+SELECT TIME'12:00:00' + INTERVAL '106751991' DAY;
+-- Subtraction with the minimum day-time interval (negateExact would overflow)
+SELECT TIME'12:00' - INTERVAL '106751991' DAY;
