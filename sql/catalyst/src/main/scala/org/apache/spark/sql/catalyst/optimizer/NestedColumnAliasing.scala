@@ -406,8 +406,9 @@ object GeneratorNestedColumnAliasing {
       // An aliased accessor runs below the Generate, once per input row, and later rules can push
       // it further, e.g. below a join, along with the reads of the operators there. For UNNEST,
       // keep the struct of one that does more than read fields, and do not prune at all when the
-      // plan below has an array index or map lookup, or another expression that can fail and that
-      // a read can merge with, so it runs on the same rows as without aliasing.
+      // plan below has an array index or map lookup, or has an operator that drops rows together
+      // with another expression that can fail and that a read can merge with, also through
+      // renames and field reads there, so it runs on the same rows as without aliasing.
       // TODO: other generators still alias such accessors. Changing them would change the plans
       // of existing streaming queries.
       val exprs = projectList ++ g.generator.children
@@ -558,7 +559,8 @@ object GeneratorNestedColumnAliasing {
   // index or map lookup below, also in a subquery, blocks the rewrite. Two or more field reads
   // over another expression, as when `f.s.items` merges with `element_at(doc.a, 2) AS f`, are
   // pushed whole too, so a failing struct expression below also blocks it when an operator there
-  // drops rows and a field read is applied to it there or `reads` has two or more levels.
+  // drops rows and a field read is applied there to it, or to a column defined from it by
+  // renames, field reads, generators or unions, or `reads` has two or more levels.
   private def unnestUnsafeBelow(g: Generate, reads: Iterable[Expression]): Boolean =
     g.generator match {
       case _: Unnest =>
@@ -573,22 +575,49 @@ object GeneratorNestedColumnAliasing {
     case p => p.expressions.exists(SubqueryExpression.hasSubquery)
   }
 
-  // Whether `plan` computes a struct through an expression that can fail on some rows, and
-  // applies a field read to it, or, if `deepRead`, defines a column or generator input by it.
+  // Whether `plan` applies a field read, map_keys or map_values to a struct that an expression
+  // that can fail on some rows computes, also through columns defined from one by renames, field
+  // reads, generators or unions, or, if `deepRead`, defines a column or generator input by one.
   private def computesUnsafeStruct(plan: LogicalPlan, deepRead: Boolean): Boolean = {
-    def unsafeStruct(e: Expression): Boolean = !NestedColumnAliasing.readsFieldsOnly(e) &&
+    val failing = mutable.Set[ExprId]()
+    def failingStruct(e: Expression): Boolean = if (NestedColumnAliasing.readsFieldsOnly(e)) {
+      e.references.exists(a => failing.contains(a.exprId))
+    } else {
       e.dataType.existsRecursively(_.isInstanceOf[StructType]) &&
-      !ExprUtils.canEvaluateUnconditionally(e)
-    plan.exists {
-      case g: Generate if deepRead && g.generator.children.exists(unsafeStruct) => true
-      case p => p.expressions.exists(_.exists {
-        case s: SubqueryExpression => computesUnsafeStruct(s.plan, deepRead)
-        case a: Alias => deepRead && unsafeStruct(a.child)
+        !ExprUtils.canEvaluateUnconditionally(e)
+    }
+    // Children first, so that `failing` holds the columns they define.
+    def visit(p: LogicalPlan): Boolean = p.children.exists(visit) || {
+      val found = (p match {
+        case g: Generate => deepRead && g.generator.children.exists(failingStruct)
+        case _ => false
+      }) || p.expressions.exists(_.exists {
+        case s: SubqueryExpression => visit(s.plan)
+        case a: Alias => deepRead && failingStruct(a.child)
         case e @ (_: GetStructField | _: GetArrayStructFields | _: MapKeys | _: MapValues) =>
-          unsafeStruct(e.children.head)
+          failingStruct(e.children.head)
         case _ => false
       })
+      if (!found) {
+        p.expressions.foreach(_.foreach {
+          case a: Alias if failingStruct(a.child) => failing += a.exprId
+          case _ =>
+        })
+        p match {
+          case g: Generate if g.generator.children.exists(failingStruct) =>
+            failing ++= g.generatorOutput.map(_.exprId)
+          case u: Union =>
+            u.output.indices.foreach { i =>
+              if (u.children.exists(c => failing.contains(c.output(i).exprId))) {
+                failing += u.output(i).exprId
+              }
+            }
+          case _ =>
+        }
+      }
+      found
     }
+    visit(plan)
   }
 
   private def readsBeyondFields(plan: LogicalPlan): Boolean = plan.exists(_.expressions.exists(

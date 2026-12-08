@@ -1057,9 +1057,12 @@ class GeneratorFunctionSuite extends SharedSparkSession {
           // element_at and field reads below the UNNEST still let it prune.
           s"SELECT t.k, item FROM (SELECT a.k, element_at(a.doc.a, 2) AS f $join) t, " +
             "LATERAL UNNEST(t.f.items) AS u(item)" -> (Row(1L, 7) :: Row(1L, 8) :: Nil),
+          "SELECT t.k, item FROM (SELECT s.k, s.f AS h FROM (SELECT a.k, " +
+            s"element_at(a.doc.a, 2) AS f $join) s) t, LATERAL UNNEST(t.h.items) AS u(item)" ->
+            (Row(1L, 7) :: Row(1L, 8) :: Nil),
           s"SELECT a.k, item $join AND a.doc.ts = 't1', LATERAL UNNEST(a.doc.more) AS u(item)" ->
             (Row(1L, 10L) :: Nil)
-        ).zip(Seq.fill(5)(false) ++ Seq(true, true)).foreach { case ((query, expected), pruned) =>
+        ).zip(Seq.fill(5)(false) ++ Seq.fill(3)(true)).foreach { case ((query, expected), pruned) =>
           val df = sql(query)
           val input = unnestInput(df)
           checkAnswer(df, expected)
@@ -1097,10 +1100,26 @@ class GeneratorFunctionSuite extends SharedSparkSession {
             s"$join) t, LATERAL UNNEST(t.m) AS u(item)" -> (Row(5, 10L) :: Nil),
           s"SELECT item FROM (SELECT element_at(w.doc.a, 2) AS f $window) t, " +
             "LATERAL UNNEST(t.f.s.items) AS u(item)" -> (Row(7) :: Row(8) :: Nil),
+          // The field read over the struct sits in a separate Project.
+          "SELECT t.k, item FROM (SELECT s.k, s.f.s AS h FROM (SELECT a.k, " +
+            s"element_at(a.doc.a, 2) AS f $join) s) t, LATERAL UNNEST(t.h.items) AS u(item)" ->
+            (Row(1L, 7) :: Row(1L, 8) :: Nil),
+          "SELECT t.m, v, item FROM (SELECT x.g.s AS f, x.more AS m FROM (SELECT a.doc.more " +
+            s"AS more, element_at(a.doc.a, 2) AS g $join) x) t, " +
+            "LATERAL (SELECT t.f.z AS v, item FROM UNNEST(t.m) AS u(item))" ->
+            (Row(Seq(10L), 5, 10L) :: Nil),
+          // The struct is defined in a subquery that later rules turn into a join.
+          s"SELECT o.k, item FROM b AS o, LATERAL (SELECT element_at(a.doc.a, 2) AS f $join) s, " +
+            "LATERAL UNNEST(s.f.s.items) AS u(item)" -> (Row(1L, 7) :: Row(1L, 8) :: Nil),
+          // Two field reads over element_at in or after the UNNEST keep `doc` whole.
+          s"SELECT element_at(a.doc.a, 2).s.z, item $join, LATERAL UNNEST(a.doc.more) AS u(item)" ->
+            (Row(5, 10L) :: Nil),
+          s"SELECT a.k, item $join, LATERAL UNNEST(element_at(a.doc.a, 2).s.items) AS u(item)" ->
+            (Row(1L, 7) :: Row(1L, 8) :: Nil),
           // With no operator below that drops rows, the UNNEST still prunes.
           "SELECT t.k, item FROM (SELECT k, element_at(doc.a, 1) AS f FROM a) t, " +
             "LATERAL UNNEST(t.f.s.items) AS u(item)" -> (Row(1L, 0) :: Row(2L, 0) :: Nil)
-        ).zip(Seq.fill(4)(false) :+ true).foreach { case ((query, expected), pruned) =>
+        ).zip(Seq.fill(9)(false) :+ true).foreach { case ((query, expected), pruned) =>
           val df = sql(query)
           val input = df.queryExecution.optimizedPlan
             .collectFirst { case g: Generate if g.generator.isInstanceOf[Unnest] => g.child }

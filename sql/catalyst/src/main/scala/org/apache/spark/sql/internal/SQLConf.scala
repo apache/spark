@@ -7576,14 +7576,17 @@ object SQLConf {
         "map_values(doc.m).x. No struct is pruned through an UNNEST when the plan below it " +
         "contains any array index or map lookup, so such reads run on the same rows as with " +
         "this setting off. Nor is any struct pruned through an UNNEST when the plan below it " +
-        "has a join, filter, sample, limit, offset, subquery or another generator such as " +
-        "explode, and either applies a field read to a struct that an expression Spark cannot " +
-        "show to be safe on every row computes, as in element_at(doc.a, 2).s, or defines a " +
-        "column by such an expression, as in element_at(doc.a, 2) AS f, while the UNNEST or the " +
-        "query after it reads two or more levels of fields; such an expression then also runs " +
-        "on the same rows as with this setting off. Pruning through " +
-        "UNNEST writes the extracted fields into a new row for every input row, including rows " +
-        "whose array is empty or NULL, " +
+        "has a join, filter, sample, limit, offset, subquery or generator that is not outer, " +
+        "such as explode, and either applies a field read, map_keys or map_values to a value " +
+        "containing structs that an expression Spark cannot show to be safe on every row " +
+        "computes, as in element_at(doc.a, 2).s, also when it reaches that value through " +
+        "columns defined from such an expression by renames, field reads, generators or " +
+        "unions, as in f.s with f defined as element_at(doc.a, 2), or defines a column or a " +
+        "generator input by such an expression, as in element_at(doc.a, 2) AS f, while the " +
+        "UNNEST or the query after it applies two or more field reads, map_keys or map_values " +
+        "in a row; such an expression then also runs on the same rows as with this setting " +
+        "off. Pruning through UNNEST writes the extracted fields into a new row for every " +
+        "input row, including rows whose array is empty or NULL, " +
         "and when UNNEST runs without whole-stage codegen, the interpreted Generate can also " +
         "copy the columns kept after the UNNEST into another. A " +
         "query can therefore run slower than with this setting off: on sources that do not prune " +
