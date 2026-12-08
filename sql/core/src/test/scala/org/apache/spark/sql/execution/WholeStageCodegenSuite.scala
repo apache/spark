@@ -578,6 +578,10 @@ class WholeStageCodegenSuite extends SharedSparkSession
           case _: InputAdapter => false
           case other => other.children.exists(inStage)
         }
+        def unnestStageCode(query: String): String =
+          sql(query).queryExecution.executedPlan.collectFirst {
+            case s: WholeStageCodegenExec if inStage(s.child) => s.doCodeGen()._2.body
+          }.get
         // A split threshold of 1 splits the reads of even two arrays. Under the default, they stay
         // inline in the loop, with no field per element.
         Seq("1" -> true, "1024" -> false).foreach { case (threshold, split) =>
@@ -589,12 +593,29 @@ class WholeStageCodegenSuite extends SharedSparkSession
                 }
                 assert(expected.nonEmpty)
                 checkGenerateCodegen(sql(query), "true", expected)
-                val code = sql(query).queryExecution.executedPlan.collectFirst {
-                  case s: WholeStageCodegenExec if inStage(s.child) => s.doCodeGen()._2.body
-                }.get
+                val code = unnestStageCode(query)
                 assert(code.contains("unnestRead") == split, code)
                 assert(code.contains("unnestElement") == split, code)
               }
+          }
+        }
+
+        // One array whose elements cannot be NULL: its element is stored without a null flag.
+        withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+          val single = "FROM range(3), LATERAL UNNEST(sequence(0, id)) WITH ORDINALITY AS u(x, o)"
+          Seq(
+            s"SELECT id, x, o $single" -> Seq(
+              Row(0L, 0L, 1L),
+              Row(1L, 0L, 1L), Row(1L, 1L, 2L),
+              Row(2L, 0L, 1L), Row(2L, 1L, 2L), Row(2L, 2L, 3L)),
+            s"SELECT sum(x) $single" -> Seq(Row(4L))
+          ).foreach { case (query, expected) =>
+            withSQLConf(SQLConf.ENABLE_UNNEST_CODEGEN.key -> "false") {
+              checkAnswer(sql(query), expected)
+            }
+            checkGenerateCodegen(sql(query), "true", expected)
+            val code = unnestStageCode(query)
+            assert(code.contains("unnestElement") && !code.contains("unnestElementIsNull"), code)
           }
         }
       }
