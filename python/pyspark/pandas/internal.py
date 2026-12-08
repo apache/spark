@@ -1134,13 +1134,17 @@ class InternalFrame:
         for i, (spark_column, field) in enumerate(zip(self.data_spark_columns, self.data_fields)):
             for index_spark_column, index_field in zip(self.index_spark_columns, self.index_fields):
                 if spark_column_equals(spark_column, index_spark_column):
+                    # Pass a Series: `isetitem` keeps its dtype, while an array of objects would
+                    # be inferred again as datetime64 or timedelta64.
+                    value: Any = None
                     if field.is_object_cast and not index_field.is_object_cast:
-                        pdf.isetitem(i, pdf.iloc[:, i].astype(field.dtype).array)
+                        value = pdf.iloc[:, i].astype(field.dtype)
                     elif index_field.is_object_cast and not field.is_object_cast:
-                        restored = DataTypeOps(field.dtype, field.spark_type).restore(
+                        value = DataTypeOps(field.dtype, field.spark_type).restore(
                             pdf.iloc[:, i].infer_objects()
                         )
-                        pdf.isetitem(i, restored.array)
+                    if value is not None:
+                        pdf.isetitem(i, value)
                     break
         return pdf
 
