@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Hints
-displayTitle: Hints
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -143,6 +142,10 @@ Join hints allow users to suggest the join strategy that Spark should use. Prior
 * **SHUFFLE_REPLICATE_NL**
 
     Suggests that Spark use shuffle-and-replicate nested loop join.
+
+* **EXTERNAL_LOOKUP**
+
+    Since Spark 4.5.0. Marks the lookup side of a stream-static join, so that Spark joins that side by looking up the stream's keys in its data source. It takes relation names and cache options of the form `key=value`, such as `EXTERNAL_LOOKUP(c, 'cache_ttl=30s')`. Unlike the hints above, it is not a suggestion: when Spark cannot run the join as an external lookup join, the query fails. When `spark.sql.join.externalLookup.enabled` is `false`, Spark ignores this hint with a warning, and the join runs as an ordinary join. See [External Lookup Joins](streaming/apis-on-dataframes-and-datasets.html#external-lookup-joins).
 
 #### Examples
 

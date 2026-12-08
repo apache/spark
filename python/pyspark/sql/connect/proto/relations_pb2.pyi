@@ -4522,19 +4522,41 @@ class PythonDataSource(google.protobuf.message.Message):
 
     COMMAND_FIELD_NUMBER: builtins.int
     PYTHON_VER_FIELD_NUMBER: builtins.int
+    IMPLEMENTS_LOOKUP_READER_FIELD_NUMBER: builtins.int
+    IMPLEMENTS_READER_FIELD_NUMBER: builtins.int
     command: builtins.bytes
     """(Required) The encoded commands of the Python data source."""
     python_ver: builtins.str
     """(Required) Python version being used in the client."""
+    implements_lookup_reader: builtins.bool
+    """(Optional) Whether the data source class overrides DataSource.lookupReader(), as the client
+    finds on the class. A client that does not set it registers a data source without lookup
+    support.
+    """
+    implements_reader: builtins.bool
+    """(Optional) Whether the data source class overrides DataSource.reader(). It matters only for
+    a data source that overrides DataSource.lookupReader().
+    """
     def __init__(
         self,
         *,
         command: builtins.bytes = ...,
         python_ver: builtins.str = ...,
+        implements_lookup_reader: builtins.bool = ...,
+        implements_reader: builtins.bool = ...,
     ) -> None: ...
     def ClearField(
         self,
-        field_name: typing_extensions.Literal["command", b"command", "python_ver", b"python_ver"],
+        field_name: typing_extensions.Literal[
+            "command",
+            b"command",
+            "implements_lookup_reader",
+            b"implements_lookup_reader",
+            "implements_reader",
+            b"implements_reader",
+            "python_ver",
+            b"python_ver",
+        ],
     ) -> None: ...
 
 global___PythonDataSource = PythonDataSource

@@ -17,7 +17,9 @@
 
 package org.apache.spark.api.python
 
+import java.io.File
 import java.net.SocketTimeoutException
+import java.nio.file.{Files, NoSuchFileException}
 
 import scala.collection.mutable
 // scalastyle:off executioncontextglobal
@@ -29,10 +31,34 @@ import scala.concurrent.duration._
 import org.apache.spark.SharedSparkContext
 import org.apache.spark.SparkException
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 // Tests for PythonWorkerFactory.
 class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
+
+  test("SPARK-62000: No copies are made for an application without Python modules") {
+    assert(sc.env.globalPythonModulesDirectory.isEmpty)
+  }
+
+  test("SPARK-62000: A failed copy of the application's Python modules leaves no directory") {
+    val conf = sc.getConf
+    val dir = Utils.createTempDir()
+    val module = new File(dir, "copy_ok.py")
+    Files.writeString(module.toPath, "value = 'ok'")
+    val missing = new File(dir, "copy_missing.py")
+    try {
+      val localDir = new File(Utils.getLocalDir(conf))
+      def copyDirs: Set[String] =
+        localDir.listFiles().map(_.getName).filter(_.startsWith("pyfiles")).toSet
+      val before = copyDirs
+      intercept[NoSuchFileException] {
+        PythonWorkerFactory.copyGlobalPythonModules(conf, Seq(module, missing))
+      }
+      assert(copyDirs === before)
+    } finally {
+      Utils.deleteRecursively(dir)
+    }
+  }
 
   test("createSimpleWorker() fails with a timeout error if worker does not connect back") {
     // It verifies that server side times out in accept(), if the worker does not connect back.

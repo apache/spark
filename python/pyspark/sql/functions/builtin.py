@@ -565,6 +565,58 @@ def sqrt(col: "ColumnOrName") -> Column:
 
 
 @_try_remote_functions
+def try_abs(col: "ColumnOrName") -> Column:
+    """
+    Returns the absolute value of `col` and the result is null on overflow or when a string
+    argument cannot be cast to a number. The acceptable input types are the same as for
+    :meth:`abs`.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or column name
+        A column that evaluates to a numeric or interval.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of the type that :meth:`abs` returns: the type of a numeric or interval
+        input, and DOUBLE for a string or NULL input.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.abs`
+
+    Examples
+    --------
+    Example 1: try_abs of integers.
+
+    >>> import pyspark.sql.functions as sf
+    >>> df = spark.createDataFrame([(-1,), (2,), (None,)], "a INT")
+    >>> df.select("*", sf.try_abs("a")).show()
+    +----+----------+
+    |   a|try_abs(a)|
+    +----+----------+
+    |  -1|         1|
+    |   2|         2|
+    |NULL|      NULL|
+    +----+----------+
+
+    Example 2: Overflow results in NULL
+
+    >>> import pyspark.sql.functions as sf
+    >>> spark.range(1).select(sf.try_abs(sf.lit(-sys.maxsize - 1))).show()
+    +-----------------------------+
+    |try_abs(-9223372036854775808)|
+    +-----------------------------+
+    |                         NULL|
+    +-----------------------------+
+    """
+    return _invoke_function_over_columns("try_abs", col)
+
+
+@_try_remote_functions
 def try_add(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
     Returns the sum of `left`and `right` and the result is null on overflow.
@@ -885,6 +937,58 @@ def try_multiply(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     +------------------------------------------------------+
     """
     return _invoke_function_over_columns("try_multiply", left, right)
+
+
+@_try_remote_functions
+def try_negative(col: "ColumnOrName") -> Column:
+    """
+    Returns the negated value of `col` and the result is null on overflow or when a string
+    argument cannot be cast to a number. The acceptable input types are the same as for
+    :meth:`negative`.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or column name
+        A column that evaluates to a numeric or interval.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of the type that :meth:`negative` returns: the type of a numeric or interval
+        input, and DOUBLE for a string or NULL input.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.negative`
+
+    Examples
+    --------
+    Example 1: try_negative of integers.
+
+    >>> import pyspark.sql.functions as sf
+    >>> df = spark.createDataFrame([(-1,), (2,), (None,)], "a INT")
+    >>> df.select("*", sf.try_negative("a")).show()
+    +----+---------------+
+    |   a|try_negative(a)|
+    +----+---------------+
+    |  -1|              1|
+    |   2|             -2|
+    |NULL|           NULL|
+    +----+---------------+
+
+    Example 2: Overflow results in NULL
+
+    >>> import pyspark.sql.functions as sf
+    >>> spark.range(1).select(sf.try_negative(sf.lit(-sys.maxsize - 1))).show()
+    +----------------------------------+
+    |try_negative(-9223372036854775808)|
+    +----------------------------------+
+    |                              NULL|
+    +----------------------------------+
+    """
+    return _invoke_function_over_columns("try_negative", col)
 
 
 @_try_remote_functions
@@ -9302,6 +9406,92 @@ def factorial(col: "ColumnOrName") -> Column:
     +---+-------------+
     """
     return _invoke_function_over_columns("factorial", col)
+
+
+@_try_remote_functions
+def gcd(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    """
+    Computes the greatest common divisor of the two given values.
+    The result is non-negative, and is 0 when both values are 0.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col1 : :class:`~pyspark.sql.Column` or str
+        the first value.
+        A column that evaluates to an integral.
+    col2 : :class:`~pyspark.sql.Column` or str
+        the second value.
+        A column that evaluates to an integral.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        greatest common divisor of the given values.
+        Returns a column that evaluates to a long.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.lcm`
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(1, 5).select("*", sf.gcd(sf.lit(12), 'id')).show()
+    +---+-----------+
+    | id|gcd(12, id)|
+    +---+-----------+
+    |  1|          1|
+    |  2|          2|
+    |  3|          3|
+    |  4|          4|
+    +---+-----------+
+    """
+    return _invoke_function_over_columns("gcd", col1, col2)
+
+
+@_try_remote_functions
+def lcm(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    """
+    Computes the least common multiple of the two given values.
+    The result is non-negative, and is 0 when either value is 0.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col1 : :class:`~pyspark.sql.Column` or str
+        the first value.
+        A column that evaluates to an integral.
+    col2 : :class:`~pyspark.sql.Column` or str
+        the second value.
+        A column that evaluates to an integral.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        least common multiple of the given values.
+        Returns a column that evaluates to a long.
+
+    See Also
+    --------
+    :meth:`pyspark.sql.functions.gcd`
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> spark.range(1, 5).select("*", sf.lcm(sf.lit(6), 'id')).show()
+    +---+----------+
+    | id|lcm(6, id)|
+    +---+----------+
+    |  1|         6|
+    |  2|         6|
+    |  3|         6|
+    |  4|        12|
+    +---+----------+
+    """
+    return _invoke_function_over_columns("lcm", col1, col2)
 
 
 @_try_remote_functions
@@ -24569,7 +24759,6 @@ def from_xml(
     * ``spark.sql.columnNameOfCorruptRecord``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
-    * ``spark.sql.xml.variant.respectInferSchema``
     * ``spark.sql.charVarchar.standardSemantics.enabled`` (preview): CHAR
       arguments are not rtrimmed. CHAR/VARCHAR in the schema is accepted when
       types are first-class (this flag or
@@ -30866,8 +31055,10 @@ def kll_merge_agg_bigint(
     """
     Aggregate function: merges binary KllLongsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -30911,8 +31102,10 @@ def kll_merge_agg_float(
     """
     Aggregate function: merges binary KllFloatsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -30956,8 +31149,10 @@ def kll_merge_agg_double(
     """
     Aggregate function: merges binary KllDoublesSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31197,7 +31392,7 @@ def kll_sketch_get_n_double(col: "ColumnOrName") -> Column:
 @_try_remote_functions
 def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL bigint sketch buffers together into one.
+    Merges two KLL bigint sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31232,7 +31427,7 @@ def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Colu
 @_try_remote_functions
 def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL float sketch buffers together into one.
+    Merges two KLL float sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31267,7 +31462,7 @@ def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Colum
 @_try_remote_functions
 def kll_sketch_merge_double(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL double sketch buffers together into one.
+    Merges two KLL double sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31323,6 +31518,15 @@ def kll_sketch_get_quantile_bigint(sketch: "ColumnOrName", rank: "ColumnOrName")
         Returns a column that evaluates to a long, or an array of longs if the rank
         argument is an array.
 
+    Notes
+    -----
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_bigint`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -31362,6 +31566,15 @@ def kll_sketch_get_quantile_float(sketch: "ColumnOrName", rank: "ColumnOrName") 
         The quantile value(s).
         Returns a column that evaluates to a float, or an array of floats if the rank
         argument is an array.
+
+    Notes
+    -----
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_float`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
 
     Examples
     --------
@@ -31403,6 +31616,15 @@ def kll_sketch_get_quantile_double(sketch: "ColumnOrName", rank: "ColumnOrName")
         Returns a column that evaluates to a double, or an array of doubles if the rank
         argument is an array.
 
+    Notes
+    -----
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that ``kll_sketch_agg_double`` returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(0.5D, NULL)`` is accepted, but ``array(0.5, NULL)`` fails.
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -31442,6 +31664,13 @@ def kll_sketch_get_rank_bigint(sketch: "ColumnOrName", quantile: "ColumnOrName")
         The rank value(s) (between 0.0 and 1.0).
         Returns a column that evaluates to a double, or an array of doubles if the quantile
         argument is an array.
+
+    Notes
+    -----
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type BIGINT, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(3L, NULL)`` is accepted, but ``array(3, NULL)`` fails.
 
     Examples
     --------
@@ -31483,6 +31712,13 @@ def kll_sketch_get_rank_float(sketch: "ColumnOrName", quantile: "ColumnOrName") 
         Returns a column that evaluates to a double, or an array of doubles if the quantile
         argument is an array.
 
+    Notes
+    -----
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type FLOAT, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(3.0F, NULL)`` is accepted, but ``array(3.0, NULL)`` fails.
+
     Examples
     --------
     >>> from pyspark.sql import functions as sf
@@ -31522,6 +31758,13 @@ def kll_sketch_get_rank_double(sketch: "ColumnOrName", quantile: "ColumnOrName")
         The rank value(s) (between 0.0 and 1.0).
         Returns a column that evaluates to a double, or an array of doubles if the quantile
         argument is an array.
+
+    Notes
+    -----
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type DOUBLE, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL ``array(3.0D, NULL)`` is accepted, but ``array(3.0, NULL)`` fails.
 
     Examples
     --------

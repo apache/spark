@@ -2396,10 +2396,6 @@ class SparkConnectPlanner(
   }
 
   private def transformPythonFunction(fun: proto.PythonUDF): SimplePythonFunction = {
-    // Connect Python commands require worker execution and session isolation.
-    if (fun.getEvalType == PythonEvalType.SQL_SCALAR_ARROW_INPROCESS_UDF) {
-      throw InvalidInputErrors.functionEvalTypeNotSupported(fun.getEvalType)
-    }
     SimplePythonFunction(
       command = fun.getCommand.toByteArray.toImmutableArraySeq,
       // Empty environment variables
@@ -3461,7 +3457,11 @@ class SparkConnectPlanner(
     fun.getDataSourceCase match {
       case proto.CommonInlineUserDefinedDataSource.DataSourceCase.PYTHON_DATA_SOURCE =>
         val ds = fun.getPythonDataSource
-        val dataSource = UserDefinedPythonDataSource(transformPythonDataSource(ds))
+        // A client that does not set the lookup fields registers no lookup support.
+        val dataSource = UserDefinedPythonDataSource(
+          transformPythonDataSource(ds),
+          implementsLookupReader = ds.getImplementsLookupReader,
+          implementsReader = ds.getImplementsReader)
         session.dataSource.registerPython(fun.getName, dataSource)
       case other =>
         throw InvalidInputErrors.invalidOneOfField(other, fun.getDescriptorForType)
