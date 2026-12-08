@@ -145,8 +145,8 @@ class InternalFrameTestsMixin:
             StructType([StructField("index", LongType(), False)]),
         )
 
-    def test_restore_index_object_dtype(self):
-        def restore_index(pdf, dtypes, spark_types):
+    def test_restore_index_object_cast(self):
+        def restore_index(pdf, dtypes, spark_types, is_object_cast=False):
             names = list(pdf.columns)
             return InternalFrame.restore_index(
                 pdf,
@@ -156,7 +156,11 @@ class InternalFrameTestsMixin:
                 column_labels=[],
                 column_label_names=[None],
                 fields=[
-                    InternalField(dtype=dtype, struct_field=StructField(name, spark_type))
+                    InternalField(
+                        dtype=dtype,
+                        struct_field=StructField(name, spark_type),
+                        is_object_cast=is_object_cast,
+                    )
                     for name, dtype, spark_type in zip(names, dtypes, spark_types)
                 ],
             ).index
@@ -165,35 +169,30 @@ class InternalFrameTestsMixin:
         timestamps = pd.to_datetime(["2020-01-01", None, "2020-01-03"])
         timedeltas = pd.to_timedelta(["1 day", None, "3 days"])
 
-        # A single index with the object dtype stays an object Index, instead of being inferred
-        # as a DatetimeIndex or TimedeltaIndex by pandas.
-        for values, spark_type in [
-            (timestamps, TimestampType()),
-            (timedeltas, DayTimeIntervalType()),
+        for values, spark_type, index_type in [
+            (timestamps, TimestampType(), pd.DatetimeIndex),
+            (timedeltas, DayTimeIntervalType(), pd.TimedeltaIndex),
         ]:
-            index = restore_index(pd.DataFrame({"x": values}), [obj], [spark_type])
+            # A field cast by `astype(object)` stays an object Index, instead of being inferred
+            # as a DatetimeIndex or TimedeltaIndex by pandas.
+            index = restore_index(pd.DataFrame({"x": values}), [obj], [spark_type], True)
             self.assertEqual(type(index), pd.Index)
             self.assertEqual(index.dtype, obj)
             self.assertEqual(index.name, "x")
             self.assertEqual(index.isnull().tolist(), [False, True, False])
+            index = restore_index(pd.DataFrame({"x": values[:0]}), [obj], [spark_type], True)
+            self.assertEqual(index.dtype, obj)
+            self.assertEqual(len(index), 0)
 
-        index = restore_index(pd.DataFrame({"x": timestamps[:0]}), [obj], [TimestampType()])
-        self.assertEqual(index.dtype, obj)
-        self.assertEqual(len(index), 0)
+            # Any other object field, e.g. from an object column in pandas, is inferred by
+            # pandas as before.
+            index = restore_index(pd.DataFrame({"x": values}), [obj], [spark_type])
+            self.assertIsInstance(index, index_type)
+            index = restore_index(pd.DataFrame({"x": values}), [values.dtype], [spark_type])
+            self.assertIsInstance(index, index_type)
 
-        # Other single indexes are unaffected.
-        index = restore_index(
-            pd.DataFrame({"x": timestamps}), [np.dtype("datetime64[ns]")], [TimestampType()]
-        )
-        self.assertIsInstance(index, pd.DatetimeIndex)
-        index = restore_index(
-            pd.DataFrame({"x": timedeltas}), [np.dtype("timedelta64[ns]")], [DayTimeIntervalType()]
-        )
-        self.assertIsInstance(index, pd.TimedeltaIndex)
-        index = restore_index(pd.DataFrame({"x": ["a", "b"]}), [obj], [StringType()])
-        self.assertEqual(index.dtype, obj)
-        # An object dtype over other Spark types keeps the dtype pandas infers, as before.
         for values, spark_type, expected in [
+            (["a", "b"], StringType(), obj),
             ([1, 2], LongType(), np.dtype("int64")),
             ([1.5, 2.5], DoubleType(), np.dtype("float64")),
             ([True, False], BooleanType(), np.dtype("bool")),
@@ -214,9 +213,34 @@ class InternalFrameTestsMixin:
         self.assertIsInstance(index, pd.MultiIndex)
         self.assertIsInstance(index.levels[0], pd.DatetimeIndex)
 
+    def test_internal_field_object_cast(self):
+        field = InternalField(
+            dtype=np.dtype("O"),
+            struct_field=StructField("x", TimestampType()),
+            is_object_cast=True,
+        )
+        self.assertTrue(field.is_object_cast)
+        self.assertFalse(
+            InternalField(np.dtype("O"), StructField("x", TimestampType())).is_object_cast
+        )
+
+        # The flag is kept while the dtype stays the same, and it does not affect equality.
+        self.assertTrue(field.copy(name="y").is_object_cast)
+        self.assertFalse(field.copy(dtype=np.dtype("datetime64[ns]")).is_object_cast)
+        self.assertFalse(field.copy(is_object_cast=False).is_object_cast)
+        self.assertEqual(field, field.copy(is_object_cast=False))
+
+        # The dtype is inferred again from the Spark type when the flag is dropped.
+        reinferred = field.without_object_cast()
+        self.assertFalse(reinferred.is_object_cast)
+        self.assertEqual(reinferred.dtype, np.dtype("datetime64[ns]"))
+        plain = InternalField(np.dtype("O"), StructField("x", TimestampType()))
+        self.assertIs(plain.without_object_cast(), plain)
+
     def test_from_pandas_object_datetime_like(self):
-        # An object column of timestamps or timedeltas is stored as datetime64 or timedelta64,
-        # so that the object dtype only comes from an explicit `astype(object)`.
+        # An object column of timestamps or timedeltas keeps the object dtype at ingestion, and
+        # pandas infers datetime64 or timedelta64 again in to_pandas(). This is the existing
+        # behavior, which `astype(object)` must not change.
         obj = np.dtype("O")
         timestamps = [pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-02")]
         timedeltas = [pd.Timedelta("1 day"), pd.Timedelta("2 days")]
@@ -230,22 +254,13 @@ class InternalFrameTestsMixin:
             }
         )
         internal = InternalFrame.from_pandas(pdf)
-        self.assertEqual(
-            [field.dtype for field in internal.data_fields],
-            [
-                np.dtype("datetime64[ns]"),
-                np.dtype("timedelta64[ns]"),
-                obj,
-                obj,
-                obj,
-            ],
-        )
+        self.assertEqual([field.dtype for field in internal.data_fields], [obj] * 5)
+        self.assertFalse(any(field.is_object_cast for field in internal.data_fields))
         self.assert_eq(internal.to_pandas_frame["ts"], pd.Series(timestamps, name="ts"))
         self.assert_eq(internal.to_pandas_frame["td"], pd.Series(timedeltas, name="td"))
 
-        # The same holds for the index.
         internal = InternalFrame.from_pandas(pdf.set_index(pd.Index(timestamps, dtype=obj)))
-        self.assertEqual(internal.index_fields[0].dtype, np.dtype("datetime64[ns]"))
+        self.assertFalse(internal.index_fields[0].is_object_cast)
 
 
 class InternalFrameTests(InternalFrameTestsMixin, PandasOnSparkTestCase):

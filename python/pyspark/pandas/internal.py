@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import CategoricalDtype, is_integer_dtype, is_object_dtype  # noqa: F401
+from pandas.api.types import CategoricalDtype, is_integer_dtype  # noqa: F401
 
 from pyspark import pandas as ps
 from pyspark._globals import _NoValue, _NoValueType
@@ -64,13 +64,10 @@ from pyspark.sql.internal import InternalFunction as SF
 from pyspark.sql.types import (  # noqa: F401
     BooleanType,
     DataType,
-    DayTimeIntervalType,
     LongType,
     StringType,
     StructField,
     StructType,
-    TimestampNTZType,
-    TimestampType,
     _drop_metadata,
 )
 from pyspark.sql.utils import is_remote, is_timestamp_ntz_preferred
@@ -102,11 +99,21 @@ class InternalField:
         The dtype for the field
     struct_field : StructField, optional
         The `StructField` for the field. If None, InternalFrame will properly set.
+    is_object_cast : bool, default False
+        Whether the field was cast to the object dtype by `astype(object)`, so that `to_pandas()`
+        returns object values instead of the values pandas would infer from the Spark data.
     """
 
-    def __init__(self, dtype: Dtype, struct_field: Optional[StructField] = None):
+    def __init__(
+        self,
+        dtype: Dtype,
+        struct_field: Optional[StructField] = None,
+        *,
+        is_object_cast: bool = False,
+    ):
         self._dtype = dtype
         self._struct_field = struct_field
+        self._is_object_cast = is_object_cast
 
     @staticmethod
     def from_struct_field(
@@ -170,6 +177,21 @@ class InternalField:
         return self.struct_field.metadata
 
     @property
+    def is_object_cast(self) -> bool:
+        """Return whether the field was cast to the object dtype by `astype(object)`."""
+        return self._is_object_cast
+
+    def without_object_cast(self) -> "InternalField":
+        """Return the field with the dtype inferred again if it was cast by `astype(object)`.
+
+        pandas infers the dtype again when values move between the columns and the index, e.g.
+        in `set_index` or `reset_index`, so the object dtype does not carry over there.
+        """
+        if not self.is_object_cast:
+            return self
+        return self.copy(dtype=spark_type_to_pandas_dtype(self.spark_type), is_object_cast=False)
+
+    @property
     def is_extension_dtype(self) -> bool:
         """Return whether the dtype for the field is an extension type or not."""
         return handle_dtype_as_extension_dtype(self.dtype)
@@ -190,8 +212,12 @@ class InternalField:
         spark_type: Union[DataType, _NoValueType] = _NoValue,
         nullable: Union[bool, _NoValueType] = _NoValue,
         metadata: Union[Optional[Dict[str, Any]], _NoValueType] = _NoValue,
+        is_object_cast: Union[bool, _NoValueType] = _NoValue,
     ) -> "InternalField":
-        """Copy the InternalField object."""
+        """Copy the InternalField object.
+
+        `is_object_cast` is kept only while the dtype stays the same, unless given explicitly.
+        """
         if name is _NoValue:
             name = self.name
         if dtype is _NoValue:
@@ -202,6 +228,8 @@ class InternalField:
             nullable = self.nullable
         if metadata is _NoValue:
             metadata = self.metadata
+        if is_object_cast is _NoValue:
+            is_object_cast = self.is_object_cast and dtype == self.dtype
         return InternalField(
             dtype=cast(Dtype, dtype),
             struct_field=StructField(
@@ -210,6 +238,7 @@ class InternalField:
                 nullable=cast(bool, nullable),
                 metadata=cast(Optional[Dict[str, Any]], metadata),
             ),
+            is_object_cast=cast(bool, is_object_cast),
         )
 
     def __eq__(self, other: Any) -> bool:
@@ -1092,7 +1121,28 @@ class InternalFrame:
                 {field.name: spark_type_to_pandas_dtype(field.dataType) for field in sdf.schema}
             )
 
-        return InternalFrame.restore_index(pdf, **self.arguments_for_restore_index)
+        pdf = InternalFrame.restore_index(pdf, **self.arguments_for_restore_index)
+        return self._restore_object_cast_of_shared_columns(pdf)
+
+    def _restore_object_cast_of_shared_columns(self, pdf: pd.DataFrame) -> pd.DataFrame:
+        """Apply `astype(object)` to a data column that shares the Spark column of an index.
+
+        Such a data column is restored from the index column, so it gets the dtype of the index
+        even when only one of them was cast by `astype(object)`, e.g. after `set_index` with
+        `drop=False` or `Index.to_series`.
+        """
+        for i, (spark_column, field) in enumerate(zip(self.data_spark_columns, self.data_fields)):
+            for index_spark_column, index_field in zip(self.index_spark_columns, self.index_fields):
+                if spark_column_equals(spark_column, index_spark_column):
+                    if field.is_object_cast and not index_field.is_object_cast:
+                        pdf.isetitem(i, pdf.iloc[:, i].astype(field.dtype).array)
+                    elif index_field.is_object_cast and not field.is_object_cast:
+                        restored = DataTypeOps(field.dtype, field.spark_type).restore(
+                            pdf.iloc[:, i].infer_objects()
+                        )
+                        pdf.isetitem(i, restored.array)
+                    break
+        return pdf
 
     @lazy_property
     def arguments_for_restore_index(self) -> Dict:
@@ -1176,7 +1226,10 @@ class InternalFrame:
         30   c  j  30
         """
         for col, field in zip(pdf.columns, fields):
-            pdf[col] = DataTypeOps(field.dtype, field.spark_type).restore(pdf[col])
+            if field.is_object_cast:
+                pdf[col] = pdf[col].astype(field.dtype)
+            else:
+                pdf[col] = DataTypeOps(field.dtype, field.spark_type).restore(pdf[col])
 
         if len(index_columns) == 1:
             original_index_values = pdf[index_columns[0]].copy()
@@ -1200,12 +1253,8 @@ class InternalFrame:
                 )
 
         # pandas infers a DatetimeIndex or TimedeltaIndex from an object column of timestamps
-        # or timedeltas, which drops the object dtype carried in the index metadata.
-        if (
-            len(index_columns) == 1
-            and is_object_dtype(fields[0].dtype)
-            and isinstance(pdf.index, (pd.DatetimeIndex, pd.TimedeltaIndex))
-        ):
+        # or timedeltas, which drops the object dtype that `astype(object)` asked for.
+        if len(index_columns) == 1 and fields[0].is_object_cast:
             pdf.index = pdf.index.astype(fields[0].dtype)
 
         pdf.index.names = [
@@ -1524,11 +1573,6 @@ class InternalFrame:
             data_fields,
         ) = InternalFrame.prepare_pandas_frame(pdf, prefer_timestamp_ntz=prefer_timestamp_ntz)
 
-        # An object column of timestamps or timedeltas is stored as datetime64 or timedelta64, as
-        # for an Index or a Series, so that the object dtype only comes from `astype(object)`.
-        index_fields = [InternalFrame._with_datetime_like_dtype(f) for f in index_fields]
-        data_fields = [InternalFrame._with_datetime_like_dtype(f) for f in data_fields]
-
         schema = StructType([field.struct_field for field in index_fields + data_fields])
 
         sdf = default_session().createDataFrame(pdf, schema=schema)
@@ -1542,15 +1586,6 @@ class InternalFrame:
             data_fields=data_fields,
             column_label_names=column_label_names,
         )
-
-    @staticmethod
-    def _with_datetime_like_dtype(field: InternalField) -> InternalField:
-        """Use datetime64 or timedelta64 for an object field of timestamps or timedeltas."""
-        if is_object_dtype(field.dtype) and isinstance(
-            field.spark_type, (TimestampType, TimestampNTZType, DayTimeIntervalType)
-        ):
-            return field.copy(dtype=spark_type_to_pandas_dtype(field.spark_type))
-        return field
 
     @staticmethod
     def prepare_pandas_frame(

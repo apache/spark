@@ -19,11 +19,16 @@ from functools import partial, reduce
 from typing import Any, Callable, Iterator, List, Optional, Tuple, Union, cast, no_type_check
 
 import pandas as pd
-from pandas.api.types import is_hashable, is_list_like
+from pandas.api.types import (
+    CategoricalDtype,
+    is_hashable,
+    is_list_like,
+    is_object_dtype,
+    pandas_dtype,
+)
 
 from pyspark import pandas as ps
 from pyspark.pandas._typing import Dtype, Label, Name, Scalar
-from pyspark.pandas.data_type_ops.base import _is_object_dtype
 from pyspark.pandas.exceptions import PandasNotImplementedError
 from pyspark.pandas.frame import DataFrame
 from pyspark.pandas.indexes.base import Index
@@ -759,7 +764,10 @@ class MultiIndex(Index):
                     (2, 'b')],
                    )
         """
-        if not _is_object_dtype(dtype):
+        dtype = pandas_dtype(dtype)
+        if isinstance(dtype, CategoricalDtype):
+            raise NotImplementedError("> 1 ndim Categorical are not supported at this time")
+        if not is_object_dtype(dtype):
             raise TypeError(
                 "Setting a MultiIndex dtype to anything other than object is not supported"
             )

@@ -223,7 +223,7 @@ def _is_object_dtype(dtype: Any) -> bool:
 
 def _as_object_type(index_ops: IndexOpsLike) -> IndexOpsLike:
     """Cast `index_ops` to the pandas ``object`` dtype, keeping the Spark column as is."""
-    field = index_ops._internal.data_fields[0].copy(dtype=np.dtype("O"))
+    field = index_ops._internal.data_fields[0].copy(dtype=np.dtype("O"), is_object_cast=True)
     return index_ops._with_new_scol(index_ops.spark.column, field=field)
 
 

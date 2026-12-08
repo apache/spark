@@ -73,7 +73,7 @@ class TimedeltaOps(DataTypeOps):
 
     def restore(self, col: pd.Series) -> pd.Series:
         """Restore column when to_pandas."""
-        if LooseVersion(pd.__version__) < "3.0.0" and not _is_object_dtype(self.dtype):
+        if LooseVersion(pd.__version__) < "3.0.0":
             return col
         else:
             return col.astype(self.dtype)
