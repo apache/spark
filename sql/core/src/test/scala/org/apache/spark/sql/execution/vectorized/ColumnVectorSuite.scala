@@ -112,13 +112,20 @@ class ColumnVectorSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  testVectors("ColumnarArray.get returns null for null elements", 1, IntegerType) { testVector =>
+  testVectors(
+    "SPARK-61500: ColumnarArray.get returns null for null elements", 1, IntegerType) { testVector =>
     testVector.putInt(0, 42)
     testVector.putNull(0)
 
     val array = new ColumnarArray(testVector, 0, 1)
     assert(array.isNullAt(0))
     assert(array.get(0, IntegerType) == null)
+  }
+
+  testVectors("SPARK-61500: ColumnarArray.get handles NullType", 1, NullType) { testVector =>
+    val array = new ColumnarArray(testVector, 0, 1)
+    assert(array.isNullAt(0))
+    assert(array.get(0, NullType) == null)
   }
 
   testVectors("date", 10, DateType) { testVector =>
@@ -1147,7 +1154,7 @@ class ColumnVectorSuite extends SparkFunSuite with SQLHelper {
     assert(row.get(2, TimestampNTZType) === 1000L)
   }
 
-  testVectors("ColumnarBatchRow.get handles null", 2, IntegerType) { testVector =>
+  testVectors("SPARK-61500: ColumnarBatchRow.get handles null", 2, IntegerType) { testVector =>
     testVector.putInts(0, 2, 42)
     testVector.putNull(0)
 
@@ -1161,7 +1168,7 @@ class ColumnVectorSuite extends SparkFunSuite with SQLHelper {
     assert(nullRow.get(0, IntegerType) == null)
   }
 
-  testVectors("ColumnarBatchRow.get handles NullType", 1, NullType) { testVector =>
+  testVectors("SPARK-61500: ColumnarBatchRow.get handles NullType", 1, NullType) { testVector =>
     val batch = new ColumnarBatch(Array[ColumnVector](testVector), 1)
     val row = batch.getRow(0)
     assert(row.isNullAt(0))
