@@ -262,7 +262,7 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           column.rawType.isInstanceOf[VarcharType] => scanOutput(column.ordinal)
     })
     lazy val impliedNotNull = impliedNullChecks(conjuncts)
-    // TODO: Distinguish a written null check on a nested value from an identical inferred check.
+    // TODO(SPARK-62753): Distinguish written and inferred null checks on the same nested value.
     // Treating both as raw guards can hide an error such as duplicate map keys after padding.
     def checksNullOnly(p: Expression): Boolean = p match {
       case IsNotNull(a: Attribute) if topLevel.contains(a) => true
