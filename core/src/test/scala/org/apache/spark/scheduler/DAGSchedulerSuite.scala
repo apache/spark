@@ -8991,6 +8991,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // confirm nothing new is launched.
     scheduler.resubmitFailedStages()
     assert(failure != null, "a FetchFailed on a pipelined group member must fail the job")
+    assert(failure.isInstanceOf[PipelinedGroupLostException],
+      s"expected PipelinedGroupLostException on FetchFailed, got: $failure")
     assert(taskSets.size === taskSetsBeforeFetchFailure,
       "a pipelined group member's FetchFailed must NOT resubmit a single stage")
     assert(!scheduler.runningStages.exists(_.isInstanceOf[ShuffleMapStage]),
@@ -9024,6 +9026,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // member). This must fail the whole group and tear down the still-running producer.
     failed(consumerTs, "consumer result task threw")
     assert(failure != null, "a consumer task failure must fail the group's job")
+    assert(!failure.isInstanceOf[PipelinedGroupLostException],
+      "a task exception must not be reported as PipelinedGroupLostException")
     assert(!scheduler.runningStages.contains(producerStage),
       "the still-running pipelined producer must be torn down when the consumer fails the group")
     sc.listenerBus.waitUntilEmpty()

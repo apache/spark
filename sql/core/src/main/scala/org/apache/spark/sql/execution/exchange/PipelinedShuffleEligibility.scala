@@ -35,8 +35,10 @@ import org.apache.spark.sql.internal.SQLConf
  * ([[EnablePipelinedShuffle]] non-AQE and `AQEEnablePipelinedShuffle` under AQE). This is a
  * correctness requirement for laptop mode. Both rules rely on the in-process channel's support
  * for partial reads. It passes row references between threads and requests detached records so
- * SQL copies a producer's reusable row before enqueueing it. The RPC writer serializes each row
- * before advancing the iterator, so its `requiresDetachedRecords = false` is safe.
+ * SQL copies a producer's reusable row before enqueueing it. `StreamingShuffleWriter.write`
+ * serializes each record into its Netty `ByteBuf` (`SerializationStream.writeValue` and `flush`)
+ * before advancing the input iterator, so `StreamingShuffleManager`'s
+ * `requiresDetachedRecords = false` is safe even when upstream operators reuse an `UnsafeRow`.
  * The opt-in flag alone cannot select the channel manager. The check for the active manager
  * lives here rather than being copy-pasted into each `apply` (where the two could drift and split
  * AQE vs non-AQE behavior). Each rule keeps only its own plan-shape logic.

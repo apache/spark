@@ -1,0 +1,279 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.execution.exchange
+
+import java.util.concurrent.atomic.AtomicBoolean
+
+import scala.annotation.tailrec
+
+import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2, EXECUTION_ID, REASON}
+import org.apache.spark.internal.config
+import org.apache.spark.rdd.RDD
+import org.apache.spark.scheduler.PipelinedGroupLostException
+import org.apache.spark.shuffle.streaming.StreamingShuffleManager
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
+import org.apache.spark.sql.catalyst.plans.logical.Command
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning}
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution._
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.ui.SparkListenerSQLAdaptiveExecutionUpdate
+import org.apache.spark.sql.execution.window.WindowExec
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.util.Utils
+
+/** Plan a single-source, full-input pipelined group after exchange reuse. */
+private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
+  val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
+
+  private val aqeWarned = new AtomicBoolean(false)
+
+  // Reset in unit tests that assert the once-per-JVM AQE warning behavior.
+  private[exchange] def resetAqeWarningForTests(): Unit = aqeWarned.set(false)
+
+  private def hasUnsupportedNode(plan: SparkPlan): Boolean = {
+    plan.exists { p =>
+      p.isInstanceOf[DataWritingCommandExec] ||
+        p.subqueries.nonEmpty ||
+        p.isInstanceOf[ReusedExchangeExec] ||
+        p.logicalLink.exists(l => l.isStreaming || l.isInstanceOf[Command])
+    }
+  }
+
+  override def apply(plan: SparkPlan): SparkPlan = {
+    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) return plan
+    if (hasUnsupportedNode(plan)) return plan
+
+    if (conf.localPipelinedShuffleEnabled && plan.session.sparkContext.isLocal) {
+      logDebug("Skipping distributed pipelined shuffle: local pipelined shuffle takes precedence.")
+      return plan
+    }
+
+    val candidatePlan = plan match {
+      case a: AdaptiveSparkPlanExec => a.initialPlan
+      case other => other
+    }
+    if ((candidatePlan ne plan) && hasUnsupportedNode(candidatePlan)) return plan
+
+    val group = singleSourceGroup(consumerInput(candidatePlan))
+    if (group.isEmpty) return plan
+
+    if (conf.adaptiveExecutionEnabled || plan.isInstanceOf[AdaptiveSparkPlanExec]) {
+      if (aqeWarned.compareAndSet(false, true)) {
+        logWarning(log"Skipping distributed pipelined shuffle for this batch query. " +
+          log"${MDC(CONFIG, SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key)} is enabled, " +
+          log"but it requires ${MDC(CONFIG2, SQLConf.ADAPTIVE_EXECUTION_ENABLED.key)}=false.")
+      }
+      return plan
+    }
+
+    val sc = plan.session.sparkContext
+    val reason = if (sc.isLocal) {
+      Some("local SparkContext")
+    } else if (sc.cleaner.isEmpty) {
+      Some("context cleaner disabled")
+    } else if (sc.conf.get(config.SPECULATION_ENABLED)) {
+      Some("speculation enabled")
+    } else if (sc.conf.get(config.DYN_ALLOCATION_ENABLED)) {
+      Some("dynamic allocation enabled")
+    } else if (!sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)) {
+      Some("pipelined group slot check disabled")
+    } else if (!SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager]) {
+      Some("incremental shuffle manager does not support distributed pipelining")
+    } else {
+      None
+    }
+    reason.foreach { r =>
+      logDebug(s"Skipping distributed pipelined shuffle: $r")
+      return plan
+    }
+
+    val readers = group.map(_.outputPartitioning.numPartitions)
+    val fits = stageWidth(group.head.child).exists { source =>
+      PipelinedShuffleEligibility.fitsCapacity(plan, source +: readers)
+    }
+    if (!fits) return plan
+    group.foreach(s => s.setTagValue(candidate, s.id))
+    PipelinedShuffleResultExec(plan, group.iterator.map(_.id).toSet)
+  }
+
+  // These unary operators preserve the task-to-partition mapping and consuming all output drains
+  // their inputs. In particular a local sort reads its entire input before yielding a row.
+  private def boundary(plan: SparkPlan): SparkPlan = plan match {
+    case _: ProjectExec | _: FilterExec | _: WholeStageCodegenExec | _: HashAggregateExec |
+        _: WindowExec | _: SortExec | _: ExpandExec | _: InputAdapter | _: ColumnarToRowExec =>
+      boundary(plan.children.head)
+    case other => other
+  }
+
+  private def stageWidth(plan: SparkPlan): Option[Int] = boundary(plan) match {
+    case r: RangeExec => Some(r.outputPartitioning.numPartitions)
+    case f: FileSourceScanExec => f.staticNumPartitions
+    case _ => None
+  }
+
+  // Walk from the final reader to the scan. One unsupported edge disqualifies the whole chain.
+  @tailrec
+  private def singleSourceGroup(
+      plan: SparkPlan,
+      downstream: List[ShuffleExchangeExec] = Nil): List[ShuffleExchangeExec] = {
+    boundary(plan) match {
+      case s: ShuffleExchangeExec if !s.pipelined &&
+          s.outputPartitioning.isInstanceOf[HashPartitioning] =>
+        singleSourceGroup(s.child, s :: downstream)
+      case _: RangeExec | _: FileSourceScanExec => downstream
+      case _ => Nil
+    }
+  }
+
+  private def consumerInput(plan: SparkPlan): SparkPlan = plan match {
+    // Only the root uses TakeOrderedAndProjectExec.executeCollect. With ordered input it
+    // takes at most K rows per partition, and nested Top-K can introduce another shuffle.
+    case k: TakeOrderedAndProjectExec if k.limit > 0 &&
+        !SortOrder.orderingSatisfies(k.child.outputOrdering, k.sortOrder) => k.child
+    case other => other
+  }
+
+  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan =
+    PipelinedShuffleEligibility.markExchanges(plan)(_.getTagValue(candidate).exists(ids.contains))
+
+  def cleanup(plan: SparkPlan): Unit = {
+    plan.session.sparkContext.cleaner.foreach { cleaner =>
+      plan.foreach {
+        case s: ShuffleExchangeExec =>
+          s.initializedShuffleId.foreach(cleaner.doCleanupShuffle(_, blocking = Utils.isTesting))
+        case _ =>
+      }
+    }
+  }
+}
+
+/**
+ * Root wrapper that selects between a distributed pipelined shuffle plan and `regularPlan` per
+ * action.
+ *
+ * Plan traversal: like `AdaptiveSparkPlanExec`, this node extends [[LeafExecNode]] (`children` is
+ * empty) and exposes the currently selected plan through `innerChildren` and [[executedPlan]].
+ * `SparkPlanInfo` and `AdaptiveSparkPlanHelper` inspect `executedPlan`, whereas callers that walk
+ * `TreeNode.children` directly (such as custom `QueryExecutionListener`s that do not use
+ * `AdaptiveSparkPlanHelper`) see only this leaf.
+ *
+ * Action routing: full-result collection through `executeCollect()` and `executeCollectIterator()`
+ * (except when `regularPlan` is a `TakeOrderedAndProjectExec`) runs a fresh pipelined clone, and
+ * falls back to a fresh ordinary-shuffle clone once on insufficient free slots, executor loss, or
+ * a shuffle fetch failure. Partial reads and open-ended RDD consumers (`executeToIterator()`,
+ * `doExecute()` / `execute()`, `take`, `rdd`, Spark Connect `collectArrow`, and PySpark Arrow
+ * collection) run `regularPlan` directly because unread partitions can block pipelined writers.
+ *
+ * Concurrency and listener visibility: `activePlan` is thread-local so concurrent actions on the
+ * same `Dataset` -- and their asynchronous `QueryExecutionListener` callbacks wrapped by
+ * [[withAction]] and [[withPlan]] -- each observe their own physical plan and SQL metrics. Outside
+ * an active scope, [[executedPlan]] returns the most recently completed action's plan (`lastPlan`).
+ */
+private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, exchangeIds: Set[Int])
+  extends LeafExecNode {
+  override def output: Seq[Attribute] = regularPlan.output
+  override def outputOrdering: Seq[SortOrder] = regularPlan.outputOrdering
+  override def outputPartitioning: Partitioning = regularPlan.outputPartitioning
+
+  @transient private lazy val fullInput =
+    DistributedPipelinedShuffle.pipeline(regularPlan, exchangeIds)
+
+  @transient private lazy val activePlan = new ThreadLocal[SparkPlan]
+  @volatile private var lastPlan = regularPlan
+  def executedPlan: SparkPlan = Option(activePlan.get()).getOrElse(lastPlan)
+  override def innerChildren: Seq[SparkPlan] = Seq(executedPlan)
+  override protected def stringArgs: Iterator[Any] = Iterator.empty
+  override def resetMetrics(): Unit = regularPlan.resetMetrics()
+
+  private[sql] def withPlan[T](plan: SparkPlan)(f: => T): T = {
+    val previous = activePlan.get()
+    activePlan.set(plan)
+    try f finally {
+      if (previous == null) activePlan.remove() else activePlan.set(previous)
+    }
+  }
+
+  private[execution] def withAction[T](onComplete: SparkPlan => Unit)(f: => T): T =
+    withPlan(regularPlan) {
+      try f finally {
+        val selected = activePlan.get()
+        lastPlan = selected
+        onComplete(selected)
+      }
+    }
+
+  private def collectWithPlan[T](collect: SparkPlan => T): T = {
+    val id = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
+    if (id == null || activePlan.get() == null) return collect(regularPlan)
+    val executionId = id.toLong
+    val qe = SQLExecution.getQueryExecution(executionId)
+    if (qe == null || !(qe.executedPlan eq this)) return collect(regularPlan)
+
+    def select(plan: SparkPlan): Unit = {
+      activePlan.set(plan)
+      sparkContext.listenerBus.post(SparkListenerSQLAdaptiveExecutionUpdate(executionId,
+        SQLExecution.planDescription(qe, conf.uiExplainMode), SparkPlanInfo.fromSparkPlan(this)))
+    }
+
+    def runFallback(reason: String, cause: Throwable): T = {
+      logInfo(log"Falling back to ordinary shuffle for SQL execution " +
+        log"${MDC(EXECUTION_ID, executionId)}: ${MDC(REASON, reason)}.")
+      logDebug(s"Distributed pipelined shuffle fallback details for execution $executionId", cause)
+      // Clone `regularPlan` so `regularPlan` retains its `candidate` tag for EXPLAIN and later
+      // pipelined runs, and so concurrent or repeated fallback actions do not share SQLMetrics.
+      val fallback = regularPlan.clone()
+      fallback.foreach(_.unsetTagValue(DistributedPipelinedShuffle.candidate))
+      select(fallback)
+      collect(fallback)
+    }
+
+    // A fresh plan owns its shuffle dependencies and SQL metrics for this action.
+    val pipelined = fullInput.clone()
+    try {
+      try {
+        select(pipelined)
+        collect(pipelined)
+      } finally {
+        DistributedPipelinedShuffle.cleanup(pipelined)
+      }
+    } catch {
+      case e: SparkException if e.getCondition == "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT" =>
+        runFallback("insufficient free task slots", e)
+      case e: PipelinedGroupLostException =>
+        runFallback("executor loss or shuffle fetch failure", e)
+    }
+  }
+
+  override def executeCollect(): Array[InternalRow] = collectWithPlan(_.executeCollect())
+  override private[spark] def executeCollectIterator(): (Long, Iterator[InternalRow]) = {
+    // TakeOrderedAndProjectExec overrides executeCollect() to run a single job over its child,
+    // but inherits SparkPlan.executeCollectIterator(), which delegates to doExecute() and inserts
+    // an unmaterialized regular SinglePartition shuffle above the pipelined group.
+    if (regularPlan.isInstanceOf[TakeOrderedAndProjectExec]) regularPlan.executeCollectIterator()
+    else collectWithPlan(_.executeCollectIterator())
+  }
+
+  override def executeToIterator(): Iterator[InternalRow] = regularPlan.executeToIterator()
+  override protected def doExecute(): RDD[InternalRow] = regularPlan.execute()
+}

@@ -1528,10 +1528,16 @@ object SQLConf {
     buildConf("spark.sql.shuffle.distributedPipelined.enabled")
       .internal()
       .doc("When enabled at planning time, a read-only single-source batch query can pipeline " +
-        "single-reader hash shuffles across executors. Readers must drain their input. If the " +
-        "group exceeds the available slots, Spark uses ordinary shuffle. Task failures abort " +
-        "the group. Spark also uses ordinary shuffle if AQE or spark.dynamicAllocation.enabled " +
-        "is on. Spark warns once per JVM when AQE is on. Experimental.")
+        "single-reader hash shuffles across executors during full-result collection. Readers " +
+        "must drain their input. Spark uses ordinary shuffle for local masters, AQE (logging " +
+        "one warning per JVM on eligible shapes), spark.dynamicAllocation.enabled, " +
+        "spark.speculation, a disabled context cleaner, " +
+        "spark.scheduler.pipelinedGroup.slotCheck.enabled=false, a non-streaming incremental " +
+        "shuffle manager, subqueries, reused exchanges, writes, transactions, partial reads, " +
+        "and RDD or iterator consumers. If the group exceeds available task slots, or aborts " +
+        "due to executor loss or a shuffle fetch failure, Spark falls back to ordinary shuffle " +
+        "and reruns the query once. Task and user errors abort the group and fail the query " +
+        "without retry. Experimental.")
       .version("5.0.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

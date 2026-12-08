@@ -360,7 +360,7 @@ object SQLExecution extends Logging {
         sparkSession.artifactManager.withResources {
           withSessionTagsApplied(sparkSession) {
             var ex: Option[Throwable] = None
-            var plan: SparkPlan = null
+            var plan = Option.empty[SparkPlan]
             var listenerPlan = Option.empty[(PipelinedShuffleResultExec, SparkPlan)]
             val startTime = System.nanoTime()
             val startEvent = SparkListenerSQLExecutionStart(
@@ -383,28 +383,30 @@ object SQLExecution extends Logging {
                   throw e
                 case Right(f) =>
                   plan = try {
-                    queryExecution.executedPlan
+                    Some(queryExecution.executedPlan)
                   } catch {
                     case NonFatal(e) =>
                       logDebug("Failed to obtain executed plan for SQL start event", e)
-                      null
+                      None
                   }
                   def runAction(): T = {
                     val planDesc = planDescription(
                       queryExecution, sparkSession.sessionState.conf.uiExplainMode)
-                    val planInfo = if (plan == null) SparkPlanInfo.EMPTY else {
-                      try SparkPlanInfo.fromSparkPlan(plan) catch {
-                        case NonFatal(e) =>
-                          logDebug("Failed to generate SparkPlanInfo", e)
-                          SparkPlanInfo.EMPTY
-                      }
+                    val planInfo = plan match {
+                      case None => SparkPlanInfo.EMPTY
+                      case Some(p) =>
+                        try SparkPlanInfo.fromSparkPlan(p) catch {
+                          case NonFatal(e) =>
+                            logDebug("Failed to generate SparkPlanInfo", e)
+                            SparkPlanInfo.EMPTY
+                        }
                     }
                     sc.listenerBus.post(startEvent.copy(
                       physicalPlanDescription = planDesc, sparkPlanInfo = planInfo))
                     f()
                   }
                   plan match {
-                    case p: PipelinedShuffleResultExec =>
+                    case Some(p: PipelinedShuffleResultExec) =>
                       p.withAction(selected => listenerPlan = Some((p, selected)))(runAction())
                     case _ => runAction()
                   }
@@ -437,7 +439,7 @@ object SQLExecution extends Logging {
                       e.getClass.getName
                   }
                 }
-                if (queryExecution.shuffleCleanupMode != DoNotCleanup && plan != null) {
+                if (queryExecution.shuffleCleanupMode != DoNotCleanup && plan.isDefined) {
                   cleanupShuffleDependencies(queryExecution, executionId, listenerPlan.map(_._2))
                 }
                 val event = SparkListenerSQLExecutionEnd(
