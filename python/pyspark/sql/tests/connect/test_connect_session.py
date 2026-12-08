@@ -62,6 +62,13 @@ class SparkConnectSessionTests(ReusedConnectTestCase):
     def tearDown(self):
         self.spark.stop()
 
+    def test_warns_when_embedded_session_ignores_requested_remote(self):
+        with self.assertWarnsRegex(UserWarning, "ignoring the requested 'spark.remote'"):
+            session = PySparkSession.builder.remote("sc://other.invalid:15002").getOrCreate()
+
+        self.assertIs(session, self.spark)
+        self.assertEqual(session.range(3).count(), 3)
+
     @timeout(10)
     def test_progress_handler(self):
         handler_called = []
