@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.trees.TernaryLike
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{RUNTIME_BLOOM_FILTER_MAX_NUM_BITS, RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.array.ByteArrayMethods
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.sketch.BloomFilter
 
@@ -109,12 +110,12 @@ case class BloomFilterAggregate(
               "inputExpr" -> toSQLExpr(numBitsExpression)
             )
           )
-        } else if (numBits <= 0L) {
+        } else if (numBits <= 0L || numBits > BloomFilterAggregate.MAX_NUM_BITS) {
           DataTypeMismatch(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> "numBits",
-              "valueRange" -> s"(0, ${Long.MaxValue}]",
+              "valueRange" -> s"(0, ${BloomFilterAggregate.MAX_NUM_BITS}]",
               "currentValue" -> toSQLValue(numBits, LongType)
             )
           )
@@ -155,7 +156,13 @@ case class BloomFilterAggregate(
   // Mark as lazy so that `numBits` is not evaluated during tree transformation.
   private lazy val numBits: Long = {
     val n = numBitsExpression.eval().asInstanceOf[Number].longValue
-    if (capped) Math.min(n, SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS)) else n
+    if (capped) {
+      // The max number of bits of runtime bloom filters can be over the most that a filter takes.
+      Math.min(n, Math.min(SQLConf.get.getConf(RUNTIME_BLOOM_FILTER_MAX_NUM_BITS),
+        BloomFilterAggregate.MAX_NUM_BITS))
+    } else {
+      n
+    }
   }
 
   // Mark as lazy so that `updater` is not evaluated during tree transformation.
@@ -228,10 +235,25 @@ case class BloomFilterAggregate(
 }
 
 object BloomFilterAggregate {
+  // The bytes before the words of a serialized bloom filter. V2 and V3 write 4 integers there:
+  // the version number, the number of hash functions, the seed and the number of words. V1 writes
+  // no seed.
+  private val HEADER_BYTES = 16
+
+  /**
+   * The most bits of a bloom filter that a row of one column holds, 2^34 - 384. Such a row holds
+   * at most `ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH` bytes, and its null bits and the offset of
+   * its column take 16 of them. A row with more columns, such as one that holds a partition key
+   * too, holds a few bits less.
+   */
+  val MAX_NUM_BITS: Long = {
+    val rowBytes =
+      ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH - (UnsafeRow.calculateBitSetWidthInBytes(1) + 8L)
+    (rowBytes - HEADER_BYTES) / java.lang.Long.BYTES * java.lang.Long.SIZE
+  }
+
   final def serialize(obj: BloomFilter): Array[Byte] = {
-    // V2 and V3 write 4 integers before the words (the version number, the number of hash
-    // functions, the seed and the number of words), hence the +16. V1 writes no seed.
-    val size = (obj.bitSize() / 8) + 16
+    val size = (obj.bitSize() / 8) + HEADER_BYTES
     require(size <= Integer.MAX_VALUE, s"actual number of bits is too large $size")
     val out = new ByteArrayOutputStream(size.intValue())
     obj.writeTo(out)

@@ -17,10 +17,13 @@
 
 package org.apache.spark.sql
 
+import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLValue
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
@@ -147,7 +150,7 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
               condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
               parameters = Map(
                 "exprName" -> "numBits",
-                "valueRange" -> s"(0, ${Long.MaxValue}]",
+                "valueRange" -> s"(0, ${BloomFilterAggregate.MAX_NUM_BITS}]",
                 "currentValue" -> toSQLValue(numBits, LongType),
                 "sqlExpr" -> (s""""bloom_filter_agg(col, CAST($numEstimatedItems AS BIGINT), """ +
                   s"""CAST($numBits AS BIGINT))"""")),
@@ -395,6 +398,36 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
         .inputPlan
         .collect({ case agg: BaseAggregateExec => agg })
         .size == 2)
+  }
+
+  test("SPARK-62752: the number of bits of a bloom filter is at most what a row of one column " +
+      "holds") {
+    val max = BloomFilterAggregate.MAX_NUM_BITS
+    // Its serialized form, 16 bytes and the words, fills a row of one column after the 16 bytes of
+    // the row's null bits and offset.
+    assert(max == (1L << 34) - 384)
+    // The row does not take one more word. It fails before it allocates anything.
+    val writer = new UnsafeRowWriter(1)
+    writer.resetRowWriter()
+    intercept[SparkIllegalArgumentException](writer.grow(((max + 64) / 8 + 16).toInt))
+
+    // A higher max number of bits of runtime bloom filters acts as `max`.
+    withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> (max * 2).toString) {
+      val capped = new BloomFilterAggregate(Literal(1L), Literal(10L), Literal(max * 2))
+      assert(capped.checkInputDataTypes().isSuccess)
+    }
+
+    // As the one of `DataFrameStatFunctions.bloomFilter`, which the max number of bits of runtime
+    // bloom filters does not cap.
+    def uncapped(numBits: Long): BloomFilterAggregate =
+      new BloomFilterAggregate(Literal(1L), Literal(10L), Literal(numBits)).copy(capped = false)
+    assert(uncapped(max).checkInputDataTypes().isSuccess)
+    assert(uncapped(max + 1).checkInputDataTypes() == TypeCheckResult.DataTypeMismatch(
+      errorSubClass = "VALUE_OUT_OF_RANGE",
+      messageParameters = Map(
+        "exprName" -> "numBits",
+        "valueRange" -> s"(0, $max]",
+        "currentValue" -> toSQLValue(max + 1, LongType))))
   }
 
   test("Test numBitsExpression") {

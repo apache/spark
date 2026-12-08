@@ -27,6 +27,7 @@ import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.BoundReference
+import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.execution.stat.{CollectFrequentItems, StatFunctions}
 import org.apache.spark.sql.functions.{col, lit, struct, when}
@@ -623,8 +624,37 @@ class DataFrameStatSuite extends SharedSparkSession {
       parameters = Map(
         "sqlExpr" -> "\"bloom_filter_agg(id, 1000, 0)\"",
         "exprName" -> "numBits",
-        "valueRange" -> s"(0, ${Long.MaxValue}]",
+        "valueRange" -> s"(0, ${BloomFilterAggregate.MAX_NUM_BITS}]",
         "currentValue" -> "0L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
+  }
+
+  test("SPARK-62752: bloomFilter rejects more bits than a bloom filter can have") {
+    val max = BloomFilterAggregate.MAX_NUM_BITS
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.range(10).stat.bloomFilter("id", 10L, max + 1)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> s"\"bloom_filter_agg(id, 10, ${max + 1})\"",
+        "exprName" -> "numBits",
+        "valueRange" -> s"(0, $max]",
+        "currentValue" -> s"${max + 1}L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
+    // The bits that 3 billion items need for a false positive probability of 0.03.
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.range(10).stat.bloomFilter("id", 3000000000L, 0.03)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> "\"bloom_filter_agg(id, 3000000000, 21895322512)\"",
+        "exprName" -> "numBits",
+        "valueRange" -> s"(0, $max]",
+        "currentValue" -> "21895322512L"),
       context = ExpectedContext(
         fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
   }

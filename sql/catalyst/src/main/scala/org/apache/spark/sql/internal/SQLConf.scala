@@ -45,6 +45,7 @@ import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.sql.catalyst.ScalaReflection
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, HintErrorLogger, Resolver}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.expressions.codegen.CodeGenerator
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.HintErrorHandler
@@ -1101,7 +1102,9 @@ object SQLConf {
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_BITS =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.maxNumBits")
-      .doc("The max number of bits to use for the runtime bloom filter")
+      .doc("The max number of bits to use for the runtime bloom filter. A value over " +
+        s"${BloomFilterAggregate.MAX_NUM_BITS}, the most bits of a bloom filter that Spark can " +
+        "store, acts as that.")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The max number of bits must be positive.")
