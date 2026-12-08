@@ -44,11 +44,10 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Relations from the active transaction's catalog are left unchanged: analysis has already
-   * rebound them through that catalog to pin their state. Tables with time travel
-   * specifications and changelogs with an explicit ending bound are skipped because they
-   * reference captured historical data. Open-ended changelogs are refreshed even when
-   * only versioned tables are refreshed.
+   * Relations from the active transaction's catalog are left unchanged because their tables are
+   * pinned and tracked by the transaction. Tables with time travel specifications
+   * and changelogs with an explicit ending bound are also skipped. For other catalogs,
+   * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *
    * Schema validation mode depends on the underlying plan. Commands, for instance,
    * prohibit any schema changes while queries permit adding columns.
@@ -77,11 +76,10 @@ private[sql] object V2TableRefreshUtil extends Logging {
    *  - Data columns: Verifies captured columns align with the current schema
    *  - Metadata columns: Checks metadata column consistency
    *
-   * Relations from the active transaction's catalog are left unchanged: analysis has already
-   * rebound them through that catalog to pin their state. Tables with time travel
-   * specifications and changelogs with an explicit ending bound are skipped because they
-   * reference captured historical data. Open-ended changelogs are refreshed even when
-   * only versioned tables are refreshed.
+   * Relations from the active transaction's catalog are left unchanged because their tables are
+   * pinned and tracked by the transaction. Tables with time travel specifications
+   * and changelogs with an explicit ending bound are also skipped. For other catalogs,
+   * open-ended changelogs are refreshed even when only versioned tables are refreshed.
    *
    * @param spark the currently active Spark session
    * @param plan the logical plan to refresh
