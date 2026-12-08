@@ -452,6 +452,28 @@ Sort [a#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
+  (CAST(NULL AS INT), 0) >= (-100000000000000000000, 0),
+  (0, CAST(NULL AS INT)) < (0, 100000000000000000000),
+  (0, CAST(NULL AS INT)) > (0, -100000000000000000000),
+  (1, 0) < (100000000000000000000, 0), (0, 1) > (0, -100000000000000000000)
+-- !query analysis
+Project [((cast(null as int), 0) < (100000000000000000000, 0)) AS ((CAST(NULL AS INT), 0) < (100000000000000000000, 0))#x, ((cast(null as int), 0) >= (-100000000000000000000, 0)) AS ((CAST(NULL AS INT), 0) >= (-100000000000000000000, 0))#x, ((0, cast(null as int)) < (0, 100000000000000000000)) AS ((0, CAST(NULL AS INT)) < (0, 100000000000000000000))#x, ((0, cast(null as int)) > (0, -100000000000000000000)) AS ((0, CAST(NULL AS INT)) > (0, -100000000000000000000))#x, ((1, 0) < (100000000000000000000, 0)) AS ((1, 0) < (100000000000000000000, 0))#x, ((0, 1) > (0, -100000000000000000000)) AS ((0, 1) > (0, -100000000000000000000))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT id, (w, b) < (100000000000000000000, 0), (w, b) <= (1, 100000000000000000000),
+  (w, b) > (-100000000000000000000, 0)
+FROM row_values ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, ((w#x, b#x) < (100000000000000000000, 0)) AS ((w, b) < (100000000000000000000, 0))#x, ((w#x, b#x) <= (1, 100000000000000000000)) AS ((w, b) <= (1, 100000000000000000000))#x, ((w#x, b#x) > (-100000000000000000000, 0)) AS ((w, b) > (-100000000000000000000, 0))#x]
+   +- SubqueryAlias spark_catalog.default.row_values
+      +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query analysis
 SetCommand (spark.sql.ansi.enabled,Some(false))

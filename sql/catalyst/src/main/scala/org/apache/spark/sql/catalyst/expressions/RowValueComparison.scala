@@ -21,7 +21,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.{BooleanType, DataType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType}
 
 /**
  * A comparison (`=`, `<>`, `<`, `<=`, `>` or `>=`) between two row value constructors of the same
@@ -149,10 +149,35 @@ object RowValueComparison {
       case other => throw SparkException.internalError(s"Unknown row value comparison: $other")
     }
     val pairs = left.zip(right)
-    pairs.init.foldRight(last(pairs.last._1, pairs.last._2)) { case ((l, r), rest) =>
-      val notAfter = Not(reverse(l, r))
-      If(strict(l, r), Literal.TrueLiteral, If(notAfter, rest, notAfter))
+    val (lastLeft, lastRight) = pairs.last
+    pairs.init.foldRight(keepUnknown(lastLeft, lastRight, last(lastLeft, lastRight))) {
+      case ((l, r), rest) =>
+        val notAfter = keepUnknown(l, r, Not(reverse(l, r)))
+        If(keepUnknown(l, r, strict(l, r)), Literal.TrueLiteral, If(notAfter, rest, notAfter))
     }
+  }
+
+  /**
+   * `comparison` of `l` and `r`, kept NULL when an integral one of them is NULL and the other is
+   * a decimal literal beyond the BIGINT range. Type coercion folds such a comparison to TRUE or
+   * FALSE without regard to NULL (see `DecimalPrecisionTypeCoercion`). The folded comparison no
+   * longer reads the field, so the field is still read once where it is always evaluated.
+   */
+  private def keepUnknown(l: Expression, r: Expression, comparison: Expression): Expression = {
+    def beyondBigint(e: Expression): Boolean = e match {
+      case DecimalLiteral(v) if v != null =>
+        DecimalLiteral.largerThanLargestLong(v) || DecimalLiteral.smallerThanSmallestLong(v)
+      case _ => false
+    }
+    def nullableIntegral(e: Expression): Boolean =
+      e.dataType.isInstanceOf[IntegralType] && e.nullable
+    val field = (l, r) match {
+      case (i, d) if nullableIntegral(i) && beyondBigint(d) => Some(i)
+      case (d, i) if nullableIntegral(i) && beyondBigint(d) => Some(i)
+      case _ => None
+    }
+    field.map(f => If(IsNull(f), Literal.create(null, BooleanType), comparison))
+      .getOrElse(comparison)
   }
 
   /**

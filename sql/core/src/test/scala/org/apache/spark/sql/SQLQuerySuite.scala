@@ -5545,6 +5545,14 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           sql("SELECT (rand() * 0, 1) < (0L, 2L), (rand() * 0, 1) > (0L, CAST(NULL AS BIGINT))"),
           Row(true, null) :: Nil,
           checkToRDD = false)
+        // Coercion folds an INT against a decimal beyond the BIGINT range; a NULL field still
+        // leaves the comparison unknown, in a leading and in the final position.
+        QueryTest.checkAnswer(
+          sql("SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0), " +
+            "(0, CAST(NULL AS INT)) >= (0, -100000000000000000000), " +
+            "(1, CAST(NULL AS INT)) < (100000000000000000000, 0)"),
+          Row(null, null, true) :: Nil,
+          checkToRDD = false)
         // `=` would compare these as timestamps and `<` compares them as strings; a leading pair
         // is equal only when it is under the ordering, so '2024-01-02' is less.
         withSQLConf(

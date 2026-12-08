@@ -86,6 +86,17 @@ SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NULL, (t.* EXCEPT (a), t.* EXCEPT 
   (t.* EXCEPT (a), t.* EXCEPT (a)) < (t.* EXCEPT (a), t.* EXCEPT (a))
 FROM row_value_one t ORDER BY a;
 
+-- A NULL field stays unknown when coercion folds its comparison, here an INT against a decimal
+-- beyond the BIGINT range, in a leading and in the final position.
+SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
+  (CAST(NULL AS INT), 0) >= (-100000000000000000000, 0),
+  (0, CAST(NULL AS INT)) < (0, 100000000000000000000),
+  (0, CAST(NULL AS INT)) > (0, -100000000000000000000),
+  (1, 0) < (100000000000000000000, 0), (0, 1) > (0, -100000000000000000000);
+SELECT id, (w, b) < (100000000000000000000, 0), (w, b) <= (1, 100000000000000000000),
+  (w, b) > (-100000000000000000000, 0)
+FROM row_values ORDER BY id;
+
 -- The equality of a leading pair is coerced like the ordering, here comparing strings.
 SET spark.sql.ansi.enabled=false;
 SET spark.sql.legacy.typeCoercion.datetimeToString.enabled=true;

@@ -442,6 +442,31 @@ NULL	false	true	true	false
 
 
 -- !query
+SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
+  (CAST(NULL AS INT), 0) >= (-100000000000000000000, 0),
+  (0, CAST(NULL AS INT)) < (0, 100000000000000000000),
+  (0, CAST(NULL AS INT)) > (0, -100000000000000000000),
+  (1, 0) < (100000000000000000000, 0), (0, 1) > (0, -100000000000000000000)
+-- !query schema
+struct<((CAST(NULL AS INT), 0) < (100000000000000000000, 0)):boolean,((CAST(NULL AS INT), 0) >= (-100000000000000000000, 0)):boolean,((0, CAST(NULL AS INT)) < (0, 100000000000000000000)):boolean,((0, CAST(NULL AS INT)) > (0, -100000000000000000000)):boolean,((1, 0) < (100000000000000000000, 0)):boolean,((0, 1) > (0, -100000000000000000000)):boolean>
+-- !query output
+NULL	NULL	NULL	NULL	true	true
+
+
+-- !query
+SELECT id, (w, b) < (100000000000000000000, 0), (w, b) <= (1, 100000000000000000000),
+  (w, b) > (-100000000000000000000, 0)
+FROM row_values ORDER BY id
+-- !query schema
+struct<id:int,((w, b) < (100000000000000000000, 0)):boolean,((w, b) <= (1, 100000000000000000000)):boolean,((w, b) > (-100000000000000000000, 0)):boolean>
+-- !query output
+1	true	NULL	true
+2	true	true	true
+3	NULL	NULL	NULL
+4	true	false	true
+
+
+-- !query
 SET spark.sql.ansi.enabled=false
 -- !query schema
 struct<key:string,value:string>
