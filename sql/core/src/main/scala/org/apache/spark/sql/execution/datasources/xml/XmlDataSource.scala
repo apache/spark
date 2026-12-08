@@ -71,11 +71,11 @@ abstract class XmlDataSource extends Serializable with Logging with SupportsArch
       schema: StructType): Iterator[InternalRow]
 
   /**
-   * Streams an archive entry by entry through the XML parser without
-   * unpacking it to disk. The whole archive is a single split (see `XmlFileFormat.isSplitable`);
-   * each entry's bytes are parsed exactly like a standalone XML file via [[readStream]], which each
-   * mode overrides (single-line splits into lines, multi-line parses the whole entry). Each entry
-   * is parsed with its own parser -- matching the per-file parser of a non-archive read.
+   * Streams an archive entry by entry through the XML parser without unpacking it to disk. The
+   * whole archive is a single split (see `XmlFileFormat.isSplitable`); each entry's bytes are
+   * parsed exactly like a standalone XML file via [[readStream]], which each mode overrides
+   * (single-line splits into lines, multi-line parses the whole entry). Each entry is parsed with
+   * its own parser -- matching the per-file parser of a non-archive read.
    *
    * Kept separate from [[readFile]] (rather than dispatched inside it) because only the V1
    * `XmlFileFormat` read path supports archives; XML has no DSv2 reader.

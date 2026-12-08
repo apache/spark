@@ -146,9 +146,9 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   /**
    * Whether this format can infer a read schema from the files (content or an embedded header).
-   * Gates the shared schema-inference tests; a format that cannot infer sets it false.
-   * A format that infers but does not widen types across entries excludes that one test via
-   * [[excluded]] (see Avro). CSV-style inference triggers also override [[inferenceOptions]].
+   * Gates the shared schema-inference tests; a format that cannot infer sets it false. A format
+   * that infers but does not widen types across entries excludes that one test via [[excluded]]
+   * (see Avro). CSV-style inference triggers also override [[inferenceOptions]].
    */
   protected def supportsSchemaInference: Boolean = true
 
@@ -183,15 +183,16 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
   /**
    * Whether default (non-merge) inference samples a single file rather than scanning every input.
    * Parquet samples one part-file (SPARK-11500), so a corrupt/missing first-sampled archive fails
-   * to infer instead of falling through to a readable one. The streaming formats scan all inputs.
+   * to infer instead of falling through to a readable one; ORC takes the schema of the first
+   * readable file. The streaming formats scan all inputs.
    */
   protected def inferenceSamplesOneFile: Boolean = false
 
   /**
    * Whether this format unpacks each archive entry to a local temp file before reading it (Parquet
-   * needs random access), as opposed to streaming entries. Gates the shared tests that exercise the
-   * localize path: per-entry corrupt handling during inference and read, and the differing-field
-   * read.
+   * and ORC need random access), as opposed to streaming entries. Gates the shared tests that
+   * exercise the localize path: per-entry corrupt handling during inference and read, and the
+   * differing-field read.
    */
   protected def localizesEntries: Boolean = false
 
@@ -461,9 +462,9 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("inference skips a corrupt archive among good ones (ignoreCorruptFiles)") {
-      // A format that samples one file (Parquet) only reaches the good archive when every input is
-      // scanned, i.e. under mergeSchema; otherwise the sampled corrupt archive is skipped and
-      // nothing survives (the same as a corrupt loose file).
+      // A format that samples one file (Parquet, ORC) scans every input only under mergeSchema.
+      // Without it, Parquet skips the sampled corrupt archive and nothing survives (the same as a
+      // corrupt loose file).
       val extra =
         if (inferenceSamplesOneFile) Map("mergeSchema" -> "true") else Map.empty[String, String]
       withTempDir { dir =>
@@ -499,7 +500,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
       }
     }
 
-    // Excludes formats that sample one file (Parquet): they can't widen types across entries.
+    // Excludes formats that sample one file (Parquet, ORC): they can't widen types across entries.
     if (!inferenceSamplesOneFile) {
       test("archive inference widens a column's type across entries like a directory") {
         withArchiveFile() { archive =>
@@ -548,7 +549,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   if (localizesEntries) {
     // The merge-gated block above owns this test when a format unions by name; localize-path
-    // formats (Parquet) set `supportsSchemaMerge` off, so provide it here instead.
+    // formats (Parquet, ORC) set `supportsSchemaMerge` off, so provide it here instead.
     if (!supportsSchemaMerge) {
       test("archive entries with differing fields read like a directory") {
         val withName = sampleDf((1, "Alice"), (2, "Bob"))
@@ -675,8 +676,8 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("archive inference unions differing fields across entries with mergeSchema=true") {
-      // Compare field name/type pairs as a set: field order follows the parallel merge order and
-      // is not a guaranteed contract.
+      // Compare field name/type pairs as a set: field order follows the parallel merge order and is
+      // not a guaranteed contract.
       val withName = sampleDf((1, "Alice"), (2, "Bob"))
       val idExtra = Seq((3, 30)).toDF("id", "extra")
       val entries = Seq(entryName(0) -> encodeFile(withName), entryName(1) -> encodeFile(idExtra))

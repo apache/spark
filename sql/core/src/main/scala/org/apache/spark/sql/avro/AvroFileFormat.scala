@@ -173,11 +173,10 @@ private[sql] class AvroFileFormat extends FileFormat
   }
 
   /**
-   * Streams an archive entry by entry, deserializing each entry like a
-   * standalone Avro file via a forward-only [[DataFileStream]] (so the archive is never unpacked to
-   * disk and memory stays bounded). The whole archive is a single split (see `isSplitable`). A
-   * fresh datum reader and deserializer are built per entry, since each entry carries its own
-   * writer schema in its header.
+   * Streams an archive entry by entry, deserializing each entry like a standalone Avro file via a
+   * forward-only [[DataFileStream]] (so the archive is never unpacked to disk and memory stays
+   * bounded). The whole archive is a single split (see `isSplitable`). A fresh datum reader and
+   * deserializer are built per entry, since each entry carries its own writer schema in its header.
    *
    * Kept separate from the per-file reader (rather than dispatched inside it) because only this V1
    * read path supports archives; the V2 data source is intentionally left untouched.

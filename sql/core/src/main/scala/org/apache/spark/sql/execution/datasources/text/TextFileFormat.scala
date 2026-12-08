@@ -128,11 +128,10 @@ case class TextFileFormat()
   }
 
   /**
-   * Streams an archive entry by entry, emitting the same
-   * `value`-column rows the per-file reader produces -- each entry is read as if it were a
-   * standalone text file (one row per line, or a single row holding the whole entry when
-   * `wholeText` is set), without unpacking the archive to disk. The whole archive is a single
-   * split (see `isSplitable`).
+   * Streams an archive entry by entry, emitting the same `value`-column rows the per-file reader
+   * produces -- each entry is read as if it were a standalone text file (one row per line, or a
+   * single row holding the whole entry when `wholeText` is set), without unpacking the archive to
+   * disk. The whole archive is a single split (see `isSplitable`).
    *
    * Archive reads are wired into the V1 text source only, so the dispatch lives in `buildReader`
    * rather than in a reader shared with the DSv2 text source.

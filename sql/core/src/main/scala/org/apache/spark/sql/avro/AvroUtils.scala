@@ -236,12 +236,12 @@ private[sql] object AvroUtils extends Logging {
   }
 
   /**
-   * Infers an Avro schema from archives by reading the writer schema
-   * from the first readable archive entry's Avro header via a forward-only [[DataFileStream]] --
-   * the archive is streamed, never unpacked to disk, and records are never scanned. Mirrors
-   * [[inferAvroSchemaFromFiles]]: schema evolution is not supported, so the first readable writer
-   * schema (across the archives, then any loose files) is used for the whole dataset, and archives
-   * past the first readable one are never opened.
+   * Infers an Avro schema from archives by reading the writer schema from the first readable
+   * archive entry's Avro header via a forward-only [[DataFileStream]] -- the archive is streamed,
+   * never unpacked to disk, and records are never scanned. Mirrors [[inferAvroSchemaFromFiles]]:
+   * schema evolution is not supported, so the first readable writer schema (across the archives,
+   * then any loose files) is used for the whole dataset, and archives past the first readable one
+   * are never opened.
    */
   private def inferAvroSchemaFromArchives(
       archives: Seq[FileStatus],
@@ -258,7 +258,6 @@ private[sql] object AvroUtils extends Logging {
       }
       .nextOption()
       .getOrElse {
-        // With no readable loose file either, this raises the standard "no Avro files found" error.
         inferAvroSchemaFromFiles(nonArchives, conf, ignoreExtension, ignoreCorruptFiles)
       }
   }

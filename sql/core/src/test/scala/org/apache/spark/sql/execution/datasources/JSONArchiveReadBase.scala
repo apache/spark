@@ -115,8 +115,8 @@ trait JSONArchiveReadBase extends ArchiveReadSuiteBase {
   }
 
   test("JSON: archive inference honors the encoding option like a directory") {
-    // multiLine makes the whole document one record, so line-separator handling does not enter
-    // the test.
+    // multiLine makes the whole document one record, so line-separator handling does not enter the
+    // test.
     val opts = Map("encoding" -> "UTF-16", "multiLine" -> "true")
     val bytes = "{\n  \"id\": 1,\n  \"name\": \"Alice\"\n}".getBytes(StandardCharsets.UTF_16)
     withTempDir { dir =>

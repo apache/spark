@@ -330,9 +330,10 @@ object SupportsArchiveFormat {
         try current.close() catch { case NonFatal(_) => }
         current = null
       }
-      // Open each entry's stream lazily, on first read, so a skipped entry (directory or dotfile)
-      // is never opened and cannot fail the read with CANNOT_READ_ZIP_ENTRY. Opening an entry
-      // releases the previous one's inflater.
+      // Open each entry's stream lazily, on first read, so an entry that is never read (a
+      // directory, a name the path filters drop, or one a format's `entryFilter` rejects) is never
+      // opened and cannot fail the read with CANNOT_READ_ZIP_ENTRY. Opening an entry releases the
+      // previous one's inflater.
       val entries = zipFile.getEntries.asScala.map { entry =>
         val stream = new InputStream {
           private var delegate: InputStream = _
@@ -442,7 +443,8 @@ object SupportsArchiveFormat {
             done = true
             cleanup()
           } else {
-            // Any unread remainder of the entry is skipped when the archive advances.
+            // Tar and 7z skip any unread remainder of the entry when the cursor advances; zip
+            // closes the entry's stream when the next entry is opened.
             currentIter = parseEntry(next._1, CloseShieldInputStream.wrap(next._2))
           }
         }

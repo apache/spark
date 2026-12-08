@@ -50,9 +50,8 @@ trait ZipArchiveTestUtils {
   }
 
   /**
-   * Writes bytes that are not a readable zip archive to `dest`. They carry no central directory,
-   * so `ZipFile` fails when the archive is opened (rather than silently reporting an empty
-   * archive).
+   * Writes bytes that are not a readable zip archive to `dest`. They carry no central directory, so
+   * `ZipFile` fails when the archive is opened (rather than silently reporting an empty archive).
    */
   protected def writeCorruptArchive(dest: File): Unit =
     Files.write(dest.toPath, "this is not a valid zip archive, just some random bytes"

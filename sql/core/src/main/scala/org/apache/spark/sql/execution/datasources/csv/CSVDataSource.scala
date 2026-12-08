@@ -109,11 +109,11 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       options: CSVOptions): Iterator[Array[String]]
 
   /**
-   * Streams an archive entry by entry through the CSV parser without
-   * unpacking it to disk. The whole archive is a single split (see `CSVFileFormat.isSplitable`); a
-   * fresh header checker and parser are built per entry so each entry is parsed exactly like a
-   * standalone CSV file -- its header, if any, validated and dropped independently. The
-   * mode-specific implementation turns one entry into rows via `parseStream` / `parseIterator`.
+   * Streams an archive entry by entry through the CSV parser without unpacking it to disk. The
+   * whole archive is a single split (see `CSVFileFormat.isSplitable`); a fresh header checker and
+   * parser are built per entry so each entry is parsed exactly like a standalone CSV file -- its
+   * header, if any, validated and dropped independently. The mode-specific implementation turns one
+   * entry into rows via `parseStream` / `parseIterator`.
    *
    * @param getParser builds a fresh [[UnivocityParser]].
    * @param getHeaderChecker builds a fresh [[CSVHeaderChecker]] for `(isStartOfFile, source)`.
