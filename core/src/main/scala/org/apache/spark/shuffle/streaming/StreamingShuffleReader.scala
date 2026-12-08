@@ -97,6 +97,7 @@ class StreamingShuffleReader[K, C](
   // Track factories so we can close them on shutdown.
   // TODO: refactor to reuse a single client factory across writers.
   private val clientFactories = new ConcurrentLinkedQueue[TransportClientFactory]()
+  private val clientContexts = new ConcurrentLinkedQueue[TransportContext]()
   private val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
 
   private val role = conf.get(EXECUTOR_ID).map { id =>
@@ -191,6 +192,9 @@ class StreamingShuffleReader[K, C](
     }
     Utils.tryLogNonFatalError {
       clientFactories.forEach(factory => factory.close())
+    }
+    Utils.tryLogNonFatalError {
+      clientContexts.forEach(_.close())
     }
     Utils.tryLogNonFatalError {
       if (currentDataMessage != null) {
@@ -395,6 +399,7 @@ class StreamingShuffleReader[K, C](
     handler.setOnTermAckResponseHandler(onTermAckResponse)
     val clientContext =
       new TransportContext(clientConf, handler)
+    clientContexts.add(clientContext)
 
     val factory = clientContext.createClientFactory()
     clientFactories.add(factory)
