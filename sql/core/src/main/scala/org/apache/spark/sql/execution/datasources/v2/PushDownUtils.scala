@@ -59,7 +59,7 @@ object PushDownUtils extends Logging {
    */
   def getsFilter(scanBuilder: ScanBuilder, filter: Expression): Boolean = scanBuilder match {
     case _: SupportsPushDownFilters => toDataSourceFilter(filter, None).isDefined
-    case _: SupportsPushDownV2Filters => toPredicate(filter, None).isDefined
+    case _: SupportsPushDownV2Filters => toPredicate(filter).isDefined
     case _: SupportsPushDownCatalystFilters => getsCatalystFilter(filter)
     case _ => false
   }
@@ -73,14 +73,10 @@ object PushDownUtils extends Logging {
       nestedPredicatePushdownEnabled = true)
   }
 
-  // The predicate that a `SupportsPushDownV2Filters` builder gets for `filter`, if any, with the
-  // translated leaf predicates mapped to their expressions in `mapping`. A nondeterministic filter
-  // is only evaluated after the scan, see `pushFilters`.
-  private def toPredicate(
-      filter: Expression,
-      mapping: Option[mutable.HashMap[Predicate, Expression]]): Option[Predicate] = {
+  // A nondeterministic filter is only evaluated after the scan, see `pushFilters`.
+  private def toPredicate(filter: Expression): Option[Predicate] = {
     if (filter.deterministic) {
-      DataSourceV2Strategy.translateFilterV2WithMapping(filter, mapping)
+      DataSourceV2Strategy.translateFilterV2(filter)
     } else {
       None
     }
@@ -142,39 +138,40 @@ object PushDownUtils extends Logging {
           (postScanFilters ++ untranslatableExprs).toImmutableArraySeq)
 
       case r: SupportsPushDownV2Filters =>
-        // Divide the filters into those translatable and untranslatable to data source filters.
-        // For the translated filters, we will try to push them down to the data source,
-        // and the data source will return the filters that it cannot guarantee to be true
-        // for all returned rows.
-        val translatedFilterToExpr = mutable.HashMap.empty[Predicate, Expression]
-        val translatedFilters = mutable.ArrayBuffer.empty[Predicate]
-        val untranslatableExprs = mutable.ArrayBuffer.empty[Expression]
-
-        for (filterExpr <- deterministicFilters) {
-          val translated = toPredicate(filterExpr, Some(translatedFilterToExpr))
-          if (translated.isEmpty) {
-            untranslatableExprs += filterExpr
-          } else {
-            translatedFilters += translated.get
-          }
+        // Keep the whole original for each offer: CAST and TRY_CAST, for example, can
+        // translate to the same V2 predicate.
+        val (translated, untranslatableExprs) = deterministicFilters.partitionMap { expr =>
+          toPredicate(expr).map(_ -> expr).toLeft(expr)
         }
+        val offered = translated.map(_._1)
+        val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
+        val firstPushed = r.pushedPredicates().toImmutableArraySeq
+        val original = translated.toMap
+        val returnedSet = returned.toSet
+        // A legacy connector may rebuild a residual that equals a different offer. Match
+        // occurrences, not just distinct values: each residual needs an offer, and each
+        // remaining offer must be reported as pushed. A returned predicate also needs a
+        // unique Catalyst translation; when two differ, neither can stand in for the other.
+        if (returned.diff(offered).nonEmpty || offered.diff(returned).diff(firstPushed).nonEmpty ||
+            translated.exists { case (p, e) => returnedSet.contains(p) && original(p) != e }) {
+          // Don't attempt a second push when the original conjuncts cannot be identified.
+          return (Right(firstPushed), filters)
+        }
+        // Keep the source's residual order when query order restoration is disabled.
+        val postScan = returned.map(p => p -> original(p))
 
-        val postScanPredicates = r.pushPredicates(translatedFilters.toArray)
-
-        val finalPostScanFilters =
+        val (finalPostScanFilters, pushed) =
           if (!partitionFields.exists(_.nonEmpty) || !r.supportsIterativePushdown) {
-            rebuildExpressions(postScanPredicates.toSeq, translatedFilterToExpr) ++
-              untranslatableExprs
+            (postScan.map(_._2) ++ untranslatableExprs, firstPushed)
           } else {
             // Second pass: only filters that were not already pushed down (partially or fully)
             // in the first pass (not in pushedPredicates) are eligible to be pushed down again.
             // This avoids pushing the same filter down twice.
-            val (pushedPostScanFilters, notPushedPostScanFilters) =
-              postScanPredicates.toSeq.partition(r.pushedPredicates().toSet.contains)
-            val candidates = rebuildExpressions(notPushedPostScanFilters, translatedFilterToExpr) ++
-              untranslatableExprs
-            pushPartitionPredicates(r, partitionFields.get, candidates) ++
-              rebuildExpressions(pushedPostScanFilters, translatedFilterToExpr)
+            val pushedSet = firstPushed.toSet
+            val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet.contains(p) }
+            val candidates = notPushed.map(_._2) ++ untranslatableExprs
+            val remaining = pushPartitionPredicates(r, partitionFields.get, candidates)
+            (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
           }
 
         val orderedPostScanFilters = r match {
@@ -184,24 +181,12 @@ object PushDownUtils extends Logging {
           case _ => prioritizeFilters(finalPostScanFilters,
             ExpressionSet(untranslatableExprs)) ++ nonDeterministicFilters
         }
-        (Right(r.pushedPredicates.toImmutableArraySeq), orderedPostScanFilters)
+        (Right(pushed), orderedPostScanFilters)
       case r: SupportsPushDownCatalystFilters =>
         val (pushedFilters, otherFilters) = filters.partition(getsCatalystFilter)
         val postScanFilters = r.pushFilters(pushedFilters) ++ otherFilters
         (Right(r.pushedFilters.toImmutableArraySeq), postScanFilters)
       case _ => (Left(Nil), filters)
-    }
-  }
-
-  /**
-   * Rebuilds the Catalyst [[Expression]]s for a sequence of data source [[Predicate]]s, using the
-   * mapping from translated data source predicates to their original Catalyst expressions.
-   */
-  private def rebuildExpressions(
-      predicates: Seq[Predicate],
-      translatedFilterToExpr: mutable.HashMap[Predicate, Expression]): Seq[Expression] = {
-    predicates.map { predicate =>
-      DataSourceV2Strategy.rebuildExpressionFromFilter(predicate, translatedFilterToExpr)
     }
   }
 
