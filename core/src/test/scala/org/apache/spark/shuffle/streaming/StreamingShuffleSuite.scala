@@ -40,7 +40,8 @@ import org.scalatestplus.mockito.MockitoSugar
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.config.{SHUFFLE_MANAGER_INCREMENTAL, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, STREAMING_SHUFFLE_READER_MAX_MEMORY, STREAMING_SHUFFLE_WRITER_MAX_MEMORY}
+import org.apache.spark.internal.config.{AUTH_SECRET, NETWORK_AUTH_ENABLED, SHUFFLE_MANAGER_INCREMENTAL, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, STREAMING_SHUFFLE_READER_MAX_MEMORY, STREAMING_SHUFFLE_WRITER_MAX_MEMORY}
+import org.apache.spark.internal.config.Network.NETWORK_CRYPTO_ENABLED
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.network.client.{RpcResponseCallback, TransportClient, TransportClientFactory}
@@ -291,6 +292,21 @@ class StreamingShuffleSuite
 
       await(g.read(0)._2) should be(Set((2, 2), (4, 4)))
       await(g.read(1)._2) should be(Set((1, 1), (3, 3)))
+    }
+  }
+
+  test("SPARK-62760: read and write with spark.authenticate") {
+    Seq(false, true).foreach { aesEncryption =>
+      val conf = sparkConf.clone
+        .set(NETWORK_AUTH_ENABLED, true)
+        .set(AUTH_SECRET, "secret")
+        .set(NETWORK_CRYPTO_ENABLED, aesEncryption)
+      withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+        val g = new ShuffleGroup[Int](sc, 1, 1)
+        val write = g.write(0, Iterator((1, 1), (2, 2)))
+        await(g.read(0)._2) should be(Set((1, 1), (2, 2)))
+        await(write)
+      }
     }
   }
 
