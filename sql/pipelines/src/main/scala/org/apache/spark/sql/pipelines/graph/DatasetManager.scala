@@ -24,9 +24,17 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, PersistedView, Resolver}
-import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.catalyst.analysis.{
+  NoSuchTableException,
+  PersistedView,
+  ResolvedIdentifier,
+  Resolver,
+  SchemaBinding
+}
+import org.apache.spark.sql.catalyst.plans.logical.CreateView
+import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.connector.catalog.{
+  CatalogPlugin,
   CatalogV2Util,
   Identifier,
   SupportsRowLevelOperations,
@@ -257,6 +265,10 @@ object DatasetManager extends Logging {
     }
   }
 
+  /**
+   * Creates `view` in the catalog its identifier names: the session catalog with
+   * [[CreateViewCommand]], any other catalog as described in [[toV2CreateView]].
+   */
   private def materializeView(view: View, flow: ResolvedFlow, spark: SparkSession): Unit = {
     val command = CreateViewCommand(
       name = view.identifier,
@@ -282,11 +294,46 @@ object DatasetManager extends Logging {
       // directed to the right catalog/database.
       queryContext.currentCatalog.foreach(catalogManager.setCurrentCatalog)
       queryContext.currentDatabase.map(d => Array(d)).foreach(catalogManager.setCurrentNamespace)
-      command.run(spark)
+      assert(view.identifier.catalog.isDefined, s"View ${view.identifier} has no catalog")
+      val catalog = catalogManager.catalog(view.identifier.catalog.get)
+      if (CatalogV2Util.isSessionCatalog(catalog)) {
+        command.run(spark)
+      } else {
+        Dataset.ofRows(spark, toV2CreateView(command, catalog))
+      }
     } finally {
       catalogManager.setCurrentCatalog(currentCatalogName)
       catalogManager.setCurrentNamespace(currentNamespace)
     }
+  }
+
+  /**
+   * Converts a persisted view's [[CreateViewCommand]] into the [[CreateView]] plan that SQL
+   * CREATE VIEW produces for a non-session catalog. Running it fails with
+   * MISSING_CATALOG_ABILITY.VIEWS unless `catalog` is a
+   * [[org.apache.spark.sql.connector.catalog.ViewCatalog]].
+   */
+  private def toV2CreateView(command: CreateViewCommand, catalog: CatalogPlugin): CreateView = {
+    CreateView(
+      child = ResolvedIdentifier(
+        catalog,
+        Identifier.of(command.name.database.toArray, command.name.table)),
+      userSpecifiedColumns = command.userSpecifiedColumns,
+      comment = command.comment,
+      collation = command.collation,
+      properties = command.properties,
+      originalText = command.originalText,
+      query = command.plan,
+      allowExisting = command.allowExisting,
+      replace = command.replace,
+      // The session catalog path stores no schema mode, which reads back as BINDING. The v2 path
+      // would store SchemaUnsupported as an UNSUPPORTED mode that cannot be read back, so pass
+      // the mode the view gets on the session catalog path.
+      viewSchemaMode = SchemaBinding,
+      isAnalyzed = true,
+      referredTempFunctions = command.referredTempFunctions,
+      referredTempVariablesUnderIdentifier = command.referredTempVariablesUnderIdentifier
+    )
   }
 
   /**
