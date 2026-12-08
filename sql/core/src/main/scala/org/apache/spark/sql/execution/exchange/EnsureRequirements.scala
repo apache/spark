@@ -34,6 +34,7 @@ import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, Shuffle
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, StoragePartitionJoinParams}
 import org.apache.spark.sql.execution.joins.{
   BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -64,6 +65,26 @@ case class EnsureRequirements(
       shuffleOrigin: ShuffleOrigin): Seq[SparkPlan] = {
     assert(requiredChildDistributions.length == originalChildren.length)
     assert(requiredChildOrderings.length == originalChildren.length)
+    // A scan carrying `applyPartialClustering` whose enclosing partially clustered join has not
+    // been passed yet was already aligned (along with every operator up to that join) by an
+    // earlier run of this rule, e.g. before `OptimizeSkewedJoin` re-applies `EnsureRequirements`.
+    // Keep `originalChildren` so the re-run neither re-derives the alignment nor inserts a
+    // shuffle above a replicated scan, while restoring any child orderings changed by join-key
+    // reordering.
+    if (originalChildren.exists(hasPartiallyClusteredScanOutsideJoin) &&
+        originalChildren.zip(requiredChildDistributions).forall {
+          case (c, _: ClusteredDistribution | _: OrderedDistribution | AllTuples) =>
+            hasPartiallyClusteredOutput(c)
+          case (c, d) => c.outputPartitioning.satisfies(d)
+        }) {
+      return originalChildren.zip(requiredChildOrderings).map { case (child, requiredOrdering) =>
+        if (SortOrder.orderingSatisfies(child.outputOrdering, requiredOrdering)) {
+          child
+        } else {
+          SortExec(requiredOrdering, global = false, child = child)
+        }
+      }
+    }
     // Ensure that the operator's children satisfy their output distribution requirements.
     var children = originalChildren.zip(requiredChildDistributions).map {
       case (child, distribution) if child.outputPartitioning.satisfies(distribution) =>
@@ -412,20 +433,27 @@ case class EnsureRequirements(
   /**
    * Whether [[populateSpjParams]] can reorder every branch that feeds `plan`'s partitioning. A
    * broadcast build side does not feed it, so the walk stops there as `populateSpjParams` does.
-   * Any other branch must end at a [[BatchScanExec]] without crossing a global [[SortExec]] or a
-   * shuffle (such as a one-side key-grouped shuffle): those, like a cached or checkpointed scan,
-   * keep their existing partition order.
+   * Any other branch must end at a [[BatchScanExec]] without crossing a global [[SortExec]], an
+   * [[AttachDistributedSequenceExec]], a [[SampleExec]], a node evaluating a non-deterministic
+   * expression, or a shuffle (such as a one-side key-grouped shuffle): those, like a cached or
+   * checkpointed scan, keep their existing partition order.
    */
   private def canReorderPartitions(plan: SparkPlan): Boolean = plan match {
     case _: BatchScanExec => true
     // A global sort below has put its partitions in its own order. Reordering the scan under it
     // would break that order for the operators between the two sorts.
     case s: SortExec if s.global => false
+    // A distributed sequence numbers rows in the scan's partition order.
+    case _: AttachDistributedSequenceExec => false
+    // A sample seeds itself with the partition index, so reordering the scan under it would
+    // change which rows it keeps.
+    case _: SampleExec => false
     case _: BroadcastExchangeLike | _: BroadcastQueryStageExec |
         ReusedExchangeExec(_, _: BroadcastExchangeLike) => true
     case _: ShuffleExchangeLike | _: ShuffleQueryStageExec |
         ReusedExchangeExec(_, _: ShuffleExchangeLike) => false
-    case other => other.children.nonEmpty && other.children.forall(canReorderPartitions)
+    case other => other.children.nonEmpty && other.expressions.forall(_.deterministic) &&
+      other.children.forall(canReorderPartitions)
   }
 
   /**
@@ -668,12 +696,13 @@ case class EnsureRequirements(
           // partially clustered side must use the scan's key-grouped partitioning to
           // satisfy some unrelated required distribution in its plan (for example, for an aggregate
           // or window function), as this will give incorrect results (for example, duplicate
-          // row_number() values).
-          // Otherwise, query result could be incorrect.
+          // row_number() values), or if the replicated side evaluates a non-deterministic
+          // expression, samples rows, collects observed metrics, or attaches a distributed
+          // sequence. Otherwise, query result could be incorrect.
           val canReplicateLeft = canReplicateLeftSide(joinType) &&
-            canApplyPartialClusteredDistribution(right)
+            canApplyPartialClusteredDistribution(right) && isReplicable(left)
           val canReplicateRight = canReplicateRightSide(joinType) &&
-            canApplyPartialClusteredDistribution(left)
+            canApplyPartialClusteredDistribution(left) && isReplicable(right)
 
           if (!canReplicateLeft && !canReplicateRight) {
             logInfo(log"Skipping partially clustered distribution as it cannot be applied for " +
@@ -780,6 +809,18 @@ case class EnsureRequirements(
   private def canReplicateRightSide(joinType: JoinType): Boolean = {
     joinType == Inner || joinType == Cross || joinType == LeftSemi ||
         joinType == LeftAnti || joinType == LeftOuter
+  }
+
+  // A replicated side is evaluated once per copy, so a non-deterministic expression in it would
+  // take a different value in each copy of the same row. A sample seeds itself with the partition
+  // index the same way, observed metrics would count each row once per copy, and a distributed
+  // sequence would number each copy anew. A broadcast build side is built once and shared across
+  // copies, so the walk stops there.
+  private def isReplicable(plan: SparkPlan): Boolean = plan match {
+    case _: BroadcastExchangeLike | _: BroadcastQueryStageExec |
+        ReusedExchangeExec(_, _: BroadcastExchangeLike) => true
+    case _: SampleExec | _: CollectMetricsExec | _: AttachDistributedSequenceExec => false
+    case p => p.expressions.forall(_.deterministic) && p.children.forall(isReplicable)
   }
 
   /**
@@ -941,6 +982,31 @@ case class EnsureRequirements(
     case scan: BatchScanExec => scan.spjParams.reducers.exists(_.exists(_.isDefined))
     case other => other.children.exists(hasReducedScanOutsideJoin)
   }
+
+  // Whether `plan` carries a partially clustered scan whose enclosing partially clustered join
+  // sits above `plan`. That join sets `replicatePartitions = true` on one side and `false` on the
+  // other, so a join below `plan` that combines both has already completed its pairing, whereas
+  // an inner join whose scans are all replicated still belongs to an outer partially clustered
+  // join above `plan`.
+  private def hasPartiallyClusteredScanOutsideJoin(plan: SparkPlan): Boolean = {
+    // Bitmask of `BatchScanExec`s with `applyPartialClustering`: 1 = split, 2 = replicated.
+    def scanSides(p: SparkPlan): Int = p match {
+      case _: ShuffleExchangeLike | _: BroadcastExchangeLike => 0
+      case j @ (_: SortMergeJoinExec | _: ShuffledHashJoinExec) =>
+        val mask = j.children.foldLeft(0)(_ | scanSides(_))
+        if (mask == 3) 0 else mask
+      case scan: BatchScanExec if scan.spjParams.applyPartialClustering =>
+        if (scan.spjParams.replicatePartitions) 2 else 1
+      case other => other.children.foldLeft(0)(_ | scanSides(_))
+    }
+    scanSides(plan) != 0
+  }
+
+  private def hasPartiallyClusteredOutput(plan: SparkPlan): Boolean =
+    flattenPartitioning(plan.outputPartitioning).exists {
+      case k: KeyGroupedPartitioning => k.isPartiallyClustered
+      case _ => false
+    }
 
   /** Partition rows a push expands to, one per output partition. */
   private def pushedPartitionRows(values: Seq[(InternalRow, Int)]): Seq[InternalRow] =
