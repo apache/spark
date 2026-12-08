@@ -108,7 +108,7 @@ class TaskMetrics private[spark] () extends Serializable {
   def diskBytesSpilled: Long = _diskBytesSpilled.sum
 
   /**
-   * Time spent in underlying file stream operations for JVM spill files, in nanoseconds.
+   * Time spent writing JVM spill files counted in diskBytesSpilled, in nanoseconds.
    * Includes writes, flushes, closes and explicit syncs, but not sorting, serialization,
    * compression or reading spill files. Writes can be buffered by the operating system, so this
    * is not a measure of physical device service time. Does not include Python worker spills.
