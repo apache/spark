@@ -1932,6 +1932,42 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     }
   }
 
+  test("SPARK-62711: Do not count the removal of an RDD block that an executor does not have") {
+    val listener = new AppStatusListener(store, conf, true)
+    val bm = BlockManagerId("1", "1.example.com", 42)
+    listener.onExecutorAdded(SparkListenerExecutorAdded(1L, bm.executorId,
+      new ExecutorInfo(bm.host, 1, Map.empty, Map.empty)))
+    listener.onBlockManagerAdded(SparkListenerBlockManagerAdded(1L, bm, 42L))
+    val rddBlock = RddBlock(1, 1, 1L, 2L)
+    val level = StorageLevel.MEMORY_AND_DISK
+    val rddInfo = new RDDInfo(rddBlock.rddId, "rdd1", 2, level, false, Nil)
+    val rddInfo2 = new RDDInfo(2, "rdd2", 1, level, false, Nil)
+    val stage = new StageInfo(0, 0, "stage0", 2, Seq(rddInfo, rddInfo2), Nil, "details0",
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+    listener.onStageSubmitted(SparkListenerStageSubmitted(stage, new Properties()))
+    listener.onBlockUpdated(SparkListenerBlockUpdated(
+      BlockUpdatedInfo(bm, rddBlock.blockId, level, rddBlock.memSize, rddBlock.diskSize)))
+    // Tasks fail before they store another block of the RDD and a block of another RDD.
+    // BlockManager still reports the removal of those blocks, with sizes 0 and an invalid
+    // storage level.
+    Seq(RDDBlockId(rddBlock.rddId, 2), RDDBlockId(rddInfo2.id, 0)).foreach { blockId =>
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm, blockId, StorageLevel(0, 0), 0L, 0L)))
+    }
+    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+      assert(exec.info.rddBlocks == 1)
+    }
+    check[RDDStorageInfoWrapper](rddInfo2.id) { rdd =>
+      assert(rdd.info.dataDistribution.isEmpty)
+    }
+
+    listener.onUnpersistRDD(SparkListenerUnpersistRDD(rddBlock.rddId))
+    check[ExecutorSummaryWrapper](bm.executorId) { exec =>
+      assert(exec.info.memoryUsed == 0)
+      assert(exec.info.diskUsed == 0)
+    }
+  }
+
   test("SPARK-34877 - check YarnAmInfoEvent is populated correctly") {
     def checkInfoPopulated(listener: AppStatusListener,
        logUrlMap: Map[String, String], processId: String): Unit = {
