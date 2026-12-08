@@ -17,28 +17,70 @@
 
 package org.apache.spark.sql.catalyst.util
 
+import java.util.TimeZone
+
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Complete}
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.expressions.variant.{VariantGet, VariantPathParser}
-import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
+import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, SpecialDatetimeValues}
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, Extract => V2Extract, FieldReference, GeneralScalarExpression, GetArrayItem => V2GetArrayItem, LiteralValue, NullOrdering, SortDirection, SortValue, UserDefinedScalarFunc, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg, Count, CountStar, GeneralAggregateFunc, Max, Min, Sum, UserDefinedAggregateFunc}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, IntegerType,
-  StringType}
+  StringType, TimestampNTZNanosType, TimestampNTZType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * The builder to generate V2 expressions from catalyst expressions.
+ *
+ * @param e the catalyst expression to translate.
+ * @param isPredicate whether `e` is used as a predicate.
+ * @param checkTimeZone whether to refuse a time-zone-dependent cast or datetime field extraction
+ *                      whose time zone has other rules than the JVM default time zone. Push-down
+ *                      keeps the default, so that a source does not evaluate such an expression in
+ *                      its own zone (see [[pushdownLosesTimeZone]]). DDL metadata conversions
+ *                      (CHECK constraint predicates, column defaults, generation expressions) pass
+ *                      `false`: their V2 forms describe the condition or value rather than a
+ *                      source evaluation, and Spark itself consumes them on write.
  */
-class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends Logging  {
+class V2ExpressionBuilder(
+    e: Expression,
+    isPredicate: Boolean = false,
+    checkTimeZone: Boolean = true) extends Logging  {
 
-  def build(): Option[V2Expression] = generateExpression(e, isPredicate)
+  // The legacy conf restores the zone-ignoring translation for every caller.
+  private val guardTimeZone: Boolean =
+    checkTimeZone && !SQLConf.get.getConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE)
+
+  // Gives casts of 'epoch' their values first, so that the folding case also folds the
+  // expressions around them.
+  def build(): Option[V2Expression] =
+    generateExpression(SpecialDatetimeValues.withEpochValues(e), isPredicate)
+
+  // A V2 Cast and Extract carry no time zone, and JDBC exchanges timestamps in the JVM default
+  // zone, so a zone-dependent expression whose zone has other rules yields other results remotely.
+  private def pushdownLosesTimeZone(expr: Expression): Boolean = {
+    def zoneOf(e: TimeZoneAwareExpression, input: DataType): Option[String] = input match {
+      case _: TimestampNTZType | _: TimestampNTZNanosType => None
+      case _ => e.timeZoneId
+    }
+    val timeZoneId = expr match {
+      case c: Cast if c.needsTimeZone => c.timeZoneId
+      case f: GetTimeField => zoneOf(f, f.child.dataType)
+      case _ => None
+    }
+    // TimeZone.getDefault is the zone of the JVM that plans the query (the driver). This assumes
+    // the source evaluates the pushed expression in that same zone; a deployment whose executors
+    // run in a different JVM zone can still lose a valid push-down or keep a wrong one.
+    timeZoneId.exists { tz =>
+      DateTimeUtils.getZoneId(tz).getRules != TimeZone.getDefault.toZoneId.getRules
+    }
+  }
 
   def buildPredicate(): Option[V2Predicate] = {
     if (isPredicate) {
@@ -119,6 +161,7 @@ class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends L
       } else {
         generateExpression(constantExpr, isPredicate)
       }
+    case _ if guardTimeZone && pushdownLosesTimeZone(expr) => None
     case col @ ColumnOrField(nameParts) =>
       val ref = FieldReference(nameParts)
       if (isPredicate && col.dataType.isInstanceOf[BooleanType]) {
@@ -172,6 +215,9 @@ class V2ExpressionBuilder(e: Expression, isPredicate: Boolean = false) extends L
       } else {
         None
       }
+    // Only `SpecialDatetimeValues` gives such a cast its value, so a cast left here has no V2
+    // form, like `current_date()`. `build` gives a cast of 'epoch' its value first if it can.
+    case c: Cast if c.specialDatetimeValue.isDefined => None
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))

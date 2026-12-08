@@ -16,14 +16,23 @@
 #
 import os
 
-from pyspark.sql.tests.connect.client.test_artifact import ArtifactTestsMixin
+from pyspark.sql.tests.connect.client.test_artifact import (
+    ArtifactTestsMixin,
+    GlobalPyFilesPrecedenceTestsMixin,
+    GlobalPyFilesTestsMixin,
+)
 from pyspark.testing.connectutils import ReusedConnectTestCase
 
 
-class LocalClusterArtifactTests(ArtifactTestsMixin, ReusedConnectTestCase):
+class LocalClusterArtifactTests(
+    ArtifactTestsMixin,
+    GlobalPyFilesTestsMixin,
+    GlobalPyFilesPrecedenceTestsMixin,
+    ReusedConnectTestCase,
+):
     @classmethod
     def conf(cls):
-        return (
+        return cls.with_global_py_files(
             super().conf().set("spark.driver.memory", "512M").set("spark.executor.memory", "512M")
         )
 

@@ -21,6 +21,7 @@ import org.scalatest.PrivateMethodTester
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.rdd.DeterministicLevel
+import org.apache.spark.ui.UIUtils
 
 class RDDOperationGraphSuite extends SparkFunSuite with PrivateMethodTester {
   test("Test simple cluster equals") {
@@ -55,5 +56,30 @@ class RDDOperationGraphSuite extends SparkFunSuite with PrivateMethodTester {
     assert(dotNode.contains("&lt;b&gt;name&lt;/b&gt; &amp; more"))
     // The intentional <br> separator between name and callsite must be preserved.
     assert(dotNode.contains("<br>callsite"))
+  }
+
+  test("Cluster ids are sanitized and quoted in DOT subgraphs") {
+    val root = new RDDOperationCluster("stage_0", false, "Stage 0")
+    val rawId = "a\"; }\n1 [label=\"extra\"]"
+    root.attachChildCluster(new RDDOperationCluster(rawId, false, "map"))
+    val dot = RDDOperationGraph.makeDotFile(
+      RDDOperationGraph(Seq.empty, Seq.empty, Seq.empty, root))
+    val expectedId = "cluster_a_____1__label__extra__"
+    assert(dot.contains(s"""subgraph "$expectedId" {"""))
+    assert(dot.contains(s"""id="$expectedId";"""))
+  }
+
+  test("Barrier cluster metadata in UIUtils matches the sanitized DOT cluster id") {
+    val rawId = "barrier:\"id\" a.b\\"
+    val root = new RDDOperationCluster("stage_0", false, "Stage 0")
+    root.attachChildCluster(new RDDOperationCluster(rawId, true, "barrierOp"))
+    val html = UIUtils.showDagVizForStage(
+      0, Some(RDDOperationGraph(Seq.empty, Seq.empty, Seq.empty, root)))
+    val metadata = (html \ "div").filter(n => (n \ "@id").text == "dag-viz-metadata")
+    val barrierOpId = (metadata \\ "div")
+      .filter(n => (n \ "@class").text == "barrier-rdd").head.text.trim
+    val dot = (metadata \\ "div").filter(n => (n \ "@class").text == "dot-file").head.text
+    assert(barrierOpId === "barrier__id__a_b_")
+    assert(dot.contains(s"""id="cluster_$barrierOpId";"""))
   }
 }

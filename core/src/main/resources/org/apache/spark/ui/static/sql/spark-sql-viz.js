@@ -361,13 +361,14 @@ function formatMetricValue(val, metricType, showStageTask) {
   }
   // Now dataLine is "(MIN, MED, MAX ...)" — strip outer parens
   var inner = dataLine.replace(/^\(/, "").replace(/\)$/, "");
-  // Split by comma, but respect parenthesized stage/task
+  // Split by ", " outside the parenthesized stage/task. A thousands separator in an average
+  // metric's value has no space after it.
   var parts = [];
   var depth = 0, start = 0;
   for (var i = 0; i < inner.length; i++) {
     if (inner[i] === "(") depth++;
     else if (inner[i] === ")") depth--;
-    else if (inner[i] === "," && depth === 0) {
+    else if (inner[i] === "," && inner[i + 1] === " " && depth === 0) {
       parts.push(inner.substring(start, i).trim());
       start = i + 1;
     }

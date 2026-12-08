@@ -1746,6 +1746,35 @@ class FunctionsTestsMixin:
             },
         )
 
+        with self.assertRaises(PySparkValueError) as pe:
+            df.stat.approxQuantile("a", [0.1, 0.5, 0.9], float("nan"))
+
+        self.check_error(
+            exception=pe.exception,
+            errorClass="NEGATIVE_VALUE",
+            messageParameters={"arg_name": "relativeError", "arg_value": "nan"},
+        )
+
+        for relative_error in (True, False):
+            with self.subTest(relative_error=relative_error):
+                with self.assertRaises(PySparkTypeError) as pe:
+                    df.stat.approxQuantile("a", [0.5], relative_error)
+                self.check_error(
+                    exception=pe.exception,
+                    errorClass="NOT_EXPECTED_TYPE",
+                    messageParameters={
+                        "expected_type": "float or int",
+                        "arg_name": "relativeError",
+                        "arg_type": "bool",
+                    },
+                )
+
+        self.assertEqual(df.stat.approxQuantile("a", [0.5], 0), [4.0])
+
+        quantiles = df.stat.approxQuantile("a", [0.5], 1)
+        self.assertEqual(len(quantiles), 1)
+        self.assertEqual(quantiles, df.stat.approxQuantile("a", [0.5], 1.0))
+
     def test_sorting_functions_with_column(self):
         self.check_sorting_functions_with_column(Column)
 
@@ -2623,18 +2652,23 @@ class FunctionsTestsMixin:
 
     def test_kll_merge_agg_with_different_k(self):
         """Test kll_merge_agg with different k values"""
-        df1 = self.spark.createDataFrame([1, 2, 3], "INT")
-        df2 = self.spark.createDataFrame([4, 5, 6], "INT")
+        with self.sql_conf({"spark.sql.legacy.kllMergeAgg.firstInputK": False}):
+            df1 = self.spark.createDataFrame([1, 2, 3], "INT")
+            df2 = self.spark.createDataFrame([4, 5, 6], "INT")
 
-        # Create sketches with different k values
-        sketch1 = df1.agg(F.kll_sketch_agg_bigint("value", 200).alias("sketch"))
-        sketch2 = df2.agg(F.kll_sketch_agg_bigint("value", 400).alias("sketch"))
+            # Create sketches with different k values
+            sketch1 = df1.agg(F.kll_sketch_agg_bigint("value", 200).alias("sketch"))
+            sketch2 = df2.agg(F.kll_sketch_agg_bigint("value", 400).alias("sketch"))
 
-        # Merge sketches with different k values (should adopt from first sketch)
-        merged = sketch1.union(sketch2).agg(F.kll_merge_agg_bigint("sketch").alias("merged"))
+            # The k = 400 sketch comes first, so a first-input rule would give k = 400.
+            merged = sketch2.union(sketch1).agg(F.kll_merge_agg_bigint("sketch").alias("merged"))
 
-        n = merged.select(F.kll_sketch_get_n_bigint("merged")).first()[0]
-        self.assertEqual(n, 6)
+            n = merged.select(F.kll_sketch_get_n_bigint("merged")).first()[0]
+            self.assertEqual(n, 6)
+            k = merged.select(
+                F.regexp_extract(F.kll_sketch_to_string_bigint("merged"), r"K +: ([0-9]+)", 1)
+            ).first()[0]
+            self.assertEqual(k, "200")
 
     def test_kll_merge_agg_with_nulls(self):
         """Test kll_merge_agg with null values"""

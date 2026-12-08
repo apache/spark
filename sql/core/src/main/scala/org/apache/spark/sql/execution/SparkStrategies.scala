@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableS
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, WriteFiles, WriteFilesExec}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, StreamingDataSourceV2ScanRelation}
-import org.apache.spark.sql.execution.exchange.{REBALANCE_PARTITIONS_BY_COL, REBALANCE_PARTITIONS_BY_NONE, REPARTITION_BY_COL, REPARTITION_BY_NUM, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, LOCAL_SHUFFLE_FOR_CTE, REBALANCE_PARTITIONS_BY_COL, REBALANCE_PARTITIONS_BY_NONE, REPARTITION_BY_COL, REPARTITION_BY_NUM, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.BroadcastRangeJoinExec
 import org.apache.spark.sql.execution.python._
 import org.apache.spark.sql.execution.python.streaming.{FlatMapGroupsInPandasWithStateExec, TransformWithStateInPySparkExec}
@@ -925,11 +925,13 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    */
   object PythonEvals extends Strategy {
     override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-      case ArrowEvalPython(udfs, requiredChildOutput, resultAttrs, child, evalType) =>
-        ArrowEvalPythonExec(udfs, requiredChildOutput, resultAttrs, planLater(child), evalType)(
-          conf.arrowPySparkUDFColumnarInputEnabled) :: Nil
-      case BatchEvalPython(udfs, requiredChildOutput, resultAttrs, child) =>
-        BatchEvalPythonExec(udfs, requiredChildOutput, resultAttrs, planLater(child)) :: Nil
+      case ArrowEvalPython(
+          udfs, requiredChildOutput, resultAttrs, child, evalType, evalCondition) =>
+        ArrowEvalPythonExec(udfs, requiredChildOutput, resultAttrs, planLater(child), evalType,
+          evalCondition)(conf.arrowPySparkUDFColumnarInputEnabled) :: Nil
+      case BatchEvalPython(udfs, requiredChildOutput, resultAttrs, child, evalCondition) =>
+        BatchEvalPythonExec(udfs, requiredChildOutput, resultAttrs, planLater(child),
+          evalCondition) :: Nil
       case BatchEvalPythonUDTF(udtf, requiredChildOutput, resultAttrs, child) =>
         BatchEvalPythonUDTFExec(udtf, requiredChildOutput, resultAttrs, planLater(child)) :: Nil
       case ArrowEvalPythonUDTF(udtf, requiredChildOutput, resultAttrs, child, evalType) =>
@@ -1008,18 +1010,6 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.SerializeFromObjectExec(serializer, planLater(child)) :: Nil
       case logical.MapPartitions(f, objAttr, child) =>
         execution.MapPartitionsExec(f, objAttr, planLater(child)) :: Nil
-      case logical.MapPartitionsInR(f, p, b, is, os, objAttr, child) =>
-        execution.MapPartitionsExec(
-          execution.r.MapPartitionsRWrapper(f, p, b, is, os), objAttr, planLater(child)) :: Nil
-      case logical.FlatMapGroupsInR(f, p, b, is, os, key, value, grouping, data, objAttr, child) =>
-        execution.FlatMapGroupsInRExec(f, p, b, is, os, key, value, grouping,
-          data, objAttr, planLater(child)) :: Nil
-      case logical.FlatMapGroupsInRWithArrow(f, p, b, is, ot, key, grouping, child) =>
-        execution.FlatMapGroupsInRWithArrowExec(
-          f, p, b, is, ot, key, grouping, planLater(child)) :: Nil
-      case logical.MapPartitionsInRWithArrow(f, p, b, is, ot, child) =>
-        execution.MapPartitionsInRWithArrowExec(
-          f, p, b, is, ot, planLater(child)) :: Nil
       case logical.FlatMapGroupsInPandas(grouping, func, output, child) =>
         execution.python.FlatMapGroupsInPandasExec(grouping, func, output, planLater(child)) :: Nil
       case logical.FlatMapGroupsInArrow(grouping, func, output, child) =>
@@ -1036,9 +1026,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.python.MapInPandasExec(func, output, planLater(child), isBarrier, profile) :: Nil
       case logical.MapInArrow(func, output, child, isBarrier, profile) =>
         execution.python.MapInArrowExec(func, output, planLater(child), isBarrier, profile) :: Nil
-      case logical.ExecuteExternalUDF(udf, resultAttr, child) =>
+      case logical.ExecuteExternalUDF(udf, resultAttr, child, evalCondition) =>
         execution.externalUDF.ExecuteExternalUDFExec(
-          udf, resultAttr, planLater(child)) :: Nil
+          udf, resultAttr, planLater(child), evalCondition) :: Nil
       case logical.MapPartitionsExternalUDF(
           functionExpr, isBarrier, profile, child) =>
         execution.externalUDF.MapPartitionsExternalUDFExec(
@@ -1094,6 +1084,38 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.CoGroupExec(
           f, key, lObj, rObj, lGroup, rGroup, lAttr, rAttr, lOrder, rOrder, oAttr,
           planLater(left), planLater(right)) :: Nil
+
+      case r: logical.CTEReuseRelation =>
+        // Plan the shared subplan eagerly rather than using planLater, because
+        // CTEReuseExchange is a LeafExecNode whose subplan is not visible via
+        // children. QueryPlanner.collectPlaceholders would never find a PlanLater
+        // inside the subplan, leaving it unresolved.
+        //
+        // sharedSubplan is a plan-reuse RepartitionByExpression wrapping the CTE body; the
+        // RepartitionByExpression strategy already stamps it as a ShuffleExchangeExec with a
+        // LOCAL_SHUFFLE_FOR_CTE origin (a reuse boundary via `isCreatedForSubplanReuse` for
+        // EnsureRequirements, the AQE-off unwrap path, and VerifyCTEReuse). Deriving the origin
+        // from the logical node keeps it across AQE re-planning. We use this shuffle directly
+        // instead of adding a separate exchange -- the Repartition serves as the logical plan for
+        // the inner AQE, enabling correct re-optimization (broadcast stages are findable as
+        // descendants, and re-planning preserves the root exchange).
+        //
+        // sharedSubplan is not a child, so the clone that QueryExecution takes before planning
+        // does not copy it: every planning of this reference (the main query, a dynamic-pruning
+        // build side, a nested reference) would see the object the optimized plan holds, and the
+        // inner AQE re-optimizes its logical link on another thread. Plan a private clone instead,
+        // which keeps the canonical form.
+        val subplan = r.sharedSubplan.clone()
+        val physicalSubplan = SparkStrategies.this.plan(subplan).next()
+        val shuffle = physicalSubplan match {
+          case s: ShuffleExchangeExec => s
+          case other =>
+            throw SparkException.internalError(
+              s"Planning CTEReuseRelation(cteId=${r.cteId}) sharedSubplan was expected to " +
+                s"produce a ShuffleExchangeExec, but got ${other.getClass.getSimpleName}:\n" +
+                other.treeString)
+        }
+        CTEReuseExchange(r.cteId, shuffle) :: Nil
 
       case r @ logical.Repartition(numPartitions, shuffle, child) =>
         if (shuffle) {
@@ -1161,7 +1183,12 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case r: logical.Range =>
         execution.RangeExec(r) :: Nil
       case r: logical.RepartitionByExpression =>
-        val shuffleOrigin = if (r.partitionExpressions.isEmpty && r.optNumPartitions.isEmpty) {
+        val shuffleOrigin = if (r.isForPlanReuse) {
+          // A plan-reuse RepartitionByExpression backs guaranteed CTE reuse; deriving the origin
+          // from the logical node here (rather than stamping it post-planning) keeps it across
+          // AQE re-planning, so the shared root shuffle stays a protected reuse boundary.
+          LOCAL_SHUFFLE_FOR_CTE(r.repartitionId)
+        } else if (r.partitionExpressions.isEmpty && r.optNumPartitions.isEmpty) {
           REBALANCE_PARTITIONS_BY_NONE
         } else if (r.optNumPartitions.isEmpty) {
           REPARTITION_BY_COL
@@ -1221,7 +1248,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       // Check specific types before NamedRelation since they extend it
       case DataSourceV2Relation(_, _, catalog, Some(ident), _, _) =>
         (catalog.map(_.name()).toSeq ++ ident.asMultipartIdentifier).mkString(".")
-      case LogicalRelation(_, _, Some(catalogTable), _, _) =>
+      case LogicalRelation(_, _, Some(catalogTable), _, _, _) =>
         catalogTable.identifier.unquotedString
       case r: NamedRelation =>
         r.name
