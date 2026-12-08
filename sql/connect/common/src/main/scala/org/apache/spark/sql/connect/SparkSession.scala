@@ -368,8 +368,7 @@ class SparkSession private[sql] (
     executeCommandWithCommandFlag(newCommand(_.setSqlCommand(sqlCommand)))
   }
 
-  private def executeCommandWithCommandFlag(
-      command: proto.Command): (DataFrame, Boolean) = {
+  private def executeCommandWithCommandFlag(command: proto.Command): (DataFrame, Boolean) = {
     val plan = proto.Plan.newBuilder().setCommand(command)
     val responseIter = client.execute(plan.build())
 
