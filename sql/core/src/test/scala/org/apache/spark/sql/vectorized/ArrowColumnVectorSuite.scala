@@ -29,8 +29,11 @@ import org.apache.arrow.vector.types.TimeUnit
 import org.apache.arrow.vector.types.pojo.{ArrowType, FieldType}
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
 import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
+import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.execution.arrow.ArrowWriter
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
@@ -722,6 +725,37 @@ class ArrowColumnVectorSuite extends SparkFunSuite {
 
     columnVector.close()
     allocator.close()
+  }
+
+  test("SPARK-62740: copy an array with a null primitive element") {
+    val values = Seq(
+      BooleanType -> true, ByteType -> 1.toByte, ShortType -> 1.toShort, IntegerType -> 1,
+      LongType -> 1L, FloatType -> 1.0f, DoubleType -> 1.0, DateType -> 1, TimestampType -> 1L,
+      YearMonthIntervalType() -> 1)
+    val schema = StructType(values.zipWithIndex.map { case ((dataType, _), i) =>
+      StructField(s"c$i", ArrayType(dataType))
+    })
+    val writer = ArrowWriter.create(schema, "UTC")
+    try {
+      def write(elements: Any => Seq[Any]): Unit = writer.write(
+        InternalRow.fromSeq(values.map { case (_, v) => new GenericArrayData(elements(v)) }))
+      write(_ => Seq(null))
+      write(v => Seq(v, v))
+      write(v => Seq(v, null))
+      writer.finish()
+      values.zipWithIndex.foreach { case ((dataType, v), i) =>
+        val list = writer.root.getVector(i).asInstanceOf[ListVector]
+        // Row 1 becomes [v, null] whose null slot still holds v in the data buffer.
+        list.getDataVector.asInstanceOf[BaseFixedWidthVector].setNull(2)
+        val vector = new ArrowColumnVector(list)
+        assert(vector.getArray(0).copy().toSeq[Any](dataType) === Seq(null))
+        val copied = vector.getArray(1).copy()
+        assert(copied.toSeq[Any](dataType) === Seq(v, null))
+        assert(copied === vector.getArray(2).copy())
+      }
+    } finally {
+      writer.root.close()
+    }
   }
 
   test("non nullable struct") {
