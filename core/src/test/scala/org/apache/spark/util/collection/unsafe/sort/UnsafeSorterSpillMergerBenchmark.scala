@@ -68,7 +68,7 @@ object UnsafeSorterSpillMergerBenchmark extends BenchmarkBase {
     override def getBaseOffset: Long = Platform.LONG_ARRAY_OFFSET + pos.toLong * 8L
     override def getRecordLength: Int = 8
     override def getKeyPrefix: Long = prefixes(pos)
-    override def getNumRecords: Int = prefixes.length
+    override def getNumRecords: Long = prefixes.length.toLong
     override def getCurrentPageNumber: Long = throw new UnsupportedOperationException()
   }
 

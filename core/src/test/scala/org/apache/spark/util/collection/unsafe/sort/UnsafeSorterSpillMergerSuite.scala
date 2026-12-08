@@ -66,7 +66,7 @@ class UnsafeSorterSpillMergerSuite extends SparkFunSuite {
     override def getBaseOffset: Long = Platform.LONG_ARRAY_OFFSET + pos.toLong * 8L
     override def getRecordLength: Int = 8
     override def getKeyPrefix: Long = prefixes(pos)
-    override def getNumRecords: Int = records.length
+    override def getNumRecords: Long = records.length.toLong
     override def getCurrentPageNumber: Long = throw new UnsupportedOperationException()
   }
 

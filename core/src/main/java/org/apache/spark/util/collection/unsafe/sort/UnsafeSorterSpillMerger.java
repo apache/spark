@@ -108,16 +108,11 @@ public final class UnsafeSorterSpillMerger {
     }
   }
 
-  /** {@link #numRecords} as an int, capped at Integer.MAX_VALUE rather than wrapping. */
-  private int totalRecords() {
-    return (int) Math.min(numRecords, Integer.MAX_VALUE);
-  }
-
   /** No runs: an empty stream. */
   private final class EmptyMerger extends UnsafeSorterIterator {
     @Override
-    public int getNumRecords() {
-      return 0;
+    public long getNumRecords() {
+      return 0L;
     }
 
     @Override
@@ -170,8 +165,8 @@ public final class UnsafeSorterSpillMerger {
     }
 
     @Override
-    public int getNumRecords() {
-      return totalRecords();
+    public long getNumRecords() {
+      return numRecords;
     }
 
     @Override
@@ -305,8 +300,8 @@ public final class UnsafeSorterSpillMerger {
     }
 
     @Override
-    public int getNumRecords() {
-      return totalRecords();
+    public long getNumRecords() {
+      return numRecords;
     }
 
     @Override
