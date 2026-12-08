@@ -23,11 +23,13 @@ import java.nio.file.{Files, StandardOpenOption}
 import java.time.{LocalDateTime, ZoneOffset}
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{LocalFileSystem, Path}
+import org.apache.parquet.io.ParquetDecodingException
 
-import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.TestingUDT.{IntervalUDT, NullData, NullUDT}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThan, Literal}
@@ -37,7 +39,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.execution.{FileSourceScanLike, SimpleMode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.datasources.FilePartition
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FilePartition}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, FileScan}
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -1038,7 +1040,7 @@ class FileBasedDataSourceSuite extends SharedSparkSession
           })
 
           val fileScan = df.queryExecution.executedPlan collectFirst {
-            case BatchScanExec(_, f: FileScan, _, _, _, _, _, _) => f
+            case BatchScanExec(_, f: FileScan, _, _, _, _, _, _, _, _) => f
           }
           assert(fileScan.nonEmpty)
           assert(fileScan.get.partitionFilters.nonEmpty)
@@ -1079,7 +1081,7 @@ class FileBasedDataSourceSuite extends SharedSparkSession
           assert(filterCondition.isDefined)
 
           val fileScan = df.queryExecution.executedPlan collectFirst {
-            case BatchScanExec(_, f: FileScan, _, _, _, _, _, _) => f
+            case BatchScanExec(_, f: FileScan, _, _, _, _, _, _, _, _) => f
           }
           assert(fileScan.nonEmpty)
           assert(fileScan.get.partitionFilters.isEmpty)
@@ -1847,6 +1849,109 @@ class FileBasedDataSourceSuite extends SharedSparkSession
           }),
           condition = "UNSUPPORTED_FEATURE.TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER",
           parameters = expectedParameters)
+      }
+    }
+  }
+
+  test("SPARK-61585: ignoreCorruptFiles does not treat SparkUpgradeException as file corruption") {
+    val upgrade = DataSourceUtils.newRebaseExceptionInRead("Parquet")
+    val wrapped = new ParquetDecodingException("wrapped", upgrade)
+    Seq(upgrade, wrapped).foreach { e =>
+      // An upgrade error, also when a Parquet decoding error wraps it, is not file corruption, so
+      // ignoreCorruptFiles skips the rest of the file for it only under the legacy setting.
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = false))
+      assert(DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true))
+    }
+    // A plain Parquet decoding error or other runtime error still counts as corruption.
+    Seq(new ParquetDecodingException("bad"), new RuntimeException("x")).foreach { e =>
+      Seq(false, true).foreach { skip =>
+        assert(DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = skip))
+      }
+    }
+  }
+
+  /**
+   * Checks that, with ignoreCorruptFiles on, a scan whose file raises an upgrade error fails with
+   * it by default and, under the legacy setting, skips the rest of the file and returns
+   * `legacyRows`. The scan runs through a Dataset action and, with `outsideSqlConfPropagation`,
+   * also through an RDD action and `toLocalIterator`, whose jobs do not carry the session's SQL
+   * confs to the tasks.
+   */
+  private def checkUpgradeErrorUnderIgnoreCorruptFiles(
+      read: () => DataFrame,
+      legacyRows: Seq[Row],
+      outsideSqlConfPropagation: Boolean): Unit = {
+    def hasUpgradeError(e: Throwable): Boolean = Iterator.iterate(e)(_.getCause)
+      .takeWhile(_ != null).exists(_.isInstanceOf[SparkUpgradeException])
+    val datasetAction: (String, DataFrame => Seq[Row]) = "collect" -> (_.collect().toSeq)
+    val otherActions: Seq[(String, DataFrame => Seq[Row])] = Seq(
+      "rdd.collect" -> (_.rdd.collect().toSeq),
+      "toLocalIterator" -> (_.toLocalIterator().asScala.toSeq))
+    val actions = datasetAction +: (if (outsideSqlConfPropagation) otherActions else Nil)
+    actions.foreach { case (action, run) =>
+      withClue(s"$action: ") {
+        val e = intercept[Exception](run(read()))
+        assert(hasUpgradeError(e), e)
+        withSQLConf(SQLConf.LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS.key -> "true") {
+          assert(run(read()) === legacyRows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61585: reading a file that raises an upgrade error under ignoreCorruptFiles") {
+    // Spark 2.4.5 wrote these pre-1582 dates without rebase metadata, so reading them in the
+    // EXCEPTION rebase mode raises a SparkUpgradeException: thrown directly by the vectorized
+    // reader, wrapped in a ParquetDecodingException by the parquet-mr one.
+    val path = testFile("test-data/before_1582_date_v2_4_5.snappy.parquet")
+    for {
+      useV1SourceList <- Seq("parquet", "")
+      vectorized <- Seq("true", "false")
+    } {
+      withClue(s"V1 list '$useV1SourceList', vectorized $vectorized: ") {
+        withSQLConf(
+            SQLConf.USE_V1_SOURCE_LIST.key -> useV1SourceList,
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+            SQLConf.PARQUET_REBASE_MODE_IN_READ.key -> "EXCEPTION",
+            SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+          // The rebase mode is resolved with the scan, so the error is raised on every path.
+          checkUpgradeErrorUnderIgnoreCorruptFiles(
+            () => spark.read.parquet(path), Nil, outsideSqlConfPropagation = true)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61585: reading a CSV or JSON value that only the legacy parser accepts " +
+      "under ignoreCorruptFiles") {
+    // Under the EXCEPTION time parser policy, a value that only the legacy parser accepts raises a
+    // SparkUpgradeException, which the CSV and JSON parsers rethrow instead of reading the record
+    // as malformed. The rows around it have no timestamp, so they parse under either parser. The
+    // parsers read the policy on the task, so only a Dataset action carries it there.
+    val upgradeValue = "2020-01-27T20:06:11.847-08000"
+    val schema = new StructType().add("id", IntegerType).add("t", TimestampType)
+    withTempPath { dir =>
+      val csv = new File(dir, "csv").getCanonicalPath
+      val json = new File(dir, "json").getCanonicalPath
+      Seq("1,", s"2,$upgradeValue", "3,").toDF().coalesce(1).write.text(csv)
+      Seq("""{"id":1}""", s"""{"id":2,"t":"$upgradeValue"}""", """{"id":3}""").toDF()
+        .coalesce(1).write.text(json)
+      for {
+        useV1SourceList <- Seq("csv,json", "")
+        (format, path) <- Seq("csv" -> csv, "json" -> json)
+      } {
+        withClue(s"$format, V1 list '$useV1SourceList': ") {
+          withSQLConf(
+              SQLConf.USE_V1_SOURCE_LIST.key -> useV1SourceList,
+              SQLConf.LEGACY_TIME_PARSER_POLICY.key -> "EXCEPTION",
+              SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+            checkUpgradeErrorUnderIgnoreCorruptFiles(
+              () => spark.read.format(format).schema(schema)
+                .option("timestampFormat", "yyyy-MM-dd'T'HH:mm:ss.SSSz").load(path),
+              Seq(Row(1, null)),
+              outsideSqlConfPropagation = false)
+          }
+        }
       }
     }
   }

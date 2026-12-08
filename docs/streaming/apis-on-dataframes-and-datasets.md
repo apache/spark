@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Structured Streaming Programming Guide
 title: Structured Streaming Programming Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -21,7 +20,7 @@ license: |
 
 # API using Datasets and DataFrames
 Since Spark 2.0, DataFrames and Datasets can represent static, bounded data, as well as streaming, unbounded data. Similar to static Datasets/DataFrames, you can use the common entry point `SparkSession`
-([Python](/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.html#pyspark.sql.SparkSession)/[Scala](/api/scala/org/apache/spark/sql/SparkSession.html)/[Java](/api/java/org/apache/spark/sql/SparkSession.html)/[R](/api/R/reference/sparkR.session.html) docs)
+([Python](/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.html#pyspark.sql.SparkSession)/[Scala](/api/scala/org/apache/spark/sql/SparkSession.html)/[Java](/api/java/org/apache/spark/sql/SparkSession.html) docs)
 to create streaming DataFrames/Datasets from streaming sources, and apply the same operations on them as static DataFrames/Datasets. If you are not familiar with Datasets/DataFrames, you are strongly advised to familiarize yourself with them using the
 [DataFrame/Dataset Programming Guide](../sql-programming-guide.html).
 
@@ -29,7 +28,7 @@ to create streaming DataFrames/Datasets from streaming sources, and apply the sa
 ## Creating streaming DataFrames and streaming Datasets
 Streaming DataFrames can be created through the `DataStreamReader` interface
 ([Python](/api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader)/[Scala](/api/scala/org/apache/spark/sql/streaming/DataStreamReader.html)/[Java](/api/java/org/apache/spark/sql/streaming/DataStreamReader.html) docs)
-returned by `SparkSession.readStream()`. In [R](/api/R/reference/read.stream.html), with the `read.stream()` method. Similar to the read interface for creating static DataFrame, you can specify the details of the source – data format, schema, options, etc.
+returned by `SparkSession.readStream()`. Similar to the read interface for creating static DataFrame, you can specify the details of the source – data format, schema, options, etc.
 
 #### Input Sources
 There are a few built-in sources.
@@ -68,7 +67,7 @@ Here are the details of all the sources in Spark.
         <br/>
         <code>latestFirst</code>: whether to process the latest new files first, useful when there is a large backlog of files (default: false)
         <br/>
-        <code>fileNameOnly</code>: whether to check new files based on only the filename instead of on the full path (default: false). With this set to `true`, the following files would be considered as the same file, because their filenames, "dataset.txt", are the same:
+        <code>fileNameOnly</code>: whether to check new files based on only the filename instead of on the full path (default: false). With this set to <code>true</code>, the following files would be considered as the same file, because their filenames, "dataset.txt", are the same:
         <br/>
         "file:///dataset.txt"<br/>
         "s3://a/dataset.txt"<br/>
@@ -77,7 +76,7 @@ Here are the details of all the sources in Spark.
         <br/>
         <code>ignoredPathSegmentRegex</code>: a Java regular expression matched against each directory and file name during file listing; matching names are treated as hidden and skipped (default: "^[._]", which skips names starting with '_' or '.')
         <br/>
-        <code>maxFileAge</code>: Maximum age of a file that can be found in this directory, before it is ignored. For the first batch all files will be considered valid. If <code>latestFirst</code> is set to `true` and <code>maxFilesPerTrigger</code> or <code>maxBytesPerTrigger</code> is set, then this parameter will be ignored, because old files that are valid, and should be processed, may be ignored. The max age is specified with respect to the timestamp of the latest file, and not the timestamp of the current system.(default: 1 week)
+        <code>maxFileAge</code>: Maximum age of a file that can be found in this directory, before it is ignored. For the first batch all files will be considered valid. If <code>latestFirst</code> is set to <code>true</code> and <code>maxFilesPerTrigger</code> or <code>maxBytesPerTrigger</code> is set, then this parameter will be ignored, because old files that are valid, and should be processed, may be ignored. The max age is specified with respect to the timestamp of the latest file, and not the timestamp of the current system.(default: 1 week)
         <br/>
         <code>maxCachedFiles</code>: maximum number of files to cache to be processed in subsequent batches (default: 10000).  If files are available in the cache, they will be read from first before listing from the input source.
         <br/>
@@ -94,8 +93,7 @@ Here are the details of all the sources in Spark.
         NOTE 3: Both delete and move actions are best effort. Failing to delete or move files will not fail the streaming query. Spark may not clean up some source files in some circumstances - e.g. the application doesn't shut down gracefully, too many files are queued to clean up.
         <br/><br/>
         For file-format-specific options, see the related methods in <code>DataStreamReader</code>
-        (<a href="api/python/reference/pyspark.sql/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader">Python</a>/<a href="api/scala/org/apache/spark/sql/streaming/DataStreamReader.html">Scala</a>/<a href="api/java/org/apache/spark/sql/streaming/DataStreamReader.html">Java</a>/<a
-        href="api/R/read.stream.html">R</a>).
+        (<a href="api/python/reference/pyspark.sql/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader">Python</a>/<a href="api/scala/org/apache/spark/sql/streaming/DataStreamReader.html">Scala</a>/<a href="api/java/org/apache/spark/sql/streaming/DataStreamReader.html">Java</a>).
         E.g. for "parquet" format options see <code>DataStreamReader.parquet()</code>.
         <br/><br/>
         In addition, there are session configurations that affect certain file-formats. See the <a href="../sql-programming-guide.html">SQL Programming Guide</a> for more details. E.g., for "parquet", see <a href="../sql-data-sources-parquet.html#configuration">Parquet configuration</a> section.
@@ -240,25 +238,6 @@ Dataset<Row> csvDF = spark
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-sparkR.session(...)
-
-# Read text from socket
-socketDF <- read.stream("socket", host = hostname, port = port)
-
-isStreaming(socketDF)    # Returns TRUE for SparkDataFrames that have streaming sources
-
-printSchema(socketDF)
-
-# Read all the csv files written atomically in a directory
-schema <- structType(structField("name", "string"),
-                     structField("age", "integer"))
-csvDF <- read.stream("csv", path = "/path/to/directory", schema = schema, sep = ";")
-{% endhighlight %}
-
-</div>
 </div>
 
 These examples generate streaming DataFrames that are untyped, meaning that the schema of the DataFrame is not checked at compile time, only checked at runtime when the query is submitted. Some operations like `map`, `flatMap`, etc. need the type to be known at compile time. To do those, you can convert these untyped streaming DataFrames to typed streaming Datasets using the same methods as static DataFrame. See the [SQL Programming Guide](../sql-programming-guide.html) for more details. Additionally, more details on the supported streaming sources are discussed later in the document.
@@ -350,19 +329,6 @@ ds.groupByKey((MapFunction<DeviceData, String>) value -> value.getDeviceType(), 
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-df <- ...  # streaming DataFrame with IOT device data with schema { device: string, deviceType: string, signal: double, time: DateType }
-
-# Select the devices which have signal more than 10
-select(where(df, "signal > 10"), "device")
-
-# Running count of the number of updates for each device type
-count(groupBy(df, "deviceType"))
-{% endhighlight %}
-</div>
-
 </div>
 
 You can also register a streaming DataFrame/Dataset as a temporary view and then apply SQL commands on it.
@@ -390,13 +356,6 @@ spark.sql("select count(*) from updates");  // returns another streaming DF
 {% endhighlight %}
 </div>
 
-<div data-lang="r"  markdown="1">
-{% highlight r %}
-createOrReplaceTempView(df, "updates")
-sql("select count(*) from updates")
-{% endhighlight %}
-</div>
-
 </div>
 
 Note, you can identify whether a DataFrame/Dataset has streaming data or not by using `df.isStreaming`.
@@ -418,12 +377,6 @@ df.isStreaming
 <div data-lang="java"  markdown="1">
 {% highlight java %}
 df.isStreaming()
-{% endhighlight %}
-</div>
-
-<div data-lang="r"  markdown="1">
-{% highlight r %}
-isStreaming(df)
 {% endhighlight %}
 </div>
 
@@ -484,20 +437,6 @@ Dataset<Row> windowedCounts = words.groupBy(
   functions.window(words.col("timestamp"), "10 minutes", "5 minutes"),
   words.col("word")
 ).count();
-{% endhighlight %}
-
-</div>
-
-<div data-lang="r"  markdown="1">
-{% highlight r %}
-words <- ...  # streaming DataFrame of schema { timestamp: Timestamp, word: String }
-
-# Group the data by window and word and compute the count of each group
-windowedCounts <- count(
-                    groupBy(
-                      words,
-                      window(words$timestamp, "10 minutes", "5 minutes"),
-                      words$word))
 {% endhighlight %}
 
 </div>
@@ -578,22 +517,6 @@ Dataset<Row> windowedCounts = words
         window(col("timestamp"), "10 minutes", "5 minutes"),
         col("word"))
     .count();
-{% endhighlight %}
-
-</div>
-
-<div data-lang="r"  markdown="1">
-{% highlight r %}
-words <- ...  # streaming DataFrame of schema { timestamp: Timestamp, word: String }
-
-# Group the data by window and word and compute the count of each group
-
-words <- withWatermark(words, "timestamp", "10 minutes")
-windowedCounts <- count(
-                    groupBy(
-                      words,
-                      window(words$timestamp, "10 minutes", "5 minutes"),
-                      words$word))
 {% endhighlight %}
 
 </div>
@@ -1032,26 +955,287 @@ streamingDf.join(staticDf, "type", "left_outer");  // left outer join with a sta
 
 </div>
 
-<div data-lang="r"  markdown="1">
+</div>
 
-{% highlight r %}
-staticDf <- read.df(...)
-streamingDf <- read.stream(...)
-joined <- merge(streamingDf, staticDf, sort = FALSE)  # inner equi-join with a static DF
-joined <- join(
-            streamingDf,
-            staticDf,
-            streamingDf$value == staticDf$value,
-            "left_outer")  # left outer join with a static DF
+Note that stream-static joins are not stateful, so no state management is necessary.
+However, a few types of stream-static outer joins are not yet supported.
+These are listed at the [end of this Join section](#support-matrix-for-joins-in-streaming-queries).
+
+##### External Lookup Joins
+
+An ordinary stream-static join reads the whole static side in every micro-batch. Since Spark
+4.5.0, a stream-static join can *look up* rows instead: in each micro-batch, Spark sends the join
+keys of the stream rows to the data source of the static side, and joins only the rows that come
+back. This is an *external lookup join*. Use it when the static side is a key-value store, a
+database or a service that is too large to read in full in every micro-batch, or that changes
+while the query runs. For a static side that is small enough to read in full, an ordinary
+stream-static join is simpler.
+
+The data source of the static side must support lookups. A join then runs as an external lookup
+join in one of two cases:
+
+- **The table supports only lookups.** Spark cannot scan such a table, so it always joins it by
+  lookups, and no hint is needed. Reading the table outside such a join fails.
+- **The table supports both lookups and batch reads.** Spark keeps an ordinary join, unless you add
+  the `EXTERNAL_LOOKUP` hint to the lookup side.
+
+External lookup joins are enabled by default. To turn them off, set
+`spark.sql.join.externalLookup.enabled` to `false`. Spark then ignores the `EXTERNAL_LOOKUP` hint
+with a warning and plans an ordinary join, and a query that reads a table that supports only
+lookups fails.
+
+<div class="codetabs">
+
+<div data-lang="python"  markdown="1">
+
+{% highlight python %}
+customers = spark.read. ...  # a table whose data source supports lookups
+orders = spark.readStream. ...
+
+# A table that supports only lookups needs no hint.
+orders.join(customers, orders.customerId == customers.id)
+
+# A table that also supports batch reads needs the hint on its side of the join.
+hinted = customers.hint("external_lookup")
+orders.join(hinted, orders.customerId == hinted.id, "left_outer")
+{% endhighlight %}
+
+</div>
+
+<div data-lang="scala"  markdown="1">
+
+{% highlight scala %}
+val customers = spark.read. ...  // a table whose data source supports lookups
+val orders = spark.readStream. ...
+
+// A table that supports only lookups needs no hint.
+orders.join(customers, orders("customerId") === customers("id"))
+
+// A table that also supports batch reads needs the hint on its side of the join.
+val hinted = customers.hint("external_lookup")
+orders.join(hinted, orders("customerId") === hinted("id"), "left_outer")
+{% endhighlight %}
+
+</div>
+
+<div data-lang="java"  markdown="1">
+
+{% highlight java %}
+Dataset<Row> customers = spark.read(). ...;  // a table whose data source supports lookups
+Dataset<Row> orders = spark.readStream(). ...;
+
+// A table that supports only lookups needs no hint.
+orders.join(customers, orders.col("customerId").equalTo(customers.col("id")));
+
+// A table that also supports batch reads needs the hint on its side of the join.
+Dataset<Row> hinted = customers.hint("external_lookup");
+orders.join(hinted, orders.col("customerId").equalTo(hinted.col("id")), "left_outer");
+{% endhighlight %}
+
+</div>
+
+<div data-lang="sql"  markdown="1">
+
+{% highlight sql %}
+-- orders is a temporary view of a streaming DataFrame.
+-- The hint names the lookup side, here c.
+SELECT /*+ EXTERNAL_LOOKUP(c) */ o.*, c.name
+FROM orders o LEFT OUTER JOIN customers c ON o.customerId = c.id
 {% endhighlight %}
 
 </div>
 
 </div>
 
-Note that stream-static joins are not stateful, so no state management is necessary.
-However, a few types of stream-static outer joins are not yet supported.
-These are listed at the [end of this Join section](#support-matrix-for-joins-in-streaming-queries).
+The hint must mark the lookup side. Put it on the lookup side's DataFrame, or name the lookup
+relation in a SQL hint, as in `EXTERNAL_LOOKUP(c)`. A hint on the stream side, or a hint without a
+relation name above the whole join, fails with `INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE`.
+Other join hints only log a warning when Spark cannot follow them. This hint is stricter: when
+Spark cannot run the hinted join as an external lookup join, the query fails and the error says
+why. A join strategy hint such as `BROADCAST` on an external lookup join also fails. With
+`spark.sql.optimizer.disableHints` set to true, Spark removes the hint, so a table that also
+supports batch reads uses an ordinary join.
+
+###### Supported External Lookup Joins
+
+- **Sides.** The left side must be the stream, and the right side the lookup table. A lookup
+  table on the left side, or a left side that is not a stream, fails.
+- **Join types.** Inner, left outer, left semi and left anti. Spark treats a cross join as an
+  inner join. Other join types fail with `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.JOIN_TYPE`.
+- **Lookup conditions.** Spark looks up rows by comparisons that use `=`, `<=>`, `<`, `<=`, `>` or
+  `>=`. Each compares a column of the lookup table with an expression over the stream, or with a
+  constant, such as a filter `c.tier = 2` on the lookup side. The lookup column must be the bare
+  column, with no cast or function applied to it. To compare values of different types,
+  cast the stream-side expression to the type of the lookup column instead, but only if every
+  stream-side value fits that type exactly. Otherwise, the cast can fail, or change which rows
+  match, for example when it truncates a timestamp to a date. For an inner join, the comparison
+  may also be in a `WHERE` clause above the join. The data source chooses which of these comparisons
+  it uses to find rows. Spark evaluates the rest of the condition on the returned rows.
+- **Column types.** Spark uses a comparison to look up rows only when data stores reliably compare
+  the column type in the same way as Spark:
+  - `=` and `<=>`: integral types, `BOOLEAN`, `DECIMAL`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`,
+    `BINARY`, and `STRING` or `VARCHAR` with a collation that compares bytes, such as the default
+    `UTF8_BINARY`.
+  - `<`, `<=`, `>` and `>=`: integral types, `DECIMAL`, `DATE`, `TIMESTAMP` and `TIMESTAMP_NTZ`.
+    The stream-side expression must not be able to fail. For example, a numeric widening cast,
+    such as `INT` to `BIGINT`, or a `try_cast` is allowed. A cast of a `DATE` or `TIMESTAMP_NTZ`
+    value to `TIMESTAMP`, or of a `DATE` value to `TIMESTAMP_NTZ`, can overflow, so Spark does not
+    use such a range to look up rows. This is also true when Spark adds the cast itself, to compare
+    the two types.
+
+  Other types, such as `FLOAT`, `DOUBLE`, `CHAR` and strings with other collations, are never used
+  to look up rows. A join fails when neither its condition nor a comparison with a constant on the
+  lookup side gives Spark a comparison that it can use, or when its data source uses none of them.
+  The query then fails with an `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED` error that says what is
+  missing.
+- **The lookup side.** The lookup side can be the table itself, or reach it through aliases,
+  temporary views, views, `WITH` clauses, and projections and filters. Spark pushes a filter on
+  lookup columns, such as `c.tier >= 2`, to the data source, as for any other join. The lookup side
+  cannot contain other operators, such as an aggregation or another join. It also cannot contain
+  Python UDFs, external UDFs, subqueries, non-deterministic expressions, metadata columns or a
+  `MATERIALIZED` CTE. The join
+  condition cannot contain a subquery.
+
+Spark reports most unsupported queries with `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED` when you build the
+DataFrame. Some errors depend on the optimized plan or on the data source. Spark checks those when
+the query starts, and stops the query before it processes any data. You see the error from
+`awaitTermination()` or `StreamingQuery.exception()`.
+
+###### Semantic Guarantees of External Lookup Joins
+
+- **Lookups read current data.** Each request reads the data that the source holds at that time.
+  Requests are not a consistent snapshot: the requests of one micro-batch may see different
+  versions of the data.
+- **Retries can see new values.** A retried or speculative task sends its requests again, and can
+  get different rows. For example, Spark recomputes the join when it loses the output of a shuffle
+  that follows the join. When the new output differs, Spark by default reruns the stages that read
+  that shuffle, or fails the query.
+- **A failure is never a miss.** When the data source fails a request, the task fails. Spark never
+  treats a failed request as a key without matches.
+- **Spark checks the returned rows.** Spark evaluates the join condition, and the filters that it
+  pushed to the data source, again on every returned row. So a data source that matches more
+  loosely than Spark, for example without case sensitivity, does not change the result. Spark also
+  checks returned values against the schema, and fails the task with
+  `DATA_SOURCE_INVALID_EXTERNAL_LOOKUP` when a value does not fit. Spark cannot detect a row that
+  the data source fails to return.
+- **Otherwise, the result is the result of an ordinary join** over the rows that the lookups
+  return.
+- **The DataFrame cache is not used for the lookup side.** If you cache the lookup side's DataFrame,
+  the join still looks up current data.
+
+###### Requests and the Lookup Cache
+
+Each task collects stream rows into requests, removes repeated keys, and sends one request at a
+time. A request holds at most 1000 rows, and no more than the data source allows. It stops taking
+rows when their size reaches `spark.sql.join.externalLookup.maxBatchBytes`.
+
+By default, each task also caches the result of each key that it has looked up, including a key
+with no matches, so a repeated key is not looked up again. There is one cache per input partition
+of a task, and it ends with the task. So a change in the source may not be seen for a key that the
+task has already looked up. The cache evicts the least recently used keys when it is full. You
+can also set a time to live, after which a cached result is looked up again.
+
+You can set the cache for a join in its hint with options of the form `key=value`. A hint option
+overrides the matching configuration for that join:
+
+<div class="codetabs">
+
+<div data-lang="python"  markdown="1">
+
+{% highlight python %}
+hinted = customers.hint("external_lookup", "cache_ttl=30s")
+orders.join(hinted, orders.customerId == hinted.id)
+{% endhighlight %}
+
+</div>
+
+<div data-lang="scala"  markdown="1">
+
+{% highlight scala %}
+val hinted = customers.hint("external_lookup", "cache_ttl=30s")
+orders.join(hinted, orders("customerId") === hinted("id"))
+{% endhighlight %}
+
+</div>
+
+<div data-lang="java"  markdown="1">
+
+{% highlight java %}
+Dataset<Row> hinted = customers.hint("external_lookup", "cache_ttl=30s");
+orders.join(hinted, orders.col("customerId").equalTo(hinted.col("id")));
+{% endhighlight %}
+
+</div>
+
+<div data-lang="sql"  markdown="1">
+
+{% highlight sql %}
+SELECT /*+ EXTERNAL_LOOKUP(c, 'cache_enabled=false') */ o.*, c.name
+FROM orders o JOIN customers c ON o.customerId = c.id
+{% endhighlight %}
+
+</div>
+
+</div>
+
+<table>
+<thead><tr><th>Configuration</th><th>Hint option</th><th>Default</th><th>Meaning</th></tr></thead>
+<tr>
+  <td><code>spark.sql.join.externalLookup.cache.enabled</code></td>
+  <td><code>cache_enabled</code></td>
+  <td><code>true</code></td>
+  <td>Whether a task caches lookup results.</td>
+</tr>
+<tr>
+  <td><code>spark.sql.join.externalLookup.cache.maxBytes</code></td>
+  <td><code>cache_max_bytes</code></td>
+  <td><code>16m</code></td>
+  <td>The maximum size of one cache, that is, of one input partition of a task.</td>
+</tr>
+<tr>
+  <td><code>spark.sql.join.externalLookup.cache.ttl</code></td>
+  <td><code>cache_ttl</code></td>
+  <td><code>0</code></td>
+  <td>How long a cached result is used, counted from when it was cached, such as <code>30s</code>.
+  <code>0</code> means no limit.</td>
+</tr>
+<tr>
+  <td><code>spark.sql.join.externalLookup.maxBatchBytes</code></td>
+  <td></td>
+  <td><code>64m</code></td>
+  <td>The size of stream rows at which a request stops taking rows.</td>
+</tr>
+<tr>
+  <td><code>spark.sql.join.externalLookup.realTimeMode.maxBatchRows</code></td>
+  <td></td>
+  <td><code>1</code></td>
+  <td>The number of stream rows at which a request stops taking rows in
+  <a href="real-time-mode.html">Real-time Mode</a>.</td>
+</tr>
+</table>
+
+A range comparison (`<`, `<=`, `>` or `>=`) with a stream-side value works differently, when the
+data source uses it to find rows. Each request then holds one key only, and the join caches
+nothing.
+
+###### External Lookup Joins in Real-time Mode
+
+External lookup joins also run in [Real-time Mode](real-time-mode.html). A real-time batch runs
+until its duration ends, not until its input ends. So by default each request holds one stream row,
+and Spark sends it as soon as it reads the row. Keys that repeat are served from the cache, except
+in a range lookup, which caches nothing. To send fewer requests, raise
+`spark.sql.join.externalLookup.realTimeMode.maxBatchRows`. A row then waits until its request
+reaches that number of rows or `spark.sql.join.externalLookup.maxBatchBytes`, until the key of a
+range lookup changes, or until the batch ends, even when its key is cached. The cache lives for one
+batch. As in a micro-batch, `current_timestamp()` is fixed for the batch.
+
+###### Data Sources that Serve Lookups
+
+A data source serves lookups when its table reports the `EXTERNAL_LOOKUP` capability, its scan
+builder implements `SupportsExternalLookup`, and its scan implements `Scan.toExternalLookup()`.
+A table that reports `EXTERNAL_LOOKUP` without `BATCH_READ` supports only lookups. The Javadoc of
+[`SupportsExternalLookup`](../api/java/org/apache/spark/sql/connector/read/SupportsExternalLookup.html)
+and of the related interfaces in the same package describes the contract.
 
 #### Stream-stream Joins
 In Spark 2.3, we have added support for stream-stream joins, that is, you can join two streaming
@@ -1178,31 +1362,6 @@ impressionsWithWatermark.join(
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-impressions <- read.stream(...)
-clicks <- read.stream(...)
-
-# Apply watermarks on event-time columns
-impressionsWithWatermark <- withWatermark(impressions, "impressionTime", "2 hours")
-clicksWithWatermark <- withWatermark(clicks, "clickTime", "3 hours")
-
-# Join with event-time constraints
-joined <- join(
-  impressionsWithWatermark,
-  clicksWithWatermark,
-  expr(
-    paste(
-      "clickAdId = impressionAdId AND",
-      "clickTime >= impressionTime AND",
-      "clickTime <= impressionTime + interval 1 hour"
-)))
-
-{% endhighlight %}
-
-</div>
-
 </div>
 
 ###### Semantic Guarantees of Stream-stream Inner Joins with Watermarking
@@ -1269,24 +1428,6 @@ impressionsWithWatermark.join(
 
 {% endhighlight %}
 
-
-</div>
-
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-joined <- join(
-  impressionsWithWatermark,
-  clicksWithWatermark,
-  expr(
-    paste(
-      "clickAdId = impressionAdId AND",
-      "clickTime >= impressionTime AND",
-      "clickTime <= impressionTime + interval 1 hour"),
-  "left_outer"                 # can be "inner", "left_outer", "right_outer", "full_outer", "left_semi"
-))
-
-{% endhighlight %}
 
 </div>
 
@@ -1432,6 +1573,10 @@ regarding watermark delays and whether data will be dropped or not.
 </table>
 
 Additional details on supported joins:
+
+- This table covers ordinary joins. [External lookup joins](#external-lookup-joins) follow their own
+  rules: they support inner, left outer, left semi and left anti joins with the stream on the left,
+  and a table that supports only lookups cannot be on the left side of a join.
 
 - Joins can be cascaded, that is, you can do `df1.join(df2, ...).join(df3, ...).join(df4, ....)`.
 
@@ -1621,21 +1766,6 @@ streamingDf
   .dropDuplicates("guid", "eventTime");
 {% endhighlight %}
 
-
-</div>
-
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-streamingDf <- read.stream(...)
-
-# Without watermark using guid column
-streamingDf <- dropDuplicates(streamingDf, "guid")
-
-# With watermark using guid and eventTime columns
-streamingDf <- withWatermark(streamingDf, "eventTime", "10 seconds")
-streamingDf <- dropDuplicates(streamingDf, "guid", "eventTime")
-{% endhighlight %}
 
 </div>
 
@@ -2165,8 +2295,7 @@ Here are the details of all the sinks in Spark.
         By default it's disabled.
         <br/><br/>
         For file-format-specific options, see the related methods in DataFrameWriter
-        (<a href="api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter">Python</a>/<a href="api/scala/org/apache/spark/sql/DataFrameWriter.html">Scala</a>/<a href="api/java/org/apache/spark/sql/DataFrameWriter.html">Java</a>/<a
-        href="api/R/write.stream.html">R</a>).
+        (<a href="api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter">Python</a>/<a href="api/scala/org/apache/spark/sql/DataFrameWriter.html">Scala</a>/<a href="api/java/org/apache/spark/sql/DataFrameWriter.html">Java</a>).
         E.g. for "parquet" format options see <code>DataFrameWriter.parquet()</code>
     </td>
     <td>Yes (exactly-once)</td>
@@ -2355,36 +2484,6 @@ spark.sql("select * from aggregates").show();   // interactively query in-memory
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-# ========== DF with no aggregations ==========
-noAggDF <- select(where(deviceDataDf, "signal > 10"), "device")
-
-# Print new data to console
-write.stream(noAggDF, "console")
-
-# Write new data to Parquet files
-write.stream(noAggDF,
-             "parquet",
-             path = "path/to/destination/dir",
-             checkpointLocation = "path/to/checkpoint/dir")
-
-# ========== DF with aggregation ==========
-aggDF <- count(groupBy(df, "device"))
-
-# Print updated aggregations to console
-write.stream(aggDF, "console", outputMode = "complete")
-
-# Have all the aggregates in an in memory table. The query name will be the table name
-write.stream(aggDF, "memory", queryName = "aggregates", outputMode = "complete")
-
-# Interactively query in-memory table
-head(sql("select * from aggregates"))
-{% endhighlight %}
-
-</div>
-
 </div>
 
 ##### Using Foreach and ForeachBatch
@@ -2434,10 +2533,6 @@ streamingDatasetOfString.writeStream().foreachBatch(
 ).start();
 {% endhighlight %}
 
-</div>
-
-<div data-lang="r"  markdown="1">
-R is not yet supported.
 </div>
 
 </div>
@@ -2576,10 +2671,6 @@ streamingDatasetOfString.writeStream().foreach(
 
 {% endhighlight %}
 
-</div>
-
-<div data-lang="r"  markdown="1">
-R is not yet supported.
 </div>
 
 </div>
@@ -2721,10 +2812,6 @@ spark.readStream()
 spark.read().table("newTable").show();
 {% endhighlight %}
 
-</div>
-
-<div data-lang="r"  markdown="1">
-Not available in R.
 </div>
 
 </div>
@@ -2926,22 +3013,6 @@ df.writeStream
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-# Default trigger (runs micro-batch as soon as it can)
-write.stream(df, "console")
-
-# ProcessingTime trigger with two-seconds micro-batch interval
-write.stream(df, "console", trigger.processingTime = "2 seconds")
-
-# One-time trigger
-write.stream(df, "console", trigger.once = TRUE)
-
-# Continuous trigger is not yet supported
-{% endhighlight %}
-</div>
-
 </div>
 
 
@@ -3031,25 +3102,6 @@ query.lastProgress();    // the most recent progress update of this streaming qu
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-query <- write.stream(df, "console")  # get the query object
-
-queryName(query)          # get the name of the auto-generated or user-specified name
-
-explain(query)            # print detailed explanations of the query
-
-stopQuery(query)          # stop the query
-
-awaitTermination(query)   # block until query is terminated, with stop() or with error
-
-lastProgress(query)       # the most recent progress update of this streaming query
-
-{% endhighlight %}
-
-</div>
-
 </div>
 
 You can start any number of queries in a single SparkSession. They will all be running concurrently sharing the cluster resources. You can use `sparkSession.streams()` to get the `StreamingQueryManager`
@@ -3096,13 +3148,6 @@ spark.streams().active();    // get the list of currently active streaming queri
 spark.streams().get(id);   // get a query object by its unique id
 
 spark.streams().awaitAnyTermination();   // block until any one of them terminates
-{% endhighlight %}
-
-</div>
-
-<div data-lang="r"  markdown="1">
-{% highlight bash %}
-Not available in R.
 {% endhighlight %}
 
 </div>
@@ -3293,59 +3338,6 @@ System.out.println(query.status());
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-query <- ...  # a StreamingQuery
-lastProgress(query)
-
-'''
-Will print something like the following.
-
-{
-  "id" : "8c57e1ec-94b5-4c99-b100-f694162df0b9",
-  "runId" : "ae505c5a-a64e-4896-8c28-c7cbaf926f16",
-  "name" : null,
-  "timestamp" : "2017-04-26T08:27:28.835Z",
-  "numInputRows" : 0,
-  "inputRowsPerSecond" : 0.0,
-  "processedRowsPerSecond" : 0.0,
-  "durationMs" : {
-    "getOffset" : 0,
-    "triggerExecution" : 1
-  },
-  "stateOperators" : [ {
-    "numRowsTotal" : 4,
-    "numRowsUpdated" : 0
-  } ],
-  "sources" : [ {
-    "description" : "TextSocketSource[host: localhost, port: 9999]",
-    "startOffset" : 1,
-    "endOffset" : 1,
-    "numInputRows" : 0,
-    "inputRowsPerSecond" : 0.0,
-    "processedRowsPerSecond" : 0.0
-  } ],
-  "sink" : {
-    "description" : "org.apache.spark.sql.execution.streaming.ConsoleSink@76b37531"
-  }
-}
-'''
-
-status(query)
-'''
-Will print something like the following.
-
-{
-  "message" : "Waiting for data to arrive",
-  "isDataAvailable" : false,
-  "isTriggerActive" : false
-}
-'''
-{% endhighlight %}
-
-</div>
-
 </div>
 
 ### Reporting Metrics programmatically using Asynchronous APIs
@@ -3422,13 +3414,6 @@ spark.streams().addListener(new StreamingQueryListener() {
 
 </div>
 
-<div data-lang="r"  markdown="1">
-{% highlight bash %}
-Not available in R.
-{% endhighlight %}
-
-</div>
-
 </div>
 
 ### Reporting Metrics using Dropwizard
@@ -3457,12 +3442,6 @@ spark.sql("SET spark.sql.streaming.metricsEnabled=true")
 spark.conf().set("spark.sql.streaming.metricsEnabled", "true");
 // or
 spark.sql("SET spark.sql.streaming.metricsEnabled=true");
-{% endhighlight %}
-</div>
-
-<div data-lang="r"  markdown="1">
-{% highlight r %}
-sql("SET spark.sql.streaming.metricsEnabled=true")
 {% endhighlight %}
 </div>
 
@@ -3511,14 +3490,6 @@ aggDF
   .option("checkpointLocation", "path/to/HDFS/dir")
   .format("memory")
   .start();
-{% endhighlight %}
-
-</div>
-
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-write.stream(aggDF, "memory", outputMode = "complete", checkpointLocation = "path/to/HDFS/dir")
 {% endhighlight %}
 
 </div>

@@ -543,7 +543,7 @@ To use a custom metrics.properties for the application master and executors, upd
   <td><code>spark.yarn.executor.oomKill.enabled</code></td>
   <td>true</td>
   <td>
-  Whether to add `-XX:OnOutOfMemoryError='kill %p'` (or its counterpart on Windows) to executor
+  Whether to add <code>-XX:OnOutOfMemoryError='kill %p'</code> (or its counterpart on Windows) to executor
   JVM options.
   </td>
   <td>4.3.0</td>
@@ -935,8 +935,8 @@ The following extra configuration options are available when the shuffle service
   <td>ROCKSDB</td>
   <td>
     When work-preserving restart is enabled in YARN, this is used to specify the disk-base store used
-    in shuffle service state store, supports `ROCKSDB` and `LEVELDB` (deprecated) with `ROCKSDB` as default value.
-    The original data store in `RocksDB/LevelDB` will not be automatically converted to another kind
+    in shuffle service state store, supports <code>ROCKSDB</code> and <code>LEVELDB</code> (deprecated) with <code>ROCKSDB</code> as default value.
+    The original data store in <code>RocksDB/LevelDB</code> will not be automatically converted to another kind
     of storage now. The original data store will be retained and the new type data store will be
     created when switching storage types.
   </td>
