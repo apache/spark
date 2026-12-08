@@ -96,6 +96,7 @@ public final class SslMessageEncoder extends MessageToMessageEncoder<Message> {
     if (body != null && bodyLength > 0) {
       if (body instanceof ByteBuf byteBuf) {
         out.add(Unpooled.wrappedBuffer(header, byteBuf));
+        in.body().release();
       } else if (body instanceof InputStream || body instanceof ChunkedStream) {
         // For now, assume the InputStream is doing proper chunking.
         out.add(new EncryptedMessageWithHeader(in.body(), header, body, bodyLength));
