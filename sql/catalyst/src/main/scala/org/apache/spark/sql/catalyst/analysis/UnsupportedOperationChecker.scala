@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLConf, toSQLExpr}
+import org.apache.spark.sql.errors.QueryCompilationErrors.{toSQLConf, toSQLExpr, toSQLStmt}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode}
 
@@ -739,11 +739,14 @@ object UnsupportedOperationChecker extends Logging {
   }
 
   /**
-   * Checks each stream-stream left outer, left semi, right outer or full outer join of the plan.
-   * When the join evicts an unmatched row of an input, an outer join outputs it with NULLs and a
-   * left semi join drops it. Both are final only if later rows of the other input cannot match
-   * the row. So the other input's watermark must bound this input's state, through the
-   * equality key that eviction uses or through a range condition.
+   * Checks each stream-stream join of the plan. When the join evicts an unmatched row of an input,
+   * an outer join outputs it with NULLs and a left semi join drops it. Both are final only if
+   * later rows of the other input cannot match the row. So the other input's watermark must
+   * bound this input's state, through the equality key that eviction uses or through a range
+   * condition. An inner join evicts both inputs the same way and loses the matches of later rows
+   * that an evicted row misses, so with a watermarked equality key, the other input's watermark
+   * must bound the state of each input whose other input has a watermark, the one that declares
+   * how late the rows of that input can be.
    *
    * Unlike the checks in [[checkForStreaming]], which run when the query is analyzed, this one
    * runs when the execution of each run starts, or at its first micro-batch if that fails, on the
@@ -779,8 +782,16 @@ object UnsupportedOperationChecker extends Logging {
   private def isJoinWithWatermarkDirectionCheck(plan: LogicalPlan): Boolean = plan match {
     case Join(left, right, LeftOuter | LeftSemi | RightOuter | FullOuter, _, _) =>
       left.isStreaming && right.isStreaming
+    case Join(left, right, Inner, _, _) =>
+      left.isStreaming && right.isStreaming && (hasWatermark(left) || hasWatermark(right))
     case _ => false
   }
+
+  // Whether the input defines a watermark, also when column pruning drops its watermarked columns
+  // before the join.
+  private def hasWatermark(input: LogicalPlan): Boolean =
+    input.output.exists(_.metadata.contains(EventTimeWatermark.delayKey)) ||
+      input.exists(_.isInstanceOf[EventTimeWatermark])
 
   /**
    * Checks one join for [[checkStreamStreamJoinWatermarkDirection]].
@@ -833,7 +844,7 @@ object UnsupportedOperationChecker extends Logging {
       }
       if (!bounded) {
         val parameters = Map(
-          "joinType" -> join.joinType.toString,
+          "joinType" -> toSQLStmt(join.joinType.sql),
           "stateSide" -> stateSide,
           "otherSide" -> otherSide)
         val (subClass, equality) = keyOrdinal match {
@@ -861,6 +872,15 @@ object UnsupportedOperationChecker extends Logging {
       case FullOuter =>
         checkInput("left", join.left, leftKeys, "right", join.right, rightKeys)
         checkInput("right", join.right, rightKeys, "left", join.left, leftKeys)
+      // A later row of an input without a watermark can be arbitrarily late, and without a
+      // watermarked key, the join evicts by range conditions, whose gaps the TODO above defers.
+      case Inner if keyOrdinal.isDefined =>
+        if (hasWatermark(join.right)) {
+          checkInput("left", join.left, leftKeys, "right", join.right, rightKeys)
+        }
+        if (hasWatermark(join.left)) {
+          checkInput("right", join.right, rightKeys, "left", join.left, leftKeys)
+        }
       case _ =>
     }
   }

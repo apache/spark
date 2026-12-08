@@ -163,12 +163,27 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   optionally shifted forward, such as `leftTime >= rightTime`. A join without a watermarked
   equality key can instead bound the state by a range condition that bounds this input's
   event-time column from below by the other input's, such as
-  `leftTime >= rightTime - INTERVAL 1 HOUR`, which a full outer join needs for both inputs.
+  `leftTime >= rightTime - INTERVAL 1 HOUR`, which a full outer join needs for both inputs. The
+  check does not yet reject such a join when the input has no watermark of its own, so the join
+  never evicts that input, or when the range condition bounds a column other than the input's
+  event-time column, although eviction removes the input's rows by its event-time column (see
+  SPARK-62002, SPARK-61989 and SPARK-61990).
+
+  A new query with a stream-stream inner join that has watermarks on both inputs and an equality on
+  a watermarked column fails when it starts in the same cases, for each input: the join evicts a
+  row by that equality alone, so a later row of the other input that is not late can miss an
+  evicted row, and the join loses that match. For example, an inner join on
+  `leftTime = rightTime - INTERVAL 10 SECONDS` with watermarks on both inputs is rejected; write it
+  as `leftTime + INTERVAL 10 SECONDS = rightTime` instead. Inner joins with a watermark on only one
+  input, or without an equality on a watermarked column, are not checked, and keep running as
+  before, also when their state grows without bound. A query restarted from a checkpoint written by
+  an earlier version keeps running and only logs a warning, as described below.
 
   The check also rejects some correct joins whose keys it cannot prove bounded, such as a key
-  computed by a UDF of the event time, an event time shifted by a column, or a key computed below
-  an Expand other than a sliding window. For such a join, compute the key in a projection of that
-  input before the join, and define the watermark on the computed column instead of on the
+  computed by a UDF of the event time, an event time shifted by a column, or a key that the input
+  computes before it adds a sliding window, since the check reads a sliding window only through
+  the end of its window column. For such a join, compute the key in a projection of that input
+  before the join, and define the watermark on the computed column instead of on the
   event-time column, so that late-row filtering bounds the key itself.
 
   As a last resort for such a correct join, set

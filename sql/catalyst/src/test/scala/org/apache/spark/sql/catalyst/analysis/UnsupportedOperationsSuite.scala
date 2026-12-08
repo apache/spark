@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, AttributeReference, CaseWhen, CreateNamedStruct, Expression, GetStructField, KnownNullable, LessThan, Literal, MonotonicallyIncreasingID, NamedExpression, PreciseTimestampConversion, Remainder, Subtract, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, AttributeReference, CaseWhen, CreateNamedStruct, Expression, GetStructField, KnownNullable, LessThan, Literal, MonotonicallyIncreasingID, NamedExpression, PreciseTimestampConversion, Remainder, Subtract, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, UnixSeconds}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -954,7 +954,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY",
         sqlState = "0A000",
         parameters = Map(
-          "joinType" -> "LeftOuter",
+          "joinType" -> "LEFT OUTER",
           "stateSide" -> "left",
           "otherSide" -> "right",
           "equality" -> "\"(lt = rt)\"",
@@ -966,6 +966,23 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     // bounds the left input does not make up for a backward-shifted key.
     val (lbw, rbw) = (AttributeReference("lb", TimestampType)().withMetadata(watermarkMetadata),
       AttributeReference("rb", TimestampType)().withMetadata(watermarkMetadata))
+
+    // Eviction derives a cutoff through the unix time functions unless the checkpoint restores
+    // the legacy conf, and the check reads them the same way.
+    test("watermark direction check derives a cutoff through unix_seconds as eviction does") {
+      def check(): Unit = UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(
+        new TestStreamingRelation(Seq(leftKey, lbw)).join(
+          new TestStreamingRelation(Seq(rightKey, rbw)), joinType = LeftOuter,
+          condition = Some(leftKey === rightKey &&
+            UnixSeconds(lbw) >= Subtract(UnixSeconds(rbw), Literal(3600L)))))
+      check()
+      val noCutoffConf = SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS
+      withSQLConf(noCutoffConf.key -> "true") {
+        val e = intercept[AnalysisException](check())
+        assert(e.getCondition == "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.NO_EVICTION",
+          e.getMessage)
+      }
+    }
     def plusSeconds(time: Expression, seconds: Int): Expression =
       TimestampAddInterval(time, Literal(Duration.ofSeconds(seconds)), Some("UTC"))
     assertNotSupportedInStreamingPlan(
@@ -1007,14 +1024,24 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     val (session, sessionWindow) = beforeWatermark(windowOf(KnownNullable(
       PreciseTimestampConversion(PreciseTimestampConversion(forward(rightTime, 10),
         TimestampType, LongType), LongType, TimestampType))))
-    // A sliding window from an Expand, which a projection renames to w.
-    val sliding = AttributeReference("window", windowType)()
-    val (renamedSliding, renamedSlidingWindow) = beforeWatermark(sliding, Expand(
-      Seq(0L, tenSeconds / 2).map { offset =>
-        Seq(windowOf(windowEnd(tenSeconds, tenSeconds / 2, offset, windowTime = rightTime)),
-          rightKey, rightTime, rightOther)
-      }, Seq(sliding, rightKey, rightTime, rightOther),
-      new TestStreamingRelation(Seq(rightKey, rightTime, rightOther))))
+    // A sliding window of `time` from an Expand, one projection per offset, which a projection
+    // renames to w.
+    def slidingBeforeWatermark(length: Long, slide: Long, time: Attribute = rightTime)
+        : (LogicalPlan, Attribute) = {
+      val sliding = AttributeReference("window", windowType)()
+      beforeWatermark(sliding, Expand(
+        (0L until length by slide).map { offset =>
+          Seq(windowOf(windowEnd(length, slide, offset, windowTime = time)),
+            rightKey, rightTime, rightOther)
+        }, Seq(sliding, rightKey, rightTime, rightOther),
+        new TestStreamingRelation(Seq(rightKey, rightTime, rightOther))))
+    }
+    val (renamedSliding, renamedSlidingWindow) = slidingBeforeWatermark(tenSeconds, tenSeconds / 2)
+    // Without a Filter on its end, the last window of a row can end at or before the row's rt.
+    val (unfilteredSliding, unfilteredSlidingWindow) =
+      slidingBeforeWatermark(tenSeconds, 4 * MICROS_PER_SECOND)
+    val (slidingOfOther, slidingOfOtherWindow) =
+      slidingBeforeWatermark(tenSeconds, tenSeconds / 2, rightOther)
     val (shorter, shorterWindow) = beforeWatermark(windowOf(
       windowEnd(tenSeconds / 2, tenSeconds, windowTime = rightTime)))
     val (ofOther, ofOtherWindow) = beforeWatermark(windowOf(
@@ -1028,6 +1055,8 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       ("the end of a renamed sliding window", renamedSliding, endOf(renamedSlidingWindow), true,
         Seq(leftKey, lt)),
       ("a whole tumbling window", tumbling, tumblingWindow, true, Seq(leftKey, leftWindow)),
+      ("a whole renamed sliding window", renamedSliding, renamedSlidingWindow, true,
+        Seq(leftKey, leftWindow)),
       ("a column that reads the end of a tumbling window after the watermark",
         Project(Seq(rightKey, readEnd), tumbling), readEnd.toAttribute, true, Seq(leftKey, lt)),
       ("the end of a window shorter than its slide", shorter, endOf(shorterWindow), false,
@@ -1035,12 +1064,46 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       ("the end of a window of another column", ofOther, endOf(ofOtherWindow), false,
         Seq(leftKey, lt)),
       ("the end of a window shifted backward", backward, endOf(backwardWindow), false,
-        Seq(leftKey, lt))
+        Seq(leftKey, lt)),
+      ("a whole sliding window whose length is not a multiple of its slide, without a Filter",
+        unfilteredSliding, unfilteredSlidingWindow, false, Seq(leftKey, leftWindow)),
+      ("a whole sliding window of another column", slidingOfOther, slidingOfOtherWindow, false,
+        Seq(leftKey, leftWindow))
     ).foreach { case (name, right, key, supported, leftColumns) =>
       val plan = new TestStreamingRelation(leftColumns).join(right, joinType = LeftOuter,
         condition = Some(leftColumns(1) === key))
       val testName = s"LeftOuter join on a right key from $name that the right input computes " +
         "before its watermark"
+      if (supported) {
+        assertSupportedInStreamingPlan(testName, plan, OutputMode.Append())
+      } else {
+        assertNotSupportedInStreamingPlan(testName, plan, OutputMode.Append(),
+          Seq("without a watermark on the right input"),
+          condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
+      }
+    }
+
+    // The right input computes its event time et and a copy of et's definition in one
+    // projection, below its watermark on et, so the copy has et's value in every row.
+    val rawTime = AttributeReference("raw", TimestampType)()
+    def copyBeforeWatermark(copyOf: Expression => Expression): (LogicalPlan, Attribute) = {
+      val eventTime = Alias(forward(rawTime, 1), "et")()
+      val copy = Alias(copyOf(forward(rawTime, 1)), "c")()
+      val watermarked = EventTimeWatermark(UUID.randomUUID(), eventTime.toAttribute,
+        new CalendarInterval(0, 0, MICROS_PER_SECOND),
+        Project(Seq(rightKey, eventTime, copy), new TestStreamingRelation(Seq(rightKey, rawTime))))
+      (watermarked, watermarked.output(2))
+    }
+    Seq(
+      ("an exact copy", (e: Expression) => e, true),
+      ("a forward-shifted copy", (e: Expression) => forward(e, 10), true),
+      ("a backward-shifted copy", (e: Expression) => forward(e, -10), false)
+    ).foreach { case (name, copyOf, supported) =>
+      val (right, key) = copyBeforeWatermark(copyOf)
+      val plan = new TestStreamingRelation(Seq(leftKey, lt)).join(right, joinType = LeftOuter,
+        condition = Some(leftKey === rightKey && lt === key))
+      val testName = s"LeftOuter join on a right key from $name of the event time that the right " +
+        "input computes beside it"
       if (supported) {
         assertSupportedInStreamingPlan(testName, plan, OutputMode.Append())
       } else {
@@ -1087,6 +1150,60 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
         Seq("without a watermark on the right input"),
         condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
     }
+    // An inner join evicts both inputs by the eviction key, so the check reads each input whose
+    // other input has a watermark, and without a watermarked equality key, nothing.
+    Seq(
+      ("lb = rb", lbw === rbw, true),
+      ("lb = rb + 10 seconds", lbw === plusSeconds(rbw, 10), true),
+      ("lo within 10 seconds before rb, without a watermarked equality key",
+        lo >= plusSeconds(rbw, -10) && lo <= rbw, true),
+      ("lb = rb - 10 seconds", lbw === plusSeconds(rbw, -10), false)
+    ).foreach { case (condition, conditionExpr, supported) =>
+      val testName = s"Inner join with watermarks on both inputs on $condition"
+      if (supported) {
+        assertSupportedInStreamingPlan(testName, keyedJoin(Inner, conditionExpr),
+          OutputMode.Append())
+      } else {
+        assertNotSupportedInStreamingPlan(testName, keyedJoin(Inner, conditionExpr),
+          OutputMode.Append(), Seq("Stream-stream INNER join", "without a watermark on the " +
+            "right input that bounds the state of the left input"),
+          condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
+      }
+    }
+    // An inner join that never evicts an input keeps its state without bound but loses no match,
+    // so neither NO_EVICTION nor OTHER_INPUT_WITHOUT_WATERMARK applies to it.
+    Seq(
+      ("watermarks on both inputs and equalities only on columns without one", ld === rd),
+      ("watermarks on both inputs and only an upper bound on lb", lbw <= rbw)
+    ).foreach { case (name, conditionExpr) =>
+      assertSupportedInStreamingPlan(s"Inner join with $name",
+        keyedJoin(Inner, conditionExpr), OutputMode.Append())
+    }
+    assertSupportedInStreamingPlan("Inner join without watermarks on ld = rd - 10 seconds",
+      new TestStreamingRelation(Seq(leftKey, ld)).join(
+        new TestStreamingRelation(Seq(rightKey, rd)), joinType = Inner,
+        condition = Some(leftKey === rightKey && ld === plusSeconds(rd, -10))),
+      OutputMode.Append())
+    // Later right rows without a watermark can be arbitrarily late, which the query accepts.
+    assertSupportedInStreamingPlan(
+      "Inner join with a watermark only on the left input on lb = rd - 10 seconds",
+      new TestStreamingRelation(Seq(leftKey, lbw)).join(
+        new TestStreamingRelation(Seq(rightKey, rd)), joinType = Inner,
+        condition = Some(leftKey === rightKey && lbw === plusSeconds(rd, -10))),
+      OutputMode.Append())
+
+    // Eviction compares a struct key by its end, while a bound on the whole struct compares it
+    // from its start: a later right row with rw = [0, 100) and rd = [10, 20) passes late-row
+    // filtering by rw's end but can match an evicted left row with lw = [10, 20).
+    val rightWindowWithoutWatermark = AttributeReference("rd", windowType)()
+    assertNotSupportedInStreamingPlan(
+      "LeftOuter join on a window key that the other input does not bound, with lw >= rw",
+      new TestStreamingRelation(Seq(leftKey, leftWindow)).join(
+        new TestStreamingRelation(Seq(rightKey, rwWithWatermark, rightWindowWithoutWatermark)),
+        joinType = LeftOuter, condition = Some(leftKey === rightKey &&
+          leftWindow === rightWindowWithoutWatermark && leftWindow >= rwWithWatermark)),
+      OutputMode.Append(), Seq("without a watermark on the right input"),
+      condition = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE.EQUALITY_KEY")
 
     // With spark.sql.streaming.statefulOperator.allowMultiple false, late-row filtering compares
     // only the first watermarked column, here the window that the right input outputs before rt.
@@ -1882,8 +1999,9 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  // The checks at query start, and the watermark direction check, which runs on the first
-  // micro-batch of each run instead, see IncrementalExecution.
+  // The checks at query start, and the watermark direction check, which runs when the execution
+  // of each run starts, see StreamStreamJoinWatermarkDirectionStartupCheck, or at the run's first
+  // micro-batch when that optimization fails, see IncrementalExecution.
   private def checkStreamingPlan(plan: LogicalPlan, outputMode: OutputMode): Unit = {
     UnsupportedOperationChecker.checkForStreaming(wrapInStreaming(plan), outputMode)
     UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection(plan)

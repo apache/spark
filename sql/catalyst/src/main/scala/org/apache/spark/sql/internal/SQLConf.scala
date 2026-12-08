@@ -4804,30 +4804,39 @@ object SQLConf {
         "outer or full outer join fails when it starts unless, for each input whose unmatched " +
         "rows the join outputs with NULLs or, in a left semi join, drops, the watermark of the " +
         "other input bounds that input's state: the left input of a left outer or left semi " +
-        "join, the right input of a right outer join, and both inputs of a full outer join. " +
-        "With a watermarked equality key, eviction uses only the equality whose left key is " +
-        "the first watermarked left key, or else whose right key is the first watermarked right " +
-        "key. Its other-input side must be that input's event-time column or the end of its " +
-        "window, optionally shifted forward by a constant, or another condition must bound its " +
-        "own-input side from below by such a column. Without a watermarked equality key, a " +
-        "range condition must bound the input's event-time column from below by the other " +
-        "input's. Otherwise, a later row of the other input can match a row that the join " +
-        "already evicted, so the join loses that match, or the join never evicts the input, so " +
-        "it never outputs that input's unmatched rows. The check also rejects some correct " +
+        "join, the right input of a right outer join, and both inputs of a full outer join. A " +
+        "stream-stream inner join with a watermarked equality key fails the same way for each " +
+        "input whose other input has a watermark, since a later row of the other input can miss " +
+        "an evicted row; an inner join without a watermark on both inputs or without a " +
+        "watermarked equality key is not checked, since it loses no match even when its state " +
+        "grows without bound. With a watermarked equality key, eviction uses only the equality " +
+        "whose left key is the first watermarked left key, or else whose right key is the first " +
+        "watermarked right key. Its other-input side must be that input's event-time column or " +
+        "the end of its window, optionally shifted forward by a constant, or another condition " +
+        "must bound its own-input side from below by such a column. Without a watermarked " +
+        "equality key, a range condition must bound the input's event-time column from below by " +
+        "the other input's. Otherwise, a later row of the other input can match a row that the " +
+        "join already evicted, so the join loses that match, or the join never evicts the input, " +
+        "so it never outputs that input's unmatched rows. Without a watermarked equality key, " +
+        "the check does not yet reject a join whose input has no watermark of its own, so the " +
+        "join never evicts that input, or whose range condition bounds a column other than the " +
+        "input's event-time column, although eviction removes the input's rows by its event-time " +
+        "column (SPARK-62002, SPARK-61989, SPARK-61990). The check also rejects some correct " +
         "joins whose keys it cannot prove bounded, such as a key computed by a UDF of the event " +
-        "time, an event time shifted by a column, or a key computed below an Expand other than " +
-        "a sliding window. For such a join, compute the key in a projection of that input " +
+        "time, an event time shifted by a column, or a key that the input computes before it " +
+        "adds a sliding window, since the check reads a sliding window only through the end of " +
+        "its window column. For such a join, compute the key in a projection of that input " +
         "before the join, and define the watermark on the computed column instead of on the " +
-        "event-time column, so that late-row filtering bounds the key itself. As a last " +
-        "resort for such a correct join, setting this to true makes the query run, and the " +
-        "check only logs a warning. That is safe only if every later row of the other input " +
-        "that is not late has a key above the watermark; otherwise the join loses matches. It " +
-        "is not meant for a join that never evicts an input, which never outputs that input's " +
-        "unmatched rows whatever this is set to. A streaming query records the value in its " +
-        "checkpoint when it first starts: a new checkpoint records the session's value, false " +
-        "by default, a restart keeps the recorded value whatever the session sets, and a " +
-        "checkpoint written by an earlier version, which has no value, restores true, so such " +
-        "a query keeps running as before.")
+        "event-time column, so that late-row filtering bounds the key itself. As a last resort " +
+        "for such a correct join, setting this to true makes the query run, and the check only " +
+        "logs a warning. That is safe only if every later row of the other input that is not " +
+        "late has a key above the watermark; otherwise the join loses matches. It is not meant " +
+        "for a join that never evicts an input, which never outputs that input's unmatched rows " +
+        "whatever this is set to. A streaming query records the value in its checkpoint when it " +
+        "first starts: a new checkpoint records the session's value, false by default, a restart " +
+        "keeps the recorded value whatever the session sets, and a checkpoint written by an " +
+        "earlier version, which has no value, restores true, so such a query keeps running as " +
+        "before.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

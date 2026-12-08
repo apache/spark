@@ -33,9 +33,10 @@ import org.apache.spark.sql.internal.SQLConf
  * rejects stops the query at once instead of failing its first micro-batch, which may come much
  * later. As [[ExternalLookupJoinStartupCheck]] does, it optimizes the query with the optimizer of
  * its micro-batches and with their configuration, which includes the values that the offset log
- * records for a restarted query, and with every subtree without a streaming relation as a
- * placeholder of its output. The check reads only the streaming paths of a join's inputs, so it
- * gives the verdicts that it gives on the streaming plan of a micro-batch.
+ * records for a restarted query. Every subtree without a streaming relation becomes a placeholder
+ * of its output, except the lookup side of an external lookup join, which stays whole, so the
+ * connector plans the lookup there. The check reads only the streaming paths of a join's inputs,
+ * so it gives the verdicts that it gives on the streaming plan of a micro-batch.
  */
 private[sql] object StreamStreamJoinWatermarkDirectionStartupCheck extends Logging {
 
@@ -61,6 +62,11 @@ private[sql] object StreamStreamJoinWatermarkDirectionStartupCheck extends Loggi
     }
     session.withActive {
       SQLConf.withExistingConf(conf) {
+        // This repeats the optimization of ExternalLookupJoinStartupCheck on the same plan, on
+        // purpose. Sharing its plan would make this verdict depend on a preparation that another
+        // check owns, and a placeholder for a lookup side would leave a binary Join where the key
+        // lookup stops, instead of the PreparedExternalLookupJoin it passes through, so a key that
+        // the stream side computes below a lookup join would be rejected.
         val optimized = try {
           val batchTimestampMs = offsetLogMetadata.map(_.batchTimestampMs).getOrElse(startTimeMs)
           val normalized = QueryExecution.normalize(

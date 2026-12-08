@@ -283,6 +283,22 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         case _ => false
       })
 
+    // `definition` with each subexpression that a column in `computed` of the same projection
+    // computes replaced by that column: the two have equal values in every row, since
+    // semanticEquals holds only for deterministic expressions.
+    def withComputedColumns(
+        definition: Expression,
+        namedExpressions: Seq[NamedExpression],
+        computed: Set[ExprId]): Expression = {
+      val computedColumns = namedExpressions.collect {
+        case alias: Alias if computed.contains(alias.exprId) => alias
+      }
+      definition.transformDown {
+        case e if computedColumns.exists(_.child.semanticEquals(e)) =>
+          computedColumns.find(_.child.semanticEquals(e)).get.toAttribute
+      }
+    }
+
     // `bases` are the columns that count as the one late-row filtering compares for `key`, and
     // `computed` the ones for an expression that defines a column of `key` below `plan`.
     def isBounded(
@@ -293,11 +309,18 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       def bounded(expression: Expression): Boolean = isBounded(expression, plan, bases, computed)
       key match {
         case a: AttributeReference => bases.contains(a.exprId) || producer(a, plan).exists {
-          case (Project(projectList, child), _) =>
-            isBounded(aliasChild(a, projectList).get, child, computed, computed)
-          case (aggregate: Aggregate, _) => isBounded(
-            aliasChild(a, aggregate.aggregateExpressions).get, aggregate.child, computed, computed)
+          // A copy of the event time that the projection computes beside it counts as that column.
+          case (Project(projectList, child), _) => isBounded(
+            withComputedColumns(aliasChild(a, projectList).get, projectList, computed), child,
+            computed, computed)
+          case (aggregate: Aggregate, _) =>
+            val aggregates = aggregate.aggregateExpressions
+            isBounded(withComputedColumns(aliasChild(a, aggregates).get, aggregates, computed),
+              aggregate.child, computed, computed)
           case (union: Union, _) => isBoundedInEveryChild(a, union, computed)
+          // A sliding window counts through its end, the field that eviction compares.
+          case (_: Expand, _) =>
+            structEndOrdinal(a.dataType).exists(isStructEndBounded(a, _, plan, computed))
           case _ => false
         }
         // The field of a watermarked struct that late-row filtering compares, its end.

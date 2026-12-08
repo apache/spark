@@ -198,6 +198,10 @@ class MicroBatchExecution(
   // The rewrites of the filters that the scans of the sources got, which the micro-batches check.
   private val pushedFilterRewrites = new StreamingV2ScanPushDown.PushedFilterRewrites
 
+  // Whether the watermark direction check of stream-stream joins ran when the execution started,
+  // so that the first micro-batch does not need to run it.
+  @volatile private var watermarkDirectionCheckedAtStart = false
+
   /**
    * Cached result of the first `offsetLog.getLatest()` call. Reused by both
    * `logicalPlan` (to determine `enforceNamed`) and `initializeExecution` (to seed
@@ -205,10 +209,6 @@ class MicroBatchExecution(
    * `offsets/` directory during stream startup. Safe to cache: between construction
    * and `initializeExecution`, nothing else writes the offset log on the query thread.
    */
-  // Whether the watermark direction check of stream-stream joins ran when the execution started,
-  // so that the first micro-batch does not need to run it.
-  @volatile private var watermarkDirectionCheckedAtStart = false
-
   private lazy val initialLatestOffsetSeq: Option[(Long, OffsetSeqBase)] =
     offsetLog.getLatest()
 

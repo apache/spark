@@ -1369,6 +1369,15 @@ This is similar to the [guarantees provided by watermarking on aggregations](#se
 A watermark delay of "2 hours" guarantees that the engine will never drop any data that is less than
  2 hours delayed. But data delayed by more than 2 hours may or may not get processed.
 
+With watermarks on both inputs and an equality on a watermarked column, the join removes a row of
+an input from its state by that equality alone. So the other input's side of that equality must be
+its event-time column or the end of its window, optionally shifted forward by a constant, or
+another condition must bound this input's side from below by such a column, as for outer joins
+below. Otherwise, a later row of the other input that is within its watermark delay can miss a row
+that the join already removed, so the join loses that match, and a query that does not meet this
+fails when it starts. An inner join with a watermark on only one input, or without an equality on a
+watermarked column, is not checked.
+
 ##### Outer Joins with Watermarking
 While the watermark + event-time constraints is optional for inner joins, for outer joins
 they must be specified. This is because for generating the NULL results in outer join, the
@@ -1382,9 +1391,13 @@ other input's. With a watermarked equality key, the join evicts state by that ke
 other input's side of the equality must be its event-time column or the end of its window,
 optionally shifted forward by a constant, or another condition must bound this input's side of
 the equality from below by such a column, as in `leftTime >= rightTime`. Without one, a time range
-condition must bound the input by the other input's event-time column. A full outer join needs
-this for both inputs, so it needs watermarks on both. A query that does not meet this fails when it
-starts.
+condition must bound the input's event-time column from below by the other input's, as in
+`leftTime >= rightTime - INTERVAL 1 HOUR`. A full outer join needs this for both inputs, so it
+needs watermarks on both. A query that does not meet this fails when it starts. Without a
+watermarked equality key, the check does not yet reject a join whose input has no watermark of its
+own, so the join never evicts that input, or whose range condition bounds a column other than the
+input's event-time column, although eviction removes the input's rows by its event-time column
+(see SPARK-62002, SPARK-61989 and SPARK-61990).
 
 <div class="codetabs">
 

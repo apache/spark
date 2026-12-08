@@ -187,9 +187,11 @@ class IncrementalExecution(
   /**
    * Optimizes the query's streaming plan for the checks of the first micro-batch of a run, as
    * ExternalLookupJoinStartupCheck does: every subtree without a streaming relation becomes a
-   * placeholder of its output, so its scans are neither built nor planned, and the checks, which
-   * read only the streaming paths of a join's inputs, give the same verdicts. The plan that runs
-   * does not depend on this one, so an error here leaves the checks to this micro-batch's plan.
+   * placeholder of its output, so its scans are neither built nor planned, except the lookup side
+   * of an external lookup join, which stays whole, so the connector plans the lookup here. The
+   * checks, which read only the streaming paths of a join's inputs, give the same verdicts. The
+   * plan that runs does not depend on this one, so an error here leaves the checks to this
+   * micro-batch's plan.
    */
   private def optimizeForStartupCheck(plan: LogicalPlan): Option[LogicalPlan] = {
     try {

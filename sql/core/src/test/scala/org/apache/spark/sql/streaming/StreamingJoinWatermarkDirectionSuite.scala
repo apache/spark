@@ -44,7 +44,7 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
   private val leftStateUnbounded =
     "without a watermark on the right input that bounds the state of the left input"
 
-  // The left watermark would finalize left rows that a late right row can still match.
+  // The left watermark would finalize left rows that a later right row can still match.
   private def joinWithoutRightWatermark(joinType: String = "left_outer")
       : (MemoryStream[(Int, Int)], MemoryStream[(Int, Int)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Int)]
@@ -62,6 +62,14 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
     val (leftInput, _, joined) = joinWithoutRightWatermark()
     testStream(joined)(
       AddData(leftInput, (1, 5)),
+      StartStream(),
+      expectRejection(leftStateUnbounded))
+  }
+
+  // No micro-batch runs without data, so only the check at start can stop the query.
+  test("a rejected join stops the query when it starts, before any data arrives") {
+    val (_, _, joined) = joinWithoutRightWatermark()
+    testStream(joined)(
       StartStream(),
       expectRejection(leftStateUnbounded))
   }
@@ -635,8 +643,11 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
         AddData(rightInput, (1, 5, 0)),
         CheckNewAnswer((1, 5L, 5L, "a")))
     }
-    assert(!logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
-      "Could not optimize the streaming plan of the query")))
+    Seq("Could not optimize the streaming query when it starts",
+        "Could not optimize the streaming plan of the query").foreach { warning =>
+      assert(!logAppender.loggingEvents.exists(
+        _.getMessage.getFormattedMessage.contains(warning)), warning)
+    }
     // Without a watermark on the right input, the same join is rejected.
     val leftInput = MemoryStream[(Int, Int)]
     val rightInput = MemoryStream[(Int, Int)]
@@ -671,6 +682,137 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
         Row(1, 10L, Row(new java.sql.Timestamp(0L), new java.sql.Timestamp(10000L)))))
   }
 
+  // Every window that the right input's Expand emits for a row ends after the row's rt, which
+  // late-row filtering bounds, so the whole window bounds the left state as its end does.
+  test("a whole sliding window that the right input computes before its watermark bounds the " +
+      "left state") {
+    val (leftInput, left) = leftWithWatermark()
+    val rightInput = MemoryStream[(Int, Int)]
+    val right = rightInput.toDF().toDF("rk", "t")
+      .select($"rk", timestamp_seconds($"t").as("rt"))
+      .withColumn("w", window($"rt", "10 seconds", "5 seconds"))
+      .withWatermark("rt", "10 seconds")
+    val joined = left.select($"lk", window($"lt", "10 seconds", "5 seconds").as("lw"))
+      .join(right, expr("lk = rk AND lw = w"), "left_outer")
+      .select($"lk", $"lw.end".cast("long"), $"w.end".cast("long"))
+    testStream(joined)(
+      AddData(leftInput, (1, 12)),
+      AddData(rightInput, (1, 13)),
+      CheckNewAnswer((1, 15L, 15L), (1, 20L, 20L)))
+  }
+
+  // An inner join evicts both inputs by the eviction key too, so a later right row that is not
+  // late can miss an evicted left row.
+  test("inner join with watermarks on both inputs on a backward-shifted key is rejected") {
+    val (leftInput, _, left, right) = watermarkedInputs()
+    testStream(left.join(right, expr("lk = rk AND lt = rt - INTERVAL 10 SECONDS"), "inner"))(
+      AddData(leftInput, (1, 45, 0)),
+      StartStream(),
+      expectRejection("Stream-stream INNER join", leftStateUnbounded, "by the equality"))
+  }
+
+  // The test runs it as a query whose checkpoint records the legacy conf. If eviction stops
+  // losing this match, this test fails, and the check may be relaxed.
+  test("inner join with watermarks on both inputs on a backward-shifted key loses a match when " +
+      "only warned") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val joined = left.join(right, expr("lk = rk AND lt = rt - INTERVAL 10 SECONDS"), "inner")
+      .select($"lk", $"lt".cast("long"), $"rt".cast("long"))
+    withSQLConf(legacyConf -> "true") {
+      testStream(joined)(
+        AddData(leftInput, (1, 45, 0), (2, 50, 0)),
+        AddData(rightInput, (3, 50, 0)),
+        CheckNewAnswer(),
+        // Both watermarks move to 50, so the join evicts the left row (1, 45).
+        AddData(leftInput, (4, 60, 0)),
+        AddData(rightInput, (5, 60, 0)),
+        CheckNewAnswer(),
+        // This row is not late, but its key, 45 seconds, finds no left row to match.
+        AddData(rightInput, (1, 55, 0)),
+        CheckNewAnswer())
+    }
+  }
+
+  // The backward shift moved to the left side is the rewrite that the migration guide gives.
+  test("inner join with watermarks on both inputs on the right event time or a forward shift of " +
+      "it returns its matches") {
+    Seq(("lt = rt", 5, 5),
+        ("lt = rt + INTERVAL 10 SECONDS", 15, 5),
+        ("lt + INTERVAL 10 SECONDS = rt", 5, 15)).foreach { case (key, leftTime, rightTime) =>
+      val (leftInput, rightInput, left, right) = watermarkedInputs()
+      testStream(left.join(right, expr(s"lk = rk AND $key"), "inner")
+          .select($"lk", $"lt".cast("long"), $"rt".cast("long")))(
+        AddData(leftInput, (1, leftTime, 0)),
+        AddData(rightInput, (1, rightTime, 0)),
+        CheckNewAnswer((1, leftTime.toLong, rightTime.toLong)))
+    }
+  }
+
+  // Without a watermarked equality key or a range condition, the join never evicts its state,
+  // which loses no match, so the check accepts it as earlier versions did.
+  test("inner join with watermarks on both inputs and no bound on its state is accepted") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    testStream(left.join(right, expr("lk = rk"), "inner")
+        .select($"lk", $"lt".cast("long"), $"rt".cast("long")))(
+      AddData(leftInput, (1, 5, 0)),
+      AddData(rightInput, (1, 50, 0)),
+      CheckNewAnswer((1, 5L, 50L)))
+  }
+
+  test("inner join from a checkpoint written before the watermark direction check only warns at " +
+      "restart") {
+    def backwardJoin(): (MemoryStream[(Int, Int, Int)], DataFrame) = {
+      val (leftInput, _, left, right) = watermarkedInputs()
+      (leftInput, left.join(right, expr("lk = rk AND lt = rt - INTERVAL 10 SECONDS"), "inner")
+        .select($"lk", $"lt".cast("long"), $"rt".cast("long")))
+    }
+    withTempDir { checkpoint =>
+      val (leftInput, joined) = backwardJoin()
+      withSQLConf(legacyConf -> "true") {
+        testStream(joined)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          AddData(leftInput, (1, 5, 0)),
+          CheckNewAnswer(),
+          StopStream)
+      }
+      // Remove the conf from the offset log, as in a checkpoint written before it existed.
+      rewriteOffsetLog(checkpoint) { content =>
+        val updated = content.replace(s""""$legacyConf":"true",""", "")
+          .replace(s""","$legacyConf":"true"""", "")
+        assert(!updated.contains(legacyConf))
+        updated
+      }
+      val (restartedInput, restarted) = backwardJoin()
+      val logAppender = new LogAppender("watermark direction warning at an inner join restart")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(restarted)(
+          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+          // The new source starts at the offset that the checkpoint already committed.
+          AddData(restartedInput, (1, 5, 0)),
+          AddData(restartedInput, (2, 6, 0)),
+          CheckNewAnswer())
+      }
+      assert(hasDirectionWarning(logAppender))
+    }
+  }
+
+  // With the legacy conf of earlier versions, which their checkpoints restore, the join derives
+  // no cutoff through unix_seconds, and the check rejects it, see UnsupportedOperationsSuite.
+  test("a range condition through unix_seconds bounds the left state of a join without a " +
+      "watermarked equality key") {
+    val (leftInput, rightInput, left, right) = watermarkedInputs()
+    val joined = left.join(right,
+      expr("lk = rk AND unix_seconds(lt) >= unix_seconds(rt) - 3600"), "left_outer")
+      .select($"lk", $"lt".cast("long"), $"rt".cast("long"))
+    testStream(joined)(
+      AddData(leftInput, (1, 5, 0)),
+      CheckNewAnswer(),
+      // Both watermarks move to 3990, so the join evicts (1, 5) and outputs it with NULLs.
+      AddData(leftInput, (2, 4000, 0)),
+      AddData(rightInput, (2, 4000, 0)),
+      CheckNewAnswer(Row(2, 4000L, 4000L), Row(1, 5L, null)))
+  }
+
   // Fails the optimization of a plan that reads a stream without its offsets: the query's plan
   // when its execution starts, and its streaming plan at the first micro-batch, unlike the plans
   // of its micro-batches.
@@ -684,6 +826,43 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
         throw new IllegalStateException("injected optimizer error")
       }
       plan
+    }
+  }
+
+  // Fails the optimization of a plan that reads a stream that is not planned yet: only the
+  // query's plan when its execution starts.
+  private object FailOnUnplannedStream extends Rule[LogicalPlan] {
+    override def apply(plan: LogicalPlan): LogicalPlan = {
+      if (plan.exists(_.isInstanceOf[StreamingRelationV2])) {
+        throw new IllegalStateException("injected optimizer error")
+      }
+      plan
+    }
+  }
+
+  test("the check reads the optimized streaming plan at the first micro-batch when the " +
+      "optimization at start fails") {
+    spark.experimental.extraOptimizations = Seq(FailOnUnplannedStream)
+    try {
+      val logAppender = new LogAppender("start-time optimization failure")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        val (leftInput, left) = leftWithWatermark()
+        val rightInput = MemoryStream[(Int, Int)]
+        val right = keyedBelowWatermark(rightInput).withWatermark("rt", "10 seconds")
+        // The right input has no data in the first micro-batch, whose own plan would fold the
+        // key into an empty relation.
+        testStream(joinOnKeyedBelowWatermark(left, right))(
+          AddData(leftInput, (1, 15)),
+          CheckNewAnswer(),
+          AddData(rightInput, (1, 5)),
+          CheckNewAnswer((1, 15L, 5L)))
+      }
+      assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+        "Could not optimize the streaming query when it starts")))
+      assert(!logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.contains(
+        "Could not optimize the streaming plan of the query")))
+    } finally {
+      spark.experimental.extraOptimizations = Nil
     }
   }
 
