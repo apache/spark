@@ -164,17 +164,17 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
   test("SPARK-62737: a pair is projected onto the positions where its two sides meet") {
     val b = $"b".int
-    val c = $"c".int
     val d = $"d".int
     val x = $"x".int
     val y = $"y".int
-    val key = b + c
     val bucketD = TransformExpression(TestBucketFunction, Seq(d), Some(4))
     val bucketY = TransformExpression(TestBucketFunction, Seq(y), Some(4))
-    // One identity-form position (`b + c` is the cluster key) and one reference-form position.
+    // One identity-form position (`b` is the cluster key) and one reference-form position. `b` is
+    // an attribute so that dropping it leaves a cluster key uncovered: an expression over several
+    // columns covers none even before a projection (see `meetsCoPartitionKeyRequirement`).
     val left = KeyedShuffleSpec(
-      KeyedPartitioning(Seq(key, bucketD), Seq(InternalRow(1, 0), InternalRow(2, 1))),
-      ClusteredDistribution(Seq(key, d)))
+      KeyedPartitioning(Seq(b, bucketD), Seq(InternalRow(1, 0), InternalRow(2, 1))),
+      ClusteredDistribution(Seq(b, d)))
     val rightDistribution = ClusteredDistribution(Seq(x, y))
     def right(expressions: Seq[Expression], keys: Seq[InternalRow]): KeyedShuffleSpec =
       KeyedShuffleSpec(KeyedPartitioning(expressions, keys), rightDistribution)
@@ -208,9 +208,11 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       assert(positions(byKey.pairedProjections(left)) ===
         Some((None, Some(Seq(0)))))
 
-      // A projection that leaves `b + c` uncovered fails the co-partition key requirement.
+      // The unprojected layout covers every cluster key, so only the projection can fail the
+      // co-partition key requirement: dropping `b` would leave it uncovered.
       withSQLConf(
           SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        assert(left.partitioning.mayCoPartition(left.distribution))
         assert(left.pairedProjections(byBucket).isEmpty)
         assert(left.pairedProjections(both) === Some((left, both)))
       }

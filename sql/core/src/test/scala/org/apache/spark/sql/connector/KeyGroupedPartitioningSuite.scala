@@ -3689,6 +3689,57 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62737: a projection that would leave a cluster key uncovered is refused") {
+    // `l` reports `[k, bucket(4, d)]` and `r` only `bucket(4, y)`, and the join is on both `k`
+    // and `d`, both against `y`. Both layouts cover their side's cluster keys as they stand: `l`
+    // names `k` and `d`, and `r`'s `bucket(4, y)` covers both `y` positions. The pair meets on
+    // `bucket(4, _)` only, so planning it would drop `k` from `l`'s layout. Under the V2
+    // co-partition key requirement (on by default) nothing would cover `k` after the projection,
+    // so the pair is refused and the join shuffles. Without the requirement the same pair is
+    // planned by grouping `l` on `bucket(4, d)`.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("k", LongType), Column.create("d", LongType),
+        Column.create("v", LongType)), Array(identity("k"), bucket(4, "d")))
+      sql("INSERT INTO testcat.ns.l VALUES (1, 1, 10), (1, 2, 11), (2, 2, 20), (3, 3, 30)")
+      createTable("r", Array(Column.create("y", LongType), Column.create("w", LongType)),
+        Array(bucket(4, "y")))
+      sql("INSERT INTO testcat.ns.r VALUES (1, 100), (2, 200), (4, 400)")
+      val query = s"${selectWithMergeJoinHint("l", "r")} l.k, l.d, l.v, r.w " +
+        "FROM testcat.ns.l l JOIN testcat.ns.r r ON l.k = r.y AND l.d = r.y"
+      val expected = Seq(Row(1L, 1L, 10L, 100L), Row(2L, 2L, 20L, 200L))
+
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        // The pair is refused, so the ordinary shuffle-based join shuffles both sides onto the
+        // join keys themselves.
+        assert(collectAllShuffles(plan).size === 2,
+          s"the projection would leave `k` uncovered, so the pair is refused:\n$plan")
+        assert(collectAllGroupPartitions(plan).isEmpty,
+          s"no pair is planned on the projection:\n$plan")
+      }
+
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty,
+          s"without the requirement the pair is planned:\n$plan")
+        assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(Seq(1)),
+          s"`l` is projected onto `bucket(4, d)`:\n$plan")
+      }
+    }
+  }
+
   test("SPARK-62737: a pair is reordered onto the other side's order") {
     // `l` reports `[a, bucket(4, b)]` and `r` the same two keys the other way round,
     // `[bucket(4, y), x]`. Neither side drops a position, so the default co-partition key
