@@ -20,14 +20,14 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, EvalOnlyWhen, Exists, Expression, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, EvalOnlyWhen, Exists, Expression, ExprUtils, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, ConstantFolding, ReplaceExpressions, SpecialDatetimeValues}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, ExposesMetadataColumns, Filter, HintInfo, InsertAction, InsertOnlyMerge, Join, JoinHint, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, NO_BROADCAST_AND_REPLICATION, Project, ReplaceData, UpdateAction, WriteDelta}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Copy, Delete, Discard, Insert, Instruction, Keep, ROW_ID, Split, Update}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{CURRENT_LIKE, MERGE_INTO_TABLE, WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE_EXPRESSION, CURRENT_LIKE, MERGE_INTO_TABLE, WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
 import org.apache.spark.sql.catalyst.util.RowDeltaUtils.{COPY_OPERATION, INSERT_OPERATION, OPERATION_COLUMN, UPDATE_OPERATION}
 import org.apache.spark.sql.connector.catalog.SupportsRowLevelOperations
@@ -129,10 +129,13 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
    * in the condition must stay above the anti join. Conjuncts that pass the folding check can
    * still filter the source. For a throwable condition, only passing conjuncts written before
    * the first rejected conjunct or before the first throwable conjunct can move, preserving
-   * evaluation order. Subquery, window and lifted UDF values keep the Project and retain its eager
-   * folding behavior. Python and external UDFs are lifted below MergeRows, where
-   * they would run for rows the condition rejects. Later optimizer rules may introduce failing
-   * constants that this check cannot see.
+   * evaluation order. Keep the source filter and Project when a deferred condition would expose
+   * a failable ON expression to additional rows. Subquery, aggregate and window values, and
+   * lifted UDFs in values or conditions, also keep the Project and its eager folding behavior.
+   * Python and external UDFs are lifted below MergeRows, where they would run before their guards.
+   * Later optimizer rewrites, including those for NULLIF and BETWEEN, may expose failing constants
+   * that this check cannot see. Constant arguments evaluated during code generation can also fail
+   * before any row selects the clause.
    */
   private def buildSingleInsertOnlyMergeQuery(
       relation: DataSourceV2Relation,
@@ -142,8 +145,9 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     val skipFolding =
       !conf.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED) ||
       SubqueryExpression.hasSubquery(insertAction) ||
-      insertAction.containsPattern(WINDOW_EXPRESSION) ||
+      insertAction.containsAnyPattern(WINDOW_EXPRESSION, AGGREGATE_EXPRESSION) ||
       insertAction.assignments.exists(a => EvalOnlyWhen.hasLiftedUDF(a.value)) ||
+      insertAction.condition.exists(EvalOnlyWhen.hasLiftedUDF) ||
       conf.optimizerExcludedRules.exists(Utils.stringToSeq(_).contains(ConstantFolding.ruleName))
     val condition = insertAction.condition.getOrElse(TrueLiteral)
     val foldedCondition = if (skipFolding) {
@@ -179,7 +183,9 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       }
     }
 
-    val filteredSource = pushedCondition.map { insertCond =>
+    val keepProject = remainingCondition.nonEmpty && !ExprUtils.canEvaluateUnconditionally(cond)
+    val sourceCondition = if (keepProject) insertAction.condition else pushedCondition
+    val filteredSource = sourceCondition.map { insertCond =>
       // Filter requires BOOLEAN, while a NULL (VOID) action condition selects no rows.
       val booleanCond = if (insertCond.dataType == NullType) {
         Cast(insertCond, BooleanType)
@@ -193,7 +199,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       case (assignment, folded) => assignment.copy(value = folded.getOrElse(assignment.value))
     }
 
-    if (remainingCondition.isEmpty && foldedValues.forall(_.isDefined)) {
+    if (keepProject || (remainingCondition.isEmpty && foldedValues.forall(_.isDefined))) {
       val projectList = assignments.map(_.value).zip(relation.output).map { case (expr, attr) =>
         Alias(expr, attr.name)()
       }
@@ -212,7 +218,13 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       actions: Seq[MergeAction]): MergeRows = {
     val instructions = actions.map {
       case InsertAction(cond, assignments) =>
-        Keep(Insert, cond.getOrElse(TrueLiteral), assignments.map(_.value))
+        val condition = cond.getOrElse(TrueLiteral)
+        val booleanCond = if (condition.dataType == NullType) {
+          Cast(condition, BooleanType)
+        } else {
+          condition
+        }
+        Keep(Insert, booleanCond, assignments.map(_.value))
       case other =>
         throw new AnalysisException(
           errorClass = "_LEGACY_ERROR_TEMP_3053",
@@ -249,6 +261,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
         // Keep analysis-time wrappers and the optimizer's shared snapshot of query-time values.
         folded match {
           case literal: Literal if rewritten.fastEquals(replaced) => Some(literal)
+          case alias @ Alias(_: Literal, _) if rewritten.fastEquals(replaced) => Some(alias)
           case _ => Some(expression)
         }
       }

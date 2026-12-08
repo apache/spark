@@ -2376,6 +2376,103 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  gridTest("single-insert MERGE retains source filters for failable joins")(for {
+    enabled <- Seq(false, true)
+    kind <- Seq("cast", "division")
+  } yield (enabled, kind)) { case (enabled, kind) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        val (join, condition, key) = kind match {
+          case "cast" =>
+            spark.range(1, 3).selectExpr("IF(id = 1, 'n/a', '2') AS code",
+              "lower(current_user()) AS owner").createOrReplaceTempView("source")
+            ("t.pk = CAST(s.code AS INT)",
+              "CASE WHEN s.code RLIKE '^[0-9]+$' THEN " +
+                "s.owner = lower(current_user()) ELSE FALSE END", "CAST(s.code AS INT)")
+          case "division" =>
+            spark.range(1, 3).selectExpr("CAST(id AS INT) AS pk", "id - 1 AS divisor",
+              "IF(id = 1, concat('other:', lower(current_user())), " +
+                "lower(current_user())) AS owner")
+              .createOrReplaceTempView("source")
+            ("t.pk = s.pk AND t.salary DIV s.divisor > 0",
+              "s.owner = lower(current_user())", "s.pk")
+        }
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s ON $join
+               |WHEN NOT MATCHED AND $condition THEN
+               | INSERT (pk, salary, dep) VALUES ($key, 0L, 'hr')
+               |""".stripMargin)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1, 100L, "hr"), Row(2, 0L, "hr")))
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE supports aggregate values")(for {
+    enabled <- Seq(false, true)
+    conditionKind <- Seq("safe", "current user", "conditional failure")
+  } yield (enabled, conditionKind)) { case (enabled, conditionKind) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        spark.range(2, 4).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary",
+          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        val condition = conditionKind match {
+          case "safe" => "s.pk > 0"
+          case "current user" => "s.dep = lower(current_user())"
+          case "conditional failure" => "IF(s.pk > 0, TRUE, 1 DIV 0 = 1)"
+        }
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s ON t.pk = s.pk
+               |WHEN NOT MATCHED AND $condition THEN
+               | INSERT (pk, salary, dep)
+               | VALUES (max(s.pk), max(s.salary), upper(current_user()))
+               |""".stripMargin)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.isEmpty)
+        val owner = sql("SELECT upper(current_user())").head().getString(0)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1, 100L, "hr"), Row(3, 30L, owner)))
+      }
+    }
+  }
+
+  gridTest("single-insert MERGE accepts deferred null-type conditions")(for {
+    enabled <- Seq(false, true)
+    condition <- Seq("assert_true(s.dep = lower(current_user()))",
+      "IF(s.pk > 0, NULL, assert_true(1 DIV 0 = 1))")
+  } yield (enabled, condition)) { case (enabled, condition) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> enabled.toString) {
+      withTempView("source") {
+        createAndInitTable("pk INT NOT NULL, salary BIGINT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+        spark.range(2, 3).selectExpr("CAST(id AS INT) AS pk", "id * 10 AS salary",
+          "lower(current_user()) AS dep").createOrReplaceTempView("source")
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(
+            s"""MERGE INTO $tableNameAsString t
+               |USING source s ON t.pk = s.pk
+               |WHEN NOT MATCHED AND $condition THEN INSERT *
+               |""".stripMargin)
+        }
+        assert(qe.analyzed.collect { case m: MergeRows => m }.nonEmpty == enabled)
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, 100L, "hr"))
+      }
+    }
+  }
+
   gridTest("single-insert MERGE supports subqueries and window values")(for {
     (value, expectedSalary) <- Seq(
       "(SELECT max(o.salary) FROM other o WHERE o.dep = s.dep)" -> 20,

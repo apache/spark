@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Max
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, PlanTest}
@@ -32,7 +33,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DoubleType, LongType, NullType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DoubleType, LongType, MetadataBuilder, NullType, StringType, StructType}
 
 class RewriteMergeIntoTableSuite extends PlanTest {
   private val source = LocalRelation($"sourceId".long)
@@ -42,16 +43,20 @@ class RewriteMergeIntoTableSuite extends PlanTest {
   private val target = DataSourceV2Relation.create(table, None, None)
   private val joinCondition = key === target.output.head
 
-  private def rewrite(actions: Seq[InsertAction]): InsertOnlyMerge = {
-    val plan = MergeIntoTable(target, source, joinCondition, Nil, actions, Nil,
+  private def rewrite(
+      actions: Seq[InsertAction],
+      mergeCondition: Expression = joinCondition): InsertOnlyMerge = {
+    val plan = MergeIntoTable(target, source, mergeCondition, Nil, actions, Nil,
       withSchemaEvolution = false)
     assert(plan.resolved && plan.aligned)
     RewriteMergeIntoTable(plan).asInstanceOf[InsertOnlyMerge]
   }
 
-  private def rewriteWithFallback(actions: Seq[InsertAction]): InsertOnlyMerge = {
+  private def rewriteWithFallback(
+      actions: Seq[InsertAction],
+      mergeCondition: Expression = joinCondition): InsertOnlyMerge = {
     withSQLConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
-      rewrite(actions)
+      rewrite(actions, mergeCondition)
     }
   }
 
@@ -144,6 +149,34 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     }
   }
 
+  gridTest("preserve the projection and skip folding for lifted UDF conditions")(for {
+    enabled <- Seq(None, Some(false), Some(true))
+    udfKind <- Seq("Python", "external")
+  } yield (enabled, udfKind)) { case (enabled, udfKind) =>
+    val settings = enabled.toSeq.map(value =>
+      SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> value.toString)
+    withSQLConf((Seq(SQLConf.ANSI_ENABLED.key -> "true") ++ settings): _*) {
+      val evaluations = new AtomicInteger()
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val input = key + CountingConstant(evaluations) + bad
+      // Only the logical UDF nodes are needed to check eligibility; no worker is executed.
+      val udf = udfKind match {
+        case "Python" => PythonUDF("udf", null, LongType, Seq(input),
+          PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true)
+        case "external" => ExternalUserDefinedFunction(Some("udf"), null, Array.emptyByteArray,
+          LongType, Seq(input), udfDeterministic = true, udfNullable = true)
+      }
+      val condition = Cast(key, StringType) === Lower(CurrentUser()) &&
+        If(key < 0L, Cast(RaiseError(Literal("negative")), BooleanType), TrueLiteral) && udf > 0L
+      val value = CountingConstant(evaluations) + bad
+      val result = rewrite(Seq(insert(condition, value)))
+      val project = result.query.asInstanceOf[Project]
+      assert(project.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == condition)
+      assert(project.projectList.head.asInstanceOf[Alias].child == value)
+      assert(evaluations.get() == 0)
+    }
+  }
+
   gridTest("push safe conjuncts of a condition that cannot be folded")(
       Seq("current user", "conditional failure", "failure")) { rejectedKind =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
@@ -212,6 +245,7 @@ class RewriteMergeIntoTableSuite extends PlanTest {
       val remaining =
         if (rejectionFirst) rejected && error && upperBound else rejected && upperBound
       comparePlans(rows.child.asInstanceOf[Join].left, Filter(pushed, source))
+      assert(rows.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == pushed)
       assert(rows.notMatchedInstructions.head.condition == remaining)
     }
   }
@@ -259,8 +293,9 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     }
   }
 
-  namedGridTest("preserve the projection for subqueries and window values")(Map(
+  namedGridTest("preserve the projection for subquery, aggregate and window values")(Map(
     "scalar subquery" -> ScalarSubquery(LocalRelation($"subqueryId".long)),
+    "aggregate" -> Max(key).toAggregateExpression(),
     "window" -> Cast(WindowExpression(RowNumber(), WindowSpecDefinition(
       Nil, Seq(SortOrder(key, Ascending)),
       SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow))), LongType)
@@ -275,13 +310,49 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     }
   }
 
-  test("reuse folded constants in the condition and values") {
+  gridTest("reuse folded constants in the condition and values")(Seq(false, true)) { aliased =>
     val evaluations = new AtomicInteger()
     val condition = CountingConstant(evaluations) > 0L
-    val result = rewriteWithFallback(Seq(insert(condition, CountingConstant(evaluations))))
+    val metadata = new MetadataBuilder().putString("source", "assignment").build()
+    val alias = Alias(CountingConstant(evaluations), "id")(explicitMetadata = Some(metadata))
+    val value = if (aliased) alias else CountingConstant(evaluations)
+    val result = rewriteWithFallback(Seq(insert(condition, value)))
     assert(evaluations.get() == 2)
     ConstantFolding(result)
     assert(evaluations.get() == 2)
+    if (aliased) {
+      val folded = result.query.asInstanceOf[Project].projectList.head.asInstanceOf[Alias]
+        .child.asInstanceOf[Alias]
+      assert(folded.child == Literal(5L))
+      assert(folded.exprId == alias.exprId)
+      assert(folded.metadata == metadata)
+    }
+  }
+
+  gridTest("preserve source filtering for failable joins")(Seq("cast", "division")) { kind =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val unsafe = kind match {
+        case "cast" => target.output.head === Cast(Lower(Cast(key, StringType)), LongType)
+        case "division" => joinCondition && IntegralDivide(key, key - 1L) > 0L
+      }
+      assert(!ExprUtils.canEvaluateUnconditionally(unsafe))
+      val condition = Cast(key, StringType) === Lower(CurrentUser())
+      val result = rewriteWithFallback(Seq(insert(condition)), unsafe)
+      val project = result.query.asInstanceOf[Project]
+      assert(project.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == condition)
+    }
+  }
+
+  test("defer values with failable joins when the whole condition filters the source") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val unsafe = joinCondition && IntegralDivide(key, key - 1L) > 0L
+      val condition = key > 5L
+      val bad = IntegralDivide(Literal(1L), Literal(0L))
+      val result = rewriteWithFallback(Seq(insert(condition, bad)), unsafe)
+      val rows = result.query.asInstanceOf[MergeRows]
+      assert(rows.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == condition)
+      assert(rows.notMatchedInstructions.head.condition == TrueLiteral)
+    }
   }
 
   test("preserve runtime-replaceable wrappers in analyzed values") {
@@ -360,6 +431,18 @@ class RewriteMergeIntoTableSuite extends PlanTest {
     val project = result.query.asInstanceOf[Project]
     val expected = if (condition.dataType == NullType) Cast(condition, BooleanType) else condition
     comparePlans(project.child.asInstanceOf[Join].left, Filter(expected, source))
+  }
+
+  gridTest("cast rejected null-type conditions in insert-only MergeRows")(Seq(false, true)) {
+      multipleClauses =>
+    val condition = AssertTrue(Cast(key, StringType) === Lower(CurrentUser()))
+    assert(condition.dataType == NullType)
+    val actions = if (multipleClauses) Seq(insert(condition), insert(TrueLiteral)) else {
+      Seq(insert(condition))
+    }
+    val result = rewriteWithFallback(actions)
+    val rows = result.query.asInstanceOf[MergeRows]
+    assert(rows.notMatchedInstructions.head.condition == Cast(condition, BooleanType))
   }
 
   private case class CountingConstant(evaluations: AtomicInteger)

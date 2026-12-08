@@ -9978,17 +9978,23 @@ object SQLConf {
     buildConf("spark.sql.optimizer.mergeSingleInsertDeferredConstantFolding.enabled")
       .internal()
       .doc("When true, single-clause insert-only MERGE can use MergeRows to defer " +
-        "constant-folding failures. A failing constant in a value is evaluated only for rows " +
-        "the clause selects, and one in the condition only for unmatched source rows that " +
-        "reach the clause. Subquery, window, scalar Python UDF and external UDF values, and " +
-        "queries excluding ConstantFolding, keep the Project plan and eager folding. This " +
-        "probes supported expressions during analysis and can prevent source-condition " +
-        "pushdown, nested-field pruning of source columns and, with whole-stage code " +
-        "generation, elimination of subexpressions repeated in the INSERT values or " +
-        "condition, increasing scan, join and per-row evaluation work. " +
+        "failures detected by an analysis-time constant-folding probe. At runtime, deferred " +
+        "values are evaluated only for rows the clause selects, and deferred conditions only " +
+        "for unmatched source rows that reach the clause. Subquery, aggregate and window " +
+        "values, scalar Python or external UDFs in values or conditions, and queries excluding " +
+        "ConstantFolding keep the Project plan and eager folding. A deferred condition also " +
+        "keeps Project when the ON expression may fail on rows the source filter rejects. " +
+        "The probe can miss failures exposed by later optimizer rewrites, including those " +
+        "for NULLIF and BETWEEN. Code generation can evaluate constant arguments, such as " +
+        "the scale of round or bround, before any row selects the clause. The fallback can " +
+        "prevent source-condition pushdown, nested-field pruning of source columns and, " +
+        "with whole-stage code generation, elimination of subexpressions repeated in the " +
+        "INSERT values or condition. It can also require an extra shuffle and sort to " +
+        "satisfy the write's distribution and ordering, increasing scan, join, write and " +
+        "per-row evaluation work. " +
         "When false, it keeps the Project rewrite and eager constant folding without the " +
         "analysis-time probe.")
-      .version("4.5.0")
+      .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
