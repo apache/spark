@@ -1595,8 +1595,12 @@ case class Expand(
 /**
  * A logical offset, which may removing a specified number of rows from the beginning of the
  * output of child logical plan.
+ *
+ * A non-root offset is planned as a `GlobalLimitExec` over a single-partition shuffle. The
+ * shuffle reader can fetch blocks in arbitrary order, so the child's output ordering is not
+ * preserved.
  */
-case class Offset(offsetExpr: Expression, child: LogicalPlan) extends OrderPreservingUnaryNode {
+case class Offset(offsetExpr: Expression, child: LogicalPlan) extends UnaryNode {
   override def output: Seq[Attribute] = child.output
   override def maxRows: Option[Long] = {
     import scala.math.max
