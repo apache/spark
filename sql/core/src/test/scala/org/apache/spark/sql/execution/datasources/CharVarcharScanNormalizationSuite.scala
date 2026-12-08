@@ -1033,6 +1033,14 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
               if (rejectedC2 == "long") {
                 checkC2LengthError(filtered("b"))
               }
+              if (codegen) {
+                withSQLConf(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1") {
+                  checkAnswer(filtered("a"), Seq(Row("a", "<ok>"), Row("a", null)))
+                  if (rejectedC2 == "long") {
+                    checkC2LengthError(filtered("b"))
+                  }
+                }
+              }
             }
           }
         }
@@ -1397,21 +1405,35 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
       val filter = s"k IS NOT NULL AND CAST(s AS INT) > 0 AND $value = 'a  ' AND k > 0"
       withSQLConf(standardOn, SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
-          SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
           SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "false",
           SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
           SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> "false") {
-        // Requesting file metadata puts a projection between the scan and the filter.
-        for (hasName <- Seq("true", "length(_metadata.file_name) > 0")) {
-          val query = s"SELECT $value, $hasName FROM t WHERE $filter"
+        // Also filter and project file metadata, which the scan reads as flat columns.
+        for {
+          hasName <- Seq("true", "length(_metadata.file_name) > 0")
+          vectorized <- (if (nested) Seq(false) else Seq(false, true))
+        } {
+          val query = s"SELECT $value, $hasName FROM t WHERE $filter AND $hasName"
           for (flag <- Seq(scanOff, scanOn)) {
-            withSQLConf(flag) {
-              assert(scanNormalizes(sql(query)) === (flag == scanOn))
-              assert(outcomeOf(query) === Left("CAST_INVALID_INPUT"), (flag, hasName))
+            val clue = (flag, hasName, vectorized)
+            val reader = SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized.toString
+            withSQLConf(flag, reader) {
+              val scan = scanOf(sql(query))
+              assert(scan.normalization.isDefined === (flag == scanOn), clue)
+              assert(scan.supportsColumnar === vectorized, clue)
+              assert(outcomeOf(query) === Left("CAST_INVALID_INPUT"), clue)
               withSQLConf(SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1") {
-                assert(outcomeOf(query) === Right(Seq(Row("a  ", true))), (flag, hasName))
+                assert(outcomeOf(query) === Right(Seq(Row("a  ", true))), clue)
               }
             }
+          }
+        }
+        // Rebinding the whole struct must keep the public name of the generated row index.
+        val metadataQuery = s"SELECT $value FROM t WHERE k > 0 AND " +
+          "get_json_object(to_json(_metadata), '$.row_index') = '1'"
+        for (flag <- Seq(scanOff, scanOn)) {
+          withSQLConf(flag, SQLConf.WHOLESTAGE_HUGE_METHOD_LIMIT.key -> "1") {
+            assert(outcomeOf(metadataQuery) === Right(Seq(Row("a  "))), flag)
           }
         }
       }

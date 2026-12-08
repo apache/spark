@@ -474,20 +474,6 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
         }
       val normalizationWithoutChecked = normalizationFor(outputWithoutChecked)
 
-      // A row scan evaluates these guards on its raw columns before it normalizes, so it does not
-      // normalize the rows they reject. A batch scan ignores them: it normalizes a value only
-      // when the filter above it reads the value.
-      def guards(compiled: Boolean): Seq[Expression] = normalizationWithoutChecked.toSeq.flatMap {
-        norm => preNormalizationGuards(afterScanFilters.toSeq, outputWithoutChecked, norm, compiled)
-      }
-      val interpretedGuards = guards(compiled = false)
-      val preNormalizationFilters = if (normalizationWithoutChecked.isDefined &&
-          afterScanFilters.nonEmpty && WholeStageCodegenExec.compiles(SQLConf.get,
-            afterScanFilters.toSeq, Seq(DataTypeUtils.fromAttributes(outputWithoutChecked)))) {
-        guards(compiled = true)
-      } else {
-        interpretedGuards
-      }
       val filtersBeforeChecks = normalizationWithoutChecked.exists { norm =>
         val rawOutput = AttributeSet(outputWithoutChecked) --
           norm.columns.map(column => outputWithoutChecked(column.ordinal))
@@ -544,6 +530,44 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           }
         }
 
+      // Reconstruct the public metadata struct, including its field names and nullability.
+      val metadataProjection = metadataStructOpt.map { metadata =>
+        val fields = metadata.dataType.asInstanceOf[StructType].fields.map { field =>
+          metadataColumnsByName(field.name).withName(field.name).withNullability(field.nullable)
+        }.toImmutableArraySeq
+        // SPARK-41151: the file metadata struct is not nullable.
+        val alias = Alias(KnownNotNull(CreateStruct(fields)), FileFormat.METADATA_NAME)(
+          exprId = metadata.exprId)
+        (alias, fields)
+      }
+
+      // A normalizing scan and its filter must agree on the flattened metadata and checked-column
+      // layout. Keep the metadata projection above that filter: on fallback it would otherwise
+      // copy a whole row and check columns the filter never reads.
+      val postScanFilters = StorageFilterPlanning.skipCheckedRows(
+        afterScanFilters.toSeq, storageFilters, storageFilterCheckedColumn)
+      val filterBeforeMetadata = scanNormalization.isDefined && metadataProjection.isDefined
+      val scanFilters = if (filterBeforeMetadata) {
+        val (alias, fields) = metadataProjection.get
+        postScanFilters.map(_.transformDown {
+          case GetStructField(a: Attribute, i, _) if a.exprId == alias.exprId => fields(i)
+          case a: Attribute if a.exprId == alias.exprId => alias.child
+        })
+      } else {
+        postScanFilters
+      }
+      def guards(compiled: Boolean): Seq[Expression] = scanNormalization.toSeq.flatMap { norm =>
+        preNormalizationGuards(scanFilters, outputAttributes, norm, compiled)
+      }
+      val interpretedGuards = guards(compiled = false)
+      val preNormalizationFilters = if (scanNormalization.isDefined && scanFilters.nonEmpty &&
+          WholeStageCodegenExec.compiles(
+            SQLConf.get, scanFilters, Seq(outputAttributes.toStructType))) {
+        guards(compiled = true)
+      } else {
+        interpretedGuards
+      }
+
       val scan =
         FileSourceScanExec(
           fsRelation,
@@ -569,32 +593,22 @@ object FileSourceStrategy extends Strategy with PredicateHelper with ConstraintH
           interpretedGuards = Option.when(preNormalizationFilters != interpretedGuards)(
             interpretedGuards))
 
-      // extra Project node: wrap flat metadata columns to a metadata struct
-      val withMetadataProjections = metadataStructOpt.map { metadataStruct =>
-        val structColumns = metadataStruct.dataType.asInstanceOf[StructType].fields.map { field =>
-          // Construct the metadata struct the query expects to see, using the columns we previously
-          // created. Be sure to restore the proper name and nullability for each metadata field.
-          metadataColumnsByName(field.name).withName(field.name).withNullability(field.nullable)
-        }
-        // SPARK-41151: metadata column is not nullable for file sources.
-        // Here, we *explicitly* enforce the not null to `CreateStruct(structColumns)`
-        // to avoid any risk of inconsistent schema nullability
-        val metadataAlias =
-          Alias(KnownNotNull(CreateStruct(structColumns.toImmutableArraySeq)),
-            FileFormat.METADATA_NAME)(exprId = metadataStruct.exprId)
-        // Every column of the scan but the flattened metadata ones, which the struct replaces.
-        val flattenedMetadata = AttributeSet(generatedMetadataColumns ++ constantMetadataColumns)
-        execution.ProjectExec(
-          outputAttributes.filterNot(flattenedMetadata.contains) :+ metadataAlias, scan)
-      }.getOrElse(scan)
+      def withPostScanFilter(input: SparkPlan): SparkPlan =
+        scanFilters.reduceOption(expressions.And).fold(input)(execution.FilterExec(_, input))
 
-      // The offered conjuncts are skipped on the rows the reader marks as checked. They are matched
-      // by `ExpressionSet`, since `storageFilters` carry the relation's column names.
-      val postScanFilters = StorageFilterPlanning.skipCheckedRows(
-        afterScanFilters.toSeq, storageFilters, storageFilterCheckedColumn)
+      def withMetadata(input: SparkPlan): SparkPlan = metadataProjection.fold(input) {
+        case (alias, _) =>
+          val flattened = AttributeSet(generatedMetadataColumns ++ constantMetadataColumns)
+          execution.ProjectExec(input.output.filterNot(flattened.contains) :+ alias, input)
+      }
+      val withMetadataAndFilter = if (filterBeforeMetadata) {
+        withMetadata(withPostScanFilter(scan))
+      } else {
+        withPostScanFilter(withMetadata(scan))
+      }
+
       // bottom-most filters are put in the left of the list.
-      val finalFilters = postScanFilters.reduceOption(expressions.And).toSeq ++ stayUpFilters
-      val withFilter = finalFilters.foldLeft(withMetadataProjections)((plan, cond) => {
+      val withFilter = stayUpFilters.foldLeft(withMetadataAndFilter)((plan, cond) => {
         execution.FilterExec(cond, plan)
       })
       val withProjections = if (projects == withFilter.output) {

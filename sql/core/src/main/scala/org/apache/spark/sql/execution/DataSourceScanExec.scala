@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadNormalization}
+import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadMode, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution
@@ -801,6 +801,9 @@ case class FileSourceScanExec(
   override def normalizedAttributeIds: Set[ExprId] =
     normalization.toSeq.flatMap(_.columns.map(column => output(column.ordinal).exprId)).toSet
 
+  private[execution] def checksColumnarValues: Boolean =
+    normalization.exists(_.mode == CharVarcharReadMode.Check) && supportsColumnar
+
   override def vectorTypes: Option[Seq[String]] = super.vectorTypes.map { types =>
     normalization.fold(types) { norm =>
       norm.columns.foldLeft(types) { (result, column) =>
@@ -1146,17 +1149,10 @@ object FileSourceScanExec {
   /** The columnar decision of a [[FileSourceScanExec]]. See `supportsColumnar`. */
   private val SUPPORTS_COLUMNAR = TreeNodeTag[Boolean]("fileSourceScanSupportsColumnar")
 
-  // FileSourceStrategy places the post-scan FilterExec directly over the scan or over the
-  // projection that assembles file metadata. In a compiled filter both read the same row input;
-  // the metadata projection, if present, is generated in the filter's stage. Use that filter's
-  // guards only when it actually requests its codegen inputs. If the stage falls back, the
-  // ordinary execute() path uses the interpreted guards instead.
+  // FileSourceStrategy places the post-scan filter directly over the normalizing scan. Use its
+  // compiled guards only when it requests its codegen inputs; execute() uses interpreted guards.
   private[execution] def compiledFilterInput(child: SparkPlan): Option[RDD[InternalRow]] = {
-    val input = child match {
-      case p: ProjectExec => p.child
-      case other => other
-    }
-    input match {
+    child match {
       case InputAdapter(scan: FileSourceScanExec)
           if scan.interpretedGuards.isDefined && !scan.supportsColumnar =>
         Some(scan.compiledFilterRDD)

@@ -863,13 +863,16 @@ case class FilterExec(condition: Expression, child: SparkPlan)
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     val evaluatorFactory = new FilterEvaluatorFactory(condition, child.output, numOutputRows)
-    if (conf.usePartitionEvaluator) {
-      child.execute().mapPartitionsWithEvaluator(evaluatorFactory)
-    } else {
-      child.execute().mapPartitionsWithIndexInternal { (index, iter) =>
-        val evaluator = evaluatorFactory.createEvaluator()
-        evaluator.eval(index, iter)
-      }
+    child match {
+      case transition: ColumnarToRowExec if transition.hasCheckedFileInput =>
+        transition.executeWithFilter(evaluatorFactory)
+      case _ if conf.usePartitionEvaluator =>
+        child.execute().mapPartitionsWithEvaluator(evaluatorFactory)
+      case _ =>
+        child.execute().mapPartitionsWithIndexInternal { (index, iter) =>
+          val evaluator = evaluatorFactory.createEvaluator()
+          evaluator.eval(index, iter)
+        }
     }
   }
 
