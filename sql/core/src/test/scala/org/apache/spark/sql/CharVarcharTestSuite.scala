@@ -38,7 +38,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, InMemoryPartitionTableCatalog}
+import org.apache.spark.sql.connector.catalog.{
+  CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog
+}
 import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
@@ -104,19 +106,6 @@ trait CharVarcharTestSuite extends QueryTest {
         checkPlainResult(spark.table("t"), typ, null)
       }
     }
-  }
-
-  test("SPARK-61579: char/varchar struct processing preserves a nested NOT NULL field") {
-    val structType = new StructType()
-      .add("country", CharType(2))
-      .add("zip", StringType, nullable = false)
-    // A nullable struct whose fields carry the raw (string) types, like a read/write-side input.
-    val input = Literal(null, CharVarcharUtils.replaceCharVarcharWithStringForCast(structType))
-    val processed = CharVarcharUtils.stringLengthCheck(input, structType)
-    val resultStruct = processed.dataType.asInstanceOf[StructType]
-    // The country CHAR(2) field triggers a struct rebuild; the declared NOT NULL of zip must
-    // survive it (previously every rebuilt field became nullable).
-    assert(!resultStruct("zip").nullable, s"zip should stay NOT NULL, got $resultStruct")
   }
 
   test("preserve char/varchar type info") {
@@ -4395,6 +4384,124 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     super.sparkConf
       .set("spark.sql.catalog.testcat", classOf[InMemoryPartitionTableCatalog].getName)
       .set(SQLConf.DEFAULT_CATALOG.key, "testcat")
+  }
+
+  // A struct with a CHAR field next to NOT NULL fields, at the top level, inside a nested
+  // struct, an array element and a map value.
+  private val nestedNotNullStruct = "STRUCT<c: CHAR(2), z: STRING NOT NULL>"
+  private val nestedNotNullColumns = s"i INT, s STRUCT<c: CHAR(2), z: STRING NOT NULL, " +
+    s"n: $nestedNotNullStruct NOT NULL, o: $nestedNotNullStruct>, " +
+    s"a ARRAY<$nestedNotNullStruct>, m MAP<STRING, $nestedNotNullStruct>"
+  private val nestedNotNullPaths = Seq("s.z", "s.n", "s.n.z", "s.o.z", "a[].z", "m{}.z")
+
+  private def notNullPaths(dt: DataType, path: String = ""): Seq[String] = dt match {
+    case st: StructType =>
+      st.fields.toSeq.flatMap { f =>
+        val fieldPath = if (path.isEmpty) f.name else s"$path.${f.name}"
+        (if (f.nullable) Nil else Seq(fieldPath)) ++ notNullPaths(f.dataType, fieldPath)
+      }
+    case ArrayType(et, containsNull) =>
+      (if (containsNull) Nil else Seq(s"$path[]")) ++ notNullPaths(et, s"$path[]")
+    case MapType(_, vt, valueContainsNull) =>
+      (if (valueContainsNull) Nil else Seq(s"$path{}")) ++ notNullPaths(vt, s"$path{}")
+    case _ => Nil
+  }
+
+  private def withCodegenModes(f: => Unit): Unit = {
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
+        f
+      }
+    }
+  }
+
+  test("SPARK-61579: reading a struct with a CHAR field keeps its nested NOT NULL fields") {
+    Seq(false, true).foreach { standardSemantics =>
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString) {
+        withTable("t") {
+          sql(s"CREATE TABLE t($nestedNotNullColumns) USING $format")
+          sql(
+            """INSERT INTO t VALUES
+              |(1, NULL, NULL, NULL),
+              |(2,
+              | named_struct('c', 'a', 'z', 'z1', 'n', named_struct('c', 'b', 'z', 'z2'),
+              |   'o', NULL),
+              | array(named_struct('c', 'd', 'z', 'z3'), NULL),
+              | map('k', named_struct('c', 'e', 'z', 'z4'), 'k2', NULL)),
+              |(3,
+              | named_struct('c', NULL, 'z', 'z5', 'n', named_struct('c', NULL, 'z', 'z6'),
+              |   'o', named_struct('c', 'f', 'z', 'z7')),
+              | array(), map())""".stripMargin)
+          val df = spark.table("t")
+          assert(notNullPaths(df.schema) === nestedNotNullPaths)
+          assert(notNullPaths(df.queryExecution.executedPlan.schema) === nestedNotNullPaths)
+          // Reading the table into the schema it was declared with does not widen any field.
+          val declared = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+            StructType.fromDDL(nestedNotNullColumns))
+          checkAnswer(df.to(declared), df)
+          withCodegenModes {
+            checkAnswer(
+              spark.table("t"),
+              Seq(
+                Row(1, null, null, null),
+                Row(2,
+                  Row("a ", "z1", Row("b ", "z2"), null),
+                  Seq(Row("d ", "z3"), null),
+                  Map("k" -> Row("e ", "z4"), "k2" -> null)),
+                Row(3,
+                  Row(null, "z5", Row(null, "z6"), Row("f ", "z7")),
+                  Nil,
+                  Map.empty)))
+            checkAnswer(sql("SELECT s.n.z, s.o.c, a[0].c, m['k'].z FROM t WHERE i = 2"),
+              Row("z2", null, "d ", "z4"))
+          }
+          withCodegenModes {
+            assertLengthCheckFailure(
+              () => sql("""INSERT INTO t VALUES (4,
+                |named_struct('c', 'a', 'z', 'z', 'n', named_struct('c', 'abc', 'z', 'z'),
+                |  'o', NULL),
+                |NULL, NULL)""".stripMargin),
+              limit = 2)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61579: writes between tables with a nested NOT NULL next to a CHAR field") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable("rowlevel.t", "rowlevel.src") {
+        Seq("rowlevel.t", "rowlevel.src").foreach { name =>
+          sql(s"CREATE TABLE $name($nestedNotNullColumns)")
+        }
+        sql(
+          """INSERT INTO rowlevel.t VALUES
+            |(1, named_struct('c', 'a', 'z', 'z1', 'n', named_struct('c', 'b', 'z', 'z2'),
+            |  'o', NULL), NULL, NULL),
+            |(2, NULL, NULL, NULL)""".stripMargin)
+        sql(
+          """INSERT INTO rowlevel.src VALUES
+            |(1, named_struct('c', 'x', 'z', 'z3', 'n', named_struct('c', 'y', 'z', 'z4'),
+            |  'o', named_struct('c', 'w', 'z', 'z5')), NULL, NULL),
+            |(3, named_struct('c', 'v', 'z', 'z6', 'n', named_struct('c', 'u', 'z', 'z7'),
+            |  'o', NULL), array(named_struct('c', 't', 'z', 'z8')), NULL)""".stripMargin)
+        sql("INSERT INTO rowlevel.t SELECT * FROM rowlevel.src WHERE i = 3")
+        sql(
+          """MERGE INTO rowlevel.t USING rowlevel.src ON t.i = src.i
+            |WHEN MATCHED THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+        sql("UPDATE rowlevel.t SET i = i + 10 WHERE i = 2")
+        checkAnswer(
+          spark.table("rowlevel.t"),
+          Seq(
+            Row(1, Row("x ", "z3", Row("y ", "z4"), Row("w ", "z5")), null, null),
+            Row(12, null, null, null),
+            Row(3, Row("v ", "z6", Row("u ", "z7"), null), Seq(Row("t ", "z8")), null)))
+      }
+    }
   }
 
   test("SPARK-58794: VARCHAR widen and CHAR->VARCHAR under standardSemantics") {

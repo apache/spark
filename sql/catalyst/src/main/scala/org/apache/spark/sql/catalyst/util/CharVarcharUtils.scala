@@ -28,7 +28,6 @@ import org.apache.spark.sql.connector.catalog.Column
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
-import org.apache.spark.util.ArrayImplicits._
 
 object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
@@ -312,12 +311,21 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   // alike, return CHAR/VARCHAR or STRING, and the element type of the lambda variable for arrays
   // and maps. It is by-name, so that it is only evaluated where an expression is built. Callers
   // pass a lazy val, so that it is evaluated at most once.
+  //
+  // `dt` is often restored from the CHAR/VARCHAR type string in the column metadata, which does
+  // not record nested NOT NULL. A rebuilt struct therefore takes the nullability of its fields
+  // from `expr.dataType`. `knownNotNull` says that `expr` cannot be NULL where the result is
+  // evaluated, although `expr.nullable` may say otherwise: it is a field that the input type
+  // declares NOT NULL, read where its parent struct is not NULL.
   private def processStringForCharVarchar(
       expr: Expression,
       dt: DataType,
       charFuncName: Option[String],
       varcharFuncName: Option[String],
-      firstClassTypes: => Boolean): Expression = {
+      firstClassTypes: => Boolean,
+      knownNotNull: Boolean = false): Expression = {
+    // The padding and the checks return NULL only for a NULL input.
+    def stringArg: Expression = if (knownNotNull && expr.nullable) KnownNotNull(expr) else expr
     dt match {
       case c: CharType if charFuncName.isDefined =>
         StaticInvoke(
@@ -328,7 +336,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
             c.toStringType
           },
           charFuncName.get,
-          expr :: Literal(c.length) :: Nil,
+          stringArg :: Literal(c.length) :: Nil,
           returnNullable = false)
 
       case v: VarcharType if varcharFuncName.isDefined =>
@@ -340,23 +348,41 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
             v.toStringType
           },
           varcharFuncName.get,
-          expr :: Literal(v.length) :: Nil,
+          stringArg :: Literal(v.length) :: Nil,
           returnNullable = false)
 
       case StructType(fields) =>
-        val struct = CreateNamedStruct(fields.zipWithIndex.flatMap { case (f, i) =>
-          Seq(Literal(f.name), processStringForCharVarchar(
+        val inputFields = expr.dataType match {
+          case st: StructType if st.length == fields.length => Some(st.fields)
+          case _ => None
+        }
+        // The fields of the rebuilt struct are only evaluated where `expr` is not NULL, so a field
+        // that the input type declares NOT NULL is not NULL there.
+        val fieldKnownNotNull = fields.indices.map(i => inputFields.exists(!_(i).nullable))
+        val fieldValues = fields.zipWithIndex.map { case (f, i) =>
+          processStringForCharVarchar(
             GetStructField(expr, i, Some(f.name)),
             f.dataType,
             charFuncName,
             varcharFuncName,
-            firstClassTypes))
-        }.toImmutableArraySeq)
-        if (struct.valExprs.forall(_.isInstanceOf[GetStructField])) {
+            firstClassTypes,
+            fieldKnownNotNull(i))
+        }
+        if (fieldValues.forall(_.isInstanceOf[GetStructField])) {
           // No field needs char/varchar processing, just return the original expression.
           expr
         } else {
-          nullSafeRebuiltStruct(expr, struct)
+          // The tag is the outermost node of a field value, so that extracts and nested schema
+          // pruning still reach the field access beneath it.
+          val struct = CreateNamedStruct(fields.indices.flatMap { i =>
+            val value = fieldValues(i)
+            Seq(
+              Literal(fields(i).name),
+              if (fieldKnownNotNull(i) && value.nullable) KnownNotNull(value) else value)
+          })
+          // A struct that is known not to be NULL here needs no NULL guard of its own, which also
+          // keeps it a plain named_struct that extracts of its fields fold through.
+          if (knownNotNull) struct else nullSafeRebuiltStruct(expr, struct)
         }
 
       case ArrayType(et, containsNull) =>
@@ -402,7 +428,14 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       varcharFuncName: Option[String],
       firstClassTypes: => Boolean): Expression = {
     val elementType = if (firstClassTypes) et else replaceCharVarcharWithStringAlways(et)
-    val param = NamedLambdaVariable("x", elementType, containsNull)
+    // The lambda variable takes its nullability from the elements of `arr`, as a rebuilt struct
+    // takes it from its input, rather than from `et`.
+    val param = arr.dataType match {
+      case ArrayType(inputType, inputContainsNull) =>
+        NamedLambdaVariable("x", withNullabilityOf(elementType, inputType), inputContainsNull)
+      case _ =>
+        NamedLambdaVariable("x", elementType, containsNull)
+    }
     val funcBody =
       processStringForCharVarchar(param, et, charFuncName, varcharFuncName, firstClassTypes)
     if (funcBody.fastEquals(param)) {
@@ -411,6 +444,19 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     } else {
       ArrayTransform(arr, LambdaFunction(funcBody, Seq(param)))
     }
+  }
+
+  // `dt` with the nested nullability of `like`, wherever the two have the same shape.
+  private def withNullabilityOf(dt: DataType, like: DataType): DataType = (dt, like) match {
+    case (StructType(fields), StructType(likeFields)) if fields.length == likeFields.length =>
+      StructType(fields.zip(likeFields).map { case (f, l) =>
+        f.copy(dataType = withNullabilityOf(f.dataType, l.dataType), nullable = l.nullable)
+      })
+    case (ArrayType(et, _), ArrayType(likeEt, likeContainsNull)) =>
+      ArrayType(withNullabilityOf(et, likeEt), likeContainsNull)
+    case (MapType(kt, vt, _), MapType(likeKt, likeVt, likeValueContainsNull)) =>
+      MapType(withNullabilityOf(kt, likeKt), withNullabilityOf(vt, likeVt), likeValueContainsNull)
+    case _ => dt
   }
 
   def addPaddingForScan(attr: Attribute): Expression = {

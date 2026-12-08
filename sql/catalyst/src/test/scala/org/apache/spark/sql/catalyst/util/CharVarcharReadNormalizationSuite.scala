@@ -391,6 +391,49 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-61579: a rebuilt struct keeps the nested NOT NULL that its input declares") {
+    // The raw type comes from the catalog string, so it is always all-nullable.
+    val rawType = StructType.fromDDL("c CHAR(2), z STRING, n STRUCT<c: CHAR(2), z: STRING>")
+    val inputType = StructType.fromDDL(
+      "c STRING, z STRING NOT NULL, n STRUCT<c: STRING, z: STRING NOT NULL> NOT NULL")
+    val input = BoundReference(0, inputType, nullable = true)
+    val exprs = Seq(
+      CharVarcharReadMode.Padding -> CharVarcharUtils.addPaddingForScan(
+        input, rawType, CharVarcharReadMode.Padding, firstClassTypes = false),
+      CharVarcharReadMode.Check -> CharVarcharUtils.addPaddingForScan(
+        input, rawType, CharVarcharReadMode.Check, firstClassTypes = false),
+      CharVarcharReadMode.Check -> CharVarcharUtils.stringLengthCheck(input, rawType))
+    Seq(CodegenObjectFactoryMode.CODEGEN_ONLY, CodegenObjectFactoryMode.NO_CODEGEN).foreach {
+      factoryMode =>
+        withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode.toString) {
+          exprs.foreach { case (mode, expr) =>
+            assert(expr.nullable)
+            assert(expr.dataType === inputType, expr)
+            val projection = UnsafeProjection.create(Seq(expr))
+            assert(projection(InternalRow(null)).isNullAt(0))
+            val row = projection(InternalRow(
+              InternalRow(utf8("a"), utf8("z"), InternalRow(utf8("b"), utf8("y")))))
+            val struct = row.getStruct(0, 3)
+            assert(struct.getUTF8String(0) === utf8("a "))
+            assert(struct.getUTF8String(1) === utf8("z"))
+            assert(struct.getStruct(2, 2).getUTF8String(0) === utf8("b "))
+            assert(struct.getStruct(2, 2).getUTF8String(1) === utf8("y"))
+            val overLength = InternalRow(
+              InternalRow(utf8("a"), utf8("z"), InternalRow(utf8("abc"), utf8("y"))))
+            if (mode == CharVarcharReadMode.Check) {
+              checkError(
+                exception = intercept[SparkRuntimeException](projection(overLength)),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "2"))
+            } else {
+              assert(projection(overLength).getStruct(0, 3).getStruct(2, 2).getUTF8String(0) ===
+                utf8("abc"))
+            }
+          }
+        }
+    }
+  }
+
   test("the normalization is the same with and without code generation") {
     val output = Seq(
       attr("c", CharType(5)),
