@@ -344,6 +344,48 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
+SELECT * EXCEPT (m.k) FROM VALUES (map('k', 1)) AS t(m)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+  "sqlState" : "428H2",
+  "messageParameters" : {
+    "columnName" : "t.m['k']",
+    "dataType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 21,
+    "fragment" : "* EXCEPT (m.k)"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (a.x) FROM VALUES (array(named_struct('x', 1))) AS t(a)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+  "sqlState" : "428H2",
+  "messageParameters" : {
+    "columnName" : "t.a.`x`",
+    "dataType" : "\"ARRAY<INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 21,
+    "fragment" : "* EXCEPT (a.x)"
+  } ]
+}
+
+
+-- !query
 DROP VIEW tbl_view
 -- !query analysis
 DropTempViewCommand tbl_view, false

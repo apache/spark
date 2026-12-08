@@ -1067,7 +1067,7 @@
       },
       "NULL_URI" : {
         "message" : [
-          "The source value is missing the required `uri` field or it is NULL."
+          "The required `uri` field of the source value is missing or NULL."
         ]
       }
     },

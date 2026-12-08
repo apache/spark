@@ -50,6 +50,9 @@ SELECT * EXCEPT(id, invalid_column) FROM tbl_view;
 SELECT * EXCEPT(id, id) FROM tbl_view;
 -- EXCEPT overlapping columns
 SELECT * EXCEPT(data.s2, data.s2.f2) FROM tbl_view;
+-- EXCEPT map and array elements
+SELECT * EXCEPT (m.k) FROM VALUES (map('k', 1)) AS t(m);
+SELECT * EXCEPT (a.x) FROM VALUES (array(named_struct('x', 1))) AS t(a);
 
 DROP VIEW tbl_view;
 
