@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Binary File Data Source
-displayTitle: Binary File Data Source
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -55,14 +54,6 @@ spark.read.format("binaryFile").option("pathGlobFilter", "*.png").load("/path/to
 {% highlight java %}
 
 spark.read().format("binaryFile").option("pathGlobFilter", "*.png").load("/path/to/data");
-
-{% endhighlight %}
-</div>
-
-<div data-lang="r" markdown="1">
-{% highlight r %}
-
-read.df("/path/to/data", source = "binaryFile", pathGlobFilter = "*.png")
 
 {% endhighlight %}
 </div>
