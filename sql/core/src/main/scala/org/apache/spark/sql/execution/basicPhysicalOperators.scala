@@ -210,7 +210,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
   protected def splitNotNullPreds(
       condition: Expression,
       inputAttrs: AttributeSet): (Seq[Expression], Seq[Expression], Seq[Int]) =
-    GeneratePredicateHelper.splitNotNullPreds(condition, inputAttrs)
+    GeneratePredicateHelper.splitNotNullPreds(condition, inputAttrs, ExpressionSet())
 
   /**
    * Whether evaluating `e` on a row can be observed other than through its value: it can raise
@@ -556,15 +556,20 @@ private[sql] case class FilterEvaluation(
 
 private[sql] object GeneratePredicateHelper extends PredicateHelper {
 
-  /** See `GeneratePredicateHelper.splitNotNullPreds` of the trait. */
+  /**
+   * See `GeneratePredicateHelper.splitNotNullPreds` of the trait. The null checks of
+   * `conjunctNullChecks` stay among the other conjuncts.
+   */
   def splitNotNullPreds(
       condition: Expression,
-      inputAttrs: AttributeSet): (Seq[Expression], Seq[Expression], Seq[Int]) = {
+      inputAttrs: AttributeSet,
+      conjunctNullChecks: ExpressionSet): (Seq[Expression], Seq[Expression], Seq[Int]) = {
     val notNullPreds = mutable.ArrayBuffer.empty[Expression]
     val otherPreds = mutable.ArrayBuffer.empty[Expression]
     val precedingNotNulls = mutable.ArrayBuffer.empty[Int]
     splitConjunctivePredicates(condition).foreach {
-      case p @ IsNotNull(a) if isNullIntolerant(a) && a.references.subsetOf(inputAttrs) =>
+      case p @ IsNotNull(a) if isNullIntolerant(a) && a.references.subsetOf(inputAttrs) &&
+          !conjunctNullChecks.contains(p) =>
         notNullPreds += p
       case p =>
         otherPreds += p
@@ -740,19 +745,23 @@ private[sql] object GeneratePredicateHelper extends PredicateHelper {
    * Otherwise the filter evaluates `condition` in its order, as `And.eval` does. `mayRaise` judges
    * the conjuncts as `GeneratePredicateHelper.mayRaise` of the trait does, unless the planner
    * models a computation that the conjuncts do not hold, such as one it moves into the child.
+   * Likewise, the compiled order evaluates the null checks of `conjunctNullChecks` as conjuncts,
+   * at their position, as it does a null check on an expression that is not null-intolerant,
+   * such as one that the planner moves into the child.
    */
   def filterEvaluation(
       condition: Expression,
       inputAttrs: Seq[Attribute],
       compiled: Boolean,
       conf: SQLConf,
-      mayRaise: Expression => Boolean): FilterEvaluation = {
+      mayRaise: Expression => Boolean,
+      conjunctNullChecks: ExpressionSet = ExpressionSet()): FilterEvaluation = {
     if (!compiled) {
       val conjuncts = splitConjunctivePredicates(condition)
       return FilterEvaluation(conjuncts.map(c => FilterStep(c, c.nullable)), nullDropsRow = false)
     }
     val (notNullPreds, otherPreds, precedingNotNulls) =
-      splitNotNullPreds(condition, AttributeSet(inputAttrs))
+      splitNotNullPreds(condition, AttributeSet(inputAttrs), conjunctNullChecks)
     val nonNullAttrExprIds = notNullPreds.flatMap(_.references).distinct.map(_.exprId)
     val output = outputWithNullability(inputAttrs, nonNullAttrExprIds)
     val boundOtherPreds = otherPreds.map(BindReferences.bindReference(_, output))
@@ -877,12 +886,18 @@ case class FilterExec(condition: Expression, child: SparkPlan)
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     val evaluatorFactory = new FilterEvaluatorFactory(condition, child.output, numOutputRows)
+    // The interpreted filter runs on the batch rows of the normalizing scan below before they are
+    // copied, so a row it rejects has only the CHAR/VARCHAR values the filter reads normalized or
+    // checked, and only the rows it keeps are copied with all their columns, see
+    // `ColumnarToRowExec.executeWithFilter`. The transition is the child of this filter under
+    // NO_CODEGEN or after a compiled stage falls back at run time. When whole-stage codegen leaves
+    // out only this filter, the transition sits in a stage of its own, which this skips, so that
+    // stage reports no pipeline time.
     child match {
       case transition: ColumnarToRowExec if transition.hasNormalizedFileInput =>
-        // The interpreted filter runs on the batch rows of the normalizing scan below before they
-        // are copied, so a row it rejects has only the CHAR/VARCHAR values the filter reads
-        // normalized or checked, and only the rows it keeps are copied with all their columns, see
-        // `ColumnarToRowExec.executeWithFilter`.
+        transition.executeWithFilter(evaluatorFactory)
+      case WholeStageCodegenExec(transition: ColumnarToRowExec)
+          if transition.hasNormalizedFileInput =>
         transition.executeWithFilter(evaluatorFactory)
       case _ if conf.usePartitionEvaluator =>
         child.execute().mapPartitionsWithEvaluator(evaluatorFactory)

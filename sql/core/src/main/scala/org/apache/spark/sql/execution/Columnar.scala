@@ -89,8 +89,9 @@ case class ColumnarToRowExec(child: SparkPlan)
     case _ => None
   }
 
-  // On fallback, filter the row view before copying it so unread columns of rejected rows
-  // are not padded or checked.
+  // A filter outside a compiled stage, after a fallback or in a plan that whole-stage codegen
+  // does not compile it into, filters the row view before copying it so unread columns of
+  // rejected rows are not padded or checked, see `FilterExec.doExecute`.
   private[execution] def hasNormalizedFileInput: Boolean =
     fileScanInput.exists(_.normalizesColumnarValues)
 

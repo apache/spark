@@ -162,8 +162,9 @@ private[sql] case class CharVarcharReadNormalization(
    * (`filtersBeforeChecks`, see `FileSourceStrategy.hasFiltersBeforeChecks`), or when whole-stage
    * code generation does not compile its filter (not `filterCompiles`), so that it can explicitly
    * apply the filter's conjuncts on raw values first. Padding cannot fail, so a scan that pads
-   * does not need that; under a filter that is not compiled, it then pads every value of the rows
-   * it reads.
+   * does not need that: under a filter that is not compiled, the filter reads each batch row
+   * before the row is copied, so the scan pads only the values the filter reads in the rows it
+   * rejects.
    */
   def supportsColumnar(filtersBeforeChecks: Boolean, filterCompiles: Boolean): Boolean = {
     isTopLevel &&

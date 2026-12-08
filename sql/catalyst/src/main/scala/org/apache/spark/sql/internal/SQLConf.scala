@@ -8914,10 +8914,15 @@ object SQLConf {
         "code generation. A batch scan can offer storage filters on columns it does not " +
         "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
         "semantics, when it must evaluate filters before the length checks or whole-stage code " +
-        "generation does not compile the filter above it. When whole-stage code generation " +
-        "does not compile that filter, a batch scan that pads values pads every value of the " +
-        "rows it reads, including the rows the filter rejects. The metadata-only optimization " +
-        "does not answer from a normalized partition column.")
+        "generation is not planned for the filter above it, for example when whole-stage code " +
+        "generation is off or the filter holds an expression without code generation. In a row " +
+        "that the filter above a batch scan rejects, the scan normalizes only the values the " +
+        "filter reads: a compiled filter reads batch values on demand, and a filter that " +
+        "whole-stage code generation is not planned for reads each batch row before the row is " +
+        "copied. So does the filter of a stage that falls back at run time, because its code " +
+        "fails to compile or exceeds spark.sql.codegen.hugeMethodLimit, and the scan keeps " +
+        "returning batches then. The metadata-only optimization does not answer from a " +
+        "normalized partition column.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
