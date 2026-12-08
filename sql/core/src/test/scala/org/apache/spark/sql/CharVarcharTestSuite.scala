@@ -4364,6 +4364,16 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
   }
 }
 
+/**
+ * Runs the file source tests with the scan that normalizes the CHAR and VARCHAR values it
+ * returns, see spark.sql.charVarchar.readSideInScan.enabled.
+ */
+class FileSourceCharVarcharScanTestSuite extends FileSourceCharVarcharTestSuite {
+  override protected def sparkConf: SparkConf = {
+    super.sparkConf.set(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key, "true")
+  }
+}
+
 @DataSourceV2Test
 class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
   with SharedSparkSession {

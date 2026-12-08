@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Spark Security
 title: Security
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -690,8 +689,8 @@ replaced with one of the above namespaces.
     <td>false</td>
     <td>
       Whether to use OpenSSL for cryptographic operations instead of the JDK SSL provider.
-      This setting requires the `certChain` and `privateKey` settings to be set.
-      This takes precedence over the `keyStore` and `trustStore` settings if both are specified.
+      This setting requires the <code>certChain</code> and <code>privateKey</code> settings to be set.
+      This takes precedence over the <code>keyStore</code> and <code>trustStore</code> settings if both are specified.
       If the OpenSSL library is not available at runtime, we will fall back to the JDK provider.
     </td>
     <td>rpc</td>

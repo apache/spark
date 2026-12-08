@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharReadNormalization, DateTimeUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.internal.SQLConf
@@ -168,7 +168,12 @@ case class OptimizeMetadataOnlyQuery(catalog: SessionCatalog) extends Rule[Logic
         case l @ LogicalRelationWithTable(fsRelation: HadoopFsRelation, _)
             if fsRelation.partitionSchema.nonEmpty =>
           val partAttrs = AttributeSet(getPartitionAttrs(fsRelation.partitionSchema.map(_.name), l))
-          Some((partAttrs, l))
+          // A normalized CHAR/VARCHAR partition column is not answered from the raw partition
+          // metadata, which holds the values as stored in the directory names. Leaving it out of
+          // the partition attributes rejects only the queries that read it.
+          val normalizedAttrs = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
+            CharVarcharReadNormalization.ofRelation(l.charVarcharReadMode, l.output), l.output))
+          Some((partAttrs -- normalizedAttrs, l))
 
         case relation: HiveTableRelation if relation.tableMeta.partitionColumnNames.nonEmpty =>
           val partAttrs = AttributeSet(
