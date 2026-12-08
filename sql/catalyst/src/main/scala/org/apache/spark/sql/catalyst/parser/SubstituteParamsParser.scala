@@ -18,7 +18,7 @@ package org.apache.spark.sql.catalyst.parser
 
 import scala.collection.mutable
 
-import org.antlr.v4.runtime.{CharStreams, CommonTokenStream}
+import org.antlr.v4.runtime.{CharStreams, CommonTokenStream, Token}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
@@ -74,6 +74,11 @@ class SubstituteParamsParser extends Logging {
 
     // Quick pre-check: if there are no parameter markers in the text, skip parsing entirely
     if (!sqlText.contains("?") && !sqlText.contains(":")) {
+      return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
+    }
+    // The characters can also be in literals, comments, quoted identifiers, `::` casts and URIs,
+    // so check the tokens before the more costly parse.
+    if (!SubstituteParamsParser.hasParameterMarkerTokens(sqlText)) {
       return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
     }
 
@@ -323,6 +328,34 @@ class SubstituteParamsParser extends Logging {
 object SubstituteParamsParser {
   /** Singleton instance for convenience */
   private val instance = new SubstituteParamsParser()
+
+  /**
+   * Returns false only if `sqlText` has no parameter marker, which skips parsing it. Every
+   * parameter marker starts with a `:`, `?` or QUESTION_WITH_OPTIONAL_REFERENCES token, so a `:`
+   * or `?` in a string literal, a comment, a backquoted identifier, a `::` cast or a URI is not a
+   * marker. The statement is parsed again after the substitution, which reports its syntax errors
+   * as this parse would. An unclosed bracketed comment is reported by the full path as before.
+   *
+   * Lexes with its own lexer and stops at the first such token. The parse must not read these
+   * tokens: the lexer has parser-driven state (`complex_type_level_counter`, which decides whether
+   * `>>` is one token), so lexing ahead of the parse can split a token the parse would read whole.
+   * That state never changes how `:` or `?` are lexed, so the check itself is not affected.
+   */
+  private def hasParameterMarkerTokens(sqlText: String): Boolean = {
+    val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
+    AbstractParser.configureLexer(lexer, SQLConf.get)
+    lexer.removeErrorListeners()
+    lexer.addErrorListener(ParseErrorListener)
+    var tokenType = lexer.nextToken().getType
+    while (tokenType != Token.EOF) {
+      if (tokenType == SqlBaseLexer.COLON || tokenType == SqlBaseLexer.QUESTION ||
+          tokenType == SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES) {
+        return true
+      }
+      tokenType = lexer.nextToken().getType
+    }
+    lexer.has_unclosed_bracketed_comment
+  }
 
   def substitute(
       sqlText: String,

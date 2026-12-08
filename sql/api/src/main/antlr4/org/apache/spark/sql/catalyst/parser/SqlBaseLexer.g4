@@ -198,7 +198,7 @@ import java.util.Deque;
       case DOUBLEQUOTED_STRING:
         return double_quoted_identifiers;
       default:
-        // The keywords are the tokens from ABSENT to ZONE, see `ParserUtils.toExprAlias()`.
+        // The keywords are the tokens from ABSENT to ZONE, see the NOTE before the keywords.
         if (previousTokenType < ABSENT || previousTokenType > ZONE) {
           return false;
         }
@@ -221,7 +221,8 @@ BANG: '!';
 
 // NOTE: If you add a new token in the list below, you should update the list of keywords
 // and reserved tag in `docs/sql-ref-ansi-compliance.md#sql-keywords`, and
-// modify `ParserUtils.toExprAlias()` which assumes all keywords are between `ABSENT` and `ZONE`.
+// modify `ParserUtils.toExprAlias()` and `isOptionalReferenceMarker()` above, which assume all
+// keywords are between `ABSENT` and `ZONE`.
 
 //============================
 // Start of the keywords list

@@ -3006,4 +3006,35 @@ class ParametersSuite extends SharedSparkSession {
       case _ =>
     }
   }
+
+  test("a statement whose ':' and '?' are not parameter markers runs without parameters") {
+    val query = "SELECT ':' AS c, 'a?b' AS d, `x:y` FROM VALUES (1) AS t(`x:y`) -- p:q?"
+    checkAnswer(spark.sql(query), Row(":", "a?b", 1))
+    checkAnswer(spark.sql(query, Map.empty[String, Any]), Row(":", "a?b", 1))
+    checkAnswer(spark.sql(query, Map("p" -> 1)), Row(":", "a?b", 1))
+    checkAnswer(
+      spark.sql("""EXECUTE IMMEDIATE "SELECT 'x:y' AS c, 'a?b' AS d -- p:q?" USING 1 AS p"""),
+      Row("x:y", "a?b"))
+  }
+
+  test("a parameter marker after STRUCT<> is substituted before a shift operator") {
+    checkAnswer(
+      spark.sql("SELECT CAST(NULL AS STRUCT<>) AS s, :p >> 1 AS v", Map("p" -> 8)),
+      Row(null, 4))
+    checkAnswer(
+      spark.sql("SELECT CAST(NULL AS STRUCT<>) AS s, 8 >>> 1 AS v WHERE 1 = :p", Map("p" -> 1)),
+      Row(null, 4))
+  }
+
+  test("a syntax error in a parameterized statement without markers has the statement context") {
+    // Without a ':' or '?' token, the statement is not parsed for parameter markers, so the
+    // syntax error comes from the main parse, as for a statement without any ':' or '?'.
+    Seq("SELECT ':' +", "SELECT 1 +").foreach { query =>
+      checkError(
+        exception = intercept[ParseException](spark.sql(query, Map("p" -> 1))),
+        condition = "PARSE_SYNTAX_ERROR",
+        parameters = Map("error" -> "end of input", "hint" -> ""),
+        context = ExpectedContext(fragment = query, start = 0, stop = query.length - 1))
+    }
+  }
 }
