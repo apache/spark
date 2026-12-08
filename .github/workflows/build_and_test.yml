@@ -165,7 +165,7 @@ jobs:
               docker=false
             fi
             buf=true
-            ui=true
+            ui=`./dev/is-changed.py -m ui-test`
             docs=true
             # The scheduled Java 25 builds cover the whole build. On PRs, run this job only
             # when the native data source tests, which are skipped before Java 22, are affected.
@@ -1357,7 +1357,7 @@ jobs:
     # `ubuntu-slim` is lighter than `ubuntu-latest`.
     # Please see https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job#standard-github-hosted-runners-for-public-repositories
     runs-on: ubuntu-slim
-    timeout-minutes: 120
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Use Node.js
@@ -1366,10 +1366,7 @@ jobs:
           node-version: 24.13.0
           cache: 'npm'
           cache-dependency-path: ui-test/package-lock.json
-      - run: |
-          cd ui-test
-          npm install --save-dev
-          node --experimental-vm-modules node_modules/.bin/jest
+      - run: ./ui-test/run-tests
 
   rust-sdk:
     needs: [precondition]

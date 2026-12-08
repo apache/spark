@@ -138,10 +138,6 @@ ignored_file_patterns = (
     "/conf/",
     # Binder infra. CI does not test this.
     "/binder/",
-    # UI test harness files. UI tests are typically triggered by the
-    # `precondition` job regardless of modifications to these files. Nested
-    # files under `ui-test/` are not ignored because `lint-js` claims them.
-    "/ui-test/*",
 )
 
 
@@ -987,6 +983,7 @@ pyspark_structured_streaming = Module(
         "pyspark.sql.tests.streaming.test_streaming_kafka_rtm",
         "pyspark.sql.tests.streaming.test_streaming_listener",
         "pyspark.sql.tests.streaming.test_streaming_offline_state_repartition",
+        "pyspark.sql.tests.streaming.test_streaming_query_validation",
         "pyspark.sql.tests.pandas.test_pandas_grouped_map_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state",
         "pyspark.sql.tests.pandas.streaming.test_pandas_transform_with_state_checkpoint_v2",
@@ -1951,6 +1948,7 @@ build = Module(
         "build/",
         "dev/deps/",
         "project/",
+        "tools/",
         r".*pom\.xml$",
         r"\.mvn/",
         r"\.sbtopts$",
@@ -1972,9 +1970,7 @@ lint_js = Module(
         r"dev/lint-js$",
         r"dev/eslint\.js$",
         r"dev/package(-lock)?\.json$",
-        # Broader than the lint targets so nested files do not fall through to
-        # the root module. Direct children of ui-test/ stay ignored above.
-        r"ui-test/",
+        r"ui-test/tests/.*\.js$",
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-js")],
@@ -2018,6 +2014,19 @@ lint_agent_docs = Module(
     # Agent docs are ignored so that editing one doesn't select the modules that own its
     # directory. Only this module needs to see them.
     match_ignored_files=True,
+)
+
+ui_test = Module(
+    name="ui-test",
+    dependencies=[],
+    source_file_regexes=[
+        r"ui-test/",
+        r"core/src/main/resources/org/apache/spark/ui/static/",
+        # csp-compliance.test.js scans every CSS and Scala file in the repo.
+        r".*\.css$",
+        r".*\.scala$",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("ui-test/run-tests")],
 )
 
 yarn = Module(

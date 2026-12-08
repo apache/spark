@@ -52,6 +52,8 @@ abstract class PythonDataSourceSuiteBase
       |        yield (2, partition.value)
       |""".stripMargin
   protected val staticSourceName = "custom_source"
+  // A static data source that implements `lookupReader()` but not `reader()`.
+  protected val staticLookupOnlySourceName = "custom_lookup_only_source"
   protected var tempDir: File = _
 
   override def beforeAll(): Unit = {
@@ -81,6 +83,24 @@ abstract class PythonDataSourceSuiteBase
     assert(packageDir.mkdir())
     Utils.tryWithResource(
       new FileWriter(new File(packageDir, "__init__.py")))(_.write(dataSourceScript))
+    val lookupOnlyPackageDir = new File(tempDir, "pyspark_mylookuponlysource")
+    assert(lookupOnlyPackageDir.mkdir())
+    Utils.tryWithResource(new FileWriter(new File(lookupOnlyPackageDir, "__init__.py")))(
+      _.write(
+        s"""
+           |from pyspark.sql.datasource import DataSource
+           |
+           |class DefaultSource(DataSource):
+           |    def schema(self) -> str:
+           |        return "id BIGINT"
+           |
+           |    def lookupReader(self, schema):
+           |        raise NotImplementedError
+           |
+           |    @classmethod
+           |    def name(cls):
+           |        return "$staticLookupOnlySourceName"
+           |""".stripMargin))
     // So Spark Session initialization can lookup this temporary directory.
     DataSourceManager.dataSourceBuilders = None
     PythonUtils.additionalTestingPath = Some(tempDir.toString)
