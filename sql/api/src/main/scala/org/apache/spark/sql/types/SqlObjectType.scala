@@ -17,10 +17,13 @@
 
 package org.apache.spark.sql.types
 
+import java.util.Locale
+
 import org.json4s.JsonDSL._
 
 import org.apache.spark.annotation.Unstable
 import org.apache.spark.sql.catalyst.util.StringConcat
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SqlApiConf
 import org.apache.spark.util.SparkStringUtils
 
@@ -31,6 +34,22 @@ import org.apache.spark.util.SparkStringUtils
  */
 @Unstable
 case class SqlObjectType(fields: Array[StructField]) extends DataType {
+
+  // Checked in the constructor so that every path (parser, JSON, copy, file readers) validates
+  // attribute names under the session's resolver.
+  {
+    val caseSensitive = SqlApiConf.get.caseSensitiveAnalysis
+    val seen = new java.util.HashSet[String]()
+    fields.zipWithIndex.foreach { case (field, i) =>
+      if (field.name.isEmpty) {
+        throw DataTypeErrors.objectEmptyAttributeNameError(i + 1, this)
+      }
+      val key = if (caseSensitive) field.name else field.name.toLowerCase(Locale.ROOT)
+      if (!seen.add(key)) {
+        throw DataTypeErrors.objectDuplicateAttributeError(field.name, this)
+      }
+    }
+  }
 
   override def equals(that: Any): Boolean = that match {
     case SqlObjectType(otherFields) =>

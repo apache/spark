@@ -7712,6 +7712,18 @@
     ],
     "sqlState" : "42826"
   },
+  "OBJECT_DUPLICATE_ATTRIBUTE" : {
+    "message" : [
+      "Duplicate attribute name <attributeName> in <objectType>. OBJECT attribute names must be unique."
+    ],
+    "sqlState" : "42711"
+  },
+  "OBJECT_EMPTY_ATTRIBUTE_NAME" : {
+    "message" : [
+      "The attribute at position <attributePosition> in <objectType> has an empty name. OBJECT attribute names must not be empty."
+    ],
+    "sqlState" : "42602"
+  },
   "OPERATION_CANCELED" : {
     "message" : [
       "Operation has been canceled."

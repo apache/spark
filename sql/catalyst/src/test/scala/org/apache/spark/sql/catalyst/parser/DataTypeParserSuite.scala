@@ -21,6 +21,7 @@ import org.antlr.v4.runtime.{CharStreams, CommonToken, CommonTokenStream, Parser
 import org.antlr.v4.runtime.tree.TerminalNodeImpl
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkIllegalArgumentException}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.errors.DataTypeErrors
@@ -262,6 +263,77 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     assert(!SQLConf.get.contains(SQLConf.OBJECT_TYPE_ENABLED.key))
     gated.foreach(s => checkDisabled(CatalystSqlParser.parseDataType(s)))
     checkDisabled(DataType.fromDDL("object<a int>"))
+  }
+
+  test("SPARK-62156: OBJECT attribute names must be non-empty and unique") {
+    def checkDuplicate(sql: String, name: String, objectType: String): Unit = checkError(
+      exception = intercept[AnalysisException](parse(sql)),
+      condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+      parameters = Map("attributeName" -> s"`$name`", "objectType" -> ("\"" + objectType + "\"")))
+    def checkEmpty(f: => Any, position: Int, objectType: String): Unit = checkError(
+      exception = intercept[AnalysisException](f),
+      condition = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+      parameters = Map(
+        "attributePosition" -> position.toString, "objectType" -> ("\"" + objectType + "\"")))
+    val dupType = "OBJECT<a: INT, A: STRING>"
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      // Both spellings, nested OBJECTs and OBJECTs nested in other types.
+      checkDuplicate("object<a int, A string>", "A", dupType)
+      checkDuplicate("OBJECT<a: INT, A: STRING>", "A", dupType)
+      checkDuplicate("object<a int, b int, a: int>", "a", "OBJECT<a: INT, b: INT, a: INT>")
+      checkDuplicate("object<o: object<a int, A string>>", "A", dupType)
+      checkDuplicate("object<o object<x int>, O object<y int>>", "O",
+        "OBJECT<o: OBJECT<x: INT>, O: OBJECT<y: INT>>")
+      checkDuplicate("struct<s: array<object<a int, A string>>>", "A", dupType)
+      checkDuplicate("map<string, object<a: int, A: string>>", "A", dupType)
+      checkError(
+        exception = intercept[AnalysisException](DataType.fromDDL("object<a int, A string>")),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map("attributeName" -> "`A`", "objectType" -> ("\"" + dupType + "\"")))
+      checkError(
+        exception = intercept[AnalysisException](
+          StructType.fromDDL("o object<a: int, A: string>")),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map("attributeName" -> "`A`", "objectType" -> ("\"" + dupType + "\"")))
+      // Quoted empty identifiers, in both spellings.
+      checkEmpty(parse("object<`` int>"), 1, "OBJECT<``: INT>")
+      checkEmpty(parse("object<a: int, ``: string>"), 2, "OBJECT<a: INT, ``: STRING>")
+      checkEmpty(parse("object<o: object<``: int>>"), 1, "OBJECT<``: INT>")
+      checkEmpty(DataType.fromDDL("object<a int, `` int>"), 2, "OBJECT<a: INT, ``: INT>")
+      // OBJECT<> is allowed.
+      assert(parse("object<>") === SqlObjectType(Array.empty))
+      assert(parse("object<o: object<>, p object<>>") === SqlObjectType(Array(
+        StructField("o", SqlObjectType(Array.empty)),
+        StructField("p", SqlObjectType(Array.empty)))))
+      // STRUCT is unchanged.
+      assert(parse("struct<a int, A string, a: int, ``: int>").asInstanceOf[StructType]
+        .fieldNames.toSeq === Seq("a", "A", "a", ""))
+    }
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(parse("object<a int, A: string>") === SqlObjectType(Array(
+        StructField("a", IntegerType), StructField("A", StringType))))
+      assert(DataType.fromDDL("object<o: object<a int, A int>>").isInstanceOf[SqlObjectType])
+      checkDuplicate("object<A: int, A string>", "A", "OBJECT<A: INT, A: STRING>")
+      checkEmpty(parse("object<``: int>"), 1, "OBJECT<``: INT>")
+    }
+    // The feature flag is checked before the attribute names.
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq("object<a int, A int>", "object<`` int>").foreach { s =>
+        checkError(
+          exception = intercept[SparkException](parse(s)),
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = Map(
+            "featureName" -> "OBJECT type",
+            "configKey" -> "spark.sql.objectType.enabled",
+            "configValue" -> "true"))
+      }
+    }
   }
 
   test("Do not print empty parentheses for no params") {
