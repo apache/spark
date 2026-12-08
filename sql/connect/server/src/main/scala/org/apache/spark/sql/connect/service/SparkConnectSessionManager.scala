@@ -452,8 +452,7 @@ class SparkConnectSessionManager extends Logging {
       try {
         shutdownSessionHolder(sessionHolder)
       } catch {
-        case NonFatal(ex) =>
-          logWarning(s"Unexpected exception closing session ${sessionHolder.key}", ex)
+        case NonFatal(ex) => logWarning("Unexpected exception closing session", ex)
       }
     })
     closedSessionsCache.invalidateAll()
