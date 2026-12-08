@@ -429,17 +429,39 @@ class BFS private[graph] (private val graph: GraphFrame) {
       val storage = newCheckpointer(spark, GraphConf.staticDataMode(spark))
       // The paths and the visited vertices of the current hop, checkpointed.
       val state = mutable.Set.empty[DataFrame]
+      var result: Option[DataFrame] = None
       try {
-        searchPaths(storage, state, starts, edges, to)
+        result = Some(searchPaths(storage, state, starts, edges, to))
+        result.get
       } finally {
-        // `releaseResult` logs only non-fatal errors, e.g. not an interrupt.
         try {
-          state.foreach(GraphCheckpointer.releaseResult)
-        } finally {
-          storage.close()
+          try {
+            releaseAll(state.toList)
+          } finally {
+            storage.close()
+          }
+        } catch {
+          // The caller cannot release a result that is not returned.
+          case e: Throwable =>
+            result.foreach(GraphCheckpointer.releaseResult)
+            throw e
         }
       }
     }
+  }
+
+  /**
+   * Releases the checkpoints, each in its own `finally`: `releaseResult` logs only non-fatal
+   * errors, and an interrupt, for example when a streaming query stops, must not skip the others.
+   */
+  private def releaseAll(checkpoints: List[DataFrame]): Unit = checkpoints match {
+    case head :: tail =>
+      try {
+        GraphCheckpointer.releaseResult(head)
+      } finally {
+        releaseAll(tail)
+      }
+    case Nil =>
   }
 
   /**
@@ -479,9 +501,11 @@ class BFS private[graph] (private val graph: GraphFrame) {
       checkpointed
     }
 
+    // Removed from `state` only once it is released: if the release throws, for example on an
+    // interrupt, the cleanup of `search` releases it.
     def release(df: DataFrame): Unit = {
-      state -= df
       GraphCheckpointer.releaseResult(df)
+      state -= df
     }
 
     var paths = checkpoint(starts.select(col(ID).as(vertexId(0))))
