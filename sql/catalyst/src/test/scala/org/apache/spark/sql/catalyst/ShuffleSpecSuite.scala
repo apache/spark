@@ -116,6 +116,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(unbucketed.reducers(unbucketed).isEmpty)
   }
 
+
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()
@@ -214,6 +215,10 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
           SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
         assert(left.partitioning.mayCoPartition(left.distribution))
         assert(left.pairedProjections(byBucket).isEmpty)
+        // The mirror is refused by the check on `other`'s projection alone: only `left` is
+        // projected there, and it is the side whose cluster key the projection drops. Asserting
+        // it keeps a failure signal on the second admission check.
+        assert(byBucket.pairedProjections(left).isEmpty)
         assert(left.pairedProjections(both) === Some((left, both)))
       }
 

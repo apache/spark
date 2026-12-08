@@ -3159,9 +3159,15 @@ object SQLConf {
         "the case where the operation's keys are a subset of the partition keys of the source " +
         "tables. At planning time, Spark will group the partitions by only those keys that are " +
         "in the operation's keys. That is currently enabled only if " +
-        s"${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key} is false. This config also gates " +
-        "grouping a partitioning whose keys collapsed, that is, where a projection or a " +
-        "reduction mapped keys that were distinct in the source onto the same key, so that " +
+        s"${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key} is false. The two sides of a join " +
+        "can also be paired on the partition keys they share, with one side's keys reordered or " +
+        "positions the other side does not have dropped, even where the operation's keys " +
+        "include every partition column; the operation then runs on the partitions of the kept " +
+        "layout, which can be fewer than a shuffle would give. A position that is the only " +
+        "coverage of an operation key is dropped only if " +
+        s"${V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key} is false. This config " +
+        "also gates grouping a partitioning whose keys collapsed, that is, where a projection " +
+        "or a reduction mapped keys that were distinct in the source onto the same key, so that " +
         "grouping them would produce a partition larger than any the source declared. That " +
         s"applies regardless of ${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key}. It does not " +
         "apply to duplicate keys the source itself reported, which are grouped without this config."

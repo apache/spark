@@ -3740,6 +3740,81 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62737: a bucket position pairs with a bucket position over a plain function") {
+    // `l` reports `bucket(4, ts)` and `r` reports `days(ts)` first and then the same bucket. Only
+    // the bucket pair lines the two sides up, so the pair is planned with `r` projected onto its
+    // bucket position, dropping the `days` position it cannot meet.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("ts", TimestampType), Column.create("v", LongType)),
+        Array(bucket(4, "ts")))
+      sql("INSERT INTO testcat.ns.l VALUES " +
+        "(cast('2020-01-01 00:00:00' as timestamp), 10), " +
+        "(cast('2020-01-02 00:00:00' as timestamp), 20)")
+      createTable("r", Array(Column.create("ts", TimestampType), Column.create("w", LongType)),
+        Array(days("ts"), bucket(4, "ts")))
+      sql("INSERT INTO testcat.ns.r VALUES " +
+        "(cast('2020-01-01 00:00:00' as timestamp), 100), " +
+        "(cast('2020-01-03 00:00:00' as timestamp), 300)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+        val df = sql("SELECT l.ts, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r ON l.ts = r.ts")
+        checkAnswer(df, Seq(Row(Timestamp.valueOf("2020-01-01 00:00:00"), 10L, 100L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"the bucket positions pair:\n$plan")
+        assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(Seq(1)),
+          s"`r` is projected onto its bucket position:\n$plan")
+      }
+    }
+  }
+
+  test("SPARK-62737: a projection that drops a join key on the other side is refused") {
+    // `l` reports `bucket(4, a)` and `r` reports `[bucket(4, x), bucket(4, y)]`, and the join
+    // names both `x` and `y` against `a`, so both layouts cover their side's cluster keys as they
+    // stand. The matching keeps the first position of `r`, which drops `y`: only the check on
+    // `r`'s projection refuses the pair, and the join shuffles.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("v", LongType)),
+        Array(bucket(4, "a")))
+      sql("INSERT INTO testcat.ns.l VALUES (1, 10), (2, 20)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("y", LongType),
+        Column.create("w", LongType)), Array(bucket(4, "x"), bucket(4, "y")))
+      sql("INSERT INTO testcat.ns.r VALUES (1, 1, 100), (2, 2, 200), (4, 4, 400)")
+      val query = s"${selectWithMergeJoinHint("l", "r")} l.a, l.v, r.w FROM testcat.ns.l l " +
+        "JOIN testcat.ns.r r ON l.a = r.x AND l.a = r.y"
+      val expected = Seq(Row(1L, 10L, 100L), Row(2L, 20L, 200L))
+
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).size === 2,
+          s"the projection would leave `y` uncovered, so the pair is refused:\n$plan")
+        assert(collectAllGroupPartitions(plan).isEmpty,
+          s"no pair is planned on the projection:\n$plan")
+      }
+
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty,
+          s"without the requirement the pair is planned:\n$plan")
+        assert(collectAllGroupPartitions(plan).flatMap(_.joinKeyPositions) === Seq(Seq(0)),
+          s"`r` is projected onto `bucket(4, x)`:\n$plan")
+      }
+    }
+  }
+
   test("SPARK-62737: a pair is reordered onto the other side's order") {
     // `l` reports `[a, bucket(4, b)]` and `r` the same two keys the other way round,
     // `[bucket(4, y), x]`. Neither side drops a position, so the default co-partition key
@@ -3799,6 +3874,41 @@ class KeyGroupedPartitioningSuite
         assert(groupings.toSet === Set((None, Some(SPLIT_FOR_JOIN)),
           (Some(Seq(1, 0)), Some(REPLICATED_FOR_JOIN))),
           s"`l` is spread and the reordered `r` is repeated:\n$plan")
+        assert(satisfiesRequirements(plan))
+      }
+    }
+  }
+
+  test("SPARK-62737: a reordered side that is spread feeds the expected key counts") {
+    // `r` is the larger table, so partially clustered distribution spreads the reordered `r` and
+    // repeats `l`'s group. The expected key counts read `r`'s projected positions, and key
+    // (x, y) = (1, 2), held in three splits, tells the projected column order from `r`'s own.
+    withTable("testcat.ns.l", "testcat.ns.r") {
+      createTable("l", Array(Column.create("a", LongType), Column.create("b", LongType),
+        Column.create("v", LongType)), Array(identity("a"), bucket(4, "b")))
+      sql("INSERT INTO testcat.ns.l VALUES (1, 2, 10), (3, 4, 30)")
+      createTable("r", Array(Column.create("x", LongType), Column.create("y", LongType),
+        Column.create("w", LongType)), Array(bucket(4, "y"), identity("x")))
+      sql("INSERT INTO testcat.ns.r VALUES (1, 2, 100), (1, 2, 101), (1, 2, 102), (3, 4, 300)")
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+        val df = sql("SELECT l.a, l.v, r.w FROM testcat.ns.l l JOIN testcat.ns.r r " +
+          "ON l.a = r.x AND l.b = r.y")
+        checkAnswer(df, Seq(Row(1L, 10L, 100L), Row(1L, 10L, 101L), Row(1L, 10L, 102L),
+          Row(3L, 30L, 300L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
+        val groupings = collectAllGroupPartitions(plan)
+        assert(groupings.map(g => (g.joinKeyPositions, g.ungroupingOrigin)).toSet ===
+          Set((None, Some(REPLICATED_FOR_JOIN)), (Some(Seq(1, 0)), Some(SPLIT_FOR_JOIN))),
+          s"`l` is repeated and the reordered `r` is spread:\n$plan")
+        // Key (1, 2) holds three of `r`'s splits, so the expected counts give four partitions in
+        // all; reading `r`'s own column order would count one for that key and fail here.
+        assert(groupings.forall(_.outputPartitioning.numPartitions === 4),
+          s"the expected counts read `r`'s projected keys:\n$plan")
         assert(satisfiesRequirements(plan))
       }
     }
