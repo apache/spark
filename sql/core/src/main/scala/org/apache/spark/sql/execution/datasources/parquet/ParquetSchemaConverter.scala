@@ -430,8 +430,19 @@ class ParquetToSparkSchemaConverter(
         .getOrElse(converted.sparkType)
     }
 
-    Option(field.getLogicalTypeAnnotation).fold(
-      convertInternal(groupColumn, sparkReadType.map(_.asInstanceOf[StructType]))) {
+    Option(field.getLogicalTypeAnnotation).fold {
+      sparkReadType match {
+        case Some(requestedType @ StructLike(fields)) =>
+          val converted = convertInternal(groupColumn, Some(StructType(fields)))
+          requestedType match {
+            case _: SqlObjectType =>
+              val convertedFields = converted.sparkType.asInstanceOf[StructType].fields
+              converted.copy(sparkType = SqlObjectType(convertedFields))
+            case _ => converted
+          }
+        case _ => convertInternal(groupColumn)
+      }
+    } {
       case v: VariantLogicalTypeAnnotation if v.getSpecVersion == 1 =>
         if (ignoreVariantAnnotation) {
           convertInternal(groupColumn)
@@ -932,7 +943,7 @@ class SparkToParquetSchemaConverter(
         }
         group.named(field.name)
 
-      case StructType(fields) =>
+      case StructLike(fields) =>
         fields.foldLeft(Types.buildGroup(repetition)) { (builder, field) =>
           builder.addField(convertField(field, inShredded))
         }.named(field.name)
@@ -970,7 +981,7 @@ private[sql] object ParquetSchemaConverter {
    */
   def isComplexType(dataType: DataType): Boolean = {
     dataType match {
-      case _: ArrayType | _: MapType | _: StructType => true
+      case _: ArrayType | _: MapType | StructLike(_) => true
       case _ => false
     }
   }

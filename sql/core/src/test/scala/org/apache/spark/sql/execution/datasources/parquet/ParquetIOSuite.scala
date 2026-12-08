@@ -53,11 +53,12 @@ import org.apache.parquet.io.api.{Binary, RecordConsumer}
 import org.apache.parquet.schema.{MessageType, MessageTypeParser}
 import org.apache.parquet.schema.PrimitiveComparator.UNSIGNED_LEXICOGRAPHICAL_BINARY_COMPARATOR
 import org.mockito.ArgumentCaptor
-import org.mockito.Mockito.{mock, times, verify}
+import org.mockito.Mockito.{inOrder, mock, times, verify}
 import org.scalatest.concurrent.{Signaler, ThreadSignaler}
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, SparkUpgradeException, TestUtils}
+import org.apache.spark.paths.SparkPath
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
@@ -65,7 +66,8 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow,
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeConstants, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.localTime
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
-import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
+import org.apache.spark.sql.execution.datasources.{
+  FileFormat, PartitionedFile, SQLHadoopMapReduceCommitProtocol}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -297,6 +299,153 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
 
     override protected def getWriteSupport(conf: Configuration): WriteSupport[InternalRow] =
       new ParquetWriteSupport
+  }
+
+  test("OBJECT nested nullable rows use STRUCT Parquet group layout") {
+    val innerObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(StructField("nested", innerObject)))
+    val objectSchema = StructType(Seq(StructField("outer", outerObject)))
+    val innerStruct = StructType(Seq(StructField("leaf", IntegerType)))
+    val outerStruct = StructType(Seq(StructField("nested", innerStruct)))
+    val structSchema = StructType(Seq(StructField("outer", outerStruct)))
+    val rows = Seq(
+      InternalRow(null),
+      InternalRow(InternalRow(null)),
+      InternalRow(InternalRow(InternalRow(null))),
+      InternalRow(InternalRow(InternalRow(7))))
+
+    def verifyWrites(schema: StructType, objectTypeEnabled: Boolean): Unit = {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> objectTypeEnabled.toString) {
+        val support = new ParquetWriteSupport
+        support.init(parquetWriterConf(schema))
+        rows.zipWithIndex.foreach { case (row, index) =>
+          val consumer = mock(classOf[RecordConsumer])
+          support.prepareForWrite(consumer)
+          support.write(row)
+
+          val ordered = inOrder(consumer)
+          ordered.verify(consumer).startMessage()
+          if (index >= 1) {
+            ordered.verify(consumer).startField("outer", 0)
+            ordered.verify(consumer).startGroup()
+          }
+          if (index >= 2) {
+            ordered.verify(consumer).startField("nested", 0)
+            ordered.verify(consumer).startGroup()
+          }
+          if (index >= 3) {
+            ordered.verify(consumer).startField("leaf", 0)
+            ordered.verify(consumer).addInteger(7)
+            ordered.verify(consumer).endField("leaf", 0)
+          }
+          if (index >= 2) {
+            ordered.verify(consumer).endGroup()
+            ordered.verify(consumer).endField("nested", 0)
+          }
+          if (index >= 1) {
+            ordered.verify(consumer).endGroup()
+            ordered.verify(consumer).endField("outer", 0)
+          }
+          ordered.verify(consumer).endMessage()
+          ordered.verifyNoMoreInteractions()
+        }
+      }
+    }
+
+    verifyWrites(objectSchema, objectTypeEnabled = true)
+    verifyWrites(structSchema, objectTypeEnabled = false)
+
+    val parquetSchema =
+      """message root {
+        |  optional group outer {
+        |    optional group nested {
+        |      optional int32 leaf;
+        |    }
+        |  }
+        |}
+        |""".stripMargin
+    val expected = Seq(
+      Row(null),
+      Row(Row(null)),
+      Row(Row(Row(null))),
+      Row(Row(Row(7))))
+
+    import ParquetCompatibilityTest._
+    withTempDir { dir =>
+      val path = new Path(dir.toURI.toString, "nested-object.parquet").toString
+      writeDirect(path, parquetSchema,
+        { rc => rc.message {} },
+        { rc => rc.message {
+          rc.field("outer", 0) {
+            rc.group {}
+          }
+        } },
+        { rc => rc.message {
+          rc.field("outer", 0) {
+            rc.group {
+              rc.field("nested", 0) {
+                rc.group {}
+              }
+            }
+          }
+        } },
+        { rc => rc.message {
+          rc.field("outer", 0) {
+            rc.group {
+              rc.field("nested", 0) {
+                rc.group {
+                  rc.field("leaf", 0) {
+                    rc.addInteger(7)
+                  }
+                }
+              }
+            }
+          }
+        } })
+
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        withAllParquetReaders {
+          val conf = spark.sessionState.newHadoopConf()
+          val reader = new ParquetFileFormat().buildReaderWithPartitionValues(
+            spark,
+            structSchema,
+            new StructType(),
+            objectSchema,
+            Nil,
+            Map(FileFormat.OPTION_RETURNING_BATCH -> "false"),
+            conf)
+          val filePath = new Path(path)
+          val file = PartitionedFile(
+            InternalRow.empty,
+            SparkPath.fromPathString(path),
+            0,
+            filePath.getFileSystem(conf).getFileStatus(filePath).getLen)
+          val rows = reader(file).map(_.copy()).toSeq
+          val actual = rows.map { row =>
+            Row(if (row.isNullAt(0)) null else {
+              val outer = row.getStruct(0, 1)
+              Row(if (outer.isNullAt(0)) null else {
+                val nested = outer.getStruct(0, 1)
+                Row(if (nested.isNullAt(0)) null else nested.getInt(0))
+              })
+            })
+          }
+          assert(actual === expected)
+        }
+        val inferred = spark.read.parquet(path).schema
+        assert(inferred === structSchema)
+        val inferredOuter = inferred("outer").dataType.asInstanceOf[StructType]
+        assert(inferredOuter("nested").dataType.isInstanceOf[StructType])
+      }
+
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+        withAllParquetReaders {
+          val result = spark.read.schema(structSchema).parquet(path)
+          assert(result.schema === structSchema)
+          checkAnswer(result, expected)
+        }
+      }
+    }
   }
 
   test("SPARK-60321: string writer reuses the backing array of a UTF8String slice") {

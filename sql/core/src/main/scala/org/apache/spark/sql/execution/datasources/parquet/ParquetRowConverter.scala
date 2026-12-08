@@ -31,6 +31,7 @@ import org.apache.parquet.schema.{GroupType, Type, Types}
 import org.apache.parquet.schema.LogicalTypeAnnotation._
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, FIXED_LEN_BYTE_ARRAY, FLOAT, INT32, INT64, INT96}
 
+import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
@@ -137,7 +138,7 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
  *
  * @param schemaConverter A utility converter used to convert Parquet types to Catalyst types.
  * @param parquetType Parquet schema of Parquet records
- * @param catalystType Spark SQL schema that corresponds to the Parquet record type. User-defined
+ * @param catalystFields Spark SQL fields that correspond to the Parquet record type. User-defined
  *        types should have been expanded.
  * @param convertTz the optional time zone to convert to int96 data
  * @param datetimeRebaseSpec the specification of rebasing date/timestamp from Julian to Proleptic
@@ -151,13 +152,15 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
 private[parquet] class ParquetRowConverter(
     schemaConverter: ParquetToSparkSchemaConverter,
     parquetType: GroupType,
-    catalystType: StructType,
+    catalystFields: Array[StructField],
     convertTz: Option[ZoneId],
     datetimeRebaseSpec: RebaseSpec,
     int96RebaseSpec: RebaseSpec,
     updater: ParentContainerUpdater,
     catalystFieldsInFile: Option[Array[Boolean]] = None)
   extends ParquetGroupConverter(updater) with Logging {
+
+  private[this] val catalystType = StructType(catalystFields)
 
   assert(
     parquetType.getFieldCount <= catalystType.length,
@@ -549,7 +552,7 @@ private[parquet] class ParquetRowConverter(
       case t: StructType if VariantMetadata.isVariantStruct(t) =>
         new ParquetVariantConverter(t, parquetType.asGroupType(), updater)
 
-      case t: StructType =>
+      case t @ StructLike(_) =>
         ParquetRowConverter.newStructConverter(
           schemaConverter,
           parquetType.asGroupType(),
@@ -1020,7 +1023,7 @@ private[parquet] class ParquetRowConverter(
     private[this] val fileConverter = new ParquetRowConverter(
       schemaConverter,
       parquetType,
-      parquetSparkType.asInstanceOf[StructType],
+      parquetSparkType.asInstanceOf[StructType].fields,
       convertTz,
       datetimeRebaseSpec,
       int96RebaseSpec,
@@ -1159,11 +1162,15 @@ private[parquet] object ParquetRowConverter {
   private[parquet] def newStructConverter(
       schemaConverter: ParquetToSparkSchemaConverter,
       parquetType: GroupType,
-      catalystType: StructType,
+      catalystType: DataType,
       convertTz: Option[ZoneId],
       datetimeRebaseSpec: RebaseSpec,
       int96RebaseSpec: RebaseSpec,
       updater: ParentContainerUpdater): ParquetRowConverter = {
+    val catalystFields = catalystType match {
+      case StructLike(fields) => fields
+      case _ => throw SparkException.internalError(s"Expected struct-like type: $catalystType")
+    }
     val wrappedUpdater =
       if (updater.isInstanceOf[StructFieldUpdater]) {
         // The parent container is a struct.
@@ -1179,7 +1186,7 @@ private[parquet] object ParquetRowConverter {
     new ParquetRowConverter(
       schemaConverter,
       parquetType,
-      catalystType,
+      catalystFields,
       convertTz,
       datetimeRebaseSpec,
       int96RebaseSpec,

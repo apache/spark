@@ -960,6 +960,61 @@ class ParquetSchemaInferenceSuite extends ParquetSchemaTest {
 }
 
 class ParquetSchemaSuite extends ParquetSchemaTest {
+  test("OBJECT requested schema survives Parquet conversion and clipping") {
+    val innerObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(StructField("nested", innerObject)))
+    val requestedSchema = StructType(Seq(StructField("outer", outerObject)))
+    val parquetFileSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group outer {
+        |    optional int32 ignored_outer;
+        |    optional group nested {
+        |      optional int32 leaf;
+        |      optional binary ignored_inner (STRING);
+        |    }
+        |  }
+        |  optional int32 ignored_root;
+        |}
+        |""".stripMargin)
+    val expectedSchema = MessageTypeParser.parseMessageType(
+      """message spark_schema {
+        |  optional group outer {
+        |    optional group nested {
+        |      optional int32 leaf;
+        |    }
+        |  }
+        |}
+        |""".stripMargin)
+
+    val convertedForWrite = new SparkToParquetSchemaConverter(
+      writeLegacyParquetFormat = false,
+      useFieldId = false).convert(requestedSchema)
+    expectedSchema.checkContains(convertedForWrite)
+    convertedForWrite.checkContains(expectedSchema)
+
+    val clipped = ParquetReadSupport.clipParquetSchema(
+      parquetFileSchema,
+      requestedSchema,
+      caseSensitive = true,
+      useFieldId = false,
+      returnNullStructIfAllFieldsMissing = false)
+    expectedSchema.checkContains(clipped)
+    clipped.checkContains(expectedSchema)
+
+    val expanded = ParquetReadSupport.expandUDT(requestedSchema)
+    assert(expanded === requestedSchema)
+    val expandedOuter = expanded("outer").dataType.asInstanceOf[SqlObjectType]
+    assert(expandedOuter.fields.head.dataType.isInstanceOf[SqlObjectType])
+
+    val convertedForRead = new ParquetToSparkSchemaConverter()
+      .convertParquetColumn(clipped, Some(requestedSchema))
+      .sparkType
+    assert(convertedForRead === requestedSchema)
+    val convertedOuter = convertedForRead.asInstanceOf[StructType]
+      .apply("outer").dataType.asInstanceOf[SqlObjectType]
+    assert(convertedOuter.fields.head.dataType.isInstanceOf[SqlObjectType])
+  }
+
   test("DataType string parser compatibility") {
     // This is the generated string from previous versions of the Spark SQL, using the following:
     // val schema = StructType(List(
