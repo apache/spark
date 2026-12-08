@@ -803,6 +803,8 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
+    // FileSourceStrategy puts this filter directly above a scan that normalizes CHAR/VARCHAR.
+    // Only this codegen path asks the row scan for guards in compiled filter order.
     FileSourceScanExec.compiledFilterInput(child) match {
       case Some(input) => Seq(input)
       case None => child.asInstanceOf[CodegenSupport].inputRDDs()
@@ -865,6 +867,8 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     val evaluatorFactory = new FilterEvaluatorFactory(condition, child.output, numOutputRows)
     child match {
       case transition: ColumnarToRowExec if transition.hasCheckedFileInput =>
+        // Filter the scan's batch rows before copying them: a rejected row must not trigger
+        // a CHAR/VARCHAR length check on a column the interpreted filter never reads.
         transition.executeWithFilter(evaluatorFactory)
       case _ if conf.usePartitionEvaluator =>
         child.execute().mapPartitionsWithEvaluator(evaluatorFactory)
