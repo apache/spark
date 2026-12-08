@@ -71,7 +71,8 @@ public final class VariantJsonWriter {
       .build();
 
   // Kept for the life of its thread: a generator with its buffers and the bounded scratch of a
-  // ChunkedUtf8Writer, under 40 KiB in all, whatever size of value the thread has written.
+  // ChunkedUtf8Writer (64 KiB of chars, up to 64 KiB of byte chunk and 4 KiB of encoder output),
+  // about 136 KiB in all, whatever size of value the thread has written.
   private static final ThreadLocal<VariantJsonWriter> THREAD_WRITER =
       ThreadLocal.withInitial(VariantJsonWriter::new);
 

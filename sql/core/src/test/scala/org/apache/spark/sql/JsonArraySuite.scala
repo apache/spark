@@ -1868,13 +1868,14 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
 
   test("SPARK-62443: JSON_ARRAY of variants is the same with the incremental JSON writer") {
     val flag = SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED.key
-    // Short and long (past the 4096-char short-text buffer) variant objects, a non-Latin key and a
-    // supplementary char, evaluated in tasks (from a table) and folded on the driver (literals).
+    // Short and long (past the writers' 32768-char retained buffers) variant objects, a non-Latin
+    // key and a supplementary char, evaluated in tasks (from a table) and folded on the driver
+    // (literals).
     // scalastyle:off nonascii
-    val long = "\u00e9" * 5000 + new String(Character.toChars(0x1F600))
+    val long = "\u00e9" * 33000 + new String(Character.toChars(0x1F600))
     withTempView("t") {
       spark.range(3).selectExpr(
-        "parse_json(concat('{\"k\\u20ac\":\"', repeat('x', cast(id * 3000 as int)), '\"}')) AS a",
+        "parse_json(concat('{\"k\\u20ac\":\"', repeat('x', cast(id * 17000 as int)), '\"}')) AS a",
         s"""parse_json('[1,{"b":null},"$long"]') AS b""").createOrReplaceTempView("t")
       Seq("SELECT JSON_ARRAY(a, b, 1) FROM t",
         "SELECT JSON_ARRAY(a) FROM t",

@@ -56,6 +56,9 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
   private val zones = Seq(ZoneOffset.UTC, ZoneId.of("America/Los_Angeles"),
     ZoneId.of("Asia/Kolkata"), ZoneId.of("Pacific/Chatham"))
   private val reusedWriter = new VariantJsonWriter()
+  // Text up to this many chars stays in ChunkedUtf8Writer's char buffer; longer text streams.
+  private val shortChars = ChunkedUtf8Writer.SHORT_TEXT_CHARS
+  private val pastShort = shortChars + 904
 
   private def assertSameJson(v: Variant, clue: => String): Unit = zones.foreach { zone =>
     val expected = v.toJson(zone)
@@ -297,7 +300,7 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     (0 until 20000).foreach { iteration =>
       val length = iteration % 1000 match {
         case 0 => 1 << 20
-        case k if k % 50 == 0 => 4000 + random.nextInt(200)
+        case k if k % 50 == 0 => shortChars - 100 + random.nextInt(200)
         case _ => random.nextInt(300)
       }
       val chars = Array.fill(length) {
@@ -326,10 +329,10 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("ChunkedUtf8Writer.reset drops the text and a pending high surrogate") {
     val writer = new ChunkedUtf8Writer()
     // Short text stays in chars. Longer text starts streaming: the writer has encoded its first
-    // 4096 chars, and the final high surrogate waits in its short-text buffer for a char to pair
-    // with. Either way a low surrogate written after reset() must not pair with it.
-    Seq(8, 5000).foreach { n =>
-      Seq(" kept", "y" * 5000).foreach { tail =>
+    // `shortChars` chars, and the final high surrogate waits in its short-text buffer for a char to
+    // pair with. Either way a low surrogate written after reset() must not pair with it.
+    Seq(8, pastShort).foreach { n =>
+      Seq(" kept", "y" * pastShort).foreach { tail =>
         writer.write("x" * n + 0xD83D.toChar)
         writer.reset()
         writer.write(s"${0xDE00.toChar}$tail")
@@ -344,14 +347,15 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     val high = 0xD83D.toChar
     val low = 0xDE00.toChar
     for (asString <- Seq(false, true); iteration <- 0 until 3) {
-      val texts = Seq("x" * 5000 + high, s"$low${"y" * 5000}", "short", "z" * 8192)
+      val texts = Seq("x" * pastShort + high, s"$low${"y" * pastShort}", "short",
+        "z" * (2 * shortChars))
       texts.foreach { text =>
         writer.write(text)
         if (asString) {
           assert(writer.toStringAndReset() == new String(text.getBytes(UTF_8), UTF_8))
         } else {
           val bytes = writer.toByteArrayAndReset()
-          writer.write("another row" * 1000)
+          writer.write("another row" * 4000)
           writer.toByteArrayAndReset()
           assert(Arrays.equals(bytes, text.getBytes(UTF_8)), s"iteration $iteration")
         }
@@ -362,7 +366,7 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("ChunkedUtf8Writer fails text over its byte limit without an OutOfMemoryError") {
     val writer = new ChunkedUtf8Writer(5000)
     // Short text kept as chars, text past the limit at the end, and text past it while writing.
-    Seq("\u20ac" * 2000, "a" * 5500, "a" * 20000).foreach { text =>
+    Seq("\u20ac" * 2000, "a" * 5500, "a" * (shortChars + 20000)).foreach { text =>
       val e = intercept[SparkUnsupportedOperationException] {
         writer.write(text)
         writer.toByteArrayAndReset()
@@ -378,17 +382,19 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("ChunkedUtf8Writer keeps bounded reusable scratch after complete and aborted texts") {
     val writer = new ChunkedUtf8Writer()
     val initial = writer.retainedBytes()
-    // 8 KiB of chars, 4 KiB of encoder output and at most 8 KiB for the next byte chunk.
-    val maxRetained = 20 << 10
+    // 64 KiB of chars, 4 KiB of encoder output and at most 64 KiB for the next byte chunk.
+    val maxRetained = 2 * shortChars + (4 << 10) + ChunkedUtf8Writer.MAX_RETAINED_CHUNK_BYTES
+    assert(maxRetained <= (132 << 10))
     writer.write("x" * (4 << 20))
     assert(writer.toByteArrayAndReset().length == (4 << 20))
     assert(writer.retainedBytes() <= maxRetained)
-    // A chunk within the bound is kept for the next text.
-    writer.write("y" * 5000)
-    assert(writer.toByteArrayAndReset().length == 5000)
+    // A chunk within the bound, for a text past the short-text buffer, is kept for the next text.
+    val medium = shortChars + 8000
+    writer.write("y" * medium)
+    assert(writer.toByteArrayAndReset().length == medium)
     val mediumRetained = writer.retainedBytes()
     assert(mediumRetained > initial && mediumRetained <= maxRetained)
-    writer.write("y" * 5000)
+    writer.write("y" * medium)
     writer.toByteArrayAndReset()
     assert(writer.retainedBytes() == mediumRetained)
     // The entire bounded short-text buffer is reusable, including more than 2048 chars.
@@ -399,6 +405,18 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     small.write("s" * 3000)
     assert(small.toByteArrayAndReset().length == 3000)
     assert(small.retainedBytes() == initial - 2 * 256 + 2 * 3000)
+    // 30000 chars still fit the short-text buffer, without streaming, and it keeps them.
+    small.write("s" * 30000)
+    assert(small.toByteArrayAndReset().length == 30000)
+    assert(small.retainedBytes() == initial - 2 * 256 + 2 * 30000)
+    // 40000 ASCII chars stream, and their byte chunk is kept for the next text of that size.
+    small.write("t" * 40000)
+    assert(small.toByteArrayAndReset().length == 40000)
+    val retained40000 = small.retainedBytes()
+    assert(retained40000 >= 2 * 32768 + 40000, s"$retained40000 bytes kept")
+    small.write("t" * 40000)
+    assert(small.toByteArrayAndReset().length == 40000)
+    assert(small.retainedBytes() == retained40000)
     writer.write("z" * 300000)
     writer.reset()
     assert(writer.retainedBytes() <= maxRetained)
@@ -408,7 +426,9 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     // Text across each growth step of the buffer, written in pieces to fresh writers through
     // each write method.
     val random = new Random(5)
-    for (n <- Seq(1, 255, 256, 257, 511, 513, 1025, 2049, 4095, 4096, 4097); mode <- 0 until 3) {
+    val ns = Seq(1, 255, 256, 257, 511, 513, 1025, 2049, 4095, 4096, 4097, 16385, shortChars - 1,
+      shortChars, shortChars + 1)
+    for (n <- ns; mode <- 0 until 3) {
       val text = (0 until n).map(i => if (i % 7 == 0) '\u20ac' else ('a' + i % 26).toChar).mkString
       val chars = text.toCharArray
       val writer = new ChunkedUtf8Writer()
@@ -435,11 +455,12 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("ChunkedUtf8Writer.toStringAndReset returns the text written, with the same byte limit") {
-    // Around the short-text limit of 4096 chars and long text, each ending in a surrogate pair
-    // split between two writes; a reused writer starts clean after each text.
+    // Around the short-text limit and long text, each ending in a surrogate pair split between
+    // two writes; a reused writer starts clean after each text.
     val emoji = new String(Character.toChars(0x1F600))
     val writer = new ChunkedUtf8Writer()
-    for (n <- Seq(0, 1, 4094, 4095, 4096, 4097, 9000, 1 << 20)) {
+    for (n <- Seq(0, 1, shortChars - 2, shortChars - 1, shortChars, shortChars + 1,
+        shortChars + 9000, 1 << 20)) {
       val text = ("a\u00e9\u20ac" * (n / 3 + 1)).take(n) + emoji
       writer.write(text, 0, n + 1)
       writer.write(text, n + 1, 1)
@@ -449,7 +470,7 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
     val limited = new ChunkedUtf8Writer(5000)
     // Short text over the limit (6000 bytes in 2000 chars), long text over it, and text at it.
-    Seq("\u20ac" * 2000, "a" * 5500).foreach { text =>
+    Seq("\u20ac" * 2000, "a" * (shortChars + 1)).foreach { text =>
       val e = intercept[SparkUnsupportedOperationException] {
         limited.write(text)
         limited.toStringAndReset()
@@ -463,6 +484,21 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     Seq("\u20ac" * 1666, "a" * 4999).foreach { text =>
       limited.write(text)
       assert(limited.toStringAndReset() == text)
+    }
+  }
+
+  test("ChunkedUtf8Writer matches String.getBytes around its short-text bound") {
+    // Text that ends in a surrogate pair or a lone high surrogate, just under, at and over the
+    // short-text bound, written at once and in two pieces.
+    val writer = new ChunkedUtf8Writer()
+    val tails = Seq(new String(Character.toChars(0x1F600)), 0xD83D.toChar.toString)
+    for (n <- Seq(shortChars - 1, shortChars, shortChars + 1); tail <- tails;
+        split <- Seq(0, n / 2)) {
+      val text = ("a\u00e9" * n).take(n - tail.length) + tail
+      writer.write(text, 0, split)
+      writer.write(text, split, n - split)
+      assert(Arrays.equals(writer.toByteArrayAndReset(), text.getBytes(UTF_8)),
+        s"$n chars ending in ${tail.length} surrogates, split at $split")
     }
   }
 
@@ -583,7 +619,10 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     val timestamp = scalar(_.appendTimestamp(1726000000123456L))
     val emojiAtBufferEnd =
       scalar(_.appendString("x" * 2045 + new String(Character.toChars(0x1F600)) + "y"))
-    (fromJson :+ timestamp :+ emojiAtBufferEnd).map(v => new VariantVal(v.getValue, v.getMetadata))
+    // Its JSON, with quotes, is exactly as long as the writers' retained buffers.
+    val atRetainedBound = scalar(_.appendString("x\u00e9" * (shortChars / 2 - 1)))
+    (fromJson :+ timestamp :+ emojiAtBufferEnd :+ atRetainedBound)
+      .map(v => new VariantVal(v.getValue, v.getMetadata))
   }
 
   private def expressions(v: VariantVal): Seq[Expression] = {
@@ -614,15 +653,15 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
       Cast(CreateMap(Seq(Literal("k"), lit)), StringType),
       ToPrettyString(lit),
       ToPrettyString(CreateArray(Seq(lit))),
-      // JSON_ARRAY of the variant, and of a struct whose text past 4096 chars lies outside it.
+      // JSON_ARRAY of the variant, and of a struct whose text past 32768 chars lies outside it.
       jsonArray(lit),
       jsonArray(CreateNamedStruct(Seq(Literal("s"), Literal(longText), Literal("v"), lit))),
-      // JSON_OBJECT of the variant, and with text past 4096 chars outside it.
+      // JSON_OBJECT of the variant, and with text past 32768 chars outside it.
       jsonObject("k" -> lit),
       jsonObject("s" -> Literal(longText), "v" -> lit, "a" -> CreateArray(Seq(lit))))
   }
 
-  private val longText = "x\u00e9\u20ac" * 2000 + new String(Character.toChars(0x1F600))
+  private val longText = "x\u00e9\u20ac" * 11000 + new String(Character.toChars(0x1F600))
 
   test("to_json and casts of variants give the same values with the flag on and off") {
     Seq("UTC", "Asia/Kolkata").foreach { timeZone =>
@@ -735,29 +774,102 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("BoundedCharArrayWriter keeps at most 4096 chars of buffer and fails past its limit") {
-    val writer = new BoundedCharArrayWriter(maxChars = 10000)
-    writer.write("x" * 9000)
-    assert(writer.toString.length == 9000)
+  test("BoundedCharArrayWriter keeps at most 32768 chars of buffer and fails past its limit") {
+    val retained = BoundedCharArrayWriter.RetainedChars
+    assert(retained == 32768)
+    val writer = new BoundedCharArrayWriter(maxChars = 100000)
+    // A buffer within the bound, here one that held 30000 chars, is kept for the next text.
+    writer.write("y" * 30000)
     writer.reset()
-    assert(writer.capacity == BoundedCharArrayWriter.RetainedChars)
-    // A buffer within the bound is kept for the next text.
-    writer.write("y" * 3000)
     val kept = writer.capacity
+    assert(kept >= 30000 && kept <= retained, s"$kept chars kept")
+    writer.write("y" * 30000)
     writer.reset()
     assert(writer.capacity == kept)
+    // A larger one goes back to the bound.
+    writer.write("x" * 90000)
+    assert(writer.toString.length == 90000)
+    writer.reset()
+    assert(writer.capacity == retained)
     // Past the limit through each write method, without growing the buffer to hold it.
     Seq[BoundedCharArrayWriter => Unit](
-      _.write("z" * 10001),
-      w => w.write(("z" * 10001).toCharArray),
-      w => (0 until 10001).foreach(_ => w.write('z'))).foreach { write =>
+      _.write("z" * 100001),
+      w => w.write(("z" * 100001).toCharArray),
+      w => (0 until 100001).foreach(_ => w.write('z')),
+      w => { w.append("[" + "z" * 100001, 1, 100002); () }).foreach { write =>
       val e = intercept[SparkUnsupportedOperationException](write(writer))
       checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
-        parameters = Map("sizeLimit" -> "10000"))
+        parameters = Map("sizeLimit" -> "100000"))
       writer.reset()
       writer.write("ok")
       assert(writer.toString == "ok")
       writer.reset()
+    }
+  }
+
+  test("BoundedCharArrayWriter fails text that its String or UTF-8 form could not hold") {
+    // Small limits stand in for the JVM's array limit: text under the char limit can still need
+    // more UTF-8 bytes, or a longer UTF-16 String, than the limit allows.
+    val cjk = "\u4e2d"
+    val emoji = new String(Character.toChars(0x1F600))
+    val utf8 = new BoundedCharArrayWriter(maxChars = 10000, maxUtf8Bytes = 3000)
+    utf8.write(cjk * 1001)
+    val e = intercept[SparkUnsupportedOperationException](utf8.toCheckedUTF8String())
+    checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.UTF8_BYTES", sqlState = "54000",
+      parameters = Map("sizeLimit" -> "3000"))
+    utf8.reset()
+    // Text at the byte limit: up to `maxUtf8Bytes / 3` chars through a String, and longer text
+    // encoded from its chars, with a surrogate pair and a lone high surrogate.
+    Seq(cjk * 1000, cjk * 999 + "abc", "a" * 3000, cjk * 990 + emoji + "a" * 26,
+        "a" * 2999 + 0xD83D.toChar).foreach { text =>
+      utf8.write(text)
+      assert(utf8.toCheckedUTF8String() == UTF8String.fromString(text), s"${text.length} chars")
+      utf8.reset()
+    }
+    val utf16 = new BoundedCharArrayWriter(maxChars = 10000, maxUtf16Chars = 2000)
+    // Latin-1 text over the String limit fits, as a String holds it in 1 byte per char.
+    utf16.write("a" * 2000 + "\u00e9")
+    assert(utf16.toCheckedString() == "a" * 2000 + "\u00e9")
+    utf16.reset()
+    utf16.write("a" * 2000 + "\u0100")
+    val e2 = intercept[SparkUnsupportedOperationException](utf16.toCheckedString())
+    checkError(e2, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
+      parameters = Map("sizeLimit" -> "2000"))
+    utf16.reset()
+    utf16.write(cjk * 2000)
+    assert(utf16.toCheckedString() == cjk * 2000)
+  }
+
+  test("JSON_ARRAY fails a result past its size limit, and then evaluates the next row") {
+    // Each element is under the limit, but together they are over it.
+    val big = parse(s"""{"a":"${"x" * 60}"}""")
+    val small = parse("""{"c":2}""")
+    def variant(v: Variant): VariantVal = new VariantVal(v.getValue, v.getMetadata)
+    val refs = Seq(0, 1).map(BoundReference(_, VariantType, nullable = true))
+    def limited(): JsonArray = {
+      val expr = prepareEvaluation(JsonArray(refs, Seq(false, false), Seq(false, false),
+        JsonConstructorNullBehavior.Null, StringType)).asInstanceOf[JsonArray]
+      expr.maxResultSize = 100
+      expr
+    }
+    val expected = s"[${big.toJson(ZoneOffset.UTC)},${big.toJson(ZoneOffset.UTC)}]"
+    assert(expected.length > 100)
+    withSQLConf(flag -> "true") {
+      val expr = limited()
+      val e = intercept[SparkUnsupportedOperationException] {
+        expr.eval(InternalRow(variant(big), variant(big)))
+      }
+      checkError(e, condition = "JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS", sqlState = "54000",
+        parameters = Map("sizeLimit" -> "100"))
+      (0 until 2).foreach { _ =>
+        assert(expr.eval(InternalRow(variant(small), null)) ==
+          UTF8String.fromString("""[{"c":2},null]"""))
+      }
+    }
+    // With the flag off the result is built as before, without a limit of its own.
+    withSQLConf(flag -> "false") {
+      assert(limited().eval(InternalRow(variant(big), variant(big))) ==
+        UTF8String.fromString(expected))
     }
   }
 
@@ -793,24 +905,30 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("to_json reuses medium ASCII buffers when the variant field is null") {
+  test("to_json, JSON_ARRAY and JSON_OBJECT reuse medium ASCII buffers beside a null variant") {
+    // Text of up to the writers' retained 32768 chars reuses their buffers between rows, as the
+    // flag-off writers do, instead of regrowing them or streaming through the encoder.
     val schema = new StructType().add("s", StringType).add("v", VariantType)
-    val sizes = Seq(2048, 2049, 4095, 4096, 4097, 4500, 8192)
-    sizes.foreach { size =>
+    val ref = BoundReference(0, schema, nullable = false)
+    val exprs = Seq(StructsToJson(Map("ignoreNullFields" -> "true"), ref), jsonArray(ref),
+      jsonObject("k" -> ref))
+    val sizes = Seq(2048, 2049, 4095, 4096, 4097, 4500, 8192, 16384, 30000, 32700)
+    for (e <- exprs; size <- sizes) {
       val text = "x" * (size - 8)
       val input = InternalRow(InternalRow(UTF8String.fromString(text), null))
-      val expected = UTF8String.fromString(s"""{"s":"$text"}""")
-      def perRow(enabled: Boolean): Long = withSQLConf(flag -> enabled.toString) {
-        val expr = prepareEvaluation(StructsToJson(Map("ignoreNullFields" -> "true"),
-          BoundReference(0, schema, nullable = false)))
+      def perRow(enabled: Boolean): (Long, Any) = withSQLConf(flag -> enabled.toString) {
+        val expr = prepareEvaluation(e)
         (0 until 1000).foreach(_ => expr.eval(input))
-        assert(expr.eval(input) == expected)
-        allocatedBytes((0 until 1000).foreach(_ => expr.eval(input))) / 1000
+        val result = expr.eval(input)
+        (allocatedBytes((0 until 1000).foreach(_ => expr.eval(input))) / 1000, result)
       }
-      val off = perRow(enabled = false)
-      val on = perRow(enabled = true)
+      val (off, expected) = perRow(enabled = false)
+      val (on, result) = perRow(enabled = true)
+      assert(result == expected, s"${e.prettyName} of $size chars")
+      assert(result.toString.length <= BoundedCharArrayWriter.RetainedChars)
       // Allow small expression overhead, but fail on regrowing char arrays or encoder buffers.
-      assert(on <= off + 512, s"$size chars allocated $on bytes per row with the flag on, $off off")
+      assert(on <= off + 512,
+        s"${e.prettyName} of $size chars allocated $on bytes per row with the flag on, $off off")
     }
   }
 
@@ -922,28 +1040,33 @@ class VariantJsonWriterSuite extends SparkFunSuite with ExpressionEvalHelper {
       val on = perExpression(make, enabled = true)
       assert(on < 2048, s"${make()} keeps $on bytes per expression with the flag on")
     }
+    // Flag off keeps the CharArrayWriter that held the row: over 80000 chars, so 2 bytes for each
+    // of at least 131072 chars, as it grows by doubling. Flag on keeps bounded writers, at most
+    // 64 KiB of chars each (plus up to a 64 KiB byte chunk and 4 KiB of encoder output for
+    // to_json's ChunkedUtf8Writer), and Jackson's generator buffers, which both share.
+    val generatorBytes = 40000
     val toJson = () => StructsToJson(Map.empty, lit, Some("UTC"))
     val on = perExpression(toJson, enabled = true)
     val off = perExpression(toJson, enabled = false)
-    // Flag off keeps the CharArrayWriter that held the row (2 bytes per char, grown by doubling).
-    assert(off > 160000, s"to_json keeps $off bytes per expression with the flag off")
-    // Flag on keeps bounded ChunkedUtf8Writer scratch (at most 20 KiB) and generator buffers.
-    assert(on < 40000, s"to_json keeps $on bytes per expression with the flag on")
-    // The same for JSON_ARRAY's element writer, whose bounded char buffer holds at most 8 KiB.
+    assert(off > 200000, s"to_json keeps $off bytes per expression with the flag off")
+    assert(on < (132 << 10) + generatorBytes,
+      s"to_json keeps $on bytes per expression with the flag on")
+    // JSON_ARRAY keeps an element writer and a result writer.
     val array = () => JsonArray(Seq(lit), Seq(false), Seq(false),
       JsonConstructorNullBehavior.Null, StringType, Some("UTC"))
     val arrayOn = perExpression(array, enabled = true)
     val arrayOff = perExpression(array, enabled = false)
-    assert(arrayOff > 160000, s"JSON_ARRAY keeps $arrayOff bytes per expression with the flag off")
-    assert(arrayOn < 40000, s"JSON_ARRAY keeps $arrayOn bytes per expression with the flag on")
-    // And for JSON_OBJECT's writer, the same bounded char buffer.
+    assert(arrayOff > 200000, s"JSON_ARRAY keeps $arrayOff bytes per expression with the flag off")
+    assert(arrayOn < (128 << 10) + generatorBytes,
+      s"JSON_ARRAY keeps $arrayOn bytes per expression with the flag on")
     val obj = () => JsonObjectExpr(Seq((Literal("k"), lit)), Seq(false), Seq(false),
       timeZoneId = Some("UTC"))
     val objectOn = perExpression(obj, enabled = true)
     val objectOff = perExpression(obj, enabled = false)
-    assert(objectOff > 160000,
+    assert(objectOff > 200000,
       s"JSON_OBJECT keeps $objectOff bytes per expression with the flag off")
-    assert(objectOn < 40000, s"JSON_OBJECT keeps $objectOn bytes per expression with the flag on")
+    assert(objectOn < (64 << 10) + generatorBytes,
+      s"JSON_OBJECT keeps $objectOn bytes per expression with the flag on")
   }
 }
 // scalastyle:on nonascii

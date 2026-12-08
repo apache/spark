@@ -8204,11 +8204,17 @@ object SQLConf {
         "the same either way. With this on, to_json, JSON_ARRAY, JSON_OBJECT and casts of " +
         "variants to strings fail with JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an " +
         "OutOfMemoryError when their text would pass the JVM's array size limit, and JSON " +
-        "generators fail with it when one variant's text would pass Int.MaxValue chars; " +
-        "Dataset.toJSON and the spark-sql CLI output still fail with an OutOfMemoryError as " +
-        "before. to_json, JSON_ARRAY and JSON_OBJECT values of more than 4096 chars whose text " +
-        "lies mostly outside variants can take somewhat longer, because their buffer does not " +
-        "stay as large as the largest value.")
+        "generators fail with it when one variant's text would pass Int.MaxValue chars; casts " +
+        "of arrays, structs and maps that hold variants fail with it only when one variant's " +
+        "text would pass the limit, and otherwise with their existing limit error. " +
+        "Dataset.toJSON in classic Spark and the spark-sql CLI output still fail with an " +
+        "OutOfMemoryError as before (Dataset.toJSON in Spark Connect runs to_json and fails " +
+        "with JSON_TEXT_SIZE_LIMIT_EXCEEDED). to_json, JSON_ARRAY and JSON_OBJECT keep at most " +
+        "32768 chars of buffer between values (up to about 64 KiB per JSON_OBJECT and per " +
+        "JSON_ARRAY element and result, and 132 KiB per to_json), and casts keep about 136 KiB " +
+        "per thread; values of more than 32768 chars whose text lies mostly outside variants " +
+        "can take somewhat longer, because their buffer does not stay as large as the largest " +
+        "value.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

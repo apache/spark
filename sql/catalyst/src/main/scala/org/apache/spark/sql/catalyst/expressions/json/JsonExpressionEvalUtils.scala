@@ -171,11 +171,17 @@ case class JsonToStructsEvaluator(
 }
 
 /**
- * A `CharArrayWriter` that keeps at most 4096 chars of buffer after each `reset`, and fails with
- * `JSON_TEXT_SIZE_LIMIT_EXCEEDED` instead of an `OutOfMemoryError` when its text would pass
- * `maxChars` (by default the largest array the JVM allocates).
+ * A `CharArrayWriter` that keeps at most 32768 chars of buffer after each `reset`, and fails with
+ * `JSON_TEXT_SIZE_LIMIT_EXCEEDED` instead of an `OutOfMemoryError` (or, on some JDKs, a
+ * `NegativeArraySizeException`) when its text would not fit where it goes: past `maxChars` chars
+ * while writing (by default the largest array the JVM allocates), past `maxUtf16Chars` chars when
+ * `toCheckedString` returns text with a char above U+00FF, or past `maxUtf8Bytes` bytes of UTF-8
+ * in `toCheckedUTF8String`. Tests pass small limits.
  */
-private[sql] class BoundedCharArrayWriter(maxChars: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH)
+private[sql] class BoundedCharArrayWriter(
+    maxChars: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
+    maxUtf8Bytes: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
+    maxUtf16Chars: Int = BoundedCharArrayWriter.MaxUtf16Chars)
   extends CharArrayWriter(BoundedCharArrayWriter.InitialChars) {
   import BoundedCharArrayWriter.RetainedChars
 
@@ -200,9 +206,51 @@ private[sql] class BoundedCharArrayWriter(maxChars: Int = ByteArrayMethods.MAX_R
     super.write(str, off, len)
   }
 
+  // `CharArrayWriter.append(csq, start, end)` copies the range into a new String before writing.
+  override def append(csq: CharSequence, start: Int, end: Int): CharArrayWriter = csq match {
+    case str: String =>
+      write(str, start, end - start)
+      this
+    case _ => super.append(csq, start, end)
+  }
+
   override def reset(): Unit = {
     super.reset()
     if (buf.length > RetainedChars) buf = new Array[Char](RetainedChars)
+  }
+
+  /**
+   * The text as a `String`. A `String` that holds a char above U+00FF takes 2 bytes per char, so
+   * text of more than `maxUtf16Chars` chars is scanned once and fails with
+   * `JSON_TEXT_SIZE_LIMIT_EXCEEDED.CHARACTERS` when it holds such a char.
+   */
+  def toCheckedString(): String = {
+    if (count > maxUtf16Chars) {
+      var i = 0
+      while (i < count) {
+        if (buf(i) > 0xFF) {
+          throw QueryExecutionErrors.jsonTextCharacterLimitExceededError(maxUtf16Chars)
+        }
+        i += 1
+      }
+    }
+    toString
+  }
+
+  /**
+   * The text as UTF-8. Text of up to `maxUtf8Bytes / 3` chars fits, as a char takes at most 3
+   * bytes, and goes through a `String`. Longer text is encoded straight from its chars, not with
+   * `String.getBytes`, which can allocate 3 bytes per char, and fails with
+   * `JSON_TEXT_SIZE_LIMIT_EXCEEDED.UTF8_BYTES` past `maxUtf8Bytes` bytes.
+   */
+  def toCheckedUTF8String(): UTF8String = {
+    if (count <= maxUtf8Bytes / 3) {
+      UTF8String.fromString(toString)
+    } else {
+      val utf8 = new ChunkedUtf8Writer(maxUtf8Bytes)
+      utf8.write(buf, 0, count)
+      UTF8String.fromBytes(utf8.toByteArrayAndReset())
+    }
   }
 
   /** The chars of buffer this writer holds. */
@@ -211,7 +259,9 @@ private[sql] class BoundedCharArrayWriter(maxChars: Int = ByteArrayMethods.MAX_R
 
 private[sql] object BoundedCharArrayWriter {
   val InitialChars: Int = 256
-  val RetainedChars: Int = 4096
+  val RetainedChars: Int = 32768
+  // The most chars of a String that holds a char above U+00FF, at 2 bytes per char.
+  val MaxUtf16Chars: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH / 2
 }
 
 /**
@@ -221,7 +271,7 @@ private[sql] object BoundedCharArrayWriter {
  * keeps no buffer as large as the largest value: `evaluate` writes into a `ChunkedUtf8Writer`,
  * which returns UTF-8 bytes, and `stringResults` into a `BoundedCharArrayWriter`, because encoding
  * text to UTF-8 and decoding it back for a String would cost more than it saves. Text of more than
- * 4096 chars that lies mostly outside variants takes somewhat longer than with a buffer kept at
+ * 32768 chars that lies mostly outside variants takes somewhat longer than with a buffer kept at
  * the largest value's size. Otherwise it writes into a `CharArrayWriter` it keeps, as before.
  */
 case class StructsToJsonEvaluator(
@@ -291,6 +341,8 @@ case class StructsToJsonEvaluator(
     gen.flush()
     val json = writer match {
       case utf8: ChunkedUtf8Writer => UTF8String.fromBytes(utf8.toByteArrayAndReset())
+      case bounded: BoundedCharArrayWriter =>
+        try bounded.toCheckedUTF8String() finally bounded.reset()
       case chars: CharArrayWriter =>
         val text = chars.toString
         chars.reset()
@@ -304,6 +356,8 @@ case class StructsToJsonEvaluator(
     gen.flush()
     val json = writer match {
       case utf8: ChunkedUtf8Writer => utf8.toStringAndReset()
+      case bounded: BoundedCharArrayWriter =>
+        try bounded.toCheckedString() finally bounded.reset()
       case chars: CharArrayWriter =>
         val text = chars.toString
         chars.reset()
@@ -343,7 +397,7 @@ case class StructsToJsonEvaluator(
  * With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in a member's value
  * type, it keeps no buffer as large as the largest value, as `StructsToJsonEvaluator` does: it
  * writes into a `BoundedCharArrayWriter`, and a row after one that failed part-way starts on a new
- * generator. Text of more than 4096 chars that lies mostly outside variants takes somewhat longer
+ * generator. Text of more than 32768 chars that lies mostly outside variants takes somewhat longer
  * than with a buffer kept at the largest value's size. Otherwise it writes into a
  * `CharArrayWriter` it keeps, through one generator, as before.
  */
@@ -502,10 +556,16 @@ case class JsonObjectEvaluator(
     }
     g.writeEndObject()
     g.flush()
-    val json = writer.toString
-    writer.reset()
+    val json = writer match {
+      case bounded: BoundedCharArrayWriter =>
+        try bounded.toCheckedUTF8String() finally bounded.reset()
+      case _ =>
+        val text = writer.toString
+        writer.reset()
+        UTF8String.fromString(text)
+    }
     writing = false
-    UTF8String.fromString(json)
+    json
   }
 }
 

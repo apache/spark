@@ -39,10 +39,11 @@ import org.apache.spark.SparkUnsupportedOperationException;
  * {@link #toByteArrayAndReset} returns the same bytes as {@code String.getBytes(UTF_8)} of
  * everything written since the last reset.
  *
- * <p>Text of up to 4096 chars is kept as chars and encoded with {@code String.getBytes} at the end,
- * which is fastest for short text. Longer text goes through a reusable JDK UTF-8 encoder into byte
- * chunks of up to 1 MiB, which are copied once into the result. Between texts it keeps at most
- * 8 KiB of short text, 4 KiB of encoder output and 8 KiB of chunk storage.
+ * <p>Text of up to {@link #SHORT_TEXT_CHARS} (32768) chars is kept as chars and encoded with
+ * {@code String.getBytes} at the end, which is fastest for short text. Longer text goes through a
+ * reusable JDK UTF-8 encoder into byte chunks of up to 1 MiB, which are copied once into the
+ * result. Between texts it keeps at most 64 KiB of short text, 4 KiB of encoder output and
+ * {@link #MAX_RETAINED_CHUNK_BYTES} (64 KiB) of chunk storage, about 132 KiB in all.
  *
  * <p>Text longer than the byte limit (by default the largest array the JVM allocates) fails with
  * {@code JSON_TEXT_SIZE_LIMIT_EXCEEDED}, an {@code UnsupportedOperationException}, instead of the
@@ -52,16 +53,20 @@ import org.apache.spark.SparkUnsupportedOperationException;
  * <p>Meant to be reused for many texts. Not thread-safe.
  */
 public final class ChunkedUtf8Writer extends Writer {
-  private static final int SHORT_TEXT_CHARS = 4096;
+  /** The most chars kept as chars before the text streams through the encoder. */
+  public static final int SHORT_TEXT_CHARS = 32768;
   // The short-text buffer starts small and doubles up to SHORT_TEXT_CHARS, so that a writer used
   // for one small text (e.g. a cast evaluated outside a task) stays small.
   private static final int INITIAL_SHORT_TEXT_CHARS = 256;
   private static final int MIN_CHUNK_BYTES = 256;
   private static final int MAX_CHUNK_BYTES = 1 << 20;
   private static final int ENCODING_BUFFER_BYTES = 4 << 10;
-  // Keep small chunks for medium rows, but release the large chunks used by huge rows. The char
-  // buffer is already bounded by SHORT_TEXT_CHARS and must not shrink and regrow on each row.
-  private static final int MAX_RETAINED_CHUNK_BYTES = 8 << 10;
+  /**
+   * The largest byte chunk kept for the next text. Keeps chunks for medium rows, but releases the
+   * large chunks used by huge rows. The char buffer is already bounded by SHORT_TEXT_CHARS and must
+   * not shrink and regrow on each row.
+   */
+  public static final int MAX_RETAINED_CHUNK_BYTES = 64 << 10;
   private static final int MAX_ARRAY_LENGTH = Integer.MAX_VALUE - 15;
 
   private char[] shortText = new char[INITIAL_SHORT_TEXT_CHARS];
@@ -210,10 +215,10 @@ public final class ChunkedUtf8Writer extends Writer {
 
   /**
    * Returns everything written since the last reset as a {@code String}, with the same size-limit
-   * failure as {@link #toByteArrayAndReset}, and resets. Text of up to 4096 chars is returned from
-   * its chars as written, without encoding it to UTF-8 and back. Longer text is decoded once from
-   * its UTF-8 bytes, so an unpaired surrogate in it comes back as {@code '?'}, as from
-   * {@code new String(text.getBytes(UTF_8), UTF_8)}.
+   * failure as {@link #toByteArrayAndReset}, and resets. Text of up to SHORT_TEXT_CHARS chars is
+   * returned from its chars as written, without encoding it to UTF-8 and back. Longer text is
+   * decoded once from its UTF-8 bytes, so an unpaired surrogate in it comes back as {@code '?'}, as
+   * from {@code new String(text.getBytes(UTF_8), UTF_8)}.
    */
   public String toStringAndReset() {
     if (streaming) {
@@ -256,7 +261,7 @@ public final class ChunkedUtf8Writer extends Writer {
   @Override
   public void close() {}
 
-  // Bytes in chunks that double up to 1 MiB. Keeps its last chunk, up to 8 KiB, for the next text.
+  // Bytes in chunks that double up to 1 MiB. Keeps its last chunk, up to 64 KiB, for the next text.
   private static final class Chunks extends OutputStream {
     private final int maxBytes;
     private final ArrayList<byte[]> fullChunks = new ArrayList<>();
