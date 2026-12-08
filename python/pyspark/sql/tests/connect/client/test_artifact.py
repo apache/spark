@@ -180,10 +180,10 @@ class ArtifactTestsMixin:
             ).create()
         )
 
-    def streaming_input(self, spark_session, d):
+    def streaming_input(self, d):
         with open(os.path.join(d, "input.json"), "w") as f:
             f.write('{"id": 0}\n')
-        return spark_session.readStream.schema("id BIGINT").json(d)
+        return self.spark.readStream.schema("id BIGINT").json(d)
 
     def collect_streaming_query(self, df):
         query_name = f"artifact_streaming_{uuid.uuid4().hex}"
@@ -194,13 +194,13 @@ class ArtifactTestsMixin:
             q.stop()
         return [tuple(r) for r in df.sparkSession.table(query_name).collect()]
 
-    def check_add_file_streaming(self, spark_session, use_arrow):
+    def check_add_file_streaming(self, use_arrow):
         with tempfile.TemporaryDirectory(prefix="check_add_file_streaming") as d:
             # Each file has its own name because Spark Classic shares files between sessions.
             file_name = f"my_streaming_file_{use_arrow}.txt"
             with open(os.path.join(d, file_name), "w") as f:
                 f.write("Hello streaming!!")
-            spark_session.addArtifacts(os.path.join(d, file_name), file=True)
+            self.spark.addArtifacts(os.path.join(d, file_name), file=True)
 
             @udf("string", useArrow=use_arrow)
             def func(x):
@@ -211,17 +211,17 @@ class ArtifactTestsMixin:
 
             input_dir = os.path.join(d, "input")
             os.mkdir(input_dir)
-            df = self.streaming_input(spark_session, input_dir).select(func("id"))
+            df = self.streaming_input(input_dir).select(func("id"))
             self.assertEqual(self.collect_streaming_query(df), [("Hello streaming!!",)])
 
     def test_add_file_streaming(self):
         # A streaming query plans its micro-batches in its own thread, which must still see the
         # files of the session.
-        self.check_add_file_streaming(self.spark, use_arrow=False)
+        self.check_add_file_streaming(use_arrow=False)
 
     @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
     def test_add_file_streaming_arrow(self):
-        self.check_add_file_streaming(self.spark, use_arrow=True)
+        self.check_add_file_streaming(use_arrow=True)
 
     def test_add_pyfile_streaming(self):
         with tempfile.TemporaryDirectory(prefix="test_add_pyfile_streaming") as d:
@@ -238,7 +238,7 @@ class ArtifactTestsMixin:
             self.spark.addArtifacts(pyfile_path, pyfile=True)
             input_dir = os.path.join(d, "input")
             os.mkdir(input_dir)
-            df = self.streaming_input(self.spark, input_dir).select(func("id"))
+            df = self.streaming_input(input_dir).select(func("id"))
             self.assertEqual(self.collect_streaming_query(df), [(10,)])
 
     @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)

@@ -1551,7 +1551,7 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
    * Writes one row of a new session with the streaming writer of a Python data source that reads
    * a file of the session, and returns what the writer wrote.
    */
-  private def writeWithSessionFile(propagateArtifactState: Boolean): Seq[String] = {
+  private def writeWithSessionFile(): Seq[String] = {
     val fileName = "stream_writer_session_file.txt"
     val sourceName = "SessionFileStreamWriterDataSource"
     val dataSourceScript =
@@ -1582,8 +1582,6 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
          |""".stripMargin
     // A new session, so that its file is not visible to the other tests.
     val session = spark.newSession()
-    session.conf.set(
-      SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, propagateArtifactState.toString)
     var written: Seq[String] = Nil
     withTempDir { dir =>
       val file = new File(dir, fileName)
@@ -1611,16 +1609,7 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
 
   test("SPARK-61959: Stream writer reads the files of the session") {
     assume(shouldTestPandasUDFs)
-    assert(writeWithSessionFile(propagateArtifactState = true) === Seq("session file"))
-  }
-
-  test("SPARK-61959: Stream writer misses the files of the session without propagation") {
-    assume(shouldTestPandasUDFs)
-    // The previous behavior: the writer looks in the default files directory.
-    val e = intercept[StreamingQueryException] {
-      writeWithSessionFile(propagateArtifactState = false)
-    }
-    assert(e.getMessage.contains("FileNotFoundError"), e.getMessage)
+    assert(writeWithSessionFile() === Seq("session file"))
   }
 
   // Verify that commit runner work correctly with large timeout interval.

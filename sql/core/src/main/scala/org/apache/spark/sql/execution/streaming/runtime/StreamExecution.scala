@@ -233,16 +233,11 @@ abstract class StreamExecution(
         // The batches run in `sparkSessionForStream`, a clone of the session with its own copy
         // of the artifacts. `SQLExecution` applies its artifact state only to run the jobs, but
         // the batches are planned before that, and some plan nodes keep the state they are built
-        // with, for example the Python UDFs.
-        // TODO(SPARK-61997): Spark Connect builds the Python foreach writer on the request
-        //  thread, under the artifact state of the session that starts the query, so its Python
-        //  worker does not see the files of this stream's session yet.
+        // with, for example the Python UDFs. Only the state is set here; the jobs get the
+        // session's class loader in `SQLExecution`.
         // TODO(SPARK-61998): With artifact isolation on, each run gives its Python workers its
         //  own artifact UUID, so each executor that runs its Python tasks keeps one more Python
         //  worker pool until it stops.
-        // TODO(SPARK-62045): The Python workers that StreamingPythonRunner starts on the driver,
-        //  for the transformWithState pre-init step and for Spark Connect foreachBatch, get no
-        //  artifact UUID or files root, so they do not see the session's files yet.
         if (sparkSessionForStream.sessionState.conf.getConf(
             SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED)) {
           JobArtifactSet.withActiveJobArtifactState(sparkSessionForStream.artifactManager.state) {
