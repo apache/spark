@@ -498,8 +498,7 @@ object SQLConf {
       )
       .version("4.1.0")
       .booleanConf
-      .createWithDefault(
-        sys.env.get("SPARK_SINGLE_PASS_ANALYZER_ENABLED_TENTATIVELY").contains("true"))
+      .createWithDefault(true)
 
   val ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER =
     buildConf("spark.sql.analyzer.singlePassResolver.dualRunWithLegacy")
@@ -507,19 +506,20 @@ object SQLConf {
       .doc(
         "When true, run both analyzers to check if single-pass Analyzer correctly produces " +
         "the same analyzed plan as the fixed-point Analyzer for the existing set of features " +
-        "defined in the ResolverGuard"
+        "defined in the ResolverGuard. The single-pass enabled and enabledTentatively settings " +
+        "must both be false for dual-run mode to take effect."
       )
       .version("4.0.0")
       .booleanConf
-      .createWithDefault(Utils.isTesting)
+      .createWithDefault(false)
 
   val ANALYZER_DUAL_RUN_RETURN_SINGLE_PASS_RESULT =
     buildConf("spark.sql.analyzer.singlePassResolver.returnSinglePassResultInDualRun")
       .internal()
       .doc(
         "When true, return the result of the single-pass resolver as the result of the dual run " +
-        "analysis (which is used if the ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER flag " +
-        "value is true). Otherwise, return the result of the fixed-point analyzer."
+        "analysis. Otherwise, return the result of the fixed-point analyzer. This only applies " +
+        "when dual-run mode is active."
       )
       .version("4.0.0")
       .booleanConf
@@ -544,8 +544,7 @@ object SQLConf {
       .doc(
         "When true, any failure thrown from ResolverGuard will be exposed as a query failure. " +
         "Otherwise we just assume that the ResolverGuard returned false and the query is not " +
-        "supported by the single-pass Analyzer. This is important to make dual-runs unnoticeable " +
-        "in production.")
+        "supported by the single-pass Analyzer. This applies to tentative and dual-run modes.")
       .version("4.1.0")
       .booleanConf
       .createWithDefault(Utils.isTesting)

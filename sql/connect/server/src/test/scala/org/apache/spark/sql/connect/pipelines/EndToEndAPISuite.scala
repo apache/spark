@@ -166,6 +166,7 @@ class EndToEndAPISuite extends PipelineTest with APITest with SparkConnectServer
       |storage: "file://${projectDir.resolve("storage").toAbsolutePath}"
       |configuration:
       |  "spark.remote": "sc://localhost:$serverPort"
+      |  "${SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key}": "false"
       |  "${SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key}": "false"
       |libraries:
       |$libraries

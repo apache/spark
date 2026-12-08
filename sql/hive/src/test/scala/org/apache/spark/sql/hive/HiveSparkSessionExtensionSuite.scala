@@ -124,7 +124,9 @@ class HiveSparkSessionExtensionSuite extends SparkFunSuite {
         session.range(1).write.parquet(path)
         session.range(3).write.parquet(path + "-redirected")
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, "false")
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "true")
+        session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
 
         assert(session.sql(s"SELECT count(*) FROM parquet.`$path`").head().getLong(0) === 3)
       } finally {
@@ -168,6 +170,7 @@ class HiveSparkSessionExtensionSuite extends SparkFunSuite {
         val path = new java.io.File(dir, "data").getCanonicalPath
         session.range(1).write.parquet(path)
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
         val df = session.sql(s"SELECT * FROM parquet.`$path`")
         df.queryExecution.analyzed

@@ -908,11 +908,17 @@ world'))"""))
   }
 
   test("SPARK-59243: a routed nested JSON_OBJECT keeps the NULL ON NULL default") {
-    // The routed wrapper supplies the clause-free default itself (dual-run covers both analyzers).
-    val expected = Row("""{"a":{"b":1},"c":null}""")
-    checkAnswer(sql("SELECT json_object('a' VALUE json_object('b' VALUE 1), 'c' VALUE NULL)"),
-      expected)
-    checkAnswer(sql("SELECT json_object('a', json_object('b', 1), 'c', NULL)"), expected)
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
+      // The routed wrapper supplies the clause-free default; dual-run covers both analyzers.
+      val expected = Row("""{"a":{"b":1},"c":null}""")
+      checkAnswer(sql("SELECT json_object('a' VALUE json_object('b' VALUE 1), 'c' VALUE NULL)"),
+        expected)
+      checkAnswer(sql("SELECT json_object('a', json_object('b', 1), 'c', NULL)"), expected)
+    }
   }
 
   test("SPARK-59243: a user cast stays quoted when a sibling defers the splice decision") {
@@ -939,9 +945,14 @@ world'))"""))
 
   test("view default collation preserves an explicit collated RETURNING") {
     // Exercises the CREATE VIEW resolution path (in addition to the CTAS path above): the explicit
-    // RETURNING collation must survive the view's default collation. Runs under dual-run (the
-    // default) so the single-pass resolver's view re-resolution is exercised for parity.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    // RETURNING collation must survive the view's default collation. Dual-run exercises the
+    // single-pass resolver's view re-resolution for parity.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1571,7 +1582,9 @@ world'))"""))
 
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val analyzed =
           sql("SELECT json_object('a' VALUE builtin.json_object('b', 1) FORMAT JSON)")
             .queryExecution.analyzed
@@ -1605,7 +1618,12 @@ world'))"""))
   test("SPARK-59243: routed/qualified JSON_OBJECT splices under a view default collation") {
     // Reading the view re-analyzes it (under dual-run in tests), so both analyzers must see
     // through their own default-collation casts, including one under a user COLLATE.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1719,7 +1737,10 @@ world'))"""))
         "FROM VALUES ('id', 7) AS t(a, b)"
     ).foreach { query =>
       Seq(false, true).foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val e = intercept[AnalysisException] {
             sql(query).queryExecution.analyzed
           }
@@ -1811,7 +1832,12 @@ world'))"""))
     // unmaterialized wrapper, which must report the RETURNING type.
     val select =
       "SELECT json_object('a' VALUE (SELECT 1) RETURNING STRING COLLATE UTF8_BINARY) AS j"
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withTable("t") {
         sql(s"CREATE TABLE t DEFAULT COLLATION UTF8_LCASE AS $select")
         assert(spark.table("t").schema("j").dataType === StringType("UTF8_BINARY"))

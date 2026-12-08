@@ -5,6 +5,7 @@
 -- resolver does not resolve subscript extraction (UnresolvedExtractValue) at all -- a pre-existing
 -- limitation independent of NullType -- so they are exercised only under the legacy analyzer in
 -- extract-value-resolution-edge-cases.sql.
+--SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
 --SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true
 
 SELECT col.a FROM (SELECT null AS col) t;
