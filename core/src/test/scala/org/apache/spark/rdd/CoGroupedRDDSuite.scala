@@ -17,12 +17,11 @@
 
 package org.apache.spark.rdd
 
-import java.io.File
-
 import org.apache.spark._
 import org.apache.spark.internal.config.{
   SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD,
   SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD}
+import org.apache.spark.storage.TempLocalBlockId
 
 class CoGroupedRDDSuite extends SparkFunSuite with LocalSparkContext {
   test("SPARK-62735: cogroup reports spilled bytes in task metrics") {
@@ -59,14 +58,9 @@ class CoGroupedRDDSuite extends SparkFunSuite with LocalSparkContext {
 object CoGroupedRDDSuite {
   /** Sum of the sizes of the task's temp local block files, which hold the spills. */
   private def tempLocalBlockBytes(): Long = {
-    def files(dir: File): Seq[File] =
-      Option(dir.listFiles()).getOrElse(Array.empty[File]).toSeq
-
-    SparkEnv.get.blockManager.diskBlockManager.localDirs.toSeq
-      .flatMap(files)
-      .flatMap(f => if (f.isDirectory) files(f) else Seq(f))
-      .filter(_.getName.startsWith("temp_local_"))
-      .map(_.length())
-      .sum
+    val diskBlockManager = SparkEnv.get.blockManager.diskBlockManager
+    diskBlockManager.getAllBlocks().collect {
+      case blockId: TempLocalBlockId => diskBlockManager.getFile(blockId).length()
+    }.sum
   }
 }

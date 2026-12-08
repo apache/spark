@@ -41,9 +41,7 @@ import org.apache.spark.util.collection.ExternalAppendOnlyMap.HashComparator
  * An append-only map that spills sorted content to disk when there is insufficient space for it
  * to grow.
  *
- * Each spill adds its memory and disk bytes to the task metrics of the given `TaskContext`, as
- * the spill happens. Callers must not report [[memoryBytesSpilled]] or [[diskBytesSpilled]] to
- * the task metrics themselves, or those bytes would be counted twice.
+ * Each spill adds its memory and disk bytes to the task metrics of the given `TaskContext`.
  *
  * This map takes two passes over the data:
  *
