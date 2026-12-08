@@ -56,18 +56,18 @@ import org.apache.spark.util.ArrayImplicits._
  * A user-defined Python data source. This is used by the Python API.
  * Defines the interation between Python and JVM.
  *
+ * Whether the class serves lookups is found in Python where the class is registered, on the
+ * class itself, so that Spark needs no Python process to tell the capabilities of a table of it.
+ *
  * @param dataSourceCls The Python data source class.
+ * @param implementsLookupReader Whether the class overrides `DataSource.lookupReader()`.
+ * @param implementsReader Whether the class overrides `DataSource.reader()`. It matters only for a
+ *                         class that overrides `DataSource.lookupReader()`.
  */
-case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
-
-  /**
-   * (Driver-side) Which of lookups and batch reads the data source class serves, from a Python
-   * process that looks at the class only, once for the registered class. No data source is
-   * created, so the data source runs no code before Spark creates it for a read or a write, as
-   * without lookups.
-   */
-  private[python] lazy val lookupSupport: PythonDataSourceLookupSupport =
-    new UserDefinedPythonDataSourceLookupSupportRunner(dataSourceCls).runInPython()
+case class UserDefinedPythonDataSource(
+    dataSourceCls: PythonFunction,
+    implementsLookupReader: Boolean,
+    implementsReader: Boolean) {
 
   /**
    * (Driver-side) Run Python process, and get the pickled Python Data Source
@@ -312,10 +312,14 @@ object UserDefinedPythonDataSource {
 }
 
 /**
- * All Data Sources in Python
+ * All Data Sources in Python, with whether each class overrides `DataSource.lookupReader()` and
+ * `DataSource.reader()`.
  */
 case class PythonLookupAllDataSourcesResult(
-    names: Array[String], dataSources: Array[Array[Byte]])
+    names: Array[String],
+    dataSources: Array[Array[Byte]],
+    implementsLookupReader: Array[Boolean],
+    implementsReader: Array[Boolean])
 
 /**
  * A runner used to look up Python Data Sources available in Python path.
@@ -347,6 +351,8 @@ private class UserDefinedPythonDataSourceLookupRunner(lookupSources: PythonFunct
 
     val shortNames = ArrayBuffer.empty[String]
     val pickledDataSources = ArrayBuffer.empty[Array[Byte]]
+    val implementsLookupReader = ArrayBuffer.empty[Boolean]
+    val implementsReader = ArrayBuffer.empty[Boolean]
     val numDataSources = length
 
     for (_ <- 0 until numDataSources) {
@@ -354,11 +360,15 @@ private class UserDefinedPythonDataSourceLookupRunner(lookupSources: PythonFunct
       val pickledDataSource: Array[Byte] = PythonWorkerUtils.readBytes(dataIn)
       shortNames.append(shortName)
       pickledDataSources.append(pickledDataSource)
+      implementsLookupReader.append(dataIn.readInt() != 0)
+      implementsReader.append(dataIn.readInt() != 0)
     }
 
     PythonLookupAllDataSourcesResult(
       names = shortNames.toArray,
-      dataSources = pickledDataSources.toArray)
+      dataSources = pickledDataSources.toArray,
+      implementsLookupReader = implementsLookupReader.toArray,
+      implementsReader = implementsReader.toArray)
   }
 }
 
@@ -448,42 +458,6 @@ case class PythonWriteRequirements(
     requiredNumPartitions: Int,
     advisoryPartitionSizeInBytes: Long,
     ordering: Array[V2SortOrder])
-
-/**
- * Which of lookups and batch reads a Python data source class serves.
- *
- * @param supportsLookup Whether the data source class implements `lookupReader()`.
- * @param supportsBatchRead Whether the data source class implements `reader()`.
- */
-case class PythonDataSourceLookupSupport(supportsLookup: Boolean, supportsBatchRead: Boolean)
-
-/**
- * A runner that finds out, in a Python process, which of lookups and batch reads a Python data
- * source class serves. It looks at the class only: no data source is created.
- */
-private class UserDefinedPythonDataSourceLookupSupportRunner(dataSourceCls: PythonFunction)
-  extends PythonPlannerRunner[PythonDataSourceLookupSupport](dataSourceCls) {
-
-  // See the logic in `pyspark.sql.worker.data_source_lookup_support.py`.
-  override val workerModule = "pyspark.sql.worker.data_source_lookup_support"
-
-  override protected def writeToPython(dataOut: DataOutputStream, pickler: Pickler): Unit = {
-    PythonWorkerUtils.writePythonFunction(dataSourceCls, dataOut)
-  }
-
-  override protected def receiveFromPython(
-      dataIn: DataInputStream): PythonDataSourceLookupSupport = {
-    val supportsLookup = dataIn.readInt()
-    if (supportsLookup == SpecialLengths.PYTHON_EXCEPTION_THROWN) {
-      val msg = PythonWorkerUtils.readUTF(dataIn)
-      throw QueryCompilationErrors.pythonDataSourceError(
-        action = "inspect", tpe = "class", msg = msg)
-    }
-    PythonDataSourceLookupSupport(
-      supportsLookup = supportsLookup != 0,
-      supportsBatchRead = dataIn.readInt() != 0)
-  }
-}
 
 /**
  * @param readInfo The read function and partitions, when the worker planned them. Empty in two

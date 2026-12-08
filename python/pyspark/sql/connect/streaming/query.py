@@ -17,11 +17,11 @@
 import json
 import sys
 import warnings
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread, current_thread, local
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Union, cast
 
 import pyspark.sql.connect.proto as pb2
-from pyspark.errors import PySparkValueError, StreamingQueryException
+from pyspark.errors import PySparkException, PySparkValueError, StreamingQueryException
 from pyspark.errors.exceptions.connect import (
     StreamingQueryException as CapturedStreamingQueryException,
 )
@@ -90,7 +90,7 @@ class StreamingQuery:
                     errorClass="VALUE_NOT_POSITIVE",
                     messageParameters={"arg_name": "timeout", "arg_value": type(timeout).__name__},
                 )
-            cmd.await_termination.timeout_ms = int(timeout * 1000)
+            cmd.await_termination.timeout_ms = max(1, int(timeout * 1000))
             terminated = self._execute_streaming_query_cmd(cmd).await_termination.terminated
             return terminated
         else:
@@ -283,11 +283,31 @@ class StreamingQueryListenerBus:
         self._execution_thread: Optional[Thread] = None
         # _thread_lock serializes listener lifecycle ops (append/remove) so at most one
         # event-handling thread exists at a time. It is held across the thread join in
-        # remove(), so the handler thread must never acquire it.
+        # remove(), so a listener callback must never acquire it: append() and remove()
+        # called from a callback only change the bus, and _sync_handler_thread() then starts
+        # or stops the handler thread on another thread.
         self._thread_lock = Lock()
-        # _bus_lock guards _listener_bus and is acquired by the handler thread in
-        # post_to_all(); it must stay free while remove() joins, to avoid deadlock.
+        # _bus_lock guards _listener_bus, _execution_thread, _dispatch_count, _sync_pending
+        # and _removal_owed. It must stay free while remove() joins, to avoid deadlock, and
+        # it is never held while a listener callback runs.
         self._bus_lock = Lock()
+        # Notified when no event is being posted, see _reconcile_handler_thread().
+        self._dispatch_done = Condition(self._bus_lock)
+        # Number of post_to_all() calls in progress. Events from the server are posted on
+        # the handler thread, and a QueryStartedEvent on the thread that starts the query.
+        self._dispatch_count = 0
+        # Set when a listener callback changed the bus, so the handler thread may have to be
+        # started or stopped once no event is being posted.
+        self._sync_pending = False
+        # Set when _sync_handler_thread() failed to remove the server side listener. The next
+        # lifecycle op on another thread sends the removal again.
+        self._removal_owed = False
+        # The daemon flag of the thread that last added a listener, given to the handler
+        # threads, so that a handler thread restarted by _sync_handler_thread() is waited
+        # for at exit like one that addListener() started.
+        self._handler_daemon: Optional[bool] = None
+        # How many post_to_all() calls the current thread is in, see _in_listener_callback().
+        self._dispatch_depth = local()
 
     def close(self) -> None:
         if self._sqm._session.client.is_closed:
@@ -303,6 +323,12 @@ class StreamingQueryListenerBus:
             listeners = list(self._listener_bus)
         for listener in listeners:
             self.remove(listener)
+        if self._in_listener_callback():
+            # remove() has left the handler thread to _sync_handler_thread().
+            return
+        # Send a removal that a failed _sync_handler_thread() still owes.
+        with self._thread_lock:
+            self._reconcile_handler_thread()
 
     def _clear_local_listeners(self) -> None:
         # Drop every local listener and the reference to the handler thread. The caller holds
@@ -310,33 +336,133 @@ class StreamingQueryListenerBus:
         self._execution_thread = None
         self._listener_bus.clear()
 
+    def _in_listener_callback(self) -> bool:
+        return getattr(self._dispatch_depth, "value", 0) > 0
+
+    def _sync_handler_thread(self) -> None:
+        # Runs on its own thread after a listener callback changed the bus.
+        with self._thread_lock:
+            self._reconcile_handler_thread()
+
+    def _reconcile_handler_thread(self) -> None:
+        """
+        Start or stop the handler thread so that one runs exactly when the bus has listeners,
+        and send a removal of the server side listener that is still owed. The caller holds
+        _thread_lock.
+
+        The handler thread is stopped only when no event is being posted: a callback that
+        replaces the only listener empties the bus for a moment, which must not remove the
+        server side listener.
+        """
+        with self._bus_lock:
+            while True:
+                has_listeners = len(self._listener_bus) > 0
+                needs_stop = self._execution_thread is not None and (
+                    not has_listeners or self._removal_owed
+                )
+                if not needs_stop or self._dispatch_count == 0:
+                    break
+                self._dispatch_done.wait()
+        if needs_stop:
+            try:
+                self._stop_handler_thread()
+            except Exception as e:
+                with self._bus_lock:
+                    self._removal_owed = True
+                # Releasing a session removes its server side listener, so there is nothing
+                # left to remove.
+                if not self._is_session_closed_error(e):
+                    warnings.warn(
+                        f"Failed to remove the server side listener because of exception: "
+                        f"{e}\nIt is removed again when a listener is added or removed."
+                    )
+                return
+        with self._bus_lock:
+            needs_start = len(self._listener_bus) > 0 and self._execution_thread is None
+        if needs_start:
+            self._start_handler_thread()
+
+    @staticmethod
+    def _is_session_closed_error(e: Exception) -> bool:
+        return isinstance(e, PySparkException) and e.getCondition() in (
+            "INVALID_HANDLE.SESSION_CLOSED",
+            "NO_ACTIVE_SESSION",
+        )
+
+    def _start_handler_thread(self) -> None:
+        """
+        Register the server side listener and start the handler thread. The caller holds
+        _thread_lock. If the registration fails, drop the listeners in the bus, which have
+        no handler thread, and warn.
+        """
+        try:
+            result_iter = self._register_server_side_listener()
+        except Exception as e:
+            with self._bus_lock:
+                dropped = list(self._listener_bus)
+                self._listener_bus.clear()
+            if len(dropped) == 1:
+                warnings.warn(
+                    f"Failed to add the listener because of exception: {e}\n"
+                    f"The listener is not added, please add it again."
+                )
+            else:
+                warnings.warn(
+                    f"Failed to add the listeners {dropped} because of exception: {e}\n"
+                    f"The listeners are not added, please add them again."
+                )
+            return
+        thread = Thread(
+            target=self._query_event_handler, args=(result_iter,), daemon=self._handler_daemon
+        )
+        with self._bus_lock:
+            self._execution_thread = thread
+        thread.start()
+
+    def _stop_handler_thread(self) -> None:
+        """
+        Remove the server side listener and wait for the handler thread to process the remaining
+        events. The caller holds _thread_lock. Raises if the removal fails.
+        """
+        cmd = pb2.StreamingQueryListenerBusCommand()
+        cmd.remove_listener_bus_listener = True
+        exec_cmd = pb2.Command()
+        exec_cmd.streaming_query_listener_bus_command.CopyFrom(cmd)
+        self._sqm._session.client.execute_command(exec_cmd)
+        # Join without holding _bus_lock so the handler thread can keep
+        # acquiring it in post_to_all() to drain remaining events and exit.
+        # _thread_lock still blocks a concurrent append() from starting a
+        # second handler thread. Snapshot the reference first, since the
+        # handler's error path may clear it concurrently.
+        with self._bus_lock:
+            execution_thread = self._execution_thread
+            self._removal_owed = False
+        if execution_thread is not None:
+            execution_thread.join()
+            with self._bus_lock:
+                self._execution_thread = None
+
     def append(self, listener: StreamingQueryListener) -> None:
         """
-        Append a listener to the local listener bus. When the added listener is
-        the first listener, request the server to create the server side listener
-        and start a thread to handle query events.
+        Append a listener to the local listener bus. When the bus has no handler thread,
+        request the server to create the server side listener and start a thread to handle
+        query events.
+
+        When called from a listener callback, only add the listener to the bus. A handler
+        thread is started on another thread, if needed, once no event is being posted.
         """
-        with self._thread_lock:
+        if self._in_listener_callback():
             with self._bus_lock:
                 self._listener_bus.append(listener)
-                is_first_listener = len(self._listener_bus) == 1
+                # remove() may be stopping the handler thread, so make sure one runs afterwards.
+                self._sync_pending = True
+            return
 
-            if is_first_listener:
-                assert self._execution_thread is None
-                try:
-                    result_iter = self._register_server_side_listener()
-                except Exception as e:
-                    warnings.warn(
-                        f"Failed to add the listener because of exception: {e}\n"
-                        f"The listener is not added, please add it again."
-                    )
-                    with self._bus_lock:
-                        self._listener_bus.remove(listener)
-                    return
-                self._execution_thread = Thread(
-                    target=self._query_event_handler, args=(result_iter,)
-                )
-                self._execution_thread.start()
+        with self._thread_lock:
+            self._handler_daemon = current_thread().daemon
+            with self._bus_lock:
+                self._listener_bus.append(listener)
+            self._reconcile_handler_thread()
 
     def remove(self, listener: StreamingQueryListener) -> None:
         """
@@ -348,41 +474,58 @@ class StreamingQueryListenerBus:
         the server side listener.
         As a result, the listener handling thread created before
         will return after processing remaining listener events. This function blocks until
-        all events are processed.
+        all events are processed. If an event is being posted while the listener is the last
+        one, it first waits until no event is being posted on any thread, including the
+        QueryStartedEvent that starting a query posts on its own thread, so a callback that
+        replaces a listener does not get the server side listener removed. So do not call it
+        while holding a lock that a listener callback takes.
+
+        When called from a listener callback, only remove the listener from the bus and return
+        at once. If it was the last listener, the server side listener is removed on another
+        thread once no event is being posted.
         """
-        with self._thread_lock:
+        if self._in_listener_callback():
             with self._bus_lock:
                 if listener not in self._listener_bus:
                     return
-                is_last_listener = len(self._listener_bus) == 1
+                self._listener_bus.remove(listener)
+                if len(self._listener_bus) == 0:
+                    self._sync_pending = True
+            return
 
-            if is_last_listener:
-                cmd = pb2.StreamingQueryListenerBusCommand()
-                cmd.remove_listener_bus_listener = True
-                exec_cmd = pb2.Command()
-                exec_cmd.streaming_query_listener_bus_command.CopyFrom(cmd)
+        with self._thread_lock:
+            with self._bus_lock:
+                while True:
+                    is_present = listener in self._listener_bus
+                    if is_present and len(self._listener_bus) > 1:
+                        # Decide and remove at once: a listener callback may remove listeners
+                        # concurrently, and the bus must not be left empty with a handler
+                        # thread.
+                        self._listener_bus.remove(listener)
+                        return
+                    if not is_present or self._dispatch_count == 0:
+                        break
+                    # The listener is the last one, but a callback of the event being posted
+                    # may be replacing a listener. Decide once no event is being posted.
+                    self._dispatch_done.wait()
+
+            if is_present:
                 try:
-                    self._sqm._session.client.execute_command(exec_cmd)
+                    self._stop_handler_thread()
                 except Exception as e:
                     warnings.warn(
                         f"Failed to remove the listener because of exception: {e}\n"
                         f"The listener is not removed, please remove it again."
                     )
                     return
-                # Join without holding _bus_lock so the handler thread can keep
-                # acquiring it in post_to_all() to drain remaining events and exit.
-                # _thread_lock still blocks a concurrent append() from starting a
-                # second handler thread. Snapshot the reference first, since the
-                # handler's error path may clear it concurrently.
-                execution_thread = self._execution_thread
-                if execution_thread is not None:
-                    execution_thread.join()
-                    self._execution_thread = None
+                with self._bus_lock:
+                    # The handler's error path may have cleared the bus while we joined.
+                    if listener in self._listener_bus:
+                        self._listener_bus.remove(listener)
 
-            with self._bus_lock:
-                # The handler's error path may have cleared the bus while we joined.
-                if listener in self._listener_bus:
-                    self._listener_bus.remove(listener)
+            # A callback may have added a listener while we joined, or a failed
+            # _sync_handler_thread() may still owe a removal.
+            self._reconcile_handler_thread()
 
     @staticmethod
     def _iter_listener_events(
@@ -470,8 +613,16 @@ class StreamingQueryListenerBus:
         Post listener events to all active listeners, note that if one listener throws,
         it should not affect other listeners.
         """
+        # Call the listeners without holding _bus_lock, so a callback can add or remove
+        # listeners. Like the listener bus in the JVM, the listeners of an event are the
+        # ones registered when it is posted.
         with self._bus_lock:
-            for listener in self._listener_bus:
+            listeners = list(self._listener_bus)
+            self._dispatch_count += 1
+        depth = getattr(self._dispatch_depth, "value", 0)
+        self._dispatch_depth.value = depth + 1
+        try:
+            for listener in listeners:
                 try:
                     if isinstance(event, QueryStartedEvent):
                         listener.onQueryStarted(event)
@@ -485,6 +636,16 @@ class StreamingQueryListenerBus:
                         warnings.warn(f"Unknown StreamingQueryListener event: {event}")
                 except Exception as e:
                     warnings.warn(f"Listener {str(listener)} threw an exception\n{e}")
+        finally:
+            self._dispatch_depth.value = depth
+            with self._bus_lock:
+                self._dispatch_count -= 1
+                sync_pending = self._dispatch_count == 0 and self._sync_pending
+                if self._dispatch_count == 0:
+                    self._sync_pending = False
+                    self._dispatch_done.notify_all()
+            if sync_pending:
+                Thread(target=self._sync_handler_thread, daemon=True).start()
 
 
 def _test() -> None:

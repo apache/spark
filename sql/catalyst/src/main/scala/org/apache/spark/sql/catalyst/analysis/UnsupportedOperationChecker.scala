@@ -1013,6 +1013,22 @@ object UnsupportedOperationChecker extends Logging {
     }
 
     if (!watermarkInJoinKeys && !hasValidWatermarkRange) {
+      // Explain a range condition that would bound the state but for a repeated column.
+      val boundedInputs = join.joinType match {
+        case LeftOuter | LeftSemi => Seq((join.left.outputSet, join.right.outputSet))
+        case RightOuter => Seq((join.right.outputSet, join.left.outputSet))
+        case _ => Seq((join.left.outputSet, join.right.outputSet),
+          (join.right.outputSet, join.left.outputSet))
+      }
+      boundedInputs.iterator.flatMap { case (bounded, other) =>
+        StreamingJoinHelper.findComparisonWithRepeatedColumn(
+          bounded, other, join.condition, seesThroughUnixTimeFunctions)
+      }.nextOption().foreach { case (comparison, column) =>
+        throw new ExtendedAnalysisException(
+          QueryCompilationErrors.streamStreamJoinRepeatedTimeColumnError(
+            join.joinType, comparison, column),
+          plan = join)
+      }
       throwError(
         s"Stream-stream ${join.joinType} join between two streaming DataFrame/Datasets " +
           "is not supported without a watermark in the join keys, or a watermark on " +

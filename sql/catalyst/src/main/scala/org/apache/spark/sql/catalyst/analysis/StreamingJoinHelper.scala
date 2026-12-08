@@ -185,6 +185,76 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
+   * The first comparison of the join condition that gives no cutoff only because it uses a
+   * column more than once, with that column: written with each column once, it gives a cutoff.
+   * The search keeps one term of each repeated column and asks the solver, through
+   * [[solveFromTerms]], as [[getStateValueWatermark]] would for that form. So a comparison in
+   * which a column has terms of both signs is not returned. One rule is stricter than the solver:
+   * the watermark must appear, and each of its terms must be positive, because the solver also
+   * gives cutoffs that do not rise with the watermark, or that fall as it rises when a term of a
+   * cast watermark is on the greater side. Each half of a BETWEEN is checked on its own, as by
+   * [[getStateValueWatermark]], so a returned BETWEEN can still give a cutoff from its other
+   * half. Returns None when the other input has no watermark.
+   */
+  def findComparisonWithRepeatedColumn(
+      attributesToFindStateWatermarkFor: AttributeSet,
+      attributesWithEventWatermark: AttributeSet,
+      joinCondition: Option[Expression],
+      seesThroughUnixTimeFunctions: Boolean): Option[(Expression, Attribute)] = {
+    if (!attributesWithEventWatermark.exists(_.metadata.contains(delayKey))) return None
+    def isNegative(term: Expression): Boolean = term.exists(_.isInstanceOf[UnaryMinus])
+
+    // Whether the comparison `smaller < greater`, with each column once, gives a cutoff.
+    def solvesWithEachColumnOnce(smaller: Expression, greater: Expression): Boolean = {
+      try {
+        val (terms, inexactMicros, floatRoundings) = collectTerms(Subtract(smaller, greater),
+          inexactTermsAsExact = false, seesThroughUnixTimeFunctions)
+        val termsByColumn = terms.filter(_.references.nonEmpty).groupBy(_.references)
+        val eachColumnOnce = terms.filter { term =>
+          term.references.isEmpty || termsByColumn(term.references).head.eq(term)
+        }
+        val watermarkTerms =
+          eachColumnOnce.filter(_.references.exists(attributesWithEventWatermark.contains))
+        termsByColumn.values.forall(_.map(isNegative).distinct.size == 1) &&
+          watermarkTerms.nonEmpty && !watermarkTerms.exists(isNegative) &&
+          solveFromTerms(eachColumnOnce, inexactMicros, floatRoundings,
+            smaller.exists(isUnixTimeFunction) || greater.exists(isUnixTimeFunction),
+            attributesToFindStateWatermarkFor, attributesWithEventWatermark, Some(1000000L),
+            seesThroughUnixTimeFunctions).isDefined
+      } catch {
+        case NonFatal(_) => false
+      }
+    }
+
+    joinCondition.toSeq.flatMap(splitConjunctivePredicates).iterator.flatMap { comparison =>
+      // Each pair is `smaller < greater`, oriented as in getStateValueWatermark.
+      val pairs = comparison match {
+        case LessThan(l, r) => Seq((l, r))
+        case LessThanOrEqual(l, r) => Seq((l, r))
+        case GreaterThan(l, r) => Seq((r, l))
+        case GreaterThanOrEqual(l, r) => Seq((r, l))
+        case Between(input, lower, upper, _) => Seq((lower, input), (input, upper))
+        case _ => Nil
+      }
+      pairs.iterator.flatMap { case (smaller, greater) =>
+        val occurrences = Seq(smaller, greater).flatMap(_.collect {
+          case a: AttributeReference => a
+        })
+        // As the solver requires, at most one column of each input.
+        val columns = AttributeSet(occurrences)
+        if (columns.count(attributesToFindStateWatermarkFor.contains) <= 1 &&
+            columns.count(attributesWithEventWatermark.contains) <= 1) {
+          occurrences.find(a => occurrences.count(_.exprId == a.exprId) > 1)
+            .filter(_ => solvesWithEachColumnOnce(smaller, greater))
+            .map(column => (comparison, column))
+        } else {
+          None
+        }
+      }
+    }.nextOption()
+  }
+
+  /**
    * Get state value watermark (see [[StreamingSymmetricHashJoinExec]] for context about it)
    * given the join condition and the event time watermark. This is how it works.
    * - The condition is split into conjunctive predicates, and we find the predicates of the
@@ -286,15 +356,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       rightExpr.collect { case a: AttributeReference => a }
     if (attributesInCondition.count(attributesToFindStateWatermarkFor.contains) > 1 ||
         attributesInCondition.count(attributesWithEventWatermark.contains) > 1) {
-      // Multiple attribute occurrences on either side require coefficient handling.
+      // A repeated column is not solved by its coefficient. With event times cast to epoch
+      // seconds, n terms of leftTime against m of rightTime give a cutoff that moves at m / n of
+      // the watermark's rate: for n > m it lags by decades, so no state is evicted and the
+      // output watermark stalls; for n < m it evicts every row at once; and n == m reduces to
+      // the form with each column once. See SPARK-62622.
       return None
-    }
-
-    def containsAttributeToFindStateConstraintFor(e: Expression): Boolean = {
-      e.collectLeaves().collectFirst {
-        case a @ AttributeReference(_, _, _, _)
-          if attributesToFindStateWatermarkFor.contains(a) => a
-      }.nonEmpty
     }
 
     // Canonicalization step 1: convert to (rightTime-with-watermark + c1) - (leftTime + c2) < 0
@@ -307,6 +374,35 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     val (terms, inexactMicros, floatRoundings) =
       collectTerms(allOnLeftExpr, inexactTermsAsExact, seesThroughUnixTimeFunctions)
     logDebug("Terms extracted from join condition:\n\t" + terms.mkString("\n\t"))
+
+    solveFromTerms(terms, inexactMicros, floatRoundings,
+      leftExpr.exists(isUnixTimeFunction) || rightExpr.exists(isUnixTimeFunction),
+      attributesToFindStateWatermarkFor, attributesWithEventWatermark, eventWatermark,
+      seesThroughUnixTimeFunctions)
+  }
+
+  /**
+   * The steps of [[getStateWatermarkFromLessThenPredicate]] after it collects the terms of the
+   * comparison: pick the term of leftTime and check its sign, put the watermark in for rightTime,
+   * and evaluate. `usesUnixTimeFunction` is whether the comparison converts a time through a unix
+   * time function.
+   */
+  private def solveFromTerms(
+      terms: Seq[Expression],
+      inexactMicros: Double,
+      floatRoundings: Int,
+      usesUnixTimeFunction: Boolean,
+      attributesToFindStateWatermarkFor: AttributeSet,
+      attributesWithEventWatermark: AttributeSet,
+      eventWatermark: Option[Long],
+      seesThroughUnixTimeFunctions: Boolean): Option[Long] = {
+
+    def containsAttributeToFindStateConstraintFor(e: Expression): Boolean = {
+      e.collectLeaves().collectFirst {
+        case a @ AttributeReference(_, _, _, _)
+          if attributesToFindStateWatermarkFor.contains(a) => a
+      }.nonEmpty
+    }
 
     // Find the term that has leftTime (i.e. the one present in attributesToFindConstraintFor
     val constraintTerms = terms.filter(containsAttributeToFindStateConstraintFor)
@@ -341,8 +437,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // condition on unix time functions, so that one rule covers both.
     val watermarkTerms = terms.filter(_.references.exists(attributesWithEventWatermark.contains))
     if (seesThroughUnixTimeFunctions &&
-        watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) &&
-        (leftExpr.exists(isUnixTimeFunction) || rightExpr.exists(isUnixTimeFunction))) {
+        watermarkTerms.exists(_.exists(_.isInstanceOf[UnaryMinus])) && usesUnixTimeFunction) {
       return None
     }
 
