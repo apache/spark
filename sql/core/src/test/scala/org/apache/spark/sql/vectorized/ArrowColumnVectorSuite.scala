@@ -684,4 +684,27 @@ class ArrowColumnVectorSuite extends SparkFunSuite {
     columnVector.close()
     allocator.close()
   }
+
+  test("SPARK-62768: hasNull of a range of rows") {
+    val allocator = ArrowUtils.rootAllocator.newChildAllocator("int", 0, Long.MaxValue)
+    val vector = ArrowUtils.toArrowField("int", IntegerType, nullable = true, null)
+      .createVector(allocator).asInstanceOf[IntVector]
+    vector.allocateNew()
+
+    (0 until 200).foreach { i =>
+      vector.setSafe(i, i)
+    }
+    vector.setNull(75)
+    vector.setNull(100)
+    vector.setValueCount(200)
+
+    val columnVector = new ArrowColumnVector(vector)
+    for (rowId <- 0 to 200; count <- 0 to 200 - rowId) {
+      assert(columnVector.hasNull(rowId, count) ===
+        (rowId until rowId + count).exists(columnVector.isNullAt), s"rowId=$rowId, count=$count")
+    }
+
+    columnVector.close()
+    allocator.close()
+  }
 }
