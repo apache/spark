@@ -222,14 +222,13 @@ class RewriteMergeIntoTableSuite extends PlanTest {
       assert(condition.throwable)
       val result = rewriteWithFallback(Seq(insert(condition)))
       val rows = result.query.asInstanceOf[MergeRows]
-      val expectedSource = if (withBounds) Filter(key > 5L, source) else source
-      val expectedRemaining = if (withBounds) rejected && key < 10L else rejected
+      val expectedSource = if (withBounds) Filter(key > 5L && key < 10L, source) else source
       comparePlans(rows.child.asInstanceOf[Join].left, expectedSource)
-      assert(rows.notMatchedInstructions.head.condition == expectedRemaining)
+      assert(rows.notMatchedInstructions.head.condition == rejected)
     }
   }
 
-  namedGridTest("push passing conjuncts before either the first rejection or throwable")(Map(
+  namedGridTest("push safe conjuncts across a rejection and retain unsafe ones in order")(Map(
     "rejection first" -> true,
     "throwable first" -> false)) { rejectionFirst =>
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
@@ -244,11 +243,39 @@ class RewriteMergeIntoTableSuite extends PlanTest {
       }
       val result = rewriteWithFallback(Seq(insert(condition)))
       val rows = result.query.asInstanceOf[MergeRows]
-      val pushed = if (rejectionFirst) lowerBound else lowerBound && error
+      assert(!ExprUtils.canEvaluateUnconditionally(lowerBound))
+      val pushed = if (rejectionFirst) upperBound else {
+        lowerBound && error && upperBound
+      }
       val remaining =
-        if (rejectionFirst) rejected && error && upperBound else rejected && upperBound
+        if (rejectionFirst) rejected && lowerBound && error else rejected
       comparePlans(rows.child.asInstanceOf[Join].left, Filter(pushed, source))
       assert(rows.child.asInstanceOf[Join].left.asInstanceOf[Filter].condition == pushed)
+      assert(rows.notMatchedInstructions.head.condition == remaining)
+    }
+  }
+
+  gridTest("keep failable conjuncts behind the first rejected conjunct")(for {
+    kind <- Seq("cast", "division", "UDF")
+    withThrowable <- Seq(false, true)
+  } yield (kind, withThrowable)) { case (kind, withThrowable) =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val rejected = Cast(key, StringType) === Lower(CurrentUser())
+      val unsafe = kind match {
+        case "cast" => Cast(Lower(Cast(key, StringType)), LongType) > 0L
+        case "division" => IntegralDivide(Literal(1L), key) > 0L
+        case "UDF" =>
+          ScalaUDF((value: String) => value.toLong, LongType, Seq(Cast(key, StringType))) > 0L
+      }
+      assert(!unsafe.throwable && !ExprUtils.canEvaluateUnconditionally(unsafe))
+      val error = If(key < 0L, Cast(RaiseError(Literal("negative")), BooleanType), TrueLiteral)
+      val tail = if (withThrowable) unsafe && error else unsafe
+      val condition = key > 0L && rejected && tail && key < 10L
+      val rows = rewriteWithFallback(Seq(insert(condition))).query.asInstanceOf[MergeRows]
+      val pushed = key > 0L && key < 10L
+      val filter = rows.child.asInstanceOf[Join].left.asInstanceOf[Filter]
+      assert(filter.condition == pushed)
+      val remaining = if (withThrowable) rejected && unsafe && error else rejected && unsafe
       assert(rows.notMatchedInstructions.head.condition == remaining)
     }
   }

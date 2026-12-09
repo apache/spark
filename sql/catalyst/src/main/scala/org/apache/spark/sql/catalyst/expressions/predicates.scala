@@ -102,6 +102,25 @@ object Predicate extends CodeGeneratorWithInterpretedFallback[Expression, BasePr
   }
 }
 
+/**
+ * Builds a predicate whose AND, OR and IF still skip the parts they do not need. The generated
+ * predicate skips subexpression elimination, which would run a repeated part first. The
+ * interpreted fallback, used when code generation is off or fails, keeps subexpression
+ * elimination, but runs a shared part only when an operand reaches it.
+ */
+private[sql] object ShortCircuitPredicate
+    extends CodeGeneratorWithInterpretedFallback[Expression, BasePredicate] {
+
+  def create(e: Expression, inputSchema: Seq[Attribute]): BasePredicate =
+    createObject(bindReference(e, inputSchema))
+
+  override protected def createCodeGeneratedObject(in: Expression): BasePredicate =
+    GeneratePredicate.generate(in, useSubexprElimination = false)
+
+  override protected def createInterpretedObject(in: Expression): BasePredicate =
+    InterpretedPredicate(in)
+}
+
 trait PredicateHelper extends AliasHelper with Logging {
   protected def splitConjunctivePredicates(condition: Expression): Seq[Expression] = {
     condition match {

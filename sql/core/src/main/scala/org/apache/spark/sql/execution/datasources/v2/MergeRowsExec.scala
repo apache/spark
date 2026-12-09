@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.expressions.AttributeSet
 import org.apache.spark.sql.catalyst.expressions.BasePredicate
 import org.apache.spark.sql.catalyst.expressions.BindReferences
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.expressions.Predicate
 import org.apache.spark.sql.catalyst.expressions.Projection
+import org.apache.spark.sql.catalyst.expressions.ShortCircuitPredicate
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral, JavaCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
@@ -440,7 +440,7 @@ case class MergeRowsExec(
   }
 
   private def createPredicate(expr: Expression): BasePredicate = {
-    Predicate.create(expr, child.output)
+    ShortCircuitPredicate.create(expr, child.output)
   }
 
   private def planInstructions(

@@ -151,7 +151,7 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     val (pushedCondition, remainingCondition) = checkedCondition match {
       case Some(checked) => (insertAction.condition.map(_ => checked), None)
-      case None => splitRejectedInsertCondition(condition)
+      case None => splitRejectedInsertCondition(condition, source)
     }
 
     // Keep filtering before the join so rejected rows do not fail source casts.
@@ -206,25 +206,25 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
    * Splits a rejected INSERT condition into source predicates and predicates kept in MergeRows.
    *
    * Source filters also run for matched rows, so rejected conjuncts stay above the anti join.
-   * For a throwable condition, passing conjuncts can move only when written before the first
-   * rejected conjunct or before the first throwable conjunct. Retain the others in written order.
+   * Passing conjuncts before the first rejection can filter the source. Later conjuncts can move
+   * only when splitMovable proves they can be evaluated ahead of the rejected ones without
+   * failing. Retain the others in written order.
    */
   private def splitRejectedInsertCondition(
-      condition: Expression): (Option[Expression], Option[Expression]) = {
+      condition: Expression,
+      source: LogicalPlan): (Option[Expression], Option[Expression]) = {
     val checked = splitConjunctivePredicates(condition).map { conjunct =>
       (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
     }
-    val pushLimit = if (condition.throwable) {
-      math.max(checked.indexWhere(_._2.isEmpty), checked.indexWhere(_._1.throwable))
-    } else {
-      checked.length
-    }
-    val (pushable, remaining) = checked.take(pushLimit).partition(_._2.isDefined)
-    if (pushable.isEmpty) {
+    val (leading, following) = checked.span(_._2.isDefined)
+    val (movable, _) = splitMovable(following.flatMap(_._2), Seq(source), afterBarrier = true)
+    val movableSet = movable.toSet
+    val (pushable, remaining) = following.partition(_._2.exists(movableSet.contains))
+    val pushed = leading.flatMap(_._2) ++ pushable.flatMap(_._2)
+    if (pushed.isEmpty) {
       (None, Some(condition))
     } else {
-      val deferred = remaining ++ checked.drop(pushLimit)
-      (pushable.flatMap(_._2).reduceLeftOption(And), deferred.map(_._1).reduceLeftOption(And))
+      (pushed.reduceLeftOption(And), remaining.map(_._1).reduceLeftOption(And))
     }
   }
 

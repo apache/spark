@@ -10401,9 +10401,9 @@ object SQLConf {
         "the scale of round or bround, before any row selects the clause. The fallback can " +
         "prevent source-condition pushdown and filters inferred for the target, causing " +
         "additional source or target partitions to be scanned. It can also prevent " +
-        "nested-field pruning of source columns and, with whole-stage code generation, " +
-        "elimination of subexpressions repeated in the " +
-        "INSERT values or condition. It can also require an extra shuffle and sort to " +
+        "nested-field pruning of source columns and elimination of repeated subexpressions " +
+        "in generated INSERT predicates or, with whole-stage code generation, INSERT values. " +
+        "It can also require an extra shuffle and sort to " +
         "satisfy the write's distribution and ordering, increasing scan, join, write and " +
         "per-row evaluation work. " +
         "When false, it keeps the Project rewrite and eager constant folding without the " +
