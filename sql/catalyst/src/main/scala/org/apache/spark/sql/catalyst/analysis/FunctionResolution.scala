@@ -775,6 +775,12 @@ class FunctionResolution(
         }
         val aggFunc = resolveIgnoreNulls(newAgg, unresolvedFunc.ignoreNulls)
         aggFunc.toAggregateExpression(unresolvedFunc.isDistinct, unresolvedFunc.filter)
+      // An INTERPOLATE function always skips NULL values, so RESPECT NULLS is not allowed either.
+      case f: InterpolateFunction if unresolvedFunc.ignoreNulls.contains(false) =>
+        throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
+          f.prettyName,
+          "RESPECT NULLS"
+        )
       // This function is not an aggregate function, just return the resolved one.
       case other =>
         checkUnsupportedAggregateClause(other.prettyName, unresolvedFunc)

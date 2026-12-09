@@ -443,12 +443,23 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         return None
     }
 
-    val ui = SparkUI.create(None, new HistoryAppStatusStore(conf, kvstore), conf, secManager,
-      app.info.name, HistoryServer.getAttemptURI(appId, attempt.info.attemptId),
-      attempt.info.startTime.getTime(), attempt.info.appSparkVersion)
+    val ui = try {
+      val ui = SparkUI.create(None, new HistoryAppStatusStore(conf, kvstore), conf, secManager,
+        app.info.name, HistoryServer.getAttemptURI(appId, attempt.info.attemptId),
+        attempt.info.startTime.getTime(), attempt.info.appSparkVersion)
 
-    // place the tab in UI based on the display order
-    loadPlugins().toSeq.sortBy(_.displayOrder).foreach(_.setupUI(ui))
+      // place the tab in UI based on the display order
+      loadPlugins().toSeq.sortBy(_.displayOrder).foreach(_.setupUI(ui))
+      ui
+    } catch {
+      case e: Throwable if !Utils.isFatalError(e) =>
+        // onUIDetached() only cleans up a UI in activeUIs, so close the store and release it in
+        // the disk manager here. Otherwise it stays open and leased, and later loads fail. This
+        // also covers a LinkageError, e.g. from a plugin built for another Spark version.
+        Utils.tryLogNonFatalError(kvstore.close())
+        Utils.tryLogNonFatalError(diskManager.foreach(_.release(appId, attemptId)))
+        throw e
+    }
 
     val loadedUI = LoadedAppUI(ui)
     synchronized {

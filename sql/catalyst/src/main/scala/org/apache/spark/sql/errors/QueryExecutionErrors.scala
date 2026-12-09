@@ -4012,4 +4012,14 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
       messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
   }
+
+  /**
+   * A failure of a Python data source while a task runs, with the error class of
+   * [[QueryCompilationErrors.pythonDataSourceError]], which reports one during planning.
+   */
+  def pythonDataSourceExecutionError(action: String, tpe: String, msg: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "PYTHON_DATA_SOURCE_ERROR",
+      messageParameters = Map("action" -> action, "type" -> tpe, "msg" -> msg))
+  }
 }
