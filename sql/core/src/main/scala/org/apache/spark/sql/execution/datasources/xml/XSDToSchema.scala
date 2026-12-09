@@ -16,14 +16,14 @@
  */
 package org.apache.spark.sql.execution.datasources.xml
 
-import java.io.{InputStreamReader, StringReader}
-import java.nio.charset.StandardCharsets
+import java.io.StringReader
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.fs.Path
 import org.apache.ws.commons.schema._
 import org.apache.ws.commons.schema.constants.Constants
+import org.xml.sax.InputSource
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.xml.{ValidatorUtil, XmlOptions}
@@ -48,7 +48,9 @@ object XSDToSchema extends Logging{
     val in = ValidatorUtil.openSchemaFile(xsdPath)
     val xmlSchemaCollection = new XmlSchemaCollection()
     xmlSchemaCollection.setBaseUri(xsdPath.toString)
-    val xmlSchema = xmlSchemaCollection.read(new InputStreamReader(in, StandardCharsets.UTF_8))
+    // Pass bytes so that the parser detects the encoding from the BOM or the XML declaration,
+    // defaulting to UTF-8, instead of decoding with the JVM default charset.
+    val xmlSchema = xmlSchemaCollection.read(new InputSource(in))
     getStructType(xmlSchema)
   }
 
