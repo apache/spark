@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadNormalization}
+import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadMode, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution
@@ -312,9 +312,11 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
   def normalization: Option[CharVarcharReadNormalization] = None
 
-  // The conjuncts of the filter above a scan that normalizes, on columns that it does not
-  // normalize, which the scan evaluates on the rows it reads before it normalizes them, so that
-  // it normalizes only the rows they keep. They stay in the filter above too.
+  // Post-scan guards that a scan returning rows evaluates on raw columns before it normalizes,
+  // which can fail, e.g. on an overlength string or a duplicate map key, so that it does not
+  // normalize the rows they reject. A batch scan ignores them; for top-level padding, which
+  // cannot fail, they only spare a row scan from padding those rows. Whether a scan returns
+  // batches does not depend on them.
   def preNormalizationFilters: Seq[Expression] = Nil
   // Disable bucketed scan based on physical query plan, see rule
   // [[DisableUnnecessaryBucketedScan]] for details.
@@ -591,7 +593,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
         "ReadSideNormalization" ->
           s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
       } ++
-      Option.when(preNormalizationFilters.nonEmpty)(
+      // Only for a scan that returns rows, since a batch scan does not evaluate them.
+      Option.when(preNormalizationFilters.nonEmpty && !supportsColumnar)(
         "PreNormalizationFilters" -> seqToString(preNormalizationFilters))
 
     relation.bucketSpec.map { spec =>
@@ -763,10 +766,39 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  *                       value-column IO pruning based on key-column evaluation. May contain
  *                       subqueries, which `preparedStorageFilters` materializes on the driver.
  * @param normalization The normalization of the CHAR/VARCHAR values that the scan returns.
- * @param preNormalizationFilters Deterministic conjuncts without subqueries, on columns that
- *                                `normalization` does not normalize, that the scan evaluates on
- *                                the rows it reads before it normalizes them. Only set together
- *                                with `normalization`.
+ * @param preNormalizationFilters Guards that a scan returning rows evaluates on raw values
+ *                                before it normalizes them: the leading steps, conjuncts and null
+ *                                checks, of the filter above the scan, in the order in which that
+ *                                filter would evaluate them over the normalization computed below
+ *                                it, as without scan normalization. That is its whole-stage
+ *                                compiled order when the planner predicts that it compiles, and
+ *                                its written order otherwise (see `interpretedGuards`). The
+ *                                `FilterExec` above a row scan reads normalized columns, which
+ *                                cannot raise, so its own order can differ. The guards end at the
+ *                                first step that is nondeterministic, holds a subquery, or reads
+ *                                a normalized value. A null check on a normalized top-level
+ *                                column, or on a nested value that the other conjuncts imply,
+ *                                reads only the raw value. A scan that pads top-level
+ *                                CHAR values also takes the later such steps on raw columns, past
+ *                                steps that read a padded value, up to the first step that can
+ *                                raise, is nondeterministic or holds a subquery. A guard that can
+ *                                be NULL is wrapped so that a NULL drops the row only where the
+ *                                filter would. A scan that returns batches ignores them. Only set
+ *                                together with `normalization`.
+ * @param filtersBeforeChecks Whether the filter starts with a conjunct that can be evaluated
+ *                            unconditionally using only columns that `normalization` leaves raw.
+ *                            Null checks implied by another conjunct neither count as a raw
+ *                            filter nor end the run of raw filters. If `filtersBeforeChecks` is
+ *                            true, a scan that checks top-level values returns rows. See
+ *                            `FileSourceStrategy.hasFiltersBeforeChecks` and
+ *                            `CharVarcharReadNormalization.supportsColumnar`.
+ * @param filterCompiles Whether whole-stage code generation compiles the filter above the scan,
+ *                       as predicted when the scan is planned. A scan that checks top-level
+ *                       values returns rows when it does not, so that its guards drop the rows
+ *                       an earlier conjunct rejects before it checks them, see
+ *                       `CharVarcharReadNormalization.supportsColumnar`.
+ * @param interpretedGuards The raw row filters to use outside a compiled filter, if they differ
+ *                          from `preNormalizationFilters`. Some(Nil) means no guards in that mode.
  */
 case class FileSourceScanExec(
     @transient override val relation: HadoopFsRelation,
@@ -782,11 +814,30 @@ case class FileSourceScanExec(
     override val markedForSingleTaskExecution: Boolean = false,
     override val storageFilters: Seq[Expression] = Nil,
     override val normalization: Option[CharVarcharReadNormalization] = None,
-    override val preNormalizationFilters: Seq[Expression] = Nil)
+    override val preNormalizationFilters: Seq[Expression] = Nil,
+    filtersBeforeChecks: Boolean = false,
+    filterCompiles: Boolean = true,
+    interpretedGuards: Option[Seq[Expression]] = None)
   extends FileSourceScanLike {
 
   override def normalizedAttributeIds: Set[ExprId] =
     normalization.toSeq.flatMap(_.columns.map(column => output(column.ordinal).exprId)).toSet
+
+  // Whether the scan returns batches whose CHAR/VARCHAR values it normalizes when they are read.
+  private[execution] def normalizesColumnarValues: Boolean =
+    normalization.nonEmpty && supportsColumnar
+
+  // Whether such a read can also fail, as a check of a value's length can.
+  private[execution] def checksColumnarValues: Boolean =
+    normalization.exists(_.mode == CharVarcharReadMode.Check) && supportsColumnar
+
+  override def vectorTypes: Option[Seq[String]] = super.vectorTypes.map { types =>
+    normalization.fold(types) { norm =>
+      norm.columns.foldLeft(types) { (result, column) =>
+        result.updated(column.ordinal, classOf[CharVarcharColumnVector].getName)
+      }
+    }
+  }
 
   // Note that some vals referring the file-based relation are lazy intentionally
   // so that this plan can be canonicalized on executor side too. See SPARK-23731.
@@ -801,9 +852,9 @@ case class FileSourceScanExec(
       // Only output columnar if there is WSCG to read it.
       val requiredWholeStageCodegenSettings =
         conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
-      // The normalization works on rows, so a scan that normalizes returns rows.
-      // TODO: normalize the columnar batches of the scan, which also lets it offer storage filters.
-      val decision = requiredWholeStageCodegenSettings && normalization.isEmpty &&
+      val decision = requiredWholeStageCodegenSettings &&
+        normalization.forall(CharVarcharColumnVector.canWrap(
+          relation.fileFormat, _, filtersBeforeChecks, filterCompiles)) &&
         relation.fileFormat.supportBatch(relation.sparkSession, schema)
       setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
       decision
@@ -859,18 +910,25 @@ case class FileSourceScanExec(
     readRDD
   }
 
-  // The normalization is applied per partition, as its projection is not thread-safe. Like the
-  // rows of a reader, the projected rows are reused, and a consumer that keeps them copies them.
-  // The rows that `preNormalizationFilters` reject are dropped before the projection, which reads
-  // their raw values, so that they are not normalized, nor checked.
-  lazy val inputRDD: RDD[InternalRow] = normalization match {
+  // The batch view normalizes strings on access, without buffering their padded bytes. The row
+  // projection is not thread-safe, so each partition creates its own and applies it only after
+  // the pre-normalization filters have discarded rows on their raw values.
+  lazy val inputRDD: RDD[InternalRow] =
+    normalizedRDD(interpretedGuards.getOrElse(preNormalizationFilters))
+
+  private def normalizedRDD(guards: Seq[Expression]): RDD[InternalRow] = normalization match {
+    case Some(norm) if supportsColumnar =>
+      fileRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
+        val columns = norm.columnarFunctions
+        batches.map(batch => CharVarcharColumnVector.wrapBatch(batch, columns))
+      }.asInstanceOf[RDD[InternalRow]]
     case Some(norm) =>
-      val preNormalizationCondition = preNormalizationFilters.reduceOption(And)
+      val condition = guards.reduceOption(And)
       fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
         val projection = norm.rowProjection(output)
         projection.initialize(index)
-        val rows = preNormalizationCondition.fold(iter) { condition =>
-          val predicate = Predicate.create(condition, output)
+        val rows = condition.fold(iter) { guard =>
+          val predicate = Predicate.create(guard, output)
           predicate.initialize(index)
           iter.filter(predicate.eval)
         }
@@ -905,22 +963,33 @@ case class FileSourceScanExec(
    * partitions the input RDD produces after dynamic pruning. Coalescing here keeps the query
    * correct in either case.
    */
-  private[spark] lazy val maybeCoalesceInputRDD: RDD[InternalRow] = {
-    if (useSingleTaskExecution && inputRDD.getNumPartitions > 1) {
-      inputRDD.coalesce(1)
-    } else if (useSingleTaskExecution && inputRDD.getNumPartitions == 0) {
+  private[spark] lazy val maybeCoalesceInputRDD: RDD[InternalRow] = maybeCoalesce(inputRDD)
+
+  private def maybeCoalesce(rdd: RDD[InternalRow]): RDD[InternalRow] = {
+    if (useSingleTaskExecution && rdd.getNumPartitions > 1) {
+      rdd.coalesce(1)
+    } else if (useSingleTaskExecution && rdd.getNumPartitions == 0) {
       // All files were pruned away; produce a single empty partition to match `SinglePartition`.
       sparkContext.parallelize[InternalRow](Nil, 1)
     } else {
-      inputRDD
+      rdd
     }
   }
 
-  protected override def doExecute(): RDD[InternalRow] = {
+  protected override def doExecute(): RDD[InternalRow] = executeRows(maybeCoalesceInputRDD)
+
+  // `executeQuery` waits for the subqueries of this scan. It runs outside the initializer of the
+  // lazy value, which holds the monitor of this scan, so the wait does not hold it.
+  private def compiledFilterRDD: RDD[InternalRow] = executeQuery(compiledFilterRows)
+
+  private lazy val compiledFilterRows: RDD[InternalRow] =
+    executeRows(maybeCoalesce(normalizedRDD(preNormalizationFilters)))
+
+  private def executeRows(input: RDD[InternalRow]): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     // The projection of the normalization returns UnsafeRows already.
     if (needsUnsafeRowConversion && normalization.isEmpty) {
-      maybeCoalesceInputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
+      input.mapPartitionsWithIndexInternal { (index, iter) =>
         val toUnsafe = UnsafeProjection.create(schema)
         toUnsafe.initialize(index)
         iter.map { row =>
@@ -929,7 +998,7 @@ case class FileSourceScanExec(
         }
       }
     } else {
-      maybeCoalesceInputRDD.mapPartitionsInternal { iter =>
+      input.mapPartitionsInternal { iter =>
         iter.map { row =>
           numOutputRows += 1
           row
@@ -1098,7 +1167,10 @@ case class FileSourceScanExec(
       markedForSingleTaskExecution,
       QueryPlan.normalizePredicates(storageFilters, output),
       normalization,
-      QueryPlan.normalizePredicates(preNormalizationFilters, output))
+      preNormalizationFilters.map(QueryPlan.normalizeExpressions(_, output)),
+      filtersBeforeChecks,
+      filterCompiles,
+      interpretedGuards.map(_.map(QueryPlan.normalizeExpressions(_, output))))
   }
 
   override def getStream: Option[SparkDataStream] = stream
@@ -1107,4 +1179,23 @@ case class FileSourceScanExec(
 object FileSourceScanExec {
   /** The columnar decision of a [[FileSourceScanExec]]. See `supportsColumnar`. */
   private val SUPPORTS_COLUMNAR = TreeNodeTag[Boolean]("fileSourceScanSupportsColumnar")
+
+  // FileSourceStrategy places the post-scan filter directly over the normalizing scan. Use its
+  // compiled guards only when it requests its codegen inputs; execute() uses interpreted guards.
+  private[execution] def compiledFilterInput(child: SparkPlan): Option[RDD[InternalRow]] = {
+    child match {
+      case InputAdapter(scan: FileSourceScanExec)
+          if scan.interpretedGuards.isDefined && !scan.supportsColumnar =>
+        Some(scan.compiledFilterRDD)
+      case _ => None
+    }
+  }
+
+  // A columnar operator (including one supplied by a plugin) may forward a reader batch.
+  // A transition from rows creates fresh batches, so the reader's batch cannot cross it.
+  private[execution] def mayForwardNormalizedBatch(plan: SparkPlan): Boolean = plan match {
+    case scan: FileSourceScanExec => scan.normalization.nonEmpty && scan.supportsColumnar
+    case _: RowToColumnarTransition => false
+    case p => p.supportsColumnar && p.children.exists(mayForwardNormalizedBatch)
+  }
 }
