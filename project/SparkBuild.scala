@@ -304,6 +304,8 @@ object SparkBuild extends PomBuild {
     javaHome := sys.env.get("JAVA_HOME")
       .orElse(sys.props.get("java.home"))
       .map(file),
+    // Arrow pins zstd-jni 1.5.7-6; allow Spark's 1.6.0-1 to override it.
+    libraryDependencySchemes += "com.github.luben" % "zstd-jni" % VersionScheme.Always,
     publishMavenStyle := true,
     packageDoc / publishArtifact := false,
     packageSrc / publishArtifact := (if (sys.env.contains("PUBLISH_PACKAGE_SRC")) true else false),
