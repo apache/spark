@@ -225,9 +225,26 @@ class ReusedArrowVectorFunction extends ColumnarScalarFunction {
 object ClosingFunction {
   val closed = new AtomicInteger()
   val evaluatedAfterClose = new AtomicInteger()
+
+  // The closes of the instances of one query, for a test whose instances can be closed after
+  // it has ended: those closes are then not counted for another query.
+  private val closedByQuery = new ConcurrentHashMap[String, AtomicInteger]()
+
+  def closedOf(query: String): AtomicInteger = {
+    if (query == null) closed else closedByQuery.computeIfAbsent(query, _ => new AtomicInteger())
+  }
 }
 
-class ClosingFunction extends AddOneFunction with AutoCloseable {
+/** A Scala object, which the tasks of an executor share. */
+object AddOneObject extends AddOneFunction
+
+object ClosingObject extends AddOneFunction with AutoCloseable {
+  override def close(): Unit = ()
+}
+
+class ClosingFunction(query: String) extends AddOneFunction with AutoCloseable {
+  def this() = this(null)
+
   @volatile private var isClosed = false
 
   override def eval(args: ColumnarBatch): ColumnVector = {
@@ -237,7 +254,7 @@ class ClosingFunction extends AddOneFunction with AutoCloseable {
 
   override def close(): Unit = {
     isClosed = true
-    ClosingFunction.closed.incrementAndGet()
+    ClosingFunction.closedOf(query).incrementAndGet()
   }
 }
 
@@ -283,10 +300,10 @@ class PlainVectorFunction(failOnClose: Boolean) extends ColumnarScalarFunction
 }
 
 /** Fails, and counts its closes with `ClosingFunction`. */
-class FailingClosingFunction extends ColumnarScalarFunction with AutoCloseable {
+class FailingClosingFunction(query: String) extends ColumnarScalarFunction with AutoCloseable {
   override def eval(args: ColumnarBatch): ColumnVector = throw new ArithmeticException("boom")
 
-  override def close(): Unit = ClosingFunction.closed.incrementAndGet()
+  override def close(): Unit = ClosingFunction.closedOf(query).incrementAndGet()
 }
 
 /** An object that several functions hold. */
@@ -1103,75 +1120,86 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
 
   test("a task that ends before a thread that reads its input") {
     assume(TestUtils.testCommandAvailable("head"))
-    val closing = ColumnarUserDefinedFunction.create(
-      "closing", Seq(LongType), LongType, new ClosingFunction)
+    // Each query counts its own closes: an instance that is left to the Cleaner can be closed
+    // after its query.
+    def closingFunction(query: String): ColumnarUserDefinedFunction = {
+      ClosingFunction.closedOf(query).set(0)
+      ColumnarUserDefinedFunction.create(
+        "closing", Seq(LongType), LongType, new ClosingFunction(query))
+    }
     withSQLConf(SQLConf.COLUMN_BATCH_SIZE.key -> "7") {
       ClosingFunction.evaluatedAfterClose.set(0)
-      ClosingFunction.closed.set(0)
+      val closing = closingFunction("pipe")
       // The task ends once the command has read a line, while the thread that writes to the
-      // command still reads the node, and releases the instance when it asks for a batch.
-      val lines = spark.range(0, 100000, 1, 1).select(closing(col("id"))).rdd
+      // command still reads the node, and releases the instance when it asks for a batch. The
+      // input is long enough for the task to end first.
+      val lines = spark.range(0, 100000000L, 1, 1).select(closing(col("id"))).rdd
         .map(_.getLong(0).toString).pipe("head -n 1").collect()
       assert(lines.toSeq == Seq("1"))
       eventually(timeout(30.seconds)) {
-        assert(ClosingFunction.closed.get() == 1)
+        assert(ClosingFunction.closedOf("pipe").get() == 1)
       }
       assert(ClosingFunction.evaluatedAfterClose.get() == 0)
 
       // The node of the argument was left with its results by the same thread, and is asked
-      // by the node above.
-      ClosingFunction.closed.set(0)
-      val nested = spark.range(0, 100000, 1, 1).select(closing(closing(col("id")))).rdd
+      // by the node above. That can be before the listener of this node has run, since the
+      // listeners of a task run one after another.
+      val nestedClosing = closingFunction("nested pipe")
+      val nested = spark.range(0, 100000000L, 1, 1)
+        .select(nestedClosing(nestedClosing(col("id")))).rdd
         .map(_.getLong(0).toString).pipe("head -n 1").collect()
       assert(nested.toSeq == Seq("2"))
       eventually(timeout(30.seconds)) {
-        assert(ClosingFunction.closed.get() == 2)
+        assert(ClosingFunction.closedOf("nested pipe").get() == 2)
       }
       assert(ClosingFunction.evaluatedAfterClose.get() == 0)
 
       // A call that fails leaves no results to that thread.
       val failing = ColumnarUserDefinedFunction.create(
-        "failing_closing", Seq(LongType), LongType, new FailingClosingFunction)
-      ClosingFunction.closed.set(0)
+        "failing_closing", Seq(LongType), LongType, new FailingClosingFunction("failing pipe"))
+      ClosingFunction.closedOf("failing pipe").set(0)
       intercept[SparkException] {
         spark.range(0, 100, 1, 1).select(failing(col("id"))).rdd
           .map(_.getLong(0).toString).pipe("cat").collect()
       }
       eventually(timeout(30.seconds)) {
-        assert(ClosingFunction.closed.get() == 1)
+        assert(ClosingFunction.closedOf("failing pipe").get() == 1)
       }
     }
   }
 
   test("a script transformation that ends before it has read its input") {
     assume(TestUtils.testCommandAvailable("cat"))
+    // Each query counts its own closes, as in the test above.
     val closing = ColumnarUserDefinedFunction.create(
-      "closing", Seq(LongType), LongType, new ClosingFunction)
-    withFunctions(closing) {
+      "closing", Seq(LongType), LongType, new ClosingFunction("script below"))
+    val closingAbove = ColumnarUserDefinedFunction.create(
+      "closing_above", Seq(LongType), LongType, new ClosingFunction("script above"))
+    ClosingFunction.closedOf("script below").set(0)
+    ClosingFunction.closedOf("script above").set(0)
+    withFunctions(closing, closingAbove) {
       // The input is one batch, which the script does not read to its end.
       withSQLConf(SQLConf.COLUMN_BATCH_SIZE.key -> "100000") {
         // The thread that writes to the script ends with the task, without asking the node
         // for another batch, so what it was left with is released once it is unreachable.
-        ClosingFunction.closed.set(0)
         val below = sql(
           "SELECT * FROM (SELECT TRANSFORM(closing(id)) USING 'cat' AS (r) " +
             "FROM range(0, 100000, 1, 1)) LIMIT 1").collect()
         assert(below.toSeq == Seq(Row("1")))
         eventually(timeout(60.seconds), interval(100.milliseconds)) {
           System.gc()
-          assert(ClosingFunction.closed.get() == 1)
+          assert(ClosingFunction.closedOf("script below").get() == 1)
         }
 
         // A node above the script is left with its results as well, since the task does not
         // know which of its nodes that thread reads.
-        ClosingFunction.closed.set(0)
         val above = sql(
-          "SELECT closing(r) FROM (SELECT TRANSFORM(id) USING 'cat' AS (r BIGINT) " +
+          "SELECT closing_above(r) FROM (SELECT TRANSFORM(id) USING 'cat' AS (r BIGINT) " +
             "FROM range(0, 100000, 1, 1))").limit(3).collect()
         assert(above.length == 3)
         eventually(timeout(60.seconds), interval(100.milliseconds)) {
           System.gc()
-          assert(ClosingFunction.closed.get() == 1)
+          assert(ClosingFunction.closedOf("script above").get() == 1)
         }
       }
     }
@@ -1546,6 +1574,22 @@ class ColumnarUDFSuite extends QueryTest with SharedSparkSession with AdaptiveSp
             "actualType" -> "\"BIGINT\"",
             "expectedType" -> "\"VARCHAR(3)\""))
       }
+    }
+  }
+
+  test("a Scala object that is closeable is rejected") {
+    // A Scala object without state can be shared by the tasks of an executor.
+    val addOne = ColumnarUserDefinedFunction.create(
+      "add_one_object", Seq(LongType), LongType, AddOneObject)
+    checkAnswer(spark.range(0, 3, 1, 2).select(addOne(col("id"))), (1L to 3L).map(Row(_)))
+    val e = intercept[IllegalArgumentException] {
+      ColumnarUserDefinedFunction.create("closing_object", Seq(LongType), LongType, ClosingObject)
+    }
+    assert(e.getMessage.contains("cannot be a Scala object that is AutoCloseable"))
+    // The Java variant has the same check.
+    intercept[IllegalArgumentException] {
+      ColumnarUserDefinedFunction.create(
+        "closing_object", Array[DataType](LongType), LongType, ClosingObject)
     }
   }
 

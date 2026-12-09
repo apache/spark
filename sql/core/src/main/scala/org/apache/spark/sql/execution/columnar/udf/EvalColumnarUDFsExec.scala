@@ -218,10 +218,13 @@ case class EvalColumnarUDFsExec(
         // Whether the node below was asked to release what it was left with.
         private var childAsked = false
 
+        // The context of the task that builds this iterator.
+        private val context: Option[TaskContext] = Option(TaskContext.get())
+
         // Set once a thread that the task does not wait for reads the input of the task (see
         // `TaskInputThreads`).
         private val unawaitedInputThread: Option[AtomicBoolean] =
-          Option(TaskContext.get()).map(TaskInputThreads.unawaitedFlag)
+          context.map(TaskInputThreads.unawaitedFlag)
 
         // Closes the results, and then the instances that returned them.
         private def release(): Unit = {
@@ -235,7 +238,7 @@ case class EvalColumnarUDFsExec(
           }
         }
 
-        Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit] { _ =>
+        context.foreach(_.addTaskCompletionListener[Unit] { _ =>
           synchronized {
             taskCompleted = true
             // A thread that the task does not wait for may still read the batch that this
@@ -330,7 +333,13 @@ case class EvalColumnarUDFsExec(
 
         // Whether a batch can still be evaluated. Once the task has completed, the thread that
         // asks is done with the last batch, which is released if the listener left it.
+        //
+        // The context is asked as well, since it is completed before any completion listener
+        // runs, and the listeners of the nodes of a task run one after another: a node above
+        // can ask this node, with `releaseChild`, before the listener of this node has run.
+        // This node then releases here, and its listener finds no batch that is still read.
         private def canEvaluate: Boolean = {
+          if (!taskCompleted && context.exists(_.isCompleted())) taskCompleted = true
           if (taskCompleted && !released) release()
           !taskCompleted && !released
         }

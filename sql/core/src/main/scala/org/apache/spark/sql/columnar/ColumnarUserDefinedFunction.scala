@@ -172,7 +172,9 @@ object ColumnarUserDefinedFunction {
    * @param name the name of the function
    * @param inputTypes the types of the arguments, which the arguments of a call are cast to
    * @param dataType the type of the result
-   * @param function the implementation that Spark runs, in the JVM
+   * @param function the implementation that Spark runs, in the JVM. A Scala `object` that is
+   *                 `AutoCloseable` is rejected with an `IllegalArgumentException`: the tasks
+   *                 of an executor share the object, and each of them would close it.
    */
   def create(
       name: String,
@@ -181,6 +183,11 @@ object ColumnarUserDefinedFunction {
       function: ColumnarScalarFunction): ColumnarUserDefinedFunction = {
     checkSignature(name, inputTypes, dataType)
     require(function != null, "The function of a columnar user-defined function cannot be null.")
+    // A Scala object is one instance for the whole executor, which every task would close
+    // while the others still call it.
+    require(!(function.isInstanceOf[AutoCloseable] && isScalaObject(function)),
+      "The function of a columnar user-defined function cannot be a Scala object that is " +
+        "AutoCloseable: every task shares the object, and would close it.")
     new ColumnarUserDefinedFunction(name, inputTypes, dataType, Some(function), Nil, true, true)
   }
 
@@ -231,6 +238,17 @@ object ColumnarUserDefinedFunction {
       "The argument types of a columnar user-defined function cannot be null.")
     require(dataType != null,
       "The result type of a columnar user-defined function cannot be null.")
+  }
+
+  // Whether the function is a top-level Scala object, or one inside another object: its class
+  // then holds the instance in the static field MODULE$.
+  private def isScalaObject(function: ColumnarScalarFunction): Boolean = {
+    val cls = function.getClass
+    try {
+      cls.getName.endsWith("$") && (cls.getField("MODULE$").get(null) eq function)
+    } catch {
+      case _: ReflectiveOperationException => false
+    }
   }
 
   // A copy, so that a later change of the array does not change the function.

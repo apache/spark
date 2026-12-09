@@ -38,7 +38,9 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
  * deserialization gives a new instance. One that gives a shared instance, such as a Scala
  * {@code object} or a class whose {@code readResolve} returns a singleton, is one instance for
  * the whole executor: it is called by several tasks at the same time, and closed by each of
- * them, so such a function keeps no state and is not {@link AutoCloseable}. Two calls in one
+ * them, so such a function keeps no state and is not {@link AutoCloseable}; a Scala
+ * {@code object} that is {@link AutoCloseable} is rejected when the function is created. Two
+ * calls in one
  * projection are evaluated by one operator, unless the argument of one of them is another
  * call: such a call is evaluated by an operator of its own, with its own instance.
  * <p>
