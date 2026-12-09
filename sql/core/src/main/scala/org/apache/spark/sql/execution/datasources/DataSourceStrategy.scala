@@ -483,8 +483,8 @@ object DataSourceStrategy
   //  1. A `Seq[Attribute]`, containing all required column attributes. Used to handle relation
   //     traits that support column pruning (e.g. `PrunedScan` and `PrunedFilteredScan`).
   //
-  //  2. A `Seq[Expression]`, containing all gathered Catalyst filter expressions, only used for
-  //     `CatalystScan`.
+  //  2. A `Seq[Expression]` for `CatalystScan`: predicates the source may evaluate on raw
+  //     values. A predicate that needs a normalized value stays above the scan.
   //
   //  3. A `Seq[Filter]`, containing all data source `Filter`s that are converted from (possibly a
   //     subset of) Catalyst filter expressions and can be handled by `relation`.  Used to handle
@@ -505,20 +505,27 @@ object DataSourceStrategy
       case a: AttributeReference => relation.attributeMap(a) // Match original case of attributes.
     }}
 
-    // A source filters the values it stores, but a scan that normalizes a CHAR/VARCHAR column
-    // returns the normalized value, which a filter on the column must compare. Such a filter is
-    // not offered to the source, and it stays above the scan.
     val normalizedOutput = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
       CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
       relation.output))
-    val (scanPredicates, normalizedPredicates) =
-      candidatePredicates.partition(!_.references.exists(normalizedOutput.contains))
+    def readsNormalized(p: Expression): Boolean = p.references.exists(normalizedOutput.contains)
+    // A source can reject NULLs on a top-level CHAR/VARCHAR column without reading its value.
+    // It must not compare raw values or use IS NULL to discard a non-null value before a check.
+    val scanPredicates = candidatePredicates.filter {
+      case expressions.IsNotNull(a: Attribute) if a.dataType.isInstanceOf[StringType] => true
+      case p => !readsNormalized(p)
+    }
     val (unhandledScanPredicates, pushedFilters, handledFilters) =
       selectFilters(relation.relation, scanPredicates)
-    val unhandledPredicates = unhandledScanPredicates ++ normalizedPredicates
 
-    // Combines all Catalyst filter `Expression`s that are either not convertible to data source
-    // `Filter`s or cannot be handled by `relation`.
+    // Keep filters the source cannot handle and all predicates on normalized columns. Even if
+    // the source handles IS NOT NULL, the scan must still read and check the non-null values.
+    val unhandledPredicates = if (normalizedOutput.isEmpty) {
+      unhandledScanPredicates
+    } else {
+      unhandledScanPredicates.filterNot(readsNormalized) ++
+        candidatePredicates.filter(readsNormalized)
+    }
     val filterCondition = unhandledPredicates.reduceLeftOption(expressions.And)
 
     if (projects.map(_.toAttribute) == projects &&

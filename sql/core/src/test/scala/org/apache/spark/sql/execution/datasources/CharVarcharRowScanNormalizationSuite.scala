@@ -21,11 +21,11 @@ import org.apache.spark.SparkRuntimeException
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, QueryTest, Row, SQLContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
-import org.apache.spark.sql.execution.{FilterExec, RowDataSourceScanExec}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, IsNotNull}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec, RowDataSourceScanExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, CatalystScan, EqualTo, Filter,
-  PrunedFilteredScan, SchemaRelationProvider, TableScan}
+  IsNotNull => SourceIsNotNull, PrunedFilteredScan, PrunedScan, SchemaRelationProvider, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.unsafe.types.UTF8String
@@ -154,24 +154,62 @@ class CharVarcharRowScanNormalizationSuite extends QueryTest with SharedSparkSes
     }
   }
 
-  test("a filter on a normalized column is kept above the source") {
-    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
-      withRawTable("internal", defaultValues) {
-        val df = sql("SELECT id FROM t WHERE c = 'a'")
-        checkAnswer(df, Row(1))
-        assert(scanNormalizes(df))
-        assert(RawValuesSource.pushed.forall(!_.references.contains("c")))
+  test("a PrunedScan normalizes its requested columns and reports them in EXPLAIN") {
+    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withRawTable("pruned", defaultValues) {
+        val query = "SELECT c FROM t"
+        val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assert(expected.toSet === Set(Row("a    "), Row("ab   "), Row("abcde")))
+        val scan = rowScanOf(df)
+        assert(scan.normalization.isDefined)
+        assert(scan.metadata("ReadSideNormalization") === "Padding(c)")
       }
     }
   }
 
-  test("a CatalystScan does not get a predicate on a normalized column") {
-    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
-      withRawTable("catalyst", defaultValues) {
-        val df = sql("SELECT id FROM t WHERE c = 'a'")
-        checkAnswer(df, Row(1))
-        assert(scanNormalizes(df))
+  gridTest("a legacy scan only offers IS NOT NULL on a normalized CHAR column")(
+      Seq("internal", "catalyst")) { kind =>
+    withSQLConf(scanOn, SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+      withRawTable(kind, defaultValues :+ (4, null, "v")) {
+        // Cover both scanBuilder paths: c appears only in the filter, or also in the projection.
+        for (columns <- Seq("id", "id, c")) {
+          val query = s"SELECT $columns FROM t WHERE c = 'a'"
+          val expected = withSQLConf(scanOff) { sql(query).collect().toSeq }
+          val df = sql(query)
+          checkAnswer(df, expected)
+          assert(scanNormalizes(df))
+          assert(df.queryExecution.sparkPlan.isInstanceOf[ProjectExec] === (columns == "id"))
+          if (kind == "internal") {
+            assert(RawValuesSource.pushed.filter(_.references.contains("c")) ===
+              Seq(SourceIsNotNull("c")))
+          } else {
+            val onChar = RawValuesSource.catalystPreds.filter(_.references.exists(_.name == "c"))
+            assert(onChar.collect { case IsNotNull(a: Attribute) => a.name } === Seq("c"))
+            assert(onChar.size === 1)
+          }
+        }
+
+        checkAnswer(sql("SELECT id FROM t WHERE c IS NULL"), Row(4))
+        assert(RawValuesSource.pushed.forall(!_.references.contains("c")))
         assert(RawValuesSource.catalystPreds.forall(!_.references.exists(_.name == "c")))
+      }
+    }
+  }
+
+  test("a source-handled IS NOT NULL does not prune a column that the scan must check") {
+    withSQLConf(scanOn, SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      withRawTable("internal", Seq((1, null, "ab"), (2, "abcdefgh", "ab"))) {
+        val df = sql("SELECT id FROM t WHERE c IS NOT NULL")
+        val scan = rowScanOf(df)
+        assert(scan.handledFilters.contains(SourceIsNotNull("c")))
+        assert(scan.output.exists(_.name == "c"))
+        val e = intercept[SparkRuntimeException] { df.collect() }
+        assert(e.getCondition === "EXCEED_LIMIT_LENGTH")
       }
     }
   }
@@ -193,6 +231,7 @@ class CharVarcharRowScanNormalizationSuite extends QueryTest with SharedSparkSes
         val df = sql("SELECT id FROM t WHERE id > 1")
         checkAnswer(df, Seq(Row(2), Row(3)))
         assert(!scanNormalizes(df))
+        assert(!rowScanOf(df).metadata.contains("ReadSideNormalization"))
       }
     }
   }
@@ -223,6 +262,7 @@ class RawValuesSource extends SchemaRelationProvider {
     parameters.getOrElse("kind", "rows") match {
       case "rows" => new RawValuesRelation(schema)(sqlContext)
       case "internal" => new RawInternalRelation(schema)(sqlContext)
+      case "pruned" => new RawPrunedRelation(schema)(sqlContext)
       case "table" => new RawTableRelation(schema)(sqlContext)
       case "catalyst" => new RawCatalystRelation(schema)(sqlContext)
     }
@@ -268,11 +308,29 @@ class RawInternalRelation(override val schema: StructType)(
 
   override def needConversion: Boolean = false
 
+  override def unhandledFilters(filters: Array[Filter]): Array[Filter] =
+    filters.filterNot(_ == SourceIsNotNull("c"))
+
   override def buildScan(requiredColumns: Array[String], filters: Array[Filter]): RDD[Row] = {
     RawValuesSource.pushed = filters.toSeq
-    sqlContext.sparkContext.parallelize(RawValuesSource.values.map { case (id, c, v) =>
+    val rows = if (filters.contains(SourceIsNotNull("c"))) {
+      RawValuesSource.values.filter(_._2 != null)
+    } else {
+      RawValuesSource.values
+    }
+    sqlContext.sparkContext.parallelize(rows.map { case (id, c, v) =>
       RawValuesSource.internalValues(requiredColumns.toSeq, id, c, v)
     }).asInstanceOf[RDD[Row]]
+  }
+}
+
+class RawPrunedRelation(override val schema: StructType)(
+    @transient val sqlContext: SQLContext) extends BaseRelation with PrunedScan {
+
+  override def buildScan(requiredColumns: Array[String]): RDD[Row] = {
+    sqlContext.sparkContext.parallelize(RawValuesSource.values.map { case (id, c, v) =>
+      Row.fromSeq(RawValuesSource.rawValues(requiredColumns.toSeq, id, c, v))
+    })
   }
 }
 

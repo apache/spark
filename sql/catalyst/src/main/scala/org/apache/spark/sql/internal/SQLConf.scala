@@ -9051,7 +9051,11 @@ object SQLConf {
       .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
         "a projection above the scan. A scan is a V1 file source scan, or the scan of a legacy " +
         "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). Other relations " +
-        "keep the projection. The built-in Parquet and ORC scans can return columnar batches " +
+        "keep the projection. Before Spark filters a row returned by a normalizing legacy " +
+        "source scan, the scan copies all its output columns (all table columns for TableScan) " +
+        "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
+        "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
+        "can raise DUPLICATED_MAP_KEY. The built-in Parquet and ORC scans can return batches " +
         "when only top-level values need normalization. " +
         "Batch values are normalized on access. Under standard semantics, " +
         "an overlength value in a row rejected by a filter on another column may go unread. " +
