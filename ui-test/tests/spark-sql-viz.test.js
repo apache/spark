@@ -112,6 +112,24 @@ test('a V2 custom metric in the size format renders its total, min, med and max'
     .toEqual(['1.2 KiB', '300.0 B', '400.0 B', '500.0 B (driver)']);
 });
 
+test('a metric of an unknown type renders its total, stage and task', function () {
+  // The stage link needs these globals of the page.
+  window.uiRoot = '';
+  window.appBasePath = '';
+  document.body.innerHTML = buildMetricsTable([{
+    name: 'engine metric',
+    value: 'total (min, med, max (stageId: taskId))\n' +
+      '[unknown] 6 ([unknown] 1, [unknown] 2, [unknown] 3 (stage 1.0: task 7))',
+    type: 'someEngineType'
+  }], true, false);
+
+  const statTable = document.body.querySelector('td table');
+  expect([...statTable.querySelectorAll('th')].map(c => c.textContent))
+    .toEqual(['Total', 'Min', 'Med', 'Max', 'Stage', 'Task']);
+  expect([...statTable.querySelectorAll('td')].map(c => c.textContent))
+    .toEqual(['[unknown] 6', '[unknown] 1', '[unknown] 2', '[unknown] 3', '1.0', '7']);
+});
+
 // postprocessForAdditionalMetrics() runs on every render, including each detailed-mode re-render.
 test('postprocessForAdditionalMetrics does not stack click handlers across renders', function () {
   document.body.innerHTML = '<input type="checkbox" id="stageId-and-taskId-checkbox">';
