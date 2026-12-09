@@ -287,6 +287,40 @@ try {
 }
 ```
 
+### Python attribute lookup
+
+Starting with Spark 4.2, Spark Connect does not eagerly validate ordinary column names accessed with `df.name`. If the name is not an existing Python attribute, a missing column returns an unresolved `Column`; an error is raised when a query using that column is analyzed or executed. Spark Classic still raises `AttributeError` during attribute access.
+
+For `df = spark.range(1)`, the default behavior differs as follows:
+
+| Operation | Spark Classic | Spark Connect (4.2 and later) |
+|:----------|:--------------|:-----------------------------|
+| `df.missing` | Raises `AttributeError` | Returns an unresolved `Column` |
+| `hasattr(df, "missing")` | `False` | `True` |
+| `getattr(df, "missing", None)` | `None` | Returns an unresolved `Column` |
+
+These differences can change Python control flow before any query is executed. Use schema membership rather than `hasattr()` or `getattr()` to check whether a column exists:
+
+```python
+df = spark.range(1)
+column_exists = "missing" in df.columns
+assert not column_exists
+```
+
+Accessing `df.columns` can trigger a schema-analysis RPC in Spark Connect. Reuse the schema when checking multiple column names rather than repeatedly analyzing new DataFrames.
+
+Attribute names also share a namespace with DataFrame methods and internal attributes, which take precedence over columns with the same name. For example, use explicit column access for a column named `_plan`:
+
+```python
+df = spark.range(1).selectExpr("id AS _plan")
+assert "_plan" in df.columns
+df.select(df["_plan"]).show()
+```
+
+In Spark Connect, `df._plan` and `df.__dict__.get("_plan")` return the internal logical plan rather than the `_plan` column. Do not use `__dict__` for column discovery. Store application metadata separately from the DataFrame because private attribute names can conflict with current or future internal fields.
+
+To restore eager column-name validation in Spark Connect, set `PYSPARK_VALIDATE_COLUMN_NAME_LEGACY=1`. Names starting with `__` are still validated eagerly by default. See the [DataFrame.__getattr__ API reference](api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.__getattr__.html) for details.
+
 ## 4. Excessive schema access on new DataFrames
 
 ### 4.1 Creating new DataFrames step by step and accessing their schema on each iteration
@@ -466,6 +500,7 @@ If you cannot change the call sites, set `spark.sql.analyzer.strictDataFrameColu
 | **Command execution** | Eager         | Eager                                               |
 | **Schema analysis**   | Eager         | Lazy                                                |
 | **Schema access**     | Local         | Triggers RPC, and caches the schema on first access |
+| **Python column attribute validation** | Eager | Lazy by default since Spark 4.2 |
 | **Temporary views**   | Plan embedded | Name lookup                                         |
 | **UDF serialization** | At creation   | At execution                                        |
 | **DataFrame column references** | Eagerly resolved | Lazily resolved against plan id                     |
