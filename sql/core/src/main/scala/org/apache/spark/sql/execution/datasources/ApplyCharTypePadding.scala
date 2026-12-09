@@ -74,10 +74,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       case Some(mode) =>
         // A DELETE that is not rewritten as a row-level operation does not read its table, so
         // the table is not padded, and the condition gets the padding instead, see
-        // padDeleteConditions. Under the flag, every plan reads its file and legacy sources
-        // through the scan, which normalizes the values it returns, so that all reads of a table
-        // have the same shape and a cache entry that one of them created answers the others. The
-        // source query of a V1 CTAS, of an INSERT into an InsertableRelation and of INSERT
+        // padDeleteConditions. Under the flag, file, legacy source and Hive relations record
+        // their read mode, so all reads have the same analyzed shape for cache lookup.
+        // The source query of a V1 CTAS, of an INSERT into an InsertableRelation and of INSERT
         // OVERWRITE DIRECTORY is an inner child of its command, and is padded when the command
         // runs and analyzes it; the source query of an INSERT into a file source table is a child
         // of its command, and this rule pads it in the same run.
@@ -127,6 +126,11 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         ApplyCharTypePaddingHelper.readSidePadding(r, () =>
           r.copy(relation = r.relation.copy(
             output = r.relation.output.map(CharVarcharUtils.cleanAttrMetadata))))
+      case r: HiveTableRelation if r.charVarcharReadMode.isDefined =>
+        r -> Nil
+      case r: HiveTableRelation if scanOwned &&
+          CharVarcharReadNormalization.fromOutput(mode, r.output).isDefined =>
+        r.copy(charVarcharReadMode = Some(mode)) -> Nil
       case r: HiveTableRelation =>
         ApplyCharTypePaddingHelper.readSidePadding(r, () => {
           val cleanedDataCols = r.dataCols.map(CharVarcharUtils.cleanAttrMetadata)
@@ -168,6 +172,34 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         Project(projectList, relation.copy(
           output = relation.output.map(CharVarcharUtils.cleanAttrMetadata),
           charVarcharReadMode = None))
+      case None => relation
+    }
+  }
+
+  private[sql] def withReadModeAsProjection(relation: HiveTableRelation): LogicalPlan = {
+    relation.charVarcharReadMode match {
+      case Some(mode) =>
+        // The optimizer must not equate the raw input to a check with its result, for example
+        // when inferring IS NOT NULL. Only normalized columns need fresh input IDs; all output
+        // IDs stay unchanged for consumers of the analyzed relation (including outer references).
+        val rawTypes = relation.readNormalization.toSeq.flatMap(_.columns)
+          .map(c => c.ordinal -> c.rawType).toMap
+        val (rawOutput, projectList) = relation.output.zipWithIndex.map { case (attr, ordinal) =>
+          val cleaned = CharVarcharUtils.cleanAttrMetadata(attr)
+          rawTypes.get(ordinal) match {
+            case Some(rawType) =>
+              val raw = cleaned.newInstance()
+              val value = CharVarcharUtils.addPaddingForScan(
+                raw, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType))
+              raw -> Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier,
+                explicitMetadata = Some(attr.metadata))
+            case None => cleaned -> attr
+          }
+        }.unzip
+        val (data, parts) = rawOutput.splitAt(relation.dataCols.size)
+        val raw = relation.copy(dataCols = data, partitionCols = parts, charVarcharReadMode = None)
+        raw.copyTagsFrom(relation)
+        Project(projectList, raw)
       case None => relation
     }
   }
