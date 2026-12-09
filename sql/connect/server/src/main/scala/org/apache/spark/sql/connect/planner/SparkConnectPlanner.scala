@@ -1743,6 +1743,12 @@ class SparkConnectPlanner(
       throw InvalidInputErrors.inputDataForLocalRelationNoSchema()
     }
 
+    // A FILE in uploaded data or in the requested schema needs the same flag as in a query.
+    if (!session.sessionState.conf.isFileTypeEnabled &&
+      (structType +: schemaOpt.toSeq).exists(_.existsRecursively(_.isInstanceOf[FileType]))) {
+      throw QueryCompilationErrors.unsupportedFileTypeError()
+    }
+
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)
     val data = rows.map(initialProjection)

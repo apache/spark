@@ -29,7 +29,7 @@ import org.apache.arrow.vector.complex.{MapVector, StructVector}
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType}
 
 import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException, TaskContext}
-import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.{FileRecord, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow}
 import org.apache.spark.sql.columnar.CachedBatch
@@ -118,6 +118,22 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       Row(false, 7.toByte, 8.toShort, 9, 10L, 11.0f, 12.0),
       Row(true, 13.toByte, 14.toShort, 15, 16L, 17.0f, 18.0)
     ))
+  }
+
+  test("caching with FILE columns") {
+    val f1 = new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc")
+    val f2 = new FileRef("/data/b.txt", null, null, null, null)
+    val records = Seq(FileRecord(1, f1, Seq(f2)), FileRecord(2, null, Seq(f1, null)))
+    val df = records.toDF()
+    assert(ArrowUtils.isSupportedByArrow(df.schema))
+    df.cache()
+    try {
+      checkAnswer(df, Seq(Row(1, f1, Seq(f2)), Row(2, null, Seq(f1, null))))
+      assert(df.storageLevel.useMemory)
+      assert(df.schema("file").dataType === FileType())
+    } finally {
+      df.unpersist()
+    }
   }
 
   test("caching with null values") {
@@ -578,6 +594,8 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     assert(ArrowUtils.isSupportedByArrow(DecimalType(10, 2)))
     assert(ArrowUtils.isSupportedByArrow(NullType))
     assert(ArrowUtils.isSupportedByArrow(CalendarIntervalType))
+    assert(ArrowUtils.isSupportedByArrow(FileType()))
+    assert(ArrowUtils.isSupportedByArrow(FileType.external))
 
     // Complex types
     assert(ArrowUtils.isSupportedByArrow(ArrayType(IntegerType)))
