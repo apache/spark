@@ -556,12 +556,7 @@ SELECT abs(1)? FROM people;
 SELECT id FROM people?;
 SELECT id?? FROM people;
 
-CREATE TEMPORARY FUNCTION captured_fn() RETURNS INT RETURN coalesce(missing?, 10);
-CREATE TEMPORARY FUNCTION captured_table_fn() RETURNS TABLE (x INT)
-  RETURN SELECT coalesce(missing?, 10);
-
--- While the session disables optional references, `?` after an identifier is a syntax error, also
--- in a view or a SQL function that was created while they were enabled.
+-- While the session disables optional references, `?` after an identifier is a syntax error.
 SET spark.sql.optionalReferences.enabled=false;
 SELECT id? FROM people;
 SELECT addr.city? FROM people;
@@ -569,9 +564,3 @@ SELECT IDENTIFIER('id')? FROM people;
 SELECT :x?;
 EXECUTE IMMEDIATE 'SELECT :x?' USING 1 AS x;
 EXECUTE IMMEDIATE 'SELECT id FROM people WHERE id IN (SELECT ?) ORDER BY id' USING 2;
-SELECT * FROM people_v ORDER BY id;
-SELECT captured_fn();
-SELECT * FROM captured_table_fn();
-
-DROP TEMPORARY FUNCTION captured_fn;
-DROP TEMPORARY FUNCTION captured_table_fn;

@@ -115,11 +115,12 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-61494: a session that does not set the config can read views and call functions " +
-      "that were created with optional references") {
-    // A view and a SQL function capture the config when they are created. A session that sets
-    // the config itself decides for them, see `optional-references.sql`, so this unsets it, which
-    // the golden file cannot do in every test mode: RESET over JDBC keeps the value.
+  test("SPARK-61494: views and functions created with optional references follow the config " +
+      "only where the session sets it") {
+    // A view and a SQL function capture the config when they are created, but a session that sets
+    // the config itself decides for them. The golden file cannot express either case in every test
+    // mode: RESET over JDBC keeps the value, and the context of an error in the text of a view
+    // depends on the catalog.
     withTempView("captured_v") {
       withUserDefinedFunction("captured_fn" -> true, "captured_table_fn" -> true) {
         withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
@@ -136,6 +137,17 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
         checkAnswer(sql("SELECT * FROM captured_v"), Row(1, null))
         checkAnswer(sql("SELECT captured_fn()"), Row(10))
         checkAnswer(sql("SELECT * FROM captured_table_fn()"), Row(10))
+
+        withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "false") {
+          Seq(
+            "SELECT * FROM captured_v",
+            "SELECT captured_fn()",
+            "SELECT * FROM captured_table_fn()").foreach { query =>
+            intercept[AnalysisException](sql(query).collect())
+          }
+          val e = intercept[AnalysisException](sql("SELECT * FROM captured_v").collect())
+          assert(e.getCondition == "PARSE_SYNTAX_ERROR", e.getMessage)
+        }
       }
     }
   }
