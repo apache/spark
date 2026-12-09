@@ -32,6 +32,7 @@ import org.apache.spark.ml.param._
 import org.apache.spark.ml.param.shared._
 import org.apache.spark.ml.util._
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Dataset}
+import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
 import org.apache.spark.sql.expressions.UserDefinedFunction
 import org.apache.spark.sql.functions.{get => fget, printf => fprintf, _}
 import org.apache.spark.sql.types._
@@ -436,7 +437,7 @@ class StringIndexerModel (
       if (handleInvalid == StringIndexer.SKIP_INVALID) {
         // Nondeterministic indexers keep this filter above the projection, avoiding a
         // second lookup.
-        transformedDataset.na.drop(outputNames)
+        transformedDataset.na.drop(outputNames.map(quoteIdentifier))
       } else {
         transformedDataset
       }

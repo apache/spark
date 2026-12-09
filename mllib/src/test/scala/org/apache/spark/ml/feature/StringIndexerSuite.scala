@@ -539,6 +539,17 @@ class StringIndexerSuite extends MLTest with DefaultReadWriteTest {
     checkAnswer(transformed, Seq(Row(0, 0.0, 0.0), Row(4, 1.0, 1.0)))
   }
 
+  gridTest("StringIndexer skips invalid labels with special output column names")(
+      Seq("label.index", "label`index")) { outputCol =>
+    val data = Seq("a", "unseen", null).toDF("label")
+    val model = new StringIndexerModel(Array("a"))
+      .setInputCol("label")
+      .setOutputCol(outputCol)
+      .setHandleInvalid("skip")
+
+    checkAnswer(model.transform(data).drop("label"), Seq(Row(0.0)))
+  }
+
   test("Correctly skipping NULL and NaN values") {
     val df = Seq(("a", Double.NaN), (null, 1.0), ("b", 2.0), (null, 3.0)).toDF("str", "double")
 
